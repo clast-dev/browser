@@ -1,0 +1,8 @@
+<!doctype html>
+<title>Cookies</title>
+<p id="jar"></p>
+<script>
+	const set = new URLSearchParams(location.search).get('set');
+	if (set) document.cookie = 'probe=' + set + '; path=/';
+	jar.textContent = 'cookies: [' + document.cookie + ']';
+</script>

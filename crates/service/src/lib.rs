@@ -1,0 +1,357 @@
+//! The browser service: one engine (one browser process) shared by every
+//! client on a local socket. Each workspace token reaches one workspace, which
+//! is one engine context with its own state and lock; the owner token only
+//! creates workspaces. No engine protocol is ever exposed.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use clast_browser_engine::{Capability, Context, Engine, EngineError, TabId};
+use clast_browser_protocol::{
+    ClientMessage, ErrorBody, ErrorCode, Op, Outcome, PROTOCOL_VERSION, Reply, Role, ServerMessage,
+    Snapshot, Untrusted,
+};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
+
+/// Longest accepted message line from an authenticated client.
+const MAX_LINE: u64 = 1 << 20;
+
+/// Before `hello` succeeds a peer is unknown. Its first line is capped at
+/// [`MAX_HELLO`], it must arrive within [`HANDSHAKE_TIMEOUT`], and at most
+/// [`MAX_HANDSHAKES`] peers may be in that state at once; further peers are
+/// closed at once. Unauthenticated peers can hold at most
+/// `MAX_HANDSHAKES * MAX_HELLO` (512 KiB) of buffer between them.
+const MAX_HELLO: u64 = 8 << 10;
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_HANDSHAKES: usize = 64;
+
+pub struct Service<E: Engine> {
+    engine: E,
+    /// SHA-256 of each token → what it grants. Plain tokens are never stored.
+    grants: RwLock<HashMap<[u8; 32], Grant<E::Context>>>,
+    /// Marks page text in this process's replies; pages cannot predict it.
+    nonce: String,
+    next_workspace: std::sync::atomic::AtomicU64,
+    handshakes: Arc<Semaphore>,
+}
+
+enum Grant<W> {
+    Owner,
+    Workspace(Arc<WorkspaceEntry<W>>),
+}
+
+impl<W> Clone for Grant<W> {
+    fn clone(&self) -> Self {
+        match self {
+            Grant::Owner => Grant::Owner,
+            Grant::Workspace(w) => Grant::Workspace(w.clone()),
+        }
+    }
+}
+
+struct WorkspaceEntry<C> {
+    id: String,
+    context: C,
+}
+
+impl<E: Engine> Service<E> {
+    /// A service around a running engine. Returns it with the owner token.
+    pub fn new(engine: E) -> (Arc<Self>, String) {
+        let owner = random_hex();
+        let service = Self {
+            engine,
+            grants: RwLock::new(HashMap::from([(digest(&owner), Grant::Owner)])),
+            nonce: random_hex()[..16].to_owned(),
+            next_workspace: 1.into(),
+            handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
+        };
+        (Arc::new(service), owner)
+    }
+
+    pub fn engine(&self) -> &E {
+        &self.engine
+    }
+
+    pub async fn serve(self: Arc<Self>, listener: UnixListener) -> std::io::Result<()> {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let Ok(permit) = self.handshakes.clone().try_acquire_owned() else {
+                continue; // too many unauthenticated peers: drop this one
+            };
+            let service = self.clone();
+            tokio::spawn(async move {
+                let _ = service.connection(stream, permit).await;
+            });
+        }
+    }
+
+    async fn connection(
+        &self,
+        stream: UnixStream,
+        handshake: OwnedSemaphorePermit,
+    ) -> std::io::Result<()> {
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+
+        let hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut reader, MAX_HELLO));
+        let Ok(hello) = hello.await else {
+            return reject(&mut write, ErrorCode::Unauthorized, "no hello in time").await;
+        };
+        let grant = match hello? {
+            Some(Ok(ClientMessage::Hello { protocol, token })) => {
+                if protocol != PROTOCOL_VERSION {
+                    return reject(
+                        &mut write,
+                        ErrorCode::BadRequest,
+                        format!(
+                            "protocol {protocol} unsupported, service speaks {PROTOCOL_VERSION}"
+                        ),
+                    )
+                    .await;
+                }
+                match self.grants.read().await.get(&digest(&token)).cloned() {
+                    Some(g) => g,
+                    None => {
+                        return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await;
+                    }
+                }
+            }
+            Some(Ok(_)) => {
+                return reject(
+                    &mut write,
+                    ErrorCode::Unauthorized,
+                    "send hello with a token first",
+                )
+                .await;
+            }
+            Some(Err(e)) => return reject(&mut write, ErrorCode::BadRequest, e).await,
+            None => return Ok(()),
+        };
+        drop(handshake);
+        let role = match &grant {
+            Grant::Owner => Role::Owner,
+            Grant::Workspace(w) => Role::Workspace {
+                workspace: w.id.clone(),
+            },
+        };
+        send(&mut write, &ServerMessage::Welcome { role }).await?;
+
+        while let Some(msg) = read_message(&mut reader, MAX_LINE).await? {
+            let (id, op) = match msg {
+                Ok(ClientMessage::Request { id, op }) => (id, op),
+                Ok(ClientMessage::Hello { .. }) => {
+                    return reject(&mut write, ErrorCode::BadRequest, "already authenticated")
+                        .await;
+                }
+                Err(e) => return reject(&mut write, ErrorCode::BadRequest, e).await,
+            };
+            let result = match self.run(&grant, op).await {
+                Ok(reply) => Outcome::Ok(reply),
+                Err(body) => Outcome::Err(body),
+            };
+            send(&mut write, &ServerMessage::Response { id, result }).await?;
+        }
+        Ok(())
+    }
+
+    async fn run(&self, grant: &Grant<E::Context>, op: Op) -> Result<Reply, ErrorBody> {
+        let (ws, op) = match (grant, op) {
+            (Grant::Owner, Op::CreateWorkspace) => return self.create_workspace().await,
+            (Grant::Owner, _) => return Err(forbidden("an owner token cannot use pages")),
+            (Grant::Workspace(_), Op::CreateWorkspace) => {
+                return Err(forbidden("a workspace token cannot create workspaces"));
+            }
+            (Grant::Workspace(w), op) => (&w.context, op),
+        };
+        if let Some(needed) = capability(&op)
+            && !self.engine.capabilities().contains(&needed)
+        {
+            return Err(error(EngineError::Unsupported(needed)));
+        }
+        match op {
+            Op::CreateWorkspace => unreachable!("handled above"),
+            Op::OpenTab { url } => {
+                let tab = ws.open_tab(url.as_deref()).await.map_err(error)?;
+                Ok(Reply::Tab { tab: tab.0 })
+            }
+            Op::TabInfo { tab } => {
+                let info = ws.tab_info(&TabId(tab)).await.map_err(error)?;
+                Ok(Reply::TabInfo {
+                    title: self.untrusted(&info.url, info.title),
+                    url: info.url,
+                })
+            }
+            Op::Navigate { tab, url } => {
+                ws.navigate(&TabId(tab), &url).await.map_err(error)?;
+                Ok(Reply::Done)
+            }
+            Op::Snapshot { tab } => {
+                let snap = ws.snapshot(&TabId(tab)).await.map_err(error)?;
+                Ok(Reply::Snapshot(Snapshot {
+                    content: self.untrusted(&snap.url, snap.text),
+                    url: snap.url,
+                }))
+            }
+            Op::Click { tab, r#ref } => {
+                ws.click(&TabId(tab), &r#ref).await.map_err(error)?;
+                Ok(Reply::Done)
+            }
+            Op::Type { tab, r#ref, text } => {
+                ws.type_text(&TabId(tab), &r#ref, &text)
+                    .await
+                    .map_err(error)?;
+                Ok(Reply::Done)
+            }
+            Op::Screenshot { tab } => {
+                let png = ws.screenshot(&TabId(tab)).await.map_err(error)?;
+                Ok(Reply::Screenshot {
+                    png_base64: base64::engine::general_purpose::STANDARD.encode(png),
+                })
+            }
+        }
+    }
+
+    fn untrusted(&self, url: &str, text: String) -> Untrusted {
+        Untrusted {
+            origin: origin(url),
+            nonce: self.nonce.clone(),
+            text,
+        }
+    }
+
+    async fn create_workspace(&self) -> Result<Reply, ErrorBody> {
+        let context = self.engine.create_context().await.map_err(error)?;
+        let n = self
+            .next_workspace
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = format!("w{n}");
+        let token = random_hex();
+        self.grants.write().await.insert(
+            digest(&token),
+            Grant::Workspace(Arc::new(WorkspaceEntry {
+                id: id.clone(),
+                context,
+            })),
+        );
+        Ok(Reply::Workspace {
+            workspace: id,
+            token,
+        })
+    }
+}
+
+/// `None` at end of stream; `Some(Err)` for a line that is not a message.
+async fn read_message(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    max: u64,
+) -> std::io::Result<Option<Result<ClientMessage, String>>> {
+    let mut line = String::new();
+    let n = (&mut *reader).take(max).read_line(&mut line).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if !line.ends_with('\n') && n as u64 >= max {
+        return Ok(Some(Err(format!("message longer than {max} bytes"))));
+    }
+    Ok(Some(
+        serde_json::from_str(&line).map_err(|e| format!("malformed message: {e}")),
+    ))
+}
+
+async fn send(
+    write: &mut tokio::net::unix::OwnedWriteHalf,
+    msg: &ServerMessage,
+) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    write.write_all(&line).await
+}
+
+async fn reject(
+    write: &mut tokio::net::unix::OwnedWriteHalf,
+    code: ErrorCode,
+    message: impl Into<String>,
+) -> std::io::Result<()> {
+    let error = ErrorBody {
+        code,
+        message: message.into(),
+    };
+    send(write, &ServerMessage::Rejected { error }).await?;
+    write.shutdown().await
+}
+
+fn forbidden(message: &str) -> ErrorBody {
+    ErrorBody {
+        code: ErrorCode::Forbidden,
+        message: message.into(),
+    }
+}
+
+fn error(e: EngineError) -> ErrorBody {
+    let code = match &e {
+        EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
+        EngineError::StaleRef(_) => ErrorCode::StaleRef,
+        EngineError::UnknownRef(_) => ErrorCode::UnknownRef,
+        EngineError::NotInteractable(..) => ErrorCode::NotInteractable,
+        EngineError::NavigationFailed(_) => ErrorCode::NavigationFailed,
+        EngineError::Timeout(_) => ErrorCode::Timeout,
+        EngineError::Unsupported(_) => ErrorCode::Unsupported,
+        EngineError::Engine(_) => ErrorCode::Engine,
+    };
+    ErrorBody {
+        code,
+        message: e.to_string(),
+    }
+}
+
+/// The engine capability an operation needs, if any.
+fn capability(op: &Op) -> Option<Capability> {
+    Some(match op {
+        Op::CreateWorkspace => return None,
+        Op::OpenTab { .. } | Op::TabInfo { .. } => Capability::Open,
+        Op::Navigate { .. } => Capability::Navigate,
+        Op::Snapshot { .. } => Capability::Snapshot,
+        Op::Click { .. } | Op::Type { .. } => Capability::Input,
+        Op::Screenshot { .. } => Capability::Screenshot,
+    })
+}
+
+/// `scheme://host[:port]` of a URL, or the URL itself when it has no host
+/// (`about:blank`, `data:`).
+fn origin(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+            format!("{scheme}://{host}")
+        }
+        None => url.split([',', '?', '#']).next().unwrap_or(url).to_owned(),
+    }
+}
+
+fn random_hex() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("system randomness");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn digest(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::origin;
+
+    #[test]
+    fn origin_keeps_scheme_host_and_port_only() {
+        assert_eq!(
+            origin("http://127.0.0.1:4321/a?b#c"),
+            "http://127.0.0.1:4321"
+        );
+        assert_eq!(origin("about:blank"), "about:blank");
+    }
+}

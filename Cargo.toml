@@ -1,0 +1,36 @@
+# clast browser (ADR 0034): its own Rust workspace. Nothing here imports clast
+# code, so the folder can move to its own repository with its history.
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "UNLICENSED"
+publish = false
+
+# Exact pins (#608: pin versions); bump deliberately with Cargo.lock.
+[workspace.dependencies]
+clast-browser-protocol = { path = "crates/protocol" }
+clast-browser-engine = { path = "crates/engine" }
+clast-browser-engine-chromium = { path = "crates/engine-chromium" }
+clast-browser-sdk = { path = "crates/sdk" }
+base64 = "=0.23.1"
+getrandom = "=0.4.3"
+libc = "=0.2.191"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sha2 = "=0.11.1"
+tempfile = "=3.27.0"
+thiserror = "=2.0.21"
+tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time", "process", "signal", "fs"] }
+ureq = "=3.5.2"
+zip = { version = "=9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,228 @@
+//! #618 acceptance: SDK → socket → service → engine with the in-memory fake
+//! engine, so the protocol, tokens and workspaces are tested without a
+//! browser.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
+use clast_browser_sdk::{Client, ErrorCode, Role};
+use clast_browser_service::Service;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+struct Running {
+    socket: PathBuf,
+    owner: String,
+    _dir: tempfile::TempDir,
+}
+
+async fn start() -> Running {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (service, owner): (Arc<Service<FakeEngine>>, String) = Service::new(FakeEngine);
+    tokio::spawn(service.serve(listener));
+    Running {
+        socket,
+        owner,
+        _dir: dir,
+    }
+}
+
+impl Running {
+    async fn workspace(&self) -> Client {
+        let grant = Client::connect(&self.socket, &self.owner)
+            .await
+            .unwrap()
+            .create_workspace()
+            .await
+            .unwrap();
+        Client::connect(&self.socket, &grant.token).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_valid_token_opens_a_tab_and_reads_its_snapshot() {
+    let service = start().await;
+    let mut ws = service.workspace().await;
+
+    let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    assert_eq!(snap.url, "http://fixture.test/a");
+    assert_eq!(snap.content.text, FAKE_SNAPSHOT);
+    assert_eq!(snap.content.origin, "http://fixture.test");
+    assert_eq!(ws.tab_info(&tab).await.unwrap().title.text, FAKE_TITLE);
+}
+
+#[tokio::test]
+async fn connections_without_a_valid_token_are_rejected() {
+    let service = start().await;
+
+    let err = Client::connect(&service.socket, "not-a-token")
+        .await
+        .err()
+        .expect("wrong token connects");
+    assert_eq!(err.code(), Some(ErrorCode::Unauthorized), "{err}");
+
+    let err = Client::connect(&service.socket, "").await.err().unwrap();
+    assert_eq!(err.code(), Some(ErrorCode::Unauthorized), "{err}");
+
+    // A request without hello is refused and the connection closed.
+    let mut raw = tokio::net::UnixStream::connect(&service.socket)
+        .await
+        .unwrap();
+    raw.write_all(b"{\"type\":\"request\",\"id\":1,\"op\":{\"op\":\"create_workspace\"}}\n")
+        .await
+        .unwrap();
+    let mut reply = String::new();
+    raw.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.contains(r#""code":"unauthorized""#), "{reply}");
+}
+
+#[tokio::test]
+async fn tokens_are_scoped_to_their_role() {
+    let service = start().await;
+    let mut owner = Client::connect(&service.socket, &service.owner)
+        .await
+        .unwrap();
+    assert_eq!(owner.role(), &Role::Owner);
+    let err = owner.open_tab(None).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Forbidden), "{err}");
+
+    let mut ws = service.workspace().await;
+    let err = ws.create_workspace().await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Forbidden), "{err}");
+}
+
+#[tokio::test]
+async fn two_clients_get_separate_workspaces() {
+    let service = start().await;
+    let mut first = service.workspace().await;
+    let mut second = service.workspace().await;
+    assert!(matches!(first.role(), Role::Workspace { .. }));
+    assert_ne!(first.role(), second.role());
+
+    let tab = first.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    // The same tab id means nothing in the other workspace.
+    let err = second.snapshot(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+
+    // The first client still reaches its own tab.
+    first.snapshot(&tab).await.unwrap();
+}
+
+#[tokio::test]
+async fn operations_the_engine_lacks_are_unsupported() {
+    let service = start().await;
+    let mut ws = service.workspace().await;
+    let tab = ws.open_tab(None).await.unwrap();
+    let err = ws.click(&tab, "e1").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+}
+
+// Unauthenticated peers are bounded (review finding on 8a04322).
+
+#[tokio::test]
+async fn a_silent_peer_is_closed_after_the_handshake_deadline() {
+    let service = start().await;
+    let mut raw = tokio::net::UnixStream::connect(&service.socket)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let mut reply = String::new();
+    raw.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.contains(r#""code":"unauthorized""#), "{reply}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn an_oversized_hello_is_refused_without_buffering_it() {
+    let service = start().await;
+    let mut raw = tokio::net::UnixStream::connect(&service.socket)
+        .await
+        .unwrap();
+    // Exactly the 8 KiB cap without a newline: the service reads it all, so
+    // closing leaves nothing unread (Linux resets a Unix socket that does).
+    raw.write_all(&vec![b'x'; 8 << 10]).await.unwrap();
+    let mut reply = String::new();
+    let _ = raw.read_to_string(&mut reply).await;
+    assert!(reply.contains(r#""code":"bad_request""#), "{reply}");
+}
+
+#[tokio::test]
+async fn peers_beyond_the_handshake_limit_are_dropped() {
+    let service = start().await;
+    let mut idle = Vec::new();
+    for _ in 0..64 {
+        idle.push(
+            tokio::net::UnixStream::connect(&service.socket)
+                .await
+                .unwrap(),
+        );
+    }
+    // Give the accept loop time to admit all 64.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let mut extra = tokio::net::UnixStream::connect(&service.socket)
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let n = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        extra.read_to_end(&mut buf),
+    )
+    .await
+    .expect("closed at once, not after the deadline")
+    .unwrap_or(0);
+    assert_eq!(n, 0, "the 65th peer gets nothing");
+
+    // Once the idle peers go, valid clients get in again.
+    drop(idle);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    service.workspace().await;
+}
+
+#[tokio::test]
+async fn a_busy_workspace_does_not_hold_up_another() {
+    let service = start().await;
+    let mut busy = service.workspace().await;
+    let mut other = service.workspace().await;
+
+    let tab = busy.open_tab(None).await.unwrap();
+    // Never finishes: workspace A stays inside an operation.
+    let stuck = tokio::spawn(async move { busy.navigate(&tab, FAKE_BLOCKING_URL).await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // Workspace B is not behind A: no global operation lock.
+    let progress = async {
+        let tab = other.open_tab(Some("http://fixture.test/b")).await.unwrap();
+        other.snapshot(&tab).await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), progress)
+        .await
+        .expect("workspace B waited for workspace A");
+    assert!(!stuck.is_finished());
+    stuck.abort();
+}
+
+#[tokio::test]
+async fn a_cancelled_request_retires_the_connection() {
+    let service = start().await;
+    let mut ws = service.workspace().await;
+    let tab = ws.open_tab(None).await.unwrap();
+
+    // The caller gives up on a request whose reply never comes.
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        ws.navigate(&tab, FAKE_BLOCKING_URL),
+    )
+    .await;
+    assert!(cancelled.is_err());
+
+    // The connection refuses to pair a later reply with the wrong request.
+    // Without that, this call would read the cancelled reply, or wait for it.
+    let err = tokio::time::timeout(std::time::Duration::from_secs(2), ws.snapshot(&tab))
+        .await
+        .expect("the client waited on the cancelled request's reply")
+        .unwrap_err();
+    assert!(err.to_string().contains("connect again"), "{err}");
+}

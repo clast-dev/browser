@@ -1,0 +1,216 @@
+//! Renders Chromium's accessibility tree (`Accessibility.getFullAXTree`) as
+//! compact indented lines, `- role "name" [ref=eN]`. Only elements an agent can
+//! act on get a ref. Single frame for now: iframe contents are not walked.
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+/// Roles that get a ref: the ones a click or typed text is meant for.
+const INTERACTIVE: &[&str] = &[
+    "button",
+    "link",
+    "textbox",
+    "searchbox",
+    "checkbox",
+    "radio",
+    "combobox",
+    "listbox",
+    "option",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "tab",
+    "switch",
+    "slider",
+    "spinbutton",
+    "treeitem",
+];
+
+/// Roles with no meaning of their own: their children are lifted one level.
+const TRANSPARENT: &[&str] = &[
+    "none",
+    "generic",
+    "presentation",
+    "InlineTextBox",
+    "LineBreak",
+];
+
+struct Node<'a> {
+    role: &'a str,
+    name: &'a str,
+    value: Option<String>,
+    ignored: bool,
+    backend: Option<i64>,
+    children: Vec<&'a str>,
+    props: Vec<(&'a str, &'a Value)>,
+}
+
+/// Renders `nodes` (the `nodes` array of `getFullAXTree`), calling `assign`
+/// with the backend DOM node id of every actionable element to get its ref.
+pub fn render(nodes: &[Value], mut assign: impl FnMut(i64) -> String) -> String {
+    let mut by_id: HashMap<&str, Node> = HashMap::new();
+    let mut root = None;
+    for n in nodes {
+        let Some(id) = n.get("nodeId").and_then(Value::as_str) else {
+            continue;
+        };
+        root.get_or_insert(id);
+        by_id.insert(
+            id,
+            Node {
+                role: str_at(n, &["role", "value"]),
+                name: str_at(n, &["name", "value"]),
+                value: n.pointer("/value/value").and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(x) => Some(x.to_string()),
+                    _ => None,
+                }),
+                ignored: n.get("ignored").and_then(Value::as_bool).unwrap_or(false),
+                backend: n.get("backendDOMNodeId").and_then(Value::as_i64),
+                children: n
+                    .get("childIds")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default(),
+                props: n
+                    .get("properties")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|p| {
+                                Some((p.get("name")?.as_str()?, p.pointer("/value/value")?))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
+        );
+    }
+    let mut out = String::new();
+    if let Some(root) = root {
+        walk(&by_id, root, 0, "", &mut assign, &mut out);
+    }
+    out
+}
+
+fn walk(
+    nodes: &HashMap<&str, Node>,
+    id: &str,
+    depth: usize,
+    parent_name: &str,
+    assign: &mut impl FnMut(i64) -> String,
+    out: &mut String,
+) {
+    let Some(node) = nodes.get(id) else { return };
+    let lifted = node.ignored || TRANSPARENT.contains(&node.role);
+    if lifted {
+        for c in &node.children {
+            walk(nodes, c, depth, parent_name, assign, out);
+        }
+        return;
+    }
+    if node.role == "StaticText" {
+        // A label's own text repeats its parent's name; say it once.
+        if !node.name.trim().is_empty() && node.name != parent_name {
+            line(out, depth, "text", node.name, "");
+        }
+        return;
+    }
+
+    let role = if node.role == "RootWebArea" {
+        "document"
+    } else {
+        node.role
+    };
+    let mut attrs = String::new();
+    for (k, v) in &node.props {
+        match (*k, v) {
+            ("level", Value::Number(n)) => attrs.push_str(&format!(" [level={n}]")),
+            ("checked", Value::String(s)) if s == "true" => attrs.push_str(" [checked]"),
+            ("checked", Value::Bool(true)) => attrs.push_str(" [checked]"),
+            ("disabled", Value::Bool(true)) => attrs.push_str(" [disabled]"),
+            ("expanded", Value::Bool(b)) => attrs.push_str(&format!(" [expanded={b}]")),
+            _ => {}
+        }
+    }
+    if INTERACTIVE.contains(&role)
+        && let Some(backend) = node.backend
+    {
+        attrs.push_str(&format!(" [ref={}]", assign(backend)));
+    }
+    if let Some(v) = node.value.as_deref().filter(|v| !v.is_empty()) {
+        attrs.push_str(&format!(": {}", quote(v)));
+    }
+    line(out, depth, role, node.name, &attrs);
+    for c in &node.children {
+        walk(nodes, c, depth + 1, node.name, assign, out);
+    }
+}
+
+fn line(out: &mut String, depth: usize, role: &str, name: &str, attrs: &str) {
+    for _ in 0..depth {
+        out.push_str("  ");
+    }
+    out.push_str("- ");
+    out.push_str(role);
+    if !name.is_empty() {
+        out.push(' ');
+        out.push_str(&quote(name));
+    }
+    out.push_str(attrs);
+    out.push('\n');
+}
+
+/// JSON string quoting: page text cannot break out of its line or quotes.
+fn quote(s: &str) -> String {
+    serde_json::to_string(s).expect("strings serialize")
+}
+
+fn str_at<'a>(v: &'a Value, path: &[&str]) -> &'a str {
+    path.iter()
+        .try_fold(v, |v, k| v.get(k))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn renders_roles_names_and_refs_for_actionable_elements() {
+        let nodes = vec![
+            json!({"nodeId":"1","role":{"value":"RootWebArea"},"name":{"value":"Fixture"},"childIds":["2"],"backendDOMNodeId":1}),
+            json!({"nodeId":"2","role":{"value":"generic"},"ignored":false,"childIds":["3","4","6"]}),
+            json!({"nodeId":"3","role":{"value":"heading"},"name":{"value":"Count: 0"},"properties":[{"name":"level","value":{"type":"integer","value":1}}],"childIds":["5"],"backendDOMNodeId":3}),
+            json!({"nodeId":"5","role":{"value":"StaticText"},"name":{"value":"Count: 0"}}),
+            json!({"nodeId":"4","role":{"value":"button"},"name":{"value":"Add \"one\"\n"},"backendDOMNodeId":4}),
+            json!({"nodeId":"6","role":{"value":"textbox"},"name":{"value":"Name"},"value":{"type":"string","value":"x"},"backendDOMNodeId":6}),
+        ];
+        let mut seen = vec![];
+        let text = render(&nodes, |b| {
+            seen.push(b);
+            format!("e{b}")
+        });
+        assert_eq!(
+            text,
+            "- document \"Fixture\"\n  - heading \"Count: 0\" [level=1]\n  - button \"Add \\\"one\\\"\\n\" [ref=e4]\n  - textbox \"Name\" [ref=e6]: \"x\"\n"
+        );
+        assert_eq!(seen, vec![4, 6]);
+    }
+
+    #[test]
+    fn ignored_nodes_lift_their_children() {
+        let nodes = vec![
+            json!({"nodeId":"1","role":{"value":"RootWebArea"},"name":{"value":""},"childIds":["2"]}),
+            json!({"nodeId":"2","role":{"value":"div"},"ignored":true,"childIds":["3"]}),
+            json!({"nodeId":"3","role":{"value":"link"},"name":{"value":"Next"},"backendDOMNodeId":9}),
+        ];
+        assert_eq!(
+            render(&nodes, |_| "e1".into()),
+            "- document\n  - link \"Next\" [ref=e1]\n"
+        );
+    }
+}

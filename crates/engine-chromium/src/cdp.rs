@@ -1,0 +1,372 @@
+//! A minimal CDP client over `--remote-debugging-pipe`: Chromium reads
+//! NUL-terminated JSON commands on fd 3 and writes replies and events on fd 4.
+//! The service holds the only connection; no debugging port is opened.
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+#[derive(Debug, Clone)]
+pub struct Event {
+    pub session: Option<String>,
+    pub method: String,
+    pub params: Value,
+}
+
+/// A CDP error reply, the browser having gone away, or no reply in time.
+#[derive(Debug, Clone)]
+pub struct CdpError {
+    pub message: String,
+    pub timed_out: bool,
+}
+
+impl CdpError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            timed_out: false,
+        }
+    }
+}
+
+type Reply = Result<Value, CdpError>;
+
+/// Runs on a reply that arrives after its caller gave up, so a resource the
+/// browser created anyway (a target) can still be released.
+pub type Late = Box<dyn FnOnce(Value) + Send>;
+
+enum Waiter {
+    Caller(oneshot::Sender<Reply>),
+    Abandoned(Late),
+}
+
+/// In-flight calls by id; `None` once the browser is gone, so a late call
+/// fails at once instead of waiting for a reply that never comes. The reader
+/// delivers a reply while holding this lock, so a caller that times out can
+/// tell "no reply yet" from "reply already delivered".
+type Pending = Arc<Mutex<Option<HashMap<u64, Waiter>>>>;
+
+pub struct Cdp {
+    next_id: AtomicU64,
+    /// Longest wait for one reply. A page stuck in script never answers
+    /// session calls; without a deadline its client would wait forever.
+    timeout: Duration,
+    pending: Pending,
+    out: mpsc::UnboundedSender<Vec<u8>>,
+    events: broadcast::Sender<Event>,
+}
+
+impl Cdp {
+    pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Reply {
+        self.call_inner(session, method, params, None).await
+    }
+
+    /// Like [`Cdp::call`], for a command that creates something: when the
+    /// reply comes after the deadline, `on_late` gets it instead of nobody.
+    pub async fn call_creating(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        on_late: Late,
+    ) -> Reply {
+        self.call_inner(session, method, params, Some(on_late))
+            .await
+    }
+
+    async fn call_inner(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        on_late: Option<Late>,
+    ) -> Reply {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut msg = json!({ "id": id, "method": method, "params": params });
+        if let Some(s) = session {
+            msg["sessionId"] = json!(s);
+        }
+        let mut bytes = serde_json::to_vec(&msg).expect("serializable");
+        bytes.push(0);
+        let (tx, mut rx) = oneshot::channel();
+        match lock(&self.pending).as_mut() {
+            Some(pending) => pending.insert(id, Waiter::Caller(tx)),
+            None => return Err(CdpError::new("browser exited")),
+        };
+        if self.out.send(bytes).is_err() {
+            if let Some(pending) = lock(&self.pending).as_mut() {
+                pending.remove(&id);
+            }
+            return Err(CdpError::new("browser pipe closed"));
+        }
+        if let Ok(reply) = tokio::time::timeout(self.timeout, &mut rx).await {
+            return reply.unwrap_or_else(|_| Err(CdpError::new("browser pipe closed")));
+        }
+        let mut guard = lock(&self.pending);
+        match guard.as_mut().and_then(|p| p.remove(&id)) {
+            // Still unanswered: hand a late reply to `on_late`, or drop it.
+            Some(_) => {
+                if let (Some(pending), Some(on_late)) = (guard.as_mut(), on_late) {
+                    pending.insert(id, Waiter::Abandoned(on_late));
+                }
+                Err(CdpError {
+                    message: format!("{method}: no reply within {:?}", self.timeout),
+                    timed_out: true,
+                })
+            }
+            // Answered just as the deadline passed: the reply is in `rx`.
+            None => rx
+                .try_recv()
+                .unwrap_or_else(|_| Err(CdpError::new("browser exited"))),
+        }
+    }
+
+    /// Sends a command whose reply nobody waits for (cleanup from a late
+    /// handler, which cannot await).
+    pub fn send_and_forget(&self, method: &str, params: Value) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut bytes =
+            serde_json::to_vec(&json!({ "id": id, "method": method, "params": params }))
+                .expect("serializable");
+        bytes.push(0);
+        let _ = self.out.send(bytes);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+}
+
+/// The browser process and the one CDP connection to it. Dropping it kills
+/// the process.
+pub struct Browser {
+    child: Child,
+    pub cdp: Arc<Cdp>,
+    _profile: tempfile::TempDir,
+}
+
+impl Browser {
+    pub fn launch(executable: &Path, opts: &crate::LaunchOptions) -> io::Result<Self> {
+        let profile = tempfile::Builder::new()
+            .prefix("clast-browser-profile-")
+            .tempdir()?;
+        let (to_chrome_r, to_chrome_w) = io::pipe()?;
+        let (from_chrome_r, from_chrome_w) = io::pipe()?;
+
+        let mut cmd = Command::new(executable);
+        cmd.arg("--remote-debugging-pipe")
+            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-sync",
+                "--disable-dev-shm-usage",
+                "--mute-audio",
+                "--hide-scrollbars",
+            ]);
+        if opts.no_sandbox {
+            cmd.arg("--no-sandbox");
+        }
+        if let Some((w, h)) = opts.window_size {
+            cmd.arg(format!("--window-size={w},{h}"));
+        }
+        cmd.arg("about:blank")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let (r, w) = (to_chrome_r.as_raw_fd(), from_chrome_w.as_raw_fd());
+        // SAFETY: only async-signal-safe calls (fcntl, dup2) between fork and
+        // exec. Duplicating above 10 first keeps dup2 correct even when a
+        // source fd is already 3 or 4; dup2 clears close-on-exec on 3 and 4.
+        unsafe {
+            cmd.pre_exec(move || {
+                let r2 = libc::fcntl(r, libc::F_DUPFD_CLOEXEC, 10);
+                let w2 = libc::fcntl(w, libc::F_DUPFD_CLOEXEC, 10);
+                if r2 < 0 || w2 < 0 || libc::dup2(r2, 3) < 0 || libc::dup2(w2, 4) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn()?;
+        drop(to_chrome_r);
+        drop(from_chrome_w);
+
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let (events, _) = broadcast::channel(1024);
+        let (out, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+        let mut writer = to_chrome_w;
+        std::thread::Builder::new()
+            .name("cdp-writer".into())
+            .spawn(move || {
+                while let Some(bytes) = out_rx.blocking_recv() {
+                    if writer.write_all(&bytes).is_err() {
+                        break;
+                    }
+                }
+            })?;
+
+        let reader_pending = pending.clone();
+        let reader_events = events.clone();
+        std::thread::Builder::new()
+            .name("cdp-reader".into())
+            .spawn(move || {
+                read_loop(BufReader::new(from_chrome_r), reader_pending, reader_events)
+            })?;
+
+        Ok(Self {
+            child,
+            cdp: Arc::new(Cdp {
+                next_id: AtomicU64::new(1),
+                timeout: opts.call_timeout,
+                pending,
+                out,
+                events,
+            }),
+            _profile: profile,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read_loop(mut reader: impl BufRead, pending: Pending, events: broadcast::Sender<Event>) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(0, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let Ok(mut msg) = serde_json::from_slice::<Value>(&buf) else {
+            continue;
+        };
+        if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+            let result = match msg.get_mut("error") {
+                Some(err) => Err(CdpError::new(
+                    err.get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown CDP error")
+                        .to_owned(),
+                )),
+                None => Ok(msg
+                    .get_mut("result")
+                    .map(Value::take)
+                    .unwrap_or(Value::Null)),
+            };
+            // Deliver under the lock (see `Pending`); run a late handler
+            // outside it, since it may send another command.
+            let late = {
+                let mut guard = lock(&pending);
+                match guard.as_mut().and_then(|p| p.remove(&id)) {
+                    Some(Waiter::Caller(tx)) => {
+                        let _ = tx.send(result);
+                        None
+                    }
+                    Some(Waiter::Abandoned(on_late)) => result.ok().map(|v| (on_late, v)),
+                    None => None,
+                }
+            };
+            if let Some((on_late, value)) = late {
+                on_late(value);
+            }
+        } else if let Some(method) = msg.get("method").and_then(Value::as_str) {
+            let _ = events.send(Event {
+                session: msg
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                method: method.to_owned(),
+                params: msg
+                    .get_mut("params")
+                    .map(Value::take)
+                    .unwrap_or(Value::Null),
+            });
+        }
+    }
+    // Browser gone: fail every in-flight call instead of hanging it.
+    let gone = lock(&pending).take().unwrap_or_default();
+    for (_, waiter) in gone {
+        if let Waiter::Caller(tx) = waiter {
+            let _ = tx.send(Err(CdpError::new("browser exited")));
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detached_cdp(timeout: Duration) -> (Cdp, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (out, sent) = mpsc::unbounded_channel();
+        let cdp = Cdp {
+            next_id: AtomicU64::new(1),
+            timeout,
+            pending: Arc::new(Mutex::new(Some(HashMap::new()))),
+            out,
+            events: broadcast::channel(8).0,
+        };
+        (cdp, sent)
+    }
+
+    #[tokio::test]
+    async fn a_reply_after_the_deadline_reaches_the_late_handler() {
+        let (cdp, _sent) = detached_cdp(Duration::from_millis(20));
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let err = cdp
+            .call_creating(
+                None,
+                "Target.createTarget",
+                json!({}),
+                Box::new(move |v| got_tx.send(v).unwrap()),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.timed_out);
+
+        // The browser answers late: id 1 with a target id.
+        let late = b"{\"id\":1,\"result\":{\"targetId\":\"T1\"}}\0".to_vec();
+        read_loop(
+            std::io::Cursor::new(late),
+            cdp.pending.clone(),
+            cdp.events.clone(),
+        );
+        assert_eq!(got_rx.try_recv().unwrap()["targetId"], "T1");
+    }
+
+    #[tokio::test]
+    async fn a_plain_call_drops_a_late_reply() {
+        let (cdp, _sent) = detached_cdp(Duration::from_millis(20));
+        assert!(cdp.call(None, "X", json!({})).await.unwrap_err().timed_out);
+        assert!(lock(&cdp.pending).as_ref().unwrap().is_empty());
+    }
+}

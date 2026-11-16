@@ -1,0 +1,31 @@
+[package]
+name = "clast-browser-service"
+description = "The shared clast browser service: one browser, many token-scoped workspaces."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "clast-browserd"
+path = "src/main.rs"
+
+[dependencies]
+clast-browser-engine.workspace = true
+clast-browser-engine-chromium.workspace = true
+clast-browser-protocol.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+clast-browser-engine = { workspace = true, features = ["fake"] }
+clast-browser-sdk.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

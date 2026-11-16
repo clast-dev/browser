@@ -1,0 +1,13 @@
+<!doctype html>
+<title>Delegate</title>
+<!-- The common upload-button pattern: a visible button forwards to a hidden input. -->
+<input id="picker" type="checkbox" hidden />
+<button id="upload">Upload</button>
+<p id="log">nothing clicked</p>
+<script>
+	const picker = document.getElementById('picker');
+	picker.addEventListener('click', () => {
+		document.getElementById('log').textContent = 'delegated';
+	});
+	document.getElementById('upload').addEventListener('click', () => picker.click());
+</script>

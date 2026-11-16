@@ -1,0 +1,25 @@
+<!doctype html>
+<title>Guard</title>
+<div id="box">
+	<button id="orig" onclick="log.textContent = 'original clicked'">Original</button>
+</div>
+<p id="log">nothing clicked</p>
+<script>
+	// Page script trying to fool the hit check into passing a moving target.
+	const mode = new URLSearchParams(location.search).get('mode');
+	const swap = () => {
+		const next = document.createElement('button');
+		next.textContent = 'Replacement';
+		const hit = () => (log.textContent = 'replacement clicked');
+		next.onmousedown = next.onmouseup = next.onclick = hit;
+		box.replaceChildren(next);
+	};
+	if (mode === 'wrap') {
+		// Answer a hit test truthfully, then swap right after it.
+		const real = Document.prototype.elementFromPoint;
+		Document.prototype.elementFromPoint = function (...args) {
+			queueMicrotask(swap);
+			return real.apply(this, args);
+		};
+	}
+</script>

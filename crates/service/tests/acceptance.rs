@@ -1,0 +1,740 @@
+//! Acceptance for #619 and #610: the public SDK against a running
+//! `clast-browserd` with real Chromium and the pages in `browser/fixtures/`,
+//! served from the test. Assertions are what a client observes, plus the
+//! process and port checks the tickets ask for.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use clast_browser_sdk::{Client, ErrorCode, Role};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// A running service in its own temporary state directory.
+struct Service {
+    child: Child,
+    socket: PathBuf,
+    state: tempfile::TempDir,
+}
+
+impl Service {
+    async fn start() -> Self {
+        Self::start_with(&[]).await
+    }
+
+    async fn start_with(env: &[(&str, &str)]) -> Self {
+        Self::launch(|cmd| {
+            cmd.envs(env.iter().copied());
+        })
+        .await
+    }
+
+    async fn launch(configure: impl FnOnce(&mut Command)) -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let socket = state.path().join("browser.sock");
+        let mut cmd = daemon(&socket, &state.path().join("state"));
+        configure(&mut cmd);
+        // Reaped if the wait below fails; handed to `Self` once listening.
+        let mut reap = Reap(vec![cmd.spawn().unwrap()]);
+        // The first run downloads the pinned Chromium.
+        let deadline = Instant::now() + Duration::from_secs(600);
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            if let Some(status) = reap.0[0].try_wait().unwrap() {
+                panic!("clast-browserd exited before listening: {status}");
+            }
+            assert!(Instant::now() < deadline, "clast-browserd did not start");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let child = reap.0.pop().unwrap();
+        Self {
+            child,
+            socket,
+            state,
+        }
+    }
+
+    fn owner_token(&self) -> String {
+        std::fs::read_to_string(self.state.path().join("state/owner-token")).unwrap()
+    }
+
+    async fn workspace(&self) -> Client {
+        let grant = Client::connect(&self.socket, &self.owner_token())
+            .await
+            .unwrap()
+            .create_workspace()
+            .await
+            .unwrap();
+        Client::connect(&self.socket, &grant.token).await.unwrap()
+    }
+
+    /// Browser processes the service started (Chromium's own helpers are
+    /// children of the browser, not of the service).
+    fn browsers(&self) -> Vec<u32> {
+        processes()
+            .into_iter()
+            .filter(|p| p.ppid == self.child.id() && p.comm.contains("chrome-headless"))
+            .map(|p| p.pid)
+            .collect()
+    }
+
+    /// The browser and every process below it.
+    fn browser_tree(&self) -> Vec<u32> {
+        let all = processes();
+        let mut tree = self.browsers();
+        let mut i = 0;
+        while i < tree.len() {
+            let parent = tree[i];
+            tree.extend(all.iter().filter(|p| p.ppid == parent).map(|p| p.pid));
+            i += 1;
+        }
+        tree
+    }
+}
+
+impl Drop for Service {
+    /// SIGTERM so the service stops Chromium and removes its profile; SIGKILL
+    /// only if it does not exit in time.
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .arg(self.child.id().to_string())
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn daemon(socket: &Path, state_dir: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_clast-browserd"));
+    cmd.arg("--socket")
+        .arg(socket)
+        .arg("--state-dir")
+        .arg(state_dir)
+        .stdout(Stdio::null());
+    cmd
+}
+
+struct Process {
+    pid: u32,
+    ppid: u32,
+    comm: String,
+}
+
+fn processes() -> Vec<Process> {
+    let ps = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,comm="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some(Process {
+                pid: f.next()?.parse().ok()?,
+                ppid: f.next()?.parse().ok()?,
+                comm: f.collect::<Vec<_>>().join(" "),
+            })
+        })
+        .collect()
+}
+
+/// TCP sockets in LISTEN state owned by any of `pids`.
+#[cfg(target_os = "linux")]
+fn listening_tcp(pids: &[u32]) -> Vec<String> {
+    let mut inodes = std::collections::HashSet::new();
+    for pid in pids {
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(link) = std::fs::read_link(fd.path())
+                && let Some(inode) = link
+                    .to_str()
+                    .and_then(|l| l.strip_prefix("socket:["))
+                    .and_then(|l| l.strip_suffix(']'))
+            {
+                inodes.insert(inode.to_owned());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let text = std::fs::read_to_string(table).unwrap_or_default();
+        for row in text.lines().skip(1) {
+            let f: Vec<_> = row.split_whitespace().collect();
+            // st 0A = LISTEN; field 9 is the socket inode.
+            if f.len() > 9 && f[3] == "0A" && inodes.contains(f[9]) {
+                found.push(format!("{table} {}", f[1]));
+            }
+        }
+    }
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn listening_tcp(pids: &[u32]) -> Vec<String> {
+    let list: Vec<_> = pids.iter().map(u32::to_string).collect();
+    let out = Command::new("lsof")
+        .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", &list.join(",")])
+        .output()
+        .expect("lsof runs");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn fixture_dir() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures"))
+}
+
+/// Serves `browser/fixtures/` on 127.0.0.1; returns the base URL.
+async fn fixtures() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let target = request.split_whitespace().nth(1).unwrap_or("/");
+                let name = target
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start_matches('/');
+                let page = (!name.is_empty() && !name.contains(['/', '\\']))
+                    .then(|| std::fs::read_to_string(fixture_dir().join(name)).ok())
+                    .flatten();
+                let (status, body) = match page {
+                    Some(body) => ("200 OK", body),
+                    None => ("404 Not Found", String::new()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    base
+}
+
+/// The ref on the snapshot line that contains `needle`.
+fn ref_of(snapshot: &str, needle: &str) -> String {
+    let line = snapshot
+        .lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line with {needle:?} in\n{snapshot}"));
+    let start = line.find("[ref=").expect("line has a ref") + 5;
+    line[start..].split(']').next().unwrap().to_owned()
+}
+
+// #619
+
+#[tokio::test]
+async fn opens_a_fixture_page_and_reads_its_url_and_title() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let url = format!("{base}/counter.html");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+
+    let info = ws.tab_info(&tab).await.unwrap();
+    assert_eq!(info.url, url);
+    assert_eq!(info.title.text, "Counter");
+    assert_eq!(info.title.origin, base, "the title is page text: untrusted");
+}
+
+#[tokio::test]
+async fn a_second_client_shares_the_one_browser() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    assert_eq!(service.browsers().len(), 1);
+
+    let mut first = service.workspace().await;
+    first
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let mut second = service.workspace().await;
+    let tab = second
+        .open_tab(Some(&format!("{base}/other.html")))
+        .await
+        .unwrap();
+    assert!(
+        second
+            .snapshot(&tab)
+            .await
+            .unwrap()
+            .content
+            .text
+            .contains("Elsewhere")
+    );
+
+    assert_ne!(first.role(), second.role(), "separate workspaces");
+    assert_eq!(service.browsers().len(), 1);
+}
+
+#[tokio::test]
+async fn no_tcp_debugging_port_is_open() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    ws.open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+
+    // The probe works: this test process does listen (the fixture server).
+    assert!(!listening_tcp(&[std::process::id()]).is_empty());
+
+    let tree = service.browser_tree();
+    assert!(tree.len() > 1, "browser with helper processes: {tree:?}");
+    let mut owned = tree.clone();
+    owned.push(service.child.id());
+    assert_eq!(listening_tcp(&owned), Vec::<String>::new());
+
+    let args = Command::new("ps")
+        .args(["-o", "args=", "-p", &tree[0].to_string()])
+        .output()
+        .unwrap();
+    let args = String::from_utf8_lossy(&args.stdout);
+    assert!(args.contains("--remote-debugging-pipe"), "{args}");
+    assert!(!args.contains("--remote-debugging-port"), "{args}");
+}
+
+#[tokio::test]
+async fn cookies_do_not_cross_workspaces() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut first = service.workspace().await;
+    let mut second = service.workspace().await;
+
+    let tab = first
+        .open_tab(Some(&format!("{base}/cookies.html?set=first")))
+        .await
+        .unwrap();
+    let jar = first.snapshot(&tab).await.unwrap().content.text;
+    assert!(jar.contains("cookies: [probe=first]"), "{jar}");
+
+    let tab = second
+        .open_tab(Some(&format!("{base}/cookies.html")))
+        .await
+        .unwrap();
+    let jar = second.snapshot(&tab).await.unwrap().content.text;
+    assert!(jar.contains("cookies: []"), "{jar}");
+
+    // Still there for the workspace that set it.
+    let tab = first
+        .open_tab(Some(&format!("{base}/cookies.html")))
+        .await
+        .unwrap();
+    let jar = first.snapshot(&tab).await.unwrap().content.text;
+    assert!(jar.contains("cookies: [probe=first]"), "{jar}");
+}
+
+// #610
+
+#[tokio::test]
+async fn click_by_ref_changes_the_page() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+
+    let before = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(before.contains(r#"heading "Count: 0""#), "{before}");
+    let button = ref_of(&before, r#"button "Add one""#);
+
+    ws.click(&tab, &button).await.unwrap();
+
+    let after = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(after.contains(r#"heading "Count: 1""#), "{after}");
+    assert_eq!(
+        ref_of(&after, r#"button "Add one""#),
+        button,
+        "same element, same document: same ref"
+    );
+}
+
+#[tokio::test]
+async fn typing_by_ref_changes_the_input_value() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/form.html")))
+        .await
+        .unwrap();
+    let input = ref_of(
+        &ws.snapshot(&tab).await.unwrap().content.text,
+        r#"textbox "Name""#,
+    );
+
+    ws.type_text(&tab, &input, "Ada").await.unwrap();
+
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        snap.contains(&format!(r#"textbox "Name" [ref={input}]: "Ada""#)),
+        "{snap}"
+    );
+    assert!(snap.contains("Hello Ada"), "input event fired: {snap}");
+}
+
+#[tokio::test]
+async fn stale_ref_after_navigation_is_a_typed_error() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let button = ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Add one");
+
+    // Same page again: a new document with an identical button in the same
+    // place. The old ref must not be matched to it by role or name.
+    ws.navigate(&tab, &format!("{base}/counter.html"))
+        .await
+        .unwrap();
+    let err = ws.click(&tab, &button).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        snap.contains(r#"heading "Count: 0""#),
+        "nothing clicked: {snap}"
+    );
+    assert_ne!(ref_of(&snap, "Add one"), button);
+
+    ws.navigate(&tab, &format!("{base}/other.html"))
+        .await
+        .unwrap();
+
+    let err = ws.click(&tab, &button).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    // The new page's button got a fresh ref, never the old one.
+    let other = ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Elsewhere");
+    assert_ne!(other, button);
+    let err = ws.click(&tab, "e999").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownRef), "{err}");
+}
+
+#[tokio::test]
+async fn screenshot_has_the_viewport_size() {
+    let base = fixtures().await;
+    // Chromium's default viewport and a configured one: a capture of any
+    // fixed size cannot match both.
+    for size in [None, Some((1000, 700))] {
+        let service = Service::launch(|cmd| {
+            if let Some((w, h)) = size {
+                cmd.arg("--window-size").arg(format!("{w}x{h}"));
+            }
+        })
+        .await;
+        let mut ws = service.workspace().await;
+        let tab = ws
+            .open_tab(Some(&format!("{base}/form.html")))
+            .await
+            .unwrap();
+        let snap = ws.snapshot(&tab).await.unwrap().content.text;
+        let viewport = snap
+            .split("viewport ")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap_or_else(|| panic!("no viewport line in {snap}"));
+        let (w, h) = viewport.split_once('x').unwrap();
+        let viewport: (u32, u32) = (w.parse().unwrap(), h.parse().unwrap());
+        if let Some(size) = size {
+            assert_eq!(viewport, size, "--window-size sets the viewport");
+        }
+
+        let png = ws.screenshot(&tab).await.unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "not a PNG");
+        // IHDR: width and height, big-endian, after the signature and the
+        // chunk header.
+        let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        assert_eq!((width, height), viewport);
+    }
+}
+
+#[tokio::test]
+async fn page_text_is_marked_untrusted() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+
+    let snap = ws.snapshot(&tab).await.unwrap();
+    assert_eq!(snap.content.origin, base);
+    assert!(snap.content.nonce.len() >= 16);
+    let marked = snap.content.marked();
+    assert!(marked.starts_with(&format!(
+        "<<<untrusted-page-content nonce={} origin={base}>>>\n",
+        snap.content.nonce
+    )));
+    assert!(marked.contains(r#"button "Add one""#));
+    assert!(marked.ends_with(&format!(
+        "\n<<<end-untrusted-page-content nonce={}>>>",
+        snap.content.nonce
+    )));
+}
+
+#[tokio::test]
+async fn real_browser_rejects_bad_tokens() {
+    let service = Service::start().await;
+    let err = Client::connect(&service.socket, "not-a-token")
+        .await
+        .err()
+        .expect("wrong token connects");
+    assert_eq!(err.code(), Some(ErrorCode::Unauthorized), "{err}");
+    let owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    assert_eq!(owner.role(), &Role::Owner);
+}
+
+// Review findings on 8a04322
+
+#[tokio::test]
+async fn a_click_never_lands_on_an_element_that_replaced_its_target() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/swap.html")))
+        .await
+        .unwrap();
+    let original = ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Original");
+
+    // Moving onto the button replaces it with another one under the pointer.
+    let err = ws.click(&tab, &original).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(snap.contains("nothing clicked"), "{snap}");
+}
+
+#[tokio::test]
+async fn page_script_cannot_fool_the_hit_check() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    // The page patches elementFromPoint to swap the button right after a
+    // hit test. The check runs in an isolated world, so the patch never
+    // runs and the original is clicked.
+    let tab = ws
+        .open_tab(Some(&format!("{base}/guard.html?mode=wrap")))
+        .await
+        .unwrap();
+    let original = ref_of(
+        &ws.snapshot(&tab).await.unwrap().content.text,
+        r#"button "Original""#,
+    );
+    ws.click(&tab, &original).await.unwrap();
+    let log = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(log.contains("original clicked"), "{log}");
+}
+
+#[tokio::test]
+async fn a_click_is_a_click_where_a_person_would_click() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    // A button that forwards to a hidden input works as it does for a person.
+    let tab = ws
+        .open_tab(Some(&format!("{base}/delegate.html")))
+        .await
+        .unwrap();
+    let upload = ref_of(
+        &ws.snapshot(&tab).await.unwrap().content.text,
+        r#"button "Upload""#,
+    );
+    ws.click(&tab, &upload).await.unwrap();
+    let log = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(log.contains("delegated"), "{log}");
+}
+
+#[tokio::test]
+async fn a_button_inside_a_closed_shadow_root_is_clickable() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/closed-shadow.html")))
+        .await
+        .unwrap();
+    let inside = ref_of(
+        &ws.snapshot(&tab).await.unwrap().content.text,
+        r#"button "Inside""#,
+    );
+    ws.click(&tab, &inside).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(snap.contains("inside clicked"), "{snap}");
+}
+
+#[tokio::test]
+async fn an_element_wider_than_the_viewport_is_clicked_where_visible() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/wide.html")))
+        .await
+        .unwrap();
+    let link = ref_of(
+        &ws.snapshot(&tab).await.unwrap().content.text,
+        r#"link "Wide link""#,
+    );
+    ws.click(&tab, &link).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(snap.contains("wide clicked"), "{snap}");
+}
+
+#[tokio::test]
+async fn a_page_that_redirects_itself_finishes_loading() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let started = Instant::now();
+    let tab = ws
+        .open_tab(Some(&format!("{base}/redirect.html")))
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        ws.tab_info(&tab).await.unwrap().url,
+        format!("{base}/other.html")
+    );
+}
+
+#[tokio::test]
+async fn a_page_stuck_in_script_times_out_instead_of_hanging() {
+    let service = Service::start_with(&[("CLAST_BROWSER_CDP_TIMEOUT_MS", "2000")]).await;
+    let base = fixtures().await;
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/hang.html")))
+        .await
+        .unwrap();
+    let hang = ref_of(
+        &ws.snapshot(&tab).await.unwrap().content.text,
+        r#"button "Hang""#,
+    );
+    // Starts an endless loop on the page's main thread 200 ms later.
+    ws.click(&tab, &hang).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Acting on the page needs that thread, so the next click cannot be
+    // answered. It must end as a typed timeout, not wait forever.
+    let started = Instant::now();
+    let err = ws.click(&tab, &hang).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Timeout), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(15));
+}
+
+#[tokio::test]
+async fn a_second_daemon_leaves_the_running_one_alone() {
+    let service = Service::start().await;
+    let token = service.owner_token();
+
+    // Reaped even if the assertion below fires (the regression it catches).
+    let mut second = Reap(vec![
+        daemon(&service.socket, &service.state.path().join("state"))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    ]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = second.0[0].try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "second daemon kept running");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(!status.success());
+
+    // Same socket, same owner token, still answering.
+    assert_eq!(service.owner_token(), token);
+    let owner = Client::connect(&service.socket, &token).await.unwrap();
+    assert_eq!(owner.role(), &Role::Owner);
+    assert_eq!(service.browsers().len(), 1);
+}
+
+#[tokio::test]
+async fn daemons_racing_for_one_socket_leave_exactly_one_running() {
+    // Different state directories, same socket path, started together.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("shared.sock");
+    // Both stopped at the end, or when an assertion below fails.
+    let mut daemons = Reap(Vec::new());
+    for d in ["a", "b"] {
+        // Pushed one by one: if the second spawn fails, the first is reaped.
+        daemons.0.push(
+            daemon(&socket, &dir.path().join(d))
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (loser_status, state) = loop {
+        if let Some(s) = daemons.0[0].try_wait().unwrap() {
+            break (s, ["b", "a"]);
+        }
+        if let Some(s) = daemons.0[1].try_wait().unwrap() {
+            break (s, ["a", "b"]);
+        }
+        assert!(Instant::now() < deadline, "both daemons kept running");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(!loser_status.success());
+
+    // The survivor owns the socket and answers its own owner token.
+    let mut token = None;
+    while Instant::now() < deadline {
+        if let Ok(t) = std::fs::read_to_string(dir.path().join(state[0]).join("owner-token"))
+            && Client::connect(&socket, &t).await.is_ok()
+        {
+            token = Some(t);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        token.is_some(),
+        "the surviving daemon does not answer on the socket"
+    );
+    assert!(
+        !dir.path().join(state[1]).join("owner-token").exists(),
+        "the losing daemon wrote an owner token"
+    );
+}
+
+/// Stops the given daemons when dropped (SIGTERM, then SIGKILL after 10 s),
+/// so a failing test leaves no daemon or browser behind. Owns the `Child`
+/// handles and signals only children not yet reaped, so a recycled pid is
+/// never hit.
+struct Reap(Vec<Child>);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                continue;
+            }
+            let _ = Command::new("kill").arg(child.id().to_string()).status();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}

@@ -1,0 +1,85 @@
+# clast browser
+
+A shared browser service for agents (ADR 0034,
+#608). One process per machine
+owns one pinned Chromium. Clients connect over a local socket with a token and
+each get a workspace (a browser context with its own tabs and cookies) in that
+browser. No client ever gets a raw CDP endpoint.
+
+This folder is its own Rust workspace and imports nothing from clast, so it can
+move to its own repository later.
+
+| Crate                    | Role                                                                                              |
+| ------------------------ | ------------------------------------------------------------------------------------------------- |
+| `crates/protocol`        | Socket messages: `hello` with a token, then one response per request.                             |
+| `crates/engine`          | The portable engine trait over browser contexts, capability declarations, a fake engine (`fake`). |
+| `crates/engine-chromium` | Pinned `chrome-headless-shell`: download and SHA-256 check, CDP over a pipe, snapshots and refs.  |
+| `crates/service`         | `clast-browserd`: the socket, token grants, one workspace (engine context) per token.             |
+| `crates/sdk`             | The only client of the protocol. The MCP adapter and the CLI build on it.                         |
+
+## Run it
+
+```sh
+cd browser
+cargo run --bin clast-browserd -- --socket /tmp/clast-browser.sock --state-dir /tmp/clast-browser
+```
+
+The first start downloads the pinned Chromium ([docs/chromium.md](docs/chromium.md))
+into the user cache directory. Override the location with `--cache-dir` or
+`CLAST_BROWSER_CACHE`; `--chrome PATH` uses another build.
+The owner token is in `<state-dir>/owner-token`. An owner connection can only
+create workspaces; each returned token opens one workspace. Set
+`CLAST_BROWSER_NO_SANDBOX=1` where the kernel blocks Chromium's sandbox, such as
+Ubuntu 24.04 CI runners.
+
+Limits:
+
+- One daemon per state directory. A second start on the same state directory
+  or a live socket exits without touching the running daemon.
+- A peer must send `hello` within 5 s, in at most 8 KiB. At most 64 peers may
+  be unauthenticated at once.
+- `--window-size WxH` sets the viewport of new tabs (Chromium's default is
+  800x600).
+- Each browser call has a deadline (`CLAST_BROWSER_CDP_TIMEOUT_MS`, default
+  30 s). A page stuck in script fails with `timeout` instead of hanging its
+  client.
+
+## Snapshots and refs
+
+A snapshot is the page's accessibility tree as indented lines. Elements an
+agent can act on carry a ref:
+
+```text
+- document "Counter"
+  - heading "Count: 0" [level=1]
+  - button "Add one" [ref=e1]
+```
+
+Refs belong to one document. A click moves the pointer onto the element,
+then checks, in an isolated world the page cannot patch, that the element is
+still attached and is what the pointer hits. If not, it fails (`stale_ref` or
+`not_interactable`) without pressing. The press is then what a person
+clicking there would do: how the page reacts (re-rendering, forwarding to a
+hidden input) shows in the next snapshot. After a navigation, an old ref fails with
+`stale_ref`; it is never matched to a similar element on the new page, and ref
+numbers are never reused within a tab. Snapshot text is page-controlled and
+comes back as `Untrusted`: `marked()` wraps it in boundary lines carrying a
+per-process nonce that the page cannot know.
+
+Iframe contents are not in snapshots yet.
+
+## Test
+
+```sh
+cd browser
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+`crates/service/tests/fake_engine.rs` runs the SDK, socket and service against
+the in-memory fake engine. `crates/service/tests/acceptance.rs` starts the real
+service with real Chromium against the pages in `fixtures/`, served from the
+test. `crates/engine/tests/dependency_direction.rs` keeps the crate graph to
+`sdk → protocol ← service → engine ← engine-chromium`. The `browser` CI workflow
+runs these checks when `browser/` changes.

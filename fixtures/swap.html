@@ -1,0 +1,17 @@
+<!doctype html>
+<title>Swap</title>
+<div id="box"><button id="orig">Original</button></div>
+<p id="log">nothing clicked</p>
+<script>
+	// The first pointer move replaces the button under the pointer.
+	orig.addEventListener(
+		'mousemove',
+		() => {
+			const next = document.createElement('button');
+			next.textContent = 'Replacement';
+			next.onclick = () => (log.textContent = 'replacement clicked');
+			box.replaceChildren(next);
+		},
+		{ once: true }
+	);
+</script>

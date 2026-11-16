@@ -1,0 +1,92 @@
+//! An in-memory engine for tests: tabs are entries in a map and every
+//! snapshot is the same canned page. It exercises SDK → socket → service →
+//! engine without a browser. Enable with the `fake` feature.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use crate::{Capability, Context, Engine, EngineError, PageSnapshot, Result, TabId, TabInfo};
+
+pub const FAKE_TITLE: &str = "Fake page";
+/// Navigating here never finishes, so tests can hold one workspace busy and
+/// check that others still make progress.
+pub const FAKE_BLOCKING_URL: &str = "fake:block";
+pub const FAKE_SNAPSHOT: &str = "- document \"Fake page\"\n  - button \"Fake button\" [ref=e1]\n";
+
+#[derive(Default)]
+pub struct FakeEngine;
+
+impl Engine for FakeEngine {
+    type Context = FakeContext;
+
+    fn capabilities(&self) -> &'static [Capability] {
+        &[Capability::Open, Capability::Navigate, Capability::Snapshot]
+    }
+
+    async fn create_context(&self) -> Result<FakeContext> {
+        Ok(FakeContext::default())
+    }
+}
+
+/// One context: its own tabs behind its own lock.
+#[derive(Default)]
+pub struct FakeContext {
+    tabs: Mutex<(u64, HashMap<String, String>)>,
+}
+
+impl FakeContext {
+    fn url(&self, tab: &TabId) -> Result<String> {
+        let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+        tabs.1
+            .get(&tab.0)
+            .cloned()
+            .ok_or_else(|| EngineError::UnknownTab(tab.0.clone()))
+    }
+}
+
+impl Context for FakeContext {
+    async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
+        let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+        tabs.0 += 1;
+        let id = format!("t{}", tabs.0);
+        tabs.1
+            .insert(id.clone(), url.unwrap_or("about:blank").to_owned());
+        Ok(TabId(id))
+    }
+
+    async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
+        Ok(TabInfo {
+            url: self.url(tab)?,
+            title: FAKE_TITLE.into(),
+        })
+    }
+
+    async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
+        self.url(tab)?;
+        if url == FAKE_BLOCKING_URL {
+            std::future::pending::<()>().await;
+        }
+        let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+        tabs.1.insert(tab.0.clone(), url.to_owned());
+        Ok(())
+    }
+
+    async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
+        Ok(PageSnapshot {
+            url: self.url(tab)?,
+            text: FAKE_SNAPSHOT.into(),
+        })
+    }
+
+    async fn click(&self, _: &TabId, _: &str) -> Result<()> {
+        Err(EngineError::Unsupported(Capability::Input))
+    }
+
+    async fn type_text(&self, _: &TabId, _: &str, _: &str) -> Result<()> {
+        Err(EngineError::Unsupported(Capability::Input))
+    }
+
+    async fn screenshot(&self, _: &TabId) -> Result<Vec<u8>> {
+        Err(EngineError::Unsupported(Capability::Screenshot))
+    }
+}

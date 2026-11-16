@@ -1,0 +1,17 @@
+[package]
+name = "clast-browser-protocol"
+description = "Socket protocol between the clast browser service and its SDK."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

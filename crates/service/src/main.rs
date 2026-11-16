@@ -1,0 +1,227 @@
+//! `clast-browserd`: starts the pinned Chromium (downloading it if missing)
+//! and serves workspaces on a local socket.
+//!
+//! ```text
+//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH]
+//! clast-browserd --install [--cache-dir DIR]
+//! ```
+//!
+//! `--install` only downloads the pinned Chromium and prints its path.
+//! `--window-size` sets the viewport of new tabs (Chromium's default is 800x600).
+//!
+//! The owner token is written to `DIR/owner-token` (mode 0600) before the
+//! socket accepts connections. `CLAST_BROWSER_NO_SANDBOX=1` disables the
+//! Chromium sandbox for containers that cannot provide it.
+//! `CLAST_BROWSER_CDP_TIMEOUT_MS` bounds each browser call (default 30 s).
+//! One daemon per state directory and socket; a second one exits.
+
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use std::os::fd::AsRawFd;
+use std::time::Duration;
+
+use clast_browser_engine_chromium::{
+    CALL_TIMEOUT, Chromium, LaunchOptions, default_cache_dir, ensure_chrome,
+};
+use clast_browser_service::Service;
+
+enum Mode {
+    Install { cache_dir: PathBuf },
+    Serve(Args),
+}
+
+struct Args {
+    socket: PathBuf,
+    state_dir: PathBuf,
+    chrome: Option<PathBuf>,
+    cache_dir: PathBuf,
+    window_size: Option<(u32, u32)>,
+}
+
+const USAGE: &str =
+    "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH]
+       clast-browserd --install [--cache-dir DIR]";
+
+/// `1280x720` → (1280, 720).
+fn parse_size(s: &std::ffi::OsStr) -> Result<(u32, u32), String> {
+    let text = s.to_string_lossy();
+    text.split_once('x')
+        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .ok_or_else(|| format!("--window-size wants WxH, got {text}"))
+}
+
+fn parse_args() -> Result<Mode, String> {
+    let mut install = false;
+    let mut socket = None;
+    let mut state_dir = None;
+    let mut chrome = None;
+    let mut cache_dir = None;
+    let mut window_size = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(flag) = args.next() {
+        let slot = match flag.to_str() {
+            Some("--socket") => &mut socket,
+            Some("--state-dir") => &mut state_dir,
+            Some("--chrome") => &mut chrome,
+            Some("--cache-dir") => &mut cache_dir,
+            Some("--window-size") => &mut window_size,
+            Some("--install") => {
+                install = true;
+                continue;
+            }
+            Some("-h" | "--help") => return Err(USAGE.into()),
+            _ => return Err(format!("unknown argument {flag:?}\n{USAGE}")),
+        };
+        *slot = Some(PathBuf::from(
+            args.next()
+                .ok_or_else(|| format!("{flag:?} needs a value"))?,
+        ));
+    }
+    let cache_dir = cache_dir.unwrap_or_else(default_cache_dir);
+    if install {
+        return Ok(Mode::Install { cache_dir });
+    }
+    Ok(Mode::Serve(Args {
+        socket: socket.ok_or(USAGE)?,
+        state_dir: state_dir.ok_or(USAGE)?,
+        chrome,
+        cache_dir,
+        window_size: window_size.map(|s| parse_size(s.as_os_str())).transpose()?,
+    }))
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let result = match parse_args() {
+        Ok(Mode::Install { cache_dir }) => install(cache_dir).await.map(|exe| {
+            println!("{}", exe.display());
+        }),
+        Ok(Mode::Serve(args)) => run(args).await,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("clast-browserd: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn install(cache_dir: PathBuf) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || ensure_chrome(&cache_dir))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("chrome-headless-shell: {e}"))
+}
+
+/// Takes an exclusive lock on `path` (created 0600) for as long as the
+/// returned file lives, or fails at once if another process holds it.
+fn exclusive_lock(path: &std::path::Path, held_by: &str) -> Result<std::fs::File, String> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    // SAFETY: flock on a file descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(format!("another clast-browserd is running {held_by}"));
+    }
+    Ok(file)
+}
+
+/// The locks a daemon holds for its whole life, taken before it launches
+/// Chromium or touches the owner token or socket:
+/// - `<state-dir>/lock`: one daemon per state directory;
+/// - `<socket>.lock`: one daemon per socket path, so two daemons with
+///   different state directories cannot both probe a free path, then unlink
+///   and bind over each other.
+fn lock_instance(
+    state_dir: &std::path::Path,
+    socket: &std::path::Path,
+) -> Result<[std::fs::File; 2], String> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(state_dir)
+        .map_err(|e| format!("state dir: {e}"))?;
+    let state = exclusive_lock(
+        &state_dir.join("lock"),
+        &format!("with state dir {}", state_dir.display()),
+    )?;
+    let mut socket_lock = socket.as_os_str().to_owned();
+    socket_lock.push(".lock");
+    let socket = exclusive_lock(
+        std::path::Path::new(&socket_lock),
+        &format!("on socket {}", socket.display()),
+    )?;
+    Ok([state, socket])
+}
+
+async fn run(args: Args) -> Result<(), String> {
+    let _locks = lock_instance(&args.state_dir, &args.socket)?;
+    // A socket that answers belongs to a live process that does not take
+    // the lock (not a clast-browserd); only a dead daemon's file may go.
+    if std::os::unix::net::UnixStream::connect(&args.socket).is_ok() {
+        return Err(format!(
+            "{} is in use by another process",
+            args.socket.display()
+        ));
+    }
+    let chrome = match args.chrome {
+        Some(path) => path,
+        None => install(args.cache_dir).await?,
+    };
+    let opts = LaunchOptions {
+        no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+        call_timeout: std::env::var("CLAST_BROWSER_CDP_TIMEOUT_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .map_or(CALL_TIMEOUT, Duration::from_millis),
+        window_size: args.window_size,
+    };
+    let engine = Chromium::launch(&chrome, &opts)
+        .await
+        .map_err(|e| e.to_string())?;
+    let browser_pid = engine.pid();
+    let (service, owner_token) = Service::new(engine);
+
+    let token_path = args.state_dir.join("owner-token");
+    let _ = std::fs::remove_file(&token_path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&token_path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, owner_token.as_bytes()))
+        .map_err(|e| format!("owner token: {e}"))?;
+
+    // A dead daemon's leftover socket would make bind fail.
+    let _ = std::fs::remove_file(&args.socket);
+    let listener = tokio::net::UnixListener::bind(&args.socket)
+        .map_err(|e| format!("bind {}: {e}", args.socket.display()))?;
+    std::fs::set_permissions(&args.socket, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("socket mode: {e}"))?;
+    eprintln!(
+        "clast-browserd: listening on {} (chromium pid {browser_pid})",
+        args.socket.display()
+    );
+
+    // Returning drops the engine, which stops Chromium and removes its
+    // temporary profile; SIGKILL leaves the profile behind.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| format!("signal handler: {e}"))?;
+    tokio::select! {
+        r = service.serve(listener) => r.map_err(|e| e.to_string()),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = term.recv() => Ok(()),
+    }
+}

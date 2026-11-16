@@ -1,0 +1,12 @@
+<!doctype html>
+<title>Closed shadow</title>
+<div id="host"></div>
+<p id="log">nothing clicked</p>
+<script>
+	// A component with a closed shadow root, as UI libraries ship them.
+	const root = host.attachShadow({ mode: 'closed' });
+	const button = document.createElement('button');
+	button.textContent = 'Inside';
+	button.onclick = () => (document.getElementById('log').textContent = 'inside clicked');
+	root.append(button);
+</script>

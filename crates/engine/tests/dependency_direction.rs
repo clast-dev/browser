@@ -1,0 +1,94 @@
+//! #608's dependency direction, checked on the workspace's real graph:
+//! `sdk → protocol ← service → engine ← engine-chromium`. The engine side
+//! knows nothing about the socket protocol, the service or the SDK, and the
+//! SDK reaches the browser only through the protocol.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
+
+use serde_json::Value;
+
+/// Workspace crates each workspace crate may depend on, in any dependency
+/// kind (normal, build and dev).
+const ALLOWED: &[(&str, &[&str])] = &[
+    ("clast-browser-protocol", &[]),
+    ("clast-browser-engine", &[]),
+    ("clast-browser-engine-chromium", &["clast-browser-engine"]),
+    (
+        "clast-browser-service",
+        &[
+            "clast-browser-protocol",
+            "clast-browser-engine",
+            "clast-browser-engine-chromium",
+        ],
+    ),
+    ("clast-browser-sdk", &["clast-browser-protocol"]),
+];
+
+/// Extra workspace crates allowed as dev-dependencies only: the service's
+/// tests drive it through the SDK and the fake engine.
+const DEV_ONLY: &[(&str, &[&str])] = &[("clast-browser-service", &["clast-browser-sdk"])];
+
+fn dev_only(name: &str) -> &'static [&'static str] {
+    DEV_ONLY
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(&[], |(_, deps)| deps)
+}
+
+#[test]
+fn workspace_crates_depend_only_in_the_allowed_direction() {
+    let out = Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo metadata runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let meta: Value = serde_json::from_slice(&out.stdout).unwrap();
+
+    let packages = meta["packages"].as_array().unwrap();
+    let members: BTreeSet<&str> = packages.iter().filter_map(|p| p["name"].as_str()).collect();
+    let mut actual: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for p in packages {
+        let deps = p["dependencies"].as_array().unwrap();
+        actual.insert(
+            p["name"].as_str().unwrap(),
+            deps.iter()
+                .filter_map(|d| {
+                    let name = d["name"].as_str()?;
+                    let dev = d["kind"].as_str() == Some("dev");
+                    members.contains(name).then_some((name, dev))
+                })
+                .filter(|&(name, dev)| {
+                    // A dev-only allowance does not apply to normal use.
+                    !(dev && dev_only(p["name"].as_str().unwrap()).contains(&name))
+                })
+                .map(|(name, _)| name)
+                .collect(),
+        );
+    }
+
+    let expected: BTreeMap<&str, BTreeSet<&str>> = ALLOWED
+        .iter()
+        .map(|(k, v)| (*k, v.iter().copied().collect()))
+        .collect();
+    assert_eq!(
+        actual.keys().collect::<Vec<_>>(),
+        expected.keys().collect::<Vec<_>>(),
+        "a workspace crate was added or removed: list it in ALLOWED"
+    );
+    for (name, deps) in &actual {
+        let extra: Vec<_> = deps.difference(&expected[name]).collect();
+        assert!(extra.is_empty(), "{name} must not depend on {extra:?}");
+    }
+}
