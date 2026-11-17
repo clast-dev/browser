@@ -3,6 +3,7 @@
 
 mod cdp;
 mod download;
+mod evidence;
 mod snapshot;
 
 use std::collections::HashMap;
@@ -13,7 +14,8 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Capability, Context, Engine, EngineError, PageSnapshot, Result, TabId, TabInfo,
+    BodyContent, Capability, ConsoleMessage, Context, Engine, EngineError, NetworkRequest,
+    PageSnapshot, Recorded, ResponseBody, Result, TabId, TabInfo,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -23,6 +25,10 @@ pub use download::{CHROME_VERSION, default_cache_dir, ensure_chrome};
 use cdp::{Browser, Cdp, CdpError};
 
 const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Largest response body Chromium keeps per request (8 MiB); four times
+/// that per tab.
+const MAX_KEPT_BODY: u64 = 8 << 20;
 
 /// Default deadline for one CDP reply.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -116,6 +122,8 @@ impl Engine for Chromium {
             Capability::Snapshot,
             Capability::Input,
             Capability::Screenshot,
+            Capability::Console,
+            Capability::Network,
         ]
     }
 
@@ -153,6 +161,15 @@ struct Tab {
     /// Held for each navigate, snapshot and action, so a navigation never
     /// runs between resolving a ref and acting on it.
     busy: Mutex<()>,
+    /// Console and network evidence, filled by `recorder`.
+    log: Arc<std::sync::Mutex<evidence::Log>>,
+    recorder: tokio::task::AbortHandle,
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        self.recorder.abort();
+    }
 }
 
 /// Refs of one tab. They belong to one document (CDP loader id); when the
@@ -297,13 +314,33 @@ impl ChromiumContext {
             )
             .await
             .map_err(engine)?;
+        let session = str_field(&attached, "sessionId")?;
+        // Subscribed before the domains are enabled, so no early event is lost.
+        let log = Arc::default();
+        let recorder = tokio::spawn(evidence::record(
+            self.cdp.subscribe(),
+            session.clone(),
+            Arc::clone(&log),
+        ))
+        .abort_handle();
         let tab = Tab {
             target: target.to_owned(),
-            session: str_field(&attached, "sessionId")?,
+            session,
             refs: Mutex::default(),
             busy: Mutex::default(),
+            log,
+            recorder,
         };
         self.call(&tab, "Page.enable", json!({})).await?;
+        self.call(&tab, "Runtime.enable", json!({})).await?;
+        // Chromium keeps bodies for `response_body` within these bounds; a
+        // larger one is dropped there, so the daemon never reads it whole.
+        self.call(
+            &tab,
+            "Network.enable",
+            json!({ "maxResourceBufferSize": MAX_KEPT_BODY, "maxTotalBufferSize": 4 * MAX_KEPT_BODY }),
+        )
+        .await?;
         self.call(
             &tab,
             "Page.setLifecycleEventsEnabled",
@@ -563,6 +600,83 @@ impl Context for ChromiumContext {
         base64::engine::general_purpose::STANDARD
             .decode(str_field(&shot, "data")?)
             .map_err(|e| EngineError::Engine(format!("screenshot data: {e}")))
+    }
+
+    async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {
+        let tab = self.tab(tab).await?;
+        Ok(tab.log.lock().unwrap_or_else(|e| e.into_inner()).console())
+    }
+
+    async fn network(&self, tab: &TabId) -> Result<Recorded<NetworkRequest>> {
+        let tab = self.tab(tab).await?;
+        Ok(tab.log.lock().unwrap_or_else(|e| e.into_inner()).requests())
+    }
+
+    async fn response_body(
+        &self,
+        tab: &TabId,
+        request: &str,
+        max_bytes: usize,
+    ) -> Result<ResponseBody> {
+        let tab = self.tab(tab).await?;
+        let unknown = || EngineError::UnknownRequest(request.to_owned());
+        // Only ids this tab recorded: never a request of another tab.
+        let url = tab
+            .log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .url_of(request)
+            .ok_or_else(unknown)?;
+        let reply = self
+            .cdp
+            .call(
+                Some(&tab.session),
+                "Network.getResponseBody",
+                json!({ "requestId": request }),
+            )
+            .await
+            .map_err(|e| {
+                if e.message.contains("No resource with given identifier") {
+                    unknown()
+                } else if e.timed_out {
+                    engine(e)
+                } else {
+                    // Recorded, but still loading, too large to keep, or gone
+                    // with its document.
+                    EngineError::Engine(format!(
+                        "body of {request} is not available: {}",
+                        e.message
+                    ))
+                }
+            })?;
+        let data = str_field(&reply, "body")?;
+        if reply.get("base64Encoded").and_then(Value::as_bool) == Some(true) {
+            let mut bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|e| EngineError::Engine(format!("response body: {e}")))?;
+            let truncated = bytes.len() > max_bytes;
+            bytes.truncate(max_bytes);
+            Ok(ResponseBody {
+                url,
+                content: BodyContent::Binary(bytes),
+                truncated,
+            })
+        } else {
+            let mut text = data;
+            let truncated = text.len() > max_bytes;
+            if truncated {
+                let mut cut = max_bytes;
+                while !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.truncate(cut);
+            }
+            Ok(ResponseBody {
+                url,
+                content: BodyContent::Text(text),
+                truncated,
+            })
+        }
     }
 }
 

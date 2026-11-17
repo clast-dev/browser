@@ -26,6 +26,13 @@ pub enum Capability {
     /// Click and type by ref.
     Input,
     Screenshot,
+    /// Read a tab's console messages and uncaught exceptions. Only the
+    /// tab's own documents for now: out-of-process iframes and workers are
+    /// not recorded.
+    Console,
+    /// Read a tab's network requests and their response bodies, with the
+    /// same limit as [`Capability::Console`].
+    Network,
 }
 
 /// A page snapshot: indented accessibility lines, actionable elements tagged
@@ -42,6 +49,64 @@ pub struct TabInfo {
     pub title: String,
 }
 
+/// Console severity, coarsest first. Engines map their own kinds onto it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    Debug,
+    Info,
+    Warning,
+    Error,
+}
+
+/// One console message or uncaught exception, oldest first. `text` and
+/// `url` (the script that logged it, when known) are page-controlled.
+#[derive(Debug, Clone)]
+pub struct ConsoleMessage {
+    pub level: Level,
+    pub text: String,
+    pub url: Option<String>,
+}
+
+/// One request a tab made, in the order it started. `status` is unset until
+/// the response headers arrive; `failure` is set when no response came
+/// (DNS, refused connection, blocked, cancelled).
+#[derive(Debug, Clone)]
+pub struct NetworkRequest {
+    /// Engine id, for [`Context::response_body`].
+    pub id: String,
+    pub method: String,
+    pub url: String,
+    /// Document, script, fetch, image and so on, as the engine names it.
+    pub resource_type: String,
+    pub status: Option<u16>,
+    pub mime_type: Option<String>,
+    pub failure: Option<String>,
+}
+
+/// What a tab recorded, oldest first.
+#[derive(Debug, Clone)]
+pub struct Recorded<T> {
+    pub entries: Vec<T>,
+    /// The engine dropped events at least once (it fell behind the browser),
+    /// so entries may be missing or show a request as still in flight.
+    pub missed_events: bool,
+}
+
+/// A response body, cut to the requested size.
+#[derive(Debug, Clone)]
+pub struct ResponseBody {
+    /// URL of the request the body answers.
+    pub url: String,
+    pub content: BodyContent,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum BodyContent {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("unknown tab {0}")]
@@ -52,6 +117,8 @@ pub enum EngineError {
     UnknownRef(String),
     #[error("element {0} cannot be acted on: {1}")]
     NotInteractable(String, String),
+    #[error("unknown request {0}, or its body is no longer kept")]
+    UnknownRequest(String),
     #[error("navigation failed: {0}")]
     NavigationFailed(String),
     #[error("timed out: {0}")]
@@ -101,4 +168,35 @@ pub trait Context: Send + Sync + 'static {
 
     /// PNG of the tab's viewport.
     fn screenshot(&self, tab: &TabId) -> impl Future<Output = Result<Vec<u8>>> + Send;
+
+    /// Console messages and uncaught exceptions the tab recorded since it
+    /// opened; the engine keeps only the most recent ones.
+    fn console(
+        &self,
+        tab: &TabId,
+    ) -> impl Future<Output = Result<Recorded<ConsoleMessage>>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Console)) }
+    }
+
+    /// Requests the tab made since it opened; the engine keeps only the
+    /// most recent ones.
+    fn network(
+        &self,
+        tab: &TabId,
+    ) -> impl Future<Output = Result<Recorded<NetworkRequest>>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Network)) }
+    }
+
+    /// Body of a finished response, at most `max_bytes` of it.
+    fn response_body(
+        &self,
+        tab: &TabId,
+        request: &str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<ResponseBody>> + Send {
+        let _ = (tab, request, max_bytes);
+        async { Err(EngineError::Unsupported(Capability::Network)) }
+    }
 }

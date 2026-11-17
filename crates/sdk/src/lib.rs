@@ -20,7 +20,10 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
-pub use clast_browser_protocol::{ErrorBody, ErrorCode, Role, Snapshot, Untrusted};
+pub use clast_browser_protocol::{
+    ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level, NetworkLog, NetworkRequest,
+    ResponseBody, Role, Snapshot, Untrusted,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -61,6 +64,15 @@ pub struct Tab(pub String);
 pub struct TabInfo {
     pub url: String,
     pub title: Untrusted,
+}
+
+/// Which requests [`Client::network`] returns; the default is all of them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NetworkFilter<'a> {
+    /// Only requests whose URL contains this text.
+    pub url_contains: Option<&'a str>,
+    /// Only requests that got no response or an HTTP status of 400 or more.
+    pub failed_only: bool,
 }
 
 /// One authenticated connection. Requests run one at a time; open another
@@ -171,6 +183,58 @@ impl Client {
             Reply::Screenshot { png_base64 } => base64::engine::general_purpose::STANDARD
                 .decode(png_base64)
                 .map_err(|e| Error::Protocol(format!("screenshot: {e}"))),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Console messages and uncaught exceptions at `min_level` or above
+    /// (all when `None`), oldest first. Message text is page text.
+    pub async fn console(&mut self, tab: &Tab, min_level: Option<Level>) -> Result<ConsoleLog> {
+        match self
+            .request(Op::Console {
+                tab: tab.0.clone(),
+                min_level,
+            })
+            .await?
+        {
+            Reply::Console(log) => Ok(log),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Requests the tab made, in the order they started; see
+    /// [`NetworkFilter`].
+    pub async fn network(&mut self, tab: &Tab, filter: NetworkFilter<'_>) -> Result<NetworkLog> {
+        match self
+            .request(Op::Network {
+                tab: tab.0.clone(),
+                url_contains: filter.url_contains.map(str::to_owned),
+                failed_only: filter.failed_only,
+            })
+            .await?
+        {
+            Reply::Network(log) => Ok(log),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The body of `request` (an id from [`Client::network`]), at most
+    /// `max_bytes` of it; `None` uses the service's default.
+    pub async fn response_body(
+        &mut self,
+        tab: &Tab,
+        request: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<ResponseBody> {
+        match self
+            .request(Op::ResponseBody {
+                tab: tab.0.clone(),
+                request: request.to_owned(),
+                max_bytes,
+            })
+            .await?
+        {
+            Reply::ResponseBody(body) => Ok(body),
             other => Err(unexpected(other)),
         }
     }

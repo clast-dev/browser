@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Client, ErrorCode, Role};
+use clast_browser_sdk::{Client, ErrorCode, Level, NetworkFilter, Role};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A running service in its own temporary state directory.
@@ -714,6 +714,117 @@ async fn daemons_racing_for_one_socket_leave_exactly_one_running() {
         !dir.path().join(state[1]).join("owner-token").exists(),
         "the losing daemon wrote an owner token"
     );
+}
+
+// #615: console and network evidence
+
+#[tokio::test]
+async fn console_errors_and_failed_requests_show_through_the_sdk() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/evidence.html")))
+        .await
+        .unwrap();
+    // The page's fetch and its timer run after load.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let failed = loop {
+        let failed = ws
+            .network(
+                &tab,
+                NetworkFilter {
+                    failed_only: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .requests;
+        let thrown = ws
+            .console(&tab, Some(Level::Error))
+            .await
+            .unwrap()
+            .messages
+            .len()
+            == 2;
+        if !failed.is_empty() && thrown {
+            break failed;
+        }
+        assert!(Instant::now() < deadline, "no failed request in time");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].url, format!("{base}/missing.json"));
+    assert_eq!(failed[0].status, Some(404));
+
+    let log = ws.console(&tab, None).await.unwrap();
+    assert!(!log.missed_events);
+    let all = log.messages;
+    let lines: Vec<_> = all
+        .iter()
+        .map(|m| (m.level, m.text.text.as_str()))
+        .collect();
+    assert_eq!(
+        lines[..3],
+        [
+            (Level::Info, "hello from evidence"),
+            (Level::Warning, "careful"),
+            (Level::Error, "boom from evidence 42"),
+        ]
+    );
+    assert!(lines[3].1.contains("thrown from evidence"), "{lines:?}");
+    assert_eq!(all[0].text.origin, base, "console text is page text");
+
+    let errors = ws.console(&tab, Some(Level::Error)).await.unwrap().messages;
+    assert_eq!(errors.len(), 2, "only errors: {errors:?}");
+    let warnings = ws
+        .console(&tab, Some(Level::Warning))
+        .await
+        .unwrap()
+        .messages;
+    assert_eq!(warnings.len(), 3, "warnings and errors: {warnings:?}");
+    assert_eq!(all[2].url, Some(format!("{base}/evidence.html")));
+}
+
+#[tokio::test]
+async fn a_response_body_is_page_text_cut_to_the_size_asked() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let url = format!("{base}/evidence.html");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    let doc = ws
+        .network(
+            &tab,
+            NetworkFilter {
+                url_contains: Some("evidence.html"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .requests;
+    assert_eq!(doc.len(), 1, "{doc:?}");
+    assert_eq!(
+        (doc[0].resource_type.as_str(), doc[0].status),
+        ("Document", Some(200))
+    );
+
+    let full = ws.response_body(&tab, &doc[0].id, None).await.unwrap();
+    let text = full.text.expect("an HTML body is text");
+    assert!(!full.truncated && text.text.contains("boom from evidence"));
+    assert_eq!(text.origin, base);
+
+    let cut = ws.response_body(&tab, &doc[0].id, Some(15)).await.unwrap();
+    assert!(cut.truncated);
+    assert_eq!(cut.text.unwrap().text, "<!doctype html>");
+
+    // An id from another tab, or none at all, is refused.
+    let other = ws.open_tab(None).await.unwrap();
+    let err = ws
+        .response_body(&other, &doc[0].id, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownRequest), "{err}");
 }
 
 /// Stops the given daemons when dropped (SIGTERM, then SIGKILL after 10 s),

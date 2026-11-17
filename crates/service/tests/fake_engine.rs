@@ -118,6 +118,8 @@ async fn operations_the_engine_lacks_are_unsupported() {
     let tab = ws.open_tab(None).await.unwrap();
     let err = ws.click(&tab, "e1").await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+    let err = ws.console(&tab, None).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
 }
 
 // Unauthenticated peers are bounded (review finding on 8a04322).

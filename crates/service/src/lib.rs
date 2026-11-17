@@ -7,9 +7,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use clast_browser_engine::{Capability, Context, Engine, EngineError, TabId};
+use clast_browser_engine::{BodyContent, Capability, Context, Engine, EngineError, TabId};
 use clast_browser_protocol::{
-    ClientMessage, ErrorBody, ErrorCode, Op, Outcome, PROTOCOL_VERSION, Reply, Role, ServerMessage,
+    ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level, NetworkLog,
+    NetworkRequest, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role, ServerMessage,
     Snapshot, Untrusted,
 };
 use sha2::{Digest, Sha256};
@@ -28,6 +29,12 @@ const MAX_LINE: u64 = 1 << 20;
 const MAX_HELLO: u64 = 8 << 10;
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_HANDSHAKES: usize = 64;
+
+/// Response body size when the client names none, and the most it may ask
+/// for: a reply is one line the client must buffer whole (up to about six
+/// times this, once JSON escapes control characters).
+const DEFAULT_BODY: u64 = 64 << 10;
+const MAX_BODY: u64 = 1 << 20;
 
 pub struct Service<E: Engine> {
     engine: E,
@@ -212,6 +219,76 @@ impl<E: Engine> Service<E> {
                     png_base64: base64::engine::general_purpose::STANDARD.encode(png),
                 })
             }
+            Op::Console { tab, min_level } => {
+                let all = ws.console(&TabId(tab)).await.map_err(error)?;
+                let min = min_level.unwrap_or(Level::Debug);
+                let messages = all
+                    .entries
+                    .into_iter()
+                    .map(|m| (level(m.level), m))
+                    .filter(|(l, _)| *l >= min)
+                    .map(|(level, m)| ConsoleMessage {
+                        level,
+                        text: self.untrusted(m.url.as_deref().unwrap_or("unknown"), m.text),
+                        url: m.url,
+                    })
+                    .collect();
+                Ok(Reply::Console(ConsoleLog {
+                    messages,
+                    missed_events: all.missed_events,
+                }))
+            }
+            Op::Network {
+                tab,
+                url_contains,
+                failed_only,
+            } => {
+                let all = ws.network(&TabId(tab)).await.map_err(error)?;
+                let requests = all
+                    .entries
+                    .into_iter()
+                    .filter(|r| url_contains.as_deref().is_none_or(|u| r.url.contains(u)))
+                    .filter(|r| {
+                        !failed_only || r.failure.is_some() || r.status.is_some_and(|s| s >= 400)
+                    })
+                    .map(|r| NetworkRequest {
+                        id: r.id,
+                        method: r.method,
+                        url: r.url,
+                        resource_type: r.resource_type,
+                        status: r.status,
+                        mime_type: r.mime_type,
+                        failure: r.failure,
+                    })
+                    .collect();
+                Ok(Reply::Network(NetworkLog {
+                    requests,
+                    missed_events: all.missed_events,
+                }))
+            }
+            Op::ResponseBody {
+                tab,
+                request,
+                max_bytes,
+            } => {
+                let max = max_bytes.unwrap_or(DEFAULT_BODY).min(MAX_BODY) as usize;
+                let body = ws
+                    .response_body(&TabId(tab), &request, max)
+                    .await
+                    .map_err(error)?;
+                let (text, base64) = match body.content {
+                    BodyContent::Text(t) => (Some(self.untrusted(&body.url, t)), None),
+                    BodyContent::Binary(b) => (
+                        None,
+                        Some(base64::engine::general_purpose::STANDARD.encode(b)),
+                    ),
+                };
+                Ok(Reply::ResponseBody(ResponseBody {
+                    text,
+                    base64,
+                    truncated: body.truncated,
+                }))
+            }
         }
     }
 
@@ -296,6 +373,7 @@ fn error(e: EngineError) -> ErrorBody {
         EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
         EngineError::StaleRef(_) => ErrorCode::StaleRef,
         EngineError::UnknownRef(_) => ErrorCode::UnknownRef,
+        EngineError::UnknownRequest(_) => ErrorCode::UnknownRequest,
         EngineError::NotInteractable(..) => ErrorCode::NotInteractable,
         EngineError::NavigationFailed(_) => ErrorCode::NavigationFailed,
         EngineError::Timeout(_) => ErrorCode::Timeout,
@@ -317,18 +395,37 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Snapshot { .. } => Capability::Snapshot,
         Op::Click { .. } | Op::Type { .. } => Capability::Input,
         Op::Screenshot { .. } => Capability::Screenshot,
+        Op::Console { .. } => Capability::Console,
+        Op::Network { .. } | Op::ResponseBody { .. } => Capability::Network,
     })
 }
 
+fn level(l: clast_browser_engine::Level) -> Level {
+    use clast_browser_engine::Level as L;
+    match l {
+        L::Debug => Level::Debug,
+        L::Info => Level::Info,
+        L::Warning => Level::Warning,
+        L::Error => Level::Error,
+    }
+}
+
 /// `scheme://host[:port]` of a URL, or the URL itself when it has no host
-/// (`about:blank`, `data:`).
+/// (`about:blank`, `data:`). It goes into the marker line, so anything but
+/// plain URL characters (a script's free-text `sourceURL`) is `unknown`.
 fn origin(url: &str) -> String {
-    match url.split_once("://") {
+    let origin = match url.split_once("://") {
         Some((scheme, rest)) => {
             let host = rest.split(['/', '?', '#']).next().unwrap_or("");
             format!("{scheme}://{host}")
         }
         None => url.split([',', '?', '#']).next().unwrap_or(url).to_owned(),
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || ".:/-+_[]@".contains(c);
+    if origin.len() <= 256 && origin.chars().all(plain) {
+        origin
+    } else {
+        "unknown".to_owned()
     }
 }
 
@@ -353,5 +450,6 @@ mod tests {
             "http://127.0.0.1:4321"
         );
         assert_eq!(origin("about:blank"), "about:blank");
+        assert_eq!(origin("javascript://free text here"), "unknown");
     }
 }

@@ -65,6 +65,40 @@ pub enum Op {
     Screenshot {
         tab: String,
     },
+    /// Console messages and uncaught exceptions, oldest first.
+    Console {
+        tab: String,
+        /// Only messages at this level or above.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_level: Option<Level>,
+    },
+    /// Requests the tab made, in the order they started.
+    Network {
+        tab: String,
+        /// Only requests whose URL contains this text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url_contains: Option<String>,
+        /// Only requests that got no response or an HTTP status of 400 or more.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        failed_only: bool,
+    },
+    /// The body of one response from [`Op::Network`], cut to `max_bytes`
+    /// (the service's default and cap apply).
+    ResponseBody {
+        tab: String,
+        request: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Debug,
+    Info,
+    Warning,
+    Error,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -94,6 +128,66 @@ pub enum Reply {
     Screenshot {
         png_base64: String,
     },
+    Console(ConsoleLog),
+    Network(NetworkLog),
+    ResponseBody(ResponseBody),
+}
+
+/// `missed_events`: the service fell behind the browser at least once since
+/// the tab opened, so entries may be missing or show a request as still in
+/// flight. Absent means false.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConsoleLog {
+    pub messages: Vec<ConsoleMessage>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missed_events: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NetworkLog {
+    pub requests: Vec<NetworkRequest>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missed_events: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConsoleMessage {
+    pub level: Level,
+    /// Page-controlled; its origin is the script's when known.
+    pub text: Untrusted,
+    /// The script that logged it, when known. Page-controlled, like every
+    /// URL in these replies: show it as data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// URLs are plain strings like [`Reply::TabInfo`]'s, but the page chooses
+/// them (and the server the MIME type): clients show them as data, never as
+/// instructions. A request with neither `status` nor `failure` is still in
+/// flight.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NetworkRequest {
+    pub id: String,
+    pub method: String,
+    pub url: String,
+    pub resource_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+/// Exactly one of `text` (page-controlled) and `base64` (binary bodies).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResponseBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<Untrusted>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base64: Option<String>,
+    /// The body was longer than the size asked for.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -147,6 +241,8 @@ pub enum ErrorCode {
     StaleRef,
     /// The ref was never issued for this tab.
     UnknownRef,
+    /// The request id is not one of this tab's, or its body is gone.
+    UnknownRequest,
     /// The element exists but cannot be acted on (not visible, no box).
     NotInteractable,
     NavigationFailed,

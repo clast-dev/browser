@@ -1,0 +1,14 @@
+<!doctype html>
+<title>Evidence</title>
+<p>Logs to the console and fails a request on load.</p>
+<script>
+	console.log('hello from evidence');
+	console.warn('careful');
+	console.error('boom from evidence', 42);
+	setTimeout(() => {
+		throw new Error('thrown from evidence');
+	});
+	fetch('/missing.json').then(() => {
+		document.title = 'Evidence done';
+	});
+</script>
