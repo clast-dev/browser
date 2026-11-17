@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, ConsoleMessage, Context, Engine, EngineError, NetworkRequest,
-    PageSnapshot, Recorded, ResponseBody, Result, TabId, TabInfo, TraceSummary,
+    PageSnapshot, Recorded, ResponseBody, Result, TabId, TabInfo, TraceSummary, Usage,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -146,6 +146,7 @@ impl Engine for Chromium {
             Capability::Console,
             Capability::Network,
             Capability::ChromiumTrace,
+            Capability::Budget,
         ]
     }
 
@@ -164,6 +165,7 @@ impl Engine for Chromium {
             context: str_field(&reply, "browserContextId")?,
             tabs: Mutex::default(),
             next_tab: AtomicU64::new(1),
+            budget: std::sync::Mutex::default(),
         })
     }
 }
@@ -174,6 +176,29 @@ pub struct ChromiumContext {
     context: String,
     tabs: Mutex<HashMap<String, Slot>>,
     next_tab: AtomicU64,
+    /// Locked only inside the `tabs` lock, never across an await.
+    budget: std::sync::Mutex<Budget>,
+}
+
+/// The cap on loaded tabs, and the loads it let in that are not registered
+/// yet: they count as loaded, so two loads at once cannot pass the cap.
+#[derive(Default)]
+struct Budget {
+    max: Option<usize>,
+    loading: usize,
+}
+
+/// One load the budget let in. Drop it right after the tab is registered,
+/// with the `tabs` lock still held, so the tab is never counted twice or
+/// not at all; dropping it early (a failed load) gives the place back.
+struct Admission<'a>(Option<&'a std::sync::Mutex<Budget>>);
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        if let Some(budget) = self.0 {
+            budget.lock().unwrap_or_else(|e| e.into_inner()).loading -= 1;
+        }
+    }
 }
 
 /// A registered tab: loaded, or unloaded while idle.
@@ -188,8 +213,21 @@ struct Parked {
     info: TabInfo,
     refs: Refs,
     log: Arc<std::sync::Mutex<evidence::Log>>,
-    /// Held while the tab loads again, so two calls never load it twice.
+    /// Held while the tab loads again, so two calls never load it twice,
+    /// and while it unloads.
     restoring: Arc<Mutex<()>>,
+    /// Its page is still being closed: until then it counts as loaded.
+    closing: bool,
+}
+
+impl Slot {
+    /// Whether a page in the browser belongs to it, for the budget.
+    fn holds_page(&self) -> bool {
+        matches!(
+            self,
+            Slot::Live(_) | Slot::Unloaded(Parked { closing: true, .. })
+        )
+    }
 }
 
 /// Closes a page target when dropped, unless `target` was taken.
@@ -386,6 +424,7 @@ impl ChromiumContext {
             }
             Ok(parked) => parked,
         };
+        let admission = self.admit().await?;
         // Closes the new page unless it gets registered, also when this
         // call fails or is cancelled.
         let mut guard = TargetGuard {
@@ -413,6 +452,7 @@ impl ChromiumContext {
                 clast_browser_engine::report_reload(shown.to_owned());
                 let fresh = Arc::new(fresh);
                 registry.insert(tab.0.clone(), Slot::Live(fresh.clone()));
+                drop(admission);
                 guard.target = None;
                 Ok(InUse(fresh))
             }
@@ -460,6 +500,7 @@ impl ChromiumContext {
                 refs: std::mem::take(tab.refs.get_mut()),
                 log: tab.log.clone(),
                 restoring: restoring.clone(),
+                closing: true,
             };
             registry.insert(id.to_owned(), Slot::Unloaded(parked));
             tab
@@ -486,6 +527,7 @@ impl ChromiumContext {
             (true, true, Ok(info)) => {
                 if let Some(Slot::Unloaded(p)) = registry.get_mut(id) {
                     p.info = info;
+                    p.closing = false;
                 }
                 true
             }
@@ -512,6 +554,98 @@ impl ChromiumContext {
                 false
             }
         }
+    }
+
+    /// Room for one more loaded tab under the budget: while the cap is
+    /// reached, unloads the loaded tab no call is using that has been idle
+    /// longest. A tab whose page is still closing counts as loaded; with
+    /// no other tab to unload, this waits for that close. Fails with
+    /// [`EngineError::OverBudget`] when every loaded tab is in use.
+    async fn admit(&self) -> Result<Admission<'_>> {
+        let mut tried = std::collections::HashSet::new();
+        let mut reconciled = false;
+        loop {
+            let (max, victim, closing) = {
+                let registry = self.tabs.lock().await;
+                let mut budget = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(max) = budget.max else {
+                    return Ok(Admission(None));
+                };
+                let loaded = registry.values().filter(|s| s.holds_page()).count();
+                if loaded + budget.loading < max {
+                    budget.loading += 1;
+                    return Ok(Admission(Some(&self.budget)));
+                }
+                let now = Instant::now();
+                let victim = registry
+                    .iter()
+                    .filter_map(|(id, slot)| match slot {
+                        Slot::Live(t) if !tried.contains(id) && unused(t, Duration::ZERO) => {
+                            Some((t.idle_for(now), id.clone(), t.target.clone()))
+                        }
+                        _ => None,
+                    })
+                    .max_by_key(|(idle, id, _)| (*idle, std::cmp::Reverse(tab_number(id))));
+                let closing = registry.values().find_map(|slot| match slot {
+                    Slot::Unloaded(p) if p.closing => Some(p.restoring.clone()),
+                    _ => None,
+                });
+                (max, victim, closing)
+            };
+            let Some((_, id, target)) = victim else {
+                match closing {
+                    // Its unload holds this lock until the close settles.
+                    Some(lock) => {
+                        drop(lock.lock().await);
+                        continue;
+                    }
+                    // A page that went away on its own still has a loaded
+                    // registration; forget those once, then count again.
+                    None if !reconciled => {
+                        reconciled = true;
+                        if self.forget_gone_targets().await {
+                            tried.clear();
+                        }
+                        continue;
+                    }
+                    None => return Err(EngineError::OverBudget(max)),
+                }
+            };
+            // Unloaded or not (a call took it meanwhile), it is not tried
+            // again; the count is taken anew.
+            self.unload(&id, &target, Duration::ZERO).await;
+            tried.insert(id);
+        }
+    }
+
+    /// Unregisters loaded tabs whose page the browser no longer has (it
+    /// closed itself, or a timed-out close still ran), as `list_tabs` does.
+    /// Returns whether any went.
+    async fn forget_gone_targets(&self) -> bool {
+        let known: Vec<(String, String)> = self
+            .tabs
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(id, slot)| match slot {
+                Slot::Live(t) => Some((id.clone(), t.target.clone())),
+                Slot::Unloaded(_) => None,
+            })
+            .collect();
+        let Ok(live) = self.live_targets().await else {
+            return false;
+        };
+        let mut registry = self.tabs.lock().await;
+        let mut forgot = false;
+        for (id, target) in known {
+            if !live.contains_key(&target)
+                && matches!(registry.get(&id), Some(Slot::Live(t)) if t.target == target)
+            {
+                registry.remove(&id);
+                forgot = true;
+            }
+        }
+        forgot
     }
 
     async fn target_info(&self, target: &str) -> Result<TabInfo> {
@@ -878,13 +1012,36 @@ impl Context for ChromiumContext {
         Ok(unloaded)
     }
 
+    fn set_max_loaded_tabs(&self, max: Option<usize>) -> Result<()> {
+        self.budget.lock().unwrap_or_else(|e| e.into_inner()).max = max;
+        Ok(())
+    }
+
+    async fn usage(&self) -> Result<Usage> {
+        let registry = self.tabs.lock().await;
+        let loaded_tabs = registry.values().filter(|s| s.holds_page()).count();
+        let max_loaded_tabs = self.budget.lock().unwrap_or_else(|e| e.into_inner()).max;
+        Ok(Usage {
+            loaded_tabs,
+            unloaded_tabs: registry.len() - loaded_tabs,
+            max_loaded_tabs,
+        })
+    }
+
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
+        let admission = self.admit().await?;
         let target_id = self.create_target().await?;
+        // A cancelled open must not leave a page behind either.
+        let mut guard = TargetGuard {
+            cdp: self.cdp.clone(),
+            target: Some(target_id.clone()),
+        };
         let tab = match self.attach(&target_id, url, Arc::default()).await {
             Ok(tab) => Arc::new(tab),
             Err(e) => {
                 // The client never gets an id for it, so nobody else could
                 // close it: a failed open must not leave a tab behind.
+                guard.target = None;
                 self.close_target(&target_id).await;
                 return Err(e);
             }
@@ -892,7 +1049,10 @@ impl Context for ChromiumContext {
         // Idle counts from the end of the open, not before its load.
         tab.touch();
         let id = format!("t{}", self.next_tab.fetch_add(1, Ordering::Relaxed));
-        self.tabs.lock().await.insert(id.clone(), Slot::Live(tab));
+        let mut registry = self.tabs.lock().await;
+        registry.insert(id.clone(), Slot::Live(tab));
+        drop(admission);
+        guard.target = None;
         Ok(TabId(id))
     }
 
@@ -963,17 +1123,24 @@ impl Context for ChromiumContext {
     /// can see. A close that fails ambiguously is settled by asking the
     /// browser whether the target still exists.
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
-        let entry = {
-            let mut registry = self.tabs.lock().await;
-            match registry.get(&tab.0) {
-                None => return Err(EngineError::UnknownTab(tab.0.clone())),
-                Some(Slot::Unloaded(_)) => {
-                    // No page behind it.
-                    registry.remove(&tab.0);
-                    return Ok(());
+        let entry = loop {
+            let unloading = {
+                let mut registry = self.tabs.lock().await;
+                match registry.get(&tab.0) {
+                    None => return Err(EngineError::UnknownTab(tab.0.clone())),
+                    // Its page is still closing: wait for the unload, so the
+                    // tab keeps its place under the budget until the page
+                    // is gone (or is loaded again, and closed below).
+                    Some(Slot::Unloaded(p)) if p.closing => p.restoring.clone(),
+                    Some(Slot::Unloaded(_)) => {
+                        // No page behind it.
+                        registry.remove(&tab.0);
+                        return Ok(());
+                    }
+                    Some(Slot::Live(t)) => break t.clone(),
                 }
-                Some(Slot::Live(t)) => t.clone(),
-            }
+            };
+            drop(unloading.lock().await);
         };
         let closed = self
             .cdp
@@ -1495,6 +1662,150 @@ mod tests {
 
         tokio::time::sleep(2 * idle).await;
         assert_eq!(context.unload_idle(idle).await.unwrap(), [tab]);
+    }
+
+    /// A tab whose unload is still closing its page counts as loaded: a
+    /// load under the cap waits for that close instead of passing it, and
+    /// when the close fails and the tab comes back, it unloads the tab
+    /// properly first (Codex review on #635).
+    #[tokio::test]
+    async fn a_tab_still_unloading_counts_against_the_budget() {
+        let (_chromium, context) = capped_context(1).await;
+        let a = context.open_tab(None).await.unwrap();
+
+        // Park `a` as an unload does before it closes the page, holding
+        // its lock as the unload would.
+        let lock: Arc<Mutex<()>> = Arc::default();
+        let held = lock.clone().lock_owned().await;
+        let live = {
+            let mut registry = context.tabs.lock().await;
+            let Some(Slot::Live(tab)) = registry.remove(&a.0) else {
+                panic!("a is loaded")
+            };
+            let parked = Parked {
+                info: TabInfo {
+                    url: "about:blank".into(),
+                    title: String::new(),
+                },
+                refs: Refs::default(),
+                log: tab.log.clone(),
+                restoring: lock.clone(),
+                closing: true,
+            };
+            registry.insert(a.0.clone(), Slot::Unloaded(parked));
+            tab
+        };
+        assert_eq!(context.usage().await.unwrap().loaded_tabs, 1);
+        let opening = tokio::spawn({
+            let context = context.clone();
+            async move { context.open_tab(None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!opening.is_finished(), "admitted while a's page is open");
+
+        // The close failed: `a` is back, loaded. The open must unload it.
+        context
+            .tabs
+            .lock()
+            .await
+            .insert(a.0.clone(), Slot::Live(live));
+        drop(held);
+        let b = opening.await.unwrap().unwrap();
+        let usage = context.usage().await.unwrap();
+        assert_eq!((usage.loaded_tabs, usage.unloaded_tabs), (1, 1));
+        assert!(matches!(
+            context.slot(&a, |s| s.holds_page()).await,
+            Ok(false)
+        ));
+        assert!(matches!(
+            context.slot(&b, |s| s.holds_page()).await,
+            Ok(true)
+        ));
+    }
+
+    async fn capped_context(max: usize) -> (Chromium, Arc<ChromiumContext>) {
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            ..LaunchOptions::default()
+        };
+        let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+        let context = Arc::new(chromium.create_context().await.unwrap());
+        context.set_max_loaded_tabs(Some(max)).unwrap();
+        (chromium, context)
+    }
+
+    /// A page that went away on its own frees its place: the next open is
+    /// admitted without a `list_tabs` first (Codex review on #635).
+    #[tokio::test]
+    async fn a_page_gone_on_its_own_frees_its_place_under_the_budget() {
+        let (_chromium, context) = capped_context(1).await;
+        let gone = context.open_tab(None).await.unwrap();
+        let target = context.tab(&gone).await.unwrap().target.clone();
+        context
+            .cdp
+            .call(None, "Target.closeTarget", json!({ "targetId": target }))
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while context.live_targets().await.unwrap().contains_key(&target) {
+            assert!(std::time::Instant::now() < deadline, "target never closed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        context.open_tab(None).await.unwrap();
+        let usage = context.usage().await.unwrap();
+        assert_eq!((usage.loaded_tabs, usage.unloaded_tabs), (1, 0));
+    }
+
+    /// Closing a tab whose unload is still closing its page waits for that
+    /// unload, so the tab keeps its place until the page is gone (Codex
+    /// review on #635).
+    #[tokio::test]
+    async fn closing_a_tab_mid_unload_waits_for_its_page_to_close() {
+        let (_chromium, context) = capped_context(1).await;
+        let a = context.open_tab(None).await.unwrap();
+        let lock: Arc<Mutex<()>> = Arc::default();
+        let held = lock.clone().lock_owned().await;
+        let target = {
+            let mut registry = context.tabs.lock().await;
+            let Some(Slot::Live(tab)) = registry.remove(&a.0) else {
+                panic!("a is loaded")
+            };
+            let parked = Parked {
+                info: TabInfo {
+                    url: "about:blank".into(),
+                    title: String::new(),
+                },
+                refs: Refs::default(),
+                log: tab.log.clone(),
+                restoring: lock.clone(),
+                closing: true,
+            };
+            registry.insert(a.0.clone(), Slot::Unloaded(parked));
+            tab.target.clone()
+        };
+        let closing = tokio::spawn({
+            let context = context.clone();
+            let a = a.clone();
+            async move { context.close_tab(&a).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!closing.is_finished(), "closed while a's page is open");
+        assert_eq!(context.usage().await.unwrap().loaded_tabs, 1);
+
+        // The unload closes the page and finishes.
+        context.close_target(&target).await;
+        if let Some(Slot::Unloaded(p)) = context.tabs.lock().await.get_mut(&a.0) {
+            p.closing = false;
+        }
+        drop(held);
+        closing.await.unwrap().unwrap();
+        let usage = context.usage().await.unwrap();
+        assert_eq!((usage.loaded_tabs, usage.unloaded_tabs), (0, 0));
     }
 
     #[test]

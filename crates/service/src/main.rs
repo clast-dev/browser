@@ -2,7 +2,7 @@
 //! and serves workspaces on a local socket.
 //!
 //! ```text
-//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME]
+//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N]
 //! clast-browserd --install [--cache-dir DIR]
 //! ```
 //!
@@ -11,6 +11,10 @@
 //! `--unload-idle-after` unloads a tab no call has used for that long
 //! (`500ms`, `90s`, `10m`; default `10m`, `off` never); its next call
 //! reloads it and says so.
+//! `--max-loaded-tabs` caps each workspace's loaded tabs (default: no cap).
+//! Opening or reloading a tab past it unloads the workspace's least recently
+//! used idle tab first, and fails with `over_budget` when every loaded tab
+//! is in use.
 //!
 //! The owner token is written to `DIR/owner-token` (mode 0600) before the
 //! socket accepts connections. `CLAST_BROWSER_NO_SANDBOX=1` disables the
@@ -42,9 +46,10 @@ struct Args {
     cache_dir: PathBuf,
     window_size: Option<(u32, u32)>,
     unload_idle_after: Option<Duration>,
+    max_loaded_tabs: Option<usize>,
 }
 
-const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME]
+const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N]
        clast-browserd --install [--cache-dir DIR]";
 
 const DEFAULT_UNLOAD_IDLE_AFTER: Duration = Duration::from_secs(600);
@@ -76,6 +81,15 @@ fn bad_idle(text: &str) -> String {
     format!("--unload-idle-after wants a time like 500ms, 90s or 10m, or off; got {text}")
 }
 
+/// A whole number of tabs, at least 1.
+fn parse_max_tabs(s: &std::ffi::OsStr) -> Result<usize, String> {
+    let text = s.to_string_lossy();
+    text.parse()
+        .ok()
+        .filter(|&n: &usize| n > 0)
+        .ok_or_else(|| format!("--max-loaded-tabs wants a whole number of at least 1, got {text}"))
+}
+
 /// `1280x720` → (1280, 720).
 fn parse_size(s: &std::ffi::OsStr) -> Result<(u32, u32), String> {
     let text = s.to_string_lossy();
@@ -93,6 +107,7 @@ fn parse_args() -> Result<Mode, String> {
     let mut cache_dir = None;
     let mut window_size = None;
     let mut unload_idle_after = None;
+    let mut max_loaded_tabs = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
         let slot = match flag.to_str() {
@@ -102,6 +117,7 @@ fn parse_args() -> Result<Mode, String> {
             Some("--cache-dir") => &mut cache_dir,
             Some("--window-size") => &mut window_size,
             Some("--unload-idle-after") => &mut unload_idle_after,
+            Some("--max-loaded-tabs") => &mut max_loaded_tabs,
             Some("--install") => {
                 install = true;
                 continue;
@@ -128,6 +144,9 @@ fn parse_args() -> Result<Mode, String> {
             Some(s) => parse_idle(s.as_os_str())?,
             None => Some(DEFAULT_UNLOAD_IDLE_AFTER),
         },
+        max_loaded_tabs: max_loaded_tabs
+            .map(|s| parse_max_tabs(s.as_os_str()))
+            .transpose()?,
     }))
 }
 
@@ -230,7 +249,8 @@ async fn run(args: Args) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let browser_pid = engine.pid();
-    let (service, owner_token) = Service::new(engine, args.state_dir.join("traces"));
+    let (service, owner_token) =
+        Service::with_max_loaded_tabs(engine, args.state_dir.join("traces"), args.max_loaded_tabs);
 
     let token_path = args.state_dir.join("owner-token");
     let _ = std::fs::remove_file(&token_path);
@@ -283,6 +303,16 @@ mod tests {
         assert_eq!(parse("10m"), Ok(Some(Duration::from_secs(600))));
         assert_eq!(parse("off"), Ok(None));
         for bad in ["", "10", "0s", "1h", "s", "-1s", "307445734561825861m"] {
+            assert!(parse(bad).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn a_tab_cap_is_a_whole_number_of_at_least_one() {
+        let parse = |s: &str| parse_max_tabs(std::ffi::OsStr::new(s));
+        assert_eq!(parse("1"), Ok(1));
+        assert_eq!(parse("12"), Ok(12));
+        for bad in ["", "0", "-1", "2.5", "two", "off"] {
             assert!(parse(bad).is_err(), "{bad:?} accepted");
         }
     }

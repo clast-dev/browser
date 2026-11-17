@@ -12,7 +12,7 @@ use clast_browser_engine::{BodyContent, Capability, Context, Engine, EngineError
 use clast_browser_protocol::{
     Area, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level, NetworkLog,
     NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role,
-    ServerMessage, Snapshot, TabEntry, Untrusted,
+    ServerMessage, Snapshot, TabEntry, Untrusted, Usage,
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, TraceSummary};
 use sha2::{Digest, Sha256};
@@ -52,6 +52,8 @@ pub struct Service<E: Engine> {
     handshakes: Arc<Semaphore>,
     /// Where raw traces go; created on first use, readable by this user only.
     trace_dir: PathBuf,
+    /// Cap on loaded tabs for each new workspace.
+    max_loaded_tabs: Option<usize>,
 }
 
 enum Grant<W> {
@@ -77,6 +79,16 @@ impl<E: Engine> Service<E> {
     /// A service around a running engine that writes raw traces into
     /// `trace_dir`. Returns it with the owner token.
     pub fn new(engine: E, trace_dir: PathBuf) -> (Arc<Self>, String) {
+        Self::with_max_loaded_tabs(engine, trace_dir, None)
+    }
+
+    /// Like [`Service::new`], with every workspace capped at `max` loaded
+    /// tabs ([`Context::set_max_loaded_tabs`]).
+    pub fn with_max_loaded_tabs(
+        engine: E,
+        trace_dir: PathBuf,
+        max: Option<usize>,
+    ) -> (Arc<Self>, String) {
         let owner = random_hex();
         let service = Self {
             engine,
@@ -85,6 +97,7 @@ impl<E: Engine> Service<E> {
             next_workspace: 1.into(),
             handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
             trace_dir,
+            max_loaded_tabs: max,
         };
         (Arc::new(service), owner)
     }
@@ -232,6 +245,14 @@ impl<E: Engine> Service<E> {
                     })
                     .collect();
                 Ok(Reply::Tabs { tabs })
+            }
+            Op::Usage => {
+                let usage = ws.usage().await.map_err(error)?;
+                Ok(Reply::Usage(Usage {
+                    loaded_tabs: usage.loaded_tabs as u64,
+                    unloaded_tabs: usage.unloaded_tabs as u64,
+                    max_loaded_tabs: usage.max_loaded_tabs.map(|m| m as u64),
+                }))
             }
             Op::CloseTab { tab } => {
                 ws.close_tab(&TabId(tab)).await.map_err(error)?;
@@ -436,6 +457,11 @@ impl<E: Engine> Service<E> {
 
     async fn create_workspace(&self) -> Result<Reply, ErrorBody> {
         let context = self.engine.create_context().await.map_err(error)?;
+        if self.max_loaded_tabs.is_some() {
+            context
+                .set_max_loaded_tabs(self.max_loaded_tabs)
+                .map_err(error)?;
+        }
         let n = self
             .next_workspace
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -511,6 +537,7 @@ fn error(e: EngineError) -> ErrorBody {
         EngineError::NotInteractable(..) => ErrorCode::NotInteractable,
         EngineError::NavigationFailed(_) => ErrorCode::NavigationFailed,
         EngineError::Timeout(_) => ErrorCode::Timeout,
+        EngineError::OverBudget(_) => ErrorCode::OverBudget,
         EngineError::Unsupported(_) => ErrorCode::Unsupported,
         EngineError::Busy(_) => ErrorCode::Busy,
         EngineError::Engine(_) => ErrorCode::Engine,
@@ -537,6 +564,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::OpenTab { .. }
         | Op::TabInfo { .. }
         | Op::ListTabs
+        | Op::Usage
         | Op::CloseTab { .. }
         | Op::Console { .. }
         | Op::Network { .. }
@@ -551,6 +579,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::OpenTab { .. } | Op::TabInfo { .. } | Op::ListTabs | Op::CloseTab { .. } => {
             Capability::Open
         }
+        Op::Usage => Capability::Budget,
         Op::Navigate { .. } => Capability::Navigate,
         Op::Snapshot { .. } => Capability::Snapshot,
         Op::Click { .. } | Op::Type { .. } => Capability::Input,

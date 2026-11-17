@@ -69,6 +69,8 @@ pub enum Op {
     },
     /// The workspace's open tabs, in the order they were opened.
     ListTabs,
+    /// How many of the workspace's tabs are loaded, against its cap.
+    Usage,
     /// Closes the tab. Its id is never reused.
     CloseTab {
         tab: String,
@@ -200,6 +202,7 @@ pub enum Reply {
     Network(NetworkLog),
     ResponseBody(ResponseBody),
     Trace(TraceSummary),
+    Usage(Usage),
 }
 
 /// A performance trace, in milliseconds from its start; load timings count
@@ -253,6 +256,17 @@ pub struct Contributor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     pub total_ms: f64,
+}
+
+/// A workspace's tabs against its cap on loaded tabs, the service's memory
+/// budget. An unloaded tab holds no page in the browser.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Usage {
+    pub loaded_tabs: u64,
+    pub unloaded_tabs: u64,
+    /// Absent when the workspace has no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_loaded_tabs: Option<u64>,
 }
 
 /// `missed_events`: the service fell behind the browser at least once since
@@ -377,12 +391,20 @@ pub enum ErrorCode {
     NotInteractable,
     NavigationFailed,
     Timeout,
+    /// Loading a tab would pass the workspace's cap on loaded tabs, and
+    /// every loaded tab is in use, so none could be unloaded to make room.
+    OverBudget,
     /// The service's engine does not implement this operation.
     Unsupported,
     /// A resource the whole browser has one of is in use (the tracer, held
     /// by another tab or workspace). Try again later.
     Busy,
     Engine,
+    /// A code this client does not know yet, from a newer service. New
+    /// codes are added without a protocol version change; the message
+    /// still says what went wrong.
+    #[serde(other)]
+    Unknown,
 }
 
 #[cfg(test)]
@@ -415,6 +437,9 @@ mod tests {
         };
         let line = serde_json::to_string(&reply).unwrap();
         assert!(line.contains(r#""code":"stale_ref""#), "{line}");
+        let newer: ErrorBody =
+            serde_json::from_str(r#"{"code":"from_the_future","message":"m"}"#).unwrap();
+        assert_eq!(newer.code, ErrorCode::Unknown);
         assert!(!line.contains("notice"), "{line}");
         assert_eq!(serde_json::from_str::<ServerMessage>(&line).unwrap(), reply);
 

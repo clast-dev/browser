@@ -38,6 +38,8 @@ pub enum Capability {
     /// `chromium.*`: a performance trace of one tab, started and stopped
     /// around an action. Chromium only.
     ChromiumTrace,
+    /// Cap how many tabs a context keeps loaded, and report its usage.
+    Budget,
 }
 
 /// What a screenshot shows.
@@ -57,6 +59,15 @@ pub enum Area {
 pub struct PageSnapshot {
     pub url: String,
     pub text: String,
+}
+
+/// A context's tabs against its cap on loaded tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub loaded_tabs: usize,
+    pub unloaded_tabs: usize,
+    /// `None` when the context has no cap.
+    pub max_loaded_tabs: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +198,8 @@ pub enum EngineError {
     NavigationFailed(String),
     #[error("timed out: {0}")]
     Timeout(String),
+    #[error("all {0} loaded tabs are in use; wait for a call to finish or close a tab")]
+    OverBudget(usize),
     #[error("this engine does not support {0:?}")]
     Unsupported(Capability),
     /// A resource the whole browser has one of is in use, such as the
@@ -295,6 +308,22 @@ pub trait Context: Send + Sync + 'static {
     fn unload_idle(&self, idle: Duration) -> impl Future<Output = Result<Vec<TabId>>> + Send {
         let _ = idle;
         async { Ok(Vec::new()) }
+    }
+
+    /// Caps how many of the context's tabs are loaded at once (`None`: no
+    /// cap). Opening a tab, or loading an unloaded one again, past the cap
+    /// first unloads the tabs no call is using, least recently used first,
+    /// as [`Context::unload_idle`] does; when every loaded tab is in use it
+    /// fails with [`EngineError::OverBudget`]. Lowering the cap unloads
+    /// nothing until the next load.
+    fn set_max_loaded_tabs(&self, max: Option<usize>) -> Result<()> {
+        let _ = max;
+        Err(EngineError::Unsupported(Capability::Budget))
+    }
+
+    /// The context's loaded and unloaded tabs and its cap.
+    fn usage(&self) -> impl Future<Output = Result<Usage>> + Send {
+        async { Err(EngineError::Unsupported(Capability::Budget)) }
     }
 
     /// Body of a finished response, at most `max_bytes` of it.

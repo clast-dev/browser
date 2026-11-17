@@ -22,7 +22,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 pub use clast_browser_protocol::{
     Area, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Level, LoadTimings,
     LongTask, NetworkLog, NetworkRequest, Notice, ResponseBody, Role, Snapshot, TraceSummary,
-    Untrusted,
+    Untrusted, Usage,
 };
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
@@ -175,6 +175,16 @@ impl Client {
                     title: t.title,
                 })
                 .collect()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// How many of the workspace's tabs are loaded, against its cap. Past
+    /// the cap, opening or reloading a tab unloads the least recently used
+    /// idle one, or fails with [`ErrorCode::OverBudget`] when all are in use.
+    pub async fn usage(&mut self) -> Result<Usage> {
+        match self.request(Op::Usage).await? {
+            Reply::Usage(usage) => Ok(usage),
             other => Err(unexpected(other)),
         }
     }

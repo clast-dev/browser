@@ -50,6 +50,13 @@ Limits:
   its response carries a `reloaded` notice (`Client::take_notice`): form
   input, scroll, script state and history are gone, and refs from before
   are stale. Response bodies from before the unload are gone with the page.
+- `--max-loaded-tabs N` caps each workspace at N loaded tabs (no cap by
+  default). Opening a tab, or reloading an unloaded one, past the cap first
+  unloads the workspace's least recently used tab that no call is using, as
+  idle unloading does. When every loaded tab is in use, the call fails with
+  `over_budget`. `Client::usage` reports loaded and unloaded tabs and the
+  cap. The cap counts tabs, not bytes: an unloaded tab holds no page in the
+  browser, while the memory of a loaded one depends on its page.
 
 ## Snapshots and refs
 

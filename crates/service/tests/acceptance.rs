@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Area, Client, ErrorCode, Level, NetworkFilter, Notice, Role, Tab};
+use clast_browser_sdk::{Area, Client, ErrorCode, Level, NetworkFilter, Notice, Role, Tab, Usage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A running service in its own temporary state directory.
@@ -1149,4 +1149,121 @@ async fn an_idle_tab_unloads_and_its_next_call_reloads_it() {
     assert!(ws.list_tabs().await.unwrap().is_empty());
     let err = ws.snapshot(&Tab(tab.0.clone())).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+}
+
+fn usage(loaded: u64, unloaded: u64, max: Option<u64>) -> Usage {
+    Usage {
+        loaded_tabs: loaded,
+        unloaded_tabs: unloaded,
+        max_loaded_tabs: max,
+    }
+}
+
+#[tokio::test]
+async fn a_tab_past_the_budget_unloads_the_least_recently_used_one() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--max-loaded-tabs", "2", "--unload-idle-after", "off"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    assert_eq!(ws.usage().await.unwrap(), usage(0, 0, Some(2)));
+
+    let counter = format!("{base}/counter.html");
+    let a = ws.open_tab(Some(&counter)).await.unwrap();
+    let add = ref_of(
+        &ws.snapshot(&a).await.unwrap().content.text,
+        r#"button "Add one""#,
+    );
+    ws.click(&a, &add).await.unwrap();
+    let b = ws
+        .open_tab(Some(&format!("{base}/other.html")))
+        .await
+        .unwrap();
+    // `a` is used after `b`, so `b` is the least recently used.
+    ws.snapshot(&a).await.unwrap();
+    assert_eq!(ws.usage().await.unwrap(), usage(2, 0, Some(2)));
+
+    let c = ws.open_tab(None).await.unwrap();
+    assert_eq!(ws.usage().await.unwrap(), usage(2, 1, Some(2)));
+    let kept = ws.snapshot(&a).await.unwrap().content.text;
+    assert!(
+        kept.contains(r#"heading "Count: 1""#),
+        "a kept its page: {kept}"
+    );
+    assert_eq!(ws.take_notice(), None);
+
+    // Loading `b` again counts against the budget too: it unloads `c`,
+    // now the least recently used, and the client hears about `b`.
+    ws.snapshot(&b).await.unwrap();
+    assert_eq!(
+        ws.take_notice(),
+        Some(Notice::Reloaded {
+            tab: b.0.clone(),
+            url: format!("{base}/other.html")
+        })
+    );
+    assert_eq!(ws.usage().await.unwrap(), usage(2, 1, Some(2)));
+    let tabs = ws.list_tabs().await.unwrap();
+    assert_eq!(tabs.len(), 3, "unloaded tabs stay listed");
+    ws.snapshot(&c).await.unwrap();
+    assert!(
+        matches!(ws.take_notice(), Some(Notice::Reloaded { tab, .. }) if tab == c.0),
+        "c had been unloaded"
+    );
+}
+
+#[tokio::test]
+async fn a_tab_past_the_budget_is_refused_while_every_loaded_one_is_in_use() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--max-loaded-tabs", "1"])
+            .env("CLAST_BROWSER_CDP_TIMEOUT_MS", "2000");
+    })
+    .await;
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut busy = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let mut other = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = busy
+        .open_tab(Some(&format!("{base}/hang.html")))
+        .await
+        .unwrap();
+    let hang = ref_of(
+        &busy.snapshot(&tab).await.unwrap().content.text,
+        r#"button "Hang""#,
+    );
+    busy.click(&tab, &hang).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // This click cannot be answered while the page loops: the tab stays in
+    // use until the call times out.
+    let stuck = tokio::spawn(async move { busy.click(&tab, &hang).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let err = other.open_tab(None).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::OverBudget), "{err}");
+    assert_eq!(other.usage().await.unwrap(), usage(1, 0, Some(1)));
+
+    let err = stuck.await.unwrap().unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Timeout), "{err}");
+    // Idle now: the next tab takes its place.
+    let fresh = other.open_tab(None).await.unwrap();
+    assert_eq!(other.usage().await.unwrap(), usage(1, 1, Some(1)));
+    assert_eq!(other.tab_info(&fresh).await.unwrap().url, "about:blank");
+}
+
+#[tokio::test]
+async fn without_a_budget_usage_reports_no_cap() {
+    let service = Service::start().await;
+    let mut ws = service.workspace().await;
+    ws.open_tab(None).await.unwrap();
+    assert_eq!(ws.usage().await.unwrap(), usage(1, 0, None));
 }
