@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
-use clast_browser_sdk::{Client, ErrorCode, Role};
+use clast_browser_sdk::{Client, ErrorCode, Evidence, EvidenceKind, Role, Step, Tab};
 use clast_browser_service::Service;
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 struct Running {
@@ -454,5 +455,159 @@ async fn after_an_idle_exit_old_tab_ids_stay_retired() {
     assert!(service.exit_if_idle(Duration::ZERO).await);
     let err = ws.snapshot(&new).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert_eq!(ws.take_notice(), Some(clast_browser_sdk::Notice::Restarted));
+}
+
+fn steps(json: serde_json::Value) -> Vec<Step> {
+    serde_json::from_value(json).unwrap()
+}
+
+/// #614: five steps in one call, then the evidence it captured.
+#[tokio::test]
+async fn a_workflow_runs_its_steps_in_one_call() {
+    let service = start().await;
+    let mut ws = service.workspace().await;
+    let tab = ws.open_tab(None).await.unwrap();
+
+    let report = ws
+        .workflow(
+            &tab,
+            steps(json!([
+                { "step": "navigate", "url": "http://fixture.test/a" },
+                { "step": "wait", "text": "Fake button" },
+                { "step": "assert", "visible": { "selector": "button" } },
+                { "step": "assert", "visible": { "ref": "e1" } },
+                { "step": "assert", "text": "Fake page" },
+            ])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.passed, 5);
+    assert_eq!(report.failed, None);
+    assert_eq!(report.url.as_deref(), Some("http://fixture.test/a"));
+    assert_eq!(report.title.unwrap().text, FAKE_TITLE);
+    // The fake engine takes no screenshots, so a snapshot is all there is.
+    let [handle] = &report.evidence[..] else {
+        panic!("{:?}", report.evidence)
+    };
+    assert_eq!(handle.kind, EvidenceKind::Snapshot);
+    match ws.evidence(&handle.handle).await.unwrap() {
+        Evidence::Snapshot(snap) => {
+            assert_eq!(snap.url, "http://fixture.test/a");
+            assert_eq!(snap.content.text, FAKE_SNAPSHOT);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_failing_step_stops_the_workflow_and_is_named() {
+    let service = start().await;
+    let mut ws = service.workspace().await;
+    let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+
+    // Were the third step run, it would never finish.
+    let report = ws
+        .workflow(
+            &tab,
+            steps(json!([
+                { "step": "assert", "text": "Fake button" },
+                { "step": "assert", "text": "Not on the page" },
+                { "step": "navigate", "url": FAKE_BLOCKING_URL },
+            ])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.passed, 1);
+    let failed = report.failed.unwrap();
+    assert_eq!(failed.step, 2);
+    assert_eq!(failed.error.code, ErrorCode::AssertionFailed);
+    assert!(
+        failed.error.message.contains("Not on the page"),
+        "{failed:?}"
+    );
+    assert_eq!(report.url.as_deref(), Some("http://fixture.test/a"));
+    assert_eq!(
+        report.evidence.len(),
+        1,
+        "evidence is captured on failure too"
+    );
+
+    let failed = |r: clast_browser_sdk::WorkflowReport| r.failed.unwrap().error.code;
+    let wait = steps(json!([{ "step": "wait", "text": "never", "timeout_ms": 250 }]));
+    let r = ws.workflow(&tab, wait).await.unwrap();
+    assert_eq!(failed(r), ErrorCode::Timeout);
+    let hidden = steps(json!([{ "step": "assert", "visible": { "selector": "#none" } }]));
+    let r = ws.workflow(&tab, hidden).await.unwrap();
+    assert_eq!(failed(r), ErrorCode::AssertionFailed);
+    let broken = steps(json!([{ "step": "wait", "visible": { "selector": "a((" } }]));
+    let r = ws.workflow(&tab, broken).await.unwrap();
+    assert_eq!(
+        failed(r),
+        ErrorCode::BadRequest,
+        "a broken selector is no timeout"
+    );
+    // The fake engine cannot click: the step says so instead of the call.
+    let click = steps(json!([{ "step": "click", "selector": "button" }]));
+    let r = ws.workflow(&tab, click).await.unwrap();
+    assert_eq!(failed(r), ErrorCode::Unsupported);
+}
+
+#[tokio::test]
+async fn a_malformed_workflow_runs_no_step() {
+    let service = start().await;
+    let mut ws = service.workspace().await;
+    let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+
+    let err = ws.workflow(&tab, Vec::new()).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
+    let long = steps(json!([
+        { "step": "navigate", "url": FAKE_BLOCKING_URL },
+        { "step": "wait", "text": "x", "timeout_ms": 600_000 },
+    ]));
+    let err = ws.workflow(&tab, long).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
+    let err = ws
+        .workflow(
+            &Tab("t99".into()),
+            steps(json!([{ "step": "assert", "text": "x" }])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err.failed.unwrap().error.code, ErrorCode::UnknownTab);
+}
+
+/// #614: evidence handles belong to one workspace and its browser context.
+#[tokio::test]
+async fn evidence_stays_in_its_workspace_and_expires_with_its_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let config = clast_browser_service::Config {
+        files_dir: dir.path().join("files"),
+        max_loaded_tabs: None,
+        relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+    };
+    let (service, owner) = Service::with_config(FakeEngine, config);
+    tokio::spawn(service.clone().serve(listener));
+    let running = Running {
+        socket,
+        owner,
+        _dir: dir,
+    };
+    let mut ws = running.workspace().await;
+    let mut other = running.workspace().await;
+    let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let assert = steps(json!([{ "step": "assert", "text": "Fake" }]));
+    let report = ws.workflow(&tab, assert).await.unwrap();
+    let handle = report.evidence[0].handle.clone();
+
+    let err = other.evidence(&handle).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownEvidence), "{err}");
+    assert!(ws.evidence(&handle).await.is_ok(), "the owner still has it");
+
+    assert!(service.exit_if_idle(Duration::ZERO).await);
+    let err = ws.evidence(&handle).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownEvidence), "{err}");
     assert_eq!(ws.take_notice(), Some(clast_browser_sdk::Notice::Restarted));
 }

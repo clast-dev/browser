@@ -1,4 +1,4 @@
-//! #611 contract: each MCP tool, driven over stdio on the real
+//! #611 and #614 contract: each MCP tool, driven over stdio on the real
 //! `clast-browser-mcp` binary, against a real service and Chromium running in
 //! this test process and the pages in `browser/fixtures/`.
 
@@ -279,6 +279,8 @@ async fn lists_the_tools() {
             "console",
             "network",
             "response_body",
+            "workflow",
+            "evidence",
             "chromium_trace_start",
             "chromium_trace_stop",
             "chromium_record_start",
@@ -859,4 +861,73 @@ async fn evidence_arguments_are_checked_before_the_service() {
         assert!(err.starts_with("bad_request: "), "{tool} {args}: {err}");
     }
     assert_eq!(mcp.ok("tabs", json!({})).await, "no open tabs");
+}
+
+/// #614: one call runs the steps and prints the outcome, the final state
+/// and evidence handles; the handles fetch a snapshot and an image.
+#[tokio::test]
+async fn a_workflow_runs_in_one_call_and_its_evidence_is_fetched_by_handle() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({})).await;
+    let url = format!("{base}/workflow.html");
+    let out = mcp
+        .ok(
+            "workflow",
+            json!({ "tab": "t1", "steps": [
+                { "step": "navigate", "url": url },
+                { "step": "type", "selector": "#who", "text": "Ada" },
+                { "step": "click", "selector": "#save" },
+                { "step": "wait", "text": "Saved Ada" },
+                { "step": "assert", "visible": { "selector": "#done" } },
+            ] }),
+        )
+        .await;
+    assert!(out.starts_with("all 5 steps passed\ntab t1 at "), "{out}");
+    let handle = |kind: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(&format!("{kind}: ")))
+            .and_then(|l| l.split_whitespace().next())
+            .unwrap_or_else(|| panic!("no {kind} handle in {out}"))
+            .to_owned()
+    };
+    let snap = mcp
+        .ok("evidence", json!({ "handle": handle("snapshot") }))
+        .await;
+    assert!(
+        snap.contains("<<<untrusted-page-content") && snap.contains("Saved Ada"),
+        "{snap}"
+    );
+    let (err, content) = mcp
+        .tool("evidence", json!({ "handle": handle("screenshot") }))
+        .await;
+    assert!(!err && content[0]["type"] == "image", "{content:?}");
+
+    let out = mcp
+        .ok(
+            "workflow",
+            json!({ "tab": "t1", "steps": [
+                { "step": "navigate", "url": url },
+                { "step": "assert", "text": "Saved" },
+            ] }),
+        )
+        .await;
+    assert!(
+        out.starts_with("step 2 of 2 failed (1 before it passed)\nassertion_failed: "),
+        "{out}"
+    );
+    let err = mcp.err("evidence", json!({ "handle": "ev-nope" })).await;
+    assert!(err.starts_with("unknown_evidence: "), "{err}");
+    for steps in [
+        json!([]),
+        json!([{ "step": "jump" }]),
+        json!("navigate"),
+        json!([{ "step": "click", "ref": "e1", "selector": "#save" }]),
+        json!([{ "step": "wait", "text": "Saved", "timeout": 30000 }]),
+    ] {
+        let err = mcp
+            .err("workflow", json!({ "tab": "t1", "steps": steps }))
+            .await;
+        assert!(err.starts_with("bad_request: "), "{steps}: {err}");
+    }
 }

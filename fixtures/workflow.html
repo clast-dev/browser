@@ -1,0 +1,16 @@
+<!doctype html>
+<title>Workflow</title>
+<input id="who" aria-label="Name" />
+<button
+	id="save"
+	onclick="
+		setTimeout(() => {
+			done.textContent = 'Saved ' + who.value;
+			done.hidden = false;
+		}, 300)
+	"
+>
+	Save
+</button>
+<p id="done" hidden>pending</p>
+<a href="counter.html">Next page</a>

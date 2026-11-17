@@ -27,6 +27,9 @@ pub enum Capability {
     Snapshot,
     /// Click and type by ref.
     Input,
+    /// Find an element by CSS selector and tell whether an element is
+    /// visible.
+    Locate,
     Screenshot,
     /// Read a tab's console messages and uncaught exceptions. Only the
     /// tab's own documents for now: out-of-process iframes and workers are
@@ -205,6 +208,8 @@ pub enum EngineError {
     StaleRef(String),
     #[error("ref {0} was never issued for this tab")]
     UnknownRef(String),
+    #[error("invalid selector {0}")]
+    InvalidSelector(String),
     #[error("element {0} cannot be acted on: {1}")]
     NotInteractable(String, String),
     #[error("unknown request {0}, or its body is no longer kept")]
@@ -349,6 +354,27 @@ pub trait Context: Send + Sync + 'static {
     /// The context's loaded and unloaded tabs and its cap.
     fn usage(&self) -> impl Future<Output = Result<Usage>> + Send {
         async { Err(EngineError::Unsupported(Capability::Budget)) }
+    }
+
+    /// The first element in the tab's current document that matches the CSS
+    /// `selector`, as a ref in the same series as snapshot refs (an element
+    /// a snapshot already named keeps its ref). `None` when nothing matches;
+    /// [`EngineError::InvalidSelector`] when the selector does not parse.
+    fn locate(
+        &self,
+        tab: &TabId,
+        selector: &str,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
+        let _ = (tab, selector);
+        async { Err(EngineError::Unsupported(Capability::Locate)) }
+    }
+
+    /// Whether the element behind `r` is visible: attached, with a size,
+    /// and not hidden by CSS. Being covered by another element or scrolled
+    /// out of view still counts as visible.
+    fn is_visible(&self, tab: &TabId, r: &str) -> impl Future<Output = Result<bool>> + Send {
+        let _ = (tab, r);
+        async { Err(EngineError::Unsupported(Capability::Locate)) }
     }
 
     /// Body of a finished response, at most `max_bytes` of it.

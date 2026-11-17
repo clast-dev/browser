@@ -51,6 +51,16 @@ const HIT_CHECK: &str = "function (x, y) {
     return hit && (hit === this || this.contains(hit)) ? 'ok' : 'covered';
 }";
 
+/// Run on an element in an isolated world: `visible` when it is attached,
+/// has a size and CSS does not hide it.
+const VISIBLE_CHECK: &str = "function () {
+    if (!this.isConnected || !this.getBoundingClientRect) return 'hidden';
+    const r = this.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return 'hidden';
+    const shown = this.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    return shown ? 'visible' : 'hidden';
+}";
+
 #[derive(Debug, Clone)]
 pub struct LaunchOptions {
     /// Run without Chromium's sandbox, for kernels that block it.
@@ -152,6 +162,7 @@ impl Engine for Chromium {
             Capability::Navigate,
             Capability::Snapshot,
             Capability::Input,
+            Capability::Locate,
             Capability::Screenshot,
             Capability::Console,
             Capability::Network,
@@ -366,6 +377,11 @@ struct Tab {
     target: String,
     session: String,
     refs: Mutex<Refs>,
+    /// The isolated world element checks run in, with the loader id of the
+    /// document it belongs to. Made once per document: Chromium keeps every
+    /// world until the frame navigates, so a world per check would pile up
+    /// while a workflow polls.
+    world: Mutex<Option<(String, i64)>>,
     /// Held for each navigate, snapshot and action, so a navigation never
     /// runs between resolving a ref and acting on it.
     busy: Mutex<()>,
@@ -940,6 +956,7 @@ impl Shared {
             target: target.to_owned(),
             session,
             refs: Mutex::default(),
+            world: Mutex::default(),
             busy: Mutex::default(),
             log,
             recorder,
@@ -1056,24 +1073,44 @@ impl Shared {
             .to_owned())
     }
 
-    /// The element as an object in a fresh isolated world of the main frame.
-    async fn isolated_element(&self, tab: &Tab, r: &str, node: i64, group: &str) -> Result<String> {
+    /// The isolated world of the main frame's current document: its
+    /// execution context id. The page's own scripts cannot reach or patch it.
+    async fn isolated_world(&self, tab: &Tab) -> Result<i64> {
         let tree = self.call(tab, "Page.getFrameTree", json!({})).await?;
         let frame = tree
-            .pointer("/frameTree/frame/id")
-            .and_then(Value::as_str)
+            .pointer("/frameTree/frame")
             .ok_or_else(|| EngineError::Engine("frame tree without a main frame".into()))?;
+        let (id, loader) = (str_field(frame, "id")?, str_field(frame, "loaderId")?);
+        let mut cached = tab.world.lock().await;
+        if let Some((l, context)) = cached.as_ref()
+            && *l == loader
+        {
+            return Ok(*context);
+        }
         let world = self
             .call(
                 tab,
                 "Page.createIsolatedWorld",
-                json!({ "frameId": frame, "worldName": "clast-click" }),
+                json!({ "frameId": id, "worldName": "clast-click" }),
             )
             .await?;
         let context = world
             .get("executionContextId")
             .and_then(Value::as_i64)
             .ok_or_else(|| EngineError::Engine("isolated world without a context".into()))?;
+        *cached = Some((loader, context));
+        Ok(context)
+    }
+
+    /// After a call into the isolated world failed: the world may be gone
+    /// without a new document, so the next check makes another.
+    async fn forget_world(&self, tab: &Tab) {
+        *tab.world.lock().await = None;
+    }
+
+    /// The element as an object in the isolated world of the main frame.
+    async fn isolated_element(&self, tab: &Tab, r: &str, node: i64, group: &str) -> Result<String> {
+        let context = self.isolated_world(tab).await?;
         let object = self
             .on_element(
                 tab,
@@ -1081,7 +1118,11 @@ impl Shared {
                 "DOM.resolveNode",
                 json!({ "backendNodeId": node, "executionContextId": context, "objectGroup": group }),
             )
-            .await?;
+            .await;
+        if object.is_err() {
+            self.forget_world(tab).await;
+        }
+        let object = object?;
         object
             .pointer("/object/objectId")
             .and_then(Value::as_str)
@@ -1408,6 +1449,101 @@ impl Context for ChromiumContext {
         )
         .await?;
         self.checked_click(&tab, r, node, x, y).await
+    }
+
+    async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<String>> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.busy.lock().await;
+        let (loader, _) = self.document(&tab).await?;
+        let group = "clast-locate";
+        let node = async {
+            let context = self.isolated_world(&tab).await?;
+            let found = self
+                .call(
+                    &tab,
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": format!("document.querySelector({})", json!(selector)),
+                        "contextId": context,
+                        "objectGroup": group,
+                    }),
+                )
+                .await;
+            if found.is_err() {
+                self.forget_world(&tab).await;
+            }
+            let found = found?;
+            if found.get("exceptionDetails").is_some() {
+                return Err(EngineError::InvalidSelector(selector.to_owned()));
+            }
+            let Some(object) = found.pointer("/result/objectId").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let node = self
+                .call(&tab, "DOM.describeNode", json!({ "objectId": object }))
+                .await?;
+            node.pointer("/node/backendNodeId")
+                .and_then(Value::as_i64)
+                .map(Some)
+                .ok_or_else(|| EngineError::Engine("node without a backend id".into()))
+        }
+        .await;
+        let _ = self
+            .call(
+                &tab,
+                "Runtime.releaseObjectGroup",
+                json!({ "objectGroup": group }),
+            )
+            .await;
+        // As for a snapshot: a navigation meanwhile would pair the ref with
+        // the wrong document, and a commit can destroy the isolated world or
+        // the found object mid-call, failing it.
+        let moved = match self.document(&tab).await {
+            Ok((after, _)) => after != loader,
+            Err(e) => return Err(node.err().unwrap_or(e)),
+        };
+        if moved && !matches!(node, Err(EngineError::InvalidSelector(_))) {
+            return Err(EngineError::Engine(
+                "page navigated while locating; retry".into(),
+            ));
+        }
+        let Some(node) = node? else {
+            return Ok(None);
+        };
+        let mut refs = tab.refs.lock().await;
+        refs.enter(&loader);
+        Ok(Some(refs.assign(node)))
+    }
+
+    async fn is_visible(&self, tab: &TabId, r: &str) -> Result<bool> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.busy.lock().await;
+        let (loader, _) = self.document(&tab).await?;
+        let node = self.element(&tab, r).await?;
+        let group = "clast-visible";
+        let seen = async {
+            let object = self.isolated_element(&tab, r, node, group).await?;
+            self.on_isolated(&tab, &object, VISIBLE_CHECK, json!([]))
+                .await
+        }
+        .await;
+        let _ = self
+            .call(
+                &tab,
+                "Runtime.releaseObjectGroup",
+                json!({ "objectGroup": group }),
+            )
+            .await;
+        // A commit meanwhile destroys the world or the element mid-call.
+        if seen.is_err()
+            && let Ok((after, _)) = self.document(&tab).await
+            && after != loader
+        {
+            return Err(EngineError::Engine(
+                "page navigated while checking visibility; retry".into(),
+            ));
+        }
+        Ok(seen? == "visible")
     }
 
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {

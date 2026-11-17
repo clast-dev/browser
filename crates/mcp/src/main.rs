@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use clast_browser_sdk::{
-    Area, Client, ConsoleLog, Endpoint, Error, Level, NetworkFilter, NetworkLog, Notice,
-    ResponseBody, Tab, TraceSummary, describe_notice,
+    Area, Client, ConsoleLog, Endpoint, Error, Evidence, EvidenceKind, Level, NetworkFilter,
+    NetworkLog, Notice, ResponseBody, Step, Tab, TraceSummary, WorkflowReport, describe_notice,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -268,6 +268,8 @@ enum Kind {
     Count,
     /// One of these strings.
     OneOf(&'static [&'static str]),
+    /// A list of workflow steps.
+    Steps,
 }
 
 /// One argument: name, type, and whether it is required.
@@ -306,6 +308,8 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("max_bytes", Kind::Count, false),
         ],
         "tabs" => &[],
+        "workflow" => &[TAB, ("steps", Kind::Steps, true)],
+        "evidence" => &[("handle", Kind::Str, true)],
         _ => return None,
     })
 }
@@ -322,6 +326,12 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
             Kind::Bool => value.is_boolean(),
             Kind::Count => value.is_u64(),
             Kind::OneOf(allowed) => value.as_str().is_some_and(|v| allowed.contains(&v)),
+            Kind::Steps => {
+                if let Err(e) = serde_json::from_value::<Vec<Step>>(value.clone()) {
+                    return Err(format!("argument {key}: {e}"));
+                }
+                true
+            }
         };
         if !fits {
             let wanted = match kind {
@@ -329,6 +339,7 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
                 Kind::Bool => "true or false".to_owned(),
                 Kind::Count => "a whole number from 0".to_owned(),
                 Kind::OneOf(allowed) => format!("one of {}", allowed.join(", ")),
+                Kind::Steps => unreachable!("reported above"),
             };
             return Err(format!("argument {key} must be {wanted}"));
         }
@@ -562,6 +573,30 @@ impl Session {
                     rec.duration_ms, rec.frames, rec.file
                 ))]
             }
+            "workflow" => {
+                let steps: Vec<Step> = serde_json::from_value(args["steps"].clone())
+                    .expect("parse_call checked the steps");
+                let total = steps.len();
+                let report = c.workflow(&tab, steps).await;
+                *notice = c.take_notice();
+                vec![text_item(workflow_text(&tab, total, &report?))]
+            }
+            "evidence" => {
+                let evidence = c.evidence(arg("handle")).await;
+                *notice = c.take_notice();
+                match evidence? {
+                    Evidence::Snapshot(snap) => vec![text_item(format!(
+                        "url: {}\n{}",
+                        snap.url,
+                        snap.content.marked()
+                    ))],
+                    Evidence::Screenshot(png) => vec![json!({
+                        "type": "image",
+                        "mimeType": "image/png",
+                        "data": base64::engine::general_purpose::STANDARD.encode(png),
+                    })],
+                }
+            }
             other => unreachable!("parse_call admits only known tools, not {other}"),
         };
         if broken {
@@ -732,6 +767,39 @@ fn trace_text(t: &TraceSummary) -> String {
     out.join("\n")
 }
 
+/// The outcome first (all passed, or which step failed and why), then the
+/// tab's final state and the evidence handles.
+fn workflow_text(tab: &Tab, total: usize, r: &WorkflowReport) -> String {
+    let mut out = vec![match &r.failed {
+        None => format!("all {total} steps passed"),
+        Some(f) => {
+            let code = serde_json::to_value(f.error.code).unwrap_or_default();
+            format!(
+                "step {} of {total} failed ({} before it passed)\n{}: {}",
+                f.step,
+                r.passed,
+                code.as_str().unwrap_or("unknown"),
+                f.error.message
+            )
+        }
+    }];
+    out.push(match (&r.url, &r.title) {
+        (Some(url), Some(title)) => format!("tab {} at {url}\ntitle: {}", tab.0, title.marked()),
+        _ => format!("tab {}: state unavailable", tab.0),
+    });
+    if r.evidence.is_empty() {
+        out.push("no evidence captured".into());
+    }
+    for e in &r.evidence {
+        let kind = match e.kind {
+            EvidenceKind::Snapshot => "snapshot",
+            EvidenceKind::Screenshot => "screenshot",
+        };
+        out.push(format!("{kind}: {} (fetch it with evidence)", e.handle));
+    }
+    out.join("\n")
+}
+
 fn text_item(text: String) -> Value {
     json!({ "type": "text", "text": text })
 }
@@ -753,6 +821,41 @@ fn initialize(params: &Value) -> Value {
             "A shared browser. Open a tab, take a snapshot, then act on elements by the ref the snapshot printed for that tab. {UNTRUSTED_NOTE}"
         ),
     })
+}
+
+/// JSON Schema of one workflow step: one shape per form `Step` decodes,
+/// each with exactly its fields.
+fn step_schema() -> Value {
+    let string = json!({ "type": "string" });
+    let target = json!({
+        "oneOf": [
+            { "type": "object", "properties": { "ref": string }, "required": ["ref"], "additionalProperties": false },
+            { "type": "object", "properties": { "selector": string }, "required": ["selector"], "additionalProperties": false },
+        ],
+    });
+    let wait = json!({ "type": "integer", "minimum": 0, "maximum": 60000 });
+    let mut shapes = vec![("navigate", json!({ "url": string }), vec!["url"])];
+    for (key, kind) in [("ref", &string), ("selector", &string)] {
+        shapes.push(("click", json!({ key: kind }), vec![key]));
+        shapes.push((
+            "type",
+            json!({ key: kind, "text": string }),
+            vec![key, "text"],
+        ));
+    }
+    for (key, kind) in [("text", &string), ("visible", &target)] {
+        shapes.push(("wait", json!({ key: kind, "timeout_ms": wait }), vec![key]));
+        shapes.push(("assert", json!({ key: kind }), vec![key]));
+    }
+    let one_of: Vec<Value> = shapes
+        .into_iter()
+        .map(|(step, mut props, mut required)| {
+            props["step"] = json!({ "const": step });
+            required.insert(0, "step");
+            json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
+        })
+        .collect();
+    json!({ "oneOf": one_of })
 }
 
 fn tools() -> Value {
@@ -829,6 +932,19 @@ fn tools() -> Value {
                 "request": { "type": "string", "description": "Request id from network." },
                 "max_bytes": { "type": "integer", "minimum": 0 },
             }), &["tab", "request"]),
+        },
+        {
+            "name": "workflow",
+            "description": "Run several steps on a tab in one call, in order, stopping at the first that fails. Returns which step failed and why (or that all passed), the tab's final URL and title, and handles to a snapshot and screenshot taken at the end; fetch those with evidence only if you need them. Steps: {\"step\":\"navigate\",\"url\":U}, {\"step\":\"click\",\"ref\":R} or {\"step\":\"click\",\"selector\":CSS}, {\"step\":\"type\",\"ref\" or \"selector\",\"text\":T}, {\"step\":\"wait\",\"text\":T or \"visible\":{\"ref\" or \"selector\"},\"timeout_ms\":N} (default 5000, at most 60000), {\"step\":\"assert\",\"text\":T or \"visible\":{...}}. Text conditions match the tab's snapshot text. A selector names the first matching element when the step runs.",
+            "inputSchema": schema(json!({
+                "tab": tab,
+                "steps": { "type": "array", "minItems": 1, "maxItems": 64, "items": step_schema() },
+            }), &["tab", "steps"]),
+        },
+        {
+            "name": "evidence",
+            "description": format!("Fetch a snapshot or screenshot a workflow captured, by the handle it printed. Handles belong to this session's workspace and expire when its browser restarts or newer evidence pushes them out. {UNTRUSTED_NOTE}"),
+            "inputSchema": schema(json!({ "handle": { "type": "string" } }), &["handle"]),
         },
         {
             "name": "chromium_trace_start",

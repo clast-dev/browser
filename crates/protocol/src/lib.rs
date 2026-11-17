@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 /// Bumped on any incompatible change to the messages below. 2: the
 /// `restarted` notice, which a version 1 client cannot decode. Since 2,
 /// unknown notices and error codes decode as `Unknown`, so new ones no
-/// longer need a bump.
+/// longer need a bump. A new [`Op`] (such as `workflow`) needs no bump
+/// either, but only works one way: an older service cannot decode it and
+/// closes the connection, so ship the service no older than its clients.
 pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -160,6 +162,181 @@ pub enum Op {
     ChromiumRecordStop {
         tab: String,
     },
+    /// Runs `steps` on the tab in order and stops at the first that fails.
+    /// The reply says which step failed, or that all passed, with the tab's
+    /// final state and handles to evidence captured at the end.
+    Workflow {
+        tab: String,
+        steps: Vec<Step>,
+    },
+    /// Evidence a [`Op::Workflow`] of this workspace captured: a
+    /// [`Reply::Snapshot`] or a [`Reply::Screenshot`]. Handles expire with
+    /// the workspace's browser context, and another workspace's handle
+    /// answers [`ErrorCode::UnknownEvidence`].
+    Evidence {
+        handle: String,
+    },
+}
+
+/// One step of a workflow, such as `{"step":"click","selector":"#go"}` or
+/// `{"step":"wait","text":"Saved","timeout_ms":3000}`. Decoding is strict: a
+/// field the step does not take, or both of `ref` and `selector` (`text` and
+/// `visible`), is an error rather than ignored.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "step", rename_all = "snake_case", try_from = "RawStep")]
+pub enum Step {
+    /// Loads the URL and waits for it, like [`Op::Navigate`].
+    Navigate { url: String },
+    Click {
+        #[serde(flatten)]
+        target: Target,
+    },
+    /// Focuses the element and inserts the text, like [`Op::Type`].
+    Type {
+        #[serde(flatten)]
+        target: Target,
+        text: String,
+    },
+    /// Checks the condition until it holds, failing with
+    /// [`ErrorCode::Timeout`] after `timeout_ms` (default 5 s, at most 60 s).
+    Wait {
+        #[serde(flatten)]
+        until: Condition,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// Checks the condition once, failing with
+    /// [`ErrorCode::AssertionFailed`] when it does not hold.
+    Assert {
+        #[serde(flatten)]
+        that: Condition,
+    },
+}
+
+/// The element a step acts on: a ref from the tab's latest snapshot, or the
+/// first element matching a CSS selector when the step runs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    Ref(String),
+    Selector(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Condition {
+    /// A name or value in the tab's snapshot contains this text: what a
+    /// person reads on the page, not the roles and attributes around it.
+    Text(String),
+    /// The element exists and is visible: attached, with a size, and not
+    /// hidden by CSS.
+    Visible(Target),
+}
+
+/// Every field any step takes, for strict decoding into [`Step`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStep {
+    step: StepKind,
+    url: Option<String>,
+    r#ref: Option<String>,
+    selector: Option<String>,
+    text: Option<String>,
+    visible: Option<Target>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum StepKind {
+    Navigate,
+    Click,
+    Type,
+    Wait,
+    Assert,
+}
+
+impl TryFrom<RawStep> for Step {
+    type Error = String;
+
+    fn try_from(raw: RawStep) -> Result<Self, String> {
+        let RawStep {
+            step,
+            url,
+            r#ref,
+            selector,
+            text,
+            visible,
+            timeout_ms,
+        } = raw;
+        let name = match step {
+            StepKind::Navigate => "navigate",
+            StepKind::Click => "click",
+            StepKind::Type => "type",
+            StepKind::Wait => "wait",
+            StepKind::Assert => "assert",
+        };
+        let target = |r: Option<String>, s: Option<String>| match (r, s) {
+            (Some(r), None) => Ok(Target::Ref(r)),
+            (None, Some(s)) => Ok(Target::Selector(s)),
+            _ => Err(format!(
+                "a {name} step takes exactly one of ref and selector"
+            )),
+        };
+        let condition = |t: Option<String>, v: Option<Target>| match (t, v) {
+            (Some(t), None) => Ok(Condition::Text(t)),
+            (None, Some(v)) => Ok(Condition::Visible(v)),
+            _ => Err(format!(
+                "a {name} step takes exactly one of text and visible"
+            )),
+        };
+        // Fields this kind of step does not take, by name.
+        let extra: Vec<&str> = [
+            ("url", url.is_some() && step != StepKind::Navigate),
+            (
+                "ref",
+                r#ref.is_some() && !matches!(step, StepKind::Click | StepKind::Type),
+            ),
+            (
+                "selector",
+                selector.is_some() && !matches!(step, StepKind::Click | StepKind::Type),
+            ),
+            (
+                "text",
+                text.is_some() && matches!(step, StepKind::Navigate | StepKind::Click),
+            ),
+            (
+                "visible",
+                visible.is_some() && !matches!(step, StepKind::Wait | StepKind::Assert),
+            ),
+            ("timeout_ms", timeout_ms.is_some() && step != StepKind::Wait),
+        ]
+        .into_iter()
+        .filter_map(|(field, bad)| bad.then_some(field))
+        .collect();
+        if !extra.is_empty() {
+            return Err(format!("a {name} step does not take {}", extra.join(", ")));
+        }
+        Ok(match step {
+            StepKind::Navigate => Step::Navigate {
+                url: url.ok_or("a navigate step needs url")?,
+            },
+            StepKind::Click => Step::Click {
+                target: target(r#ref, selector)?,
+            },
+            StepKind::Type => Step::Type {
+                target: target(r#ref, selector)?,
+                text: text.ok_or("a type step needs text")?,
+            },
+            StepKind::Wait => Step::Wait {
+                until: condition(text, visible)?,
+                timeout_ms,
+            },
+            StepKind::Assert => Step::Assert {
+                that: condition(text, visible)?,
+            },
+        })
+    }
 }
 
 /// What a screenshot shows.
@@ -228,6 +405,45 @@ pub enum Reply {
     Trace(TraceSummary),
     Recording(Recording),
     Usage(Usage),
+    Workflow(WorkflowReport),
+}
+
+/// The outcome of a workflow in one reply. Evidence comes as handles, so a
+/// client fetches it ([`Op::Evidence`]) only when it wants it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkflowReport {
+    /// How many steps passed, from the first; all of them unless `failed`.
+    pub passed: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<FailedStep>,
+    /// The tab's URL and title after the last step that ran; absent when
+    /// they could not be read (the tab closed, the browser crashed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<Untrusted>,
+    /// Captured after the last step that ran, as far as the engine could.
+    pub evidence: Vec<EvidenceHandle>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FailedStep {
+    /// Position of the failed step, counted from 1.
+    pub step: u32,
+    pub error: ErrorBody,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EvidenceHandle {
+    pub handle: String,
+    pub kind: EvidenceKind,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    Snapshot,
+    Screenshot,
 }
 
 /// A finished video of a tab: a QuickTime movie of JPEG frames, each shown
@@ -430,6 +646,13 @@ pub enum ErrorCode {
     UnknownRequest,
     /// The element exists but cannot be acted on (not visible, no box).
     NotInteractable,
+    /// No element matches the step's selector.
+    NoMatch,
+    /// A workflow's assert step found its condition false.
+    AssertionFailed,
+    /// The evidence handle is not this workspace's, or it expired with the
+    /// workspace's browser context or was pushed out by newer evidence.
+    UnknownEvidence,
     NavigationFailed,
     Timeout,
     /// Loading a tab would pass the workspace's cap on loaded tabs, and
@@ -542,6 +765,64 @@ mod tests {
         let line = serde_json::to_string(&op).unwrap();
         assert_eq!(line, r#"{"op":"chromium.trace_stop","tab":"t1"}"#);
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), op);
+    }
+
+    #[test]
+    fn workflow_steps_are_flat_objects() {
+        let steps = vec![
+            Step::Navigate {
+                url: "http://a/".into(),
+            },
+            Step::Click {
+                target: Target::Selector("button".into()),
+            },
+            Step::Type {
+                target: Target::Ref("e2".into()),
+                text: "hi".into(),
+            },
+            Step::Wait {
+                until: Condition::Text("Count: 1".into()),
+                timeout_ms: Some(2000),
+            },
+            Step::Assert {
+                that: Condition::Visible(Target::Selector("#out".into())),
+            },
+        ];
+        let line = serde_json::to_string(&steps).unwrap();
+        assert_eq!(
+            line,
+            concat!(
+                r#"[{"step":"navigate","url":"http://a/"},"#,
+                r#"{"step":"click","selector":"button"},"#,
+                r#"{"step":"type","ref":"e2","text":"hi"},"#,
+                r#"{"step":"wait","text":"Count: 1","timeout_ms":2000},"#,
+                r##"{"step":"assert","visible":{"selector":"#out"}}]"##
+            )
+        );
+        assert_eq!(serde_json::from_str::<Vec<Step>>(&line).unwrap(), steps);
+        let wait: Step = serde_json::from_str(r#"{"step":"wait","text":"x"}"#).unwrap();
+        assert_eq!(
+            wait,
+            Step::Wait {
+                until: Condition::Text("x".into()),
+                timeout_ms: None
+            }
+        );
+        for bad in [
+            r#"{"step":"click"}"#,
+            r#"{"step":"assert","txt":"x"}"#,
+            r##"{"step":"click","ref":"e2","selector":"#go"}"##,
+            r##"{"step":"assert","text":"Saved","visible":{"selector":"#x"}}"##,
+            r#"{"step":"wait","text":"Saved","timeout":30000}"#,
+            r##"{"step":"click","selector":"#go","text":"oops"}"##,
+            r##"{"step":"navigate","url":"http://a/","selector":"#x"}"##,
+            r#"{"step":"assert","text":"x","timeout_ms":5}"#,
+            r#"{"step":"type","ref":"e1"}"#,
+            r#"{"step":"jump"}"#,
+        ] {
+            let err = serde_json::from_str::<Step>(bad).unwrap_err();
+            assert!(!err.to_string().is_empty(), "{bad}");
+        }
     }
 
     #[test]

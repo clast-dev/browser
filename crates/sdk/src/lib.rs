@@ -23,9 +23,10 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub use clast_browser_protocol::{
-    Area, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Level, LoadTimings,
-    LongTask, NetworkLog, NetworkRequest, Notice, Recording, ResponseBody, Role, Snapshot,
-    TraceSummary, Untrusted, Usage,
+    Area, Condition, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, EvidenceHandle,
+    EvidenceKind, FailedStep, Level, LoadTimings, LongTask, NetworkLog, NetworkRequest, Notice,
+    Recording, ResponseBody, Role, Snapshot, Step, Target, TraceSummary, Untrusted, Usage,
+    WorkflowReport,
 };
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
@@ -85,6 +86,14 @@ pub struct NetworkFilter<'a> {
     pub url_contains: Option<&'a str>,
     /// Only requests that got no response or an HTTP status of 400 or more.
     pub failed_only: bool,
+}
+
+/// Evidence a workflow captured, from [`Client::evidence`].
+#[derive(Debug, Clone)]
+pub enum Evidence {
+    Snapshot(Snapshot),
+    /// PNG bytes of the viewport.
+    Screenshot(Vec<u8>),
 }
 
 /// One authenticated connection. Requests run one at a time; open another
@@ -338,6 +347,40 @@ impl Client {
             .await?
         {
             Reply::Recording(recording) => Ok(recording),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Runs `steps` on the tab in one request, stopping at the first that
+    /// fails. A failed step, also one naming an unknown tab, is part of the
+    /// report; an error means no step ran (malformed steps, a tab from an
+    /// earlier browser) or the connection failed.
+    pub async fn workflow(&mut self, tab: &Tab, steps: Vec<Step>) -> Result<WorkflowReport> {
+        match self
+            .request(Op::Workflow {
+                tab: tab.0.clone(),
+                steps,
+            })
+            .await?
+        {
+            Reply::Workflow(report) => Ok(report),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Evidence a workflow of this workspace captured, by its handle.
+    pub async fn evidence(&mut self, handle: &str) -> Result<Evidence> {
+        match self
+            .request(Op::Evidence {
+                handle: handle.to_owned(),
+            })
+            .await?
+        {
+            Reply::Snapshot(s) => Ok(Evidence::Snapshot(s)),
+            Reply::Screenshot { png_base64 } => base64::engine::general_purpose::STANDARD
+                .decode(png_base64)
+                .map(Evidence::Screenshot)
+                .map_err(|e| Error::Protocol(format!("screenshot: {e}"))),
             other => Err(unexpected(other)),
         }
     }

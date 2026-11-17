@@ -1,5 +1,6 @@
 //! An in-memory engine for tests: tabs are entries in a map and every
-//! snapshot is the same canned page. It exercises SDK → socket → service →
+//! snapshot is the same canned page. The selector `button` locates its one
+//! button, `e1`, which is visible. It exercises SDK → socket → service →
 //! engine without a browser. Enable with the `fake` feature.
 
 use std::sync::Mutex;
@@ -19,7 +20,12 @@ impl Engine for FakeEngine {
     type Context = FakeContext;
 
     fn capabilities(&self) -> &'static [Capability] {
-        &[Capability::Open, Capability::Navigate, Capability::Snapshot]
+        &[
+            Capability::Open,
+            Capability::Navigate,
+            Capability::Snapshot,
+            Capability::Locate,
+        ]
     }
 
     async fn create_context(&self) -> Result<FakeContext> {
@@ -104,6 +110,23 @@ impl Context for FakeContext {
             url: self.url(tab)?,
             text: FAKE_SNAPSHOT.into(),
         })
+    }
+
+    async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<String>> {
+        self.url(tab)?;
+        match selector {
+            "button" => Ok(Some("e1".into())),
+            s if s.contains("((") => Err(EngineError::InvalidSelector(s.into())),
+            _ => Ok(None),
+        }
+    }
+
+    async fn is_visible(&self, tab: &TabId, r: &str) -> Result<bool> {
+        self.url(tab)?;
+        match r {
+            "e1" => Ok(true),
+            _ => Err(EngineError::UnknownRef(r.into())),
+        }
     }
 
     async fn click(&self, _: &TabId, _: &str) -> Result<()> {

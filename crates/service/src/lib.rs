@@ -23,10 +23,13 @@ use clast_browser_protocol::{
     ServerMessage, Snapshot, TabEntry, Untrusted, Usage,
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
+use clast_browser_protocol::{EvidenceHandle, EvidenceKind, WorkflowReport};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
+
+mod workflow;
 
 /// Longest accepted message line from an authenticated client.
 const MAX_LINE: u64 = 1 << 20;
@@ -45,6 +48,9 @@ const MAX_HANDSHAKES: usize = 64;
 /// times this, once JSON escapes control characters).
 const DEFAULT_BODY: u64 = 64 << 10;
 const MAX_BODY: u64 = 1 << 20;
+
+/// Longest a workflow spends capturing its evidence after its last step.
+const CAPTURE_TIME: Duration = Duration::from_secs(10);
 
 /// Files the service writes for a workspace, each kind in its own
 /// directory under the state directory.
@@ -173,6 +179,8 @@ impl Drop for Active {
 struct WorkspaceEntry<C> {
     id: String,
     binding: tokio::sync::Mutex<Binding<C>>,
+    /// What its workflows captured in its current context.
+    evidence: std::sync::Mutex<workflow::Evidence>,
 }
 
 /// A workspace's context in the running browser.
@@ -499,10 +507,13 @@ impl<E: Engine> Service<E> {
         // The operation itself reloads an unloaded tab; tell the client
         // that its page state is gone.
         let (result, reload) =
-            clast_browser_engine::reporting_reload(self.execute(&ws.id, &context, op)).await;
-        if let Err(e) = &result
-            && e.code == ErrorCode::BrowserCrashed
-        {
+            clast_browser_engine::reporting_reload(self.execute(ws, &context, epoch, op)).await;
+        let crashed = match &result {
+            Err(e) => Some(e),
+            Ok(Reply::Workflow(report)) => report.failed.as_ref().map(|f| &f.error),
+            Ok(_) => None,
+        };
+        if crashed.is_some_and(|e| e.code == ErrorCode::BrowserCrashed) {
             self.crash_reported(ws, browser.generation).await;
         }
         let result = result.map(|reply| client_tabs(reply, epoch));
@@ -514,10 +525,12 @@ impl<E: Engine> Service<E> {
 
     async fn execute(
         &self,
-        workspace: &str,
+        entry: &WorkspaceEntry<E::Context>,
         ws: &Arc<E::Context>,
+        epoch: u32,
         op: Op,
     ) -> Result<Reply, ErrorBody> {
+        let workspace = entry.id.as_str();
         match op {
             Op::CreateWorkspace => unreachable!("handled above"),
             Op::OpenTab { url } => {
@@ -695,7 +708,70 @@ impl<E: Engine> Service<E> {
                     file: r.file.display().to_string(),
                 }))
             }
+            Op::Workflow { tab, steps } => {
+                workflow::check(&steps)?;
+                let tab = TabId(tab);
+                let (passed, failed) =
+                    workflow::run(ws.as_ref(), self.capabilities, &tab, steps).await;
+                let info = ws.tab_info(&tab).await.ok();
+                let evidence = self.capture(entry, ws, epoch, &tab).await;
+                Ok(Reply::Workflow(WorkflowReport {
+                    passed,
+                    failed,
+                    title: info
+                        .as_ref()
+                        .map(|i| self.untrusted(&i.url, i.title.clone())),
+                    url: info.map(|i| i.url),
+                    evidence,
+                }))
+            }
+            Op::Evidence { handle } => lock(&entry.evidence).get(epoch, &handle),
         }
+    }
+
+    /// The tab's snapshot and viewport screenshot, kept as the workspace's
+    /// evidence, as far as the engine can take them.
+    async fn capture(
+        &self,
+        entry: &WorkspaceEntry<E::Context>,
+        ws: &E::Context,
+        epoch: u32,
+        tab: &TabId,
+    ) -> Vec<EvidenceHandle> {
+        let mut captured = Vec::new();
+        // A hung page must not hold the reply for two more call deadlines.
+        let deadline = tokio::time::Instant::now() + CAPTURE_TIME;
+        if self.capabilities.contains(&Capability::Snapshot)
+            && let Ok(Ok(snap)) = tokio::time::timeout_at(deadline, ws.snapshot(tab)).await
+        {
+            let reply = Reply::Snapshot(Snapshot {
+                content: self.untrusted(&snap.url, snap.text),
+                url: snap.url,
+            });
+            captured.push((EvidenceKind::Snapshot, reply));
+        }
+        if self.capabilities.contains(&Capability::Screenshot)
+            && let Ok(Ok(png)) = tokio::time::timeout_at(
+                deadline,
+                ws.screenshot(tab, &clast_browser_engine::Area::Viewport),
+            )
+            .await
+        {
+            let png_base64 = base64::engine::general_purpose::STANDARD.encode(png);
+            captured.push((EvidenceKind::Screenshot, Reply::Screenshot { png_base64 }));
+        }
+        let mut evidence = lock(&entry.evidence);
+        let kept: Vec<EvidenceHandle> = captured
+            .into_iter()
+            .filter_map(|(kind, reply)| {
+                let handle = evidence.keep(epoch, reply)?;
+                Some(EvidenceHandle { handle, kind })
+            })
+            .collect();
+        // A later item of the batch may have pushed out an earlier one.
+        kept.into_iter()
+            .filter(|e| evidence.holds(&e.handle))
+            .collect()
     }
 
     fn trace_summary(&self, s: clast_browser_engine::TraceSummary, file: &Path) -> TraceSummary {
@@ -797,6 +873,7 @@ impl<E: Engine> Service<E> {
                     epoch: 0,
                     restart_owed: false,
                 }),
+                evidence: std::sync::Mutex::default(),
             })),
         );
         Ok(Reply::Workspace {
@@ -868,6 +945,7 @@ fn forbidden(message: &str) -> ErrorBody {
 fn error(e: EngineError) -> ErrorBody {
     let code = match &e {
         EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
+        EngineError::InvalidSelector(_) => ErrorCode::BadRequest,
         EngineError::StaleRef(_) => ErrorCode::StaleRef,
         EngineError::UnknownRef(_) => ErrorCode::UnknownRef,
         EngineError::UnknownRequest(_) => ErrorCode::UnknownRequest,
@@ -962,8 +1040,13 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::ChromiumTraceStart { tab }
         | Op::ChromiumTraceStop { tab }
         | Op::ChromiumRecordStart { tab }
-        | Op::ChromiumRecordStop { tab } => Some(tab),
-        Op::CreateWorkspace | Op::OpenTab { .. } | Op::ListTabs | Op::Usage => None,
+        | Op::ChromiumRecordStop { tab }
+        | Op::Workflow { tab, .. } => Some(tab),
+        Op::CreateWorkspace
+        | Op::OpenTab { .. }
+        | Op::ListTabs
+        | Op::Usage
+        | Op::Evidence { .. } => None,
     }
 }
 
@@ -980,7 +1063,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ChromiumTraceStart { tab }
         | Op::ChromiumTraceStop { tab }
         | Op::ChromiumRecordStart { tab }
-        | Op::ChromiumRecordStop { tab } => Some(tab),
+        | Op::ChromiumRecordStop { tab }
+        | Op::Workflow { tab, .. } => Some(tab),
         Op::CreateWorkspace
         | Op::OpenTab { .. }
         | Op::TabInfo { .. }
@@ -989,14 +1073,16 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::CloseTab { .. }
         | Op::Console { .. }
         | Op::Network { .. }
-        | Op::ResponseBody { .. } => None,
+        | Op::ResponseBody { .. }
+        | Op::Evidence { .. } => None,
     }
 }
 
-/// The engine capability an operation needs, if any.
+/// The engine capability an operation needs, if any. A workflow's steps
+/// check their own.
 fn capability(op: &Op) -> Option<Capability> {
     Some(match op {
-        Op::CreateWorkspace => return None,
+        Op::CreateWorkspace | Op::Workflow { .. } | Op::Evidence { .. } => return None,
         Op::OpenTab { .. } | Op::TabInfo { .. } | Op::ListTabs | Op::CloseTab { .. } => {
             Capability::Open
         }

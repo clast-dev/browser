@@ -95,7 +95,9 @@ Each MCP server process gets its own workspace, so two agents share the one
 browser without seeing each other's tabs. Its tools are `open`, `navigate`,
 `snapshot`, `click`, `type`, `screenshot` (viewport, full page or one element),
 `tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
-ref. The evidence tools are `console`, `network` and `response_body`, plus
+ref. `workflow` runs several steps in one call and `evidence` fetches what it
+captured (see [Workflows](#workflows)). The evidence tools are `console`,
+`network` and `response_body`, plus
 `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start` and
 `chromium_record_stop` for the `chromium.*` operations below. MCP clients such
 as Claude Code accept only letters, digits, `_` and `-` in tool names, hence
@@ -139,6 +141,52 @@ comes back as `Untrusted`: `marked()` wraps it in boundary lines carrying a
 per-process nonce that the page cannot know.
 
 Iframe contents are not in snapshots yet.
+
+## Workflows
+
+A workflow (SDK: `Client::workflow`) runs ordered steps on one tab in one
+request and stops at the first that fails:
+
+```json
+[
+	{ "step": "navigate", "url": "http://127.0.0.1:8000/workflow.html" },
+	{ "step": "type", "selector": "#who", "text": "Ada" },
+	{ "step": "click", "selector": "#save" },
+	{ "step": "wait", "visible": { "selector": "#done" }, "timeout_ms": 3000 },
+	{ "step": "assert", "text": "Saved Ada" }
+]
+```
+
+- `click` and `type` take a `ref` from the tab's latest snapshot or a CSS
+  `selector`, which names the first matching element when the step runs (and
+  gets a ref in the same series as snapshot refs). No match fails the step
+  with `no_match`; a selector that does not parse fails it with `bad_request`.
+- `wait` checks its condition every 100 ms until it holds, for `timeout_ms`
+  (default 5 s, at most 60 s), then fails with `timeout`. The deadline also
+  bounds each check. A check that fails because the page is navigating (a
+  stale ref or a document that changed mid-check) counts as "not yet", so a
+  wait can span a navigation. `assert` checks once and fails with
+  `assertion_failed`.
+- Conditions: `text` is part of a name or value in the tab's snapshot (what a
+  person reads, not the roles and attributes around it), or the element named
+  by `visible` is attached, has a size and is not hidden by CSS. A missing
+  element is not visible.
+- Steps decode strictly: a field the step does not take, or both `ref` and
+  `selector` (`text` and `visible`), is a `bad_request`. So is an empty
+  workflow, one over 64 steps, or a longer wait; then no step runs.
+- Each step takes the tab only while it runs. Under `--max-loaded-tabs`,
+  another call of the same workspace can unload it between steps; the next
+  step loads it again and the reply carries the `reloaded` notice.
+
+The reply is compact: how many steps passed, the failed step's position
+(from 1) with its error code, the tab's final URL and title, and handles to
+a snapshot and a viewport screenshot taken after the last step that ran
+(within 10 s, so a hung page does not hold the reply). The client fetches
+them (`Client::evidence`, MCP `evidence`) only if it wants them. Handles
+belong to the workspace: another workspace's fetch answers
+`unknown_evidence`, as does any handle after the workspace's browser context
+was replaced (idle exit or crash). Each workspace keeps its newest 16 items,
+at most 32 MiB in all.
 
 ## Performance traces
 

@@ -1,4 +1,4 @@
-//! Acceptance for #619, #610, #615 and #612: the public SDK against a running
+//! Acceptance for #619, #610, #615, #612 and #614: the public SDK against a running
 //! `clast-browserd` with real Chromium and the pages in `browser/fixtures/`,
 //! served from the test. Assertions are what a client observes, plus the
 //! process and port checks the tickets ask for.
@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Area, Client, ErrorCode, Level, NetworkFilter, Notice, Role, Tab, Usage};
+use clast_browser_sdk::{
+    Area, Client, ErrorCode, Evidence, EvidenceKind, Level, NetworkFilter, Notice, Role, Step, Tab,
+    Usage,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A running service in its own temporary state directory.
@@ -1654,4 +1657,82 @@ fn kill(pid: u32) {
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+/// #614: five steps in one call against a real page: type and click by
+/// selector, wait for a delayed element, assert the text it shows.
+#[tokio::test]
+async fn a_workflow_types_clicks_waits_and_asserts_in_one_call() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws.open_tab(None).await.unwrap();
+    let url = format!("{base}/workflow.html");
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "navigate", "url": url },
+        { "step": "type", "selector": "#who", "text": "Ada" },
+        { "step": "click", "selector": "#save" },
+        { "step": "wait", "visible": { "selector": "#done" }, "timeout_ms": 5000 },
+        { "step": "assert", "text": "Saved Ada" },
+    ]))
+    .unwrap();
+    let report = ws.workflow(&tab, steps).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    assert_eq!(report.passed, 5);
+    assert_eq!(report.url.as_deref(), Some(url.as_str()));
+    assert_eq!(report.title.unwrap().text, "Workflow");
+    let kinds: Vec<_> = report.evidence.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, [EvidenceKind::Snapshot, EvidenceKind::Screenshot]);
+    match ws.evidence(&report.evidence[0].handle).await.unwrap() {
+        Evidence::Snapshot(snap) => assert!(snap.content.text.contains("Saved Ada")),
+        other => panic!("{other:?}"),
+    }
+    match ws.evidence(&report.evidence[1].handle).await.unwrap() {
+        Evidence::Screenshot(png) => assert!(png.starts_with(b"\x89PNG"), "not a PNG"),
+        other => panic!("{other:?}"),
+    }
+
+    // A failing assertion stops the workflow: the click after it never runs.
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "navigate", "url": url },
+        { "step": "assert", "visible": { "selector": "#done" } },
+        { "step": "click", "selector": "#save" },
+    ]))
+    .unwrap();
+    let report = ws.workflow(&tab, steps).await.unwrap();
+    assert_eq!(report.passed, 1);
+    let failed = report.failed.unwrap();
+    assert_eq!(
+        (failed.step, failed.error.code),
+        (2, ErrorCode::AssertionFailed)
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(!snap.contains("Saved"), "the click ran: {snap}");
+
+    // A wait can span the navigation a click starts: checks that race the
+    // new document count as "not yet".
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "click", "selector": "a" },
+        { "step": "wait", "visible": { "selector": "#h" } },
+        { "step": "assert", "text": "Count: 0" },
+    ]))
+    .unwrap();
+    let report = ws.workflow(&tab, steps).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    assert_eq!(report.url, Some(format!("{base}/counter.html")));
+
+    // A selector that matches nothing fails its step; a broken one is a bad
+    // request, not a missing element.
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "click", "selector": "#missing" },
+    ]))
+    .unwrap();
+    let report = ws.workflow(&tab, steps).await.unwrap();
+    assert_eq!(report.failed.unwrap().error.code, ErrorCode::NoMatch);
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "assert", "visible": { "selector": "p[" } },
+    ]))
+    .unwrap();
+    let report = ws.workflow(&tab, steps).await.unwrap();
+    assert_eq!(report.failed.unwrap().error.code, ErrorCode::BadRequest);
 }
