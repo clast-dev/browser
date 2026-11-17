@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
@@ -155,8 +155,39 @@ impl Engine for Chromium {
 pub struct ChromiumContext {
     cdp: Arc<Cdp>,
     context: String,
-    tabs: Mutex<HashMap<String, Arc<Tab>>>,
+    tabs: Mutex<HashMap<String, Slot>>,
     next_tab: AtomicU64,
+}
+
+/// A registered tab: loaded, or unloaded while idle.
+enum Slot {
+    Live(Arc<Tab>),
+    Unloaded(Parked),
+}
+
+/// What an unloaded tab keeps: enough to list it, answer for its recorded
+/// evidence, and load it again with its ref counter intact.
+struct Parked {
+    info: TabInfo,
+    refs: Refs,
+    log: Arc<std::sync::Mutex<evidence::Log>>,
+    /// Held while the tab loads again, so two calls never load it twice.
+    restoring: Arc<Mutex<()>>,
+}
+
+/// Closes a page target when dropped, unless `target` was taken.
+struct TargetGuard {
+    cdp: Arc<Cdp>,
+    target: Option<String>,
+}
+
+impl Drop for TargetGuard {
+    fn drop(&mut self) {
+        if let Some(target) = self.target.take() {
+            self.cdp
+                .send_and_forget("Target.closeTarget", json!({ "targetId": target }));
+        }
+    }
 }
 
 struct Tab {
@@ -169,6 +200,36 @@ struct Tab {
     /// Console and network evidence, filled by `recorder`.
     log: Arc<std::sync::Mutex<evidence::Log>>,
     recorder: tokio::task::AbortHandle,
+    /// When a call last needed the page; idle unloading reads it.
+    last_used: std::sync::Mutex<Instant>,
+}
+
+impl Tab {
+    fn touch(&self) {
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn idle_for(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(*self.last_used.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// A tab a call is using. Dropping it marks the tab used again, so the
+/// time a long call runs never counts as idle.
+struct InUse(Arc<Tab>);
+
+impl std::ops::Deref for InUse {
+    type Target = Tab;
+
+    fn deref(&self) -> &Tab {
+        &self.0
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        self.0.touch();
+    }
 }
 
 impl Drop for Tab {
@@ -251,13 +312,233 @@ impl ChromiumContext {
         Ok(live)
     }
 
-    async fn tab(&self, tab: &TabId) -> Result<Arc<Tab>> {
+    /// The tab's page, loaded again first if it was unloaded.
+    async fn tab(&self, tab: &TabId) -> Result<InUse> {
+        self.loaded(tab, false).await
+    }
+
+    /// The tab's recorded evidence, loaded or not.
+    async fn log(&self, tab: &TabId) -> Result<Arc<std::sync::Mutex<evidence::Log>>> {
+        self.slot(tab, |s| match s {
+            Slot::Live(t) => t.log.clone(),
+            Slot::Unloaded(p) => p.log.clone(),
+        })
+        .await
+    }
+
+    /// The registered tab as it is now, without loading it.
+    async fn slot<T>(&self, tab: &TabId, f: impl FnOnce(&Slot) -> T) -> Result<T> {
         self.tabs
             .lock()
             .await
             .get(&tab.0)
-            .cloned()
+            .map(f)
             .ok_or_else(|| EngineError::UnknownTab(tab.0.clone()))
+    }
+
+    /// The loaded tab, loaded again first if it had been unloaded (at
+    /// `about:blank` when `blank`, else at its last URL); the tab then
+    /// reports the reload to the running operation
+    /// ([`clast_browser_engine::report_reload`]).
+    async fn loaded(&self, tab: &TabId, blank: bool) -> Result<InUse> {
+        let state = |slot: &Slot| match slot {
+            Slot::Live(t) => Ok(t.clone()),
+            Slot::Unloaded(p) => Err(p.restoring.clone()),
+        };
+        let restoring = match self.slot(tab, state).await? {
+            Ok(t) => {
+                t.touch();
+                return Ok(InUse(t));
+            }
+            Err(lock) => lock,
+        };
+        // Only calls on this tab wait; other tabs restore in parallel.
+        let _restoring = restoring.lock().await;
+        let (url, log) = match self
+            .slot(tab, |s| match s {
+                Slot::Live(t) => Err(t.clone()),
+                Slot::Unloaded(p) => Ok((p.info.url.clone(), p.log.clone())),
+            })
+            .await?
+        {
+            Err(t) => {
+                t.touch();
+                return Ok(InUse(t));
+            }
+            Ok(parked) => parked,
+        };
+        // Closes the new page unless it gets registered, also when this
+        // call fails or is cancelled.
+        let mut guard = TargetGuard {
+            cdp: self.cdp.clone(),
+            target: Some(self.create_target().await?),
+        };
+        let target = guard.target.clone().unwrap_or_default();
+        let mut fresh = self.attach(&target, None, log).await?;
+        let shown = if blank { "about:blank" } else { url.as_str() };
+        if !blank && let Err(e) = self.navigate_tab(&fresh, &url).await {
+            // A page that no longer loads (server gone) still comes back
+            // as the browser's error page. Unless a page is confirmed to have
+            // committed, fail: the tab stays unloaded for a retry.
+            match self.document(&fresh).await {
+                Ok((_, now)) if now != "about:blank" => {}
+                _ => return Err(e),
+            }
+        }
+        let mut registry = self.tabs.lock().await;
+        match registry.remove(&tab.0) {
+            Some(Slot::Unloaded(parked)) => {
+                *fresh.refs.get_mut() = parked.refs;
+                // Idle counts from now, not from before a slow load.
+                fresh.touch();
+                clast_browser_engine::report_reload(shown.to_owned());
+                let fresh = Arc::new(fresh);
+                registry.insert(tab.0.clone(), Slot::Live(fresh.clone()));
+                guard.target = None;
+                Ok(InUse(fresh))
+            }
+            other => {
+                // Closed while it was loading again; the guard closes the page.
+                if let Some(slot) = other {
+                    registry.insert(tab.0.clone(), slot);
+                }
+                Err(EngineError::UnknownTab(tab.0.clone()))
+            }
+        }
+    }
+
+    /// Unloads one tab if no call uses it. The tab is parked first, with
+    /// its restore lock held until the close settles: a call that wants it
+    /// meanwhile waits on that lock, never on the whole registry. Returns
+    /// whether it unloaded.
+    async fn unload(&self, id: &str, target: &str, idle: Duration) -> bool {
+        // Shown while it is parked; refreshed below once no call can
+        // change the page.
+        let Ok(shown) = self.target_info(target).await else {
+            return false;
+        };
+        let restoring: Arc<Mutex<()>> = Arc::default();
+        let _held = restoring.clone().lock_owned().await;
+        let mut tab = {
+            let mut registry = self.tabs.lock().await;
+            if !matches!(registry.get(id), Some(Slot::Live(t)) if t.target == target && unused(t, idle))
+            {
+                return false;
+            }
+            let Some(Slot::Live(tab)) = registry.remove(id) else {
+                return false;
+            };
+            // One reference, checked under the lock: nobody else holds it.
+            let mut tab = match Arc::try_unwrap(tab) {
+                Ok(tab) => tab,
+                Err(shared) => {
+                    registry.insert(id.to_owned(), Slot::Live(shared));
+                    return false;
+                }
+            };
+            let parked = Parked {
+                info: shown,
+                refs: std::mem::take(tab.refs.get_mut()),
+                log: tab.log.clone(),
+                restoring: restoring.clone(),
+            };
+            registry.insert(id.to_owned(), Slot::Unloaded(parked));
+            tab
+        };
+        // Read while no call can change the page: what it shows now.
+        let info = self.target_info(target).await;
+        let closed = match &info {
+            Ok(_) => self
+                .cdp
+                .call(None, "Target.closeTarget", json!({ "targetId": target }))
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        // A close can take effect although its reply failed.
+        let gone = closed
+            || self
+                .live_targets()
+                .await
+                .is_ok_and(|l| !l.contains_key(target));
+        let mut registry = self.tabs.lock().await;
+        let ours = matches!(registry.get(id), Some(Slot::Unloaded(p)) if Arc::ptr_eq(&p.restoring, &restoring));
+        match (ours, gone, info) {
+            (true, true, Ok(info)) => {
+                if let Some(Slot::Unloaded(p)) = registry.get_mut(id) {
+                    p.info = info;
+                }
+                true
+            }
+            (true, true, Err(_)) => {
+                // The page went away on its own before it could be read:
+                // nothing to reload, like a page that closed itself.
+                registry.remove(id);
+                false
+            }
+            (true, false, _) => {
+                // Still open: put it back as it was.
+                if let Some(Slot::Unloaded(p)) = registry.remove(id) {
+                    *tab.refs.get_mut() = p.refs;
+                }
+                registry.insert(id.to_owned(), Slot::Live(Arc::new(tab)));
+                false
+            }
+            (false, _, _) => {
+                // Closed by its client meanwhile: its page must go too.
+                drop(registry);
+                if !gone {
+                    self.close_target(target).await;
+                }
+                false
+            }
+        }
+    }
+
+    async fn target_info(&self, target: &str) -> Result<TabInfo> {
+        let reply = self
+            .cdp
+            .call(None, "Target.getTargetInfo", json!({ "targetId": target }))
+            .await
+            .map_err(engine)?;
+        let info = reply
+            .get("targetInfo")
+            .ok_or_else(|| EngineError::Engine("CDP reply without targetInfo".into()))?;
+        Ok(TabInfo {
+            url: str_field(info, "url")?,
+            title: str_field(info, "title")?,
+        })
+    }
+
+    /// A new blank page target in this context. If the reply only comes
+    /// after the deadline, what it created is closed: the caller already
+    /// got an error.
+    async fn create_target(&self) -> Result<String> {
+        let cdp = self.cdp.clone();
+        let close_late: cdp::Late = Box::new(move |reply| {
+            if let Some(target) = reply.get("targetId").and_then(Value::as_str) {
+                cdp.send_and_forget("Target.closeTarget", json!({ "targetId": target }));
+            }
+        });
+        let target = self
+            .cdp
+            .call_creating(
+                None,
+                "Target.createTarget",
+                json!({ "url": "about:blank", "browserContextId": self.context }),
+                close_late,
+            )
+            .await
+            .map_err(engine)?;
+        str_field(&target, "targetId")
+    }
+
+    /// Best effort: a page no client can reach must not stay open.
+    async fn close_target(&self, target: &str) {
+        let _ = self
+            .cdp
+            .call(None, "Target.closeTarget", json!({ "targetId": target }))
+            .await;
     }
 
     async fn call(&self, tab: &Tab, method: &str, params: Value) -> Result<Value> {
@@ -336,7 +617,12 @@ impl ChromiumContext {
     }
 
     /// Attaches to a new target and enables the events tabs rely on.
-    async fn attach(&self, target: &str, url: Option<&str>) -> Result<Tab> {
+    async fn attach(
+        &self,
+        target: &str,
+        url: Option<&str>,
+        log: Arc<std::sync::Mutex<evidence::Log>>,
+    ) -> Result<Tab> {
         let attached = self
             .cdp
             .call(
@@ -348,7 +634,6 @@ impl ChromiumContext {
             .map_err(engine)?;
         let session = str_field(&attached, "sessionId")?;
         // Subscribed before the domains are enabled, so no early event is lost.
-        let log = Arc::default();
         let recorder = tokio::spawn(evidence::record(
             self.cdp.subscribe(),
             session.clone(),
@@ -362,6 +647,7 @@ impl ChromiumContext {
             busy: Mutex::default(),
             log,
             recorder,
+            last_used: std::sync::Mutex::new(Instant::now()),
         };
         self.call(&tab, "Page.enable", json!({})).await?;
         self.call(&tab, "Runtime.enable", json!({})).await?;
@@ -522,61 +808,58 @@ impl ChromiumContext {
 }
 
 impl Context for ChromiumContext {
-    async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
-        // If the reply only comes after the deadline, close what it created:
-        // the caller already got an error and no tab id.
-        let cdp = self.cdp.clone();
-        let close_late: cdp::Late = Box::new(move |reply| {
-            if let Some(target) = reply.get("targetId").and_then(Value::as_str) {
-                cdp.send_and_forget("Target.closeTarget", json!({ "targetId": target }));
-            }
-        });
-        let target = self
-            .cdp
-            .call_creating(
-                None,
-                "Target.createTarget",
-                json!({ "url": "about:blank", "browserContextId": self.context }),
-                close_late,
-            )
+    async fn unload_idle(&self, idle: Duration) -> Result<Vec<TabId>> {
+        let mut idle_tabs: Vec<(String, String)> = self
+            .tabs
+            .lock()
             .await
-            .map_err(engine)?;
-        let target_id = str_field(&target, "targetId")?;
-        let tab = match self.attach(&target_id, url).await {
+            .iter()
+            .filter_map(|(id, slot)| match slot {
+                Slot::Live(t) if unused(t, idle) => Some((id.clone(), t.target.clone())),
+                _ => None,
+            })
+            .collect();
+        idle_tabs.sort_by_key(|(id, _)| tab_number(id));
+        let mut unloaded = Vec::new();
+        for (id, target) in idle_tabs {
+            if self.unload(&id, &target, idle).await {
+                unloaded.push(TabId(id));
+            }
+        }
+        Ok(unloaded)
+    }
+
+    async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
+        let target_id = self.create_target().await?;
+        let tab = match self.attach(&target_id, url, Arc::default()).await {
             Ok(tab) => Arc::new(tab),
             Err(e) => {
                 // The client never gets an id for it, so nobody else could
                 // close it: a failed open must not leave a tab behind.
-                let _ = self
-                    .cdp
-                    .call(None, "Target.closeTarget", json!({ "targetId": target_id }))
-                    .await;
+                self.close_target(&target_id).await;
                 return Err(e);
             }
         };
+        // Idle counts from the end of the open, not before its load.
+        tab.touch();
         let id = format!("t{}", self.next_tab.fetch_add(1, Ordering::Relaxed));
-        self.tabs.lock().await.insert(id.clone(), tab);
+        self.tabs.lock().await.insert(id.clone(), Slot::Live(tab));
         Ok(TabId(id))
     }
 
+    /// An unloaded tab answers with what it showed when it was unloaded.
     async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
-        let tab = self.tab(tab).await?;
-        let reply = self
-            .cdp
-            .call(
-                None,
-                "Target.getTargetInfo",
-                json!({ "targetId": tab.target }),
-            )
-            .await
-            .map_err(engine)?;
-        let info = reply
-            .get("targetInfo")
-            .ok_or_else(|| EngineError::Engine("CDP reply without targetInfo".into()))?;
-        Ok(TabInfo {
-            url: str_field(info, "url")?,
-            title: str_field(info, "title")?,
-        })
+        let tab = match self
+            .slot(tab, |s| match s {
+                Slot::Live(t) => Ok(t.clone()),
+                Slot::Unloaded(p) => Err(p.info.clone()),
+            })
+            .await?
+        {
+            Ok(t) => t,
+            Err(info) => return Ok(info),
+        };
+        self.target_info(&tab.target).await
     }
 
     /// Reconciles with the browser: a registered tab whose target is gone
@@ -585,26 +868,44 @@ impl Context for ChromiumContext {
     async fn list_tabs(&self) -> Result<Vec<(TabId, TabInfo)>> {
         // Only tabs registered before the browser is asked can be judged
         // gone; one opened meanwhile is simply not listed yet.
-        let known: Vec<(String, String)> = self
-            .tabs
-            .lock()
-            .await
-            .iter()
-            .map(|(id, t)| (id.clone(), t.target.clone()))
-            .collect();
+        // Unloaded tabs are listed as they were; only loaded ones can be gone.
+        let mut tabs = Vec::new();
+        let mut known: Vec<(String, String)> = Vec::new();
+        for (id, slot) in self.tabs.lock().await.iter() {
+            match slot {
+                Slot::Live(t) => known.push((id.clone(), t.target.clone())),
+                Slot::Unloaded(p) => tabs.push((TabId(id.clone()), p.info.clone())),
+            }
+        }
         let live = self.live_targets().await?;
-        let mut tabs = Vec::with_capacity(known.len());
+        let mut reloaded = Vec::new();
         let mut registry = self.tabs.lock().await;
         for (id, target) in known {
             match live.get(&target) {
                 Some(info) => tabs.push((TabId(id), info.clone())),
-                None => {
-                    registry.remove(&id);
-                }
+                // Only the same registration may go: the tab could have
+                // been unloaded (then it is listed as such) or closed
+                // meanwhile.
+                None => match registry.get(&id) {
+                    Some(Slot::Live(t)) if t.target == target => {
+                        registry.remove(&id);
+                    }
+                    Some(Slot::Unloaded(p)) => tabs.push((TabId(id), p.info.clone())),
+                    // Unloaded and loaded again meanwhile: a new target.
+                    Some(Slot::Live(_)) => reloaded.push(TabId(id)),
+                    None => {}
+                },
             }
         }
         drop(registry);
-        tabs.sort_by_key(|(id, _)| id.0[1..].parse::<u64>().unwrap_or(u64::MAX));
+        for id in reloaded {
+            match self.tab_info(&id).await {
+                Ok(info) => tabs.push((id, info)),
+                Err(EngineError::UnknownTab(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        tabs.sort_by_key(|(id, _)| tab_number(&id.0));
         Ok(tabs)
     }
 
@@ -613,7 +914,18 @@ impl Context for ChromiumContext {
     /// can see. A close that fails ambiguously is settled by asking the
     /// browser whether the target still exists.
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
-        let entry = self.tab(tab).await?;
+        let entry = {
+            let mut registry = self.tabs.lock().await;
+            match registry.get(&tab.0) {
+                None => return Err(EngineError::UnknownTab(tab.0.clone())),
+                Some(Slot::Unloaded(_)) => {
+                    // No page behind it.
+                    registry.remove(&tab.0);
+                    return Ok(());
+                }
+                Some(Slot::Live(t)) => t.clone(),
+            }
+        };
         let closed = self
             .cdp
             .call(
@@ -632,7 +944,7 @@ impl Context for ChromiumContext {
     }
 
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
-        let tab = self.tab(tab).await?;
+        let tab = self.loaded(tab, true).await?;
         let _busy = tab.busy.lock().await;
         self.navigate_tab(&tab, url).await
     }
@@ -751,13 +1063,13 @@ impl Context for ChromiumContext {
     }
 
     async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {
-        let tab = self.tab(tab).await?;
-        Ok(tab.log.lock().unwrap_or_else(|e| e.into_inner()).console())
+        let log = self.log(tab).await?;
+        Ok(log.lock().unwrap_or_else(|e| e.into_inner()).console())
     }
 
     async fn network(&self, tab: &TabId) -> Result<Recorded<NetworkRequest>> {
-        let tab = self.tab(tab).await?;
-        Ok(tab.log.lock().unwrap_or_else(|e| e.into_inner()).requests())
+        let log = self.log(tab).await?;
+        Ok(log.lock().unwrap_or_else(|e| e.into_inner()).requests())
     }
 
     async fn response_body(
@@ -766,7 +1078,20 @@ impl Context for ChromiumContext {
         request: &str,
         max_bytes: usize,
     ) -> Result<ResponseBody> {
-        let tab = self.tab(tab).await?;
+        // Bodies live in the page's process; an unloaded tab has none left.
+        let Some(tab) = self
+            .slot(tab, |s| match s {
+                Slot::Live(t) => Some(t.clone()),
+                Slot::Unloaded(_) => None,
+            })
+            .await?
+        else {
+            return Err(EngineError::Engine(format!(
+                "body of {request} is not available: the tab was unloaded while idle"
+            )));
+        };
+        // Reading bodies uses the page: idle counts from when it ends.
+        let tab = InUse(tab);
         let unknown = || EngineError::UnknownRequest(request.to_owned());
         // Only ids this tab recorded: never a request of another tab.
         let url = tab
@@ -893,6 +1218,17 @@ fn engine(e: CdpError) -> EngineError {
     }
 }
 
+/// No call holds the tab (calls keep their own reference while they run)
+/// and none has needed its page for `idle`.
+fn unused(tab: &Arc<Tab>, idle: Duration) -> bool {
+    Arc::strong_count(tab) == 1 && tab.idle_for(Instant::now()) >= idle
+}
+
+/// `t12` → 12, for listing tabs in the order they were opened.
+fn tab_number(id: &str) -> u64 {
+    id.get(1..).and_then(|n| n.parse().ok()).unwrap_or(u64::MAX)
+}
+
 fn str_field(v: &Value, key: &str) -> Result<String> {
     v.get(key)
         .and_then(Value::as_str)
@@ -986,6 +1322,40 @@ mod tests {
             context.close_tab(&tab).await.unwrap_err(),
             EngineError::UnknownTab(_)
         ));
+    }
+
+    /// Time a call spends using a tab is not idle time: a call longer than
+    /// the idle limit leaves the tab loaded, and it unloads only after a
+    /// full idle period from the end of that call (Codex review on #633).
+    #[tokio::test]
+    async fn a_long_call_does_not_count_as_idle() {
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            ..LaunchOptions::default()
+        };
+        let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+        let context = chromium.create_context().await.unwrap();
+        let tab = context.open_tab(None).await.unwrap();
+        let idle = Duration::from_millis(300);
+
+        let call = context.tab(&tab).await.unwrap();
+        tokio::time::sleep(2 * idle).await;
+        assert!(
+            context.unload_idle(idle).await.unwrap().is_empty(),
+            "in use"
+        );
+        drop(call);
+        assert!(
+            context.unload_idle(idle).await.unwrap().is_empty(),
+            "just used: idle starts when the call ends"
+        );
+
+        tokio::time::sleep(2 * idle).await;
+        assert_eq!(context.unload_idle(idle).await.unwrap(), [tab]);
     }
 
     #[test]

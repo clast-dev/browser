@@ -22,9 +22,30 @@ pub enum ClientMessage {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
-    Welcome { role: Role },
-    Rejected { error: ErrorBody },
-    Response { id: u64, result: Outcome },
+    Welcome {
+        role: Role,
+    },
+    Rejected {
+        error: ErrorBody,
+    },
+    Response {
+        id: u64,
+        result: Outcome,
+        /// Something the client should know about this call besides its
+        /// result. Absent on most responses.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<Notice>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Notice {
+    /// The tab had been unloaded while idle and was loaded again at `url`
+    /// before this call ran. Its page state (form input, scroll, script
+    /// state, history) is gone and refs from before are stale; console and
+    /// network entries recorded before the unload are kept.
+    Reloaded { tab: String, url: String },
 }
 
 /// What a token grants. An owner token only creates workspaces; it cannot
@@ -319,10 +340,30 @@ mod tests {
                 code: ErrorCode::StaleRef,
                 message: "gone".into(),
             }),
+            notice: None,
         };
         let line = serde_json::to_string(&reply).unwrap();
         assert!(line.contains(r#""code":"stale_ref""#), "{line}");
+        assert!(!line.contains("notice"), "{line}");
         assert_eq!(serde_json::from_str::<ServerMessage>(&line).unwrap(), reply);
+
+        let reloaded = ServerMessage::Response {
+            id: 8,
+            result: Outcome::Ok(Reply::Done),
+            notice: Some(Notice::Reloaded {
+                tab: "t1".into(),
+                url: "http://127.0.0.1:1/".into(),
+            }),
+        };
+        let line = serde_json::to_string(&reloaded).unwrap();
+        assert!(
+            line.contains(r#""notice":{"kind":"reloaded","tab":"t1","url":"http://127.0.0.1:1/"}"#),
+            "{line}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&line).unwrap(),
+            reloaded
+        );
     }
 
     #[test]

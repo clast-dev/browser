@@ -21,7 +21,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub use clast_browser_protocol::{
     Area, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level, NetworkLog, NetworkRequest,
-    ResponseBody, Role, Snapshot, Untrusted,
+    Notice, ResponseBody, Role, Snapshot, Untrusted,
 };
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
@@ -95,6 +95,8 @@ pub struct Client {
     /// (a timeout or `select!`): its response may still be on the wire, so
     /// this connection can no longer pair replies with requests.
     in_flight: bool,
+    /// The notice that came with the last response, if any.
+    notice: Option<Notice>,
 }
 
 impl Client {
@@ -106,6 +108,7 @@ impl Client {
             next_id: 1,
             role: Role::Owner,
             in_flight: false,
+            notice: None,
         };
         client
             .send(&ClientMessage::Hello {
@@ -123,6 +126,13 @@ impl Client {
 
     pub fn role(&self) -> &Role {
         &self.role
+    }
+
+    /// The notice the last request's response carried, such as
+    /// [`Notice::Reloaded`] when the tab had been unloaded while idle and
+    /// lost its page state. Cleared by every request and by this call.
+    pub fn take_notice(&mut self) -> Option<Notice> {
+        self.notice.take()
     }
 
     /// Owner only: a new isolated workspace in the shared browser.
@@ -294,6 +304,7 @@ impl Client {
             ));
         }
         self.in_flight = true;
+        self.notice = None;
         let reply = self.exchange(op).await;
         self.in_flight = false;
         reply
@@ -304,10 +315,17 @@ impl Client {
         self.next_id += 1;
         self.send(&ClientMessage::Request { id, op }).await?;
         match self.recv().await? {
-            ServerMessage::Response { id: got, result } if got == id => match result {
-                Outcome::Ok(reply) => Ok(reply),
-                Outcome::Err(body) => Err(Error::Service(body)),
-            },
+            ServerMessage::Response {
+                id: got,
+                result,
+                notice,
+            } if got == id => {
+                self.notice = notice;
+                match result {
+                    Outcome::Ok(reply) => Ok(reply),
+                    Outcome::Err(body) => Err(Error::Service(body)),
+                }
+            }
             ServerMessage::Rejected { error } => Err(Error::Rejected(error)),
             other => Err(Error::Protocol(format!("unexpected message {other:?}"))),
         }

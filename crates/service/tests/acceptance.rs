@@ -1,4 +1,4 @@
-//! Acceptance for #619, #610 and #615: the public SDK against a running
+//! Acceptance for #619, #610, #615 and #612: the public SDK against a running
 //! `clast-browserd` with real Chromium and the pages in `browser/fixtures/`,
 //! served from the test. Assertions are what a client observes, plus the
 //! process and port checks the tickets ask for.
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Area, Client, ErrorCode, Level, NetworkFilter, Role};
+use clast_browser_sdk::{Area, Client, ErrorCode, Level, NetworkFilter, Notice, Role, Tab};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A running service in its own temporary state directory.
@@ -948,4 +948,107 @@ impl Drop for Reap {
             let _ = child.wait();
         }
     }
+}
+
+// #612
+
+#[tokio::test]
+async fn a_token_cannot_address_another_workspaces_tab() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut first = service.workspace().await;
+    let mut second = service.workspace().await;
+    let url = format!("{base}/counter.html");
+    let tab = first.open_tab(Some(&url)).await.unwrap();
+
+    // The same id from the other workspace names nothing there.
+    let err = second.snapshot(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    let err = second.close_tab(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert!(second.list_tabs().await.unwrap().is_empty());
+
+    // Its own first tab gets the same id and stays its own.
+    let own = second
+        .open_tab(Some(&format!("{base}/other.html")))
+        .await
+        .unwrap();
+    assert_eq!(own, tab);
+    second
+        .navigate(&own, &format!("{base}/form.html"))
+        .await
+        .unwrap();
+    assert_eq!(first.tab_info(&tab).await.unwrap().url, url);
+}
+
+#[tokio::test]
+async fn an_idle_tab_unloads_and_its_next_call_reloads_it() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--unload-idle-after", "1s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let url = format!("{base}/counter.html");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    let before = ws.snapshot(&tab).await.unwrap().content.text;
+    let button = ref_of(&before, r#"button "Add one""#);
+    ws.click(&tab, &button).await.unwrap();
+    assert_eq!(
+        ws.take_notice(),
+        None,
+        "a loaded tab answers without notice"
+    );
+
+    let unload = || tokio::time::sleep(Duration::from_secs(3));
+    unload().await;
+
+    // Listing does not need the page: still listed, not reloaded.
+    let tabs = ws.list_tabs().await.unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(
+        (tabs[0].url.as_str(), tabs[0].title.text.as_str()),
+        (url.as_str(), "Counter")
+    );
+    assert_eq!(ws.take_notice(), None);
+
+    // The next call reloads it and says so. The old ref belongs to the
+    // unloaded document: stale, never matched to the reloaded button.
+    let err = ws.click(&tab, &button).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    assert_eq!(
+        ws.take_notice(),
+        Some(Notice::Reloaded {
+            tab: tab.0.clone(),
+            url: url.clone()
+        })
+    );
+    let after = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        after.contains(r#"heading "Count: 0""#),
+        "page state is gone: {after}"
+    );
+    assert_eq!(ws.take_notice(), None, "loaded again: no second notice");
+    let fresh = ref_of(&after, r#"button "Add one""#);
+    assert_ne!(fresh, button, "ref numbers are never reused");
+    ws.click(&tab, &fresh).await.unwrap();
+
+    // A navigation does not load the old page first.
+    unload().await;
+    let other = format!("{base}/other.html");
+    ws.navigate(&tab, &other).await.unwrap();
+    assert_eq!(
+        ws.take_notice(),
+        Some(Notice::Reloaded {
+            tab: tab.0.clone(),
+            url: "about:blank".into()
+        })
+    );
+    assert_eq!(ws.tab_info(&tab).await.unwrap().url, other);
+
+    // An unloaded tab closes like any other.
+    unload().await;
+    ws.close_tab(&tab).await.unwrap();
+    assert!(ws.list_tabs().await.unwrap().is_empty());
+    let err = ws.snapshot(&Tab(tab.0.clone())).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
 }

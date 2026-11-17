@@ -43,6 +43,13 @@ Limits:
 - Each browser call has a deadline (`CLAST_BROWSER_CDP_TIMEOUT_MS`, default
   30 s). A page stuck in script fails with `timeout` instead of hanging its
   client.
+- A tab no call has used for 10 minutes is unloaded to free its memory
+  (`--unload-idle-after 90s`, or `off`). It stays listed with its last URL
+  and title, and keeps its recorded console and network entries. The next
+  call that needs the page loads it again (blank before a navigation) and
+  its response carries a `reloaded` notice (`Client::take_notice`): form
+  input, scroll, script state and history are gone, and refs from before
+  are stale. Response bodies from before the unload are gone with the page.
 
 ## Snapshots and refs
 

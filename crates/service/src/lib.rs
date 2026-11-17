@@ -10,8 +10,8 @@ use base64::Engine as _;
 use clast_browser_engine::{BodyContent, Capability, Context, Engine, EngineError, TabId};
 use clast_browser_protocol::{
     Area, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level, NetworkLog,
-    NetworkRequest, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role, ServerMessage,
-    Snapshot, TabEntry, Untrusted,
+    NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role,
+    ServerMessage, Snapshot, TabEntry, Untrusted,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -156,29 +156,47 @@ impl<E: Engine> Service<E> {
                 }
                 Err(e) => return reject(&mut write, ErrorCode::BadRequest, e).await,
             };
-            let result = match self.run(&grant, op).await {
+            let (result, notice) = self.run(&grant, op).await;
+            let result = match result {
                 Ok(reply) => Outcome::Ok(reply),
                 Err(body) => Outcome::Err(body),
             };
-            send(&mut write, &ServerMessage::Response { id, result }).await?;
+            let response = ServerMessage::Response { id, result, notice };
+            send(&mut write, &response).await?;
         }
         Ok(())
     }
 
-    async fn run(&self, grant: &Grant<E::Context>, op: Op) -> Result<Reply, ErrorBody> {
+    async fn run(
+        &self,
+        grant: &Grant<E::Context>,
+        op: Op,
+    ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
         let (ws, op) = match (grant, op) {
-            (Grant::Owner, Op::CreateWorkspace) => return self.create_workspace().await,
-            (Grant::Owner, _) => return Err(forbidden("an owner token cannot use pages")),
+            (Grant::Owner, Op::CreateWorkspace) => return (self.create_workspace().await, None),
+            (Grant::Owner, _) => return (Err(forbidden("an owner token cannot use pages")), None),
             (Grant::Workspace(_), Op::CreateWorkspace) => {
-                return Err(forbidden("a workspace token cannot create workspaces"));
+                let denied = forbidden("a workspace token cannot create workspaces");
+                return (Err(denied), None);
             }
             (Grant::Workspace(w), op) => (&w.context, op),
         };
         if let Some(needed) = capability(&op)
             && !self.engine.capabilities().contains(&needed)
         {
-            return Err(error(EngineError::Unsupported(needed)));
+            return (Err(error(EngineError::Unsupported(needed))), None);
         }
+        let page = needs_page(&op).map(str::to_owned);
+        // The operation itself reloads an unloaded tab; tell the client
+        // that its page state is gone.
+        let (result, reload) = clast_browser_engine::reporting_reload(self.execute(ws, op)).await;
+        let notice = page
+            .zip(reload)
+            .map(|(tab, url)| Notice::Reloaded { tab, url });
+        (result, notice)
+    }
+
+    async fn execute(&self, ws: &E::Context, op: Op) -> Result<Reply, ErrorBody> {
         match op {
             Op::CreateWorkspace => unreachable!("handled above"),
             Op::OpenTab { url } => {
@@ -313,6 +331,40 @@ impl<E: Engine> Service<E> {
         }
     }
 
+    /// Unloads, in every workspace, the tabs no call has used for `idle`.
+    /// Checks every quarter of `idle`, at least every minute; runs until
+    /// dropped.
+    pub async fn unload_idle_tabs(self: Arc<Self>, idle: std::time::Duration) {
+        let period = (idle / 4).clamp(
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(60),
+        );
+        let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.unload_idle_once(idle).await;
+        }
+    }
+
+    /// One pass of [`Service::unload_idle_tabs`]. A workspace whose engine
+    /// call fails keeps its tabs until the next pass.
+    pub async fn unload_idle_once(&self, idle: std::time::Duration) {
+        let workspaces: Vec<_> = self
+            .grants
+            .read()
+            .await
+            .values()
+            .filter_map(|g| match g {
+                Grant::Workspace(w) => Some(w.clone()),
+                Grant::Owner => None,
+            })
+            .collect();
+        for w in workspaces {
+            let _ = w.context.unload_idle(idle).await;
+        }
+    }
+
     fn untrusted(&self, url: &str, text: String) -> Untrusted {
         Untrusted {
             origin: origin(url),
@@ -404,6 +456,27 @@ fn error(e: EngineError) -> ErrorBody {
     ErrorBody {
         code,
         message: e.to_string(),
+    }
+}
+
+/// The tab whose page an operation needs, which loads it again if it was
+/// unloaded. Reading a tab's info or its recorded console and network
+/// entries does not need the page.
+fn needs_page(op: &Op) -> Option<&str> {
+    match op {
+        Op::Navigate { tab, .. }
+        | Op::Snapshot { tab }
+        | Op::Click { tab, .. }
+        | Op::Type { tab, .. }
+        | Op::Screenshot { tab, .. } => Some(tab),
+        Op::CreateWorkspace
+        | Op::OpenTab { .. }
+        | Op::TabInfo { .. }
+        | Op::ListTabs
+        | Op::CloseTab { .. }
+        | Op::Console { .. }
+        | Op::Network { .. }
+        | Op::ResponseBody { .. } => None,
     }
 }
 

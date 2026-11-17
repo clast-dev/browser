@@ -2,12 +2,15 @@
 //! and serves workspaces on a local socket.
 //!
 //! ```text
-//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH]
+//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME]
 //! clast-browserd --install [--cache-dir DIR]
 //! ```
 //!
 //! `--install` only downloads the pinned Chromium and prints its path.
 //! `--window-size` sets the viewport of new tabs (Chromium's default is 800x600).
+//! `--unload-idle-after` unloads a tab no call has used for that long
+//! (`500ms`, `90s`, `10m`; default `10m`, `off` never); its next call
+//! reloads it and says so.
 //!
 //! The owner token is written to `DIR/owner-token` (mode 0600) before the
 //! socket accepts connections. `CLAST_BROWSER_NO_SANDBOX=1` disables the
@@ -38,11 +41,40 @@ struct Args {
     chrome: Option<PathBuf>,
     cache_dir: PathBuf,
     window_size: Option<(u32, u32)>,
+    unload_idle_after: Option<Duration>,
 }
 
-const USAGE: &str =
-    "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH]
+const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME]
        clast-browserd --install [--cache-dir DIR]";
+
+const DEFAULT_UNLOAD_IDLE_AFTER: Duration = Duration::from_secs(600);
+
+/// `500ms`, `90s`, `10m` → that duration; `off` → never.
+fn parse_idle(s: &std::ffi::OsStr) -> Result<Option<Duration>, String> {
+    let text = s.to_string_lossy();
+    if text == "off" {
+        return Ok(None);
+    }
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (n, unit) = text.split_at(split);
+    let n: u64 = n.parse().map_err(|_| bad_idle(&text))?;
+    let d = match unit {
+        "ms" => Duration::from_millis(n),
+        "s" => Duration::from_secs(n),
+        "m" => Duration::from_secs(n.checked_mul(60).ok_or_else(|| bad_idle(&text))?),
+        _ => return Err(bad_idle(&text)),
+    };
+    if d.is_zero() {
+        return Err(bad_idle(&text));
+    }
+    Ok(Some(d))
+}
+
+fn bad_idle(text: &str) -> String {
+    format!("--unload-idle-after wants a time like 500ms, 90s or 10m, or off; got {text}")
+}
 
 /// `1280x720` → (1280, 720).
 fn parse_size(s: &std::ffi::OsStr) -> Result<(u32, u32), String> {
@@ -60,6 +92,7 @@ fn parse_args() -> Result<Mode, String> {
     let mut chrome = None;
     let mut cache_dir = None;
     let mut window_size = None;
+    let mut unload_idle_after = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
         let slot = match flag.to_str() {
@@ -68,6 +101,7 @@ fn parse_args() -> Result<Mode, String> {
             Some("--chrome") => &mut chrome,
             Some("--cache-dir") => &mut cache_dir,
             Some("--window-size") => &mut window_size,
+            Some("--unload-idle-after") => &mut unload_idle_after,
             Some("--install") => {
                 install = true;
                 continue;
@@ -90,6 +124,10 @@ fn parse_args() -> Result<Mode, String> {
         chrome,
         cache_dir,
         window_size: window_size.map(|s| parse_size(s.as_os_str())).transpose()?,
+        unload_idle_after: match unload_idle_after {
+            Some(s) => parse_idle(s.as_os_str())?,
+            None => Some(DEFAULT_UNLOAD_IDLE_AFTER),
+        },
     }))
 }
 
@@ -219,9 +257,33 @@ async fn run(args: Args) -> Result<(), String> {
     // temporary profile; SIGKILL leaves the profile behind.
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("signal handler: {e}"))?;
+    let unloading = async {
+        match args.unload_idle_after {
+            Some(idle) => service.clone().unload_idle_tabs(idle).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
-        r = service.serve(listener) => r.map_err(|e| e.to_string()),
+        r = service.clone().serve(listener) => r.map_err(|e| e.to_string()),
+        () = unloading => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = term.recv() => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_times_take_a_unit_or_off() {
+        let parse = |s: &str| parse_idle(std::ffi::OsStr::new(s));
+        assert_eq!(parse("500ms"), Ok(Some(Duration::from_millis(500))));
+        assert_eq!(parse("90s"), Ok(Some(Duration::from_secs(90))));
+        assert_eq!(parse("10m"), Ok(Some(Duration::from_secs(600))));
+        assert_eq!(parse("off"), Ok(None));
+        for bad in ["", "10", "0s", "1h", "s", "-1s", "307445734561825861m"] {
+            assert!(parse(bad).is_err(), "{bad:?} accepted");
+        }
     }
 }

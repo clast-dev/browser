@@ -7,6 +7,7 @@
 //! workspaces or tokens: the service maps each workspace to one context.
 
 use std::future::Future;
+use std::time::Duration;
 
 #[cfg(feature = "fake")]
 pub mod fake;
@@ -142,6 +143,28 @@ pub enum EngineError {
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
+tokio::task_local! {
+    static RELOAD: std::cell::RefCell<Option<String>>;
+}
+
+/// Runs one operation and returns, with its output, the URL its tab was
+/// loaded again at if the engine had unloaded it. The report belongs to
+/// this operation alone, also when other tasks use the same tab.
+pub async fn reporting_reload<F: Future>(op: F) -> (F::Output, Option<String>) {
+    RELOAD
+        .scope(std::cell::RefCell::new(None), async move {
+            let out = op.await;
+            (out, RELOAD.with(|r| r.take()))
+        })
+        .await
+}
+
+/// Engines call this when they load an unloaded tab again for the running
+/// operation; it reaches the enclosing [`reporting_reload`], if any.
+pub fn report_reload(url: String) {
+    let _ = RELOAD.try_with(|r| *r.borrow_mut() = Some(url));
+}
+
 pub trait Engine: Send + Sync + 'static {
     type Context: Context;
 
@@ -207,6 +230,17 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::Network)) }
     }
 
+    /// Unloads every tab that no call has used for `idle` and that no call
+    /// is using now, to free its memory. An unloaded tab keeps its id, URL,
+    /// title, recorded console and network entries, and its ref counter;
+    /// its page state (form input, scroll, script state, history) is gone.
+    /// The next operation that needs its page loads it again (blank for a
+    /// navigation); refs from before are stale. Returns the unloaded tabs.
+    fn unload_idle(&self, idle: Duration) -> impl Future<Output = Result<Vec<TabId>>> + Send {
+        let _ = idle;
+        async { Ok(Vec::new()) }
+    }
+
     /// Body of a finished response, at most `max_bytes` of it.
     fn response_body(
         &self,
@@ -216,5 +250,31 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<ResponseBody>> + Send {
         let _ = (tab, request, max_bytes);
         async { Err(EngineError::Unsupported(Capability::Network)) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{report_reload, reporting_reload};
+
+    /// Two operations in flight at once: each gets only its own reload,
+    /// whichever finishes first (OCR finding on #633).
+    #[tokio::test]
+    async fn a_reload_is_reported_to_the_operation_that_did_it() {
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let reloading = tokio::spawn(reporting_reload(async move {
+            report_reload("http://a/".into());
+            wait.await.unwrap();
+        }));
+        let (_, other) = reporting_reload(async {
+            tokio::task::yield_now().await;
+        })
+        .await;
+        go.send(()).unwrap();
+        let (_, own) = reloading.await.unwrap();
+        assert_eq!(other, None);
+        assert_eq!(own.as_deref(), Some("http://a/"));
+        // Outside any operation, a report goes nowhere.
+        report_reload("http://b/".into());
     }
 }
