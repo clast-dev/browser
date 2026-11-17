@@ -2,7 +2,7 @@
 # code, so the folder can move to its own repository with its history.
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "bench"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,11 @@
+# One tab per line in every workspace. fixture:NAME is a page in browser/fixtures/.
+# The public pages stand in for what the owner works with day to day: GitHub
+# PRs, and the Svelte, Go, Tokio and web platform docs. Signed-in pages are left
+# out so the bench needs no credentials.
+fixture:counter.html
+fixture:form.html
+https://github.com/sveltejs/svelte/pull/1
+https://svelte.dev/docs/svelte/overview
+https://pkg.go.dev/net/http
+https://docs.rs/tokio/latest/tokio/
+https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API

@@ -1,5 +1,5 @@
 //! #608's dependency direction, checked on the workspace's real graph:
-//! `mcp, cli → sdk → protocol ← service → engine ← engine-chromium`. The engine side
+//! `mcp, cli, bench → sdk → protocol ← service → engine ← engine-chromium`. The engine side
 //! knows nothing about the socket protocol, the service or the SDK, and the
 //! SDK reaches the browser only through the protocol.
 
@@ -25,6 +25,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-sdk", &["clast-browser-protocol"]),
     ("clast-browser-mcp", &["clast-browser-sdk"]),
     ("clast-browser-cli", &["clast-browser-sdk"]),
+    // The memory bench (#613) drives running daemons as a client.
+    ("clast-browser-bench", &["clast-browser-sdk"]),
 ];
 
 /// Extra workspace crates allowed as dev-dependencies only: the service's

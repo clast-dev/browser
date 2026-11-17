@@ -1,0 +1,371 @@
+{
+	"environment": {
+		"chromium": "Google Chrome for Testing 157.0.8103.78",
+		"date": "2026-11-17T15:16:58Z",
+		"machine": "x86_64, AMD Ryzen 5 3600 6-Core Processor, 10 threads, 31 GiB",
+		"memory_metric": "PSS (smaps_rollup, summed over the process tree)",
+		"os": "Debian GNU/Linux 13 (trixie), kernel 6.12.115+deb13.1-amd64"
+	},
+	"pages": "pages.txt",
+	"page_urls": [
+		"http://127.0.0.1:41759/counter.html",
+		"http://127.0.0.1:41759/form.html",
+		"https://github.com/sveltejs/svelte/pull/1",
+		"https://svelte.dev/docs/svelte/overview",
+		"https://pkg.go.dev/net/http",
+		"https://docs.rs/tokio/latest/tokio/",
+		"https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API"
+	],
+	"unload_after_seconds": 30,
+	"idle_wait_seconds": 45,
+	"runs": [
+		{
+			"setup": "shared",
+			"n": 1,
+			"unloading": false,
+			"browsers": 1,
+			"task_seconds": 8.401503551,
+			"active_before_unload": true,
+			"calls": 16,
+			"failures": [],
+			"tabs_after_idle": {
+				"loaded": 7,
+				"unloaded": 0
+			},
+			"started": {
+				"processes": 8,
+				"memory_bytes": 163211264,
+				"cpu_seconds": 0.12
+			},
+			"active": {
+				"processes": 15,
+				"memory_bytes": 855283712,
+				"cpu_seconds": 6.54
+			},
+			"idle": {
+				"processes": 15,
+				"memory_bytes": 704292864,
+				"cpu_seconds": 7.41
+			}
+		},
+		{
+			"setup": "shared",
+			"n": 1,
+			"unloading": true,
+			"browsers": 1,
+			"task_seconds": 7.97967656,
+			"active_before_unload": true,
+			"calls": 16,
+			"failures": [],
+			"tabs_after_idle": {
+				"loaded": 0,
+				"unloaded": 7
+			},
+			"started": {
+				"processes": 8,
+				"memory_bytes": 164868096,
+				"cpu_seconds": 0.11
+			},
+			"active": {
+				"processes": 15,
+				"memory_bytes": 848292864,
+				"cpu_seconds": 6.37
+			},
+			"idle": {
+				"processes": 8,
+				"memory_bytes": 317622272,
+				"cpu_seconds": 7.29
+			}
+		},
+		{
+			"setup": "separate",
+			"n": 1,
+			"unloading": false,
+			"browsers": 1,
+			"task_seconds": 6.147303683,
+			"active_before_unload": true,
+			"calls": 16,
+			"failures": [],
+			"tabs_after_idle": {
+				"loaded": 7,
+				"unloaded": 0
+			},
+			"started": {
+				"processes": 8,
+				"memory_bytes": 165159936,
+				"cpu_seconds": 0.08
+			},
+			"active": {
+				"processes": 15,
+				"memory_bytes": 856816640,
+				"cpu_seconds": 6.43
+			},
+			"idle": {
+				"processes": 15,
+				"memory_bytes": 709181440,
+				"cpu_seconds": 7.25
+			}
+		},
+		{
+			"setup": "separate",
+			"n": 1,
+			"unloading": true,
+			"browsers": 1,
+			"task_seconds": 8.658230632,
+			"active_before_unload": true,
+			"calls": 16,
+			"failures": [],
+			"tabs_after_idle": {
+				"loaded": 0,
+				"unloaded": 7
+			},
+			"started": {
+				"processes": 8,
+				"memory_bytes": 165422080,
+				"cpu_seconds": 0.1
+			},
+			"active": {
+				"processes": 15,
+				"memory_bytes": 857031680,
+				"cpu_seconds": 6.4
+			},
+			"idle": {
+				"processes": 8,
+				"memory_bytes": 319138816,
+				"cpu_seconds": 7.31
+			}
+		},
+		{
+			"setup": "shared",
+			"n": 4,
+			"unloading": false,
+			"browsers": 1,
+			"task_seconds": 8.156100599,
+			"active_before_unload": true,
+			"calls": 64,
+			"failures": [],
+			"tabs_after_idle": {
+				"loaded": 28,
+				"unloaded": 0
+			},
+			"started": {
+				"processes": 8,
+				"memory_bytes": 166455296,
+				"cpu_seconds": 0.11
+			},
+			"active": {
+				"processes": 36,
+				"memory_bytes": 2682401792,
+				"cpu_seconds": 31.79
+			},
+			"idle": {
+				"processes": 36,
+				"memory_bytes": 2120873984,
+				"cpu_seconds": 35.06
+			}
+		},
+		{
+			"setup": "shared",
+			"n": 4,
+			"unloading": true,
+			"browsers": 1,
+			"task_seconds": 9.468148151,
+			"active_before_unload": true,
+			"calls": 64,
+			"failures": [],
+			"tabs_after_idle": {
+				"loaded": 0,
+				"unloaded": 28
+			},
+			"started": {
+				"processes": 8,
+				"memory_bytes": 166941696,
+				"cpu_seconds": 0.12
+			},
+			"active": {
+				"processes": 36,
+				"memory_bytes": 2666714112,
+				"cpu_seconds": 32.23
+			},
+			"idle": {
+				"processes": 8,
+				"memory_bytes": 684302336,
+				"cpu_seconds": 35.77
+			}
+		},
+		{
+			"setup": "separate",
+			"n": 4,
+			"unloading": false,
+			"browsers": 4,
+			"task_seconds": 10.497421301,
+			"active_before_unload": true,
+			"calls": 64,
+			"failures": [],
+			"tabs_after_idle": {
+				"loaded": 28,
+				"unloaded": 0
+			},
+			"started": {
+				"processes": 32,
+				"memory_bytes": 334656512,
+				"cpu_seconds": 0.38
+			},
+			"active": {
+				"processes": 60,
+				"memory_bytes": 2844402688,
+				"cpu_seconds": 31.19
+			},
+			"idle": {
+				"processes": 60,
+				"memory_bytes": 2332659712,
+				"cpu_seconds": 34.49
+			}
+		},
+		{
+			"setup": "separate",
+			"n": 4,
+			"unloading": true,
+			"browsers": 4,
+			"task_seconds": 7.448043115,
+			"active_before_unload": true,
+			"calls": 64,
+			"failures": [],
+			"tabs_after_idle": {
+				"loaded": 0,
+				"unloaded": 28
+			},
+			"started": {
+				"processes": 32,
+				"memory_bytes": 336286720,
+				"cpu_seconds": 0.36
+			},
+			"active": {
+				"processes": 60,
+				"memory_bytes": 2901420032,
+				"cpu_seconds": 31.92
+			},
+			"idle": {
+				"processes": 32,
+				"memory_bytes": 895675392,
+				"cpu_seconds": 34.99
+			}
+		},
+		{
+			"setup": "shared",
+			"n": 8,
+			"unloading": false,
+			"browsers": 1,
+			"task_seconds": 12.206892752,
+			"active_before_unload": true,
+			"calls": 128,
+			"failures": [],
+			"tabs_after_idle": {
+				"loaded": 56,
+				"unloaded": 0
+			},
+			"started": {
+				"processes": 8,
+				"memory_bytes": 168755200,
+				"cpu_seconds": 0.19
+			},
+			"active": {
+				"processes": 64,
+				"memory_bytes": 5037594624,
+				"cpu_seconds": 71.84
+			},
+			"idle": {
+				"processes": 64,
+				"memory_bytes": 3992696832,
+				"cpu_seconds": 78.14
+			}
+		},
+		{
+			"setup": "shared",
+			"n": 8,
+			"unloading": true,
+			"browsers": 1,
+			"task_seconds": 13.076361503,
+			"active_before_unload": true,
+			"calls": 128,
+			"failures": [],
+			"tabs_after_idle": {
+				"loaded": 0,
+				"unloaded": 56
+			},
+			"started": {
+				"processes": 8,
+				"memory_bytes": 168638464,
+				"cpu_seconds": 0.16
+			},
+			"active": {
+				"processes": 64,
+				"memory_bytes": 5078633472,
+				"cpu_seconds": 72.75
+			},
+			"idle": {
+				"processes": 8,
+				"memory_bytes": 1162543104,
+				"cpu_seconds": 79.15
+			}
+		},
+		{
+			"setup": "separate",
+			"n": 8,
+			"unloading": false,
+			"browsers": 8,
+			"task_seconds": 9.306049694,
+			"active_before_unload": true,
+			"calls": 128,
+			"failures": [],
+			"tabs_after_idle": {
+				"loaded": 56,
+				"unloaded": 0
+			},
+			"started": {
+				"processes": 64,
+				"memory_bytes": 550978560,
+				"cpu_seconds": 0.75
+			},
+			"active": {
+				"processes": 120,
+				"memory_bytes": 5421659136,
+				"cpu_seconds": 71.33
+			},
+			"idle": {
+				"processes": 120,
+				"memory_bytes": 4478769152,
+				"cpu_seconds": 78.21
+			}
+		},
+		{
+			"setup": "separate",
+			"n": 8,
+			"unloading": true,
+			"browsers": 8,
+			"task_seconds": 11.434824615,
+			"active_before_unload": true,
+			"calls": 128,
+			"failures": [],
+			"tabs_after_idle": {
+				"loaded": 0,
+				"unloaded": 56
+			},
+			"started": {
+				"processes": 64,
+				"memory_bytes": 550651904,
+				"cpu_seconds": 0.99
+			},
+			"active": {
+				"processes": 120,
+				"memory_bytes": 5397868544,
+				"cpu_seconds": 76.25
+			},
+			"idle": {
+				"processes": 64,
+				"memory_bytes": 1633509376,
+				"cpu_seconds": 82.9
+			}
+		}
+	]
+}
