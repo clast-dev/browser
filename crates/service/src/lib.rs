@@ -14,7 +14,7 @@ use clast_browser_protocol::{
     NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role,
     ServerMessage, Snapshot, TabEntry, Untrusted, Usage,
 };
-use clast_browser_protocol::{Contributor, LoadTimings, LongTask, TraceSummary};
+use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -38,9 +38,45 @@ const MAX_HANDSHAKES: usize = 64;
 const DEFAULT_BODY: u64 = 64 << 10;
 const MAX_BODY: u64 = 1 << 20;
 
-/// Raw traces kept per workspace; a new one deletes that workspace's oldest
-/// beyond this.
-const KEPT_TRACES: usize = 16;
+/// Files the service writes for a workspace, each kind in its own
+/// directory under the state directory.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Trace,
+    Recording,
+}
+
+impl Kind {
+    fn dir(self) -> &'static str {
+        match self {
+            Kind::Trace => "traces",
+            Kind::Recording => "recordings",
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Kind::Trace => "trace",
+            Kind::Recording => "recording",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Kind::Trace => "json",
+            Kind::Recording => "mov",
+        }
+    }
+
+    /// Files kept per workspace; a new one deletes that workspace's oldest
+    /// beyond this.
+    fn kept(self) -> usize {
+        match self {
+            Kind::Trace => 16,
+            Kind::Recording => 8,
+        }
+    }
+}
 
 pub struct Service<E: Engine> {
     engine: E,
@@ -50,8 +86,9 @@ pub struct Service<E: Engine> {
     nonce: String,
     next_workspace: std::sync::atomic::AtomicU64,
     handshakes: Arc<Semaphore>,
-    /// Where raw traces go; created on first use, readable by this user only.
-    trace_dir: PathBuf,
+    /// Holds the `traces` and `recordings` directories, created on first
+    /// use and readable by this user only.
+    files_dir: PathBuf,
     /// Cap on loaded tabs for each new workspace.
     max_loaded_tabs: Option<usize>,
 }
@@ -76,17 +113,17 @@ struct WorkspaceEntry<C> {
 }
 
 impl<E: Engine> Service<E> {
-    /// A service around a running engine that writes raw traces into
-    /// `trace_dir`. Returns it with the owner token.
-    pub fn new(engine: E, trace_dir: PathBuf) -> (Arc<Self>, String) {
-        Self::with_max_loaded_tabs(engine, trace_dir, None)
+    /// A service around a running engine that writes raw traces and
+    /// recordings below `files_dir`. Returns it with the owner token.
+    pub fn new(engine: E, files_dir: PathBuf) -> (Arc<Self>, String) {
+        Self::with_max_loaded_tabs(engine, files_dir, None)
     }
 
     /// Like [`Service::new`], with every workspace capped at `max` loaded
     /// tabs ([`Context::set_max_loaded_tabs`]).
     pub fn with_max_loaded_tabs(
         engine: E,
-        trace_dir: PathBuf,
+        files_dir: PathBuf,
         max: Option<usize>,
     ) -> (Arc<Self>, String) {
         let owner = random_hex();
@@ -96,7 +133,7 @@ impl<E: Engine> Service<E> {
             nonce: random_hex()[..16].to_owned(),
             next_workspace: 1.into(),
             handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
-            trace_dir,
+            files_dir,
             max_loaded_tabs: max,
         };
         (Arc::new(service), owner)
@@ -365,14 +402,28 @@ impl<E: Engine> Service<E> {
                 Ok(Reply::Done)
             }
             Op::ChromiumTraceStop { tab } => {
-                let dir_error = |e: std::io::Error| ErrorBody {
-                    code: ErrorCode::Engine,
-                    message: format!("trace directory {}: {e}", self.trace_dir.display()),
-                };
-                let file = new_trace_file(&self.trace_dir, workspace).map_err(dir_error)?;
+                let dir = self.files_dir.join(Kind::Trace.dir());
+                let file = new_file(&dir, Kind::Trace, workspace).map_err(dir_error(&dir))?;
                 let summary = ws.trace_stop(&TabId(tab), &file).await.map_err(error)?;
-                prune_traces(&self.trace_dir, workspace).map_err(dir_error)?;
+                prune(&dir, Kind::Trace, workspace).map_err(dir_error(&dir))?;
                 Ok(Reply::Trace(self.trace_summary(summary, &file)))
+            }
+            Op::ChromiumRecordStart { tab } => {
+                let dir = self.files_dir.join(Kind::Recording.dir());
+                let file = new_file(&dir, Kind::Recording, workspace).map_err(dir_error(&dir))?;
+                ws.record_start(&TabId(tab), &file).await.map_err(error)?;
+                Ok(Reply::Done)
+            }
+            Op::ChromiumRecordStop { tab } => {
+                let dir = self.files_dir.join(Kind::Recording.dir());
+                let r = ws.record_stop(&TabId(tab)).await.map_err(error)?;
+                prune(&dir, Kind::Recording, workspace).map_err(dir_error(&dir))?;
+                Ok(Reply::Recording(Recording {
+                    duration_ms: r.duration_ms,
+                    frames: r.frames,
+                    truncated: r.truncated,
+                    file: r.file.display().to_string(),
+                }))
             }
         }
     }
@@ -559,7 +610,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Type { tab, .. }
         | Op::Screenshot { tab, .. }
         | Op::ChromiumTraceStart { tab }
-        | Op::ChromiumTraceStop { tab } => Some(tab),
+        | Op::ChromiumTraceStop { tab }
+        | Op::ChromiumRecordStart { tab }
+        | Op::ChromiumRecordStop { tab } => Some(tab),
         Op::CreateWorkspace
         | Op::OpenTab { .. }
         | Op::TabInfo { .. }
@@ -587,36 +640,52 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Console { .. } => Capability::Console,
         Op::Network { .. } | Op::ResponseBody { .. } => Capability::Network,
         Op::ChromiumTraceStart { .. } | Op::ChromiumTraceStop { .. } => Capability::ChromiumTrace,
+        Op::ChromiumRecordStart { .. } | Op::ChromiumRecordStop { .. } => {
+            Capability::ChromiumRecord
+        }
     })
 }
 
-/// A fresh path for a raw trace of `workspace` in `dir` (created 0700). The
-/// engine creates the file itself.
-fn new_trace_file(dir: &Path, workspace: &str) -> std::io::Result<PathBuf> {
+/// A fresh path for a `kind` file of `workspace` in `dir` (created 0700).
+/// The engine creates the file itself.
+fn new_file(dir: &Path, kind: Kind, workspace: &str) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    Ok(dir.join(format!("trace-{workspace}-{}.json", &random_hex()[..16])))
+    Ok(dir.join(format!(
+        "{}-{workspace}-{}.{}",
+        kind.prefix(),
+        &random_hex()[..16],
+        kind.extension()
+    )))
 }
 
-/// Deletes `workspace`'s oldest traces beyond [`KEPT_TRACES`]; other
-/// workspaces' traces are never touched. Runs after a trace was written, so a
-/// failed stop deletes nothing.
-fn prune_traces(dir: &Path, workspace: &str) -> std::io::Result<()> {
-    let prefix = format!("trace-{workspace}-");
-    let mut traces: Vec<_> = std::fs::read_dir(dir)?
+/// Deletes `workspace`'s oldest finished `kind` files beyond what the kind
+/// keeps; other workspaces' files and files still being written are never
+/// touched. Runs after a file was written, so a failed stop deletes nothing.
+fn prune(dir: &Path, kind: Kind, workspace: &str) -> std::io::Result<()> {
+    let prefix = format!("{}-{workspace}-", kind.prefix());
+    let finished = |p: &Path| p.extension().is_some_and(|e| e == kind.extension());
+    let mut files: Vec<_> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix) && finished(&e.path()))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
-    traces.sort();
-    let excess = traces.len().saturating_sub(KEPT_TRACES);
-    for (_, path) in traces.into_iter().take(excess) {
+    files.sort();
+    let excess = files.len().saturating_sub(kind.kept());
+    for (_, path) in files.into_iter().take(excess) {
         let _ = std::fs::remove_file(path);
     }
     Ok(())
+}
+
+fn dir_error(dir: &Path) -> impl Fn(std::io::Error) -> ErrorBody + '_ {
+    move |e| ErrorBody {
+        code: ErrorCode::Engine,
+        message: format!("directory {}: {e}", dir.display()),
+    }
 }
 
 fn level(l: clast_browser_engine::Level) -> Level {
@@ -660,7 +729,7 @@ fn digest(token: &str) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use super::{KEPT_TRACES, origin, prune_traces};
+    use super::{Kind, origin, prune};
 
     #[test]
     fn pruning_keeps_each_workspaces_newest_traces_only() {
@@ -673,17 +742,21 @@ mod tests {
             n.sort();
             n
         };
-        for i in 0..KEPT_TRACES + 4 {
+        let kept = Kind::Trace.kept();
+        for i in 0..kept + 4 {
             let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(i as u64);
             let f =
                 std::fs::File::create(dir.path().join(format!("trace-w1-{i:02}.json"))).unwrap();
             f.set_modified(t).unwrap();
         }
         std::fs::File::create(dir.path().join("trace-w10-00.json")).unwrap();
-        prune_traces(dir.path(), "w1").unwrap();
+        // A file still being written is not a finished trace.
+        std::fs::File::create(dir.path().join("trace-w1-00.partial")).unwrap();
+        prune(dir.path(), Kind::Trace, "w1").unwrap();
         let left = names(dir.path());
-        assert_eq!(left.len(), KEPT_TRACES + 1, "{left:?}");
-        assert_eq!(left[0], "trace-w1-04.json", "the oldest four are gone");
+        assert_eq!(left.len(), kept + 2, "{left:?}");
+        assert_eq!(left[0], "trace-w1-00.partial");
+        assert_eq!(left[1], "trace-w1-04.json", "the oldest four are gone");
         assert!(left.contains(&"trace-w10-00.json".to_owned()));
     }
 

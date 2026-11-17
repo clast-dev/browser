@@ -98,6 +98,22 @@ and GPU processes, which can carry other workspaces' URLs. A renderer the tab
 shares with a same-site tab of its own workspace is kept whole. A raw trace
 over 128 MiB fails; trace a shorter action.
 
+## Recordings
+
+`chromium.record_start` and `chromium.record_stop` (SDK: `chromium_record_start`,
+`chromium_record_stop`) record one tab as a video around whatever the client
+does in between. Other engines answer `unsupported`. Each tab records once at a
+time; a second start on the same tab answers `busy`, while other tabs and
+workspaces record at the same time. The video is a QuickTime movie (`.mov`) of
+the JPEG frames Chromium's screencast sends, each shown until the page next
+painted, so a still page adds nothing and the movie lasts from the start to the
+stop. QuickTime Player, VLC, mpv and ffmpeg play it; browsers do not play JPEG
+video. Frames are scaled to fit 1920 px. The movie goes to
+`<state-dir>/recordings/` (mode 0600; each workspace's newest 8 are kept), and
+the stop names the file with its duration and frame count. A movie that reaches
+256 MiB ends there and the stop says `truncated`. Closing the tab discards its
+recording, and a tab that is recording is never unloaded while idle.
+
 ## Test
 
 ```sh

@@ -250,7 +250,7 @@ async fn run(args: Args) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let browser_pid = engine.pid();
     let (service, owner_token) =
-        Service::with_max_loaded_tabs(engine, args.state_dir.join("traces"), args.max_loaded_tabs);
+        Service::with_max_loaded_tabs(engine, args.state_dir.clone(), args.max_loaded_tabs);
 
     let token_path = args.state_dir.join("owner-token");
     let _ = std::fs::remove_file(&token_path);

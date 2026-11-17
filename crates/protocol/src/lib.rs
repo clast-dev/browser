@@ -136,6 +136,19 @@ pub enum Op {
     ChromiumTraceStop {
         tab: String,
     },
+    /// Starts recording the tab as a video. One recording per tab; another
+    /// start answers [`ErrorCode::Busy`]. Closing the tab discards it.
+    /// Chromium only.
+    #[serde(rename = "chromium.record_start")]
+    ChromiumRecordStart {
+        tab: String,
+    },
+    /// Stops the tab's recording; the video goes to a file on the service's
+    /// machine.
+    #[serde(rename = "chromium.record_stop")]
+    ChromiumRecordStop {
+        tab: String,
+    },
 }
 
 /// What a screenshot shows.
@@ -202,7 +215,24 @@ pub enum Reply {
     Network(NetworkLog),
     ResponseBody(ResponseBody),
     Trace(TraceSummary),
+    Recording(Recording),
     Usage(Usage),
+}
+
+/// A finished video of a tab: a QuickTime movie of JPEG frames, each shown
+/// until the page next painted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Recording {
+    /// From the start to the stop, or to where the size limit cut it.
+    pub duration_ms: u64,
+    pub frames: u64,
+    /// The video reached the service's size limit and ends there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Path of the `.mov` file on the service's machine, readable by the
+    /// service's user only. The service keeps each workspace's newest
+    /// recordings and deletes older ones.
+    pub file: String,
 }
 
 /// A performance trace, in milliseconds from its start; load timings count
@@ -396,8 +426,9 @@ pub enum ErrorCode {
     OverBudget,
     /// The service's engine does not implement this operation.
     Unsupported,
-    /// A resource the whole browser has one of is in use (the tracer, held
-    /// by another tab or workspace). Try again later.
+    /// A resource that allows one user is in use: the tracer (one in the
+    /// whole browser, maybe another workspace's) or a tab's recording.
+    /// Try again once it stops.
     Busy,
     Engine,
     /// A code this client does not know yet, from a newer service. New

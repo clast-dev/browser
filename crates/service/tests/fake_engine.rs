@@ -128,6 +128,10 @@ async fn operations_the_engine_lacks_are_unsupported() {
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     let err = ws.chromium_trace_stop(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+    let err = ws.chromium_record_start(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+    let err = ws.chromium_record_stop(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
 }
 
 // Unauthenticated peers are bounded (review finding on 8a04322).

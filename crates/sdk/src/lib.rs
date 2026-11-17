@@ -21,8 +21,8 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub use clast_browser_protocol::{
     Area, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Level, LoadTimings,
-    LongTask, NetworkLog, NetworkRequest, Notice, ResponseBody, Role, Snapshot, TraceSummary,
-    Untrusted, Usage,
+    LongTask, NetworkLog, NetworkRequest, Notice, Recording, ResponseBody, Role, Snapshot,
+    TraceSummary, Untrusted, Usage,
 };
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
@@ -315,6 +315,26 @@ impl Client {
             .await?
         {
             Reply::Trace(summary) => Ok(summary),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Starts recording the tab as a video (`chromium.*`: Chromium only;
+    /// other engines answer [`ErrorCode::Unsupported`]). A tab records once
+    /// at a time; closing it discards the recording.
+    pub async fn chromium_record_start(&mut self, tab: &Tab) -> Result<()> {
+        self.done(Op::ChromiumRecordStart { tab: tab.0.clone() })
+            .await
+    }
+
+    /// Stops the tab's recording: its duration, frame count and the path of
+    /// the `.mov` file on the service's machine.
+    pub async fn chromium_record_stop(&mut self, tab: &Tab) -> Result<Recording> {
+        match self
+            .request(Op::ChromiumRecordStop { tab: tab.0.clone() })
+            .await?
+        {
+            Reply::Recording(recording) => Ok(recording),
             other => Err(unexpected(other)),
         }
     }

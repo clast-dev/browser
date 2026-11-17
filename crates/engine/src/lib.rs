@@ -38,6 +38,9 @@ pub enum Capability {
     /// `chromium.*`: a performance trace of one tab, started and stopped
     /// around an action. Chromium only.
     ChromiumTrace,
+    /// `chromium.*`: a video of one tab, started and stopped around an
+    /// action. Chromium only.
+    ChromiumRecord,
     /// Cap how many tabs a context keeps loaded, and report its usage.
     Budget,
 }
@@ -182,6 +185,18 @@ pub struct Contributor {
     pub total_ms: f64,
 }
 
+/// A finished recording of a tab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recording {
+    /// From the start to the stop, or to where the size limit cut it.
+    pub duration_ms: u64,
+    pub frames: u64,
+    /// The recording reached the engine's size limit and ends there.
+    pub truncated: bool,
+    /// The finished video file, the `out` its start was given.
+    pub file: std::path::PathBuf,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("unknown tab {0}")]
@@ -202,8 +217,8 @@ pub enum EngineError {
     OverBudget(usize),
     #[error("this engine does not support {0:?}")]
     Unsupported(Capability),
-    /// A resource the whole browser has one of is in use, such as the
-    /// tracer. The message never names who holds it.
+    /// A resource that allows one user is in use, such as the browser's
+    /// tracer or a tab's recording. The message never names who holds it.
     #[error("busy: {0}")]
     Busy(String),
     #[error("engine: {0}")]
@@ -356,6 +371,21 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<TraceSummary>> + Send {
         let _ = (tab, out);
         async { Err(EngineError::Unsupported(Capability::ChromiumTrace)) }
+    }
+
+    /// Starts recording the tab as a video into the new file `out`; the
+    /// file appears there once the recording stops. One recording per tab:
+    /// another start fails with [`EngineError::Busy`]. Closing the tab
+    /// discards its recording.
+    fn record_start(&self, tab: &TabId, out: &Path) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, out);
+        async { Err(EngineError::Unsupported(Capability::ChromiumRecord)) }
+    }
+
+    /// Stops the tab's recording and finishes its file.
+    fn record_stop(&self, tab: &TabId) -> impl Future<Output = Result<Recording>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::ChromiumRecord)) }
     }
 }
 

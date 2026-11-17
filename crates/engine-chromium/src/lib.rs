@@ -4,6 +4,7 @@
 mod cdp;
 mod download;
 mod evidence;
+mod movie;
 mod snapshot;
 mod trace;
 
@@ -16,14 +17,14 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, ConsoleMessage, Context, Engine, EngineError, NetworkRequest,
-    PageSnapshot, Recorded, ResponseBody, Result, TabId, TabInfo, TraceSummary, Usage,
+    PageSnapshot, Recorded, Recording, ResponseBody, Result, TabId, TabInfo, TraceSummary, Usage,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 pub use download::{CHROME_VERSION, default_cache_dir, ensure_chrome};
 
-use cdp::{Browser, Cdp, CdpError};
+use cdp::{Browser, Cdp, CdpError, Routed};
 
 const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -91,6 +92,15 @@ const TRACE_CATEGORIES: &[&str] = &[
 /// of filling the disk; trace a shorter action.
 const MAX_TRACE: u64 = 128 << 20;
 
+/// Largest recording file. A longer recording ends where it reached this
+/// and says it was cut.
+const MAX_RECORDING: u64 = 256 << 20;
+
+/// Screencast frames: JPEG at this quality, scaled down to fit this size
+/// in device pixels.
+const RECORDING_QUALITY: u32 = 70;
+const RECORDING_MAX_SIDE: u32 = 1920;
+
 pub struct Chromium {
     browser: Browser,
 }
@@ -146,6 +156,7 @@ impl Engine for Chromium {
             Capability::Console,
             Capability::Network,
             Capability::ChromiumTrace,
+            Capability::ChromiumRecord,
             Capability::Budget,
         ]
     }
@@ -259,6 +270,14 @@ struct Tab {
     last_used: std::sync::Mutex<Instant>,
     /// A trace runs in this tab's session; unloading would lose it.
     tracing: std::sync::atomic::AtomicBool,
+    /// The running recording, if any; unloading would end it.
+    recording: Mutex<Option<Recorder>>,
+}
+
+/// A running recording: `stop` ends it, `done` finishes its file.
+struct Recorder {
+    stop: tokio::sync::oneshot::Sender<()>,
+    done: tokio::task::JoinHandle<Result<Recording>>,
 }
 
 impl Tab {
@@ -292,6 +311,10 @@ impl Drop for InUse {
 impl Drop for Tab {
     fn drop(&mut self) {
         self.recorder.abort();
+        // A closed tab's recording is discarded with its unfinished file.
+        if let Some(r) = self.recording.get_mut().take() {
+            r.done.abort();
+        }
     }
 }
 
@@ -802,6 +825,7 @@ impl ChromiumContext {
             recorder,
             last_used: std::sync::Mutex::new(Instant::now()),
             tracing: Default::default(),
+            recording: Mutex::default(),
         };
         self.call(&tab, "Page.enable", json!({})).await?;
         self.call(&tab, "Runtime.enable", json!({})).await?;
@@ -1436,6 +1460,112 @@ impl Context for ChromiumContext {
         .await
         .map_err(|e| EngineError::Engine(format!("trace summary: {e}")))?
     }
+
+    async fn record_start(&self, tab: &TabId, out: &Path) -> Result<()> {
+        let tab = self.tab(tab).await?;
+        let mut slot = tab.recording.lock().await;
+        if slot.is_some() {
+            return Err(EngineError::Busy(
+                "this tab is already recording; stop that recording first".into(),
+            ));
+        }
+        let movie = movie::Movie::create(out, MAX_RECORDING)
+            .map_err(|e| EngineError::Engine(format!("recording file {}: {e}", out.display())))?;
+        // Routed before the screencast starts, so the first frame is kept.
+        let frames = self.cdp.route(&tab.session, "Page.screencastFrame");
+        self.call(
+            &tab,
+            "Page.startScreencast",
+            json!({
+                "format": "jpeg",
+                "quality": RECORDING_QUALITY,
+                "maxWidth": RECORDING_MAX_SIDE,
+                "maxHeight": RECORDING_MAX_SIDE,
+            }),
+        )
+        .await?;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let done = tokio::spawn(record(
+            self.cdp.clone(),
+            tab.session.clone(),
+            frames,
+            movie,
+            out.to_owned(),
+            stopped,
+        ));
+        *slot = Some(Recorder { stop, done });
+        Ok(())
+    }
+
+    async fn record_stop(&self, tab: &TabId) -> Result<Recording> {
+        let tab = self.tab(tab).await?;
+        let recorder = tab
+            .recording
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| EngineError::Engine("this tab is not recording".into()))?;
+        // Stopped first, so a frame still on its way reaches the route
+        // (and the movie) instead of the broadcast every tab reads.
+        let _ = self.call(&tab, "Page.stopScreencast", json!({})).await;
+        let _ = recorder.stop.send(());
+        recorder
+            .done
+            .await
+            .map_err(|e| EngineError::Engine(format!("recording: {e}")))?
+    }
+}
+
+/// Writes screencast frames into `movie` until `stop` fires or the frames
+/// end, then finishes it as `file`. Each frame is acknowledged first:
+/// Chromium sends the next one only after that, which bounds what waits in
+/// memory. The recording counts from when the screencast started.
+async fn record(
+    cdp: Arc<Cdp>,
+    session: String,
+    mut frames: Routed,
+    mut movie: movie::Movie,
+    file: std::path::PathBuf,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) -> Result<Recording> {
+    let start = Instant::now();
+    let failed = |e: std::io::Error| EngineError::Engine(format!("recording: {e}"));
+    loop {
+        let frame = tokio::select! {
+            // Frames already queued are kept before the stop is seen.
+            biased;
+            frame = frames.rx.recv() => match frame {
+                Some(frame) => frame,
+                None => break,
+            },
+            _ = &mut stop => break,
+        };
+        let at = start.elapsed();
+        if let Some(id) = frame.get("sessionId").and_then(Value::as_i64) {
+            let _ = cdp
+                .call(
+                    Some(&session),
+                    "Page.screencastFrameAck",
+                    json!({ "sessionId": id }),
+                )
+                .await;
+        }
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(str_field(&frame, "data")?)
+            .map_err(|e| EngineError::Engine(format!("screencast frame: {e}")))?;
+        movie.push(&jpeg, at).map_err(failed)?;
+    }
+    let end = start.elapsed();
+    let finished = tokio::task::spawn_blocking(move || movie.finish(end))
+        .await
+        .map_err(|e| EngineError::Engine(format!("recording: {e}")))?
+        .map_err(failed)?;
+    Ok(Recording {
+        duration_ms: finished.duration_ms,
+        frames: finished.frames,
+        truncated: finished.truncated,
+        file,
+    })
 }
 
 /// Center of the part of a CDP quad `[x1,y1,…,x4,y4]` (viewport CSS
@@ -1523,11 +1653,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// No call holds the tab (calls keep their own reference while they run),
-/// none has needed its page for `idle`, and no trace runs in it.
+/// none has needed its page for `idle`, and no trace or recording runs in it.
 fn unused(tab: &Arc<Tab>, idle: Duration) -> bool {
     Arc::strong_count(tab) == 1
         && tab.idle_for(Instant::now()) >= idle
         && !tab.tracing.load(Ordering::Relaxed)
+        && tab.recording.try_lock().is_ok_and(|r| r.is_none())
 }
 
 /// `t12` → 12, for listing tabs in the order they were opened.

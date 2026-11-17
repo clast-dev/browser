@@ -55,6 +55,10 @@ enum Waiter {
 /// tell "no reply yet" from "reply already delivered".
 type Pending = Arc<Mutex<Option<HashMap<u64, Waiter>>>>;
 
+/// Events of one method in one session that go to their own receiver
+/// instead of the broadcast (see [`Cdp::route`]).
+type Routes = Arc<Mutex<HashMap<(String, String), mpsc::UnboundedSender<Value>>>>;
+
 pub struct Cdp {
     next_id: AtomicU64,
     /// Longest wait for one reply. A page stuck in script never answers
@@ -63,6 +67,7 @@ pub struct Cdp {
     pending: Pending,
     out: mpsc::UnboundedSender<Vec<u8>>,
     events: broadcast::Sender<Event>,
+    routes: Routes,
 }
 
 impl Cdp {
@@ -144,6 +149,44 @@ impl Cdp {
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
     }
+
+    /// Takes `method` events of `session` off the broadcast and hands their
+    /// params to the returned receiver until it is dropped. For large,
+    /// frequent events (screencast frames): in the broadcast every
+    /// subscriber would keep them, and they would push out the events other
+    /// tabs record. A newer route for the same pair replaces this one.
+    pub fn route(&self, session: &str, method: &str) -> Routed {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let key = (session.to_owned(), method.to_owned());
+        lock(&self.routes).insert(key.clone(), tx.clone());
+        Routed {
+            rx,
+            routes: self.routes.clone(),
+            key,
+            tx,
+        }
+    }
+}
+
+/// Receives routed events; dropping it removes its route.
+pub struct Routed {
+    pub rx: mpsc::UnboundedReceiver<Value>,
+    routes: Routes,
+    key: (String, String),
+    /// Identifies this route, so dropping it never removes a newer one.
+    tx: mpsc::UnboundedSender<Value>,
+}
+
+impl Drop for Routed {
+    fn drop(&mut self) {
+        let mut routes = lock(&self.routes);
+        if routes
+            .get(&self.key)
+            .is_some_and(|t| t.same_channel(&self.tx))
+        {
+            routes.remove(&self.key);
+        }
+    }
 }
 
 /// The browser process and the one CDP connection to it. Dropping it kills
@@ -206,6 +249,7 @@ impl Browser {
 
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (events, _) = broadcast::channel(1024);
+        let routes: Routes = Arc::default();
         let (out, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
         let mut writer = to_chrome_w;
@@ -221,10 +265,16 @@ impl Browser {
 
         let reader_pending = pending.clone();
         let reader_events = events.clone();
+        let reader_routes = routes.clone();
         std::thread::Builder::new()
             .name("cdp-reader".into())
             .spawn(move || {
-                read_loop(BufReader::new(from_chrome_r), reader_pending, reader_events)
+                read_loop(
+                    BufReader::new(from_chrome_r),
+                    reader_pending,
+                    reader_events,
+                    reader_routes,
+                )
             })?;
 
         Ok(Self {
@@ -235,6 +285,7 @@ impl Browser {
                 pending,
                 out,
                 events,
+                routes,
             }),
             _profile: profile,
         })
@@ -252,7 +303,12 @@ impl Drop for Browser {
     }
 }
 
-fn read_loop(mut reader: impl BufRead, pending: Pending, events: broadcast::Sender<Event>) {
+fn read_loop(
+    mut reader: impl BufRead,
+    pending: Pending,
+    events: broadcast::Sender<Event>,
+    routes: Routes,
+) {
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -296,17 +352,26 @@ fn read_loop(mut reader: impl BufRead, pending: Pending, events: broadcast::Send
                 on_late(value);
             }
         } else if let Some(method) = msg.get("method").and_then(Value::as_str) {
-            let _ = events.send(Event {
-                session: msg
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                method: method.to_owned(),
-                params: msg
-                    .get_mut("params")
-                    .map(Value::take)
-                    .unwrap_or(Value::Null),
-            });
+            let method = method.to_owned();
+            let session = msg
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let params = msg
+                .get_mut("params")
+                .map(Value::take)
+                .unwrap_or(Value::Null);
+            let params = match &session {
+                Some(s) => deliver_routed(&routes, s, &method, params),
+                None => Some(params),
+            };
+            if let Some(params) = params {
+                let _ = events.send(Event {
+                    session,
+                    method,
+                    params,
+                });
+            }
         }
     }
     // Browser gone: fail every in-flight call instead of hanging it.
@@ -315,6 +380,18 @@ fn read_loop(mut reader: impl BufRead, pending: Pending, events: broadcast::Send
         if let Waiter::Caller(tx) = waiter {
             let _ = tx.send(Err(CdpError::new("browser exited")));
         }
+    }
+}
+
+/// Hands `params` to the route for (`session`, `method`), if one is live;
+/// returns them when nobody routes them.
+fn deliver_routed(routes: &Routes, session: &str, method: &str, params: Value) -> Option<Value> {
+    match lock(routes).get(&(session.to_owned(), method.to_owned())) {
+        Some(tx) => {
+            let _ = tx.send(params);
+            None
+        }
+        None => Some(params),
     }
 }
 
@@ -334,6 +411,7 @@ mod tests {
             pending: Arc::new(Mutex::new(Some(HashMap::new()))),
             out,
             events: broadcast::channel(8).0,
+            routes: Arc::default(),
         };
         (cdp, sent)
     }
@@ -359,6 +437,7 @@ mod tests {
             std::io::Cursor::new(late),
             cdp.pending.clone(),
             cdp.events.clone(),
+            cdp.routes.clone(),
         );
         assert_eq!(got_rx.try_recv().unwrap()["targetId"], "T1");
     }
@@ -368,5 +447,43 @@ mod tests {
         let (cdp, _sent) = detached_cdp(Duration::from_millis(20));
         assert!(cdp.call(None, "X", json!({})).await.unwrap_err().timed_out);
         assert!(lock(&cdp.pending).as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn routed_events_skip_the_broadcast_until_the_route_is_dropped() {
+        let (cdp, _sent) = detached_cdp(Duration::from_secs(1));
+        let mut all = cdp.events.subscribe();
+        let frame = |session: &str| {
+            format!(
+                "{{\"method\":\"Page.screencastFrame\",\"sessionId\":\"{session}\",\"params\":{{\"n\":1}}}}\0"
+            )
+        };
+        let older = cdp.route("S1", "Page.screencastFrame");
+        let mut routed = cdp.route("S1", "Page.screencastFrame");
+        // Replaced: dropping the older route leaves the newer one in place.
+        drop(older);
+        let read = |input: String| {
+            read_loop(
+                std::io::Cursor::new(input.into_bytes()),
+                cdp.pending.clone(),
+                cdp.events.clone(),
+                cdp.routes.clone(),
+            );
+            // `read_loop` ends by failing pending calls; reopen for the next.
+            *lock(&cdp.pending) = Some(HashMap::new());
+        };
+        read(frame("S1") + &frame("S2"));
+        assert_eq!(routed.rx.try_recv().unwrap()["n"], 1);
+        // Another session's frame is broadcast as usual.
+        let other = all.try_recv().unwrap();
+        assert_eq!(other.session.as_deref(), Some("S2"));
+        assert!(
+            all.try_recv().is_err(),
+            "the routed frame was not broadcast"
+        );
+
+        drop(routed);
+        read(frame("S1"));
+        assert_eq!(all.try_recv().unwrap().session.as_deref(), Some("S1"));
     }
 }

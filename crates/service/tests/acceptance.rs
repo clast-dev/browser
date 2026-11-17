@@ -999,6 +999,145 @@ async fn a_trace_names_a_deliberate_long_task_and_keeps_to_its_tab() {
     other.chromium_trace_stop(&busy).await.unwrap();
 }
 
+#[tokio::test]
+async fn a_recording_of_a_scripted_interaction_is_a_playable_movie() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let add = ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Add one");
+
+    let before = Instant::now();
+    ws.chromium_record_start(&tab).await.unwrap();
+    let started = Instant::now();
+    // One recording per tab.
+    let err = ws.chromium_record_start(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Busy), "{err}");
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        ws.click(&tab, &add).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stopping = Instant::now();
+    let rec = ws.chromium_record_stop(&tab).await.unwrap();
+    let after = Instant::now();
+
+    // As long as the recording ran: at least from the start's reply to the
+    // stop's request, at most from the start's request to the stop's reply.
+    let ms = |d: Duration| d.as_millis() as u64;
+    let (least, most) = (ms(stopping - started), ms(after - before));
+    assert!(
+        (least..=most).contains(&rec.duration_ms),
+        "{rec:?} not in {least}..={most} ms"
+    );
+    // The first paint and one for each click, at least.
+    assert!(rec.frames >= 4, "{rec:?}");
+    assert!(!rec.truncated);
+
+    let file = Path::new(&rec.file);
+    assert!(file.starts_with(service.state.path().join("state/recordings")));
+    assert_eq!(file.extension().unwrap(), "mov");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let movie = std::fs::read(file).unwrap();
+    let (duration_ms, frames) = read_movie(&movie);
+    assert_eq!(duration_ms, rec.duration_ms);
+    assert_eq!(frames.len() as u64, rec.frames);
+    for f in &frames {
+        assert!(f.starts_with(&[0xFF, 0xD8]) && f.ends_with(&[0xFF, 0xD9]));
+    }
+    // Plays: ffmpeg decodes every frame and sees the same duration. Skipped
+    // where ffmpeg is not installed; the structure is checked above.
+    if let Ok(probe) = Command::new("ffprobe")
+        .args(["-v", "error", "-count_frames", "-select_streams", "v:0"])
+        .args([
+            "-show_entries",
+            "stream=codec_name,nb_read_frames:format=duration",
+        ])
+        .args(["-of", "default=noprint_wrappers=1"])
+        .arg(file)
+        .output()
+    {
+        let out = String::from_utf8_lossy(&probe.stdout);
+        assert!(
+            probe.status.success() && probe.stderr.is_empty(),
+            "{probe:?}"
+        );
+        assert!(out.contains("codec_name=mjpeg"), "{out}");
+        assert!(
+            out.contains(&format!("nb_read_frames={}", rec.frames)),
+            "{out}"
+        );
+        let secs: f64 = out
+            .lines()
+            .find_map(|l| l.strip_prefix("duration="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (secs * 1000.0 - rec.duration_ms as f64).abs() < 2.0,
+            "{out}"
+        );
+    }
+
+    // A stop without a recording fails; a new one can start.
+    let err = ws.chromium_record_stop(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Engine), "{err}");
+    // Closing a tab discards its recording and the unfinished file.
+    ws.chromium_record_start(&tab).await.unwrap();
+    let dir = service.state.path().join("state/recordings");
+    let count = || std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(count(), 2, "the finished movie and the one being written");
+    ws.close_tab(&tab).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count() > 1 {
+        assert!(Instant::now() < deadline, "the unfinished file stayed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(file.exists());
+}
+
+/// A QuickTime movie's duration (ms) and its frames, from its `mvhd` and
+/// its sample size and offset tables.
+fn read_movie(data: &[u8]) -> (u64, Vec<&[u8]>) {
+    fn child<'a>(mut data: &'a [u8], kind: &[u8; 4]) -> &'a [u8] {
+        loop {
+            assert!(data.len() >= 8, "no {kind:?} atom");
+            let be = |r: std::ops::Range<usize>| {
+                data[r].iter().fold(0u64, |a, &b| a << 8 | u64::from(b)) as usize
+            };
+            let (size, head) = match be(0..4) {
+                1 => (be(8..16), 16),
+                n => (n, 8),
+            };
+            if &data[4..8] == kind {
+                return &data[head..size];
+            }
+            data = &data[size..];
+        }
+    }
+    let be =
+        |b: &[u8], i: usize, n: usize| b[i..i + n].iter().fold(0u64, |a, &x| a << 8 | u64::from(x));
+    let moov = child(data, b"moov");
+    let mvhd = child(moov, b"mvhd");
+    assert_eq!(be(mvhd, 12, 4), 1000, "millisecond timescale");
+    let stbl = [b"trak", b"mdia", b"minf", b"stbl"]
+        .iter()
+        .fold(moov, |d, k| child(d, k));
+    let (stsz, co64) = (child(stbl, b"stsz"), child(stbl, b"co64"));
+    let count = be(stsz, 8, 4) as usize;
+    let frames = (0..count)
+        .map(|i| {
+            let size = be(stsz, 12 + 4 * i, 4) as usize;
+            let off = be(co64, 8 + 8 * i, 8) as usize;
+            &data[off..off + size]
+        })
+        .collect();
+    (be(mvhd, 16, 4), frames)
+}
+
 /// Stops the given daemons when dropped (SIGTERM, then SIGKILL after 10 s),
 /// so a failing test leaves no daemon or browser behind. Owns the `Child`
 /// handles and signals only children not yet reaped, so a recycled pid is
@@ -1075,6 +1214,32 @@ async fn a_tab_being_traced_is_never_unloaded() {
     assert!(
         matches!(ws.take_notice(), Some(Notice::Reloaded { .. })),
         "unloaded after the trace"
+    );
+}
+
+#[tokio::test]
+async fn a_tab_being_recorded_is_never_unloaded() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--unload-idle-after", "1s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    ws.chromium_record_start(&tab).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Unloading would have ended the screencast and discarded the movie.
+    let rec = ws.chromium_record_stop(&tab).await.unwrap();
+    assert_eq!(ws.take_notice(), None, "the tab stayed loaded");
+    assert!(rec.duration_ms >= 3000, "{rec:?}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    ws.snapshot(&tab).await.unwrap();
+    assert!(
+        matches!(ws.take_notice(), Some(Notice::Reloaded { .. })),
+        "unloaded after the recording"
     );
 }
 
