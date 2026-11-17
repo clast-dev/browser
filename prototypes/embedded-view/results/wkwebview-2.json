@@ -1,0 +1,189 @@
+{
+	"variant": "wkwebview-2",
+	"loads": {
+		"https://en.wikipedia.org/wiki/Web_browser": "LOADED 3539 https://en.wikipedia.org/wiki/Web_browser",
+		"https://developer.mozilla.org/en-US/docs/Web/HTML": "LOADED 87 https://developer.mozilla.org/en-US/docs/Web/HTML",
+		"https://news.ycombinator.com/": "LOADED 567 https://news.ycombinator.com/",
+		"https://www.youtube.com/": "LOADED 667 https://www.youtube.com/"
+	},
+	"memory": [
+		{
+			"label": "idle (about:blank)",
+			"processes": 4,
+			"footprint_mb": 63.4,
+			"rss_mb": 144.5,
+			"detail": [
+				{
+					"pid": 97411,
+					"name": "EmbeddedWK",
+					"rss_mb": 94.0,
+					"footprint_mb": 24.8
+				},
+				{
+					"pid": 97412,
+					"name": "com.apple.WebKit.GPU",
+					"rss_mb": 17.6,
+					"footprint_mb": 13.2
+				},
+				{
+					"pid": 97413,
+					"name": "com.apple.WebKit.WebContent",
+					"rss_mb": 24.3,
+					"footprint_mb": 19.3
+				},
+				{
+					"pid": 97414,
+					"name": "com.apple.WebKit.Networking",
+					"rss_mb": 8.6,
+					"footprint_mb": 6.1
+				}
+			]
+		},
+		{
+			"label": "settled after all pages",
+			"processes": 8,
+			"footprint_mb": 575.8,
+			"rss_mb": 906.7,
+			"detail": [
+				{
+					"pid": 97411,
+					"name": "EmbeddedWK",
+					"rss_mb": 84.8,
+					"footprint_mb": 27.2
+				},
+				{
+					"pid": 97412,
+					"name": "com.apple.WebKit.GPU",
+					"rss_mb": 21.3,
+					"footprint_mb": 32.8
+				},
+				{
+					"pid": 97414,
+					"name": "com.apple.WebKit.Networking",
+					"rss_mb": 17.9,
+					"footprint_mb": 14.4
+				},
+				{
+					"pid": 97959,
+					"name": "com.apple.WebKit.WebContent",
+					"rss_mb": 51.4,
+					"footprint_mb": 37.6
+				},
+				{
+					"pid": 97960,
+					"name": "com.apple.WebKit.WebContent",
+					"rss_mb": 28.1,
+					"footprint_mb": 13.6
+				},
+				{
+					"pid": 98088,
+					"name": "com.apple.WebKit.WebContent",
+					"rss_mb": 24.5,
+					"footprint_mb": 15.1
+				},
+				{
+					"pid": 98234,
+					"name": "com.apple.WebKit.WebContent",
+					"rss_mb": 668.4,
+					"footprint_mb": 427.1
+				},
+				{
+					"pid": 98265,
+					"name": "com.apple.WebKit.WebContent",
+					"rss_mb": 10.3,
+					"footprint_mb": 8.0
+				}
+			]
+		},
+		{
+			"label": "peak while loading: after https://www.youtube.com/",
+			"processes": 8,
+			"footprint_mb": 575.6,
+			"rss_mb": 911.4,
+			"detail": [
+				{
+					"pid": 97411,
+					"name": "EmbeddedWK",
+					"rss_mb": 87.2,
+					"footprint_mb": 27.6
+				},
+				{
+					"pid": 97412,
+					"name": "com.apple.WebKit.GPU",
+					"rss_mb": 22.9,
+					"footprint_mb": 33.2
+				},
+				{
+					"pid": 97414,
+					"name": "com.apple.WebKit.Networking",
+					"rss_mb": 18.4,
+					"footprint_mb": 14.8
+				},
+				{
+					"pid": 97959,
+					"name": "com.apple.WebKit.WebContent",
+					"rss_mb": 51.4,
+					"footprint_mb": 37.6
+				},
+				{
+					"pid": 97960,
+					"name": "com.apple.WebKit.WebContent",
+					"rss_mb": 28.1,
+					"footprint_mb": 13.6
+				},
+				{
+					"pid": 98088,
+					"name": "com.apple.WebKit.WebContent",
+					"rss_mb": 24.6,
+					"footprint_mb": 15.2
+				},
+				{
+					"pid": 98234,
+					"name": "com.apple.WebKit.WebContent",
+					"rss_mb": 668.5,
+					"footprint_mb": 425.5
+				},
+				{
+					"pid": 98265,
+					"name": "com.apple.WebKit.WebContent",
+					"rss_mb": 10.3,
+					"footprint_mb": 8.1
+				}
+			]
+		}
+	],
+	"latency": {
+		"key": {
+			"posted": 30,
+			"received": 30,
+			"post_to_handler_ack_ms": {
+				"p50": 0.8,
+				"p95": 2.8
+			},
+			"post_to_frame_ack_ms": {
+				"p50": 2.3,
+				"p95": 5.2
+			},
+			"handler_to_frame_in_page_ms": {
+				"p50": 1,
+				"p95": 2
+			}
+		},
+		"click": {
+			"posted": 30,
+			"received": 30,
+			"post_to_handler_ack_ms": {
+				"p50": 2.5,
+				"p95": 9.5
+			},
+			"post_to_frame_ack_ms": {
+				"p50": 2.9,
+				"p95": 10.4
+			},
+			"handler_to_frame_in_page_ms": {
+				"p50": 0,
+				"p95": 1
+			}
+		}
+	}
+}

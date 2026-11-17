@@ -1,0 +1,249 @@
+{
+	"variant": "cef-2",
+	"loads": {
+		"https://en.wikipedia.org/wiki/Web_browser": "LOADED 256 https://en.wikipedia.org/wiki/Web_browser",
+		"https://developer.mozilla.org/en-US/docs/Web/HTML": "LOADED 68 https://developer.mozilla.org/en-US/docs/Web/HTML",
+		"https://news.ycombinator.com/": "LOADED 656 https://news.ycombinator.com/",
+		"https://www.youtube.com/": "LOADED 436 https://www.youtube.com/"
+	},
+	"memory": [
+		{
+			"label": "idle (about:blank)",
+			"processes": 6,
+			"footprint_mb": 234.0,
+			"rss_mb": 562.7,
+			"detail": [
+				{
+					"pid": 99071,
+					"name": "EmbeddedCEF",
+					"rss_mb": 202.6,
+					"footprint_mb": 107.8
+				},
+				{
+					"pid": 99103,
+					"name": "EmbeddedCEF Helper",
+					"rss_mb": 74.6,
+					"footprint_mb": 27.4
+				},
+				{
+					"pid": 99105,
+					"name": "EmbeddedCEF Helper",
+					"rss_mb": 68.2,
+					"footprint_mb": 21.7
+				},
+				{
+					"pid": 99107,
+					"name": "EmbeddedCEF Helper",
+					"rss_mb": 55.6,
+					"footprint_mb": 19.5
+				},
+				{
+					"pid": 99110,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 73.7,
+					"footprint_mb": 27.4
+				},
+				{
+					"pid": 99111,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 88.0,
+					"footprint_mb": 30.2
+				}
+			]
+		},
+		{
+			"label": "settled after all pages",
+			"processes": 12,
+			"footprint_mb": 779.7,
+			"rss_mb": 1086.4,
+			"detail": [
+				{
+					"pid": 99071,
+					"name": "EmbeddedCEF",
+					"rss_mb": 137.5,
+					"footprint_mb": 125.2
+				},
+				{
+					"pid": 99103,
+					"name": "EmbeddedCEF Helper",
+					"rss_mb": 83.2,
+					"footprint_mb": 139.7
+				},
+				{
+					"pid": 99105,
+					"name": "EmbeddedCEF Helper",
+					"rss_mb": 66.8,
+					"footprint_mb": 28.4
+				},
+				{
+					"pid": 99107,
+					"name": "EmbeddedCEF Helper",
+					"rss_mb": 54.3,
+					"footprint_mb": 21.9
+				},
+				{
+					"pid": 99110,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 104.7,
+					"footprint_mb": 55.7
+				},
+				{
+					"pid": 99111,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 102.2,
+					"footprint_mb": 72.2
+				},
+				{
+					"pid": 99459,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 86.9,
+					"footprint_mb": 35.0
+				},
+				{
+					"pid": 99623,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 158.9,
+					"footprint_mb": 192.1
+				},
+				{
+					"pid": 99797,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 81.3,
+					"footprint_mb": 29.7
+				},
+				{
+					"pid": 99798,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 65.3,
+					"footprint_mb": 27.2
+				},
+				{
+					"pid": 99799,
+					"name": "EmbeddedCEF Helper",
+					"rss_mb": 71.1,
+					"footprint_mb": 24.7
+				},
+				{
+					"pid": 99800,
+					"name": "EmbeddedCEF Helper",
+					"rss_mb": 74.2,
+					"footprint_mb": 27.9
+				}
+			]
+		},
+		{
+			"label": "peak while loading: after https://www.youtube.com/",
+			"processes": 12,
+			"footprint_mb": 838.1,
+			"rss_mb": 1218.1,
+			"detail": [
+				{
+					"pid": 99071,
+					"name": "EmbeddedCEF",
+					"rss_mb": 159.0,
+					"footprint_mb": 125.3
+				},
+				{
+					"pid": 99103,
+					"name": "EmbeddedCEF Helper",
+					"rss_mb": 86.1,
+					"footprint_mb": 177.8
+				},
+				{
+					"pid": 99105,
+					"name": "EmbeddedCEF Helper",
+					"rss_mb": 70.6,
+					"footprint_mb": 28.4
+				},
+				{
+					"pid": 99107,
+					"name": "EmbeddedCEF Helper",
+					"rss_mb": 54.4,
+					"footprint_mb": 21.9
+				},
+				{
+					"pid": 99110,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 103.3,
+					"footprint_mb": 60.6
+				},
+				{
+					"pid": 99111,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 99.3,
+					"footprint_mb": 72.2
+				},
+				{
+					"pid": 99459,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 91.3,
+					"footprint_mb": 35.0
+				},
+				{
+					"pid": 99623,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 255.3,
+					"footprint_mb": 207.0
+				},
+				{
+					"pid": 99797,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 85.8,
+					"footprint_mb": 29.8
+				},
+				{
+					"pid": 99798,
+					"name": "EmbeddedCEF Helper (Renderer)",
+					"rss_mb": 67.6,
+					"footprint_mb": 27.3
+				},
+				{
+					"pid": 99799,
+					"name": "EmbeddedCEF Helper",
+					"rss_mb": 71.2,
+					"footprint_mb": 24.8
+				},
+				{
+					"pid": 99800,
+					"name": "EmbeddedCEF Helper",
+					"rss_mb": 74.2,
+					"footprint_mb": 28.0
+				}
+			]
+		}
+	],
+	"latency": {
+		"key": {
+			"posted": 30,
+			"received": 30,
+			"post_to_handler_ack_ms": {
+				"p50": 2.9,
+				"p95": 8.7
+			},
+			"post_to_frame_ack_ms": {
+				"p50": 3.3,
+				"p95": 9.9
+			},
+			"handler_to_frame_in_page_ms": {
+				"p50": 0.8,
+				"p95": 1.3
+			}
+		},
+		"click": {
+			"posted": 30,
+			"received": 30,
+			"post_to_handler_ack_ms": {
+				"p50": 1.4,
+				"p95": 3.2
+			},
+			"post_to_frame_ack_ms": {
+				"p50": 1.9,
+				"p95": 3.7
+			},
+			"handler_to_frame_in_page_ms": {
+				"p50": 0.6,
+				"p95": 0.7
+			}
+		}
+	}
+}

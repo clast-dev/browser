@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>latency</title>
+<style>
+	body {
+		margin: 0;
+		font: 16px system-ui;
+		display: grid;
+		place-items: center;
+		height: 100vh;
+	}
+	#box {
+		width: 60vw;
+		height: 50vh;
+		display: grid;
+		place-items: center;
+		border-radius: 12px;
+		background: #ddd;
+	}
+	input {
+		font: inherit;
+		padding: 6px;
+		width: 40vw;
+	}
+</style>
+<div id="box">
+	<div>
+		<p id="count">0 inputs</p>
+		<input id="field" placeholder="type here" autofocus />
+	</div>
+</div>
+<script>
+	// For each key or pointer input, tells the host app when the handler ran
+	// and when the next frame started, so the host can time both against the
+	// moment it posted the native event, on its own clock. WKWebView receives
+	// the signal through a script message handler, CEF through the console.
+	const results = [];
+	function signal(message) {
+		const handler = window.webkit?.messageHandlers?.lat;
+		if (handler) handler.postMessage(message);
+		else console.log('LAT ' + message);
+	}
+	const box = document.getElementById('box');
+	const count = document.getElementById('count');
+	function record(kind) {
+		const now = () => performance.timeOrigin + performance.now();
+		const t1 = now();
+		signal('handler ' + kind);
+		box.style.background = `hsl(${(results.length * 47) % 360} 70% 70%)`;
+		requestAnimationFrame(() => {
+			signal('frame ' + kind);
+			results.push({ kind, handlerToFrameMs: now() - t1 });
+			count.textContent = `${results.length} inputs`;
+		});
+	}
+	addEventListener('keydown', () => record('key'), true);
+	addEventListener('pointerdown', () => record('click'), true);
+	window.__latencyResults = () => JSON.stringify(results);
+</script>
