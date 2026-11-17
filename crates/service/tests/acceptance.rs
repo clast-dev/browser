@@ -286,6 +286,127 @@ async fn a_second_client_shares_the_one_browser() {
     assert_eq!(service.browsers().len(), 1);
 }
 
+// #638
+
+/// A server that accepts connections and never answers; returns its URL.
+async fn never_answers() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hang", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn a_disconnected_clients_navigation_frees_its_tab() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut ws = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let before = ws.list_tabs().await.unwrap();
+
+    let hang = never_answers().await;
+    let stuck = tokio::time::timeout(Duration::from_millis(500), ws.navigate(&tab, &hang)).await;
+    assert!(stuck.is_err(), "the navigation finished: {stuck:?}");
+    drop(ws);
+
+    let mut ws = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let snap = tokio::time::timeout(Duration::from_secs(1), ws.snapshot(&tab))
+        .await
+        .expect("the tab stayed busy after its client left")
+        .unwrap();
+    assert_eq!(
+        snap.url,
+        format!("{base}/counter.html"),
+        "the navigation stopped"
+    );
+    let after = ws.list_tabs().await.unwrap();
+    let ids = |tabs: &[clast_browser_sdk::TabSummary]| -> Vec<Tab> {
+        tabs.iter().map(|t| t.tab.clone()).collect()
+    };
+    assert_eq!(ids(&after), ids(&before), "no tab leaked or lost");
+}
+
+/// A trace stop whose client hangs up still writes its file, and that
+/// file still counts against the workspace's 16 kept traces (Codex review
+/// on #639).
+#[tokio::test]
+async fn a_dropped_trace_stop_still_prunes_old_traces() {
+    let service = Service::start().await;
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut ws = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = ws.open_tab(None).await.unwrap();
+    let dir = service.state.path().join("state/traces");
+    let traces = || -> Vec<PathBuf> {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .collect()
+    };
+    for _ in 0..16 {
+        ws.chromium_trace_start(&tab).await.unwrap();
+        ws.chromium_trace_stop(&tab).await.unwrap();
+    }
+    let before = traces();
+    assert_eq!(before.len(), 16);
+
+    // Hang up at growing delays until one lands inside a stop: after the
+    // service started it, before it answered.
+    for delay in (0..40).map(|i| Duration::from_millis(i * 5)) {
+        let started = ws.chromium_trace_start(&tab).await;
+        if let Err(e) = &started {
+            // An earlier hang-up came before the stop ran: end that trace.
+            assert_eq!(e.code(), Some(ErrorCode::Busy), "{e}");
+            ws.chromium_trace_stop(&tab).await.unwrap();
+            ws.chromium_trace_start(&tab).await.unwrap();
+        }
+        let before = traces();
+        let stop = tokio::time::timeout(delay, ws.chromium_trace_stop(&tab)).await;
+        if stop.is_ok() {
+            continue; // answered: not a hang-up
+        }
+        ws = Client::connect(&service.socket, &grant.token)
+            .await
+            .unwrap();
+        // The hung-up stop finishes on its own and prunes; or it never ran.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let now = traces();
+            if now.iter().any(|p| !before.contains(p)) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(traces().len(), 16, "the hung-up stop's file was not pruned");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    panic!("no hang-up landed inside a stop");
+}
+
 #[tokio::test]
 async fn tabs_are_listed_with_titles_and_closed_by_id() {
     let (service, base) = (Service::start().await, fixtures().await);

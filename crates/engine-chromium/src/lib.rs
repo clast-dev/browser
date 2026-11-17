@@ -163,21 +163,34 @@ impl Engine for Chromium {
 
     async fn create_context(&self) -> Result<ChromiumContext> {
         let cdp = self.browser.cdp.clone();
+        // Not disposed on detach: a context created after its call was
+        // dropped or timed out would stay until the browser exits.
+        let late_cdp = cdp.clone();
+        let dispose_late: cdp::Late = Box::new(move |reply| {
+            if let Some(id) = reply.get("browserContextId").and_then(Value::as_str) {
+                late_cdp.send_and_forget(
+                    None,
+                    "Target.disposeBrowserContext",
+                    json!({ "browserContextId": id }),
+                );
+            }
+        });
         let reply = cdp
-            .call(
+            .call_creating(
                 None,
                 "Target.createBrowserContext",
                 json!({ "disposeOnDetach": false }),
+                dispose_late,
             )
             .await
             .map_err(engine)?;
-        Ok(ChromiumContext {
+        Ok(ChromiumContext(Arc::new(Shared {
             cdp,
             context: str_field(&reply, "browserContextId")?,
             tabs: Mutex::default(),
             next_tab: AtomicU64::new(1),
             budget: std::sync::Mutex::default(),
-        })
+        })))
     }
 
     fn exited(&self) -> bool {
@@ -185,15 +198,34 @@ impl Engine for Chromium {
     }
 }
 
-/// One browser context: its own cookies, storage, tabs and lock.
-pub struct ChromiumContext {
-    cdp: Arc<Cdp>,
-    context: String,
-    tabs: Mutex<HashMap<String, Slot>>,
-    next_tab: AtomicU64,
-    /// Locked only inside the `tabs` lock, never across an await.
-    budget: std::sync::Mutex<Budget>,
+/// One browser context: its own cookies, storage, tabs and lock. A handle:
+/// work that must outlive a dropped call (an unload under way) holds the
+/// state itself.
+pub struct ChromiumContext(Arc<Shared>);
+
+impl std::ops::Deref for ChromiumContext {
+    type Target = Arc<Shared>;
+
+    fn deref(&self) -> &Arc<Shared> {
+        &self.0
+    }
 }
+
+/// Public in a private module: the `Deref` above may name it, nothing
+/// outside the crate can.
+mod shared {
+    use super::*;
+
+    pub struct Shared {
+        pub(crate) cdp: Arc<Cdp>,
+        pub(crate) context: String,
+        pub(crate) tabs: Mutex<HashMap<String, Slot>>,
+        pub(crate) next_tab: AtomicU64,
+        /// Locked only inside the `tabs` lock, never across an await.
+        pub(crate) budget: std::sync::Mutex<Budget>,
+    }
+}
+use shared::Shared;
 
 /// The cap on loaded tabs, and the loads it let in that are not registered
 /// yet: they count as loaded, so two loads at once cannot pass the cap.
@@ -255,8 +287,78 @@ impl Drop for TargetGuard {
     fn drop(&mut self) {
         if let Some(target) = self.target.take() {
             self.cdp
-                .send_and_forget("Target.closeTarget", json!({ "targetId": target }));
+                .send_and_forget(None, "Target.closeTarget", json!({ "targetId": target }));
         }
+    }
+}
+
+/// A command sent in a tab's session when dropped, unless disarmed: it
+/// undoes what a call started in the browser when the call is dropped part
+/// way, for example because its client disconnected.
+struct Undo<'a> {
+    cdp: &'a Cdp,
+    session: &'a str,
+    command: Option<(&'static str, Value)>,
+}
+
+impl<'a> Undo<'a> {
+    fn new(cdp: &'a Cdp, tab: &'a Tab, method: &'static str, params: Value) -> Self {
+        let session = &tab.session;
+        let command = Some((method, params));
+        Self {
+            cdp,
+            session,
+            command,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.command = None;
+    }
+}
+
+impl Drop for Undo<'_> {
+    fn drop(&mut self) {
+        if let Some((method, params)) = self.command.take() {
+            self.cdp.send_and_forget(Some(self.session), method, params);
+        }
+    }
+}
+
+/// The data stream of the trace that ended in `session`.
+async fn trace_complete(
+    events: &mut tokio::sync::broadcast::Receiver<cdp::Event>,
+    session: &str,
+) -> Result<String> {
+    loop {
+        match events.recv().await {
+            Ok(ev)
+                if ev.session.as_deref() == Some(session)
+                    && ev.method == "Tracing.tracingComplete" =>
+            {
+                return str_field(&ev.params, "stream");
+            }
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(_) => return Err(EngineError::Crashed("browser exited".into())),
+        }
+    }
+}
+
+/// Ends a trace nobody will read and closes its data stream.
+async fn discard_trace(cdp: Arc<Cdp>, session: String) {
+    let mut events = cdp.subscribe();
+    if cdp
+        .call(Some(&session), "Tracing.end", json!({}))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let complete = trace_complete(&mut events, &session);
+    if let Ok(Ok(stream)) = tokio::time::timeout(NAVIGATION_TIMEOUT, complete).await {
+        let _ = cdp
+            .call(Some(&session), "IO.close", json!({ "handle": stream }))
+            .await;
     }
 }
 
@@ -368,7 +470,7 @@ impl Refs {
     }
 }
 
-impl ChromiumContext {
+impl Shared {
     /// URL and title of every page target in this context, by target id.
     async fn live_targets(&self) -> Result<HashMap<String, TabInfo>> {
         let reply = self
@@ -397,7 +499,7 @@ impl ChromiumContext {
     }
 
     /// The tab's page, loaded again first if it was unloaded.
-    async fn tab(&self, tab: &TabId) -> Result<InUse> {
+    async fn tab(self: &Arc<Self>, tab: &TabId) -> Result<InUse> {
         self.loaded(tab, false).await
     }
 
@@ -424,7 +526,7 @@ impl ChromiumContext {
     /// `about:blank` when `blank`, else at its last URL); the tab then
     /// reports the reload to the running operation
     /// ([`clast_browser_engine::report_reload`]).
-    async fn loaded(&self, tab: &TabId, blank: bool) -> Result<InUse> {
+    async fn loaded(self: &Arc<Self>, tab: &TabId, blank: bool) -> Result<InUse> {
         let state = |slot: &Slot| match slot {
             Slot::Live(t) => Ok(t.clone()),
             Slot::Unloaded(p) => Err(p.restoring.clone()),
@@ -496,8 +598,16 @@ impl ChromiumContext {
     /// Unloads one tab if no call uses it. The tab is parked first, with
     /// its restore lock held until the close settles: a call that wants it
     /// meanwhile waits on that lock, never on the whole registry. Returns
-    /// whether it unloaded.
-    async fn unload(&self, id: &str, target: &str, idle: Duration) -> bool {
+    /// whether it unloaded. Runs as its own task: a parked tab is always
+    /// settled, even when the call that started the unload is dropped.
+    async fn unload(self: &Arc<Self>, id: &str, target: &str, idle: Duration) -> bool {
+        let (this, id, target) = (self.clone(), id.to_owned(), target.to_owned());
+        tokio::spawn(async move { this.unload_now(&id, &target, idle).await })
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn unload_now(&self, id: &str, target: &str, idle: Duration) -> bool {
         // Shown while it is parked; refreshed below once no call can
         // change the page.
         let Ok(shown) = self.target_info(target).await else {
@@ -588,7 +698,7 @@ impl ChromiumContext {
     /// longest. A tab whose page is still closing counts as loaded; with
     /// no other tab to unload, this waits for that close. Fails with
     /// [`EngineError::OverBudget`] when every loaded tab is in use.
-    async fn admit(&self) -> Result<Admission<'_>> {
+    async fn admit(self: &Arc<Self>) -> Result<Admission<'_>> {
         let mut tried = std::collections::HashSet::new();
         let mut reconciled = false;
         loop {
@@ -697,7 +807,7 @@ impl ChromiumContext {
         let cdp = self.cdp.clone();
         let close_late: cdp::Late = Box::new(move |reply| {
             if let Some(target) = reply.get("targetId").and_then(Value::as_str) {
-                cdp.send_and_forget("Target.closeTarget", json!({ "targetId": target }));
+                cdp.send_and_forget(None, "Target.closeTarget", json!({ "targetId": target }));
             }
         });
         let target = self
@@ -791,9 +901,15 @@ impl ChromiumContext {
                 }
             }
         };
+        // Chromium holds back the tab's next commands until a pending
+        // navigation commits, so one that never loads would block the tab
+        // after the call gave up. Stop it unless it loaded.
+        let stop = Undo::new(&self.cdp, tab, "Page.stopLoading", json!({}));
         tokio::time::timeout(NAVIGATION_TIMEOUT, run)
             .await
-            .map_err(|_| EngineError::Timeout(format!("load of {url}")))?
+            .map_err(|_| EngineError::Timeout(format!("load of {url}")))??;
+        stop.disarm();
+        Ok(())
     }
 
     /// Attaches to a new target and enables the events tabs rely on.
@@ -854,6 +970,37 @@ impl ChromiumContext {
     }
 
     /// Reads a CDP stream whole, at most [`MAX_TRACE`] bytes of it.
+    /// Ends the tab's trace, reads its data, closes its stream and saves
+    /// the kept part to `out`.
+    async fn collect_trace(&self, tab: &Tab, out: &Path) -> Result<TraceSummary> {
+        let mut events = self.cdp.subscribe();
+        let ended = self.call(tab, "Tracing.end", json!({})).await;
+        tab.tracing.store(false, Ordering::Relaxed);
+        ended?;
+        // A lagged channel may have dropped the completion event; tracing has
+        // stopped either way, so a new trace can start after this timeout.
+        let stream = tokio::time::timeout(
+            NAVIGATION_TIMEOUT,
+            trace_complete(&mut events, &tab.session),
+        )
+        .await
+        .map_err(|_| EngineError::Timeout("trace data; the trace is lost".into()))??;
+        let raw = self.read_stream(tab, &stream).await;
+        let _ = self
+            .call(tab, "IO.close", json!({ "handle": stream }))
+            .await;
+        let raw = raw?;
+        let out = out.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let (kept, summary) = trace::process(&raw).map_err(EngineError::Engine)?;
+            write_private(&out, kept.as_bytes())
+                .map_err(|e| EngineError::Engine(format!("trace file {}: {e}", out.display())))?;
+            Ok(summary)
+        })
+        .await
+        .map_err(|e| EngineError::Engine(format!("trace summary: {e}")))?
+    }
+
     async fn read_stream(&self, tab: &Tab, handle: &str) -> Result<String> {
         let mut raw = Vec::new();
         loop {
@@ -963,14 +1110,21 @@ impl ChromiumContext {
             )
             .await;
         verdict(r, &checked?, "ok")?;
-        for kind in ["mousePressed", "mouseReleased"] {
-            self.call(
-                tab,
-                "Input.dispatchMouseEvent",
-                json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }),
-            )
+        let mouse =
+            |kind| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 });
+        // A press is always followed by a release, so a dropped click never
+        // leaves the button down in the page.
+        let release = Undo::new(
+            &self.cdp,
+            tab,
+            "Input.dispatchMouseEvent",
+            mouse("mouseReleased"),
+        );
+        self.call(tab, "Input.dispatchMouseEvent", mouse("mousePressed"))
             .await?;
-        }
+        release.disarm();
+        self.call(tab, "Input.dispatchMouseEvent", mouse("mouseReleased"))
+            .await?;
         Ok(())
     }
 
@@ -1398,22 +1552,35 @@ impl Context for ChromiumContext {
 
     async fn trace_start(&self, tab: &TabId) -> Result<()> {
         let tab = self.tab(tab).await?;
+        // A trace is browser-wide: one that starts after its call was
+        // dropped or timed out would block every other trace with no tab
+        // marked as tracing. Only a start that succeeded is ended, and its
+        // data stream released. The late reply comes on the reader thread.
+        let (cdp, session) = (self.cdp.clone(), tab.session.clone());
+        let runtime = tokio::runtime::Handle::current();
+        let end_late: cdp::Late = Box::new(move |_| {
+            runtime.spawn(discard_trace(cdp, session));
+        });
         // Streamed through `IO.read` at the end instead of as events, which
         // would flood the event channel every tab's recorder shares.
-        self.call(
-            &tab,
-            "Tracing.start",
-            json!({
-                "transferMode": "ReturnAsStream",
-                "streamFormat": "json",
-                "traceConfig": {
-                    "recordMode": "recordAsMuchAsPossible",
-                    "includedCategories": TRACE_CATEGORIES,
-                },
-            }),
-        )
-        .await
-        .map_err(|e| match e {
+        let started = self
+            .cdp
+            .call_creating(
+                Some(&tab.session),
+                "Tracing.start",
+                json!({
+                    "transferMode": "ReturnAsStream",
+                    "streamFormat": "json",
+                    "traceConfig": {
+                        "recordMode": "recordAsMuchAsPossible",
+                        "includedCategories": TRACE_CATEGORIES,
+                    },
+                }),
+                end_late,
+            )
+            .await
+            .map_err(engine);
+        started.map_err(|e| match e {
             // Chromium runs one trace in the whole browser.
             EngineError::Engine(m) if m.contains("already been started") => EngineError::Busy(
                 "another trace is running in this browser; try again when it stops".into(),
@@ -1426,43 +1593,13 @@ impl Context for ChromiumContext {
 
     async fn trace_stop(&self, tab: &TabId, out: &Path) -> Result<TraceSummary> {
         let tab = self.tab(tab).await?;
-        let mut events = self.cdp.subscribe();
-        let ended = self.call(&tab, "Tracing.end", json!({})).await;
-        tab.tracing.store(false, Ordering::Relaxed);
-        ended?;
-        let complete = async {
-            loop {
-                match events.recv().await {
-                    Ok(ev)
-                        if ev.session.as_deref() == Some(&tab.session)
-                            && ev.method == "Tracing.tracingComplete" =>
-                    {
-                        return str_field(&ev.params, "stream");
-                    }
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(_) => return Err(EngineError::Crashed("browser exited".into())),
-                }
-            }
-        };
-        // A lagged channel may have dropped the completion event; tracing has
-        // stopped either way, so a new trace can start after this timeout.
-        let stream = tokio::time::timeout(NAVIGATION_TIMEOUT, complete)
+        let (this, out) = (self.0.clone(), out.to_owned());
+        // Its own task: a dropped call still ends the trace, clears the
+        // tab's tracing mark (or it could never be unloaded) and closes the
+        // trace's data stream in the browser.
+        tokio::spawn(async move { this.collect_trace(&tab, &out).await })
             .await
-            .map_err(|_| EngineError::Timeout("trace data; the trace is lost".into()))??;
-        let raw = self.read_stream(&tab, &stream).await;
-        let _ = self
-            .call(&tab, "IO.close", json!({ "handle": stream }))
-            .await;
-        let raw = raw?;
-        let out = out.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let (kept, summary) = trace::process(&raw).map_err(EngineError::Engine)?;
-            write_private(&out, kept.as_bytes())
-                .map_err(|e| EngineError::Engine(format!("trace file {}: {e}", out.display())))?;
-            Ok(summary)
-        })
-        .await
-        .map_err(|e| EngineError::Engine(format!("trace summary: {e}")))?
+            .map_err(|e| EngineError::Engine(format!("trace: {e}")))?
     }
 
     async fn record_start(&self, tab: &TabId, out: &Path) -> Result<()> {
@@ -1477,6 +1614,7 @@ impl Context for ChromiumContext {
             .map_err(|e| EngineError::Engine(format!("recording file {}: {e}", out.display())))?;
         // Routed before the screencast starts, so the first frame is kept.
         let frames = self.cdp.route(&tab.session, "Page.screencastFrame");
+        let stop = Undo::new(&self.cdp, &tab, "Page.stopScreencast", json!({}));
         self.call(
             &tab,
             "Page.startScreencast",
@@ -1488,6 +1626,7 @@ impl Context for ChromiumContext {
             }),
         )
         .await?;
+        stop.disarm();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let done = tokio::spawn(record(
             self.cdp.clone(),
@@ -1896,6 +2035,141 @@ mod tests {
         context.open_tab(None).await.unwrap();
         let usage = context.usage().await.unwrap();
         assert_eq!((usage.loaded_tabs, usage.unloaded_tabs), (1, 0));
+    }
+
+    /// An open dropped while it evicts another tab (its client
+    /// disconnected) still finishes that eviction: the parked tab never
+    /// stays `closing` with nobody to settle it (Codex review on #639).
+    #[tokio::test]
+    async fn an_open_dropped_mid_eviction_leaves_the_budget_usable() {
+        let (_chromium, context) = capped_context(1).await;
+        // Drop points from before the eviction to after it.
+        for micros in (0..60).map(|i| i * 250) {
+            context.open_tab(None).await.unwrap();
+            let _ =
+                tokio::time::timeout(Duration::from_micros(micros), context.open_tab(None)).await;
+            // At the cap: this open evicts again, then every tab closes.
+            let settled = async {
+                context.open_tab(None).await.unwrap();
+                for (tab, _) in context.list_tabs().await.unwrap() {
+                    context.close_tab(&tab).await.unwrap();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), settled)
+                .await
+                .unwrap_or_else(|_| panic!("stuck after a drop at {micros} µs"));
+        }
+    }
+
+    /// A trace stop dropped mid-way (its client disconnected) still ends
+    /// the trace, saves it, closes its stream and leaves the tab free to
+    /// unload (Codex review on #639).
+    #[tokio::test]
+    async fn a_dropped_trace_stop_still_finishes() {
+        let (_chromium, context) = capped_context(1).await;
+        let a = context.open_tab(None).await.unwrap();
+        context.trace_start(&a).await.unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("t.json");
+        let mut stop = Box::pin(context.trace_stop(&a, &file));
+        // Polled once: the collection starts, then the call is dropped.
+        let waker = std::task::Waker::noop();
+        let polled = stop
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker));
+        assert!(polled.is_pending());
+        drop(stop);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !file.exists() {
+            assert!(Instant::now() < deadline, "the trace was never saved");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !context
+                .tab(&a)
+                .await
+                .unwrap()
+                .tracing
+                .load(Ordering::Relaxed)
+        );
+        // The collection lets go of the tab just after writing the file.
+        while context.unload_idle(Duration::ZERO).await.unwrap() != [a.clone()] {
+            assert!(Instant::now() < deadline, "the tab never unloaded");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A trace start dropped before Chromium answered: the trace it
+    /// started is ended by the late reply, so the browser can trace again.
+    #[tokio::test]
+    async fn a_dropped_trace_start_ends_its_trace() {
+        let (_chromium, context) = capped_context(2).await;
+        let a = context.open_tab(None).await.unwrap();
+        let waker = std::task::Waker::noop();
+        let out = tempfile::tempdir().unwrap();
+        loop {
+            let mut start = Box::pin(context.trace_start(&a));
+            let polled = start
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(waker));
+            if polled.is_pending() {
+                break;
+            }
+            // Answered at once under load: a plain start; stop it, try again.
+            drop(start);
+            let file = out.path().join("t.json");
+            context.trace_stop(&a, &file).await.unwrap();
+        }
+        let b = context.open_tab(None).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match context.trace_start(&b).await {
+                Ok(()) => break,
+                Err(EngineError::Busy(_)) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("the dropped start's trace never ended: {e}"),
+            }
+        }
+    }
+
+    /// A context created after its call was dropped is disposed, not left
+    /// in the browser until it exits (Codex review on #639).
+    #[tokio::test]
+    async fn a_dropped_context_creation_leaves_no_context() {
+        let (chromium, _context) = capped_context(1).await;
+        let contexts = || async {
+            let reply = chromium
+                .browser
+                .cdp
+                .call(None, "Target.getBrowserContexts", json!({}))
+                .await
+                .unwrap();
+            reply["browserContextIds"].as_array().unwrap().len()
+        };
+        // A browser under load can answer before the first poll returns;
+        // then the call simply succeeded, and the count is taken again.
+        let waker = std::task::Waker::noop();
+        let baseline = loop {
+            let baseline = contexts().await;
+            let mut create = Box::pin(chromium.create_context());
+            let polled = create
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(waker));
+            if polled.is_pending() {
+                break baseline;
+            }
+        };
+        // Created by the browser, then disposed by the late reply.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while contexts().await != baseline {
+            assert!(
+                Instant::now() < deadline,
+                "the dropped call's context stayed"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Closing a tab whose unload is still closing its page waits for that

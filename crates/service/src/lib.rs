@@ -107,7 +107,7 @@ pub struct Service<E: Engine> {
     capabilities: &'static [Capability],
     /// Generations of browsers that crashed, rather than exiting while idle.
     crashed: std::sync::Mutex<HashSet<u64>>,
-    activity: std::sync::Mutex<Activity>,
+    activity: Arc<std::sync::Mutex<Activity>>,
     /// SHA-256 of each token → what it grants. Plain tokens are never stored.
     grants: RwLock<HashMap<[u8; 32], Grant<E::Context>>>,
     /// Marks page text in this process's replies; pages cannot predict it.
@@ -153,18 +153,18 @@ struct Activity {
 }
 
 /// Counts one call as in flight for as long as it lives.
-struct Active<'a>(&'a std::sync::Mutex<Activity>);
+struct Active(Arc<std::sync::Mutex<Activity>>);
 
-impl<'a> Active<'a> {
-    fn enter(activity: &'a std::sync::Mutex<Activity>) -> Self {
+impl Active {
+    fn enter(activity: &Arc<std::sync::Mutex<Activity>>) -> Self {
         lock(activity).in_flight += 1;
-        Self(activity)
+        Self(activity.clone())
     }
 }
 
-impl Drop for Active<'_> {
+impl Drop for Active {
     fn drop(&mut self) {
-        let mut a = lock(self.0);
+        let mut a = lock(&self.0);
         a.in_flight -= 1;
         a.last = Instant::now();
     }
@@ -216,10 +216,10 @@ impl<E: Engine> Service<E> {
             }),
             relaunch: config.relaunch,
             crashed: std::sync::Mutex::default(),
-            activity: std::sync::Mutex::new(Activity {
+            activity: Arc::new(std::sync::Mutex::new(Activity {
                 in_flight: 0,
                 last: Instant::now(),
-            }),
+            })),
             grants: RwLock::new(HashMap::from([(digest(&owner), Grant::Owner)])),
             nonce: random_hex()[..16].to_owned(),
             next_workspace: 1.into(),
@@ -376,7 +376,10 @@ impl<E: Engine> Service<E> {
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read);
 
-        let hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut reader, MAX_HELLO));
+        // Bytes read past the message being handled: the start of the next.
+        let mut ahead = Vec::new();
+        let hello = read_message(&mut reader, &mut ahead, MAX_HELLO);
+        let hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, hello);
         let Ok(hello) = hello.await else {
             return reject(&mut write, ErrorCode::Unauthorized, "no hello in time").await;
         };
@@ -419,7 +422,7 @@ impl<E: Engine> Service<E> {
         };
         send(&mut write, &ServerMessage::Welcome { role }).await?;
 
-        while let Some(msg) = read_message(&mut reader, MAX_LINE).await? {
+        while let Some(msg) = read_message(&mut reader, &mut ahead, MAX_LINE).await? {
             let (id, op) = match msg {
                 Ok(ClientMessage::Request { id, op }) => (id, op),
                 Ok(ClientMessage::Hello { .. }) => {
@@ -428,7 +431,25 @@ impl<E: Engine> Service<E> {
                 }
                 Err(e) => return reject(&mut write, ErrorCode::BadRequest, e).await,
             };
-            let (result, notice) = self.run(&grant, op).await;
+            // A client that hangs up has given up on the reply: drop the
+            // request, which releases its tab locks, instead of running it
+            // to completion or timeout. Bytes it sends meanwhile are kept
+            // for the next message, so the watch never stops.
+            let run = self.run(&grant, op);
+            tokio::pin!(run);
+            let (result, notice) = loop {
+                tokio::select! {
+                    done = &mut run => break done,
+                    read = reader.read_buf(&mut ahead) => match read {
+                        Ok(0) | Err(_) => return Ok(()),
+                        Ok(_) if ahead.len() as u64 > MAX_LINE => {
+                            let e = format!("more than {MAX_LINE} bytes sent ahead of a reply");
+                            return reject(&mut write, ErrorCode::BadRequest, e).await;
+                        }
+                        Ok(_) => {}
+                    },
+                }
+            };
             let result = match result {
                 Ok(reply) => Outcome::Ok(reply),
                 Err(body) => Outcome::Err(body),
@@ -491,7 +512,12 @@ impl<E: Engine> Service<E> {
         (result, restarted.or(reloaded))
     }
 
-    async fn execute(&self, workspace: &str, ws: &E::Context, op: Op) -> Result<Reply, ErrorBody> {
+    async fn execute(
+        &self,
+        workspace: &str,
+        ws: &Arc<E::Context>,
+        op: Op,
+    ) -> Result<Reply, ErrorBody> {
         match op {
             Op::CreateWorkspace => unreachable!("handled above"),
             Op::OpenTab { url } => {
@@ -638,8 +664,13 @@ impl<E: Engine> Service<E> {
             Op::ChromiumTraceStop { tab } => {
                 let dir = self.files_dir.join(Kind::Trace.dir());
                 let file = new_file(&dir, Kind::Trace, workspace).map_err(dir_error(&dir))?;
-                let summary = ws.trace_stop(&TabId(tab), &file).await.map_err(error)?;
-                prune(&dir, Kind::Trace, workspace).map_err(dir_error(&dir))?;
+                let (ws, workspace, out) = (ws.clone(), workspace.to_owned(), file.clone());
+                let summary = finish(&self.activity, async move {
+                    let summary = ws.trace_stop(&TabId(tab), &out).await.map_err(error)?;
+                    prune(&dir, Kind::Trace, &workspace).map_err(dir_error(&dir))?;
+                    Ok(summary)
+                })
+                .await?;
                 Ok(Reply::Trace(self.trace_summary(summary, &file)))
             }
             Op::ChromiumRecordStart { tab } => {
@@ -650,8 +681,13 @@ impl<E: Engine> Service<E> {
             }
             Op::ChromiumRecordStop { tab } => {
                 let dir = self.files_dir.join(Kind::Recording.dir());
-                let r = ws.record_stop(&TabId(tab)).await.map_err(error)?;
-                prune(&dir, Kind::Recording, workspace).map_err(dir_error(&dir))?;
+                let (ws, workspace) = (ws.clone(), workspace.to_owned());
+                let r = finish(&self.activity, async move {
+                    let r = ws.record_stop(&TabId(tab)).await.map_err(error)?;
+                    prune(&dir, Kind::Recording, &workspace).map_err(dir_error(&dir))?;
+                    Ok(r)
+                })
+                .await?;
                 Ok(Reply::Recording(Recording {
                     duration_ms: r.duration_ms,
                     frames: r.frames,
@@ -770,21 +806,33 @@ impl<E: Engine> Service<E> {
     }
 }
 
-/// `None` at end of stream; `Some(Err)` for a line that is not a message.
+/// The next message: from the bytes already read `ahead` first, then from
+/// `reader`; whatever follows it stays in `ahead`. `None` at end of
+/// stream; `Some(Err)` for a line that is not a message.
 async fn read_message(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    ahead: &mut Vec<u8>,
     max: u64,
 ) -> std::io::Result<Option<Result<ClientMessage, String>>> {
-    let mut line = String::new();
-    let n = (&mut *reader).take(max).read_line(&mut line).await?;
-    if n == 0 {
+    let mut line = std::mem::take(ahead);
+    match line.iter().position(|&b| b == b'\n') {
+        Some(end) => *ahead = line.split_off(end + 1),
+        None => {
+            let room = max.saturating_sub(line.len() as u64);
+            (&mut *reader)
+                .take(room)
+                .read_until(b'\n', &mut line)
+                .await?;
+        }
+    }
+    if line.is_empty() {
         return Ok(None);
     }
-    if !line.ends_with('\n') && n as u64 >= max {
+    if !line.ends_with(b"\n") && line.len() as u64 >= max {
         return Ok(Some(Err(format!("message longer than {max} bytes"))));
     }
     Ok(Some(
-        serde_json::from_str(&line).map_err(|e| format!("malformed message: {e}")),
+        serde_json::from_slice(&line).map_err(|e| format!("malformed message: {e}")),
     ))
 }
 
@@ -982,6 +1030,28 @@ fn new_file(dir: &Path, kind: Kind, workspace: &str) -> std::io::Result<PathBuf>
     )))
 }
 
+/// Runs a stop that writes a file as its own task: a client that hangs up
+/// mid-stop does not stop it, so the file it writes is still counted
+/// against the workspace's retention. It counts as a call in flight until
+/// it ends, so the idle browser exit never cuts it short.
+async fn finish<T: Send + 'static>(
+    activity: &Arc<std::sync::Mutex<Activity>>,
+    stop: impl Future<Output = Result<T, ErrorBody>> + Send + 'static,
+) -> Result<T, ErrorBody> {
+    let active = Active::enter(activity);
+    let stop = async move {
+        let done = stop.await;
+        drop(active);
+        done
+    };
+    tokio::spawn(stop).await.unwrap_or_else(|e| {
+        Err(ErrorBody {
+            code: ErrorCode::Engine,
+            message: format!("stop: {e}"),
+        })
+    })
+}
+
 /// Deletes `workspace`'s oldest finished `kind` files beyond what the kind
 /// keeps; other workspaces' files and files still being written are never
 /// touched. Runs after a file was written, so a failed stop deletes nothing.
@@ -1053,7 +1123,10 @@ fn digest(token: &str) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, client_tab, engine_tab, origin, prune};
+    use super::{
+        Activity, Arc, Duration, ErrorBody, Instant, Kind, client_tab, engine_tab, finish, lock,
+        origin, prune,
+    };
 
     #[test]
     fn pruning_keeps_each_workspaces_newest_traces_only() {
@@ -1082,6 +1155,36 @@ mod tests {
         assert_eq!(left[0], "trace-w1-00.partial");
         assert_eq!(left[1], "trace-w1-04.json", "the oldest four are gone");
         assert!(left.contains(&"trace-w10-00.json".to_owned()));
+    }
+
+    /// A stop whose client hung up keeps counting as in flight until it
+    /// ends, so the idle exit cannot stop the browser under it (Codex
+    /// review on #639).
+    #[tokio::test]
+    async fn a_detached_stop_counts_as_in_flight() {
+        let activity = Arc::new(std::sync::Mutex::new(Activity {
+            in_flight: 0,
+            last: Instant::now(),
+        }));
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let mut call = Box::pin(finish(&activity, async move {
+            let _ = released.await;
+            Ok::<_, ErrorBody>(())
+        }));
+        let waker = std::task::Waker::noop();
+        let polled = call
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker));
+        assert!(polled.is_pending());
+        drop(call);
+        assert_eq!(lock(&activity).in_flight, 1, "the stop still runs");
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while lock(&activity).in_flight != 0 {
+            assert!(Instant::now() < deadline, "the stop never ended");
+            tokio::task::yield_now().await;
+        }
     }
 
     #[test]

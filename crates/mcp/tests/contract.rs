@@ -458,6 +458,7 @@ async fn a_slow_call_still_answers_ping_and_can_be_cancelled() {
     let (browser, base) = (browser().await, fixtures().await);
     let mut mcp = Mcp::start(browser.state.path()).await;
     mcp.ok("open", json!({})).await;
+    let pages = browser.pages().await;
 
     let slow = mcp
         .request(
@@ -478,6 +479,17 @@ async fn a_slow_call_still_answers_ping_and_can_be_cancelled() {
     // cancelled request never gets a reply.
     let tabs = mcp.ok("tabs", json!({})).await;
     assert!(tabs.contains("tab t1 at "), "{tabs}");
+    // The service dropped the cancelled navigation and stopped its load:
+    // the same tab answers at once instead of after the 30 s load timeout
+    // (#638), and no page leaked.
+    let snapshot = tokio::time::timeout(
+        Duration::from_secs(1),
+        mcp.ok("snapshot", json!({ "tab": "t1" })),
+    )
+    .await
+    .expect("the tab stayed busy after its call was cancelled");
+    assert!(!snapshot.contains("/slow"), "{snapshot}");
+    assert_eq!(browser.pages().await, pages);
 }
 
 #[tokio::test]

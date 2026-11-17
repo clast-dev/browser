@@ -9,7 +9,7 @@ use std::time::Duration;
 use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
 use clast_browser_sdk::{Client, ErrorCode, Role};
 use clast_browser_service::Service;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 struct Running {
     socket: PathBuf,
@@ -240,6 +240,129 @@ async fn a_cancelled_request_retires_the_connection() {
         .expect("the client waited on the cancelled request's reply")
         .unwrap_err();
     assert!(err.to_string().contains("connect again"), "{err}");
+}
+
+#[tokio::test]
+async fn a_request_ends_when_its_client_disconnects() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
+    tokio::spawn(service.clone().serve(listener));
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut ws = Client::connect(&socket, &grant.token).await.unwrap();
+    let tab = ws.open_tab(None).await.unwrap();
+
+    // Never finishes: the call stays in flight until something drops it.
+    let stuck = tokio::time::timeout(
+        Duration::from_millis(100),
+        ws.navigate(&tab, FAKE_BLOCKING_URL),
+    )
+    .await;
+    assert!(stuck.is_err());
+    assert!(
+        !service.exit_if_idle(Duration::ZERO).await,
+        "call in flight"
+    );
+
+    drop(ws);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while !service.exit_if_idle(Duration::ZERO).await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the call outlived its client"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A raw connection to a fresh service, authenticated as a new workspace.
+async fn raw_workspace() -> (
+    Arc<Service<FakeEngine>>,
+    tokio::io::BufReader<tokio::net::UnixStream>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
+    tokio::spawn(service.clone().serve(listener));
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut raw =
+        tokio::io::BufReader::new(tokio::net::UnixStream::connect(&socket).await.unwrap());
+    let hello = format!(
+        "{{\"type\":\"hello\",\"protocol\":2,\"token\":\"{}\"}}\n",
+        grant.token
+    );
+    raw.get_mut().write_all(hello.as_bytes()).await.unwrap();
+    let mut welcome = String::new();
+    raw.read_line(&mut welcome).await.unwrap();
+    assert!(welcome.contains("welcome"), "{welcome}");
+    (service, raw, dir)
+}
+
+#[tokio::test]
+async fn pipelined_requests_are_answered_in_order() {
+    let (_service, mut raw, _dir) = raw_workspace().await;
+    let requests = concat!(
+        r#"{"type":"request","id":1,"op":{"op":"open_tab","url":"http://fixture.test/a"}}"#,
+        "\n",
+        r#"{"type":"request","id":2,"op":{"op":"list_tabs"}}"#,
+        "\n",
+    );
+    raw.get_mut().write_all(requests.as_bytes()).await.unwrap();
+    for id in [1, 2] {
+        let mut reply = String::new();
+        raw.read_line(&mut reply).await.unwrap();
+        assert!(reply.contains(&format!("\"id\":{id},")), "{reply}");
+        assert!(!reply.contains("\"err\""), "{reply}");
+    }
+}
+
+/// A byte of the next request does not end the watch for a hang-up (Codex
+/// review on #639).
+#[tokio::test]
+async fn a_hang_up_after_pipelined_bytes_still_ends_the_request() {
+    let (service, mut raw, _dir) = raw_workspace().await;
+    let open = r#"{"type":"request","id":1,"op":{"op":"open_tab","url":null}}"#;
+    raw.get_mut()
+        .write_all(format!("{open}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut reply = String::new();
+    raw.read_line(&mut reply).await.unwrap();
+    let block = format!(
+        r#"{{"type":"request","id":2,"op":{{"op":"navigate","tab":"t1","url":"{FAKE_BLOCKING_URL}"}}}}"#
+    );
+    raw.get_mut()
+        .write_all(format!("{block}\n{{").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !service.exit_if_idle(Duration::ZERO).await,
+        "call in flight"
+    );
+
+    drop(raw);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while !service.exit_if_idle(Duration::ZERO).await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the call outlived its client"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]

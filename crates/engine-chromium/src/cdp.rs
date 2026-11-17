@@ -88,7 +88,8 @@ impl Cdp {
     }
 
     /// Like [`Cdp::call`], for a command that creates something: when the
-    /// reply comes after the deadline, `on_late` gets it instead of nobody.
+    /// reply comes after the deadline, or after the call was dropped,
+    /// `on_late` gets a successful one instead of nobody.
     pub async fn call_creating(
         &self,
         session: Option<&str>,
@@ -114,47 +115,42 @@ impl Cdp {
         }
         let mut bytes = serde_json::to_vec(&msg).expect("serializable");
         bytes.push(0);
-        let (tx, mut rx) = oneshot::channel();
+        let (tx, rx) = oneshot::channel();
         match lock(&self.pending).as_mut() {
             Some(pending) => pending.insert(id, Waiter::Caller(tx)),
             None => return Err(CdpError::exited("browser exited")),
         };
+        let mut waiting = Waiting {
+            pending: &self.pending,
+            id,
+            rx,
+            on_late,
+            settled: false,
+        };
         if self.out.send(bytes).is_err() {
-            if let Some(pending) = lock(&self.pending).as_mut() {
-                pending.remove(&id);
-            }
             return Err(CdpError::exited("browser pipe closed"));
         }
-        if let Ok(reply) = tokio::time::timeout(self.timeout, &mut rx).await {
+        if let Ok(reply) = tokio::time::timeout(self.timeout, &mut waiting.rx).await {
             return reply.unwrap_or_else(|_| Err(CdpError::exited("browser pipe closed")));
         }
-        let mut guard = lock(&self.pending);
-        match guard.as_mut().and_then(|p| p.remove(&id)) {
-            // Still unanswered: hand a late reply to `on_late`, or drop it.
-            Some(_) => {
-                if let (Some(pending), Some(on_late)) = (guard.as_mut(), on_late) {
-                    pending.insert(id, Waiter::Abandoned(on_late));
-                }
-                Err(CdpError {
-                    message: format!("{method}: no reply within {:?}", self.timeout),
-                    timed_out: true,
-                    exited: false,
-                })
-            }
-            // Answered just as the deadline passed: the reply is in `rx`.
-            None => rx
-                .try_recv()
-                .unwrap_or_else(|_| Err(CdpError::exited("browser exited"))),
-        }
+        waiting.settle().unwrap_or_else(|| {
+            Err(CdpError {
+                message: format!("{method}: no reply within {:?}", self.timeout),
+                timed_out: true,
+                exited: false,
+            })
+        })
     }
 
     /// Sends a command whose reply nobody waits for (cleanup from a late
     /// handler, which cannot await).
-    pub fn send_and_forget(&self, method: &str, params: Value) {
+    pub fn send_and_forget(&self, session: Option<&str>, method: &str, params: Value) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut bytes =
-            serde_json::to_vec(&json!({ "id": id, "method": method, "params": params }))
-                .expect("serializable");
+        let mut msg = json!({ "id": id, "method": method, "params": params });
+        if let Some(s) = session {
+            msg["sessionId"] = json!(s);
+        }
+        let mut bytes = serde_json::to_vec(&msg).expect("serializable");
         bytes.push(0);
         let _ = self.out.send(bytes);
     }
@@ -207,6 +203,53 @@ impl Drop for Routed {
             .is_some_and(|t| t.same_channel(&self.tx))
         {
             routes.remove(&self.key);
+        }
+    }
+}
+
+/// A call waiting for its reply. Settled on the deadline, or when dropped
+/// with the call: the late handler then takes over the reply.
+struct Waiting<'a> {
+    pending: &'a Pending,
+    id: u64,
+    rx: oneshot::Receiver<Reply>,
+    on_late: Option<Late>,
+    settled: bool,
+}
+
+impl Waiting<'_> {
+    /// Hands a reply still to come to the late handler (or drops it) and
+    /// returns `None`; returns the reply when it came just now.
+    fn settle(&mut self) -> Option<Reply> {
+        self.settled = true;
+        let mut guard = lock(self.pending);
+        match guard.as_mut().map(|p| p.remove(&self.id)) {
+            Some(Some(_)) => {
+                if let (Some(pending), Some(on_late)) = (guard.as_mut(), self.on_late.take()) {
+                    pending.insert(self.id, Waiter::Abandoned(on_late));
+                }
+                None
+            }
+            _ => Some(
+                self.rx
+                    .try_recv()
+                    .unwrap_or_else(|_| Err(CdpError::exited("browser exited"))),
+            ),
+        }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        // Dropped with the call. A reply delivered meanwhile was never
+        // read: the late handler gets it now.
+        if let Some(Ok(value)) = self.settle()
+            && let Some(on_late) = self.on_late.take()
+        {
+            on_late(value);
         }
     }
 }
@@ -495,6 +538,64 @@ mod tests {
             cdp.routes.clone(),
         );
         assert_eq!(got_rx.try_recv().unwrap()["targetId"], "T1");
+    }
+
+    /// A dropped call (its client disconnected) still hands a reply to the
+    /// late handler, whether the reply comes after the drop or came just
+    /// before it unread (Codex finding on #639).
+    #[tokio::test]
+    async fn a_dropped_call_hands_its_reply_to_the_late_handler() {
+        for reply_first in [false, true] {
+            let (cdp, _sent, events) = detached_cdp(Duration::from_secs(30));
+            let (got_tx, got_rx) = std::sync::mpsc::channel();
+            let call = cdp.call_creating(
+                None,
+                "Target.createTarget",
+                json!({}),
+                Box::new(move |v| got_tx.send(v).unwrap()),
+            );
+            let mut call = Box::pin(call);
+            // Sent, then dropped while waiting.
+            assert!(futures_poll(&mut call).is_none());
+            let reply = || {
+                read_loop(
+                    std::io::Cursor::new(b"{\"id\":1,\"result\":{\"targetId\":\"T1\"}}\0".to_vec()),
+                    cdp.pending.clone(),
+                    events.clone(),
+                    cdp.routes.clone(),
+                );
+            };
+            if reply_first {
+                reply();
+                drop(call);
+            } else {
+                drop(call);
+                reply();
+            }
+            assert_eq!(
+                got_rx.try_recv().unwrap()["targetId"],
+                "T1",
+                "{reply_first}"
+            );
+        }
+    }
+
+    /// Polls once with a no-op waker.
+    fn futures_poll<F: std::future::Future + Unpin>(f: &mut F) -> Option<F::Output> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::Pin::new(f).poll(&mut cx) {
+            std::task::Poll::Ready(v) => Some(v),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_plain_call_leaves_no_pending_entry() {
+        let (cdp, _sent, _events) = detached_cdp(Duration::from_secs(30));
+        let mut call = Box::pin(cdp.call(None, "X", json!({})));
+        assert!(futures_poll(&mut call).is_none());
+        drop(call);
+        assert!(lock(&cdp.pending).as_ref().unwrap().is_empty());
     }
 
     #[tokio::test]
