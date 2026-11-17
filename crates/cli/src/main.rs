@@ -1,0 +1,144 @@
+//! `clast-browser`: the MCP adapter's verbs for a shell, over the SDK.
+//!
+//! ```text
+//! eval "$(clast-browser workspace)"      # export CLAST_BROWSER_TOKEN=...
+//! clast-browser open [URL]               # prints the tab id
+//! clast-browser navigate TAB URL
+//! clast-browser snapshot TAB
+//! clast-browser click TAB REF
+//! clast-browser type TAB REF TEXT
+//! clast-browser screenshot TAB FILE      # writes a PNG
+//! clast-browser tabs
+//! clast-browser close TAB
+//! ```
+//!
+//! Each run is one connection, so every verb except `workspace` needs
+//! `CLAST_BROWSER_TOKEN`: without it each run would land in a new, empty
+//! workspace. Paths come from `clast_browser_sdk::Endpoint`.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clast_browser_sdk::{Client, Endpoint, Error, Tab, describe_notice};
+
+const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB | click TAB REF | type TAB REF TEXT | screenshot TAB FILE | tabs | close TAB";
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // The screenshot destination is a path and may be any bytes; every other
+    // argument must be text, or the command is malformed.
+    let file = (raw.len() == 3 && raw[0] == "screenshot").then(|| PathBuf::from(&raw[2]));
+    let args: Option<Vec<&str>> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            if file.is_some() && i == 2 {
+                Some("FILE")
+            } else {
+                a.to_str()
+            }
+        })
+        .collect();
+    let result = match args {
+        Some(args) => run(&args, file.as_deref()).await,
+        None => Err(Failure::Usage),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Failure::Usage) => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+        Err(Failure::Sdk(e)) => {
+            eprintln!("clast-browser: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+enum Failure {
+    Usage,
+    Sdk(Error),
+}
+
+impl From<Error> for Failure {
+    fn from(e: Error) -> Self {
+        Failure::Sdk(e)
+    }
+}
+
+/// Accepted command shapes, checked before any setup so a bad command
+/// prints usage (exit 2) without touching the service.
+fn valid(args: &[&str]) -> bool {
+    matches!(
+        args,
+        ["workspace"]
+            | ["open"]
+            | ["open", _]
+            | ["navigate", _, _]
+            | ["snapshot", _]
+            | ["click", _, _]
+            | ["type", _, _, _]
+            | ["screenshot", _, _]
+            | ["tabs"]
+            | ["close", _]
+    )
+}
+
+async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
+    if !valid(args) {
+        return Err(Failure::Usage);
+    }
+    let endpoint = Endpoint::from_env()?;
+    if args == ["workspace"] {
+        let token = Endpoint {
+            token: None,
+            ..endpoint
+        }
+        .workspace_token()
+        .await?;
+        println!("export CLAST_BROWSER_TOKEN={token}");
+        return Ok(());
+    }
+    let Some(token) = endpoint.token.clone() else {
+        return Err(Failure::Sdk(Error::Protocol(
+            "set CLAST_BROWSER_TOKEN first: eval \"$(clast-browser workspace)\"".into(),
+        )));
+    };
+    let mut c = Client::connect(&endpoint.socket, &token).await?;
+    let tab = |t: &str| Tab(t.to_owned());
+    // One SDK call per command; its notice is printed whether it succeeded.
+    let result: Result<(), Error> = async {
+        match args {
+            ["open"] | ["open", _] => println!("{}", c.open_tab(args.get(1).copied()).await?.0),
+            ["navigate", t, url] => c.navigate(&tab(t), url).await?,
+            ["snapshot", t] => {
+                let snap = c.snapshot(&tab(t)).await?;
+                println!("url: {}\n{}", snap.url, snap.content.marked());
+            }
+            ["click", t, r] => c.click(&tab(t), r).await?,
+            ["type", t, r, text] => c.type_text(&tab(t), r, text).await?,
+            ["screenshot", t, _] => {
+                let png = c.screenshot(&tab(t)).await?;
+                let file = file.expect("set for screenshot");
+                tokio::fs::write(file, png).await.map_err(Error::Io)?;
+            }
+            ["tabs"] => {
+                for t in c.list_tabs().await? {
+                    println!("{}\t{}\t{}", t.tab.0, t.url, t.title.marked());
+                }
+            }
+            ["close", t] => c.close_tab(&tab(t)).await?,
+            _ => unreachable!("checked by valid()"),
+        }
+        Ok(())
+    }
+    .await;
+    if let Some(notice) = c.take_notice() {
+        eprintln!("clast-browser: {}", describe_notice(&notice));
+    }
+    result?;
+    Ok(())
+}

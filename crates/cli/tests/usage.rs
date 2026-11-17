@@ -1,0 +1,59 @@
+//! A bad command prints usage and exits 2 before any setup, so it never
+//! waits on the service (OCR finding on 8a8b4dd).
+
+use std::process::Command;
+
+fn run(args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_clast-browser"))
+        .args(args)
+        .env_remove("CLAST_BROWSER_TOKEN")
+        .env_remove("CLAST_BROWSER_SOCKET")
+        .env("CLAST_BROWSER_STATE_DIR", "/nonexistent/clast-browser")
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn bad_commands_print_usage_without_touching_the_service() {
+    for args in [&[][..], &["navigate", "t1"], &["bogus"], &["tabs", "extra"]] {
+        let (code, stderr) = run(args);
+        assert_eq!(code, 2, "{args:?}: {stderr}");
+        assert!(
+            stderr.starts_with("usage: clast-browser"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_valid_command_without_a_token_says_how_to_get_one() {
+    let (code, stderr) = run(&["tabs"]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("clast-browser workspace"), "{stderr}");
+}
+
+/// A non-UTF-8 screenshot path is accepted as a path (it fails on the
+/// missing token, not on argument decoding); non-UTF-8 elsewhere is usage.
+#[cfg(unix)]
+#[test]
+fn non_utf8_arguments_never_panic() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = std::ffi::OsStr::from_bytes(b"shot-\xff.png");
+    let run = |args: &[&std::ffi::OsStr]| {
+        Command::new(env!("CARGO_BIN_EXE_clast-browser"))
+            .args(args)
+            .env_remove("CLAST_BROWSER_TOKEN")
+            .env("CLAST_BROWSER_STATE_DIR", "/nonexistent/clast-browser")
+            .output()
+            .unwrap()
+    };
+    let out = run(&["screenshot".as_ref(), "t1".as_ref(), bad]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("CLAST_BROWSER_TOKEN"));
+    let out = run(&["snapshot".as_ref(), bad]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}

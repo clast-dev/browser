@@ -1,5 +1,5 @@
 //! #608's dependency direction, checked on the workspace's real graph:
-//! `sdk → protocol ← service → engine ← engine-chromium`. The engine side
+//! `mcp, cli → sdk → protocol ← service → engine ← engine-chromium`. The engine side
 //! knows nothing about the socket protocol, the service or the SDK, and the
 //! SDK reaches the browser only through the protocol.
 
@@ -23,11 +23,24 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     ("clast-browser-sdk", &["clast-browser-protocol"]),
+    ("clast-browser-mcp", &["clast-browser-sdk"]),
+    ("clast-browser-cli", &["clast-browser-sdk"]),
 ];
 
 /// Extra workspace crates allowed as dev-dependencies only: the service's
-/// tests drive it through the SDK and the fake engine.
-const DEV_ONLY: &[(&str, &[&str])] = &[("clast-browser-service", &["clast-browser-sdk"])];
+/// tests drive it through the SDK and the fake engine, and the MCP adapter's
+/// tests run a real service in-process.
+const DEV_ONLY: &[(&str, &[&str])] = &[
+    ("clast-browser-service", &["clast-browser-sdk"]),
+    (
+        "clast-browser-mcp",
+        &[
+            "clast-browser-service",
+            "clast-browser-engine",
+            "clast-browser-engine-chromium",
+        ],
+    ),
+];
 
 fn dev_only(name: &str) -> &'static [&'static str] {
     DEV_ONLY

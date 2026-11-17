@@ -14,6 +14,9 @@
 
 use std::path::Path;
 
+mod endpoint;
+pub use endpoint::Endpoint;
+
 use base64::Engine as _;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -399,4 +402,16 @@ impl Client {
 
 fn unexpected(reply: Reply) -> Error {
     Error::Protocol(format!("unexpected reply {reply:?}"))
+}
+
+/// A notice as one line for an agent or a person: what happened and what
+/// state was lost. The MCP adapter and the CLI both print it.
+pub fn describe_notice(notice: &Notice) -> String {
+    match notice {
+        Notice::Reloaded { tab, url } => format!(
+            "notice: tab {tab} had been unloaded while idle and was loaded again at {url}. Its form input, scroll position, script state and history are gone, and refs from earlier snapshots are stale."
+        ),
+        Notice::Restarted => "notice: the browser had exited while every workspace was idle and was started again for this call. All earlier tabs, cookies and storage are gone; old tab ids answer unknown_tab.".to_owned(),
+        Notice::Unknown => "notice: the service sent a notice this version does not understand; take a snapshot or list tabs to check the state.".to_owned(),
+    }
 }

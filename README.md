@@ -16,6 +16,8 @@ move to its own repository later.
 | `crates/engine-chromium` | Pinned `chrome-headless-shell`: download and SHA-256 check, CDP over a pipe, snapshots and refs.  |
 | `crates/service`         | `clast-browserd`: the socket, token grants, one workspace (engine context) per token.             |
 | `crates/sdk`             | The only client of the protocol. The MCP adapter and the CLI build on it.                         |
+| `crates/mcp`             | `clast-browser-mcp`: MCP server on stdio. Each tool is one SDK call.                              |
+| `crates/cli`             | `clast-browser`: the same verbs for a shell.                                                      |
 
 ## Run it
 
@@ -67,6 +69,46 @@ Limits:
   from a call in flight at the crash, or else from its next call, which does
   not run. The call after that runs in a new browser, with the same fresh
   context and tab ids as after an idle exit.
+
+## Use it from an agent
+
+The MCP server and the CLI find the daemon through the same settings:
+
+| Variable                  | Default                                                                 |
+| ------------------------- | ----------------------------------------------------------------------- |
+| `CLAST_BROWSER_STATE_DIR` | `$XDG_STATE_HOME/clast-browser`, else `~/.local/state/clast-browser`    |
+| `CLAST_BROWSER_SOCKET`    | `<state dir>/browser.sock`                                              |
+| `CLAST_BROWSER_TOKEN`     | none: the MCP server creates a workspace with `<state dir>/owner-token` |
+
+With `CLAST_BROWSER_SOCKET` and `CLAST_BROWSER_TOKEN` both set, no state dir is needed.
+
+Start the daemon on those paths, then build the clients:
+
+```sh
+cd browser
+dir="${XDG_STATE_HOME:-$HOME/.local/state}/clast-browser"
+cargo run --release --bin clast-browserd -- --socket "$dir/browser.sock" --state-dir "$dir"
+cargo install --path crates/mcp && cargo install --path crates/cli
+```
+
+Each MCP server process gets its own workspace, so two agents share the one
+browser without seeing each other's tabs. Its tools are `open`, `navigate`,
+`snapshot`, `click`, `type`, `screenshot`, `tabs` and `close`; refs are per
+tab, so pass the tab whose snapshot printed the ref.
+
+- Claude Code: `claude mcp add browser -- clast-browser-mcp`
+- Codex: `codex mcp add browser -- clast-browser-mcp`
+
+The CLI keeps no state between runs, so it needs a workspace token:
+
+```sh
+eval "$(clast-browser workspace)"   # exports CLAST_BROWSER_TOKEN
+tab=$(clast-browser open http://127.0.0.1:8000/counter.html)
+clast-browser snapshot "$tab"
+clast-browser click "$tab" e1
+clast-browser tabs
+clast-browser close "$tab"
+```
 
 ## Snapshots and refs
 
