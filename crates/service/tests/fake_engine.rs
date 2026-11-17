@@ -20,7 +20,10 @@ async fn start() -> Running {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let (service, owner): (Arc<Service<FakeEngine>>, String) = Service::new(FakeEngine);
+    let (service, owner): (Arc<Service<FakeEngine>>, String) = Service::new(
+        FakeEngine,
+        std::env::temp_dir().join("clast-browser-fake-traces"),
+    );
     tokio::spawn(service.serve(listener));
     Running {
         socket,
@@ -119,6 +122,11 @@ async fn operations_the_engine_lacks_are_unsupported() {
     let err = ws.click(&tab, "e1").await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     let err = ws.console(&tab, None).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+    // An engine-specific (`chromium.*`) operation on another engine.
+    let err = ws.chromium_trace_start(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+    let err = ws.chromium_trace_stop(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
 }
 

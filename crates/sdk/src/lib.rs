@@ -20,8 +20,9 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub use clast_browser_protocol::{
-    Area, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level, NetworkLog, NetworkRequest,
-    Notice, ResponseBody, Role, Snapshot, Untrusted,
+    Area, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Level, LoadTimings,
+    LongTask, NetworkLog, NetworkRequest, Notice, ResponseBody, Role, Snapshot, TraceSummary,
+    Untrusted,
 };
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
@@ -285,6 +286,25 @@ impl Client {
             .await?
         {
             Reply::ResponseBody(body) => Ok(body),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Starts a performance trace of the tab (`chromium.*`: Chromium only;
+    /// other engines answer [`ErrorCode::Unsupported`]).
+    pub async fn chromium_trace_start(&mut self, tab: &Tab) -> Result<()> {
+        self.done(Op::ChromiumTraceStart { tab: tab.0.clone() })
+            .await
+    }
+
+    /// Stops the tab's trace: load timings, long tasks and the largest
+    /// contributors, plus the path of the raw trace on the service's machine.
+    pub async fn chromium_trace_stop(&mut self, tab: &Tab) -> Result<TraceSummary> {
+        match self
+            .request(Op::ChromiumTraceStop { tab: tab.0.clone() })
+            .await?
+        {
+            Reply::Trace(summary) => Ok(summary),
             other => Err(unexpected(other)),
         }
     }

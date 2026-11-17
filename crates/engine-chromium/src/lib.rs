@@ -5,6 +5,7 @@ mod cdp;
 mod download;
 mod evidence;
 mod snapshot;
+mod trace;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, ConsoleMessage, Context, Engine, EngineError, NetworkRequest,
-    PageSnapshot, Recorded, ResponseBody, Result, TabId, TabInfo,
+    PageSnapshot, Recorded, ResponseBody, Result, TabId, TabInfo, TraceSummary,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -75,6 +76,21 @@ impl Default for LaunchOptions {
 /// cut there, which also keeps the reply line the client buffers bounded.
 const MAX_CAPTURE: f64 = 16384.0;
 
+/// Trace categories: the ones DevTools' performance panel records, without
+/// screenshots and the JavaScript sampler, so a trace stays small.
+const TRACE_CATEGORIES: &[&str] = &[
+    "devtools.timeline",
+    "disabled-by-default-devtools.timeline",
+    "v8.execute",
+    "toplevel",
+    "blink.user_timing",
+    "loading",
+];
+
+/// Largest raw trace read from the browser. A longer trace fails instead
+/// of filling the disk; trace a shorter action.
+const MAX_TRACE: u64 = 128 << 20;
+
 pub struct Chromium {
     browser: Browser,
 }
@@ -129,6 +145,7 @@ impl Engine for Chromium {
             Capability::Screenshot,
             Capability::Console,
             Capability::Network,
+            Capability::ChromiumTrace,
         ]
     }
 
@@ -202,6 +219,8 @@ struct Tab {
     recorder: tokio::task::AbortHandle,
     /// When a call last needed the page; idle unloading reads it.
     last_used: std::sync::Mutex<Instant>,
+    /// A trace runs in this tab's session; unloading would lose it.
+    tracing: std::sync::atomic::AtomicBool,
 }
 
 impl Tab {
@@ -648,6 +667,7 @@ impl ChromiumContext {
             log,
             recorder,
             last_used: std::sync::Mutex::new(Instant::now()),
+            tracing: Default::default(),
         };
         self.call(&tab, "Page.enable", json!({})).await?;
         self.call(&tab, "Runtime.enable", json!({})).await?;
@@ -669,6 +689,35 @@ impl ChromiumContext {
             self.navigate_tab(&tab, url).await?;
         }
         Ok(tab)
+    }
+
+    /// Reads a CDP stream whole, at most [`MAX_TRACE`] bytes of it.
+    async fn read_stream(&self, tab: &Tab, handle: &str) -> Result<String> {
+        let mut raw = Vec::new();
+        loop {
+            let chunk = self
+                .call(tab, "IO.read", json!({ "handle": handle, "size": 1 << 20 }))
+                .await?;
+            let data = str_field(&chunk, "data")?;
+            if chunk.get("base64Encoded").and_then(Value::as_bool) == Some(true) {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|e| EngineError::Engine(format!("trace data: {e}")))?;
+                raw.extend_from_slice(&bytes);
+            } else {
+                raw.extend_from_slice(data.as_bytes());
+            }
+            if raw.len() as u64 > MAX_TRACE {
+                return Err(EngineError::Engine(format!(
+                    "trace larger than {} MiB; trace a shorter action",
+                    MAX_TRACE >> 20
+                )));
+            }
+            if chunk.get("eof").and_then(Value::as_bool) == Some(true) {
+                break;
+            }
+        }
+        String::from_utf8(raw).map_err(|e| EngineError::Engine(format!("trace data: {e}")))
     }
 
     /// Calls `function` on the element in the isolated click world.
@@ -1151,6 +1200,75 @@ impl Context for ChromiumContext {
             })
         }
     }
+
+    async fn trace_start(&self, tab: &TabId) -> Result<()> {
+        let tab = self.tab(tab).await?;
+        // Streamed through `IO.read` at the end instead of as events, which
+        // would flood the event channel every tab's recorder shares.
+        self.call(
+            &tab,
+            "Tracing.start",
+            json!({
+                "transferMode": "ReturnAsStream",
+                "streamFormat": "json",
+                "traceConfig": {
+                    "recordMode": "recordAsMuchAsPossible",
+                    "includedCategories": TRACE_CATEGORIES,
+                },
+            }),
+        )
+        .await
+        .map_err(|e| match e {
+            // Chromium runs one trace in the whole browser.
+            EngineError::Engine(m) if m.contains("already been started") => EngineError::Busy(
+                "another trace is running in this browser; try again when it stops".into(),
+            ),
+            e => e,
+        })?;
+        tab.tracing.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn trace_stop(&self, tab: &TabId, out: &Path) -> Result<TraceSummary> {
+        let tab = self.tab(tab).await?;
+        let mut events = self.cdp.subscribe();
+        let ended = self.call(&tab, "Tracing.end", json!({})).await;
+        tab.tracing.store(false, Ordering::Relaxed);
+        ended?;
+        let complete = async {
+            loop {
+                match events.recv().await {
+                    Ok(ev)
+                        if ev.session.as_deref() == Some(&tab.session)
+                            && ev.method == "Tracing.tracingComplete" =>
+                    {
+                        return str_field(&ev.params, "stream");
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => return Err(EngineError::Engine("browser exited".into())),
+                }
+            }
+        };
+        // A lagged channel may have dropped the completion event; tracing has
+        // stopped either way, so a new trace can start after this timeout.
+        let stream = tokio::time::timeout(NAVIGATION_TIMEOUT, complete)
+            .await
+            .map_err(|_| EngineError::Timeout("trace data; the trace is lost".into()))??;
+        let raw = self.read_stream(&tab, &stream).await;
+        let _ = self
+            .call(&tab, "IO.close", json!({ "handle": stream }))
+            .await;
+        let raw = raw?;
+        let out = out.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let (kept, summary) = trace::process(&raw).map_err(EngineError::Engine)?;
+            write_private(&out, kept.as_bytes())
+                .map_err(|e| EngineError::Engine(format!("trace file {}: {e}", out.display())))?;
+            Ok(summary)
+        })
+        .await
+        .map_err(|e| EngineError::Engine(format!("trace summary: {e}")))?
+    }
 }
 
 /// Center of the part of a CDP quad `[x1,y1,…,x4,y4]` (viewport CSS
@@ -1218,10 +1336,31 @@ fn engine(e: CdpError) -> EngineError {
     }
 }
 
-/// No call holds the tab (calls keep their own reference while they run)
-/// and none has needed its page for `idle`.
+/// Writes a new file only this user can read, whole or not at all: it is
+/// written beside `path` and renamed into place.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let partial = path.with_extension("partial");
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&partial)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| std::fs::rename(&partial, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
+}
+
+/// No call holds the tab (calls keep their own reference while they run),
+/// none has needed its page for `idle`, and no trace runs in it.
 fn unused(tab: &Arc<Tab>, idle: Duration) -> bool {
-    Arc::strong_count(tab) == 1 && tab.idle_for(Instant::now()) >= idle
+    Arc::strong_count(tab) == 1
+        && tab.idle_for(Instant::now()) >= idle
+        && !tab.tracing.load(Ordering::Relaxed)
 }
 
 /// `t12` → 12, for listing tabs in the order they were opened.

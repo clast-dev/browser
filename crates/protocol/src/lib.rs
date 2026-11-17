@@ -120,6 +120,20 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
     },
+    /// Starts a performance trace of the tab. One trace runs in the whole
+    /// browser at a time; another start answers [`ErrorCode::Busy`] until it
+    /// stops or its tab closes. Chromium only: other engines answer
+    /// [`ErrorCode::Unsupported`].
+    #[serde(rename = "chromium.trace_start")]
+    ChromiumTraceStart {
+        tab: String,
+    },
+    /// Stops the tab's trace and summarizes it; the raw trace goes to a
+    /// file on the service's machine.
+    #[serde(rename = "chromium.trace_stop")]
+    ChromiumTraceStop {
+        tab: String,
+    },
 }
 
 /// What a screenshot shows.
@@ -185,6 +199,60 @@ pub enum Reply {
     Console(ConsoleLog),
     Network(NetworkLog),
     ResponseBody(ResponseBody),
+    Trace(TraceSummary),
+}
+
+/// A performance trace, in milliseconds from its start; load timings count
+/// from the main frame's last navigation in the trace and are absent when
+/// there was none. URLs and function names are page-controlled.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TraceSummary {
+    pub duration_ms: f64,
+    pub load: LoadTimings,
+    /// Main-thread tasks over 50 ms, longest first, at most 10.
+    pub long_tasks: Vec<LongTask>,
+    /// Where main-thread time went, largest first, at most 5.
+    pub contributors: Vec<Contributor>,
+    /// Path of the raw trace (Chrome trace event JSON) on the service's
+    /// machine, readable by the service's user only. The service keeps each
+    /// workspace's newest traces and deletes older ones.
+    pub file: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LoadTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dom_content_loaded_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_contentful_paint_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub largest_contentful_paint_ms: Option<f64>,
+}
+
+/// One long task, named by the work that took most of it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LongTask {
+    pub start_ms: f64,
+    pub duration_ms: f64,
+    /// The engine's name for that work, such as `FunctionCall`,
+    /// `EvaluateScript` or `Layout`.
+    pub activity: String,
+    /// The JavaScript function, when the work was a call. Page text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<Untrusted>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Main-thread time of one kind of work, from one script when known.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Contributor {
+    pub activity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub total_ms: f64,
 }
 
 /// `missed_events`: the service fell behind the browser at least once since
@@ -311,6 +379,9 @@ pub enum ErrorCode {
     Timeout,
     /// The service's engine does not implement this operation.
     Unsupported,
+    /// A resource the whole browser has one of is in use (the tracer, held
+    /// by another tab or workspace). Try again later.
+    Busy,
     Engine,
 }
 
@@ -391,6 +462,14 @@ mod tests {
             r#"{"op":"screenshot","tab":"t1","area":{"element":"e3"}}"#
         );
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), element);
+    }
+
+    #[test]
+    fn engine_specific_ops_are_namespaced() {
+        let op = Op::ChromiumTraceStop { tab: "t1".into() };
+        let line = serde_json::to_string(&op).unwrap();
+        assert_eq!(line, r#"{"op":"chromium.trace_stop","tab":"t1"}"#);
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), op);
     }
 
     #[test]

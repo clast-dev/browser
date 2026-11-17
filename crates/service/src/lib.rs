@@ -4,6 +4,7 @@
 //! creates workspaces. No engine protocol is ever exposed.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -13,6 +14,7 @@ use clast_browser_protocol::{
     NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role,
     ServerMessage, Snapshot, TabEntry, Untrusted,
 };
+use clast_browser_protocol::{Contributor, LoadTimings, LongTask, TraceSummary};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -36,6 +38,10 @@ const MAX_HANDSHAKES: usize = 64;
 const DEFAULT_BODY: u64 = 64 << 10;
 const MAX_BODY: u64 = 1 << 20;
 
+/// Raw traces kept per workspace; a new one deletes that workspace's oldest
+/// beyond this.
+const KEPT_TRACES: usize = 16;
+
 pub struct Service<E: Engine> {
     engine: E,
     /// SHA-256 of each token → what it grants. Plain tokens are never stored.
@@ -44,6 +50,8 @@ pub struct Service<E: Engine> {
     nonce: String,
     next_workspace: std::sync::atomic::AtomicU64,
     handshakes: Arc<Semaphore>,
+    /// Where raw traces go; created on first use, readable by this user only.
+    trace_dir: PathBuf,
 }
 
 enum Grant<W> {
@@ -66,8 +74,9 @@ struct WorkspaceEntry<C> {
 }
 
 impl<E: Engine> Service<E> {
-    /// A service around a running engine. Returns it with the owner token.
-    pub fn new(engine: E) -> (Arc<Self>, String) {
+    /// A service around a running engine that writes raw traces into
+    /// `trace_dir`. Returns it with the owner token.
+    pub fn new(engine: E, trace_dir: PathBuf) -> (Arc<Self>, String) {
         let owner = random_hex();
         let service = Self {
             engine,
@@ -75,6 +84,7 @@ impl<E: Engine> Service<E> {
             nonce: random_hex()[..16].to_owned(),
             next_workspace: 1.into(),
             handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
+            trace_dir,
         };
         (Arc::new(service), owner)
     }
@@ -179,7 +189,7 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("a workspace token cannot create workspaces");
                 return (Err(denied), None);
             }
-            (Grant::Workspace(w), op) => (&w.context, op),
+            (Grant::Workspace(w), op) => (w, op),
         };
         if let Some(needed) = capability(&op)
             && !self.engine.capabilities().contains(&needed)
@@ -189,14 +199,15 @@ impl<E: Engine> Service<E> {
         let page = needs_page(&op).map(str::to_owned);
         // The operation itself reloads an unloaded tab; tell the client
         // that its page state is gone.
-        let (result, reload) = clast_browser_engine::reporting_reload(self.execute(ws, op)).await;
+        let (result, reload) =
+            clast_browser_engine::reporting_reload(self.execute(&ws.id, &ws.context, op)).await;
         let notice = page
             .zip(reload)
             .map(|(tab, url)| Notice::Reloaded { tab, url });
         (result, notice)
     }
 
-    async fn execute(&self, ws: &E::Context, op: Op) -> Result<Reply, ErrorBody> {
+    async fn execute(&self, workspace: &str, ws: &E::Context, op: Op) -> Result<Reply, ErrorBody> {
         match op {
             Op::CreateWorkspace => unreachable!("handled above"),
             Op::OpenTab { url } => {
@@ -328,6 +339,56 @@ impl<E: Engine> Service<E> {
                     truncated: body.truncated,
                 }))
             }
+            Op::ChromiumTraceStart { tab } => {
+                ws.trace_start(&TabId(tab)).await.map_err(error)?;
+                Ok(Reply::Done)
+            }
+            Op::ChromiumTraceStop { tab } => {
+                let dir_error = |e: std::io::Error| ErrorBody {
+                    code: ErrorCode::Engine,
+                    message: format!("trace directory {}: {e}", self.trace_dir.display()),
+                };
+                let file = new_trace_file(&self.trace_dir, workspace).map_err(dir_error)?;
+                let summary = ws.trace_stop(&TabId(tab), &file).await.map_err(error)?;
+                prune_traces(&self.trace_dir, workspace).map_err(dir_error)?;
+                Ok(Reply::Trace(self.trace_summary(summary, &file)))
+            }
+        }
+    }
+
+    fn trace_summary(&self, s: clast_browser_engine::TraceSummary, file: &Path) -> TraceSummary {
+        let l = s.load;
+        TraceSummary {
+            duration_ms: s.duration_ms,
+            load: LoadTimings {
+                dom_content_loaded_ms: l.dom_content_loaded_ms,
+                load_ms: l.load_ms,
+                first_contentful_paint_ms: l.first_contentful_paint_ms,
+                largest_contentful_paint_ms: l.largest_contentful_paint_ms,
+            },
+            long_tasks: s
+                .long_tasks
+                .into_iter()
+                .map(|t| LongTask {
+                    start_ms: t.start_ms,
+                    duration_ms: t.duration_ms,
+                    activity: t.activity,
+                    function: t
+                        .function
+                        .map(|f| self.untrusted(t.url.as_deref().unwrap_or("unknown"), f)),
+                    url: t.url,
+                })
+                .collect(),
+            contributors: s
+                .contributors
+                .into_iter()
+                .map(|c| Contributor {
+                    activity: c.activity,
+                    url: c.url,
+                    total_ms: c.total_ms,
+                })
+                .collect(),
+            file: file.display().to_string(),
         }
     }
 
@@ -451,6 +512,7 @@ fn error(e: EngineError) -> ErrorBody {
         EngineError::NavigationFailed(_) => ErrorCode::NavigationFailed,
         EngineError::Timeout(_) => ErrorCode::Timeout,
         EngineError::Unsupported(_) => ErrorCode::Unsupported,
+        EngineError::Busy(_) => ErrorCode::Busy,
         EngineError::Engine(_) => ErrorCode::Engine,
     };
     ErrorBody {
@@ -468,7 +530,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Snapshot { tab }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
-        | Op::Screenshot { tab, .. } => Some(tab),
+        | Op::Screenshot { tab, .. }
+        | Op::ChromiumTraceStart { tab }
+        | Op::ChromiumTraceStop { tab } => Some(tab),
         Op::CreateWorkspace
         | Op::OpenTab { .. }
         | Op::TabInfo { .. }
@@ -493,7 +557,37 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Screenshot { .. } => Capability::Screenshot,
         Op::Console { .. } => Capability::Console,
         Op::Network { .. } | Op::ResponseBody { .. } => Capability::Network,
+        Op::ChromiumTraceStart { .. } | Op::ChromiumTraceStop { .. } => Capability::ChromiumTrace,
     })
+}
+
+/// A fresh path for a raw trace of `workspace` in `dir` (created 0700). The
+/// engine creates the file itself.
+fn new_trace_file(dir: &Path, workspace: &str) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    Ok(dir.join(format!("trace-{workspace}-{}.json", &random_hex()[..16])))
+}
+
+/// Deletes `workspace`'s oldest traces beyond [`KEPT_TRACES`]; other
+/// workspaces' traces are never touched. Runs after a trace was written, so a
+/// failed stop deletes nothing.
+fn prune_traces(dir: &Path, workspace: &str) -> std::io::Result<()> {
+    let prefix = format!("trace-{workspace}-");
+    let mut traces: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    traces.sort();
+    let excess = traces.len().saturating_sub(KEPT_TRACES);
+    for (_, path) in traces.into_iter().take(excess) {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
 }
 
 fn level(l: clast_browser_engine::Level) -> Level {
@@ -537,7 +631,32 @@ fn digest(token: &str) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use super::origin;
+    use super::{KEPT_TRACES, origin, prune_traces};
+
+    #[test]
+    fn pruning_keeps_each_workspaces_newest_traces_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = |dir: &std::path::Path| {
+            let mut n: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            n.sort();
+            n
+        };
+        for i in 0..KEPT_TRACES + 4 {
+            let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(i as u64);
+            let f =
+                std::fs::File::create(dir.path().join(format!("trace-w1-{i:02}.json"))).unwrap();
+            f.set_modified(t).unwrap();
+        }
+        std::fs::File::create(dir.path().join("trace-w10-00.json")).unwrap();
+        prune_traces(dir.path(), "w1").unwrap();
+        let left = names(dir.path());
+        assert_eq!(left.len(), KEPT_TRACES + 1, "{left:?}");
+        assert_eq!(left[0], "trace-w1-04.json", "the oldest four are gone");
+        assert!(left.contains(&"trace-w10-00.json".to_owned()));
+    }
 
     #[test]
     fn origin_keeps_scheme_host_and_port_only() {

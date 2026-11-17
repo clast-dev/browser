@@ -7,6 +7,7 @@
 //! workspaces or tokens: the service maps each workspace to one context.
 
 use std::future::Future;
+use std::path::Path;
 use std::time::Duration;
 
 #[cfg(feature = "fake")]
@@ -34,6 +35,9 @@ pub enum Capability {
     /// Read a tab's network requests and their response bodies, with the
     /// same limit as [`Capability::Console`].
     Network,
+    /// `chromium.*`: a performance trace of one tab, started and stopped
+    /// around an action. Chromium only.
+    ChromiumTrace,
 }
 
 /// What a screenshot shows.
@@ -119,6 +123,54 @@ pub enum BodyContent {
     Binary(Vec<u8>),
 }
 
+/// What a performance trace shows, in milliseconds. Times are relative to
+/// the start of the trace, load timings to the main frame's last navigation
+/// in it.
+#[derive(Debug, Clone, Default)]
+pub struct TraceSummary {
+    pub duration_ms: f64,
+    pub load: LoadTimings,
+    /// Main-thread tasks over 50 ms, longest first, at most
+    /// [`MAX_LONG_TASKS`].
+    pub long_tasks: Vec<LongTask>,
+    /// Where main-thread time went, largest first, at most
+    /// [`MAX_CONTRIBUTORS`].
+    pub contributors: Vec<Contributor>,
+}
+
+pub const MAX_LONG_TASKS: usize = 10;
+pub const MAX_CONTRIBUTORS: usize = 5;
+
+/// Unset when the trace saw no navigation, or the page never got there.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoadTimings {
+    pub dom_content_loaded_ms: Option<f64>,
+    pub load_ms: Option<f64>,
+    pub first_contentful_paint_ms: Option<f64>,
+    pub largest_contentful_paint_ms: Option<f64>,
+}
+
+/// One long task, named by the work that took most of it. `function` and
+/// `url` are page-controlled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LongTask {
+    pub start_ms: f64,
+    pub duration_ms: f64,
+    /// The engine's name for that work: a function call, script
+    /// evaluation, layout and so on.
+    pub activity: String,
+    pub function: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Main-thread time of one kind of work, from one script when known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Contributor {
+    pub activity: String,
+    pub url: Option<String>,
+    pub total_ms: f64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("unknown tab {0}")]
@@ -137,6 +189,10 @@ pub enum EngineError {
     Timeout(String),
     #[error("this engine does not support {0:?}")]
     Unsupported(Capability),
+    /// A resource the whole browser has one of is in use, such as the
+    /// tracer. The message never names who holds it.
+    #[error("busy: {0}")]
+    Busy(String),
     #[error("engine: {0}")]
     Engine(String),
 }
@@ -250,6 +306,27 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<ResponseBody>> + Send {
         let _ = (tab, request, max_bytes);
         async { Err(EngineError::Unsupported(Capability::Network)) }
+    }
+
+    /// Starts a performance trace of the tab. An engine may run only one
+    /// trace at a time across all contexts; another start then fails with
+    /// [`EngineError::Busy`] until that trace stops or its tab closes.
+    fn trace_start(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::ChromiumTrace)) }
+    }
+
+    /// Stops the tab's trace, writes the raw trace to the new file `out`
+    /// and returns its summary. The file holds only the processes of the
+    /// tab's frames, never another context's (a renderer the tab shares with
+    /// a same-site tab of its own context is kept whole).
+    fn trace_stop(
+        &self,
+        tab: &TabId,
+        out: &Path,
+    ) -> impl Future<Output = Result<TraceSummary>> + Send {
+        let _ = (tab, out);
+        async { Err(EngineError::Unsupported(Capability::ChromiumTrace)) }
     }
 }
 

@@ -927,6 +927,78 @@ async fn a_response_body_is_page_text_cut_to_the_size_asked() {
     assert_eq!(err.code(), Some(ErrorCode::UnknownRequest), "{err}");
 }
 
+#[tokio::test]
+async fn a_trace_names_a_deliberate_long_task_and_keeps_to_its_tab() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let mut other = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/longtask.html")))
+        .await
+        .unwrap();
+
+    ws.chromium_trace_start(&tab).await.unwrap();
+    // One trace in the browser: another workspace waits for it.
+    let busy = other.open_tab(None).await.unwrap();
+    let err = other.chromium_trace_start(&busy).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Busy), "{err}");
+    // A cross-site navigation moves the tab to a new renderer process.
+    let base = base.replace("127.0.0.1", "localhost");
+    let page = format!("{base}/longtask.html");
+    ws.navigate(&tab, &page).await.unwrap();
+    // Another workspace's page loads while the trace runs.
+    other
+        .open_tab(Some(&format!("{base}/other.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    ws.click(&tab, &ref_of(&snap.content.text, "Spin"))
+        .await
+        .unwrap();
+    let trace = ws.chromium_trace_stop(&tab).await.unwrap();
+
+    let long = trace
+        .long_tasks
+        .iter()
+        .find(|t| t.function.as_ref().map(|f| f.text.as_str()) == Some("deliberateLongTask"))
+        .unwrap_or_else(|| panic!("no long task names the function: {trace:#?}"));
+    assert!(long.duration_ms >= 200.0, "{long:?}");
+    assert_eq!(long.url.as_deref(), Some(page.as_str()));
+    assert_eq!(long.function.as_ref().unwrap().origin, base, "page text");
+    let load = &trace.load;
+    assert!(
+        load.dom_content_loaded_ms.is_some() && load.load_ms.is_some(),
+        "{load:?}"
+    );
+    assert!(load.dom_content_loaded_ms <= load.load_ms, "{load:?}");
+    assert!(trace.duration_ms >= long.duration_ms, "{trace:?}");
+    // The click's work, not the scheduler's wrappers around it.
+    let top = &trace.contributors[0];
+    assert_eq!(top.activity, "EventDispatch", "{trace:?}");
+    assert!(top.total_ms >= 200.0, "{top:?}");
+
+    // The raw trace is valid trace JSON, private, and holds nothing of the
+    // other workspace.
+    let file = std::path::Path::new(&trace.file);
+    assert!(file.starts_with(service.state.path().join("state/traces")));
+    let raw = std::fs::read_to_string(file).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(!json["traceEvents"].as_array().unwrap().is_empty());
+    assert!(raw.contains("deliberateLongTask"));
+    assert!(
+        !raw.contains("other.html"),
+        "another workspace's page is in the trace"
+    );
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+
+    // A stop without a start fails; the other workspace can trace now.
+    let err = ws.chromium_trace_stop(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Engine), "{err}");
+    other.chromium_trace_start(&busy).await.unwrap();
+    other.chromium_trace_stop(&busy).await.unwrap();
+}
+
 /// Stops the given daemons when dropped (SIGTERM, then SIGKILL after 10 s),
 /// so a failing test leaves no daemon or browser behind. Owns the `Child`
 /// handles and signals only children not yet reaped, so a recycled pid is
@@ -978,6 +1050,32 @@ async fn a_token_cannot_address_another_workspaces_tab() {
         .await
         .unwrap();
     assert_eq!(first.tab_info(&tab).await.unwrap().url, url);
+}
+
+#[tokio::test]
+async fn a_tab_being_traced_is_never_unloaded() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--unload-idle-after", "1s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    ws.chromium_trace_start(&tab).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Unloading would have closed the traced session and lost the trace.
+    ws.chromium_trace_stop(&tab).await.unwrap();
+    assert_eq!(ws.take_notice(), None, "the tab stayed loaded");
+    // Once the trace stopped, the tab unloads like any other.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    ws.snapshot(&tab).await.unwrap();
+    assert!(
+        matches!(ws.take_notice(), Some(Notice::Reloaded { .. })),
+        "unloaded after the trace"
+    );
 }
 
 #[tokio::test]

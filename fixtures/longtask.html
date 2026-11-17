@@ -1,0 +1,12 @@
+<!doctype html>
+<title>Long task</title>
+<p>The button keeps the main thread busy for 200 ms.</p>
+<button>Spin</button>
+<script>
+	function deliberateLongTask() {
+		const until = performance.now() + 200;
+		while (performance.now() < until) {}
+		document.title = 'Spun';
+	}
+	document.querySelector('button').addEventListener('click', deliberateLongTask);
+</script>

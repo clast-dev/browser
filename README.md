@@ -75,6 +75,22 @@ per-process nonce that the page cannot know.
 
 Iframe contents are not in snapshots yet.
 
+## Performance traces
+
+`chromium.trace_start` and `chromium.trace_stop` (SDK: `chromium_trace_start`,
+`chromium_trace_stop`) trace one tab around whatever the client does in
+between. Other engines answer `unsupported`. Chromium runs one trace in the
+whole browser, so a second start, from any workspace, answers `busy` until the
+first stops or its tab closes. The stop returns a summary: load timings from
+the main frame's last navigation, main-thread tasks over 50 ms named by the
+function or work that took most of each, and the five largest kinds of
+main-thread work. The raw trace goes to `<state-dir>/traces/` (mode 0600; each
+workspace's newest 16 are kept), and the reply names the file. It keeps only
+the renderer processes of the tab's frames: Chromium also records the browser
+and GPU processes, which can carry other workspaces' URLs. A renderer the tab
+shares with a same-site tab of its own workspace is kept whole. A raw trace
+over 128 MiB fails; trace a shorter action.
+
 ## Test
 
 ```sh

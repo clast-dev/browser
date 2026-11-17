@@ -230,7 +230,7 @@ async fn run(args: Args) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let browser_pid = engine.pid();
-    let (service, owner_token) = Service::new(engine);
+    let (service, owner_token) = Service::new(engine, args.state_dir.join("traces"));
 
     let token_path = args.state_dir.join("owner-token");
     let _ = std::fs::remove_file(&token_path);
