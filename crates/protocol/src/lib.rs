@@ -68,8 +68,11 @@ pub enum Op {
         r#ref: String,
         text: String,
     },
+    /// PNG of part of the tab; the viewport when `area` is absent.
     Screenshot {
         tab: String,
+        #[serde(default, skip_serializing_if = "Area::is_viewport")]
+        area: Area,
     },
     /// Console messages and uncaught exceptions, oldest first.
     Console {
@@ -96,6 +99,27 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
     },
+}
+
+/// What a screenshot shows.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Area {
+    /// What is on screen now.
+    #[default]
+    Viewport,
+    /// The whole document, including what lies outside the viewport, cut
+    /// at 16384 CSS pixels per side.
+    FullPage,
+    /// The border box of the element behind a snapshot ref, cut like
+    /// [`Area::FullPage`].
+    Element(String),
+}
+
+impl Area {
+    pub fn is_viewport(&self) -> bool {
+        *self == Area::Viewport
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -299,6 +323,33 @@ mod tests {
         let line = serde_json::to_string(&reply).unwrap();
         assert!(line.contains(r#""code":"stale_ref""#), "{line}");
         assert_eq!(serde_json::from_str::<ServerMessage>(&line).unwrap(), reply);
+    }
+
+    #[test]
+    fn a_screenshot_without_an_area_is_the_viewport() {
+        // Clients from before `area` existed keep their meaning.
+        let old: Op = serde_json::from_str(r#"{"op":"screenshot","tab":"t1"}"#).unwrap();
+        assert_eq!(
+            old,
+            Op::Screenshot {
+                tab: "t1".into(),
+                area: Area::Viewport
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"op":"screenshot","tab":"t1"}"#
+        );
+        let element = Op::Screenshot {
+            tab: "t1".into(),
+            area: Area::Element("e3".into()),
+        };
+        let line = serde_json::to_string(&element).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"screenshot","tab":"t1","area":{"element":"e3"}}"#
+        );
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), element);
     }
 
     #[test]

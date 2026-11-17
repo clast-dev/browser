@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use crate::{Capability, Context, Engine, EngineError, PageSnapshot, Result, TabId, TabInfo};
+use crate::{Area, Capability, Context, Engine, EngineError, PageSnapshot, Result, TabId, TabInfo};
 
 pub const FAKE_TITLE: &str = "Fake page";
 /// Navigating here never finishes, so tests can hold one workspace busy and
@@ -114,7 +114,7 @@ impl Context for FakeContext {
         Err(EngineError::Unsupported(Capability::Input))
     }
 
-    async fn screenshot(&self, _: &TabId) -> Result<Vec<u8>> {
+    async fn screenshot(&self, _: &TabId, _: &Area) -> Result<Vec<u8>> {
         Err(EngineError::Unsupported(Capability::Screenshot))
     }
 }

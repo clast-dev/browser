@@ -1,4 +1,4 @@
-//! Acceptance for #619 and #610: the public SDK against a running
+//! Acceptance for #619, #610 and #615: the public SDK against a running
 //! `clast-browserd` with real Chromium and the pages in `browser/fixtures/`,
 //! served from the test. Assertions are what a client observes, plus the
 //! process and port checks the tickets ask for.
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Client, ErrorCode, Level, NetworkFilter, Role};
+use clast_browser_sdk::{Area, Client, ErrorCode, Level, NetworkFilter, Role};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A running service in its own temporary state directory.
@@ -498,6 +498,72 @@ async fn screenshot_has_the_viewport_size() {
         let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
         assert_eq!((width, height), viewport);
     }
+}
+
+// #615
+
+/// Width, height and RGB pixels (row-major) of a PNG.
+fn decode(png: &[u8]) -> (u32, u32, Vec<[u8; 3]>) {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    let channels = info.color_type.samples();
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    let pixels = buf[..info.buffer_size()]
+        .chunks(channels)
+        .map(|p| [p[0], p[1], p[2]])
+        .collect();
+    (info.width, info.height, pixels)
+}
+
+#[tokio::test]
+async fn element_screenshot_is_the_elements_border_box() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/shot.html")))
+        .await
+        .unwrap();
+    // The button sits below the fold: 123x45 inside a 3px blue border.
+    let target = ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Target");
+    let png = ws.screenshot_of(&tab, Area::Element(target)).await.unwrap();
+    let (width, height, pixels) = decode(&png);
+    assert_eq!((width, height), (129, 51));
+    // Every edge pixel is border and every inner one is fill: a capture
+    // shifted by one pixel would show the white page on one side.
+    let (blue, red) = ([0, 0, 255], [255, 0, 0]);
+    for y in 0..height {
+        for x in 0..width {
+            let edge = x < 3 || y < 3 || x >= width - 3 || y >= height - 3;
+            let want = if edge { blue } else { red };
+            assert_eq!(pixels[(y * width + x) as usize], want, "pixel {x},{y}");
+        }
+    }
+
+    let full = ws.screenshot_of(&tab, Area::FullPage).await.unwrap();
+    let (_, full_height, _) = decode(&full);
+    assert_eq!(full_height, 2500, "the full page, not the viewport");
+    // A longer page is cut at Chromium's largest texture, not refused.
+    ws.navigate(&tab, &format!("{base}/tall.html"))
+        .await
+        .unwrap();
+    let full = ws.screenshot_of(&tab, Area::FullPage).await.unwrap();
+    assert_eq!(decode(&full).1, 16384);
+    // So is an element taller than that.
+    let tall = ref_of(
+        &ws.snapshot(&tab).await.unwrap().content.text,
+        "Long button",
+    );
+    let shot = ws.screenshot_of(&tab, Area::Element(tall)).await.unwrap();
+    assert_eq!(decode(&shot).1, 16384);
+
+    let err = ws
+        .screenshot_of(&tab, Area::Element("e999".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownRef), "{err}");
 }
 
 #[tokio::test]

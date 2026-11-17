@@ -19,11 +19,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 pub use clast_browser_protocol::{
-    ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level, NetworkLog, NetworkRequest,
+    Area, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level, NetworkLog, NetworkRequest,
     ResponseBody, Role, Snapshot, Untrusted,
 };
+use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -207,7 +207,19 @@ impl Client {
 
     /// PNG bytes of the tab's viewport.
     pub async fn screenshot(&mut self, tab: &Tab) -> Result<Vec<u8>> {
-        match self.request(Op::Screenshot { tab: tab.0.clone() }).await? {
+        self.screenshot_of(tab, Area::Viewport).await
+    }
+
+    /// PNG bytes of `area`: the viewport, the full page, or one element by
+    /// snapshot ref. An element screenshot is exactly its border box.
+    pub async fn screenshot_of(&mut self, tab: &Tab, area: Area) -> Result<Vec<u8>> {
+        match self
+            .request(Op::Screenshot {
+                tab: tab.0.clone(),
+                area,
+            })
+            .await?
+        {
             Reply::Screenshot { png_base64 } => base64::engine::general_purpose::STANDARD
                 .decode(png_base64)
                 .map_err(|e| Error::Protocol(format!("screenshot: {e}"))),

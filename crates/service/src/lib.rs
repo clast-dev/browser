@@ -9,7 +9,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use clast_browser_engine::{BodyContent, Capability, Context, Engine, EngineError, TabId};
 use clast_browser_protocol::{
-    ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level, NetworkLog,
+    Area, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level, NetworkLog,
     NetworkRequest, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role, ServerMessage,
     Snapshot, TabEntry, Untrusted,
 };
@@ -229,8 +229,13 @@ impl<E: Engine> Service<E> {
                     .map_err(error)?;
                 Ok(Reply::Done)
             }
-            Op::Screenshot { tab } => {
-                let png = ws.screenshot(&TabId(tab)).await.map_err(error)?;
+            Op::Screenshot { tab, area } => {
+                let area = match area {
+                    Area::Viewport => clast_browser_engine::Area::Viewport,
+                    Area::FullPage => clast_browser_engine::Area::FullPage,
+                    Area::Element(r) => clast_browser_engine::Area::Element(r),
+                };
+                let png = ws.screenshot(&TabId(tab), &area).await.map_err(error)?;
                 Ok(Reply::Screenshot {
                     png_base64: base64::engine::general_purpose::STANDARD.encode(png),
                 })

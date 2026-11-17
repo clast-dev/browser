@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    BodyContent, Capability, ConsoleMessage, Context, Engine, EngineError, NetworkRequest,
+    Area, BodyContent, Capability, ConsoleMessage, Context, Engine, EngineError, NetworkRequest,
     PageSnapshot, Recorded, ResponseBody, Result, TabId, TabInfo,
 };
 use serde_json::{Value, json};
@@ -69,6 +69,11 @@ impl Default for LaunchOptions {
         }
     }
 }
+
+/// Longest side of a full-page or element capture in CSS pixels:
+/// Chromium's largest texture. A longer page (infinite scroll) or element is
+/// cut there, which also keeps the reply line the client buffers bounded.
+const MAX_CAPTURE: f64 = 16384.0;
 
 pub struct Chromium {
     browser: Browser,
@@ -479,6 +484,41 @@ impl ChromiumContext {
         refs.enter(&loader);
         refs.resolve(r)
     }
+
+    /// Border box of the element behind `r` in document CSS pixels:
+    /// (x, y, width, height). Scrolls it into view first, as for a click.
+    /// Main-frame elements only: a ref inside an out-of-process iframe would
+    /// get that frame's coordinates.
+    async fn element_box(&self, tab: &Tab, r: &str) -> Result<(f64, f64, f64, f64)> {
+        let node = self.element(tab, r).await?;
+        let target = json!({ "backendNodeId": node });
+        self.on_element(tab, r, "DOM.scrollIntoViewIfNeeded", target.clone())
+            .await?;
+        let model = self.on_element(tab, r, "DOM.getBoxModel", target).await?;
+        let metrics = self.call(tab, "Page.getLayoutMetrics", json!({})).await?;
+        let scroll = |key: &str| {
+            metrics
+                .pointer(&format!("/cssVisualViewport/{key}"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+        };
+        let (left, top, right, bottom) = model
+            .pointer("/model/border")
+            .and_then(bounds)
+            .ok_or_else(|| EngineError::NotInteractable(r.to_owned(), "no box".into()))?;
+        if right - left < 1.0 || bottom - top < 1.0 {
+            return Err(EngineError::NotInteractable(
+                r.to_owned(),
+                "the element has no size".into(),
+            ));
+        }
+        Ok((
+            left + scroll("pageX"),
+            top + scroll("pageY"),
+            right - left,
+            bottom - top,
+        ))
+    }
 }
 
 impl Context for ChromiumContext {
@@ -671,11 +711,40 @@ impl Context for ChromiumContext {
         Ok(())
     }
 
-    async fn screenshot(&self, tab: &TabId) -> Result<Vec<u8>> {
+    async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Vec<u8>> {
         let tab = self.tab(tab).await?;
-        let shot = self
-            .call(&tab, "Page.captureScreenshot", json!({ "format": "png" }))
-            .await?;
+        let mut params = json!({ "format": "png" });
+        // Measuring and capturing as one step: another client's navigation
+        // in between would move the box.
+        let _busy = match area {
+            Area::Viewport => None,
+            _ => Some(tab.busy.lock().await),
+        };
+        // A clip is in document CSS pixels; captureBeyondViewport renders
+        // what lies outside the viewport instead of leaving it blank.
+        let clip = match area {
+            Area::Viewport => None,
+            Area::FullPage => {
+                let metrics = self.call(&tab, "Page.getLayoutMetrics", json!({})).await?;
+                let size = |key| {
+                    metrics
+                        .pointer(&format!("/cssContentSize/{key}"))
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| {
+                            EngineError::Engine("layout metrics without a content size".into())
+                        })
+                };
+                Some((0.0, 0.0, size("width")?, size("height")?))
+            }
+            Area::Element(r) => Some(self.element_box(&tab, r).await?),
+        };
+        if let Some((x, y, width, height)) = clip {
+            let (width, height) = (width.min(MAX_CAPTURE), height.min(MAX_CAPTURE));
+            params["clip"] =
+                json!({ "x": x, "y": y, "width": width, "height": height, "scale": 1 });
+            params["captureBeyondViewport"] = json!(true);
+        }
+        let shot = self.call(&tab, "Page.captureScreenshot", params).await?;
         base64::engine::general_purpose::STANDARD
             .decode(str_field(&shot, "data")?)
             .map_err(|e| EngineError::Engine(format!("screenshot data: {e}")))
@@ -764,17 +833,27 @@ impl Context for ChromiumContext {
 /// wider than the viewport has its full center off-screen. `None` when
 /// nothing of it is visible. The hit check then confirms the point.
 fn visible_center(quad: &Value, (width, height): (f64, f64)) -> Option<(f64, f64)> {
+    let (left, top, right, bottom) = bounds(quad)?;
+    let (left, top) = (left.max(0.0), top.max(0.0));
+    let (right, bottom) = (right.min(width), bottom.min(height));
+    (right - left > 1.0 && bottom - top > 1.0).then(|| ((left + right) / 2.0, (top + bottom) / 2.0))
+}
+
+/// Bounding rectangle `(left, top, right, bottom)` of a CDP quad
+/// `[x1,y1,…,x4,y4]`.
+fn bounds(quad: &Value) -> Option<(f64, f64, f64, f64)> {
     let q: Vec<f64> = quad.as_array()?.iter().filter_map(Value::as_f64).collect();
     if q.len() != 8 {
         return None;
     }
     let xs = [q[0], q[2], q[4], q[6]];
     let ys = [q[1], q[3], q[5], q[7]];
-    let left = xs.iter().copied().fold(f64::MAX, f64::min).max(0.0);
-    let right = xs.iter().copied().fold(f64::MIN, f64::max).min(width);
-    let top = ys.iter().copied().fold(f64::MAX, f64::min).max(0.0);
-    let bottom = ys.iter().copied().fold(f64::MIN, f64::max).min(height);
-    (right - left > 1.0 && bottom - top > 1.0).then(|| ((left + right) / 2.0, (top + bottom) / 2.0))
+    Some((
+        xs.iter().copied().fold(f64::MAX, f64::min),
+        ys.iter().copied().fold(f64::MAX, f64::min),
+        xs.iter().copied().fold(f64::MIN, f64::max),
+        ys.iter().copied().fold(f64::MIN, f64::max),
+    ))
 }
 
 /// Maps the hit check's answer to a result: `want` means go on.

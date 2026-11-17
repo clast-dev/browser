@@ -35,6 +35,17 @@ pub enum Capability {
     Network,
 }
 
+/// What a screenshot shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Area {
+    Viewport,
+    /// The whole document, beyond the viewport. An engine may cut a very
+    /// long page at its largest texture size.
+    FullPage,
+    /// The border box of the element behind this ref.
+    Element(String),
+}
+
 /// A page snapshot: indented accessibility lines, actionable elements tagged
 /// `[ref=eN]`. Refs belong to the document the snapshot was taken from.
 #[derive(Debug, Clone)]
@@ -173,8 +184,8 @@ pub trait Context: Send + Sync + 'static {
         text: &str,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    /// PNG of the tab's viewport.
-    fn screenshot(&self, tab: &TabId) -> impl Future<Output = Result<Vec<u8>>> + Send;
+    /// PNG of `area` of the tab, in CSS pixels at the device scale.
+    fn screenshot(&self, tab: &TabId, area: &Area) -> impl Future<Output = Result<Vec<u8>>> + Send;
 
     /// Console messages and uncaught exceptions the tab recorded since it
     /// opened; the engine keeps only the most recent ones.
