@@ -179,6 +179,10 @@ impl Engine for Chromium {
             budget: std::sync::Mutex::default(),
         })
     }
+
+    fn exited(&self) -> bool {
+        self.browser.cdp.exited()
+    }
 }
 
 /// One browser context: its own cookies, storage, tabs and lock.
@@ -767,7 +771,7 @@ impl ChromiumContext {
                 let ev = match events.recv().await {
                     Ok(ev) if ev.session.as_deref() == Some(&tab.session) => ev,
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => return Err(EngineError::Engine("browser exited".into())),
+                    Err(_) => return Err(EngineError::Crashed("browser exited".into())),
                 };
                 let p = &ev.params;
                 match ev.method.as_str() {
@@ -1351,7 +1355,7 @@ impl Context for ChromiumContext {
             .map_err(|e| {
                 if e.message.contains("No resource with given identifier") {
                     unknown()
-                } else if e.timed_out {
+                } else if e.timed_out || e.exited {
                     engine(e)
                 } else {
                     // Recorded, but still loading, too large to keep, or gone
@@ -1436,7 +1440,7 @@ impl Context for ChromiumContext {
                         return str_field(&ev.params, "stream");
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(_) => return Err(EngineError::Engine("browser exited".into())),
+                    Err(_) => return Err(EngineError::Crashed("browser exited".into())),
                 }
             }
         };
@@ -1614,7 +1618,7 @@ fn verdict(r: &str, got: &str, want: &str) -> Result<()> {
 
 /// A node removed from its document is a stale ref, not an engine fault.
 fn element_error(r: &str, e: CdpError) -> EngineError {
-    if e.timed_out {
+    if e.timed_out || e.exited {
         engine(e)
     } else if e.message.contains("No node") || e.message.contains("node with given id") {
         EngineError::StaleRef(r.to_owned())
@@ -1626,7 +1630,9 @@ fn element_error(r: &str, e: CdpError) -> EngineError {
 /// A page that stops answering (a script in an endless loop) is a typed
 /// timeout; the client can open another tab.
 fn engine(e: CdpError) -> EngineError {
-    if e.timed_out {
+    if e.exited {
+        EngineError::Crashed(e.message)
+    } else if e.timed_out {
         EngineError::Timeout(e.message)
     } else {
         EngineError::Engine(e.message)

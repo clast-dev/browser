@@ -2,7 +2,7 @@
 //! and serves workspaces on a local socket.
 //!
 //! ```text
-//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N]
+//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME]
 //! clast-browserd --install [--cache-dir DIR]
 //! ```
 //!
@@ -15,6 +15,12 @@
 //! Opening or reloading a tab past it unloads the workspace's least recently
 //! used idle tab first, and fails with `over_budget` when every loaded tab
 //! is in use.
+//! `--exit-idle-after` stops Chromium once no workspace has made a call for
+//! that long (default `30m`, `off` never). The next call starts it again in
+//! fresh contexts: the workspaces keep their tokens but lose their tabs,
+//! cookies and storage, and that call says so. A crashed Chromium is started
+//! again the same way; each workspace hears of the crash once, as a
+//! `browser_crashed` error.
 //!
 //! The owner token is written to `DIR/owner-token` (mode 0600) before the
 //! socket accepts connections. `CLAST_BROWSER_NO_SANDBOX=1` disables the
@@ -32,7 +38,7 @@ use std::time::Duration;
 use clast_browser_engine_chromium::{
     CALL_TIMEOUT, Chromium, LaunchOptions, default_cache_dir, ensure_chrome,
 };
-use clast_browser_service::Service;
+use clast_browser_service::{Config, Service};
 
 enum Mode {
     Install { cache_dir: PathBuf },
@@ -47,15 +53,19 @@ struct Args {
     window_size: Option<(u32, u32)>,
     unload_idle_after: Option<Duration>,
     max_loaded_tabs: Option<usize>,
+    exit_idle_after: Option<Duration>,
 }
 
-const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N]
+const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME]
        clast-browserd --install [--cache-dir DIR]";
 
 const DEFAULT_UNLOAD_IDLE_AFTER: Duration = Duration::from_secs(600);
+const DEFAULT_EXIT_IDLE_AFTER: Duration = Duration::from_secs(1800);
 
-/// `500ms`, `90s`, `10m` → that duration; `off` → never.
-fn parse_idle(s: &std::ffi::OsStr) -> Result<Option<Duration>, String> {
+/// `500ms`, `90s`, `10m` → that duration; `off` → never. `flag` names the
+/// option in the error.
+fn parse_idle(flag: &str, s: &std::ffi::OsStr) -> Result<Option<Duration>, String> {
+    let bad_idle = |text: &str| bad_idle(flag, text);
     let text = s.to_string_lossy();
     if text == "off" {
         return Ok(None);
@@ -77,8 +87,8 @@ fn parse_idle(s: &std::ffi::OsStr) -> Result<Option<Duration>, String> {
     Ok(Some(d))
 }
 
-fn bad_idle(text: &str) -> String {
-    format!("--unload-idle-after wants a time like 500ms, 90s or 10m, or off; got {text}")
+fn bad_idle(flag: &str, text: &str) -> String {
+    format!("{flag} wants a time like 500ms, 90s or 10m, or off; got {text}")
 }
 
 /// A whole number of tabs, at least 1.
@@ -108,6 +118,7 @@ fn parse_args() -> Result<Mode, String> {
     let mut window_size = None;
     let mut unload_idle_after = None;
     let mut max_loaded_tabs = None;
+    let mut exit_idle_after = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
         let slot = match flag.to_str() {
@@ -118,6 +129,7 @@ fn parse_args() -> Result<Mode, String> {
             Some("--window-size") => &mut window_size,
             Some("--unload-idle-after") => &mut unload_idle_after,
             Some("--max-loaded-tabs") => &mut max_loaded_tabs,
+            Some("--exit-idle-after") => &mut exit_idle_after,
             Some("--install") => {
                 install = true;
                 continue;
@@ -141,8 +153,12 @@ fn parse_args() -> Result<Mode, String> {
         cache_dir,
         window_size: window_size.map(|s| parse_size(s.as_os_str())).transpose()?,
         unload_idle_after: match unload_idle_after {
-            Some(s) => parse_idle(s.as_os_str())?,
+            Some(s) => parse_idle("--unload-idle-after", s.as_os_str())?,
             None => Some(DEFAULT_UNLOAD_IDLE_AFTER),
+        },
+        exit_idle_after: match exit_idle_after {
+            Some(s) => parse_idle("--exit-idle-after", s.as_os_str())?,
+            None => Some(DEFAULT_EXIT_IDLE_AFTER),
         },
         max_loaded_tabs: max_loaded_tabs
             .map(|s| parse_max_tabs(s.as_os_str()))
@@ -249,8 +265,23 @@ async fn run(args: Args) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let browser_pid = engine.pid();
-    let (service, owner_token) =
-        Service::with_max_loaded_tabs(engine, args.state_dir.clone(), args.max_loaded_tabs);
+    let relaunch = move || {
+        let (chrome, opts) = (chrome.clone(), opts.clone());
+        Box::pin(async move {
+            let engine = Chromium::launch(&chrome, &opts).await?;
+            eprintln!(
+                "clast-browserd: started chromium again (pid {})",
+                engine.pid()
+            );
+            Ok(engine)
+        }) as _
+    };
+    let config = Config {
+        files_dir: args.state_dir.clone(),
+        max_loaded_tabs: args.max_loaded_tabs,
+        relaunch: Some(Box::new(relaunch)),
+    };
+    let (service, owner_token) = Service::with_config(engine, config);
 
     let token_path = args.state_dir.join("owner-token");
     let _ = std::fs::remove_file(&token_path);
@@ -283,9 +314,16 @@ async fn run(args: Args) -> Result<(), String> {
             None => std::future::pending().await,
         }
     };
+    let exiting = async {
+        match args.exit_idle_after {
+            Some(idle) => service.clone().exit_idle_browser(idle).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         r = service.clone().serve(listener) => r.map_err(|e| e.to_string()),
         () = unloading => Ok(()),
+        () = exiting => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = term.recv() => Ok(()),
     }
@@ -297,7 +335,7 @@ mod tests {
 
     #[test]
     fn idle_times_take_a_unit_or_off() {
-        let parse = |s: &str| parse_idle(std::ffi::OsStr::new(s));
+        let parse = |s: &str| parse_idle("--unload-idle-after", std::ffi::OsStr::new(s));
         assert_eq!(parse("500ms"), Ok(Some(Duration::from_millis(500))));
         assert_eq!(parse("90s"), Ok(Some(Duration::from_secs(90))));
         assert_eq!(parse("10m"), Ok(Some(Duration::from_secs(600))));

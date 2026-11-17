@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
 use clast_browser_sdk::{Client, ErrorCode, Role};
@@ -290,4 +291,45 @@ async fn a_workspace_cannot_list_or_close_another_workspaces_tabs() {
         .unwrap();
     let err = owner.list_tabs().await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Forbidden), "{err}");
+}
+
+#[tokio::test]
+async fn after_an_idle_exit_old_tab_ids_stay_retired() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let config = clast_browser_service::Config {
+        files_dir: dir.path().join("files"),
+        max_loaded_tabs: None,
+        relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+    };
+    let (service, owner) = Service::with_config(FakeEngine, config);
+    tokio::spawn(service.clone().serve(listener));
+    let service_dir = Running {
+        socket,
+        owner,
+        _dir: dir,
+    };
+    let mut ws = service_dir.workspace().await;
+    let old = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+
+    assert!(!service.exit_if_idle(Duration::from_secs(60)).await);
+    assert!(service.exit_if_idle(Duration::ZERO).await);
+    assert!(!service.exit_if_idle(Duration::ZERO).await, "already gone");
+
+    let new = ws.open_tab(Some("http://fixture.test/b")).await.unwrap();
+    assert_eq!(ws.take_notice(), Some(clast_browser_sdk::Notice::Restarted));
+    assert_ne!(new, old, "the new browser's first tab has a new id");
+    let err = ws.snapshot(&old).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert_eq!(
+        ws.snapshot(&new).await.unwrap().url,
+        "http://fixture.test/b"
+    );
+
+    // A second exit retires the second browser's ids too.
+    assert!(service.exit_if_idle(Duration::ZERO).await);
+    let err = ws.snapshot(&new).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert_eq!(ws.take_notice(), Some(clast_browser_sdk::Notice::Restarted));
 }

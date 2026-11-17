@@ -1432,3 +1432,105 @@ async fn without_a_budget_usage_reports_no_cap() {
     ws.open_tab(None).await.unwrap();
     assert_eq!(ws.usage().await.unwrap(), usage(1, 0, None));
 }
+
+#[tokio::test]
+async fn a_crash_reaches_every_workspace_once_and_the_next_call_runs_in_a_new_browser() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut a, mut b) = (service.workspace().await, service.workspace().await);
+    let url = format!("{base}/counter.html");
+    let tab_a = a.open_tab(Some(&url)).await.unwrap();
+    let tab_b = b.open_tab(Some(&url)).await.unwrap();
+    let [old] = service.browsers()[..] else {
+        panic!("one browser: {:?}", service.browsers())
+    };
+
+    kill(old);
+    // Each workspace hears of the crash once; that call does not run.
+    for (ws, tab) in [(&mut a, &tab_a), (&mut b, &tab_b)] {
+        let err = ws.snapshot(tab).await.unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::BrowserCrashed), "{err}");
+    }
+    let [new] = service.browsers()[..] else {
+        panic!("one new browser: {:?}", service.browsers())
+    };
+    assert_ne!(new, old);
+
+    // The next call runs. Old tabs are gone, and new ids never alias them.
+    for (ws, tab) in [(&mut a, &tab_a), (&mut b, &tab_b)] {
+        assert!(ws.list_tabs().await.unwrap().is_empty());
+        let err = ws.snapshot(tab).await.unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+        let fresh = ws.open_tab(Some(&url)).await.unwrap();
+        assert_ne!(&fresh, tab);
+        let text = ws.snapshot(&fresh).await.unwrap().content.text;
+        assert!(text.contains(r#"heading "Count: 0""#), "{text}");
+        assert_eq!(ws.take_notice(), None);
+    }
+}
+
+#[tokio::test]
+async fn a_call_in_flight_when_the_browser_dies_is_its_crash_report() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/hang.html")))
+        .await
+        .unwrap();
+    let hang = ref_of(
+        &ws.snapshot(&tab).await.unwrap().content.text,
+        r#"button "Hang""#,
+    );
+    // The page's main thread loops 200 ms later; the next click waits on it.
+    ws.click(&tab, &hang).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let [pid] = service.browsers()[..] else {
+        panic!("one browser")
+    };
+    let killer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        kill(pid);
+    });
+    let err = ws.click(&tab, &hang).await.unwrap_err();
+    killer.await.unwrap();
+    assert_eq!(err.code(), Some(ErrorCode::BrowserCrashed), "{err}");
+    // Heard once already: the next call runs.
+    ws.open_tab(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_idle_browser_exits_and_the_next_call_starts_a_new_one() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--exit-idle-after", "1s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let url = format!("{base}/counter.html");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    assert_eq!(service.browsers().len(), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !service.browsers().is_empty() {
+        assert!(Instant::now() < deadline, "the idle browser never exited");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The next call starts a browser, runs, and says the tabs are gone.
+    assert!(ws.list_tabs().await.unwrap().is_empty());
+    assert_eq!(ws.take_notice(), Some(Notice::Restarted));
+    assert_eq!(service.browsers().len(), 1);
+    let err = ws.tab_info(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    let fresh = ws.open_tab(Some(&url)).await.unwrap();
+    assert_ne!(fresh, tab);
+    assert_eq!(ws.tab_info(&fresh).await.unwrap().url, url);
+    assert_eq!(ws.take_notice(), None);
+}
+
+fn kill(pid: u32) {
+    let status = Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

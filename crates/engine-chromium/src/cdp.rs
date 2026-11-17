@@ -27,6 +27,8 @@ pub struct Event {
 pub struct CdpError {
     pub message: String,
     pub timed_out: bool,
+    /// The browser is gone: its pipe closed before the reply.
+    pub exited: bool,
 }
 
 impl CdpError {
@@ -34,6 +36,14 @@ impl CdpError {
         Self {
             message: message.into(),
             timed_out: false,
+            exited: false,
+        }
+    }
+
+    fn exited(message: &str) -> Self {
+        Self {
+            exited: true,
+            ..Self::new(message)
         }
     }
 }
@@ -66,7 +76,9 @@ pub struct Cdp {
     timeout: Duration,
     pending: Pending,
     out: mpsc::UnboundedSender<Vec<u8>>,
-    events: broadcast::Sender<Event>,
+    /// Only the reader holds the strong sender, so the channel closes when
+    /// the browser's pipe does and every event waiter sees it.
+    events: broadcast::WeakSender<Event>,
     routes: Routes,
 }
 
@@ -105,16 +117,16 @@ impl Cdp {
         let (tx, mut rx) = oneshot::channel();
         match lock(&self.pending).as_mut() {
             Some(pending) => pending.insert(id, Waiter::Caller(tx)),
-            None => return Err(CdpError::new("browser exited")),
+            None => return Err(CdpError::exited("browser exited")),
         };
         if self.out.send(bytes).is_err() {
             if let Some(pending) = lock(&self.pending).as_mut() {
                 pending.remove(&id);
             }
-            return Err(CdpError::new("browser pipe closed"));
+            return Err(CdpError::exited("browser pipe closed"));
         }
         if let Ok(reply) = tokio::time::timeout(self.timeout, &mut rx).await {
-            return reply.unwrap_or_else(|_| Err(CdpError::new("browser pipe closed")));
+            return reply.unwrap_or_else(|_| Err(CdpError::exited("browser pipe closed")));
         }
         let mut guard = lock(&self.pending);
         match guard.as_mut().and_then(|p| p.remove(&id)) {
@@ -126,12 +138,13 @@ impl Cdp {
                 Err(CdpError {
                     message: format!("{method}: no reply within {:?}", self.timeout),
                     timed_out: true,
+                    exited: false,
                 })
             }
             // Answered just as the deadline passed: the reply is in `rx`.
             None => rx
                 .try_recv()
-                .unwrap_or_else(|_| Err(CdpError::new("browser exited"))),
+                .unwrap_or_else(|_| Err(CdpError::exited("browser exited"))),
         }
     }
 
@@ -146,8 +159,17 @@ impl Cdp {
         let _ = self.out.send(bytes);
     }
 
+    /// The browser's pipe has closed: no call can succeed any more.
+    pub fn exited(&self) -> bool {
+        lock(&self.pending).is_none()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.events.subscribe()
+        match self.events.upgrade() {
+            Some(sender) => sender.subscribe(),
+            // The browser is gone: a receiver that is closed already.
+            None => broadcast::channel(1).1,
+        }
     }
 
     /// Takes `method` events of `session` off the broadcast and hands their
@@ -264,7 +286,8 @@ impl Browser {
             })?;
 
         let reader_pending = pending.clone();
-        let reader_events = events.clone();
+        let weak_events = events.downgrade();
+        let reader_events = events;
         let reader_routes = routes.clone();
         std::thread::Builder::new()
             .name("cdp-reader".into())
@@ -284,7 +307,7 @@ impl Browser {
                 timeout: opts.call_timeout,
                 pending,
                 out,
-                events,
+                events: weak_events,
                 routes,
             }),
             _profile: profile,
@@ -378,7 +401,7 @@ fn read_loop(
     let gone = lock(&pending).take().unwrap_or_default();
     for (_, waiter) in gone {
         if let Waiter::Caller(tx) = waiter {
-            let _ = tx.send(Err(CdpError::new("browser exited")));
+            let _ = tx.send(Err(CdpError::exited("browser exited")));
         }
     }
 }
@@ -403,22 +426,54 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
-    fn detached_cdp(timeout: Duration) -> (Cdp, mpsc::UnboundedReceiver<Vec<u8>>) {
+    /// A `Cdp` with no browser behind it, and the event sender its reader
+    /// would hold.
+    fn detached_cdp(
+        timeout: Duration,
+    ) -> (
+        Cdp,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        broadcast::Sender<Event>,
+    ) {
         let (out, sent) = mpsc::unbounded_channel();
+        let events = broadcast::channel(8).0;
         let cdp = Cdp {
             next_id: AtomicU64::new(1),
             timeout,
             pending: Arc::new(Mutex::new(Some(HashMap::new()))),
             out,
-            events: broadcast::channel(8).0,
+            events: events.downgrade(),
             routes: Arc::default(),
         };
-        (cdp, sent)
+        (cdp, sent, events)
+    }
+
+    /// An event waiter learns of a closed pipe at once, not at its own
+    /// deadline (Codex finding on #637).
+    #[tokio::test]
+    async fn a_closed_pipe_ends_every_event_wait() {
+        let (cdp, _sent, events) = detached_cdp(Duration::from_secs(30));
+        let mut waiting = cdp.subscribe();
+        read_loop(
+            std::io::Cursor::new(Vec::new()),
+            cdp.pending.clone(),
+            events,
+            cdp.routes.clone(),
+        );
+        assert!(matches!(
+            waiting.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+        assert!(matches!(
+            cdp.subscribe().recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+        assert!(cdp.exited());
     }
 
     #[tokio::test]
     async fn a_reply_after_the_deadline_reaches_the_late_handler() {
-        let (cdp, _sent) = detached_cdp(Duration::from_millis(20));
+        let (cdp, _sent, events) = detached_cdp(Duration::from_millis(20));
         let (got_tx, got_rx) = std::sync::mpsc::channel();
         let err = cdp
             .call_creating(
@@ -436,7 +491,7 @@ mod tests {
         read_loop(
             std::io::Cursor::new(late),
             cdp.pending.clone(),
-            cdp.events.clone(),
+            events.clone(),
             cdp.routes.clone(),
         );
         assert_eq!(got_rx.try_recv().unwrap()["targetId"], "T1");
@@ -444,15 +499,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_plain_call_drops_a_late_reply() {
-        let (cdp, _sent) = detached_cdp(Duration::from_millis(20));
+        let (cdp, _sent, _events) = detached_cdp(Duration::from_millis(20));
         assert!(cdp.call(None, "X", json!({})).await.unwrap_err().timed_out);
         assert!(lock(&cdp.pending).as_ref().unwrap().is_empty());
     }
 
     #[test]
     fn routed_events_skip_the_broadcast_until_the_route_is_dropped() {
-        let (cdp, _sent) = detached_cdp(Duration::from_secs(1));
-        let mut all = cdp.events.subscribe();
+        let (cdp, _sent, events) = detached_cdp(Duration::from_secs(1));
+        let mut all = cdp.subscribe();
         let frame = |session: &str| {
             format!(
                 "{{\"method\":\"Page.screencastFrame\",\"sessionId\":\"{session}\",\"params\":{{\"n\":1}}}}\0"
@@ -466,7 +521,7 @@ mod tests {
             read_loop(
                 std::io::Cursor::new(input.into_bytes()),
                 cdp.pending.clone(),
-                cdp.events.clone(),
+                events.clone(),
                 cdp.routes.clone(),
             );
             // `read_loop` ends by failing pending calls; reopen for the next.

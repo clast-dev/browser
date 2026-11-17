@@ -9,8 +9,11 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Bumped on any incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Bumped on any incompatible change to the messages below. 2: the
+/// `restarted` notice, which a version 1 client cannot decode. Since 2,
+/// unknown notices and error codes decode as `Unknown`, so new ones no
+/// longer need a bump.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -46,6 +49,14 @@ pub enum Notice {
     /// state, history) is gone and refs from before are stale; console and
     /// network entries recorded before the unload are kept.
     Reloaded { tab: String, url: String },
+    /// The browser had exited after every workspace was idle, and this
+    /// call started a new one. The workspace's tabs, cookies and storage
+    /// are gone; old tab ids answer `unknown_tab` and new ones never reuse
+    /// them.
+    Restarted,
+    /// A notice this client does not know yet, from a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a token grants. An owner token only creates workspaces; it cannot
@@ -430,6 +441,11 @@ pub enum ErrorCode {
     /// whole browser, maybe another workspace's) or a tab's recording.
     /// Try again once it stops.
     Busy,
+    /// The browser crashed. Every workspace hears this once, from a call in
+    /// flight or else its next call, which does not run; its tabs are gone
+    /// and their ids answer `unknown_tab`. The call after it runs in a new
+    /// browser.
+    BrowserCrashed,
     Engine,
     /// A code this client does not know yet, from a newer service. New
     /// codes are added without a protocol version change; the message

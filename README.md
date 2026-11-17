@@ -57,6 +57,16 @@ Limits:
   `over_budget`. `Client::usage` reports loaded and unloaded tabs and the
   cap. The cap counts tabs, not bytes: an unloaded tab holds no page in the
   browser, while the memory of a loaded one depends on its page.
+- Chromium exits once no workspace has made a call for 30 minutes
+  (`--exit-idle-after 10m`, or `off`). The next call starts it again and
+  carries a `restarted` notice: each workspace keeps its token but gets a
+  fresh context, so its tabs, cookies and storage are gone. Old tab ids
+  answer `unknown_tab`; tabs in the new browser get ids like `t1@1`, which
+  never repeat an old one.
+- If Chromium crashes, each workspace hears of it once as `browser_crashed`:
+  from a call in flight at the crash, or else from its next call, which does
+  not run. The call after that runs in a new browser, with the same fresh
+  context and tab ids as after an idle exit.
 
 ## Snapshots and refs
 

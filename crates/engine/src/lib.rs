@@ -221,6 +221,10 @@ pub enum EngineError {
     /// tracer or a tab's recording. The message never names who holds it.
     #[error("busy: {0}")]
     Busy(String),
+    /// The browser process ended while this call needed it. Every tab of
+    /// the context is gone.
+    #[error("the browser crashed: {0}")]
+    Crashed(String),
     #[error("engine: {0}")]
     Engine(String),
 }
@@ -257,6 +261,12 @@ pub trait Engine: Send + Sync + 'static {
     /// A new isolated context in the running browser. Never starts another
     /// browser.
     fn create_context(&self) -> impl Future<Output = Result<Self::Context>> + Send;
+
+    /// The browser process has ended (crashed or killed); this engine and
+    /// its contexts can do nothing more. The service then starts another.
+    fn exited(&self) -> bool {
+        false
+    }
 }
 
 pub trait Context: Send + Sync + 'static {

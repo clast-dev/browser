@@ -2,10 +2,18 @@
 //! client on a local socket. Each workspace token reaches one workspace, which
 //! is one engine context with its own state and lock; the owner token only
 //! creates workspaces. No engine protocol is ever exposed.
+//!
+//! The browser can end and come back: when it crashes, or exits after every
+//! workspace was idle ([`Service::exit_idle_browser`]), the next call starts
+//! another through [`Config::relaunch`] and gives each workspace a new
+//! context there. Tab ids of a workspace's earlier browsers stay retired.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{BodyContent, Capability, Context, Engine, EngineError, TabId};
@@ -78,8 +86,28 @@ impl Kind {
     }
 }
 
+/// Starts a new browser after the last one ended.
+pub type Relaunch<E> = Box<
+    dyn Fn() -> Pin<Box<dyn Future<Output = clast_browser_engine::Result<E>> + Send>> + Send + Sync,
+>;
+
+pub struct Config<E> {
+    /// Where raw traces and recordings go, each kind in its own directory.
+    pub files_dir: PathBuf,
+    /// Cap on loaded tabs for each workspace ([`Context::set_max_loaded_tabs`]).
+    pub max_loaded_tabs: Option<usize>,
+    /// Starts a new browser when the running one has ended. Without it, a
+    /// service whose browser crashed answers every call with an error.
+    pub relaunch: Option<Relaunch<E>>,
+}
+
 pub struct Service<E: Engine> {
-    engine: E,
+    browser: tokio::sync::Mutex<Slot<E>>,
+    relaunch: Option<Relaunch<E>>,
+    capabilities: &'static [Capability],
+    /// Generations of browsers that crashed, rather than exiting while idle.
+    crashed: std::sync::Mutex<HashSet<u64>>,
+    activity: std::sync::Mutex<Activity>,
     /// SHA-256 of each token → what it grants. Plain tokens are never stored.
     grants: RwLock<HashMap<[u8; 32], Grant<E::Context>>>,
     /// Marks page text in this process's replies; pages cannot predict it.
@@ -107,40 +135,224 @@ impl<W> Clone for Grant<W> {
     }
 }
 
+/// The running browser, if any, and the generation of the last one started.
+struct Slot<E> {
+    running: Option<Arc<Running<E>>>,
+    generation: u64,
+}
+
+struct Running<E> {
+    engine: E,
+    generation: u64,
+}
+
+/// Workspace calls in flight, and when the last one ended.
+struct Activity {
+    in_flight: usize,
+    last: Instant,
+}
+
+/// Counts one call as in flight for as long as it lives.
+struct Active<'a>(&'a std::sync::Mutex<Activity>);
+
+impl<'a> Active<'a> {
+    fn enter(activity: &'a std::sync::Mutex<Activity>) -> Self {
+        lock(activity).in_flight += 1;
+        Self(activity)
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        let mut a = lock(self.0);
+        a.in_flight -= 1;
+        a.last = Instant::now();
+    }
+}
+
 struct WorkspaceEntry<C> {
     id: String,
-    context: C,
+    binding: tokio::sync::Mutex<Binding<C>>,
+}
+
+/// A workspace's context in the running browser.
+struct Binding<C> {
+    /// The context and the generation of the browser it lives in; `None`
+    /// once a crash was reported and no call has made a new one yet.
+    context: Option<(u64, Arc<C>)>,
+    /// How many browsers ago this workspace started; part of every tab id
+    /// it is given after the first (`t1@2`), so ids never alias across
+    /// browsers.
+    epoch: u32,
+    /// The browser exited while idle and the workspace has not been told:
+    /// set until a call made its new context and carried the notice.
+    restart_owed: bool,
 }
 
 impl<E: Engine> Service<E> {
     /// A service around a running engine that writes raw traces and
-    /// recordings below `files_dir`. Returns it with the owner token.
+    /// recordings below `files_dir` and cannot start another browser. Returns it with the
+    /// owner token.
     pub fn new(engine: E, files_dir: PathBuf) -> (Arc<Self>, String) {
-        Self::with_max_loaded_tabs(engine, files_dir, None)
+        let config = Config {
+            files_dir,
+            max_loaded_tabs: None,
+            relaunch: None,
+        };
+        Self::with_config(engine, config)
     }
 
-    /// Like [`Service::new`], with every workspace capped at `max` loaded
-    /// tabs ([`Context::set_max_loaded_tabs`]).
-    pub fn with_max_loaded_tabs(
-        engine: E,
-        files_dir: PathBuf,
-        max: Option<usize>,
-    ) -> (Arc<Self>, String) {
+    /// A service around a running engine. Returns it with the owner token.
+    pub fn with_config(engine: E, config: Config<E>) -> (Arc<Self>, String) {
         let owner = random_hex();
         let service = Self {
-            engine,
+            capabilities: engine.capabilities(),
+            browser: tokio::sync::Mutex::new(Slot {
+                running: Some(Arc::new(Running {
+                    engine,
+                    generation: 1,
+                })),
+                generation: 1,
+            }),
+            relaunch: config.relaunch,
+            crashed: std::sync::Mutex::default(),
+            activity: std::sync::Mutex::new(Activity {
+                in_flight: 0,
+                last: Instant::now(),
+            }),
             grants: RwLock::new(HashMap::from([(digest(&owner), Grant::Owner)])),
             nonce: random_hex()[..16].to_owned(),
             next_workspace: 1.into(),
             handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
-            files_dir,
-            max_loaded_tabs: max,
+            files_dir: config.files_dir,
+            max_loaded_tabs: config.max_loaded_tabs,
         };
         (Arc::new(service), owner)
     }
 
-    pub fn engine(&self) -> &E {
-        &self.engine
+    /// The running browser, started again if the last one ended. A crashed
+    /// browser is noticed here, by the first call after it.
+    async fn browser(&self) -> Result<Arc<Running<E>>, ErrorBody> {
+        let mut slot = self.browser.lock().await;
+        if let Some(r) = slot.running.take_if(|r| r.engine.exited()) {
+            lock(&self.crashed).insert(r.generation);
+        }
+        if let Some(r) = &slot.running {
+            return Ok(r.clone());
+        }
+        let Some(relaunch) = &self.relaunch else {
+            return Err(ErrorBody {
+                code: ErrorCode::Engine,
+                message: "the browser exited and this service cannot start another".into(),
+            });
+        };
+        let engine = relaunch().await.map_err(error)?;
+        slot.generation += 1;
+        let running = Arc::new(Running {
+            engine,
+            generation: slot.generation,
+        });
+        slot.running = Some(running.clone());
+        Ok(running)
+    }
+
+    /// The running browser's generation, without starting one.
+    async fn current_generation(&self) -> Option<u64> {
+        let slot = self.browser.lock().await;
+        slot.running
+            .as_ref()
+            .filter(|r| !r.engine.exited())
+            .map(|r| r.generation)
+    }
+
+    /// Stops the browser after no workspace call has run for `idle`. The
+    /// next call starts a new one ([`Notice::Restarted`]). Checks every
+    /// quarter of `idle`, at least every minute; runs until dropped.
+    pub async fn exit_idle_browser(self: Arc<Self>, idle: Duration) {
+        let mut tick = tokio::time::interval(check_period(idle));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.exit_if_idle(idle).await;
+        }
+    }
+
+    /// One pass of [`Service::exit_idle_browser`]: whether it stopped the
+    /// browser.
+    pub async fn exit_if_idle(&self, idle: Duration) -> bool {
+        let mut slot = self.browser.lock().await;
+        let idle_for = {
+            let a = lock(&self.activity);
+            (a.in_flight == 0).then(|| a.last.elapsed())
+        };
+        if slot.running.is_none() || idle_for.is_none_or(|t| t < idle) {
+            return false;
+        }
+        // A call starting now waits for this lock, then starts a new browser.
+        if let Some(r) = slot.running.take()
+            && r.engine.exited()
+        {
+            lock(&self.crashed).insert(r.generation);
+        }
+        true
+    }
+
+    fn crashed(&self, generation: u64) -> bool {
+        lock(&self.crashed).contains(&generation)
+    }
+
+    /// The workspace's context in `browser`, made there if its old one was
+    /// in a browser that ended. A crash the workspace has not heard of yet
+    /// is its answer instead.
+    async fn context(
+        &self,
+        ws: &WorkspaceEntry<E::Context>,
+        browser: &Running<E>,
+    ) -> Result<(Arc<E::Context>, u32, Option<Notice>), ErrorBody> {
+        let mut b = ws.binding.lock().await;
+        if let Some((generation, context)) = &b.context
+            && *generation == browser.generation
+        {
+            return Ok((context.clone(), b.epoch, None));
+        }
+        match b.context.take() {
+            Some((old, _)) if self.crashed(old) => {
+                b.epoch += 1;
+                return Err(crashed_error());
+            }
+            Some(_) => {
+                b.epoch += 1;
+                b.restart_owed = true;
+            }
+            // The crash was reported already, or making a context failed.
+            None => {}
+        }
+        // Owed until a context exists: a failure here keeps the notice for
+        // the next call.
+        let context = Arc::new(self.new_context(&browser.engine).await?);
+        b.context = Some((browser.generation, context.clone()));
+        let notice = std::mem::take(&mut b.restart_owed).then_some(Notice::Restarted);
+        Ok((context, b.epoch, notice))
+    }
+
+    async fn new_context(&self, engine: &E) -> Result<E::Context, ErrorBody> {
+        let context = engine.create_context().await.map_err(error)?;
+        if self.max_loaded_tabs.is_some() {
+            context
+                .set_max_loaded_tabs(self.max_loaded_tabs)
+                .map_err(error)?;
+        }
+        Ok(context)
+    }
+
+    /// After a call failed because the browser crashed: the workspace has
+    /// heard of it, so its next call runs in a new browser.
+    async fn crash_reported(&self, ws: &WorkspaceEntry<E::Context>, generation: u64) {
+        let mut b = ws.binding.lock().await;
+        if b.context.as_ref().is_some_and(|(g, _)| *g == generation) {
+            b.context = None;
+            b.epoch += 1;
+        }
     }
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) -> std::io::Result<()> {
@@ -242,19 +454,41 @@ impl<E: Engine> Service<E> {
             (Grant::Workspace(w), op) => (w, op),
         };
         if let Some(needed) = capability(&op)
-            && !self.engine.capabilities().contains(&needed)
+            && !self.capabilities.contains(&needed)
         {
             return (Err(error(EngineError::Unsupported(needed))), None);
         }
-        let page = needs_page(&op).map(str::to_owned);
+        let _active = Active::enter(&self.activity);
+        let browser = match self.browser().await {
+            Ok(b) => b,
+            Err(e) => return (Err(e), None),
+        };
+        let (context, epoch, restarted) = match self.context(ws, &browser).await {
+            Ok(c) => c,
+            Err(e) => return (Err(e), None),
+        };
+        let mut op = op;
+        if let Some(tab) = tab_of(&mut op) {
+            match engine_tab(tab, epoch) {
+                Some(id) => *tab = id,
+                None => return (Err(retired_tab(tab)), restarted),
+            }
+        }
+        let page = needs_page(&op).map(|t| client_tab(t.to_owned(), epoch));
         // The operation itself reloads an unloaded tab; tell the client
         // that its page state is gone.
         let (result, reload) =
-            clast_browser_engine::reporting_reload(self.execute(&ws.id, &ws.context, op)).await;
-        let notice = page
+            clast_browser_engine::reporting_reload(self.execute(&ws.id, &context, op)).await;
+        if let Err(e) = &result
+            && e.code == ErrorCode::BrowserCrashed
+        {
+            self.crash_reported(ws, browser.generation).await;
+        }
+        let result = result.map(|reply| client_tabs(reply, epoch));
+        let reloaded = page
             .zip(reload)
             .map(|(tab, url)| Notice::Reloaded { tab, url });
-        (result, notice)
+        (result, restarted.or(reloaded))
     }
 
     async fn execute(&self, workspace: &str, ws: &E::Context, op: Op) -> Result<Reply, ErrorBody> {
@@ -467,12 +701,8 @@ impl<E: Engine> Service<E> {
     /// Unloads, in every workspace, the tabs no call has used for `idle`.
     /// Checks every quarter of `idle`, at least every minute; runs until
     /// dropped.
-    pub async fn unload_idle_tabs(self: Arc<Self>, idle: std::time::Duration) {
-        let period = (idle / 4).clamp(
-            std::time::Duration::from_millis(10),
-            std::time::Duration::from_secs(60),
-        );
-        let mut tick = tokio::time::interval(period);
+    pub async fn unload_idle_tabs(self: Arc<Self>, idle: Duration) {
+        let mut tick = tokio::time::interval(check_period(idle));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
@@ -481,8 +711,11 @@ impl<E: Engine> Service<E> {
     }
 
     /// One pass of [`Service::unload_idle_tabs`]. A workspace whose engine
-    /// call fails keeps its tabs until the next pass.
-    pub async fn unload_idle_once(&self, idle: std::time::Duration) {
+    /// call fails keeps its tabs until the next pass. Never starts a browser.
+    pub async fn unload_idle_once(&self, idle: Duration) {
+        let Some(generation) = self.current_generation().await else {
+            return;
+        };
         let workspaces: Vec<_> = self
             .grants
             .read()
@@ -494,7 +727,11 @@ impl<E: Engine> Service<E> {
             })
             .collect();
         for w in workspaces {
-            let _ = w.context.unload_idle(idle).await;
+            let context = match &w.binding.lock().await.context {
+                Some((g, c)) if *g == generation => c.clone(),
+                _ => continue,
+            };
+            let _ = context.unload_idle(idle).await;
         }
     }
 
@@ -507,12 +744,9 @@ impl<E: Engine> Service<E> {
     }
 
     async fn create_workspace(&self) -> Result<Reply, ErrorBody> {
-        let context = self.engine.create_context().await.map_err(error)?;
-        if self.max_loaded_tabs.is_some() {
-            context
-                .set_max_loaded_tabs(self.max_loaded_tabs)
-                .map_err(error)?;
-        }
+        let _active = Active::enter(&self.activity);
+        let browser = self.browser().await?;
+        let context = self.new_context(&browser.engine).await?;
         let n = self
             .next_workspace
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -522,7 +756,11 @@ impl<E: Engine> Service<E> {
             digest(&token),
             Grant::Workspace(Arc::new(WorkspaceEntry {
                 id: id.clone(),
-                context,
+                binding: tokio::sync::Mutex::new(Binding {
+                    context: Some((browser.generation, Arc::new(context))),
+                    epoch: 0,
+                    restart_owed: false,
+                }),
             })),
         );
         Ok(Reply::Workspace {
@@ -591,11 +829,93 @@ fn error(e: EngineError) -> ErrorBody {
         EngineError::OverBudget(_) => ErrorCode::OverBudget,
         EngineError::Unsupported(_) => ErrorCode::Unsupported,
         EngineError::Busy(_) => ErrorCode::Busy,
+        EngineError::Crashed(_) => ErrorCode::BrowserCrashed,
         EngineError::Engine(_) => ErrorCode::Engine,
     };
     ErrorBody {
         code,
         message: e.to_string(),
+    }
+}
+
+fn crashed_error() -> ErrorBody {
+    ErrorBody {
+        code: ErrorCode::BrowserCrashed,
+        message: "the browser crashed and this workspace's tabs are gone; \
+                  the next call runs in a new browser"
+            .into(),
+    }
+}
+
+fn retired_tab(tab: &str) -> ErrorBody {
+    ErrorBody {
+        code: ErrorCode::UnknownTab,
+        message: format!("tab {tab} was in a browser that has since exited; open a new tab"),
+    }
+}
+
+/// How often to look for idle tabs or an idle browser.
+fn check_period(idle: Duration) -> Duration {
+    (idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(60))
+}
+
+/// The tab id a client sees: the engine's in a workspace's first browser,
+/// with `@epoch` after that. Engine tab ids never contain `@`.
+fn client_tab(id: String, epoch: u32) -> String {
+    if epoch == 0 {
+        id
+    } else {
+        format!("{id}@{epoch}")
+    }
+}
+
+/// The engine's id for a client's tab id, or `None` when the tab belongs
+/// to an earlier browser of the workspace.
+fn engine_tab(tab: &str, epoch: u32) -> Option<String> {
+    let (id, from) = match tab.rsplit_once('@') {
+        Some((id, n)) => (id, n.parse().ok()?),
+        None => (tab, 0),
+    };
+    (from == epoch).then(|| id.to_owned())
+}
+
+/// Tab ids in a reply, as the client sees them.
+fn client_tabs(reply: Reply, epoch: u32) -> Reply {
+    match reply {
+        Reply::Tab { tab } => Reply::Tab {
+            tab: client_tab(tab, epoch),
+        },
+        Reply::Tabs { tabs } => Reply::Tabs {
+            tabs: tabs
+                .into_iter()
+                .map(|t| TabEntry {
+                    tab: client_tab(t.tab, epoch),
+                    ..t
+                })
+                .collect(),
+        },
+        other => other,
+    }
+}
+
+/// The tab an operation names.
+fn tab_of(op: &mut Op) -> Option<&mut String> {
+    match op {
+        Op::TabInfo { tab }
+        | Op::CloseTab { tab }
+        | Op::Navigate { tab, .. }
+        | Op::Snapshot { tab }
+        | Op::Click { tab, .. }
+        | Op::Type { tab, .. }
+        | Op::Screenshot { tab, .. }
+        | Op::Console { tab, .. }
+        | Op::Network { tab, .. }
+        | Op::ResponseBody { tab, .. }
+        | Op::ChromiumTraceStart { tab }
+        | Op::ChromiumTraceStop { tab }
+        | Op::ChromiumRecordStart { tab }
+        | Op::ChromiumRecordStop { tab } => Some(tab),
+        Op::CreateWorkspace | Op::OpenTab { .. } | Op::ListTabs | Op::Usage => None,
     }
 }
 
@@ -717,6 +1037,10 @@ fn origin(url: &str) -> String {
     }
 }
 
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn random_hex() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("system randomness");
@@ -729,7 +1053,7 @@ fn digest(token: &str) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, origin, prune};
+    use super::{Kind, client_tab, engine_tab, origin, prune};
 
     #[test]
     fn pruning_keeps_each_workspaces_newest_traces_only() {
@@ -758,6 +1082,17 @@ mod tests {
         assert_eq!(left[0], "trace-w1-00.partial");
         assert_eq!(left[1], "trace-w1-04.json", "the oldest four are gone");
         assert!(left.contains(&"trace-w10-00.json".to_owned()));
+    }
+
+    #[test]
+    fn tab_ids_name_the_browser_they_belong_to() {
+        assert_eq!(client_tab("t1".into(), 0), "t1");
+        assert_eq!(client_tab("t1".into(), 2), "t1@2");
+        assert_eq!(engine_tab("t1", 0).as_deref(), Some("t1"));
+        assert_eq!(engine_tab("t1@2", 2).as_deref(), Some("t1"));
+        for (old, epoch) in [("t1", 1), ("t1@1", 2), ("t1@2", 0), ("t1@x", 0)] {
+            assert_eq!(engine_tab(old, epoch), None, "{old} in epoch {epoch}");
+        }
     }
 
     #[test]
