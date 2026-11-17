@@ -81,6 +81,7 @@ pub fn process(trace: &str) -> Result<(String, TraceSummary), String> {
     let raw = event_list(trace)?;
     let mut events = raw.into_iter().map(parse).collect::<Result<Vec<_>, _>>()?;
     events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    close_slices(&mut events);
 
     let tab = TabProcesses::find(&events)?;
     let kept: Vec<&Event> = events.iter().filter(|e| tab.keeps(e)).collect();
@@ -100,6 +101,38 @@ pub fn process(trace: &str) -> Result<(String, TraceSummary), String> {
         ..main_thread(&kept, tab.start)
     };
     Ok((out, summary))
+}
+
+/// Turns begin/end pairs (`B`, `E`) into complete slices (`X`), so the
+/// summary reads one kind. Chromium writes a slice still open when the trace
+/// stops as a `B` with no `E`, such as the task of a click that the trace
+/// stopped right after; such a slice ends at the last event on its thread,
+/// which it contains because a thread runs one task at a time. `events` are
+/// sorted by time.
+fn close_slices(events: &mut [Event]) {
+    let mut open: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut last: HashMap<(i64, i64), f64> = HashMap::new();
+    for i in 0..events.len() {
+        let thread = (events[i].pid, events[i].tid);
+        let end = last.entry(thread).or_insert(f64::MIN);
+        *end = end.max(events[i].end());
+        match events[i].ph.as_str() {
+            "B" => open.entry(thread).or_default().push(i),
+            "E" => {
+                if let Some(b) = open.get_mut(&thread).and_then(Vec::pop) {
+                    events[b].dur = events[i].ts - events[b].ts;
+                    events[b].ph = "X".into();
+                }
+            }
+            _ => {}
+        }
+    }
+    for (thread, unclosed) in open {
+        for b in unclosed {
+            events[b].dur = last[&thread] - events[b].ts;
+            events[b].ph = "X".into();
+        }
+    }
 }
 
 /// The events of a trace written as `{"traceEvents": [...]}` or as a bare
@@ -491,6 +524,47 @@ mod tests {
         ];
         events.extend(slices);
         Value::Array(events).to_string()
+    }
+
+    /// A task as Chromium writes it in two halves.
+    fn half(ph: &str, ts: f64) -> Value {
+        json!({ "ph": ph, "cat": "toplevel", "pid": TAB, "tid": 1, "name": "RunTask", "ts": ts })
+    }
+
+    #[test]
+    fn begin_and_end_events_make_a_task() {
+        let (_, s) = process(&tab_trace(vec![
+            half("B", 0.0),
+            x(TAB, "EventDispatch", 1000.0, 50000.0, json!({})),
+            half("E", 80000.0),
+        ]))
+        .unwrap();
+        assert_eq!(s.long_tasks.len(), 1, "{:?}", s.long_tasks);
+        assert_eq!(s.long_tasks[0].duration_ms, 80.0);
+    }
+
+    // Seen on real Chromium: the trace stopped right after a click, while the
+    // click's task was still running, and the task's long call was missing.
+    #[test]
+    fn a_task_still_open_when_the_trace_stops_counts_to_its_last_event() {
+        let (_, s) = process(&tab_trace(vec![
+            x(TAB, "RunTask", 0.0, 1000.0, json!({})),
+            half("B", 5000.0),
+            x(TAB, "EventDispatch", 10000.0, 200000.0, json!({})),
+            x(
+                TAB,
+                "FunctionCall",
+                10100.0,
+                199000.0,
+                json!({ "data": { "functionName": "spin" } }),
+            ),
+            x(TAB, "PrePaint", 210000.0, 500.0, json!({})),
+        ]))
+        .unwrap();
+        assert_eq!(s.long_tasks.len(), 1, "{:?}", s.long_tasks);
+        let t = &s.long_tasks[0];
+        assert_eq!(t.function.as_deref(), Some("spin"));
+        assert_eq!(t.duration_ms, 205.5);
     }
 
     #[test]

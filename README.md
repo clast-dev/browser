@@ -93,8 +93,14 @@ cargo install --path crates/mcp && cargo install --path crates/cli
 
 Each MCP server process gets its own workspace, so two agents share the one
 browser without seeing each other's tabs. Its tools are `open`, `navigate`,
-`snapshot`, `click`, `type`, `screenshot`, `tabs` and `close`; refs are per
-tab, so pass the tab whose snapshot printed the ref.
+`snapshot`, `click`, `type`, `screenshot` (viewport, full page or one element),
+`tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
+ref. The evidence tools are `console`, `network` and `response_body`, plus
+`chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start` and
+`chromium_record_stop` for the `chromium.*` operations below. MCP clients such
+as Claude Code accept only letters, digits, `_` and `-` in tool names, hence
+the underscore. Console text, response bodies and traced function names arrive
+between untrusted-page-content markers.
 
 - Claude Code: `claude mcp add browser -- clast-browser-mcp`
 - Codex: `codex mcp add browser -- clast-browser-mcp`

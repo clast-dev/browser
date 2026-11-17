@@ -14,7 +14,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use clast_browser_sdk::{Client, Endpoint, Error, Notice, Tab, describe_notice};
+use clast_browser_sdk::{
+    Area, Client, ConsoleLog, Endpoint, Error, Level, NetworkFilter, NetworkLog, Notice,
+    ResponseBody, Tab, TraceSummary, describe_notice,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -239,7 +242,7 @@ fn parse(line: &str) -> Incoming {
 /// An unknown tool is a protocol error; bad arguments are a tool error.
 fn parse_call(id: Value, params: &Value) -> Incoming {
     let name = params.get("name").and_then(Value::as_str);
-    let Some((name, (required, optional))) = name.and_then(|n| Some((n, signature(n)?))) else {
+    let Some((name, spec)) = name.and_then(|n| Some((n, signature(n)?))) else {
         let what = name.map_or("tools/call needs a name".into(), |n| format!("no tool {n}"));
         return Incoming::Reply(rpc_error(id, -32602, &what));
     };
@@ -248,7 +251,7 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
         Some(a @ Value::Object(_)) => a.clone(),
         Some(_) => return Incoming::Reply(rpc_error(id, -32602, "arguments must be an object")),
     };
-    if let Err(why) = check_args(&args, required, optional) {
+    if let Err(why) = check_args(&args, spec) {
         let result =
             json!({ "content": [text_item(format!("bad_request: {why}"))], "isError": true });
         return Incoming::Reply(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
@@ -256,32 +259,88 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
     Incoming::Call(id, name.to_owned(), args)
 }
 
-/// (required, optional) string arguments of each tool.
-fn signature(tool: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+/// The JSON type an argument must have.
+#[derive(Clone, Copy)]
+enum Kind {
+    Str,
+    Bool,
+    /// A whole number from 0 up.
+    Count,
+    /// One of these strings.
+    OneOf(&'static [&'static str]),
+}
+
+/// One argument: name, type, and whether it is required.
+type Arg = (&'static str, Kind, bool);
+
+const TAB: Arg = ("tab", Kind::Str, true);
+const LEVELS: &[&str] = &["debug", "info", "warning", "error"];
+
+/// The arguments of each tool.
+fn signature(tool: &str) -> Option<&'static [Arg]> {
     Some(match tool {
-        "open" => (&[], &["url"]),
-        "navigate" => (&["tab", "url"], &[]),
-        "snapshot" | "screenshot" | "close" => (&["tab"], &[]),
-        "click" => (&["tab", "ref"], &[]),
-        "type" => (&["tab", "ref", "text"], &[]),
-        "tabs" => (&[], &[]),
+        "open" => &[("url", Kind::Str, false)],
+        "navigate" => &[TAB, ("url", Kind::Str, true)],
+        "snapshot"
+        | "close"
+        | "chromium_trace_start"
+        | "chromium_trace_stop"
+        | "chromium_record_start"
+        | "chromium_record_stop" => &[TAB],
+        "click" => &[TAB, ("ref", Kind::Str, true)],
+        "type" => &[TAB, ("ref", Kind::Str, true), ("text", Kind::Str, true)],
+        "screenshot" => &[
+            TAB,
+            ("ref", Kind::Str, false),
+            ("full_page", Kind::Bool, false),
+        ],
+        "console" => &[TAB, ("min_level", Kind::OneOf(LEVELS), false)],
+        "network" => &[
+            TAB,
+            ("url_contains", Kind::Str, false),
+            ("failed_only", Kind::Bool, false),
+        ],
+        "response_body" => &[
+            TAB,
+            ("request", Kind::Str, true),
+            ("max_bytes", Kind::Count, false),
+        ],
+        "tabs" => &[],
         _ => return None,
     })
 }
 
-/// Every argument is known and a string, and every required one is present,
-/// so `{"url": 123}` is refused instead of treated as no URL.
-fn check_args(args: &Value, required: &[&str], optional: &[&str]) -> Result<(), String> {
+/// Every argument is known and of its type, and every required one is
+/// present, so `{"url": 123}` is refused instead of treated as no URL.
+fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
     for (key, value) in args.as_object().into_iter().flatten() {
-        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
+        let Some((_, kind, _)) = spec.iter().find(|(name, ..)| name == key) else {
             return Err(format!("unknown argument {key}"));
-        }
-        if !value.is_string() {
-            return Err(format!("argument {key} must be a string"));
+        };
+        let fits = match kind {
+            Kind::Str => value.is_string(),
+            Kind::Bool => value.is_boolean(),
+            Kind::Count => value.is_u64(),
+            Kind::OneOf(allowed) => value.as_str().is_some_and(|v| allowed.contains(&v)),
+        };
+        if !fits {
+            let wanted = match kind {
+                Kind::Str => "a string".to_owned(),
+                Kind::Bool => "true or false".to_owned(),
+                Kind::Count => "a whole number from 0".to_owned(),
+                Kind::OneOf(allowed) => format!("one of {}", allowed.join(", ")),
+            };
+            return Err(format!("argument {key} must be {wanted}"));
         }
     }
-    match required.iter().find(|k| args.get(**k).is_none()) {
-        Some(missing) => Err(format!("missing string argument {missing}")),
+    if args.get("ref").is_some() && args.get("full_page") == Some(&Value::Bool(true)) {
+        return Err("ref and full_page exclude each other".into());
+    }
+    match spec
+        .iter()
+        .find(|(name, _, required)| *required && args.get(*name).is_none())
+    {
+        Some((missing, ..)) => Err(format!("missing argument {missing}")),
         None => Ok(()),
     }
 }
@@ -411,7 +470,12 @@ impl Session {
                 ))]
             }
             "screenshot" => {
-                let png = c.screenshot(&tab).await;
+                let area = match args.get("ref").and_then(Value::as_str) {
+                    Some(r) => Area::Element(r.to_owned()),
+                    None if args.get("full_page") == Some(&Value::Bool(true)) => Area::FullPage,
+                    None => Area::Viewport,
+                };
+                let png = c.screenshot_of(&tab, area).await;
                 *notice = c.take_notice();
                 let png = png?;
                 vec![json!({
@@ -441,6 +505,62 @@ impl Session {
                 *notice = c.take_notice();
                 done?;
                 vec![text_item(format!("closed tab {}", tab.0))]
+            }
+            "console" => {
+                let min_level = args
+                    .get("min_level")
+                    .and_then(|l| serde_json::from_value::<Level>(l.clone()).ok());
+                let log = c.console(&tab, min_level).await;
+                *notice = c.take_notice();
+                vec![text_item(console_text(&log?))]
+            }
+            "network" => {
+                let filter = NetworkFilter {
+                    url_contains: args.get("url_contains").and_then(Value::as_str),
+                    failed_only: args.get("failed_only") == Some(&Value::Bool(true)),
+                };
+                let log = c.network(&tab, filter).await;
+                *notice = c.take_notice();
+                vec![text_item(network_text(&log?))]
+            }
+            "response_body" => {
+                let max = args.get("max_bytes").and_then(Value::as_u64);
+                let body = c.response_body(&tab, arg("request"), max).await;
+                *notice = c.take_notice();
+                vec![text_item(body_text(&body?))]
+            }
+            "chromium_trace_start" | "chromium_record_start" => {
+                let done = if name == "chromium_trace_start" {
+                    c.chromium_trace_start(&tab).await
+                } else {
+                    c.chromium_record_start(&tab).await
+                };
+                *notice = c.take_notice();
+                done?;
+                let stop = name.replace("_start", "_stop");
+                vec![text_item(format!(
+                    "started on tab {}; act on the page, then call {stop}",
+                    tab.0
+                ))]
+            }
+            "chromium_trace_stop" => {
+                let summary = c.chromium_trace_stop(&tab).await;
+                *notice = c.take_notice();
+                vec![text_item(trace_text(&summary?))]
+            }
+            "chromium_record_stop" => {
+                let rec = c.chromium_record_stop(&tab).await;
+                *notice = c.take_notice();
+                let rec = rec?;
+                let cut = if rec.truncated {
+                    "\nthe video reached its size limit and ends early"
+                } else {
+                    ""
+                };
+                vec![text_item(format!(
+                    "recorded {} ms, {} frames\nfile: {}{cut}",
+                    rec.duration_ms, rec.frames, rec.file
+                ))]
             }
             other => unreachable!("parse_call admits only known tools, not {other}"),
         };
@@ -482,6 +602,134 @@ fn describe(e: &Error) -> String {
         Error::Service(b) | Error::Rejected(b) => format!("{code}: {}", b.message),
         other => format!("{code}: {other}"),
     }
+}
+
+/// Said when the service's event buffer overflowed, so the agent does not
+/// read a gap as silence.
+const MISSED: &str = "some events were missed; this list is incomplete";
+
+/// One message per entry: level, the script's URL when known, then the
+/// page's text between untrusted markers.
+fn console_text(log: &ConsoleLog) -> String {
+    let mut lines: Vec<String> = log
+        .messages
+        .iter()
+        .map(|m| {
+            let level = serde_json::to_value(m.level).unwrap_or_default();
+            let level = level.as_str().unwrap_or("?");
+            let from = m
+                .url
+                .as_ref()
+                .map(|u| format!(" from {u}"))
+                .unwrap_or_default();
+            format!("{level}{from}\n{}", m.text.marked())
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push("no console messages".into());
+    }
+    if log.missed_events {
+        lines.push(MISSED.into());
+    }
+    lines.join("\n")
+}
+
+/// One line per request: id, method, outcome, type and URL. The id is what
+/// response_body takes.
+fn network_text(log: &NetworkLog) -> String {
+    let mut lines: Vec<String> = log
+        .requests
+        .iter()
+        .map(|r| {
+            let outcome = match (r.status, &r.failure) {
+                (_, Some(failure)) => format!("failed ({failure})"),
+                (Some(status), None) => status.to_string(),
+                (None, None) => "pending".into(),
+            };
+            let mime = r
+                .mime_type
+                .as_ref()
+                .map(|m| format!(" {m}"))
+                .unwrap_or_default();
+            format!(
+                "{} {} {outcome} {}{mime} {}",
+                r.id, r.method, r.resource_type, r.url
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push("no requests".into());
+    }
+    if log.missed_events {
+        lines.push(MISSED.into());
+    }
+    lines.join("\n")
+}
+
+fn body_text(body: &ResponseBody) -> String {
+    let content = match (&body.text, &body.base64) {
+        (Some(text), _) => text.marked(),
+        (None, Some(b64)) => format!("binary body, base64:\n{b64}"),
+        (None, None) => "empty body".into(),
+    };
+    if body.truncated {
+        format!("{content}\ntruncated: the body is longer than max_bytes")
+    } else {
+        content
+    }
+}
+
+/// Load timings, long tasks and contributors, one per line; function names
+/// are page text, so they stay between untrusted markers.
+fn trace_text(t: &TraceSummary) -> String {
+    let ms = |v: f64| format!("{v:.0} ms");
+    let mut out = vec![format!("trace of {}", ms(t.duration_ms))];
+    let load = [
+        ("DOMContentLoaded", t.load.dom_content_loaded_ms),
+        ("load", t.load.load_ms),
+        ("first contentful paint", t.load.first_contentful_paint_ms),
+        (
+            "largest contentful paint",
+            t.load.largest_contentful_paint_ms,
+        ),
+    ];
+    for (what, at) in load {
+        if let Some(at) = at {
+            out.push(format!("{what} at {}", ms(at)));
+        }
+    }
+    if t.long_tasks.is_empty() {
+        out.push("no long tasks".into());
+    }
+    for task in &t.long_tasks {
+        let url = task
+            .url
+            .as_ref()
+            .map(|u| format!(" in {u}"))
+            .unwrap_or_default();
+        out.push(format!(
+            "long task {} at {}: {}{url}",
+            ms(task.duration_ms),
+            ms(task.start_ms),
+            task.activity
+        ));
+        if let Some(function) = &task.function {
+            out.push(format!("function:\n{}", function.marked()));
+        }
+    }
+    if !t.contributors.is_empty() {
+        out.push("main-thread time, largest first:".into());
+    }
+    for c in &t.contributors {
+        let url = c
+            .url
+            .as_ref()
+            .map(|u| format!(" in {u}"))
+            .unwrap_or_default();
+        out.push(format!("{}{url}: {}", c.activity, ms(c.total_ms)));
+    }
+    out.push(format!("raw trace: {}", t.file));
+    out.join("\n")
 }
 
 fn text_item(text: String) -> Value {
@@ -539,8 +787,12 @@ fn tools() -> Value {
         },
         {
             "name": "screenshot",
-            "description": "PNG of the tab's viewport.",
-            "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
+            "description": "PNG of the tab's viewport, or of the full page, or of one element by ref. Full-page and element shots are cut at 16384 CSS px per side.",
+            "inputSchema": schema(json!({
+                "tab": tab,
+                "ref": { "type": "string", "description": "Shoot only this element (its border box). Excludes full_page." },
+                "full_page": { "type": "boolean", "description": "Shoot the whole document, not just the viewport." },
+            }), &["tab"]),
         },
         {
             "name": "tabs",
@@ -550,6 +802,52 @@ fn tools() -> Value {
         {
             "name": "close",
             "description": "Close a tab. Its id stops working.",
+            "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
+        },
+        {
+            "name": "console",
+            "description": format!("The tab's console messages and uncaught exceptions, oldest first. {UNTRUSTED_NOTE}"),
+            "inputSchema": schema(json!({
+                "tab": tab,
+                "min_level": { "type": "string", "enum": LEVELS, "description": "Only this level and above." },
+            }), &["tab"]),
+        },
+        {
+            "name": "network",
+            "description": "The tab's requests in the order they started: id, method, status or failure, type, MIME type and URL. URLs are page-controlled data.",
+            "inputSchema": schema(json!({
+                "tab": tab,
+                "url_contains": { "type": "string", "description": "Only requests whose URL contains this text." },
+                "failed_only": { "type": "boolean", "description": "Only requests that got no response or a status of 400 or more." },
+            }), &["tab"]),
+        },
+        {
+            "name": "response_body",
+            "description": format!("The body of one request from network, cut at max_bytes (default 64 KiB, at most 1 MiB). Binary bodies come as base64. {UNTRUSTED_NOTE}"),
+            "inputSchema": schema(json!({
+                "tab": tab,
+                "request": { "type": "string", "description": "Request id from network." },
+                "max_bytes": { "type": "integer", "minimum": 0 },
+            }), &["tab", "request"]),
+        },
+        {
+            "name": "chromium_trace_start",
+            "description": "Chromium only: start a performance trace of the tab. One trace runs in the whole browser at a time; others answer busy. Other engines answer unsupported.",
+            "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
+        },
+        {
+            "name": "chromium_trace_stop",
+            "description": "Chromium only: stop the tab's trace. Returns load timings, long tasks over 50 ms with their function, the largest kinds of main-thread work, and the raw trace's path on the browser's machine.",
+            "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
+        },
+        {
+            "name": "chromium_record_start",
+            "description": "Chromium only: start recording the tab as a video. One recording per tab; closing the tab discards it. Other engines answer unsupported.",
+            "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
+        },
+        {
+            "name": "chromium_record_stop",
+            "description": "Chromium only: stop the tab's recording. Returns its duration, frame count and the .mov file's path on the browser's machine.",
             "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
         },
     ])

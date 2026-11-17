@@ -275,7 +275,14 @@ async fn lists_the_tools() {
             "type",
             "screenshot",
             "tabs",
-            "close"
+            "close",
+            "console",
+            "network",
+            "response_body",
+            "chromium_trace_start",
+            "chromium_trace_stop",
+            "chromium_record_start",
+            "chromium_record_stop",
         ]
     );
 }
@@ -645,4 +652,199 @@ async fn a_reload_after_unloading_is_reported_before_the_result() {
     // Reported once: the next call on the loaded tab has no notice.
     let again = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
     assert!(!again.contains("notice:"), "{again}");
+}
+
+// #615: the evidence tools. Their behavior is tested through the SDK in
+// `service/tests/acceptance.rs`; these check what the adapter makes of it.
+
+/// Calls `name` until its text contains every needle, failing after 10 s.
+async fn until(mcp: &mut Mcp, name: &str, args: Value, needles: &[&str]) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = mcp.ok(name, args.clone()).await;
+        if needles.iter().all(|n| text.contains(n)) {
+            return text;
+        }
+        assert!(std::time::Instant::now() < deadline, "{name}: {text}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn console_network_and_a_response_body() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({ "url": format!("{base}/evidence.html") }))
+        .await;
+
+    let errors = until(
+        &mut mcp,
+        "console",
+        json!({ "tab": "t1", "min_level": "error" }),
+        &["boom from evidence 42", "thrown from evidence"],
+    )
+    .await;
+    assert!(!errors.contains("careful"), "{errors}");
+    // Page text stays between the markers.
+    assert!(
+        errors.starts_with("error") && errors.contains("<<<untrusted-page-content nonce="),
+        "{errors}"
+    );
+
+    let failed = until(
+        &mut mcp,
+        "network",
+        json!({ "tab": "t1", "failed_only": true }),
+        &["missing.json"],
+    )
+    .await;
+    assert_eq!(failed.lines().count(), 1, "{failed}");
+    assert!(failed.contains(" GET 404 "), "{failed}");
+
+    let page = mcp
+        .ok(
+            "network",
+            json!({ "tab": "t1", "url_contains": "evidence.html" }),
+        )
+        .await;
+    let id = page.split_whitespace().next().unwrap();
+    let body = mcp
+        .ok("response_body", json!({ "tab": "t1", "request": id }))
+        .await;
+    assert!(
+        body.contains("<<<untrusted-page-content") && body.contains("hello from evidence"),
+        "{body}"
+    );
+    assert!(!body.contains("truncated"), "{body}");
+    let cut = mcp
+        .ok(
+            "response_body",
+            json!({ "tab": "t1", "request": id, "max_bytes": 10 }),
+        )
+        .await;
+    assert!(
+        cut.ends_with("truncated: the body is longer than max_bytes"),
+        "{cut}"
+    );
+}
+
+/// Width and height from a PNG's header.
+fn png_size(content: &[Value]) -> (u32, u32) {
+    use base64::Engine as _;
+    assert_eq!(content[0]["type"], "image", "{content:?}");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(content[0]["data"].as_str().unwrap())
+        .unwrap();
+    let be = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    (be(16), be(20))
+}
+
+#[tokio::test]
+async fn element_and_full_page_screenshots() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({ "url": format!("{base}/shot.html") }))
+        .await;
+    let snap = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
+    let target = ref_of(&snap, "Target");
+
+    // The fixture's button: 123 x 45 plus a 3 px border on each side.
+    let (err, content) = mcp
+        .tool("screenshot", json!({ "tab": "t1", "ref": target }))
+        .await;
+    assert!(!err, "{content:?}");
+    assert_eq!(png_size(&content), (129, 51));
+
+    let (_, viewport) = mcp.tool("screenshot", json!({ "tab": "t1" })).await;
+    let (_, page) = mcp
+        .tool("screenshot", json!({ "tab": "t1", "full_page": true }))
+        .await;
+    let ((_, view_h), (_, page_h)) = (png_size(&viewport), png_size(&page));
+    assert!(page_h >= 2500 && view_h < page_h, "{view_h} vs {page_h}");
+}
+
+#[tokio::test]
+async fn a_trace_names_the_long_task() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({ "url": format!("{base}/longtask.html") }))
+        .await;
+    let spin = ref_of(&mcp.ok("snapshot", json!({ "tab": "t1" })).await, "Spin");
+
+    let started = mcp.ok("chromium_trace_start", json!({ "tab": "t1" })).await;
+    assert!(started.contains("chromium_trace_stop"), "{started}");
+    mcp.ok("click", json!({ "tab": "t1", "ref": spin })).await;
+    let trace = mcp.ok("chromium_trace_stop", json!({ "tab": "t1" })).await;
+
+    let named = trace
+        .split("function:\n")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no long task names a function:\n{trace}"));
+    assert!(
+        named.starts_with("<<<untrusted-page-content") && named.contains("deliberateLongTask"),
+        "{trace}"
+    );
+    let raw = trace
+        .lines()
+        .last()
+        .unwrap()
+        .strip_prefix("raw trace: ")
+        .unwrap();
+    assert!(Path::new(raw).is_file(), "{trace}");
+}
+
+#[tokio::test]
+async fn a_recording_stops_into_a_file() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({ "url": format!("{base}/counter.html") }))
+        .await;
+    let add = ref_of(&mcp.ok("snapshot", json!({ "tab": "t1" })).await, "Add one");
+
+    mcp.ok("chromium_record_start", json!({ "tab": "t1" }))
+        .await;
+    let busy = mcp
+        .err("chromium_record_start", json!({ "tab": "t1" }))
+        .await;
+    assert!(busy.starts_with("busy: "), "{busy}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    mcp.ok("click", json!({ "tab": "t1", "ref": add })).await;
+    let rec = mcp.ok("chromium_record_stop", json!({ "tab": "t1" })).await;
+
+    assert!(rec.starts_with("recorded "), "{rec}");
+    let file = rec.lines().nth(1).unwrap().strip_prefix("file: ").unwrap();
+    assert!(file.ends_with(".mov") && Path::new(file).is_file(), "{rec}");
+    // Stopping what is not running is the service's typed error.
+    let none = mcp
+        .err("chromium_record_stop", json!({ "tab": "t1" }))
+        .await;
+    assert!(!none.starts_with("connection: "), "{none}");
+}
+
+#[tokio::test]
+async fn evidence_arguments_are_checked_before_the_service() {
+    let browser = browser().await;
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    for (tool, args) in [
+        (
+            "screenshot",
+            json!({ "tab": "t1", "ref": "e1", "full_page": true }),
+        ),
+        ("screenshot", json!({ "tab": "t1", "full_page": "yes" })),
+        ("console", json!({ "tab": "t1", "min_level": "loud" })),
+        ("network", json!({ "tab": "t1", "failed_only": 1 })),
+        ("response_body", json!({ "tab": "t1" })),
+        (
+            "response_body",
+            json!({ "tab": "t1", "request": "r1", "max_bytes": -1 }),
+        ),
+        (
+            "response_body",
+            json!({ "tab": "t1", "request": "r1", "max_bytes": 1.5 }),
+        ),
+    ] {
+        let err = mcp.err(tool, args.clone()).await;
+        assert!(err.starts_with("bad_request: "), "{tool} {args}: {err}");
+    }
+    assert_eq!(mcp.ok("tabs", json!({})).await, "no open tabs");
 }
