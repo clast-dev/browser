@@ -19,7 +19,7 @@ pub struct TabId(pub String);
 /// service refuses an operation whose capability is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capability {
-    /// Open a tab and read its URL and title.
+    /// Open, list and close tabs and read their URL and title.
     Open,
     Navigate,
     Snapshot,
@@ -147,6 +147,13 @@ pub trait Context: Send + Sync + 'static {
 
     /// URL and title of the tab's current document.
     fn tab_info(&self, tab: &TabId) -> impl Future<Output = Result<TabInfo>> + Send;
+
+    /// The context's open tabs, in the order they were opened.
+    fn list_tabs(&self) -> impl Future<Output = Result<Vec<(TabId, TabInfo)>>> + Send;
+
+    /// Closes the tab. Later calls with its id fail with
+    /// [`EngineError::UnknownTab`]; the id is never reused.
+    fn close_tab(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send;
 
     /// Navigates and waits for the load event. Refs from earlier snapshots of
     /// this tab become stale.

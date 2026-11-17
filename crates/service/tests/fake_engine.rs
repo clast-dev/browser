@@ -228,3 +228,54 @@ async fn a_cancelled_request_retires_the_connection() {
         .unwrap_err();
     assert!(err.to_string().contains("connect again"), "{err}");
 }
+
+#[tokio::test]
+async fn tabs_are_listed_in_opening_order_and_closed_for_good() {
+    let service = start().await;
+    let mut ws = service.workspace().await;
+    let a = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let b = ws.open_tab(None).await.unwrap();
+
+    let tabs = ws.list_tabs().await.unwrap();
+    let listed: Vec<_> = tabs.iter().map(|t| (&t.tab, t.url.as_str())).collect();
+    assert_eq!(listed, [(&a, "http://fixture.test/a"), (&b, "about:blank")]);
+    assert_eq!(tabs[0].title.text, FAKE_TITLE);
+    assert_eq!(tabs[0].title.origin, "http://fixture.test");
+
+    ws.close_tab(&a).await.unwrap();
+    let left: Vec<_> = ws
+        .list_tabs()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.tab)
+        .collect();
+    assert_eq!(left, std::slice::from_ref(&b));
+    for err in [
+        ws.snapshot(&a).await.unwrap_err(),
+        ws.close_tab(&a).await.unwrap_err(),
+    ] {
+        assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    }
+    // A new tab never takes the closed tab's id.
+    assert_ne!(ws.open_tab(None).await.unwrap(), a);
+}
+
+#[tokio::test]
+async fn a_workspace_cannot_list_or_close_another_workspaces_tabs() {
+    let service = start().await;
+    let mut first = service.workspace().await;
+    let mut second = service.workspace().await;
+    let tab = first.open_tab(None).await.unwrap();
+
+    assert!(second.list_tabs().await.unwrap().is_empty());
+    let err = second.close_tab(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert_eq!(first.list_tabs().await.unwrap().len(), 1);
+
+    let mut owner = Client::connect(&service.socket, &service.owner)
+        .await
+        .unwrap();
+    let err = owner.list_tabs().await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Forbidden), "{err}");
+}

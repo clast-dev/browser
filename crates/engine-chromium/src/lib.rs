@@ -219,6 +219,33 @@ impl Refs {
 }
 
 impl ChromiumContext {
+    /// URL and title of every page target in this context, by target id.
+    async fn live_targets(&self) -> Result<HashMap<String, TabInfo>> {
+        let reply = self
+            .cdp
+            .call(None, "Target.getTargets", json!({}))
+            .await
+            .map_err(engine)?;
+        // A malformed reply is an error, never evidence that tabs are gone:
+        // callers unregister tabs whose target is missing from this map.
+        let infos = reply
+            .get("targetInfos")
+            .and_then(Value::as_array)
+            .ok_or_else(|| EngineError::Engine("Target.getTargets without targetInfos".into()))?;
+        let mut live = HashMap::new();
+        for t in infos {
+            if t.get("browserContextId").and_then(Value::as_str) != Some(&self.context) {
+                continue;
+            }
+            let info = TabInfo {
+                url: str_field(t, "url")?,
+                title: str_field(t, "title")?,
+            };
+            live.insert(str_field(t, "targetId")?, info);
+        }
+        Ok(live)
+    }
+
     async fn tab(&self, tab: &TabId) -> Result<Arc<Tab>> {
         self.tabs
             .lock()
@@ -512,6 +539,58 @@ impl Context for ChromiumContext {
         })
     }
 
+    /// Reconciles with the browser: a registered tab whose target is gone
+    /// (closed by a close that timed out, or by the page itself) is
+    /// unregistered here instead of failing the whole list.
+    async fn list_tabs(&self) -> Result<Vec<(TabId, TabInfo)>> {
+        // Only tabs registered before the browser is asked can be judged
+        // gone; one opened meanwhile is simply not listed yet.
+        let known: Vec<(String, String)> = self
+            .tabs
+            .lock()
+            .await
+            .iter()
+            .map(|(id, t)| (id.clone(), t.target.clone()))
+            .collect();
+        let live = self.live_targets().await?;
+        let mut tabs = Vec::with_capacity(known.len());
+        let mut registry = self.tabs.lock().await;
+        for (id, target) in known {
+            match live.get(&target) {
+                Some(info) => tabs.push((TabId(id), info.clone())),
+                None => {
+                    registry.remove(&id);
+                }
+            }
+        }
+        drop(registry);
+        tabs.sort_by_key(|(id, _)| id.0[1..].parse::<u64>().unwrap_or(u64::MAX));
+        Ok(tabs)
+    }
+
+    /// The tab stays registered until its target is confirmed gone, so a
+    /// failed, timed-out or cancelled close never leaves a page no client
+    /// can see. A close that fails ambiguously is settled by asking the
+    /// browser whether the target still exists.
+    async fn close_tab(&self, tab: &TabId) -> Result<()> {
+        let entry = self.tab(tab).await?;
+        let closed = self
+            .cdp
+            .call(
+                None,
+                "Target.closeTarget",
+                json!({ "targetId": entry.target }),
+            )
+            .await;
+        if let Err(e) = closed
+            && self.live_targets().await?.contains_key(&entry.target)
+        {
+            return Err(engine(e));
+        }
+        self.tabs.lock().await.remove(&tab.0);
+        Ok(())
+    }
+
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
@@ -745,6 +824,90 @@ fn str_field(v: &Value, key: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A target that goes away without `close_tab` (a close that timed out
+    /// but still ran, or the page closing itself) is dropped from the list
+    /// instead of failing it; the other tabs stay listed, and closing the
+    /// gone tab again succeeds (OCR findings on 40a6040).
+    #[tokio::test]
+    async fn a_target_gone_behind_the_engines_back_leaves_the_list() {
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            ..LaunchOptions::default()
+        };
+        let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+        let context = chromium.create_context().await.unwrap();
+        let kept = context.open_tab(None).await.unwrap();
+        let gone = context.open_tab(None).await.unwrap();
+        let other = context.open_tab(None).await.unwrap();
+        let target = context.tab(&gone).await.unwrap().target.clone();
+        context
+            .cdp
+            .call(None, "Target.closeTarget", json!({ "targetId": target }))
+            .await
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let ids: Vec<TabId> = context
+                .list_tabs()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            if ids == [kept.clone(), other.clone()] {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "still listed: {ids:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(matches!(
+            context.snapshot(&gone).await.unwrap_err(),
+            EngineError::UnknownTab(_)
+        ));
+    }
+
+    /// A close whose target is already gone (its reply was lost or came too
+    /// late) counts as done instead of keeping a dead registration.
+    #[tokio::test]
+    async fn closing_an_already_gone_target_unregisters_it() {
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            ..LaunchOptions::default()
+        };
+        let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+        let context = chromium.create_context().await.unwrap();
+        let tab = context.open_tab(None).await.unwrap();
+        let target = context.tab(&tab).await.unwrap().target.clone();
+        context
+            .cdp
+            .call(None, "Target.closeTarget", json!({ "targetId": target }))
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while context.live_targets().await.unwrap().contains_key(&target) {
+            assert!(std::time::Instant::now() < deadline, "target never closed");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        context.close_tab(&tab).await.unwrap();
+        assert!(matches!(
+            context.close_tab(&tab).await.unwrap_err(),
+            EngineError::UnknownTab(_)
+        ));
+    }
 
     #[test]
     fn refs_go_stale_when_the_document_changes_and_never_repeat() {

@@ -287,6 +287,40 @@ async fn a_second_client_shares_the_one_browser() {
 }
 
 #[tokio::test]
+async fn tabs_are_listed_with_titles_and_closed_by_id() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let counter = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let other = ws
+        .open_tab(Some(&format!("{base}/other.html")))
+        .await
+        .unwrap();
+
+    let tabs = ws.list_tabs().await.unwrap();
+    let listed: Vec<_> = tabs
+        .iter()
+        .map(|t| (&t.tab, t.title.text.as_str()))
+        .collect();
+    assert_eq!(listed, [(&counter, "Counter"), (&other, "Other")]);
+
+    ws.close_tab(&counter).await.unwrap();
+    let left: Vec<_> = ws
+        .list_tabs()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.tab)
+        .collect();
+    assert_eq!(left, std::slice::from_ref(&other));
+    let err = ws.snapshot(&counter).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    ws.snapshot(&other).await.unwrap();
+}
+
+#[tokio::test]
 async fn no_tcp_debugging_port_is_open() {
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.workspace().await;

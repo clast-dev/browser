@@ -2,7 +2,6 @@
 //! snapshot is the same canned page. It exercises SDK → socket → service →
 //! engine without a browser. Enable with the `fake` feature.
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::{Capability, Context, Engine, EngineError, PageSnapshot, Result, TabId, TabInfo};
@@ -28,19 +27,29 @@ impl Engine for FakeEngine {
     }
 }
 
-/// One context: its own tabs behind its own lock.
+/// One context: its own tabs (id, URL) in opening order behind its own lock.
 #[derive(Default)]
 pub struct FakeContext {
-    tabs: Mutex<(u64, HashMap<String, String>)>,
+    tabs: Mutex<(u64, Vec<(String, String)>)>,
 }
 
 impl FakeContext {
+    fn with_tab<T>(
+        &self,
+        tab: &TabId,
+        f: impl FnOnce(&mut Vec<(String, String)>, usize) -> T,
+    ) -> Result<T> {
+        let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+        let i = tabs
+            .1
+            .iter()
+            .position(|(id, _)| *id == tab.0)
+            .ok_or_else(|| EngineError::UnknownTab(tab.0.clone()))?;
+        Ok(f(&mut tabs.1, i))
+    }
+
     fn url(&self, tab: &TabId) -> Result<String> {
-        let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
-        tabs.1
-            .get(&tab.0)
-            .cloned()
-            .ok_or_else(|| EngineError::UnknownTab(tab.0.clone()))
+        self.with_tab(tab, |tabs, i| tabs[i].1.clone())
     }
 }
 
@@ -50,8 +59,29 @@ impl Context for FakeContext {
         tabs.0 += 1;
         let id = format!("t{}", tabs.0);
         tabs.1
-            .insert(id.clone(), url.unwrap_or("about:blank").to_owned());
+            .push((id.clone(), url.unwrap_or("about:blank").to_owned()));
         Ok(TabId(id))
+    }
+
+    async fn list_tabs(&self) -> Result<Vec<(TabId, TabInfo)>> {
+        let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(tabs
+            .1
+            .iter()
+            .map(|(id, url)| {
+                let info = TabInfo {
+                    url: url.clone(),
+                    title: FAKE_TITLE.into(),
+                };
+                (TabId(id.clone()), info)
+            })
+            .collect())
+    }
+
+    async fn close_tab(&self, tab: &TabId) -> Result<()> {
+        self.with_tab(tab, |tabs, i| {
+            tabs.remove(i);
+        })
     }
 
     async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
@@ -66,9 +96,7 @@ impl Context for FakeContext {
         if url == FAKE_BLOCKING_URL {
             std::future::pending::<()>().await;
         }
-        let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
-        tabs.1.insert(tab.0.clone(), url.to_owned());
-        Ok(())
+        self.with_tab(tab, |tabs, i| tabs[i].1 = url.to_owned())
     }
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {

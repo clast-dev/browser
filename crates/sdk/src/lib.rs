@@ -66,6 +66,14 @@ pub struct TabInfo {
     pub title: Untrusted,
 }
 
+/// One open tab from [`Client::list_tabs`]. The title is page text.
+#[derive(Debug, Clone)]
+pub struct TabSummary {
+    pub tab: Tab,
+    pub url: String,
+    pub title: Untrusted,
+}
+
 /// Which requests [`Client::network`] returns; the default is all of them.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NetworkFilter<'a> {
@@ -143,6 +151,26 @@ impl Client {
             Reply::TabInfo { url, title } => Ok(TabInfo { url, title }),
             other => Err(unexpected(other)),
         }
+    }
+
+    /// The workspace's open tabs, in the order they were opened.
+    pub async fn list_tabs(&mut self) -> Result<Vec<TabSummary>> {
+        match self.request(Op::ListTabs).await? {
+            Reply::Tabs { tabs } => Ok(tabs
+                .into_iter()
+                .map(|t| TabSummary {
+                    tab: Tab(t.tab),
+                    url: t.url,
+                    title: t.title,
+                })
+                .collect()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Closes the tab; its id then fails with [`ErrorCode::UnknownTab`].
+    pub async fn close_tab(&mut self, tab: &Tab) -> Result<()> {
+        self.done(Op::CloseTab { tab: tab.0.clone() }).await
     }
 
     pub async fn navigate(&mut self, tab: &Tab, url: &str) -> Result<()> {

@@ -11,7 +11,7 @@ use clast_browser_engine::{BodyContent, Capability, Context, Engine, EngineError
 use clast_browser_protocol::{
     ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level, NetworkLog,
     NetworkRequest, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role, ServerMessage,
-    Snapshot, Untrusted,
+    Snapshot, TabEntry, Untrusted,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -191,6 +191,22 @@ impl<E: Engine> Service<E> {
                     title: self.untrusted(&info.url, info.title),
                     url: info.url,
                 })
+            }
+            Op::ListTabs => {
+                let tabs = ws.list_tabs().await.map_err(error)?;
+                let tabs = tabs
+                    .into_iter()
+                    .map(|(tab, info)| TabEntry {
+                        tab: tab.0,
+                        title: self.untrusted(&info.url, info.title),
+                        url: info.url,
+                    })
+                    .collect();
+                Ok(Reply::Tabs { tabs })
+            }
+            Op::CloseTab { tab } => {
+                ws.close_tab(&TabId(tab)).await.map_err(error)?;
+                Ok(Reply::Done)
             }
             Op::Navigate { tab, url } => {
                 ws.navigate(&TabId(tab), &url).await.map_err(error)?;
@@ -390,7 +406,9 @@ fn error(e: EngineError) -> ErrorBody {
 fn capability(op: &Op) -> Option<Capability> {
     Some(match op {
         Op::CreateWorkspace => return None,
-        Op::OpenTab { .. } | Op::TabInfo { .. } => Capability::Open,
+        Op::OpenTab { .. } | Op::TabInfo { .. } | Op::ListTabs | Op::CloseTab { .. } => {
+            Capability::Open
+        }
         Op::Navigate { .. } => Capability::Navigate,
         Op::Snapshot { .. } => Capability::Snapshot,
         Op::Click { .. } | Op::Type { .. } => Capability::Input,

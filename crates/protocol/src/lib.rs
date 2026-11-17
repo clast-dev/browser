@@ -46,6 +46,12 @@ pub enum Op {
     TabInfo {
         tab: String,
     },
+    /// The workspace's open tabs, in the order they were opened.
+    ListTabs,
+    /// Closes the tab. Its id is never reused.
+    CloseTab {
+        tab: String,
+    },
     Navigate {
         tab: String,
         url: String,
@@ -124,6 +130,9 @@ pub enum Reply {
         url: String,
         title: Untrusted,
     },
+    Tabs {
+        tabs: Vec<TabEntry>,
+    },
     Snapshot(Snapshot),
     Screenshot {
         png_base64: String,
@@ -188,6 +197,14 @@ pub struct ResponseBody {
     pub base64: Option<String>,
     /// The body was longer than the size asked for.
     pub truncated: bool,
+}
+
+/// One open tab. The title is page-controlled, so it is untrusted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TabEntry {
+    pub tab: String,
+    pub url: String,
+    pub title: Untrusted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
