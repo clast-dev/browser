@@ -121,9 +121,9 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
             ["click", t, r] => c.click(&tab(t), r).await?,
             ["type", t, r, text] => c.type_text(&tab(t), r, text).await?,
             ["screenshot", t, _] => {
-                let png = c.screenshot(&tab(t)).await?;
+                let shot = c.screenshot(&tab(t)).await?;
                 let file = file.expect("set for screenshot");
-                tokio::fs::write(file, png).await.map_err(Error::Io)?;
+                tokio::fs::write(file, shot.png).await.map_err(Error::Io)?;
             }
             ["tabs"] => {
                 for t in c.list_tabs().await? {

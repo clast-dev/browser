@@ -295,7 +295,7 @@ impl Evidence {
 fn size(reply: &Reply) -> usize {
     match reply {
         Reply::Snapshot(s) => s.content.text.len(),
-        Reply::Screenshot { png_base64 } => png_base64.len(),
+        Reply::Screenshot { png_base64, .. } => png_base64.len(),
         _ => 0,
     }
 }
@@ -307,6 +307,7 @@ mod tests {
     fn shot(bytes: usize) -> Reply {
         Reply::Screenshot {
             png_base64: "a".repeat(bytes),
+            revision: 1,
         }
     }
 

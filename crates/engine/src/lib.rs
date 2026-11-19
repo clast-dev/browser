@@ -24,6 +24,8 @@ pub enum Capability {
     /// Open, list and close tabs and read their URL and title.
     Open,
     Navigate,
+    /// Traverse history, reload the page and stop a load.
+    History,
     Snapshot,
     /// Click and type by ref.
     Input,
@@ -60,11 +62,19 @@ pub enum Area {
 }
 
 /// A page snapshot: indented accessibility lines, actionable elements tagged
-/// `[ref=eN]`. Refs belong to the document the snapshot was taken from.
+/// `[ref=eN]`. Refs belong to the revision the snapshot was taken from.
 #[derive(Debug, Clone)]
 pub struct PageSnapshot {
     pub url: String,
     pub text: String,
+    pub revision: u64,
+}
+
+/// The PNG and the page revision captured in it.
+#[derive(Debug, Clone)]
+pub struct Screenshot {
+    pub png: Vec<u8>,
+    pub revision: u64,
 }
 
 /// A context's tabs against its cap on loaded tabs.
@@ -80,6 +90,9 @@ pub struct Usage {
 pub struct TabInfo {
     pub url: String,
     pub title: String,
+    pub revision: u64,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
 }
 
 /// Console severity, coarsest first. Engines map their own kinds onto it.
@@ -274,11 +287,15 @@ pub trait Engine: Send + Sync + 'static {
     }
 }
 
+/// A tab gets a fresh revision on every committed main-frame document
+/// navigation, including reloads, page-initiated navigations, history
+/// restores from cache and restoring an unloaded tab. Same-document URL
+/// changes keep the revision. Revisions are never reused within a tab.
 pub trait Context: Send + Sync + 'static {
     /// Opens a tab, navigated to `url` when given (`about:blank` otherwise).
     fn open_tab(&self, url: Option<&str>) -> impl Future<Output = Result<TabId>> + Send;
 
-    /// URL and title of the tab's current document.
+    /// URL, title, revision and history availability of the current page.
     fn tab_info(&self, tab: &TabId) -> impl Future<Output = Result<TabInfo>> + Send;
 
     /// The context's open tabs, in the order they were opened.
@@ -288,13 +305,42 @@ pub trait Context: Send + Sync + 'static {
     /// [`EngineError::UnknownTab`]; the id is never reused.
     fn close_tab(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send;
 
-    /// Navigates and waits for the load event. Refs from earlier snapshots of
-    /// this tab become stale.
+    /// Navigates and waits for the load event. A new revision makes earlier
+    /// refs stale.
     fn navigate(&self, tab: &TabId, url: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// Goes to the previous history entry and waits for the page.
+    /// Fails with `NavigationFailed` if there is no previous entry.
+    fn back(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::History)) }
+    }
+
+    /// Goes to the next history entry and waits for the page.
+    /// Fails with `NavigationFailed` if there is no next entry.
+    fn forward(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::History)) }
+    }
+
+    /// Reloads the current page and waits for the load event.
+    fn reload(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::History)) }
+    }
+
+    /// Interrupts a pending load without waiting for the tab's operations.
+    /// The navigation it stops fails with `NavigationFailed`, also when its
+    /// page had committed but not finished loading: compare revisions to
+    /// tell. Does nothing when there is no pending load.
+    fn stop(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::History)) }
+    }
 
     fn snapshot(&self, tab: &TabId) -> impl Future<Output = Result<PageSnapshot>> + Send;
 
-    /// Clicks the element behind `r`. A ref from a replaced document fails
+    /// Clicks the element behind `r`. A ref from an older revision fails
     /// with [`EngineError::StaleRef`]; it is never re-resolved by role or name.
     fn click(&self, tab: &TabId, r: &str) -> impl Future<Output = Result<()>> + Send;
 
@@ -306,8 +352,14 @@ pub trait Context: Send + Sync + 'static {
         text: &str,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    /// PNG of `area` of the tab, in CSS pixels at the device scale.
-    fn screenshot(&self, tab: &TabId, area: &Area) -> impl Future<Output = Result<Vec<u8>>> + Send;
+    /// PNG of `area` of the tab, in CSS pixels at the device scale. Fails
+    /// with a retryable engine error when the page commits a new revision
+    /// during the capture, so the PNG never claims the wrong revision.
+    fn screenshot(
+        &self,
+        tab: &TabId,
+        area: &Area,
+    ) -> impl Future<Output = Result<Screenshot>> + Send;
 
     /// Console messages and uncaught exceptions the tab recorded since it
     /// opened; the engine keeps only the most recent ones.

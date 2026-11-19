@@ -9,13 +9,14 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Bumped on any incompatible change to the messages below. 2: the
+/// Bumped on any incompatible change to the messages below. Version 3 adds
+/// required revision fields to page replies. Version 2 added the
 /// `restarted` notice, which a version 1 client cannot decode. Since 2,
 /// unknown notices and error codes decode as `Unknown`, so new ones no
 /// longer need a bump. A new [`Op`] (such as `workflow`) needs no bump
 /// either, but only works one way: an older service cannot decode it and
 /// closes the connection, so ship the service no older than its clients.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -91,6 +92,18 @@ pub enum Op {
     Navigate {
         tab: String,
         url: String,
+    },
+    Back {
+        tab: String,
+    },
+    Forward {
+        tab: String,
+    },
+    Reload {
+        tab: String,
+    },
+    Stop {
+        tab: String,
     },
     Snapshot {
         tab: String,
@@ -391,6 +404,9 @@ pub enum Reply {
     TabInfo {
         url: String,
         title: Untrusted,
+        revision: u64,
+        can_go_back: bool,
+        can_go_forward: bool,
     },
     Tabs {
         tabs: Vec<TabEntry>,
@@ -398,6 +414,7 @@ pub enum Reply {
     Snapshot(Snapshot),
     Screenshot {
         png_base64: String,
+        revision: u64,
     },
     Console(ConsoleLog),
     Network(NetworkLog),
@@ -589,12 +606,17 @@ pub struct TabEntry {
     pub tab: String,
     pub url: String,
     pub title: Untrusted,
+    pub revision: u64,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Snapshot {
     /// URL of the document the refs belong to. Set by the service.
     pub url: String,
+    /// Tab-local page revision that owns the refs in this snapshot.
+    pub revision: u64,
     /// The accessibility tree as indented lines; elements an agent can act on
     /// carry `[ref=eN]`. All of it is page-controlled text.
     pub content: Untrusted,
@@ -730,6 +752,48 @@ mod tests {
             serde_json::from_str::<ServerMessage>(&line).unwrap(),
             reloaded
         );
+    }
+
+    /// #659: history operations name only the tab, and every reply that
+    /// shows a page names the revision it shows.
+    #[test]
+    fn history_ops_and_revisions_on_the_wire() {
+        for (op, json) in [
+            (Op::Back { tab: "t1".into() }, r#"{"op":"back","tab":"t1"}"#),
+            (
+                Op::Forward { tab: "t1".into() },
+                r#"{"op":"forward","tab":"t1"}"#,
+            ),
+            (
+                Op::Reload { tab: "t1".into() },
+                r#"{"op":"reload","tab":"t1"}"#,
+            ),
+            (Op::Stop { tab: "t1".into() }, r#"{"op":"stop","tab":"t1"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&op).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Op>(json).unwrap(), op);
+        }
+        let info = serde_json::to_value(Reply::TabInfo {
+            url: "http://a/".into(),
+            title: Untrusted {
+                origin: "http://a".into(),
+                nonce: "n".into(),
+                text: "A".into(),
+            },
+            revision: 3,
+            can_go_back: true,
+            can_go_forward: false,
+        })
+        .unwrap();
+        assert_eq!(info["revision"], 3);
+        assert_eq!(info["can_go_back"], true);
+        let shot = serde_json::to_value(Reply::Screenshot {
+            png_base64: String::new(),
+            revision: 3,
+        })
+        .unwrap();
+        assert_eq!(shot["revision"], 3);
+        const { assert!(PROTOCOL_VERSION >= 3, "replies gained required fields") };
     }
 
     #[test]

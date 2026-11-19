@@ -542,6 +542,9 @@ impl<E: Engine> Service<E> {
                 Ok(Reply::TabInfo {
                     title: self.untrusted(&info.url, info.title),
                     url: info.url,
+                    revision: info.revision,
+                    can_go_back: info.can_go_back,
+                    can_go_forward: info.can_go_forward,
                 })
             }
             Op::ListTabs => {
@@ -552,6 +555,9 @@ impl<E: Engine> Service<E> {
                         tab: tab.0,
                         title: self.untrusted(&info.url, info.title),
                         url: info.url,
+                        revision: info.revision,
+                        can_go_back: info.can_go_back,
+                        can_go_forward: info.can_go_forward,
                     })
                     .collect();
                 Ok(Reply::Tabs { tabs })
@@ -572,11 +578,28 @@ impl<E: Engine> Service<E> {
                 ws.navigate(&TabId(tab), &url).await.map_err(error)?;
                 Ok(Reply::Done)
             }
+            Op::Back { tab } => {
+                ws.back(&TabId(tab)).await.map_err(error)?;
+                Ok(Reply::Done)
+            }
+            Op::Forward { tab } => {
+                ws.forward(&TabId(tab)).await.map_err(error)?;
+                Ok(Reply::Done)
+            }
+            Op::Reload { tab } => {
+                ws.reload(&TabId(tab)).await.map_err(error)?;
+                Ok(Reply::Done)
+            }
+            Op::Stop { tab } => {
+                ws.stop(&TabId(tab)).await.map_err(error)?;
+                Ok(Reply::Done)
+            }
             Op::Snapshot { tab } => {
                 let snap = ws.snapshot(&TabId(tab)).await.map_err(error)?;
                 Ok(Reply::Snapshot(Snapshot {
                     content: self.untrusted(&snap.url, snap.text),
                     url: snap.url,
+                    revision: snap.revision,
                 }))
             }
             Op::Click { tab, r#ref } => {
@@ -595,10 +618,8 @@ impl<E: Engine> Service<E> {
                     Area::FullPage => clast_browser_engine::Area::FullPage,
                     Area::Element(r) => clast_browser_engine::Area::Element(r),
                 };
-                let png = ws.screenshot(&TabId(tab), &area).await.map_err(error)?;
-                Ok(Reply::Screenshot {
-                    png_base64: base64::engine::general_purpose::STANDARD.encode(png),
-                })
+                let shot = ws.screenshot(&TabId(tab), &area).await.map_err(error)?;
+                Ok(screenshot_reply(shot))
             }
             Op::Console { tab, min_level } => {
                 let all = ws.console(&TabId(tab)).await.map_err(error)?;
@@ -747,18 +768,18 @@ impl<E: Engine> Service<E> {
             let reply = Reply::Snapshot(Snapshot {
                 content: self.untrusted(&snap.url, snap.text),
                 url: snap.url,
+                revision: snap.revision,
             });
             captured.push((EvidenceKind::Snapshot, reply));
         }
         if self.capabilities.contains(&Capability::Screenshot)
-            && let Ok(Ok(png)) = tokio::time::timeout_at(
+            && let Ok(Ok(shot)) = tokio::time::timeout_at(
                 deadline,
                 ws.screenshot(tab, &clast_browser_engine::Area::Viewport),
             )
             .await
         {
-            let png_base64 = base64::engine::general_purpose::STANDARD.encode(png);
-            captured.push((EvidenceKind::Screenshot, Reply::Screenshot { png_base64 }));
+            captured.push((EvidenceKind::Screenshot, screenshot_reply(shot)));
         }
         let mut evidence = lock(&entry.evidence);
         let kept: Vec<EvidenceHandle> = captured
@@ -1024,12 +1045,23 @@ fn client_tabs(reply: Reply, epoch: u32) -> Reply {
     }
 }
 
+fn screenshot_reply(shot: clast_browser_engine::Screenshot) -> Reply {
+    Reply::Screenshot {
+        png_base64: base64::engine::general_purpose::STANDARD.encode(shot.png),
+        revision: shot.revision,
+    }
+}
+
 /// The tab an operation names.
 fn tab_of(op: &mut Op) -> Option<&mut String> {
     match op {
         Op::TabInfo { tab }
         | Op::CloseTab { tab }
         | Op::Navigate { tab, .. }
+        | Op::Back { tab }
+        | Op::Forward { tab }
+        | Op::Reload { tab }
+        | Op::Stop { tab }
         | Op::Snapshot { tab }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
@@ -1056,6 +1088,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
 fn needs_page(op: &Op) -> Option<&str> {
     match op {
         Op::Navigate { tab, .. }
+        | Op::Reload { tab }
         | Op::Snapshot { tab }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
@@ -1071,6 +1104,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ListTabs
         | Op::Usage
         | Op::CloseTab { .. }
+        | Op::Back { .. }
+        | Op::Forward { .. }
+        | Op::Stop { .. }
         | Op::Console { .. }
         | Op::Network { .. }
         | Op::ResponseBody { .. }
@@ -1088,6 +1124,9 @@ fn capability(op: &Op) -> Option<Capability> {
         }
         Op::Usage => Capability::Budget,
         Op::Navigate { .. } => Capability::Navigate,
+        Op::Back { .. } | Op::Forward { .. } | Op::Reload { .. } | Op::Stop { .. } => {
+            Capability::History
+        }
         Op::Snapshot { .. } => Capability::Snapshot,
         Op::Click { .. } | Op::Type { .. } => Capability::Input,
         Op::Screenshot { .. } => Capability::Screenshot,

@@ -68,6 +68,7 @@ type Pending = Arc<Mutex<Option<HashMap<u64, Waiter>>>>;
 /// Events of one method in one session that go to their own receiver
 /// instead of the broadcast (see [`Cdp::route`]).
 type Routes = Arc<Mutex<HashMap<(String, String), mpsc::UnboundedSender<Value>>>>;
+type Revisions = Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>;
 
 pub struct Cdp {
     next_id: AtomicU64,
@@ -80,6 +81,7 @@ pub struct Cdp {
     /// the browser's pipe does and every event waiter sees it.
     events: broadcast::WeakSender<Event>,
     routes: Routes,
+    revisions: Revisions,
 }
 
 impl Cdp {
@@ -168,6 +170,18 @@ impl Cdp {
         }
     }
 
+    /// Count commits in the pipe reader before later replies are delivered.
+    /// A lagging broadcast subscriber must never miss a revision.
+    pub fn track_revision(&self, session: &str, initial: u64) -> Revision {
+        let value = Arc::new(AtomicU64::new(initial));
+        lock(&self.revisions).insert(session.to_owned(), value.clone());
+        Revision {
+            value,
+            session: session.to_owned(),
+            revisions: self.revisions.clone(),
+        }
+    }
+
     /// Takes `method` events of `session` off the broadcast and hands their
     /// params to the returned receiver until it is dropped. For large,
     /// frequent events (screencast frames): in the broadcast every
@@ -183,6 +197,24 @@ impl Cdp {
             key,
             tx,
         }
+    }
+}
+
+pub struct Revision {
+    value: Arc<AtomicU64>,
+    session: String,
+    revisions: Revisions,
+}
+
+impl Revision {
+    pub fn get(&self) -> u64 {
+        self.value.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Revision {
+    fn drop(&mut self) {
+        lock(&self.revisions).remove(&self.session);
     }
 }
 
@@ -315,6 +347,7 @@ impl Browser {
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (events, _) = broadcast::channel(1024);
         let routes: Routes = Arc::default();
+        let revisions: Revisions = Arc::default();
         let (out, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
         let mut writer = to_chrome_w;
@@ -332,6 +365,7 @@ impl Browser {
         let weak_events = events.downgrade();
         let reader_events = events;
         let reader_routes = routes.clone();
+        let reader_revisions = revisions.clone();
         std::thread::Builder::new()
             .name("cdp-reader".into())
             .spawn(move || {
@@ -340,6 +374,7 @@ impl Browser {
                     reader_pending,
                     reader_events,
                     reader_routes,
+                    reader_revisions,
                 )
             })?;
 
@@ -352,6 +387,7 @@ impl Browser {
                 out,
                 events: weak_events,
                 routes,
+                revisions,
             }),
             _profile: profile,
         })
@@ -374,6 +410,7 @@ fn read_loop(
     pending: Pending,
     events: broadcast::Sender<Event>,
     routes: Routes,
+    revisions: Revisions,
 ) {
     let mut buf = Vec::new();
     loop {
@@ -427,6 +464,14 @@ fn read_loop(
                 .get_mut("params")
                 .map(Value::take)
                 .unwrap_or(Value::Null);
+            if method == "Page.frameNavigated"
+                && let Some(frame) = params.get("frame")
+                && frame.get("parentId").is_none()
+                && let Some(session) = &session
+                && let Some(revision) = lock(&revisions).get(session)
+            {
+                revision.fetch_add(1, Ordering::Relaxed);
+            }
             let params = match &session {
                 Some(s) => deliver_routed(&routes, s, &method, params),
                 None => Some(params),
@@ -487,6 +532,7 @@ mod tests {
             out,
             events: events.downgrade(),
             routes: Arc::default(),
+            revisions: Arc::default(),
         };
         (cdp, sent, events)
     }
@@ -502,6 +548,7 @@ mod tests {
             cdp.pending.clone(),
             events,
             cdp.routes.clone(),
+            cdp.revisions.clone(),
         );
         assert!(matches!(
             waiting.recv().await,
@@ -536,6 +583,7 @@ mod tests {
             cdp.pending.clone(),
             events.clone(),
             cdp.routes.clone(),
+            cdp.revisions.clone(),
         );
         assert_eq!(got_rx.try_recv().unwrap()["targetId"], "T1");
     }
@@ -563,6 +611,7 @@ mod tests {
                     cdp.pending.clone(),
                     events.clone(),
                     cdp.routes.clone(),
+                    cdp.revisions.clone(),
                 );
             };
             if reply_first {
@@ -624,6 +673,7 @@ mod tests {
                 cdp.pending.clone(),
                 events.clone(),
                 cdp.routes.clone(),
+                cdp.revisions.clone(),
             );
             // `read_loop` ends by failing pending calls; reopen for the next.
             *lock(&cdp.pending) = Some(HashMap::new());
@@ -641,5 +691,46 @@ mod tests {
         drop(routed);
         read(frame("S1"));
         assert_eq!(all.try_recv().unwrap().session.as_deref(), Some("S1"));
+    }
+
+    #[test]
+    fn revisions_follow_main_frame_commits_even_when_a_loader_repeats() {
+        let (cdp, _sent, events) = detached_cdp(Duration::from_secs(1));
+        let tab = cdp.track_revision("S1", 1);
+        let other = cdp.track_revision("S2", 1);
+        let events_from_browser = [
+            ("Page.frameNavigated", json!({"frame": {"loaderId": "A"}})),
+            (
+                "Page.navigatedWithinDocument",
+                json!({"url": "http://a/#x"}),
+            ),
+            (
+                "Page.frameNavigated",
+                json!({"frame": {"parentId": "main"}}),
+            ),
+            ("Page.frameNavigated", json!({"frame": {"loaderId": "B"}})),
+            (
+                "Page.frameNavigated",
+                json!({"frame": {"loaderId": "A"}, "type": "BackForwardCacheRestore"}),
+            ),
+        ];
+        let mut wire = Vec::new();
+        for (method, params) in events_from_browser {
+            wire.extend(
+                json!({"sessionId": "S1", "method": method, "params": params})
+                    .to_string()
+                    .bytes(),
+            );
+            wire.push(0);
+        }
+        read_loop(
+            std::io::Cursor::new(wire),
+            cdp.pending.clone(),
+            events,
+            cdp.routes.clone(),
+            cdp.revisions.clone(),
+        );
+        assert_eq!(tab.get(), 4);
+        assert_eq!(other.get(), 1);
     }
 }

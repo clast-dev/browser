@@ -69,6 +69,25 @@ pub struct Tab(pub String);
 pub struct TabInfo {
     pub url: String,
     pub title: Untrusted,
+    pub revision: u64,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
+/// PNG bytes and the tab-local page revision they show.
+#[derive(Debug, Clone)]
+pub struct Screenshot {
+    pub png: Vec<u8>,
+    pub revision: u64,
+}
+
+impl Screenshot {
+    fn decode(png_base64: String, revision: u64) -> Result<Self> {
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(png_base64)
+            .map_err(|e| Error::Protocol(format!("screenshot: {e}")))?;
+        Ok(Self { png, revision })
+    }
 }
 
 /// One open tab from [`Client::list_tabs`]. The title is page text.
@@ -77,6 +96,9 @@ pub struct TabSummary {
     pub tab: Tab,
     pub url: String,
     pub title: Untrusted,
+    pub revision: u64,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
 }
 
 /// Which requests [`Client::network`] returns; the default is all of them.
@@ -93,7 +115,7 @@ pub struct NetworkFilter<'a> {
 pub enum Evidence {
     Snapshot(Snapshot),
     /// PNG bytes of the viewport.
-    Screenshot(Vec<u8>),
+    Screenshot(Screenshot),
 }
 
 /// One authenticated connection. Requests run one at a time; open another
@@ -168,10 +190,23 @@ impl Client {
         }
     }
 
-    /// URL and title of the tab's current document. The title is page text.
+    /// Current URL, title, revision and history availability. The title is
+    /// page text.
     pub async fn tab_info(&mut self, tab: &Tab) -> Result<TabInfo> {
         match self.request(Op::TabInfo { tab: tab.0.clone() }).await? {
-            Reply::TabInfo { url, title } => Ok(TabInfo { url, title }),
+            Reply::TabInfo {
+                url,
+                title,
+                revision,
+                can_go_back,
+                can_go_forward,
+            } => Ok(TabInfo {
+                url,
+                title,
+                revision,
+                can_go_back,
+                can_go_forward,
+            }),
             other => Err(unexpected(other)),
         }
     }
@@ -185,6 +220,9 @@ impl Client {
                     tab: Tab(t.tab),
                     url: t.url,
                     title: t.title,
+                    revision: t.revision,
+                    can_go_back: t.can_go_back,
+                    can_go_forward: t.can_go_forward,
                 })
                 .collect()),
             other => Err(unexpected(other)),
@@ -214,6 +252,27 @@ impl Client {
         .await
     }
 
+    /// Goes to the previous history entry and waits for the page.
+    pub async fn back(&mut self, tab: &Tab) -> Result<()> {
+        self.done(Op::Back { tab: tab.0.clone() }).await
+    }
+
+    /// Goes to the next history entry and waits for the page.
+    pub async fn forward(&mut self, tab: &Tab) -> Result<()> {
+        self.done(Op::Forward { tab: tab.0.clone() }).await
+    }
+
+    /// Reloads the page and waits for it to load.
+    pub async fn reload(&mut self, tab: &Tab) -> Result<()> {
+        self.done(Op::Reload { tab: tab.0.clone() }).await
+    }
+
+    /// Stops a pending load. Use a second connection to interrupt an
+    /// in-flight navigation.
+    pub async fn stop(&mut self, tab: &Tab) -> Result<()> {
+        self.done(Op::Stop { tab: tab.0.clone() }).await
+    }
+
     pub async fn snapshot(&mut self, tab: &Tab) -> Result<Snapshot> {
         match self.request(Op::Snapshot { tab: tab.0.clone() }).await? {
             Reply::Snapshot(s) => Ok(s),
@@ -238,14 +297,14 @@ impl Client {
         .await
     }
 
-    /// PNG bytes of the tab's viewport.
-    pub async fn screenshot(&mut self, tab: &Tab) -> Result<Vec<u8>> {
+    /// PNG of the tab's viewport and the revision it shows.
+    pub async fn screenshot(&mut self, tab: &Tab) -> Result<Screenshot> {
         self.screenshot_of(tab, Area::Viewport).await
     }
 
     /// PNG bytes of `area`: the viewport, the full page, or one element by
     /// snapshot ref. An element screenshot is exactly its border box.
-    pub async fn screenshot_of(&mut self, tab: &Tab, area: Area) -> Result<Vec<u8>> {
+    pub async fn screenshot_of(&mut self, tab: &Tab, area: Area) -> Result<Screenshot> {
         match self
             .request(Op::Screenshot {
                 tab: tab.0.clone(),
@@ -253,9 +312,10 @@ impl Client {
             })
             .await?
         {
-            Reply::Screenshot { png_base64 } => base64::engine::general_purpose::STANDARD
-                .decode(png_base64)
-                .map_err(|e| Error::Protocol(format!("screenshot: {e}"))),
+            Reply::Screenshot {
+                png_base64,
+                revision,
+            } => Screenshot::decode(png_base64, revision),
             other => Err(unexpected(other)),
         }
     }
@@ -377,10 +437,10 @@ impl Client {
             .await?
         {
             Reply::Snapshot(s) => Ok(Evidence::Snapshot(s)),
-            Reply::Screenshot { png_base64 } => base64::engine::general_purpose::STANDARD
-                .decode(png_base64)
-                .map(Evidence::Screenshot)
-                .map_err(|e| Error::Protocol(format!("screenshot: {e}"))),
+            Reply::Screenshot {
+                png_base64,
+                revision,
+            } => Screenshot::decode(png_base64, revision).map(Evidence::Screenshot),
             other => Err(unexpected(other)),
         }
     }

@@ -129,18 +129,26 @@ agent can act on carry a ref:
   - button "Add one" [ref=e1]
 ```
 
-Refs belong to one document. A click moves the pointer onto the element,
+Refs belong to one page revision. A click moves the pointer onto the element,
 then checks, in an isolated world the page cannot patch, that the element is
 still attached and is what the pointer hits. If not, it fails (`stale_ref` or
 `not_interactable`) without pressing. The press is then what a person
 clicking there would do: how the page reacts (re-rendering, forwarding to a
-hidden input) shows in the next snapshot. After a navigation, an old ref fails with
-`stale_ref`; it is never matched to a similar element on the new page, and ref
-numbers are never reused within a tab. Snapshot text is page-controlled and
-comes back as `Untrusted`: `marked()` wraps it in boundary lines carrying a
-per-process nonce that the page cannot know.
+hidden input) shows in the next snapshot. Refs from an earlier revision fail with
+`stale_ref`; an old ref is never matched to a similar element on the new page,
+and ref numbers are never reused within a tab. Snapshot text is
+page-controlled and comes back as `Untrusted`. The SDK's `marked()` method
+wraps it in boundary lines carrying a per-process nonce.
 
 Iframe contents are not in snapshots yet.
+
+The Rust SDK exposes `back`, `forward`, `reload` and `stop`. Use a second
+connection to stop an in-flight load. `tab_info` reports whether back and
+forward are available. Tab info, snapshots and screenshots carry a tab-local
+revision that changes on each committed main-frame document navigation, reload
+or history restore. Fragment changes and other same-document navigations keep
+the revision. `screenshot` and `screenshot_of` return the PNG in `Screenshot::png`
+alongside `Screenshot::revision`.
 
 ## Workflows
 

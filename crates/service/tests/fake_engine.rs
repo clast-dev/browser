@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
+use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{Client, ErrorCode, Evidence, EvidenceKind, Role, Step, Tab};
 use clast_browser_service::Service;
 use serde_json::json;
@@ -134,6 +135,76 @@ async fn operations_the_engine_lacks_are_unsupported() {
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     let err = ws.chromium_record_stop(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+}
+
+// #659: history and the page revision, through the whole SDK path.
+
+#[tokio::test]
+async fn every_committed_navigation_gets_a_new_revision() {
+    let service = start().await;
+    let mut ws = service.workspace().await;
+    let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let first = ws.tab_info(&tab).await.unwrap();
+    assert!(!first.can_go_back && !first.can_go_forward, "{first:?}");
+    assert_eq!(ws.snapshot(&tab).await.unwrap().revision, first.revision);
+
+    ws.navigate(&tab, "http://fixture.test/b").await.unwrap();
+    let second = ws.tab_info(&tab).await.unwrap();
+    assert_ne!(second.revision, first.revision);
+    assert!(second.can_go_back && !second.can_go_forward, "{second:?}");
+
+    ws.back(&tab).await.unwrap();
+    let back = ws.tab_info(&tab).await.unwrap();
+    assert_eq!(back.url, "http://fixture.test/a");
+    assert!(!back.can_go_back && back.can_go_forward, "{back:?}");
+    let seen = [first.revision, second.revision];
+    assert!(
+        !seen.contains(&back.revision),
+        "going back to a page is a new revision, never an old one"
+    );
+
+    ws.forward(&tab).await.unwrap();
+    let forward = ws.tab_info(&tab).await.unwrap();
+    assert_eq!(forward.url, "http://fixture.test/b");
+    assert!(![first.revision, second.revision, back.revision].contains(&forward.revision));
+
+    ws.reload(&tab).await.unwrap();
+    let reloaded = ws.tab_info(&tab).await.unwrap();
+    assert_eq!(reloaded.url, "http://fixture.test/b");
+    assert_ne!(reloaded.revision, forward.revision);
+
+    // Nothing is loading: stop changes nothing.
+    ws.stop(&tab).await.unwrap();
+    assert_eq!(ws.tab_info(&tab).await.unwrap().revision, reloaded.revision);
+}
+
+#[tokio::test]
+async fn back_or_forward_without_a_page_there_fails_and_keeps_the_revision() {
+    let service = start().await;
+    let mut ws = service.workspace().await;
+    let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let before = ws.tab_info(&tab).await.unwrap().revision;
+
+    let err = ws.back(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NavigationFailed), "{err}");
+    let err = ws.forward(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NavigationFailed), "{err}");
+    assert_eq!(ws.tab_info(&tab).await.unwrap().revision, before);
+}
+
+#[tokio::test]
+async fn revisions_belong_to_their_tab() {
+    let service = start().await;
+    let mut ws = service.workspace().await;
+    let a = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let b = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let before = ws.tab_info(&b).await.unwrap().revision;
+    ws.navigate(&a, "http://fixture.test/b").await.unwrap();
+    assert_eq!(
+        ws.tab_info(&b).await.unwrap().revision,
+        before,
+        "a navigation in one tab leaves another tab's revision alone"
+    );
 }
 
 // Unauthenticated peers are bounded (review finding on 8a04322).
@@ -302,7 +373,7 @@ async fn raw_workspace() -> (
     let mut raw =
         tokio::io::BufReader::new(tokio::net::UnixStream::connect(&socket).await.unwrap());
     let hello = format!(
-        "{{\"type\":\"hello\",\"protocol\":2,\"token\":\"{}\"}}\n",
+        "{{\"type\":\"hello\",\"protocol\":{PROTOCOL_VERSION},\"token\":\"{}\"}}\n",
         grant.token
     );
     raw.get_mut().write_all(hello.as_bytes()).await.unwrap();

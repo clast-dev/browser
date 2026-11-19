@@ -5,20 +5,22 @@ mod cdp;
 mod download;
 mod evidence;
 mod movie;
+mod navigation;
 mod release;
 mod snapshot;
 mod trace;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, ConsoleMessage, Context, Engine, EngineError, NetworkRequest,
-    PageSnapshot, Recorded, Recording, ResponseBody, Result, TabId, TabInfo, TraceSummary, Usage,
+    PageSnapshot, Recorded, Recording, ResponseBody, Result, Screenshot, TabId, TabInfo,
+    TraceSummary, Usage,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -163,6 +165,7 @@ impl Engine for Chromium {
         &[
             Capability::Open,
             Capability::Navigate,
+            Capability::History,
             Capability::Snapshot,
             Capability::Input,
             Capability::Locate,
@@ -265,7 +268,7 @@ impl Drop for Admission<'_> {
 /// A registered tab: loaded, or unloaded while idle.
 enum Slot {
     Live(Arc<Tab>),
-    Unloaded(Parked),
+    Unloaded(Box<Parked>),
 }
 
 /// What an unloaded tab keeps: enough to list it, answer for its recorded
@@ -277,6 +280,10 @@ struct Parked {
     /// Held while the tab loads again, so two calls never load it twice,
     /// and while it unloads.
     restoring: Arc<Mutex<()>>,
+    /// Stop can reach the pending page before the restore is published.
+    restoring_page: Weak<Tab>,
+    /// The restore's load, registered before its page exists.
+    loading: Arc<navigation::Loading>,
     /// Its page is still being closed: until then it counts as loaded.
     closing: bool,
 }
@@ -284,10 +291,10 @@ struct Parked {
 impl Slot {
     /// Whether a page in the browser belongs to it, for the budget.
     fn holds_page(&self) -> bool {
-        matches!(
-            self,
-            Slot::Live(_) | Slot::Unloaded(Parked { closing: true, .. })
-        )
+        match self {
+            Slot::Live(_) => true,
+            Slot::Unloaded(p) => p.closing,
+        }
     }
 }
 
@@ -379,15 +386,16 @@ async fn discard_trace(cdp: Arc<Cdp>, session: String) {
 struct Tab {
     target: String,
     session: String,
+    revision: cdp::Revision,
     refs: Mutex<Refs>,
     /// The isolated world element checks run in, with the loader id of the
     /// document it belongs to. Made once per document: Chromium keeps every
     /// world until the frame navigates, so a world per check would pile up
     /// while a workflow polls.
     world: Mutex<Option<(String, i64)>>,
-    /// Held for each navigate, snapshot and action, so a navigation never
-    /// runs between resolving a ref and acting on it.
+    /// Serializes client navigations, snapshots and actions.
     busy: Mutex<()>,
+    loading: navigation::Loading,
     /// Console and network evidence, filled by `recorder`.
     log: Arc<std::sync::Mutex<evidence::Log>>,
     recorder: tokio::task::AbortHandle,
@@ -443,21 +451,20 @@ impl Drop for Tab {
     }
 }
 
-/// Refs of one tab. They belong to one document (CDP loader id); when the
-/// document changes they all become stale. The counter never resets, so an
-/// old `eN` can never name an element of a newer document.
+/// Refs are scoped to a revision, even when Chromium restores a document
+/// from the back-forward cache. Ref numbers never repeat within the tab.
 #[derive(Default)]
 struct Refs {
     next: u64,
-    loader: String,
+    revision: u64,
     by_ref: HashMap<u64, i64>,
     by_node: HashMap<i64, u64>,
 }
 
 impl Refs {
-    fn enter(&mut self, loader: &str) {
-        if self.loader != loader {
-            self.loader = loader.to_owned();
+    fn enter(&mut self, revision: u64) {
+        if self.revision != revision {
+            self.revision = revision;
             self.by_ref.clear();
             self.by_node.clear();
         }
@@ -491,7 +498,7 @@ impl Refs {
 
 impl Shared {
     /// URL and title of every page target in this context, by target id.
-    async fn live_targets(&self) -> Result<HashMap<String, TabInfo>> {
+    async fn live_targets(&self) -> Result<HashMap<String, (String, String)>> {
         let reply = self
             .cdp
             .call(None, "Target.getTargets", json!({}))
@@ -508,10 +515,7 @@ impl Shared {
             if t.get("browserContextId").and_then(Value::as_str) != Some(&self.context) {
                 continue;
             }
-            let info = TabInfo {
-                url: str_field(t, "url")?,
-                title: str_field(t, "title")?,
-            };
+            let info = (str_field(t, "url")?, str_field(t, "title")?);
             live.insert(str_field(t, "targetId")?, info);
         }
         Ok(live)
@@ -519,7 +523,24 @@ impl Shared {
 
     /// The tab's page, loaded again first if it was unloaded.
     async fn tab(self: &Arc<Self>, tab: &TabId) -> Result<InUse> {
-        self.loaded(tab, false).await
+        self.loaded(tab, false).await.map(|(tab, _)| tab)
+    }
+
+    async fn live_tab(&self, tab: &TabId) -> Result<Option<InUse>> {
+        self.slot(tab, |s| match s {
+            Slot::Live(t) => Some(InUse(t.clone())),
+            Slot::Unloaded(_) => None,
+        })
+        .await
+    }
+
+    async fn traverse_tab(&self, tab: &TabId, offset: isize) -> Result<()> {
+        let tab = self
+            .live_tab(tab)
+            .await?
+            .ok_or_else(|| EngineError::NavigationFailed("no history entry".into()))?;
+        let _busy = tab.busy.lock().await;
+        self.traverse(&tab, offset).await
     }
 
     /// The tab's recorded evidence, loaded or not.
@@ -543,9 +564,8 @@ impl Shared {
 
     /// The loaded tab, loaded again first if it had been unloaded (at
     /// `about:blank` when `blank`, else at its last URL); the tab then
-    /// reports the reload to the running operation
-    /// ([`clast_browser_engine::report_reload`]).
-    async fn loaded(self: &Arc<Self>, tab: &TabId, blank: bool) -> Result<InUse> {
+    /// reports the reload to the running operation and returns `true`.
+    async fn loaded(self: &Arc<Self>, tab: &TabId, blank: bool) -> Result<(InUse, bool)> {
         let state = |slot: &Slot| match slot {
             Slot::Live(t) => Ok(t.clone()),
             Slot::Unloaded(p) => Err(p.restoring.clone()),
@@ -553,25 +573,28 @@ impl Shared {
         let restoring = match self.slot(tab, state).await? {
             Ok(t) => {
                 t.touch();
-                return Ok(InUse(t));
+                return Ok((InUse(t), false));
             }
             Err(lock) => lock,
         };
         // Only calls on this tab wait; other tabs restore in parallel.
         let _restoring = restoring.lock().await;
-        let (url, log) = match self
+        let (info, log, loading) = match self
             .slot(tab, |s| match s {
                 Slot::Live(t) => Err(t.clone()),
-                Slot::Unloaded(p) => Ok((p.info.url.clone(), p.log.clone())),
+                Slot::Unloaded(p) => Ok((p.info.clone(), p.log.clone(), p.loading.clone())),
             })
             .await?
         {
             Err(t) => {
                 t.touch();
-                return Ok(InUse(t));
+                return Ok((InUse(t), false));
             }
             Ok(parked) => parked,
         };
+        // Registered before the page exists, so a stop during target setup
+        // ends the restore's load before it is sent.
+        let wait = (!blank).then(|| loading.begin());
         let admission = self.admit().await?;
         // Closes the new page unless it gets registered, also when this
         // call fails or is cancelled.
@@ -580,29 +603,48 @@ impl Shared {
             target: Some(self.create_target().await?),
         };
         let target = guard.target.clone().unwrap_or_default();
-        let mut fresh = self.attach(&target, None, log).await?;
+        let fresh = Arc::new(self.attach(&target, None, log, info.revision + 1).await?);
+        let url = info.url;
         let shown = if blank { "about:blank" } else { url.as_str() };
-        if !blank && let Err(e) = self.navigate_tab(&fresh, &url).await {
-            // A page that no longer loads (server gone) still comes back
-            // as the browser's error page. Unless a page is confirmed to have
-            // committed, fail: the tab stays unloaded for a retry.
-            match self.document(&fresh).await {
-                Ok((_, now)) if now != "about:blank" => {}
-                _ => return Err(e),
+        if let Some(wait) = wait {
+            {
+                let mut registry = self.tabs.lock().await;
+                let Some(Slot::Unloaded(parked)) = registry.get_mut(&tab.0) else {
+                    return Err(EngineError::UnknownTab(tab.0.clone()));
+                };
+                parked.restoring_page = Arc::downgrade(&fresh);
             }
+            if let Err(e) = self.navigate_registered(&fresh, &url, wait).await {
+                // A page that no longer loads (server gone) still comes back
+                // as the browser's error page. Unless a page is confirmed to
+                // have committed, fail: the tab stays unloaded for a retry.
+                // A stopped restore fails even after its commit, as the
+                // stop promises.
+                if navigation::stopped(&e) {
+                    return Err(e);
+                }
+                let committed = self.main_frame(&fresh).await.is_ok_and(|frame| {
+                    str_field(&frame, "url").is_ok_and(|url| url != "about:blank")
+                });
+                if !committed {
+                    return Err(e);
+                }
+            }
+            self.forget_initial_blank(&fresh).await?;
         }
+        let mut refs = fresh.refs.lock().await;
         let mut registry = self.tabs.lock().await;
         match registry.remove(&tab.0) {
             Some(Slot::Unloaded(parked)) => {
-                *fresh.refs.get_mut() = parked.refs;
+                *refs = parked.refs;
+                drop(refs);
                 // Idle counts from now, not from before a slow load.
                 fresh.touch();
                 clast_browser_engine::report_reload(shown.to_owned());
-                let fresh = Arc::new(fresh);
                 registry.insert(tab.0.clone(), Slot::Live(fresh.clone()));
                 drop(admission);
                 guard.target = None;
-                Ok(InUse(fresh))
+                Ok((InUse(fresh), true))
             }
             other => {
                 // Closed while it was loading again; the guard closes the page.
@@ -629,7 +671,7 @@ impl Shared {
     async fn unload_now(&self, id: &str, target: &str, idle: Duration) -> bool {
         // Shown while it is parked; refreshed below once no call can
         // change the page.
-        let Ok(shown) = self.target_info(target).await else {
+        let Ok((url, title)) = self.target_info(target).await else {
             return false;
         };
         let restoring: Arc<Mutex<()>> = Arc::default();
@@ -652,13 +694,21 @@ impl Shared {
                 }
             };
             let parked = Parked {
-                info: shown,
+                info: TabInfo {
+                    url,
+                    title,
+                    revision: tab.revision.get(),
+                    can_go_back: false,
+                    can_go_forward: false,
+                },
                 refs: std::mem::take(tab.refs.get_mut()),
                 log: tab.log.clone(),
                 restoring: restoring.clone(),
+                restoring_page: Weak::new(),
+                loading: Arc::default(),
                 closing: true,
             };
-            registry.insert(id.to_owned(), Slot::Unloaded(parked));
+            registry.insert(id.to_owned(), Slot::Unloaded(Box::new(parked)));
             tab
         };
         // Read while no call can change the page: what it shows now.
@@ -680,9 +730,11 @@ impl Shared {
         let mut registry = self.tabs.lock().await;
         let ours = matches!(registry.get(id), Some(Slot::Unloaded(p)) if Arc::ptr_eq(&p.restoring, &restoring));
         match (ours, gone, info) {
-            (true, true, Ok(info)) => {
+            (true, true, Ok((url, title))) => {
                 if let Some(Slot::Unloaded(p)) = registry.get_mut(id) {
-                    p.info = info;
+                    p.info.url = url;
+                    p.info.title = title;
+                    p.info.revision = tab.revision.get();
                     p.closing = false;
                 }
                 true
@@ -804,7 +856,7 @@ impl Shared {
         forgot
     }
 
-    async fn target_info(&self, target: &str) -> Result<TabInfo> {
+    async fn target_info(&self, target: &str) -> Result<(String, String)> {
         let reply = self
             .cdp
             .call(None, "Target.getTargetInfo", json!({ "targetId": target }))
@@ -813,10 +865,7 @@ impl Shared {
         let info = reply
             .get("targetInfo")
             .ok_or_else(|| EngineError::Engine("CDP reply without targetInfo".into()))?;
-        Ok(TabInfo {
-            url: str_field(info, "url")?,
-            title: str_field(info, "title")?,
-        })
+        Ok((str_field(info, "url")?, str_field(info, "title")?))
     }
 
     /// A new blank page target in this context. If the reply only comes
@@ -865,70 +914,11 @@ impl Shared {
             .map_err(|e| element_error(r, e))
     }
 
-    /// The current main-frame document of `tab`: (loader id, URL).
-    async fn document(&self, tab: &Tab) -> Result<(String, String)> {
-        let tree = self.call(tab, "Page.getFrameTree", json!({})).await?;
-        let frame = tree
-            .pointer("/frameTree/frame")
-            .ok_or_else(|| EngineError::Engine("frame tree without a main frame".into()))?;
-        Ok((str_field(frame, "loaderId")?, str_field(frame, "url")?))
-    }
-
-    /// Navigates and waits for the main frame's load. A page that redirects
-    /// itself (`location.replace`) before loading commits a new document; the
-    /// wait follows it and ends on that document's load. The tab's `busy`
-    /// lock keeps other clients' navigations out, so every main-frame commit
-    /// seen here belongs to this navigation.
-    async fn navigate_tab(&self, tab: &Tab, url: &str) -> Result<()> {
-        let mut events = self.cdp.subscribe();
-        let run = async {
-            let reply = self
-                .call(tab, "Page.navigate", json!({ "url": url }))
-                .await?;
-            if let Some(err) = reply.get("errorText").and_then(Value::as_str) {
-                return Err(EngineError::NavigationFailed(format!("{url}: {err}")));
-            }
-            // No loader id: a same-document navigation, nothing to wait for.
-            let Some(mut loader) = reply
-                .get("loaderId")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-            else {
-                return Ok(());
-            };
-            loop {
-                let ev = match events.recv().await {
-                    Ok(ev) if ev.session.as_deref() == Some(&tab.session) => ev,
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => return Err(EngineError::Crashed("browser exited".into())),
-                };
-                let p = &ev.params;
-                match ev.method.as_str() {
-                    "Page.frameNavigated" if p.pointer("/frame/parentId").is_none() => {
-                        if let Some(l) = p.pointer("/frame/loaderId").and_then(Value::as_str) {
-                            loader = l.to_owned();
-                        }
-                    }
-                    "Page.lifecycleEvent"
-                        if p.get("name").and_then(Value::as_str) == Some("load")
-                            && p.get("loaderId").and_then(Value::as_str)
-                                == Some(loader.as_str()) =>
-                    {
-                        return Ok(());
-                    }
-                    _ => {}
-                }
-            }
-        };
-        // Chromium holds back the tab's next commands until a pending
-        // navigation commits, so one that never loads would block the tab
-        // after the call gave up. Stop it unless it loaded.
-        let stop = Undo::new(&self.cdp, tab, "Page.stopLoading", json!({}));
-        tokio::time::timeout(NAVIGATION_TIMEOUT, run)
-            .await
-            .map_err(|_| EngineError::Timeout(format!("load of {url}")))??;
-        stop.disarm();
-        Ok(())
+    async fn main_frame(&self, tab: &Tab) -> Result<Value> {
+        let mut tree = self.call(tab, "Page.getFrameTree", json!({})).await?;
+        tree.pointer_mut("/frameTree/frame")
+            .map(Value::take)
+            .ok_or_else(|| EngineError::Engine("frame tree without a main frame".into()))
     }
 
     /// Attaches to a new target and enables the events tabs rely on.
@@ -937,6 +927,7 @@ impl Shared {
         target: &str,
         url: Option<&str>,
         log: Arc<std::sync::Mutex<evidence::Log>>,
+        initial_revision: u64,
     ) -> Result<Tab> {
         let attached = self
             .cdp
@@ -948,6 +939,7 @@ impl Shared {
             .await
             .map_err(engine)?;
         let session = str_field(&attached, "sessionId")?;
+        let revision = self.cdp.track_revision(&session, initial_revision);
         // Subscribed before the domains are enabled, so no early event is lost.
         let recorder = tokio::spawn(evidence::record(
             self.cdp.subscribe(),
@@ -958,9 +950,11 @@ impl Shared {
         let tab = Tab {
             target: target.to_owned(),
             session,
+            revision,
             refs: Mutex::default(),
             world: Mutex::default(),
             busy: Mutex::default(),
+            loading: navigation::Loading::default(),
             log,
             recorder,
             last_used: std::sync::Mutex::new(Instant::now()),
@@ -985,6 +979,7 @@ impl Shared {
         .await?;
         if let Some(url) = url {
             self.navigate_tab(&tab, url).await?;
+            self.forget_initial_blank(&tab).await?;
         }
         Ok(tab)
     }
@@ -1154,6 +1149,7 @@ impl Shared {
             )
             .await;
         verdict(r, &checked?, "ok")?;
+        self.element(tab, r).await?;
         let mouse =
             |kind| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 });
         // A press is always followed by a release, so a dropped click never
@@ -1172,11 +1168,10 @@ impl Shared {
         Ok(())
     }
 
-    /// Backend node id for `r`, checked against the tab's current document.
+    /// Backend node id for `r`, checked against the tab's current revision.
     async fn element(&self, tab: &Tab, r: &str) -> Result<i64> {
-        let (loader, _) = self.document(tab).await?;
         let mut refs = tab.refs.lock().await;
-        refs.enter(&loader);
+        refs.enter(tab.revision.get());
         refs.resolve(r)
     }
 
@@ -1262,7 +1257,7 @@ impl Context for ChromiumContext {
             cdp: self.cdp.clone(),
             target: Some(target_id.clone()),
         };
-        let tab = match self.attach(&target_id, url, Arc::default()).await {
+        let tab = match self.attach(&target_id, url, Arc::default(), 1).await {
             Ok(tab) => Arc::new(tab),
             Err(e) => {
                 // The client never gets an id for it, so nobody else could
@@ -1294,7 +1289,24 @@ impl Context for ChromiumContext {
             Ok(t) => t,
             Err(info) => return Ok(info),
         };
-        self.target_info(&tab.target).await
+        // URL, title and history must all belong to the revision reported.
+        for _ in 0..5 {
+            let revision = tab.revision.get();
+            let (url, title) = self.target_info(&tab.target).await?;
+            let history = self.history(&tab).await?;
+            if tab.revision.get() == revision {
+                return Ok(TabInfo {
+                    url,
+                    title,
+                    revision,
+                    can_go_back: history.can_go_back(),
+                    can_go_forward: history.can_go_forward(),
+                });
+            }
+        }
+        Err(EngineError::Engine(
+            "page kept navigating during tab info; retry".into(),
+        ))
     }
 
     /// Reconciles with the browser: a registered tab whose target is gone
@@ -1305,34 +1317,54 @@ impl Context for ChromiumContext {
         // gone; one opened meanwhile is simply not listed yet.
         // Unloaded tabs are listed as they were; only loaded ones can be gone.
         let mut tabs = Vec::new();
-        let mut known: Vec<(String, String)> = Vec::new();
+        // Each loaded tab's revision before the browser is asked: a tab
+        // that commits after is read again on its own, so its URL and
+        // title belong to the revision it reports.
+        let mut known: Vec<(String, String, u64)> = Vec::new();
         for (id, slot) in self.tabs.lock().await.iter() {
             match slot {
-                Slot::Live(t) => known.push((id.clone(), t.target.clone())),
+                Slot::Live(t) => known.push((id.clone(), t.target.clone(), t.revision.get())),
                 Slot::Unloaded(p) => tabs.push((TabId(id.clone()), p.info.clone())),
             }
         }
         let live = self.live_targets().await?;
         let mut reloaded = Vec::new();
+        let mut listed = Vec::new();
         let mut registry = self.tabs.lock().await;
-        for (id, target) in known {
-            match live.get(&target) {
-                Some(info) => tabs.push((TabId(id), info.clone())),
-                // Only the same registration may go: the tab could have
-                // been unloaded (then it is listed as such) or closed
-                // meanwhile.
-                None => match registry.get(&id) {
-                    Some(Slot::Live(t)) if t.target == target => {
+        for (id, target, revision) in known {
+            // Only the same registration may go: the tab could have
+            // been unloaded or closed meanwhile.
+            match registry.get(&id) {
+                Some(Slot::Live(t)) if t.target == target => match live.get(&target) {
+                    Some(info) => listed.push((TabId(id), t.clone(), info, revision)),
+                    None => {
                         registry.remove(&id);
                     }
-                    Some(Slot::Unloaded(p)) => tabs.push((TabId(id), p.info.clone())),
-                    // Unloaded and loaded again meanwhile: a new target.
-                    Some(Slot::Live(_)) => reloaded.push(TabId(id)),
-                    None => {}
                 },
+                Some(Slot::Unloaded(p)) => tabs.push((TabId(id), p.info.clone())),
+                Some(Slot::Live(_)) => reloaded.push(TabId(id)),
+                None => {}
             }
         }
         drop(registry);
+        for (id, tab, (url, title), revision) in listed {
+            // The tab may have closed after Target.getTargets answered.
+            let history = self.history(&tab).await.ok();
+            if tab.revision.get() != revision {
+                reloaded.push(id);
+                continue;
+            }
+            tabs.push((
+                id,
+                TabInfo {
+                    url: url.clone(),
+                    title: title.clone(),
+                    revision,
+                    can_go_back: history.as_ref().is_some_and(|h| h.can_go_back()),
+                    can_go_forward: history.as_ref().is_some_and(|h| h.can_go_forward()),
+                },
+            ));
+        }
         for id in reloaded {
             match self.tab_info(&id).await {
                 Ok(info) => tabs.push((id, info)),
@@ -1386,22 +1418,59 @@ impl Context for ChromiumContext {
     }
 
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
-        let tab = self.loaded(tab, true).await?;
+        let (tab, restored) = self.loaded(tab, true).await?;
         let _busy = tab.busy.lock().await;
-        self.navigate_tab(&tab, url).await
+        self.navigate_tab(&tab, url).await?;
+        // A tab restored at about:blank must not go back to it either.
+        if restored {
+            self.forget_initial_blank(&tab).await?;
+        }
+        Ok(())
+    }
+
+    async fn back(&self, tab: &TabId) -> Result<()> {
+        self.traverse_tab(tab, -1).await
+    }
+
+    async fn forward(&self, tab: &TabId) -> Result<()> {
+        self.traverse_tab(tab, 1).await
+    }
+
+    async fn reload(&self, tab: &TabId) -> Result<()> {
+        let (tab, restored) = self.loaded(tab, false).await?;
+        if restored {
+            return Ok(());
+        }
+        let _busy = tab.busy.lock().await;
+        self.reload_tab(&tab).await
+    }
+
+    async fn stop(&self, tab: &TabId) -> Result<()> {
+        let (page, loading) = self
+            .slot(tab, |s| match s {
+                Slot::Live(t) => (Some(t.clone()), None),
+                Slot::Unloaded(p) => (p.restoring_page.upgrade(), Some(p.loading.clone())),
+            })
+            .await?;
+        let page = page.map(InUse);
+        match (&page, &loading) {
+            (_, Some(loading)) => self.stop_tab(page.as_deref(), loading).await,
+            (Some(page), None) => self.stop_tab(Some(page), &page.loading).await,
+            (None, None) => Ok(()),
+        }
     }
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
-        let (loader, url) = self.document(&tab).await?;
+        let revision = tab.revision.get();
+        let url = str_field(&self.main_frame(&tab).await?, "url")?;
         let tree = self
             .call(&tab, "Accessibility.getFullAXTree", json!({}))
             .await?;
         // A navigation between the two calls would pair refs with the wrong
         // document; refuse rather than hand out refs that point nowhere.
-        let (after, _) = self.document(&tab).await?;
-        if after != loader {
+        if tab.revision.get() != revision {
             return Err(EngineError::Engine(
                 "page navigated during snapshot; retry".into(),
             ));
@@ -1412,9 +1481,13 @@ impl Context for ChromiumContext {
             .map(Vec::as_slice)
             .unwrap_or_default();
         let mut refs = tab.refs.lock().await;
-        refs.enter(&loader);
+        refs.enter(revision);
         let text = snapshot::render(nodes, |backend| refs.assign(backend));
-        Ok(PageSnapshot { url, text })
+        Ok(PageSnapshot {
+            url,
+            text,
+            revision,
+        })
     }
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
@@ -1457,7 +1530,7 @@ impl Context for ChromiumContext {
     async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<String>> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
-        let (loader, _) = self.document(&tab).await?;
+        let revision = tab.revision.get();
         let group = "clast-locate";
         let node = async {
             let context = self.isolated_world(&tab).await?;
@@ -1501,11 +1574,7 @@ impl Context for ChromiumContext {
         // As for a snapshot: a navigation meanwhile would pair the ref with
         // the wrong document, and a commit can destroy the isolated world or
         // the found object mid-call, failing it.
-        let moved = match self.document(&tab).await {
-            Ok((after, _)) => after != loader,
-            Err(e) => return Err(node.err().unwrap_or(e)),
-        };
-        if moved && !matches!(node, Err(EngineError::InvalidSelector(_))) {
+        if tab.revision.get() != revision && !matches!(node, Err(EngineError::InvalidSelector(_))) {
             return Err(EngineError::Engine(
                 "page navigated while locating; retry".into(),
             ));
@@ -1514,14 +1583,14 @@ impl Context for ChromiumContext {
             return Ok(None);
         };
         let mut refs = tab.refs.lock().await;
-        refs.enter(&loader);
+        refs.enter(revision);
         Ok(Some(refs.assign(node)))
     }
 
     async fn is_visible(&self, tab: &TabId, r: &str) -> Result<bool> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
-        let (loader, _) = self.document(&tab).await?;
+        let revision = tab.revision.get();
         let node = self.element(&tab, r).await?;
         let group = "clast-visible";
         let seen = async {
@@ -1537,14 +1606,8 @@ impl Context for ChromiumContext {
                 json!({ "objectGroup": group }),
             )
             .await;
-        // A commit meanwhile destroys the world or the element mid-call.
-        if seen.is_err()
-            && let Ok((after, _)) = self.document(&tab).await
-            && after != loader
-        {
-            return Err(EngineError::Engine(
-                "page navigated while checking visibility; retry".into(),
-            ));
+        if tab.revision.get() != revision {
+            return Err(EngineError::StaleRef(r.to_owned()));
         }
         Ok(seen? == "visible")
     }
@@ -1555,12 +1618,13 @@ impl Context for ChromiumContext {
         let node = self.element(&tab, r).await?;
         self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
             .await?;
+        self.element(&tab, r).await?;
         self.call(&tab, "Input.insertText", json!({ "text": text }))
             .await?;
         Ok(())
     }
 
-    async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Vec<u8>> {
+    async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
         let tab = self.tab(tab).await?;
         let mut params = json!({ "format": "png" });
         // Measuring and capturing as one step: another client's navigation
@@ -1569,6 +1633,7 @@ impl Context for ChromiumContext {
             Area::Viewport => None,
             _ => Some(tab.busy.lock().await),
         };
+        let revision = tab.revision.get();
         // A clip is in document CSS pixels; captureBeyondViewport renders
         // what lies outside the viewport instead of leaving it blank.
         let clip = match area {
@@ -1594,9 +1659,16 @@ impl Context for ChromiumContext {
             params["captureBeyondViewport"] = json!(true);
         }
         let shot = self.call(&tab, "Page.captureScreenshot", params).await?;
-        base64::engine::general_purpose::STANDARD
+        if tab.revision.get() != revision {
+            return Err(match area {
+                Area::Element(r) => EngineError::StaleRef(r.clone()),
+                _ => EngineError::Engine("page navigated during screenshot; retry".into()),
+            });
+        }
+        let png = base64::engine::general_purpose::STANDARD
             .decode(str_field(&shot, "data")?)
-            .map_err(|e| EngineError::Engine(format!("screenshot data: {e}")))
+            .map_err(|e| EngineError::Engine(format!("screenshot data: {e}")))?;
+        Ok(Screenshot { png, revision })
     }
 
     async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {
@@ -2137,13 +2209,18 @@ mod tests {
                 info: TabInfo {
                     url: "about:blank".into(),
                     title: String::new(),
+                    revision: tab.revision.get(),
+                    can_go_back: false,
+                    can_go_forward: false,
                 },
                 refs: Refs::default(),
                 log: tab.log.clone(),
                 restoring: lock.clone(),
+                restoring_page: Weak::new(),
+                loading: Arc::default(),
                 closing: true,
             };
-            registry.insert(a.0.clone(), Slot::Unloaded(parked));
+            registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));
             tab
         };
         assert_eq!(context.usage().await.unwrap().loaded_tabs, 1);
@@ -2365,13 +2442,18 @@ mod tests {
                 info: TabInfo {
                     url: "about:blank".into(),
                     title: String::new(),
+                    revision: tab.revision.get(),
+                    can_go_back: false,
+                    can_go_forward: false,
                 },
                 refs: Refs::default(),
                 log: tab.log.clone(),
                 restoring: lock.clone(),
+                restoring_page: Weak::new(),
+                loading: Arc::default(),
                 closing: true,
             };
-            registry.insert(a.0.clone(), Slot::Unloaded(parked));
+            registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));
             tab.target.clone()
         };
         let closing = tokio::spawn({
@@ -2397,13 +2479,13 @@ mod tests {
     #[test]
     fn refs_go_stale_when_the_document_changes_and_never_repeat() {
         let mut refs = Refs::default();
-        refs.enter("doc-a");
+        refs.enter(1);
         assert_eq!(refs.assign(10), "e1");
         assert_eq!(refs.assign(11), "e2");
         assert_eq!(refs.assign(10), "e1", "same element keeps its ref");
         assert_eq!(refs.resolve("e2").unwrap(), 11);
 
-        refs.enter("doc-b");
+        refs.enter(2);
         assert!(matches!(refs.resolve("e1"), Err(EngineError::StaleRef(_))));
         assert_eq!(refs.assign(10), "e3", "counter continues across documents");
         assert!(matches!(

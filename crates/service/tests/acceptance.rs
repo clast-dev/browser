@@ -585,6 +585,299 @@ async fn stale_ref_after_navigation_is_a_typed_error() {
     assert_eq!(err.code(), Some(ErrorCode::UnknownRef), "{err}");
 }
 
+// #659
+
+#[tokio::test]
+async fn back_forward_and_reload_move_through_the_tabs_history() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let (counter, other) = (format!("{base}/counter.html"), format!("{base}/other.html"));
+    let tab = ws.open_tab(Some(&counter)).await.unwrap();
+    let first = ws.tab_info(&tab).await.unwrap();
+    // The blank page a new tab starts on is not reachable.
+    assert!(!first.can_go_back && !first.can_go_forward, "{first:?}");
+    let err = ws.back(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NavigationFailed), "{err}");
+
+    ws.navigate(&tab, &other).await.unwrap();
+    let second = ws.tab_info(&tab).await.unwrap();
+    assert!(second.can_go_back && !second.can_go_forward, "{second:?}");
+
+    ws.back(&tab).await.unwrap();
+    let back = ws.tab_info(&tab).await.unwrap();
+    assert_eq!(
+        (back.url.as_str(), back.title.text.as_str()),
+        (counter.as_str(), "Counter")
+    );
+    assert!(back.can_go_forward, "{back:?}");
+    assert!(![first.revision, second.revision].contains(&back.revision));
+
+    ws.forward(&tab).await.unwrap();
+    let forward = ws.tab_info(&tab).await.unwrap();
+    assert_eq!(forward.url, other);
+    assert!(![first.revision, second.revision, back.revision].contains(&forward.revision));
+    let err = ws.forward(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NavigationFailed), "{err}");
+    assert_eq!(ws.tab_info(&tab).await.unwrap().revision, forward.revision);
+
+    // A reload is a new document: page state is gone.
+    ws.back(&tab).await.unwrap();
+    let button = ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Add one");
+    ws.click(&tab, &button).await.unwrap();
+    let clicked = ws.snapshot(&tab).await.unwrap();
+    assert!(
+        clicked.content.text.contains(r#"heading "Count: 1""#),
+        "{clicked:?}"
+    );
+    ws.reload(&tab).await.unwrap();
+    let reloaded = ws.snapshot(&tab).await.unwrap();
+    assert_ne!(reloaded.revision, clicked.revision);
+    assert_eq!(reloaded.url, counter);
+    assert!(
+        reloaded.content.text.contains(r#"heading "Count: 0""#),
+        "{reloaded:?}"
+    );
+}
+
+/// An iframe's own history entry commits nothing in the main frame; going
+/// back over it must still finish promptly and keep the revision (review
+/// finding on 3104c3e).
+#[tokio::test]
+async fn back_over_an_iframes_history_entry_finishes_and_keeps_the_revision() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let page = format!("{base}/frames.html");
+    let tab = ws.open_tab(Some(&page)).await.unwrap();
+    let button = ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Move frame");
+    ws.click(&tab, &button).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let moved = loop {
+        let info = ws.tab_info(&tab).await.unwrap();
+        if info.can_go_back {
+            break info;
+        }
+        assert!(Instant::now() < deadline, "the iframe never navigated");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), ws.back(&tab))
+        .await
+        .expect("back over an iframe entry waited for a main-frame load")
+        .unwrap();
+    let back = ws.tab_info(&tab).await.unwrap();
+    assert!(back.can_go_forward && !back.can_go_back, "{back:?}");
+    assert_eq!((back.url, back.revision), (page, moved.revision));
+    ws.click(&tab, &button).await.unwrap();
+}
+
+/// A form posted to its own URL is a second document under the same URL:
+/// going back loads the first one, never ends on the history index alone
+/// (Codex review on #683).
+#[tokio::test]
+async fn back_to_a_same_url_document_waits_for_its_load() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let page = format!("{base}/post.html");
+    let tab = ws.open_tab(Some(&page)).await.unwrap();
+    let send = ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Send");
+    ws.click(&tab, &send).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let posted = loop {
+        // Mid-commit the target reports an empty URL; wait for the page.
+        let info = ws.tab_info(&tab).await.unwrap();
+        if info.can_go_back && info.url == page {
+            break info;
+        }
+        assert!(Instant::now() < deadline, "the form never posted");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Send");
+
+    ws.back(&tab).await.unwrap();
+    let back = ws.tab_info(&tab).await.unwrap();
+    assert_eq!(back.url, page);
+    assert_ne!(
+        back.revision, posted.revision,
+        "back returned before the commit"
+    );
+    ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Send");
+}
+
+/// Dropping the initial blank entry must not drop history the page made
+/// while loading (Codex review on #683).
+#[tokio::test]
+async fn history_a_page_makes_while_loading_is_kept() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let page = format!("{base}/pushstate.html");
+    let tab = ws.open_tab(Some(&page)).await.unwrap();
+    let pushed = ws.tab_info(&tab).await.unwrap();
+    assert_eq!(pushed.url, format!("{page}#pushed"));
+    assert!(pushed.can_go_back, "{pushed:?}");
+
+    ws.back(&tab).await.unwrap();
+    let back = ws.tab_info(&tab).await.unwrap();
+    assert_eq!((back.url, back.revision), (page, pushed.revision));
+}
+
+#[tokio::test]
+async fn an_unloaded_tab_comes_back_at_a_new_revision() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--unload-idle-after", "1s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let counter = format!("{base}/counter.html");
+    let tab = ws.open_tab(Some(&counter)).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    let button = ref_of(&snap.content.text, "Add one");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let parked = ws.tab_info(&tab).await.unwrap();
+    assert_eq!(parked.revision, snap.revision, "unloaded as it was");
+
+    let again = ws.snapshot(&tab).await.unwrap();
+    assert!(matches!(ws.take_notice(), Some(Notice::Reloaded { .. })));
+    assert!(again.revision > parked.revision, "{again:?}");
+    let err = ws.click(&tab, &button).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    let restored = ws.tab_info(&tab).await.unwrap();
+    assert_eq!(restored.url, counter);
+    assert!(restored.revision > parked.revision, "{restored:?}");
+    // Its history is gone, the blank page it was restored from included.
+    assert!(
+        !restored.can_go_back && !restored.can_go_forward,
+        "{restored:?}"
+    );
+
+    // A navigation that restores the tab at about:blank drops that page
+    // too (Codex review on #683).
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    ws.navigate(&tab, &format!("{base}/other.html"))
+        .await
+        .unwrap();
+    assert!(matches!(ws.take_notice(), Some(Notice::Reloaded { .. })));
+    let navigated = ws.tab_info(&tab).await.unwrap();
+    assert!(!navigated.can_go_back, "{navigated:?}");
+}
+
+#[tokio::test]
+async fn stop_ends_a_navigation_that_never_loads() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut loading = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let mut other = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let counter = format!("{base}/counter.html");
+    let tab = loading.open_tab(Some(&counter)).await.unwrap();
+    let before = loading.tab_info(&tab).await.unwrap().revision;
+
+    let hang = never_answers().await;
+    let stuck = {
+        let tab = tab.clone();
+        tokio::spawn(async move { loading.navigate(&tab, &hang).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(2), other.stop(&tab))
+        .await
+        .expect("stop waited for the navigation it should end")
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(2), stuck)
+        .await
+        .expect("the stopped navigation kept waiting")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NavigationFailed), "{err}");
+
+    // Nothing committed: same page, same revision.
+    let info = other.tab_info(&tab).await.unwrap();
+    assert_eq!((info.url, info.revision), (counter, before));
+}
+
+#[tokio::test]
+async fn refs_from_an_older_revision_are_stale() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let counter = format!("{base}/counter.html");
+    let tab = ws.open_tab(Some(&counter)).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    let button = ref_of(&snap.content.text, "Add one");
+    assert_eq!(ws.tab_info(&tab).await.unwrap().revision, snap.revision);
+    assert_eq!(ws.screenshot(&tab).await.unwrap().revision, snap.revision);
+
+    // Input that does not navigate keeps the revision and the refs.
+    ws.click(&tab, &button).await.unwrap();
+    assert_eq!(ws.snapshot(&tab).await.unwrap().revision, snap.revision);
+    // So does a same-document navigation: the document and its refs live on.
+    ws.navigate(&tab, &format!("{counter}#below"))
+        .await
+        .unwrap();
+    assert_eq!(ws.tab_info(&tab).await.unwrap().revision, snap.revision);
+    ws.click(&tab, &button).await.unwrap();
+
+    // Away and back. Chromium may restore the very same document from its
+    // back-forward cache, but it is a new revision, so the old ref is stale.
+    ws.navigate(&tab, &format!("{base}/other.html"))
+        .await
+        .unwrap();
+    ws.back(&tab).await.unwrap();
+    let restored = ws.snapshot(&tab).await.unwrap();
+    assert_ne!(restored.revision, snap.revision);
+    let count = |s: &clast_browser_sdk::Snapshot| {
+        s.content
+            .text
+            .lines()
+            .find(|l| l.contains("Count:"))
+            .map(str::to_owned)
+    };
+    let err = ws.click(&tab, &button).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    let err = ws
+        .screenshot_of(&tab, Area::Element(button.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    let after = ws.snapshot(&tab).await.unwrap();
+    assert_eq!(count(&after), count(&restored), "nothing clicked");
+    assert_eq!(after.revision, restored.revision);
+
+    // A reload makes the refs of the revision before it stale too.
+    let fresh = ref_of(&after.content.text, "Add one");
+    ws.reload(&tab).await.unwrap();
+    let err = ws.click(&tab, &fresh).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    let err = ws.type_text(&tab, &fresh, "x").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+}
+
+#[tokio::test]
+async fn traversing_fragment_history_keeps_the_revision_and_refs() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let url = format!("{base}/counter.html");
+    let fragment = format!("{url}#below");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    let button = ref_of(&snap.content.text, "Add one");
+    ws.navigate(&tab, &fragment).await.unwrap();
+
+    ws.back(&tab).await.unwrap();
+    let back = ws.tab_info(&tab).await.unwrap();
+    assert_eq!((back.url, back.revision), (url, snap.revision));
+    ws.forward(&tab).await.unwrap();
+    let forward = ws.tab_info(&tab).await.unwrap();
+    assert_eq!((forward.url, forward.revision), (fragment, snap.revision));
+    ws.click(&tab, &button).await.unwrap();
+}
+
 #[tokio::test]
 async fn screenshot_has_the_viewport_size() {
     let base = fixtures().await;
@@ -614,7 +907,7 @@ async fn screenshot_has_the_viewport_size() {
             assert_eq!(viewport, size, "--window-size sets the viewport");
         }
 
-        let png = ws.screenshot(&tab).await.unwrap();
+        let png = ws.screenshot(&tab).await.unwrap().png;
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "not a PNG");
         // IHDR: width and height, big-endian, after the signature and the
         // chunk header.
@@ -652,7 +945,11 @@ async fn element_screenshot_is_the_elements_border_box() {
         .unwrap();
     // The button sits below the fold: 123x45 inside a 3px blue border.
     let target = ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Target");
-    let png = ws.screenshot_of(&tab, Area::Element(target)).await.unwrap();
+    let png = ws
+        .screenshot_of(&tab, Area::Element(target))
+        .await
+        .unwrap()
+        .png;
     let (width, height, pixels) = decode(&png);
     assert_eq!((width, height), (129, 51));
     // Every edge pixel is border and every inner one is fill: a capture
@@ -666,21 +963,25 @@ async fn element_screenshot_is_the_elements_border_box() {
         }
     }
 
-    let full = ws.screenshot_of(&tab, Area::FullPage).await.unwrap();
+    let full = ws.screenshot_of(&tab, Area::FullPage).await.unwrap().png;
     let (_, full_height, _) = decode(&full);
     assert_eq!(full_height, 2500, "the full page, not the viewport");
     // A longer page is cut at Chromium's largest texture, not refused.
     ws.navigate(&tab, &format!("{base}/tall.html"))
         .await
         .unwrap();
-    let full = ws.screenshot_of(&tab, Area::FullPage).await.unwrap();
+    let full = ws.screenshot_of(&tab, Area::FullPage).await.unwrap().png;
     assert_eq!(decode(&full).1, 16384);
     // So is an element taller than that.
     let tall = ref_of(
         &ws.snapshot(&tab).await.unwrap().content.text,
         "Long button",
     );
-    let shot = ws.screenshot_of(&tab, Area::Element(tall)).await.unwrap();
+    let shot = ws
+        .screenshot_of(&tab, Area::Element(tall))
+        .await
+        .unwrap()
+        .png;
     assert_eq!(decode(&shot).1, 16384);
 
     let err = ws
@@ -1687,7 +1988,7 @@ async fn a_workflow_types_clicks_waits_and_asserts_in_one_call() {
         other => panic!("{other:?}"),
     }
     match ws.evidence(&report.evidence[1].handle).await.unwrap() {
-        Evidence::Screenshot(png) => assert!(png.starts_with(b"\x89PNG"), "not a PNG"),
+        Evidence::Screenshot(shot) => assert!(shot.png.starts_with(b"\x89PNG"), "not a PNG"),
         other => panic!("{other:?}"),
     }
 

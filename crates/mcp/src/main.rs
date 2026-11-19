@@ -486,13 +486,13 @@ impl Session {
                     None if args.get("full_page") == Some(&Value::Bool(true)) => Area::FullPage,
                     None => Area::Viewport,
                 };
-                let png = c.screenshot_of(&tab, area).await;
+                let shot = c.screenshot_of(&tab, area).await;
                 *notice = c.take_notice();
-                let png = png?;
+                let shot = shot?;
                 vec![json!({
                     "type": "image",
                     "mimeType": "image/png",
-                    "data": base64::engine::general_purpose::STANDARD.encode(png),
+                    "data": base64::engine::general_purpose::STANDARD.encode(shot.png),
                 })]
             }
             "tabs" => {
@@ -590,10 +590,10 @@ impl Session {
                         snap.url,
                         snap.content.marked()
                     ))],
-                    Evidence::Screenshot(png) => vec![json!({
+                    Evidence::Screenshot(shot) => vec![json!({
                         "type": "image",
                         "mimeType": "image/png",
-                        "data": base64::engine::general_purpose::STANDARD.encode(png),
+                        "data": base64::engine::general_purpose::STANDARD.encode(shot.png),
                     })],
                 }
             }
