@@ -19,6 +19,7 @@ clast-browser-engine-chromium = { path = "crates/engine-chromium" }
 clast-browser-sdk = { path = "crates/sdk" }
 clast-browser-service = { path = "crates/service" }
 base64 = "=0.23.1"
+ed25519-dalek = { version = "=3.0.0", default-features = false }
 getrandom = "=0.4.3"
 libc = "=0.2.191"
 png = "=0.18.1"

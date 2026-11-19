@@ -5,6 +5,7 @@ mod cdp;
 mod download;
 mod evidence;
 mod movie;
+mod release;
 mod snapshot;
 mod trace;
 
@@ -22,7 +23,9 @@ use clast_browser_engine::{
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-pub use download::{CHROME_VERSION, default_cache_dir, ensure_chrome};
+pub use download::{
+    CHROME_VERSION, UpdateOutcome, default_cache_dir, ensure_chrome, update_chrome,
+};
 
 use cdp::{Browser, Cdp, CdpError, Routed};
 
@@ -1957,6 +1960,42 @@ fn str_field(v: &Value, key: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #660: an installed engine far past its update window, with every
+    /// network fetch failing, still starts: the start path hands back a
+    /// warning instead of an error, and that engine launches and opens a tab.
+    #[tokio::test]
+    async fn a_stale_engine_launches_offline() {
+        let installed = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let (exe, warning) = tokio::task::spawn_blocking(|| {
+            let offline = |url: &str, _: &mut std::fs::File| {
+                Err(std::io::Error::other(format!("{url}: offline")))
+            };
+            // The keys `ensure_chrome` trusts, so both pick the same build.
+            download::ensure(
+                &default_cache_dir(),
+                release::RELEASE_KEYS,
+                &offline,
+                u64::MAX / 2,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(exe, installed);
+        assert!(warning.is_some_and(|w| w.contains("update window")));
+
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            ..LaunchOptions::default()
+        };
+        let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+        let context = chromium.create_context().await.unwrap();
+        context.open_tab(None).await.unwrap();
+    }
 
     /// A target that goes away without `close_tab` (a close that timed out
     /// but still ran, or the page closing itself) is dropped from the list

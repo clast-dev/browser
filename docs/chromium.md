@@ -31,6 +31,68 @@ downloads the build and prints the executable's path.
 1. Pick a Stable version from the index and download the four zips.
 2. Run `sha256sum *.zip`, then update `CHROME_VERSION` and the hashes in
    `download.rs` and in this table together.
-3. Run `cargo test --locked`. The acceptance tests download the new build.
+3. Update `CHROME_RELEASED_AT` to the day that version became Stable.
+4. Run `cargo test --locked`. The acceptance tests download the new build.
 
-The signed updater and the update window from ADR 0034 are not built yet.
+## Updates
+
+ADR 0034 asks for a signed updater and an update window. Both live in
+`crates/engine-chromium/src/release.rs`.
+
+- **Update window.** Eight weeks (`UPDATE_WINDOW`), counted from the
+  release's Stable date. Past it, every start prints a warning and still
+  runs, so CI and offline use keep working. The window is a usability
+  trade-off: a pinned build already misses Chrome's security respins
+  between major releases. Without a trusted key, the warning suggests a
+  newer `clast-browserd` instead of `--update`.
+- **Starting never touches the network** once a build is installed. The
+  daemon uses the newest build it has a verified manifest for, else the
+  pinned one above.
+- **`clast-browserd --update MANIFEST-URL`** fetches the manifest and
+  `MANIFEST-URL.sig`. It accepts the manifest only when the signature
+  verifies against a key in `RELEASE_KEYS` and the version is newer than the
+  current one. It installs the zip only when its SHA-256 matches the
+  manifest, then records the signed manifest in the cache, one file per
+  platform (`release-<platform>.signed`), so targets sharing a cache keep
+  separate records. Each start verifies that copy again and falls back to
+  the pinned build, with a warning, when it does not verify. It also uses
+  the pinned build when the recorded release's build is missing. Concurrent
+  updates on one cache take turns (`update.lock`).
+- **What the signature protects:** the download path. An installed build
+  is trusted as unpacked: whoever can write the cache directory already
+  runs code as this user, so hashing the unpacked files on each start would
+  add cost without protecting anything.
+
+A manifest is JSON, signed with Ed25519 over its exact bytes. The `.sig` file
+holds the 64-byte signature in base64:
+
+```json
+{
+	"version": "158.0.8200.10",
+	"released_at": 1797206400,
+	"builds": {
+		"linux64": {
+			"url": "https://.../chrome-headless-shell-linux64.zip",
+			"sha256": "<64 lowercase hex>"
+		}
+	}
+}
+```
+
+**Not set up yet:** `RELEASE_KEYS` is empty, so every manifest is refused
+and `--update` reports that this build trusts no release signing key. The
+owner creates the key, keeps the private half outside the repository, and
+adds the public half (32 raw bytes) to `RELEASE_KEYS`:
+
+```sh
+openssl genpkey -algorithm ed25519 -out release-key.pem
+openssl pkey -in release-key.pem -pubout -outform DER | tail -c 32 | xxd -i
+openssl pkeyutl -sign -rawin -inkey release-key.pem -in release.json | openssl base64 -A > release.json.sig
+```
+
+Add an offline backup key to `RELEASE_KEYS` alongside the live one. The
+list is compiled in, so every daemon trusts a leaked key until it is
+replaced by a `clast-browserd` release without that key. Until then, a
+manifest signed with the backup key replaces a bad release only when its
+version compares newer than the bad one. Where manifests are published is
+also still open.

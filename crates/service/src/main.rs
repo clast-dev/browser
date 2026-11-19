@@ -4,9 +4,13 @@
 //! ```text
 //! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME]
 //! clast-browserd --install [--cache-dir DIR]
+//! clast-browserd --update MANIFEST-URL [--cache-dir DIR]
 //! ```
 //!
-//! `--install` only downloads the pinned Chromium and prints its path.
+//! `--install` only downloads the current Chromium build and prints its path.
+//! `--update` fetches a signed release manifest (signature at `URL.sig`) and
+//! installs its build when it is newer; see `docs/chromium.md`. Starting
+//! never fetches a manifest, and a build past its update window only warns.
 //! `--window-size` sets the viewport of new tabs (Chromium's default is 800x600).
 //! `--unload-idle-after` unloads a tab no call has used for that long
 //! (`500ms`, `90s`, `10m`; default `10m`, `off` never); its next call
@@ -36,12 +40,14 @@ use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use clast_browser_engine_chromium::{
-    CALL_TIMEOUT, Chromium, LaunchOptions, default_cache_dir, ensure_chrome,
+    CALL_TIMEOUT, Chromium, LaunchOptions, UpdateOutcome, default_cache_dir, ensure_chrome,
+    update_chrome,
 };
 use clast_browser_service::{Config, Service};
 
 enum Mode {
     Install { cache_dir: PathBuf },
+    Update { cache_dir: PathBuf, url: String },
     Serve(Args),
 }
 
@@ -57,7 +63,8 @@ struct Args {
 }
 
 const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME]
-       clast-browserd --install [--cache-dir DIR]";
+       clast-browserd --install [--cache-dir DIR]
+       clast-browserd --update MANIFEST-URL [--cache-dir DIR]";
 
 const DEFAULT_UNLOAD_IDLE_AFTER: Duration = Duration::from_secs(600);
 const DEFAULT_EXIT_IDLE_AFTER: Duration = Duration::from_secs(1800);
@@ -119,6 +126,7 @@ fn parse_args() -> Result<Mode, String> {
     let mut unload_idle_after = None;
     let mut max_loaded_tabs = None;
     let mut exit_idle_after = None;
+    let mut update = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
         let slot = match flag.to_str() {
@@ -130,6 +138,7 @@ fn parse_args() -> Result<Mode, String> {
             Some("--unload-idle-after") => &mut unload_idle_after,
             Some("--max-loaded-tabs") => &mut max_loaded_tabs,
             Some("--exit-idle-after") => &mut exit_idle_after,
+            Some("--update") => &mut update,
             Some("--install") => {
                 install = true;
                 continue;
@@ -143,8 +152,20 @@ fn parse_args() -> Result<Mode, String> {
         ));
     }
     let cache_dir = cache_dir.unwrap_or_else(default_cache_dir);
+    if install && update.is_some() {
+        return Err(format!(
+            "--install and --update are separate modes\n{USAGE}"
+        ));
+    }
     if install {
         return Ok(Mode::Install { cache_dir });
+    }
+    if let Some(url) = update {
+        let url = url
+            .into_os_string()
+            .into_string()
+            .map_err(|url| format!("--update wants a URL, got {url:?}"))?;
+        return Ok(Mode::Update { cache_dir, url });
     }
     Ok(Mode::Serve(Args {
         socket: socket.ok_or(USAGE)?,
@@ -172,6 +193,19 @@ async fn main() -> ExitCode {
         Ok(Mode::Install { cache_dir }) => install(cache_dir).await.map(|exe| {
             println!("{}", exe.display());
         }),
+        Ok(Mode::Update { cache_dir, url }) => {
+            update(cache_dir, url).await.map(|outcome| match outcome {
+                UpdateOutcome::Updated { version, exe } => {
+                    println!(
+                        "installed chrome-headless-shell {version}: {}",
+                        exe.display()
+                    );
+                }
+                UpdateOutcome::UpToDate { version } => {
+                    println!("chrome-headless-shell {version} is current");
+                }
+            })
+        }
         Ok(Mode::Serve(args)) => run(args).await,
         Err(e) => {
             eprintln!("{e}");
@@ -192,6 +226,13 @@ async fn install(cache_dir: PathBuf) -> Result<PathBuf, String> {
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("chrome-headless-shell: {e}"))
+}
+
+async fn update(cache_dir: PathBuf, url: String) -> Result<UpdateOutcome, String> {
+    tokio::task::spawn_blocking(move || update_chrome(&cache_dir, &url))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("update: {e}"))
 }
 
 /// Takes an exclusive lock on `path` (created 0600) for as long as the
