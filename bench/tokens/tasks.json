@@ -1,0 +1,285 @@
+[
+	{
+		"id": "shop-two-items",
+		"page": "shop.html",
+		"prompt": "Add two Blue kettles and one Steel pan to the cart, then check out and wait for the order confirmation.",
+		"expect": ["Order placed: 2 x Blue kettle, 1 x Steel pan · Total: $28.97"],
+		"solution": [
+			["click", "Add Blue kettle to cart"],
+			["click", "Add Blue kettle to cart"],
+			["click", "Add Steel pan to cart"],
+			["click", "Checkout"],
+			["wait", "Order placed"]
+		]
+	},
+	{
+		"id": "shop-search-discount",
+		"page": "shop.html",
+		"prompt": "Search the products for \"lamp\", add the Floor lamp to the cart, apply the discount code SAVE10, then check out and wait for the order confirmation.",
+		"expect": ["Order placed: 1 x Floor lamp · Total: $19.79"],
+		"solution": [
+			["type", "Search products", "lamp"],
+			["click", "Add Floor lamp to cart"],
+			["type", "Discount code", "SAVE10"],
+			["click", "Apply code"],
+			["click", "Checkout"],
+			["wait", "Order placed"]
+		]
+	},
+	{
+		"id": "shop-far-items",
+		"page": "shop.html",
+		"prompt": "Add one Kite and one Tent to the cart, then check out and wait for the order confirmation.",
+		"expect": ["Order placed: 1 x Tent, 1 x Kite · Total: $65.98"],
+		"solution": [
+			["click", "Add Kite to cart"],
+			["click", "Add Tent to cart"],
+			["click", "Checkout"],
+			["wait", "Order placed"]
+		]
+	},
+	{
+		"id": "shop-three-pens",
+		"page": "shop.html",
+		"prompt": "Add three Fountain pens to the cart, then check out and wait for the order confirmation.",
+		"expect": ["Order placed: 3 x Fountain pen · Total: $107.97"],
+		"solution": [
+			["click", "Add Fountain pen to cart"],
+			["click", "Add Fountain pen to cart"],
+			["click", "Add Fountain pen to cart"],
+			["click", "Checkout"],
+			["wait", "Order placed"]
+		]
+	},
+	{
+		"id": "settings-profile-fields",
+		"page": "settings.html",
+		"prompt": "Set the Job title to \"Engineer\" and the City to \"Lisbon\", then save the settings and wait until they are saved.",
+		"expect": ["title=Engineer", "city=Lisbon"],
+		"solution": [
+			["type", "Job title", "Engineer"],
+			["type", "City", "Lisbon"],
+			["click", "Save settings"],
+			["wait", "Saved: "]
+		]
+	},
+	{
+		"id": "settings-notifications-theme",
+		"page": "settings.html",
+		"prompt": "Turn off Product news, turn on the Weekly digest, choose the Dark theme, then save the settings and wait until they are saved.",
+		"expect": ["n_digest=on", "n_marketing=off", "theme=Dark"],
+		"solution": [
+			["click", "Product news"],
+			["click", "Weekly digest"],
+			["click", "Dark"],
+			["click", "Save settings"],
+			["wait", "Saved: "]
+		]
+	},
+	{
+		"id": "settings-private",
+		"page": "settings.html",
+		"prompt": "Make the profile private: turn off Public profile and Show in search. Then save the settings and wait until they are saved.",
+		"expect": ["p_profile=off; p_search=off"],
+		"solution": [
+			["click", "Public profile"],
+			["click", "Show in search"],
+			["click", "Save settings"],
+			["wait", "Saved: "]
+		]
+	},
+	{
+		"id": "settings-bio-site",
+		"page": "settings.html",
+		"prompt": "Set the Website to \"https://sam.example\" and the Bio to \"Hi there\", turn off Replies, then save the settings and wait until they are saved.",
+		"expect": ["site=https://sam.example", "bio=Hi there", "n_replies=off"],
+		"solution": [
+			["type", "Website", "https://sam.example"],
+			["type", "Bio", "Hi there"],
+			["click", "Replies"],
+			["click", "Save settings"],
+			["wait", "Saved: "]
+		]
+	},
+	{
+		"id": "wizard-team",
+		"page": "wizard.html",
+		"prompt": "Sign up as Mia Chen with the email mia@example.test on the Team plan with 3 seats, accept the terms and create the account.",
+		"expect": [
+			"Welcome Mia Chen <mia@example.test>: Team plan with 3 seat(s), plans reviewed: Team"
+		],
+		"solution": [
+			["type", "Full name", "Mia Chen"],
+			["type", "Work email", "mia@example.test"],
+			["click", "Next"],
+			["click", "Choose Team"],
+			["click", "Add seat"],
+			["click", "Add seat"],
+			["click", "Next"],
+			["wait", "Step 3 of 3"],
+			["click", "I accept the terms"],
+			["click", "Create account"]
+		]
+	},
+	{
+		"id": "wizard-free",
+		"page": "wizard.html",
+		"prompt": "Sign up as Raj Patel with the email raj@example.test on the Free plan with 1 seat, accept the terms and create the account.",
+		"expect": [
+			"Welcome Raj Patel <raj@example.test>: Free plan with 1 seat(s), plans reviewed: Free"
+		],
+		"solution": [
+			["type", "Full name", "Raj Patel"],
+			["type", "Work email", "raj@example.test"],
+			["click", "Next"],
+			["click", "Next"],
+			["wait", "Step 3 of 3"],
+			["click", "I accept the terms"],
+			["click", "Create account"]
+		]
+	},
+	{
+		"id": "wizard-business",
+		"page": "wizard.html",
+		"prompt": "Sign up as Lea Roth with the email lea@example.test on the Business plan with 2 seats, accept the terms and create the account.",
+		"expect": [
+			"Welcome Lea Roth <lea@example.test>: Business plan with 2 seat(s), plans reviewed: Business"
+		],
+		"solution": [
+			["type", "Full name", "Lea Roth"],
+			["type", "Work email", "lea@example.test"],
+			["click", "Next"],
+			["click", "Choose Business"],
+			["click", "Add seat"],
+			["click", "Next"],
+			["wait", "Step 3 of 3"],
+			["click", "I accept the terms"],
+			["click", "Create account"]
+		]
+	},
+	{
+		"id": "wizard-back",
+		"page": "wizard.html",
+		"prompt": "Sign up as Tom Ode with the email tom@example.test on the Team plan and go on to the confirmation step. There, go back, switch to the Business plan, add one seat (2 in total), then accept the terms and create the account.",
+		"expect": [
+			"Welcome Tom Ode <tom@example.test>: Business plan with 2 seat(s), plans reviewed: Team then Business"
+		],
+		"solution": [
+			["type", "Full name", "Tom Ode"],
+			["type", "Work email", "tom@example.test"],
+			["click", "Next"],
+			["click", "Choose Team"],
+			["click", "Next"],
+			["wait", "Step 3 of 3"],
+			["click", "Back"],
+			["click", "Choose Business"],
+			["click", "Add seat"],
+			["click", "Next"],
+			["wait", "Step 3 of 3"],
+			["click", "I accept the terms"],
+			["click", "Create account"]
+		]
+	},
+	{
+		"id": "inbox-star-builds",
+		"page": "inbox.html",
+		"prompt": "Star every message about \"Build failed\".",
+		"expect": [
+			"starred [Build failed #2, Build failed #12, Build failed #22, Build failed #32, Build failed #42]"
+		],
+		"solution": [
+			["click", "Star Build failed #2"],
+			["click", "Star Build failed #12"],
+			["click", "Star Build failed #22"],
+			["click", "Star Build failed #32"],
+			["click", "Star Build failed #42"]
+		]
+	},
+	{
+		"id": "inbox-archive-invoices",
+		"page": "inbox.html",
+		"prompt": "Archive every Invoice message.",
+		"expect": [
+			"Inbox 45;",
+			"archived [Invoice #1, Invoice #11, Invoice #21, Invoice #31, Invoice #41]"
+		],
+		"solution": [
+			["click", "Archive Invoice #1"],
+			["click", "Archive Invoice #11"],
+			["click", "Archive Invoice #21"],
+			["click", "Archive Invoice #31"],
+			["click", "Archive Invoice #41"]
+		]
+	},
+	{
+		"id": "inbox-star-and-archive",
+		"page": "inbox.html",
+		"prompt": "Star the message \"Password reset #20\" and archive the message \"Team offsite #7\".",
+		"expect": ["starred [Password reset #20]", "archived [Team offsite #7]"],
+		"solution": [
+			["click", "Star Password reset #20"],
+			["click", "Archive Team offsite #7"]
+		]
+	},
+	{
+		"id": "inbox-archive-sender",
+		"page": "inbox.html",
+		"prompt": "Archive every message from Hana.",
+		"expect": [
+			"archived [Lunch plans #8, Lunch plans #18, Lunch plans #28, Lunch plans #38, Lunch plans #48]"
+		],
+		"solution": [
+			["click", "Archive Lunch plans #8"],
+			["click", "Archive Lunch plans #18"],
+			["click", "Archive Lunch plans #28"],
+			["click", "Archive Lunch plans #38"],
+			["click", "Archive Lunch plans #48"]
+		]
+	},
+	{
+		"id": "people-top-salary",
+		"page": "people.html",
+		"prompt": "Find the person with the highest salary and open their details.",
+		"expect": ["Hal Oduya works in Data at the Osaka office"],
+		"solution": [
+			["wait", "60 people loaded"],
+			["click", "Sort by salary"],
+			["click", "Details for Hal Oduya"],
+			["wait", "works in"]
+		]
+	},
+	{
+		"id": "people-by-name",
+		"page": "people.html",
+		"prompt": "Open the details for Ida Ross.",
+		"expect": ["Ida Ross works in Data at the Berlin office"],
+		"solution": [
+			["wait", "60 people loaded"],
+			["click", "Details for Ida Ross"],
+			["wait", "works in"]
+		]
+	},
+	{
+		"id": "people-first-sorted",
+		"page": "people.html",
+		"prompt": "Sort the directory by name and open the details for the person listed first.",
+		"expect": ["Sorted by name", "Ada Ng works in Support at the Berlin office"],
+		"solution": [
+			["wait", "60 people loaded"],
+			["click", "Sort by name"],
+			["click", "Details for Ada Ng"],
+			["wait", "works in"]
+		]
+	},
+	{
+		"id": "people-lowest-sales",
+		"page": "people.html",
+		"prompt": "Find the lowest-paid person on the Sales team and open their details.",
+		"expect": ["Di Quinn works in Sales at the Osaka office"],
+		"solution": [
+			["wait", "60 people loaded"],
+			["click", "Details for Di Quinn"],
+			["wait", "works in"]
+		]
+	}
+]

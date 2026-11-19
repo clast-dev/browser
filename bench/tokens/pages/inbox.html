@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+	<meta charset="utf-8" />
+	<title>Inbox</title>
+	<nav aria-label="Folders">
+		<a href="#">Inbox</a> <a href="#">Starred</a> <a href="#">Sent</a> <a href="#">Drafts</a>
+		<a href="#">Archive</a> <a href="#">Spam</a> <a href="#">Trash</a>
+	</nav>
+	<main>
+		<h1>Inbox</h1>
+		<label>Filter messages <input id="filter" /></label>
+		<p id="counts" role="status"></p>
+		<ul id="list"></ul>
+	</main>
+	<script>
+		const senders = ['Ana', 'Ben', 'Chen', 'Dara', 'Eli', 'Fay', 'Gus', 'Hana', 'Ivo', 'Jo'];
+		const topics = [
+			'Invoice',
+			'Lunch plans',
+			'Release notes',
+			'Build failed',
+			'Travel booking',
+			'Weekly report',
+			'Design review',
+			'Password reset',
+			'Team offsite',
+			'Budget draft'
+		];
+		const mail = [];
+		for (let i = 0; i < 50; i++) {
+			mail.push({
+				id: i + 1,
+				from: senders[i % 10],
+				subject: topics[(i * 3) % 10] + ' #' + (i + 1),
+				starred: false,
+				archived: false
+			});
+		}
+		function render() {
+			const f = document.getElementById('filter').value.toLowerCase();
+			const list = document.getElementById('list');
+			const shown = mail.filter(
+				(m) => !m.archived && (m.from + ' ' + m.subject).toLowerCase().includes(f)
+			);
+			list.replaceChildren(
+				...shown.map((m) => {
+					const li = document.createElement('li');
+					const t = document.createElement('p');
+					t.textContent = `${m.from}: ${m.subject}${m.starred ? ' (starred)' : ''}`;
+					const star = document.createElement('button');
+					star.textContent = (m.starred ? 'Unstar ' : 'Star ') + m.subject;
+					star.onclick = () => {
+						m.starred = !m.starred;
+						render();
+					};
+					const arc = document.createElement('button');
+					arc.textContent = 'Archive ' + m.subject;
+					arc.onclick = () => {
+						m.archived = true;
+						render();
+					};
+					li.append(t, star, arc);
+					return li;
+				})
+			);
+			const starred = mail.filter((m) => m.starred).map((m) => m.subject);
+			const archived = mail.filter((m) => m.archived).map((m) => m.subject);
+			document.getElementById('counts').textContent =
+				`Inbox ${mail.length - archived.length}; starred [${starred.join(', ')}]; archived [${archived.join(', ')}]`;
+		}
+		document.getElementById('filter').addEventListener('input', render);
+		render();
+	</script>
+</html>

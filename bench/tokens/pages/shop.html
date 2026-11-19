@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+	<meta charset="utf-8" />
+	<title>Shop</title>
+	<header>
+		<nav aria-label="Main">
+			<a href="#">Home</a> <a href="#">New</a> <a href="#">Kitchen</a> <a href="#">Garden</a>
+			<a href="#">Office</a> <a href="#">Outdoor</a> <a href="#">Toys</a> <a href="#">Sale</a>
+			<a href="#">Help</a> <a href="#">Account</a>
+		</nav>
+		<label>Search products <input id="q" type="search" /></label>
+	</header>
+	<main>
+		<h1>All products</h1>
+		<ul id="grid"></ul>
+		<aside aria-label="Cart">
+			<h2>Cart</h2>
+			<p id="cart">Cart is empty</p>
+			<label>Discount code <input id="code" /></label>
+			<button id="apply">Apply code</button>
+			<p id="total">Total: $0.00</p>
+			<button id="checkout">Checkout</button>
+			<p id="order" role="status"></p>
+		</aside>
+	</main>
+	<footer>
+		<p>Free shipping over $50. Returns within 30 days.</p>
+		<a href="#">Privacy</a> <a href="#">Terms</a> <a href="#">Contact</a> <a href="#">Careers</a>
+	</footer>
+	<script>
+		const names = [
+			'Blue kettle',
+			'Red kettle',
+			'Steel pan',
+			'Cast iron pan',
+			'Bamboo board',
+			'Oak board',
+			'Garden hose',
+			'Hose reel',
+			'Seed tray',
+			'Plant pot',
+			'Watering can',
+			'Pruning shears',
+			'Desk lamp',
+			'Floor lamp',
+			'Notebook',
+			'Fountain pen',
+			'Stapler',
+			'Paper tray',
+			'Camping chair',
+			'Tent',
+			'Sleeping bag',
+			'Head torch',
+			'Water bottle',
+			'Cool box',
+			'Wooden train',
+			'Puzzle box',
+			'Kite',
+			'Yo-yo',
+			'Board game',
+			'Card deck',
+			'Tea towel',
+			'Oven glove',
+			'Apron',
+			'Spice rack',
+			'Salt mill',
+			'Pepper mill',
+			'Door mat',
+			'Umbrella',
+			'Wall clock',
+			'Photo frame'
+		];
+		const items = names.map((name, i) => ({ name, price: 4 + ((i * 7) % 37) + 0.99, qty: 0 }));
+		let discount = 0;
+		const money = (n) => '$' + n.toFixed(2);
+		function render() {
+			const q = document.getElementById('q').value.toLowerCase();
+			const grid = document.getElementById('grid');
+			grid.replaceChildren(
+				...items
+					.filter((it) => it.name.toLowerCase().includes(q))
+					.map((it) => {
+						const li = document.createElement('li');
+						const h = document.createElement('h3');
+						h.textContent = it.name;
+						const p = document.createElement('p');
+						p.textContent = money(it.price) + ' · In stock · Ships in 2 days';
+						const b = document.createElement('button');
+						b.textContent = 'Add ' + it.name + ' to cart';
+						b.onclick = () => {
+							it.qty++;
+							summary();
+						};
+						li.append(h, p, b);
+						return li;
+					})
+			);
+		}
+		function summary() {
+			const inCart = items.filter((it) => it.qty > 0);
+			document.getElementById('cart').textContent = inCart.length
+				? 'In cart: ' + inCart.map((it) => it.qty + ' x ' + it.name).join(', ')
+				: 'Cart is empty';
+			const sum = inCart.reduce((s, it) => s + it.qty * it.price, 0) * (1 - discount);
+			document.getElementById('total').textContent = 'Total: ' + money(sum);
+		}
+		document.getElementById('q').addEventListener('input', render);
+		document.getElementById('apply').onclick = () => {
+			const ok = document.getElementById('code').value.trim().toUpperCase() === 'SAVE10';
+			discount = ok ? 0.1 : 0;
+			document.getElementById('order').textContent = ok ? 'Code SAVE10 applied' : 'Unknown code';
+			summary();
+		};
+		document.getElementById('checkout').onclick = () => {
+			const inCart = items.filter((it) => it.qty > 0);
+			const order = document.getElementById('order');
+			if (!inCart.length) {
+				order.textContent = 'Add something to the cart first';
+				return;
+			}
+			order.textContent = 'Checking out...';
+			setTimeout(() => {
+				order.textContent =
+					'Order placed: ' +
+					document.getElementById('cart').textContent.replace('In cart: ', '') +
+					' · ' +
+					document.getElementById('total').textContent;
+			}, 600);
+		};
+		render();
+	</script>
+</html>

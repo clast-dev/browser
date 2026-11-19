@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+	<meta charset="utf-8" />
+	<title>Settings</title>
+	<nav aria-label="Settings sections">
+		<a href="#">Profile</a> <a href="#">Notifications</a> <a href="#">Privacy</a>
+		<a href="#">Billing</a> <a href="#">Integrations</a> <a href="#">Danger zone</a>
+	</nav>
+	<main>
+		<h1>Account settings</h1>
+		<form id="f" onsubmit="return false;">
+			<fieldset>
+				<legend>Profile</legend>
+				<label>Display name <input name="display" value="Sam Lee" /></label>
+				<label>Email <input name="email" value="sam@example.test" /></label>
+				<label>Job title <input name="title" value="" /></label>
+				<label>Company <input name="company" value="Acme" /></label>
+				<label>City <input name="city" value="" /></label>
+				<label>Website <input name="site" value="" /></label>
+				<label>Bio <textarea name="bio"></textarea></label>
+			</fieldset>
+			<fieldset>
+				<legend>Notifications</legend>
+				<label><input type="checkbox" name="n_mentions" checked /> Mentions</label>
+				<label><input type="checkbox" name="n_replies" checked /> Replies</label>
+				<label><input type="checkbox" name="n_digest" /> Weekly digest</label>
+				<label><input type="checkbox" name="n_marketing" checked /> Product news</label>
+				<label><input type="checkbox" name="n_security" checked /> Security alerts</label>
+			</fieldset>
+			<fieldset>
+				<legend>Theme</legend>
+				<label><input type="radio" name="theme" value="System" checked /> System</label>
+				<label><input type="radio" name="theme" value="Light" /> Light</label>
+				<label><input type="radio" name="theme" value="Dark" /> Dark</label>
+			</fieldset>
+			<fieldset>
+				<legend>Privacy</legend>
+				<label><input type="checkbox" name="p_profile" checked /> Public profile</label>
+				<label><input type="checkbox" name="p_search" checked /> Show in search</label>
+				<label><input type="checkbox" name="p_activity" /> Show activity</label>
+			</fieldset>
+			<button id="save">Save settings</button>
+			<button id="reset" type="button">Reset</button>
+		</form>
+		<section aria-label="Saved state">
+			<h2>Saved</h2>
+			<p id="saved" role="status">Nothing saved yet</p>
+		</section>
+	</main>
+	<script>
+		const form = document.getElementById('f');
+		document.getElementById('save').onclick = () => {
+			const parts = [];
+			for (const el of form.elements) {
+				if (!el.name) continue;
+				if (el.type === 'checkbox') parts.push(el.name + '=' + (el.checked ? 'on' : 'off'));
+				else if (el.type === 'radio') {
+					if (el.checked) parts.push('theme=' + el.value);
+				} else parts.push(el.name + '=' + (el.value || '-'));
+			}
+			const saved = document.getElementById('saved');
+			saved.textContent = 'Saving...';
+			setTimeout(() => (saved.textContent = 'Saved: ' + parts.join('; ')), 400);
+		};
+		document.getElementById('reset').onclick = () => {
+			form.reset();
+			document.getElementById('saved').textContent = 'Form reset, nothing saved';
+		};
+	</script>
+</html>

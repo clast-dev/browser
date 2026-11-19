@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+	<meta charset="utf-8" />
+	<title>Sign up</title>
+	<header>
+		<nav aria-label="Main">
+			<a href="#">Product</a> <a href="#">Pricing</a> <a href="#">Docs</a> <a href="#">Log in</a>
+		</nav>
+	</header>
+	<main>
+		<h1 id="step">Step 1 of 3: About you</h1>
+		<section id="body"></section>
+		<p id="msg" role="status"></p>
+	</main>
+	<script>
+		// reviewed: the plan shown each time the confirmation step opened.
+		const data = { name: '', email: '', plan: 'Free', seats: 1, reviewed: [] };
+		const body = document.getElementById('body');
+		const msg = document.getElementById('msg');
+		function field(label, key) {
+			const l = document.createElement('label');
+			l.textContent = label + ' ';
+			const i = document.createElement('input');
+			i.value = data[key];
+			i.oninput = () => (data[key] = i.value);
+			l.append(i);
+			return l;
+		}
+		function button(text, fn) {
+			const b = document.createElement('button');
+			b.textContent = text;
+			b.onclick = fn;
+			return b;
+		}
+		function step1() {
+			document.getElementById('step').textContent = 'Step 1 of 3: About you';
+			body.replaceChildren(
+				field('Full name', 'name'),
+				field('Work email', 'email'),
+				button('Next', () => {
+					if (!data.name || !data.email.includes('@')) {
+						msg.textContent = 'Enter a name and a valid email';
+						return;
+					}
+					msg.textContent = '';
+					step2();
+				})
+			);
+		}
+		let checking = null;
+		function step2() {
+			document.getElementById('step').textContent = 'Step 2 of 3: Choose a plan';
+			const plans = ['Free', 'Team', 'Business'].map((p) =>
+				button((data.plan === p ? 'Selected: ' : 'Choose ') + p, () => {
+					data.plan = p;
+					step2();
+				})
+			);
+			const seats = document.createElement('p');
+			seats.textContent = 'Seats: ' + data.seats;
+			body.replaceChildren(
+				...plans,
+				seats,
+				button('Add seat', () => {
+					data.seats++;
+					step2();
+				}),
+				button('Back', () => {
+					clearTimeout(checking);
+					checking = null;
+					msg.textContent = '';
+					step1();
+				}),
+				button('Next', () => {
+					if (checking) return;
+					msg.textContent = 'Checking plan...';
+					checking = setTimeout(() => {
+						checking = null;
+						msg.textContent = '';
+						step3();
+					}, 500);
+				})
+			);
+		}
+		function step3() {
+			data.reviewed.push(data.plan);
+			document.getElementById('step').textContent = 'Step 3 of 3: Confirm';
+			const p = document.createElement('p');
+			p.textContent = `${data.name} <${data.email}>, plan ${data.plan}, ${data.seats} seat(s)`;
+			const terms = document.createElement('label');
+			const box = document.createElement('input');
+			box.type = 'checkbox';
+			terms.append(box, ' I accept the terms');
+			body.replaceChildren(
+				p,
+				terms,
+				button('Back', step2),
+				button('Create account', () => {
+					if (!box.checked) {
+						msg.textContent = 'Accept the terms first';
+						return;
+					}
+					document.getElementById('step').textContent = 'Done';
+					body.replaceChildren();
+					msg.textContent =
+						`Welcome ${data.name} <${data.email}>: ${data.plan} plan with ${data.seats} seat(s), ` +
+						`plans reviewed: ${data.reviewed.join(' then ')}`;
+				})
+			);
+		}
+		step1();
+	</script>
+</html>

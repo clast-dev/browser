@@ -3,6 +3,7 @@
 Does one shared browser use less memory than one browser per agent? This
 bench answers it for the real service (#613,
 replacing the pre-build baseline in ADR 0034).
+ADR 0034's other measurement, tokens per completed task, is in [tokens/](tokens/README.md).
 
 ```sh
 cd browser

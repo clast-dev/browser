@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+	<meta charset="utf-8" />
+	<title>People</title>
+	<nav aria-label="Main">
+		<a href="#">Dashboard</a> <a href="#">People</a> <a href="#">Teams</a> <a href="#">Reports</a>
+	</nav>
+	<main>
+		<h1>People directory</h1>
+		<p id="state" role="status">Loading people...</p>
+		<button id="sort-name">Sort by name</button>
+		<button id="sort-salary">Sort by salary</button>
+		<table>
+			<thead>
+				<tr>
+					<th>Name</th>
+					<th>Team</th>
+					<th>Salary</th>
+					<th>Action</th>
+				</tr>
+			</thead>
+			<tbody id="rows"></tbody>
+		</table>
+		<section aria-label="Details">
+			<h2>Details</h2>
+			<p id="details">Pick a person</p>
+		</section>
+	</main>
+	<script>
+		const first = ['Ada', 'Bo', 'Cy', 'Di', 'Ed', 'Flo', 'Gil', 'Hal', 'Ida', 'Jay', 'Kim', 'Lou'];
+		const last = ['Park', 'Ng', 'Oduya', 'Quinn', 'Ross'];
+		const teams = ['Platform', 'Web', 'Data', 'Sales', 'Support'];
+		let people = [];
+		for (let i = 0; i < 60; i++) {
+			people.push({
+				name: first[i % 12] + ' ' + last[Math.floor(i / 12)],
+				team: teams[(i * 7) % 5],
+				salary: 50000 + ((i * 7919) % 70) * 1000,
+				office: ['Berlin', 'Lagos', 'Lima', 'Osaka'][i % 4]
+			});
+		}
+		function render() {
+			document.getElementById('rows').replaceChildren(
+				...people.map((p) => {
+					const tr = document.createElement('tr');
+					for (const v of [p.name, p.team, '$' + p.salary.toLocaleString('en-US')]) {
+						const td = document.createElement('td');
+						td.textContent = v;
+						tr.append(td);
+					}
+					const td = document.createElement('td');
+					const b = document.createElement('button');
+					b.textContent = 'Details for ' + p.name;
+					b.onclick = () => {
+						document.getElementById('details').textContent = 'Loading details...';
+						setTimeout(() => {
+							document.getElementById('details').textContent =
+								`${p.name} works in ${p.team} at the ${p.office} office`;
+						}, 400);
+					};
+					td.append(b);
+					tr.append(td);
+					return tr;
+				})
+			);
+		}
+		document.getElementById('sort-name').onclick = () => {
+			people.sort((a, b) => a.name.localeCompare(b.name));
+			document.getElementById('state').textContent = 'Sorted by name';
+			render();
+		};
+		document.getElementById('sort-salary').onclick = () => {
+			people.sort((a, b) => b.salary - a.salary || a.name.localeCompare(b.name));
+			document.getElementById('state').textContent = 'Sorted by salary, highest first';
+			render();
+		};
+		setTimeout(() => {
+			const state = document.getElementById('state');
+			// A sort clicked during the load already rendered and set its own status.
+			if (state.textContent.startsWith('Loading')) state.textContent = '60 people loaded';
+			render();
+		}, 700);
+	</script>
+</html>
