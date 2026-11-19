@@ -153,7 +153,7 @@ pub async fn record(mut events: broadcast::Receiver<Event>, session: String, log
 
 /// A fresh copy of at most [`MAX_TEXT`] bytes, so a huge page string never
 /// stays behind as an oversized allocation.
-fn bounded(s: &str) -> String {
+pub(crate) fn bounded(s: &str) -> String {
     if s.len() <= MAX_TEXT {
         return s.to_owned();
     }

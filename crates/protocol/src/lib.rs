@@ -4,7 +4,8 @@
 //! [`ClientMessage::Hello`] carrying a token; the service answers with
 //! [`ServerMessage::Welcome`] or a [`ServerMessage::Rejected`] and closes. After
 //! that the client sends [`ClientMessage::Request`]s and gets one
-//! [`ServerMessage::Response`] per request id. The SDK is the only intended
+//! [`ServerMessage::Response`] per request id, until an [`Op::Subscribe`]
+//! turns the connection into an event stream. The SDK is the only intended
 //! client; nothing in here exposes the engine's own protocol (no raw CDP).
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,8 @@ use serde::{Deserialize, Serialize};
 /// longer need a bump. A new [`Op`] (such as `workflow`) needs no bump
 /// either, but only works one way: an older service cannot decode it and
 /// closes the connection, so ship the service no older than its clients.
+/// The same holds for `subscribe`; a client that never subscribes never
+/// receives an [`ServerMessage::Event`].
 pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -42,6 +45,89 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         notice: Option<Notice>,
     },
+    /// One event on a connection that sent [`Op::Subscribe`].
+    Event {
+        event: Event,
+    },
+}
+
+/// What happened in the subscribed workspace, in order. Tab ids are the
+/// ones the client uses; URLs and titles are page-controlled.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Event {
+    /// Comes before the tab's first navigation event.
+    TabOpened {
+        tab: String,
+    },
+    TabClosed {
+        tab: String,
+    },
+    /// The main frame started loading a new document.
+    NavigationStarted {
+        tab: String,
+        url: String,
+    },
+    /// The main frame committed a new document: refs from before are stale.
+    /// Its `load_state` starts over at `loading`.
+    NavigationCommitted {
+        tab: String,
+        url: String,
+    },
+    /// A navigation ended unfinished: no document came (an HTTP 204, a
+    /// download; the tab keeps its document), or the committed one stopped
+    /// loading before its load event (the tab shows what loaded).
+    NavigationFailed {
+        tab: String,
+        url: String,
+    },
+    /// The URL changed within the document (history API, fragment); refs
+    /// stay valid.
+    UrlChanged {
+        tab: String,
+        url: String,
+    },
+    TitleChanged {
+        tab: String,
+        url: String,
+        title: Untrusted,
+    },
+    /// The main document's `document.readyState`; `complete` means its
+    /// navigation finished.
+    LoadState {
+        tab: String,
+        state: LoadState,
+    },
+    /// A notice a response of this workspace carried, also on any other
+    /// connection.
+    Notice {
+        notice: Notice,
+    },
+    /// Events were dropped for this subscriber: it read too slowly
+    /// (`missed` counts them), or the service fell behind the browser
+    /// (`missed` absent: the count is unknown). The next events are the
+    /// newest. Read the state again (list tabs) to catch up.
+    Lagged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        missed: Option<u64>,
+    },
+    /// The browser ended: it crashed (`crashed`) or exited while every
+    /// workspace was idle. Every tab of the workspace is gone and its id
+    /// retired; the next call starts a new browser.
+    BrowserExited {
+        crashed: bool,
+    },
+    /// An event this client does not know yet, from a newer service.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadState {
+    Loading,
+    Interactive,
+    Complete,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -189,6 +275,13 @@ pub enum Op {
     Evidence {
         handle: String,
     },
+    /// Turns this connection into the workspace's event stream: after the
+    /// [`Reply::Done`], the service sends only [`ServerMessage::Event`]s,
+    /// from that point on, and closes the connection when the client sends
+    /// anything more. Events never cross workspaces. A subscriber that
+    /// reads too slowly misses events and gets [`Event::Lagged`]; it never
+    /// holds up the service.
+    Subscribe,
 }
 
 /// One step of a workflow, such as `{"step":"click","selector":"#go"}` or
@@ -887,6 +980,34 @@ mod tests {
             let err = serde_json::from_str::<Step>(bad).unwrap_err();
             assert!(!err.to_string().is_empty(), "{bad}");
         }
+    }
+
+    #[test]
+    fn events_are_tagged_by_kind_and_unknown_ones_decode() {
+        let msg = ServerMessage::Event {
+            event: Event::LoadState {
+                tab: "t1".into(),
+                state: LoadState::Complete,
+            },
+        };
+        let line = serde_json::to_string(&msg).unwrap();
+        assert_eq!(
+            line,
+            r#"{"type":"event","event":{"kind":"load_state","tab":"t1","state":"complete"}}"#
+        );
+        assert_eq!(serde_json::from_str::<ServerMessage>(&line).unwrap(), msg);
+        let notice = Event::Notice {
+            notice: Notice::Restarted,
+        };
+        let line = serde_json::to_string(&notice).unwrap();
+        assert_eq!(line, r#"{"kind":"notice","notice":{"kind":"restarted"}}"#);
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), notice);
+        let newer: Event = serde_json::from_str(r#"{"kind":"tab_moved","tab":"t1"}"#).unwrap();
+        assert_eq!(newer, Event::Unknown);
+        assert_eq!(
+            serde_json::to_string(&Op::Subscribe).unwrap(),
+            r#"{"op":"subscribe"}"#
+        );
     }
 
     #[test]

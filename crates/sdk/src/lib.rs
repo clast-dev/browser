@@ -23,10 +23,10 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub use clast_browser_protocol::{
-    Area, Condition, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, EvidenceHandle,
-    EvidenceKind, FailedStep, Level, LoadTimings, LongTask, NetworkLog, NetworkRequest, Notice,
-    Recording, ResponseBody, Role, Snapshot, Step, Target, TraceSummary, Untrusted, Usage,
-    WorkflowReport,
+    Area, Condition, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Event,
+    EvidenceHandle, EvidenceKind, FailedStep, Level, LoadState, LoadTimings, LongTask, NetworkLog,
+    NetworkRequest, Notice, Recording, ResponseBody, Role, Snapshot, Step, Target, TraceSummary,
+    Untrusted, Usage, WorkflowReport,
 };
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
@@ -445,6 +445,20 @@ impl Client {
         }
     }
 
+    /// Turns this connection into the workspace's event stream: tabs
+    /// opened and closed, navigations, titles, load states and the notices
+    /// any connection's responses carry, in order, from this call on. Keep
+    /// another connection for requests. A subscriber that falls behind gets
+    /// [`Event::Lagged`] and should read the state again.
+    pub async fn subscribe(mut self) -> Result<Subscription> {
+        self.done(Op::Subscribe).await?;
+        Ok(Subscription {
+            reader: self.reader,
+            partial: Vec::new(),
+            _writer: self.writer,
+        })
+    }
+
     async fn done(&mut self, op: Op) -> Result<()> {
         match self.request(op).await? {
             Reply::Done => Ok(()),
@@ -503,6 +517,37 @@ impl Client {
     }
 }
 
+/// A workspace's event stream, from [`Client::subscribe`]. Dropping it
+/// ends the subscription.
+pub struct Subscription {
+    reader: BufReader<OwnedReadHalf>,
+    /// The part of the next line read so far. Kept here so a cancelled
+    /// [`Subscription::next`] loses nothing.
+    partial: Vec<u8>,
+    /// Kept open: the service ends the stream when this side closes.
+    _writer: OwnedWriteHalf,
+}
+
+impl Subscription {
+    /// The next event; `None` once the service closed the stream.
+    /// Cancellation safe: a `select!` may drop it and call it again.
+    pub async fn next(&mut self) -> Result<Option<Event>> {
+        // `read_until` keeps what it read in `partial` when cancelled.
+        if self.reader.read_until(b'\n', &mut self.partial).await? == 0 && self.partial.is_empty() {
+            return Ok(None);
+        }
+        let line = std::mem::take(&mut self.partial);
+        let message = serde_json::from_slice(&line).map_err(|e| {
+            let line = String::from_utf8_lossy(&line);
+            Error::Protocol(format!("{e}: {line}"))
+        })?;
+        match message {
+            ServerMessage::Event { event } => Ok(Some(event)),
+            other => Err(Error::Protocol(format!("expected an event, got {other:?}"))),
+        }
+    }
+}
+
 fn unexpected(reply: Reply) -> Error {
     Error::Protocol(format!("unexpected reply {reply:?}"))
 }
@@ -516,5 +561,34 @@ pub fn describe_notice(notice: &Notice) -> String {
         ),
         Notice::Restarted => "notice: the browser had exited while every workspace was idle and was started again for this call. All earlier tabs, cookies and storage are gone; old tab ids answer unknown_tab.".to_owned(),
         Notice::Unknown => "notice: the service sent a notice this version does not understand; take a snapshot or list tabs to check the state.".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `select!` that drops `next` mid-line must not lose the bytes it
+    /// read (Codex critic on #673).
+    #[tokio::test]
+    async fn a_cancelled_next_keeps_the_partial_line() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let (read, writer) = ours.into_split();
+        let mut sub = Subscription {
+            reader: BufReader::new(read),
+            partial: Vec::new(),
+            _writer: writer,
+        };
+        let line = br#"{"type":"event","event":{"kind":"tab_closed","tab":"t1"}}"#;
+        let (head, tail) = line.split_at(20);
+        theirs.write_all(head).await.unwrap();
+        let cut = tokio::time::timeout(std::time::Duration::from_millis(50), sub.next()).await;
+        assert!(cut.is_err(), "no whole line yet");
+        theirs.write_all(tail).await.unwrap();
+        theirs.write_all(b"\n").await.unwrap();
+        let event = sub.next().await.unwrap();
+        assert_eq!(event, Some(Event::TabClosed { tab: "t1".into() }));
+        drop(theirs);
+        assert_eq!(sub.next().await.unwrap(), None);
     }
 }

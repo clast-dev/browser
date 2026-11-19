@@ -3,6 +3,7 @@
 
 mod cdp;
 mod download;
+mod events;
 mod evidence;
 mod movie;
 mod navigation;
@@ -19,8 +20,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, ConsoleMessage, Context, Engine, EngineError, NetworkRequest,
-    PageSnapshot, Recorded, Recording, ResponseBody, Result, Screenshot, TabId, TabInfo,
-    TraceSummary, Usage,
+    PageSnapshot, Recorded, Recording, ResponseBody, Result, Screenshot, TabEvent, TabEventKind,
+    TabId, TabInfo, TraceSummary, Usage,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -175,6 +176,7 @@ impl Engine for Chromium {
             Capability::ChromiumTrace,
             Capability::ChromiumRecord,
             Capability::Budget,
+            Capability::Events,
         ]
     }
 
@@ -207,6 +209,7 @@ impl Engine for Chromium {
             tabs: Mutex::default(),
             next_tab: AtomicU64::new(1),
             budget: std::sync::Mutex::default(),
+            events: tokio::sync::broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
         })))
     }
 
@@ -240,6 +243,8 @@ mod shared {
         pub(crate) next_tab: AtomicU64,
         /// Locked only inside the `tabs` lock, never across an await.
         pub(crate) budget: std::sync::Mutex<Budget>,
+        /// Tab events for [`Context::events`], from each tab's watcher.
+        pub(crate) events: tokio::sync::broadcast::Sender<TabEvent>,
     }
 }
 use shared::Shared;
@@ -309,6 +314,24 @@ impl Drop for TargetGuard {
         if let Some(target) = self.target.take() {
             self.cdp
                 .send_and_forget(None, "Target.closeTarget", json!({ "targetId": target }));
+        }
+    }
+}
+
+/// Closes a tab whose open was cancelled during its first load, unless
+/// `context` was taken.
+struct Opening {
+    context: Option<ChromiumContext>,
+    tab: TabId,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some(context) = self.context.take() {
+            let tab = self.tab.clone();
+            tokio::spawn(async move {
+                let _ = context.close_tab(&tab).await;
+            });
         }
     }
 }
@@ -399,6 +422,10 @@ struct Tab {
     /// Console and network evidence, filled by `recorder`.
     log: Arc<std::sync::Mutex<evidence::Log>>,
     recorder: tokio::task::AbortHandle,
+    /// Sends the tab's events ([`events::watch`]).
+    watcher: tokio::task::AbortHandle,
+    /// False once closed; the watcher sends only under this lock while true.
+    open: Arc<std::sync::Mutex<bool>>,
     /// When a call last needed the page; idle unloading reads it.
     last_used: std::sync::Mutex<Instant>,
     /// A trace runs in this tab's session; unloading would lose it.
@@ -444,6 +471,7 @@ impl Drop for InUse {
 impl Drop for Tab {
     fn drop(&mut self) {
         self.recorder.abort();
+        self.watcher.abort();
         // A closed tab's recording is discarded with its unfinished file.
         if let Some(r) = self.recording.get_mut().take() {
             r.done.abort();
@@ -497,6 +525,11 @@ impl Refs {
 }
 
 impl Shared {
+    fn emit(&self, tab: &TabId, kind: TabEventKind) {
+        let tab = tab.clone();
+        let _ = self.events.send(TabEvent { tab, kind });
+    }
+
     /// URL and title of every page target in this context, by target id.
     async fn live_targets(&self) -> Result<HashMap<String, (String, String)>> {
         let reply = self
@@ -603,7 +636,13 @@ impl Shared {
             target: Some(self.create_target().await?),
         };
         let target = guard.target.clone().unwrap_or_default();
-        let fresh = Arc::new(self.attach(&target, None, log, info.revision + 1).await?);
+        // Its events wait until it replaces the unloaded tab: one closed
+        // meanwhile sends none after its `Closed` (Codex review on #673).
+        let (registered, gate) = tokio::sync::oneshot::channel();
+        let fresh = self
+            .attach(tab, &target, log, Some(gate), info.revision + 1)
+            .await?;
+        let fresh = Arc::new(fresh);
         let url = info.url;
         let shown = if blank { "about:blank" } else { url.as_str() };
         if let Some(wait) = wait {
@@ -644,6 +683,7 @@ impl Shared {
                 registry.insert(tab.0.clone(), Slot::Live(fresh.clone()));
                 drop(admission);
                 guard.target = None;
+                let _ = registered.send(());
                 Ok((InUse(fresh), true))
             }
             other => {
@@ -728,6 +768,12 @@ impl Shared {
                 .await
                 .is_ok_and(|l| !l.contains_key(target));
         let mut registry = self.tabs.lock().await;
+        if gone {
+            // Its page is gone: its watcher sends nothing more, also not
+            // after a close of the parked tab (round 3 on #673), which
+            // needs this registry lock.
+            *tab.open.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        }
         let ours = matches!(registry.get(id), Some(Slot::Unloaded(p)) if Arc::ptr_eq(&p.restoring, &restoring));
         match (ours, gone, info) {
             (true, true, Ok((url, title))) => {
@@ -921,12 +967,14 @@ impl Shared {
             .ok_or_else(|| EngineError::Engine("frame tree without a main frame".into()))
     }
 
-    /// Attaches to a new target and enables the events tabs rely on.
+    /// Attaches to a new target for tab `id` and enables the events tabs
+    /// rely on. Its events wait for `gate`, if given ([`events::watch`]).
     async fn attach(
         &self,
+        id: &TabId,
         target: &str,
-        url: Option<&str>,
         log: Arc<std::sync::Mutex<evidence::Log>>,
+        gate: Option<tokio::sync::oneshot::Receiver<()>>,
         initial_revision: u64,
     ) -> Result<Tab> {
         let attached = self
@@ -947,8 +995,20 @@ impl Shared {
             Arc::clone(&log),
         ))
         .abort_handle();
+        let open = Arc::new(std::sync::Mutex::new(true));
+        let watcher = tokio::spawn(events::watch(
+            self.cdp.subscribe(),
+            session.clone(),
+            target.to_owned(),
+            (id.clone(), open.clone()),
+            self.events.clone(),
+            gate,
+        ))
+        .abort_handle();
         let tab = Tab {
             target: target.to_owned(),
+            open,
+            watcher,
             session,
             revision,
             refs: Mutex::default(),
@@ -963,6 +1023,19 @@ impl Shared {
         };
         self.call(&tab, "Page.enable", json!({})).await?;
         self.call(&tab, "Runtime.enable", json!({})).await?;
+        // Title changes for the watcher, from every later document.
+        self.call(
+            &tab,
+            "Runtime.addBinding",
+            json!({ "name": events::TITLE_BINDING, "executionContextName": events::TITLE_WORLD }),
+        )
+        .await?;
+        self.call(
+            &tab,
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": events::TITLE_WATCH, "worldName": events::TITLE_WORLD }),
+        )
+        .await?;
         // Chromium keeps bodies for `response_body` within these bounds; a
         // larger one is dropped there, so the daemon never reads it whole.
         self.call(
@@ -977,10 +1050,6 @@ impl Shared {
             json!({ "enabled": true }),
         )
         .await?;
-        if let Some(url) = url {
-            self.navigate_tab(&tab, url).await?;
-            self.forget_initial_blank(&tab).await?;
-        }
         Ok(tab)
     }
 
@@ -1257,7 +1326,16 @@ impl Context for ChromiumContext {
             cdp: self.cdp.clone(),
             target: Some(target_id.clone()),
         };
-        let tab = match self.attach(&target_id, url, Arc::default(), 1).await {
+        let id = TabId(format!(
+            "t{}",
+            self.next_tab.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Its events wait until it is announced.
+        let (announced, gate) = tokio::sync::oneshot::channel();
+        let tab = match self
+            .attach(&id, &target_id, Arc::default(), Some(gate), 1)
+            .await
+        {
             Ok(tab) => Arc::new(tab),
             Err(e) => {
                 // The client never gets an id for it, so nobody else could
@@ -1267,14 +1345,52 @@ impl Context for ChromiumContext {
                 return Err(e);
             }
         };
-        // Idle counts from the end of the open, not before its load.
         tab.touch();
-        let id = format!("t{}", self.next_tab.fetch_add(1, Ordering::Relaxed));
+        // Registered and announced before its first load, so a subscriber
+        // can list, use or close it while a slow page loads.
+        // Announced under the registry lock: no close can come first.
         let mut registry = self.tabs.lock().await;
-        registry.insert(id.clone(), Slot::Live(tab));
+        registry.insert(id.0.clone(), Slot::Live(tab.clone()));
+        self.emit(&id, TabEventKind::Opened);
+        // Inside the registry lock, so no admission counts the tab twice.
         drop(admission);
+        drop(registry);
         guard.target = None;
-        Ok(TabId(id))
+        let _ = announced.send(());
+        let Some(url) = url else {
+            return Ok(id);
+        };
+        // Idle counts from the end of the open, not before its load.
+        let tab = InUse(tab);
+        // A failed or cancelled load closes the tab: the caller never got
+        // its id. Holding `tab` keeps it from being unloaded meanwhile.
+        let mut opening = Opening {
+            context: Some(ChromiumContext(self.0.clone())),
+            tab: id.clone(),
+        };
+        let loaded = async {
+            let _busy = tab.busy.lock().await;
+            self.navigate_tab(&tab, url).await?;
+            // Going back must not reach the blank page it started on.
+            self.forget_initial_blank(&tab).await
+        }
+        .await;
+        drop(tab);
+        match loaded {
+            Ok(()) => {
+                opening.context = None;
+                Ok(id)
+            }
+            Err(e) => {
+                opening.context = None;
+                let _ = self.close_tab(&id).await;
+                Err(e)
+            }
+        }
+    }
+
+    fn events(&self) -> Result<tokio::sync::broadcast::Receiver<TabEvent>> {
+        Ok(self.0.events.subscribe())
     }
 
     /// An unloaded tab answers with what it showed when it was unloaded.
@@ -1393,6 +1509,7 @@ impl Context for ChromiumContext {
                     Some(Slot::Unloaded(_)) => {
                         // No page behind it.
                         registry.remove(&tab.0);
+                        self.emit(tab, TabEventKind::Closed);
                         return Ok(());
                     }
                     Some(Slot::Live(t)) => break t.clone(),
@@ -1413,7 +1530,15 @@ impl Context for ChromiumContext {
         {
             return Err(engine(e));
         }
-        self.tabs.lock().await.remove(&tab.0);
+        if self.tabs.lock().await.remove(&tab.0).is_some() {
+            // A call in flight may hold the tab a while longer; its page
+            // sends nothing after the close, not even from a watcher that
+            // is sending right now.
+            entry.watcher.abort();
+            let mut open = entry.open.lock().unwrap_or_else(|e| e.into_inner());
+            *open = false;
+            self.emit(tab, TabEventKind::Closed);
+        }
         Ok(())
     }
 
@@ -1837,6 +1962,10 @@ impl Context for ChromiumContext {
             }),
         )
         .await?;
+        // Taken here, not when the task first runs: a busy runtime can poll
+        // it after this call has replied, and the recording would then
+        // count from after its start.
+        let started = Instant::now();
         stop.disarm();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let done = tokio::spawn(record(
@@ -1844,7 +1973,7 @@ impl Context for ChromiumContext {
             tab.session.clone(),
             frames,
             movie,
-            out.to_owned(),
+            (out.to_owned(), started),
             stopped,
         ));
         *slot = Some(Recorder { stop, done });
@@ -1879,10 +2008,9 @@ async fn record(
     session: String,
     mut frames: Routed,
     mut movie: movie::Movie,
-    file: std::path::PathBuf,
+    (file, start): (std::path::PathBuf, Instant),
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<Recording> {
-    let start = Instant::now();
     let failed = |e: std::io::Error| EngineError::Engine(format!("recording: {e}"));
     loop {
         let frame = tokio::select! {

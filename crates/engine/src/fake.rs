@@ -5,9 +5,11 @@
 
 use std::sync::Mutex;
 
+use tokio::sync::broadcast;
+
 use crate::{
-    Area, Capability, Context, Engine, EngineError, PageSnapshot, Result, Screenshot, TabId,
-    TabInfo,
+    Area, Capability, Context, EVENT_BUFFER, Engine, EngineError, LoadState, PageSnapshot, Result,
+    Screenshot, TabEvent, TabEventKind, TabId, TabInfo,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -29,6 +31,7 @@ impl Engine for FakeEngine {
             Capability::History,
             Capability::Snapshot,
             Capability::Locate,
+            Capability::Events,
         ]
     }
 
@@ -37,10 +40,20 @@ impl Engine for FakeEngine {
     }
 }
 
-/// One context: its own tabs in opening order behind its own lock.
-#[derive(Default)]
+/// One context: its own tabs in opening order behind its own lock. Opening,
+/// navigating and closing a tab send the events a real page would.
 pub struct FakeContext {
     tabs: Mutex<(u64, Vec<(String, Page)>)>,
+    events: broadcast::Sender<TabEvent>,
+}
+
+impl Default for FakeContext {
+    fn default() -> Self {
+        Self {
+            tabs: Mutex::default(),
+            events: broadcast::channel(EVENT_BUFFER).0,
+        }
+    }
 }
 
 struct Page {
@@ -69,17 +82,20 @@ impl Page {
         self.current_ref = None;
     }
 
-    fn traverse(&mut self, delta: isize) -> Result<()> {
+    /// Moves through history; returns the URL now shown and whether it is
+    /// another document.
+    fn traverse(&mut self, delta: isize) -> Result<(String, bool)> {
         let index = self
             .index
             .checked_add_signed(delta)
             .filter(|i| *i < self.history.len())
             .ok_or_else(|| EngineError::NavigationFailed("no history entry".into()))?;
-        if self.history[self.index].1 != self.history[index].1 {
+        let new_document = self.history[self.index].1 != self.history[index].1;
+        if new_document {
             self.commit();
         }
         self.index = index;
-        Ok(())
+        Ok((self.history[index].0.clone(), new_document))
     }
 
     fn button_ref(&mut self) -> String {
@@ -92,6 +108,32 @@ impl Page {
 }
 
 impl FakeContext {
+    fn emit(&self, tab: &TabId, kind: TabEventKind) {
+        let tab = tab.clone();
+        let _ = self.events.send(TabEvent { tab, kind });
+    }
+
+    /// What a page load sends: start, commit, title, load states.
+    fn emit_load(&self, tab: &TabId, url: &str) {
+        let url = url.to_owned();
+        self.emit(tab, TabEventKind::NavigationStarted { url: url.clone() });
+        self.emit(tab, TabEventKind::NavigationCommitted { url: url.clone() });
+        self.emit(tab, TabEventKind::Load(LoadState::Loading));
+        let title = FAKE_TITLE.to_owned();
+        self.emit(tab, TabEventKind::TitleChanged { url, title });
+        self.emit(tab, TabEventKind::Load(LoadState::Interactive));
+        self.emit(tab, TabEventKind::Load(LoadState::Complete));
+    }
+
+    /// A load of a new document, or a move within the shown one.
+    fn emit_move(&self, tab: &TabId, (url, new_document): (String, bool)) {
+        if new_document {
+            self.emit_load(tab, &url);
+        } else {
+            self.emit(tab, TabEventKind::UrlChanged { url });
+        }
+    }
+
     fn with_tab<T>(
         &self,
         tab: &TabId,
@@ -113,20 +155,31 @@ impl FakeContext {
 
 impl Context for FakeContext {
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
-        let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
-        tabs.0 += 1;
-        let id = format!("t{}", tabs.0);
-        tabs.1.push((
-            id.clone(),
-            Page {
-                history: vec![(url.unwrap_or("about:blank").to_owned(), 1)],
-                index: 0,
-                revision: 1,
-                next_ref: 0,
-                current_ref: None,
-            },
-        ));
-        Ok(TabId(id))
+        let id = {
+            let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+            tabs.0 += 1;
+            let id = TabId(format!("t{}", tabs.0));
+            tabs.1.push((
+                id.0.clone(),
+                Page {
+                    history: vec![(url.unwrap_or("about:blank").to_owned(), 1)],
+                    index: 0,
+                    revision: 1,
+                    next_ref: 0,
+                    current_ref: None,
+                },
+            ));
+            id
+        };
+        self.emit(&id, TabEventKind::Opened);
+        if let Some(url) = url {
+            self.emit_load(&id, url);
+        }
+        Ok(id)
+    }
+
+    fn events(&self) -> Result<broadcast::Receiver<TabEvent>> {
+        Ok(self.events.subscribe())
     }
 
     async fn list_tabs(&self) -> Result<Vec<(TabId, TabInfo)>> {
@@ -141,7 +194,9 @@ impl Context for FakeContext {
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
         self.with_tab(tab, |tabs, i| {
             tabs.remove(i);
-        })
+        })?;
+        self.emit(tab, TabEventKind::Closed);
+        Ok(())
     }
 
     async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
@@ -153,33 +208,45 @@ impl Context for FakeContext {
             self.with_page(tab, |_| ())?;
             std::future::pending::<()>().await;
         }
-        self.with_page(tab, |page| {
+        let new_document = self.with_page(tab, |page| {
             let (current, document) = &page.history[page.index];
             // As in Chromium: a URL with a fragment on the same document
             // stays in it, even the very same URL.
-            let document =
-                if url.contains('#') && url.split('#').next() == current.split('#').next() {
-                    *document
-                } else {
-                    page.commit();
-                    page.revision
-                };
+            let same = url.contains('#') && url.split('#').next() == current.split('#').next();
+            let document = if same {
+                *document
+            } else {
+                page.commit();
+                page.revision
+            };
             page.history.truncate(page.index + 1);
             page.history.push((url.to_owned(), document));
             page.index += 1;
-        })
+            !same
+        })?;
+        self.emit_move(tab, (url.to_owned(), new_document));
+        Ok(())
     }
 
     async fn back(&self, tab: &TabId) -> Result<()> {
-        self.with_page(tab, |page| page.traverse(-1))?
+        let moved = self.with_page(tab, |page| page.traverse(-1))??;
+        self.emit_move(tab, moved);
+        Ok(())
     }
 
     async fn forward(&self, tab: &TabId) -> Result<()> {
-        self.with_page(tab, |page| page.traverse(1))?
+        let moved = self.with_page(tab, |page| page.traverse(1))??;
+        self.emit_move(tab, moved);
+        Ok(())
     }
 
     async fn reload(&self, tab: &TabId) -> Result<()> {
-        self.with_page(tab, Page::commit)
+        let url = self.with_page(tab, |page| {
+            page.commit();
+            page.history[page.index].0.clone()
+        })?;
+        self.emit_load(tab, &url);
+        Ok(())
     }
 
     async fn stop(&self, tab: &TabId) -> Result<()> {

@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
 use clast_browser_protocol::PROTOCOL_VERSION;
-use clast_browser_sdk::{Client, ErrorCode, Evidence, EvidenceKind, Role, Step, Tab};
+use clast_browser_sdk::{
+    Client, ErrorCode, Event, Evidence, EvidenceKind, LoadState, Notice, Role, Step, Subscription,
+    Tab, Untrusted,
+};
 use clast_browser_service::Service;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -681,4 +684,222 @@ async fn evidence_stays_in_its_workspace_and_expires_with_its_context() {
     let err = ws.evidence(&handle).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownEvidence), "{err}");
     assert_eq!(ws.take_notice(), Some(clast_browser_sdk::Notice::Restarted));
+}
+
+// #658: event subscription.
+
+/// A workspace's request connection and a subscribed one.
+async fn subscribed(running: &Running) -> (Client, Subscription) {
+    let grant = Client::connect(&running.socket, &running.owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let ws = Client::connect(&running.socket, &grant.token)
+        .await
+        .unwrap();
+    let events = Client::connect(&running.socket, &grant.token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
+    (ws, events)
+}
+
+async fn next(events: &mut Subscription) -> Event {
+    tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await
+        .expect("an event in time")
+        .unwrap()
+        .expect("the stream is open")
+}
+
+/// The events of one fake page load, in order.
+fn load(tab: &str, url: &str) -> Vec<Event> {
+    let (tab, url) = (tab.to_owned(), url.to_owned());
+    vec![
+        Event::NavigationStarted {
+            tab: tab.clone(),
+            url: url.clone(),
+        },
+        Event::NavigationCommitted {
+            tab: tab.clone(),
+            url: url.clone(),
+        },
+        Event::LoadState {
+            tab: tab.clone(),
+            state: LoadState::Loading,
+        },
+        Event::TitleChanged {
+            tab: tab.clone(),
+            title: Untrusted {
+                origin: "http://fixture.test".into(),
+                nonce: String::new(),
+                text: FAKE_TITLE.into(),
+            },
+            url,
+        },
+        Event::LoadState {
+            tab: tab.clone(),
+            state: LoadState::Interactive,
+        },
+        Event::LoadState {
+            tab,
+            state: LoadState::Complete,
+        },
+    ]
+}
+
+/// The nonce is the service's own; everything else is compared.
+fn without_nonce(mut e: Event) -> Event {
+    if let Event::TitleChanged { title, .. } = &mut e {
+        assert!(!title.nonce.is_empty());
+        title.nonce.clear();
+    }
+    e
+}
+
+#[tokio::test]
+async fn a_subscriber_gets_its_tabs_events_in_order() {
+    let running = start().await;
+    let (mut ws, mut events) = subscribed(&running).await;
+
+    let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    ws.navigate(&tab, "http://fixture.test/b").await.unwrap();
+    ws.close_tab(&tab).await.unwrap();
+
+    let t = tab.0.as_str();
+    let mut want = vec![Event::TabOpened { tab: t.into() }];
+    want.extend(load(t, "http://fixture.test/a"));
+    want.extend(load(t, "http://fixture.test/b"));
+    want.push(Event::TabClosed { tab: t.into() });
+    for want in want {
+        assert_eq!(without_nonce(next(&mut events).await), want);
+    }
+}
+
+/// History moves send what the move was: a load of another document, or a
+/// URL change within the shown one.
+#[tokio::test]
+async fn history_moves_send_load_or_url_events() {
+    let running = start().await;
+    let (mut ws, mut events) = subscribed(&running).await;
+    let a = "http://fixture.test/a";
+    let tab = ws.open_tab(Some(a)).await.unwrap();
+    ws.navigate(&tab, &format!("{a}#x")).await.unwrap();
+    ws.back(&tab).await.unwrap();
+    ws.reload(&tab).await.unwrap();
+
+    let t = tab.0.as_str();
+    let mut want = vec![Event::TabOpened { tab: t.into() }];
+    want.extend(load(t, a));
+    for url in [format!("{a}#x"), a.to_owned()] {
+        want.push(Event::UrlChanged { tab: t.into(), url });
+    }
+    want.extend(load(t, a));
+    for want in want {
+        assert_eq!(without_nonce(next(&mut events).await), want);
+    }
+}
+
+#[tokio::test]
+async fn events_never_cross_workspaces() {
+    let running = start().await;
+    let (mut first, mut first_events) = subscribed(&running).await;
+    let (mut second, mut second_events) = subscribed(&running).await;
+
+    first.open_tab(None).await.unwrap();
+    let mine = second.open_tab(None).await.unwrap();
+    // The second stream's first event is its own tab, not the first's.
+    assert_eq!(
+        next(&mut second_events).await,
+        Event::TabOpened { tab: mine.0 }
+    );
+    assert!(matches!(
+        next(&mut first_events).await,
+        Event::TabOpened { .. }
+    ));
+    let quiet = tokio::time::timeout(Duration::from_millis(200), second_events.next()).await;
+    assert!(quiet.is_err(), "nothing else reached the second workspace");
+
+    let owner = Client::connect(&running.socket, &running.owner)
+        .await
+        .unwrap();
+    let err = owner.subscribe().await.err().unwrap();
+    assert_eq!(err.code(), Some(ErrorCode::Forbidden), "{err}");
+}
+
+#[tokio::test]
+async fn a_slow_subscriber_lags_without_stalling_the_service() {
+    let running = start().await;
+    let (mut ws, mut events) = subscribed(&running).await;
+    let tab = ws.open_tab(None).await.unwrap();
+
+    // Never read meanwhile: the socket fills, then the stream's buffer.
+    // Every request still completes in time.
+    for i in 0..3000 {
+        let url = format!("http://fixture.test/{i}");
+        tokio::time::timeout(Duration::from_secs(5), ws.navigate(&tab, &url))
+            .await
+            .expect("the service is not held up")
+            .unwrap();
+    }
+    let mut lagged = None;
+    for _ in 0..20_000 {
+        if let Event::Lagged { missed } = next(&mut events).await {
+            lagged = Some(missed);
+            break;
+        }
+    }
+    assert!(
+        lagged.is_some_and(|m| m.is_some_and(|n| n > 0)),
+        "the subscriber was told it lagged"
+    );
+    // After the lag it gets the newest events again.
+    ws.close_tab(&tab).await.unwrap();
+    loop {
+        if next(&mut events).await == (Event::TabClosed { tab: tab.0.clone() }) {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn notices_reach_the_stream_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let config = clast_browser_service::Config {
+        files_dir: dir.path().join("files"),
+        max_loaded_tabs: None,
+        relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+    };
+    let (service, owner) = Service::with_config(FakeEngine, config);
+    tokio::spawn(service.clone().serve(listener));
+    let running = Running {
+        socket,
+        owner,
+        _dir: dir,
+    };
+    let (mut ws, mut events) = subscribed(&running).await;
+
+    // A subscriber hears of the exit when it happens, not at the next call.
+    assert!(service.exit_if_idle(Duration::ZERO).await);
+    assert_eq!(
+        next(&mut events).await,
+        Event::BrowserExited { crashed: false }
+    );
+    let tab = ws.open_tab(None).await.unwrap();
+    assert_eq!(ws.take_notice(), Some(Notice::Restarted));
+    assert!(tab.0.ends_with("@1"), "{tab:?}");
+    // The new browser's events carry the new ids. The notice is sent with
+    // the response, so it may come before or after the tab's own event.
+    let got = [next(&mut events).await, next(&mut events).await];
+    let opened = Event::TabOpened { tab: tab.0 };
+    let notice = Event::Notice {
+        notice: Notice::Restarted,
+    };
+    assert!(got.contains(&opened) && got.contains(&notice), "{got:?}");
 }

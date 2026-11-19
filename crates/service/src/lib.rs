@@ -23,11 +23,11 @@ use clast_browser_protocol::{
     ServerMessage, Snapshot, TabEntry, Untrusted, Usage,
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
-use clast_browser_protocol::{EvidenceHandle, EvidenceKind, WorkflowReport};
+use clast_browser_protocol::{Event, EvidenceHandle, EvidenceKind, WorkflowReport};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
 mod workflow;
 
@@ -181,6 +181,67 @@ struct WorkspaceEntry<C> {
     binding: tokio::sync::Mutex<Binding<C>>,
     /// What its workflows captured in its current context.
     evidence: std::sync::Mutex<workflow::Evidence>,
+    /// Its event stream, across browsers.
+    events: Arc<Stream>,
+}
+
+/// A workspace's event stream: each subscriber holds a receiver.
+struct Stream {
+    sender: broadcast::Sender<Event>,
+    /// The browser generation whose engine events may still reach the
+    /// stream; `None` once it ended. Checked and changed under this lock,
+    /// so no tab event of a browser comes after that browser's exit, and
+    /// a late exit of an older browser never cuts off a newer one's.
+    feeding: std::sync::Mutex<Option<u64>>,
+}
+
+impl Stream {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            sender: broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
+            feeding: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn send(&self, event: Event) {
+        let _ = self.sender.send(event);
+    }
+
+    /// Lets the engine events of browser `generation` in.
+    fn start_feed(&self, generation: u64) {
+        *lock(&self.feeding) = Some(generation);
+    }
+
+    /// An event from the engine events of `generation`, unless that browser
+    /// ended.
+    fn feed(&self, generation: u64, event: Event) {
+        let feeding = lock(&self.feeding);
+        if *feeding == Some(generation) {
+            self.send(event);
+        }
+    }
+
+    /// Ends the events of browser `generation` with `last`. When a newer
+    /// browser already feeds the stream, the workspace has moved on (its
+    /// call carried the crash or restart) and nothing is sent.
+    fn end_feed(&self, generation: u64, last: Event) {
+        let mut feeding = lock(&self.feeding);
+        if feeding.is_some_and(|g| g > generation) {
+            return;
+        }
+        *feeding = None;
+        self.send(last);
+    }
+}
+
+/// Copies a context's tab events into its workspace's stream until the
+/// context ends or this is dropped.
+struct Forwarder(tokio::task::AbortHandle);
+
+impl Drop for Forwarder {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// A workspace's context in the running browser.
@@ -195,6 +256,8 @@ struct Binding<C> {
     /// The browser exited while idle and the workspace has not been told:
     /// set until a call made its new context and carried the notice.
     restart_owed: bool,
+    /// Feeds the workspace's events from `context`; replaced with it.
+    forwarder: Option<Forwarder>,
 }
 
 impl<E: Engine> Service<E> {
@@ -243,7 +306,7 @@ impl<E: Engine> Service<E> {
     async fn browser(&self) -> Result<Arc<Running<E>>, ErrorBody> {
         let mut slot = self.browser.lock().await;
         if let Some(r) = slot.running.take_if(|r| r.engine.exited()) {
-            lock(&self.crashed).insert(r.generation);
+            self.mark_crashed(r.generation).await;
         }
         if let Some(r) = &slot.running {
             return Ok(r.clone());
@@ -297,12 +360,36 @@ impl<E: Engine> Service<E> {
             return false;
         }
         // A call starting now waits for this lock, then starts a new browser.
-        if let Some(r) = slot.running.take()
-            && r.engine.exited()
-        {
-            lock(&self.crashed).insert(r.generation);
+        if let Some(r) = slot.running.take() {
+            if r.engine.exited() {
+                self.mark_crashed(r.generation).await;
+            } else {
+                let exited = Event::BrowserExited { crashed: false };
+                self.announce(r.generation, exited).await;
+            }
         }
         true
+    }
+
+    /// Records that the browser of `generation` crashed and, the first
+    /// time, tells every workspace's stream. A call in flight at the crash,
+    /// the next call and the idle check can each notice it first.
+    async fn mark_crashed(&self, generation: u64) {
+        let first = lock(&self.crashed).insert(generation);
+        if first {
+            let exited = Event::BrowserExited { crashed: true };
+            self.announce(generation, exited).await;
+        }
+    }
+
+    /// Ends every workspace's tab events of browser `generation` with
+    /// `event`: that browser ended.
+    async fn announce(&self, generation: u64, event: Event) {
+        for grant in self.grants.read().await.values() {
+            if let Grant::Workspace(w) = grant {
+                w.events.end_feed(generation, event.clone());
+            }
+        }
     }
 
     fn crashed(&self, generation: u64) -> bool {
@@ -326,6 +413,7 @@ impl<E: Engine> Service<E> {
         match b.context.take() {
             Some((old, _)) if self.crashed(old) => {
                 b.epoch += 1;
+                b.forwarder = None;
                 return Err(crashed_error());
             }
             Some(_) => {
@@ -338,6 +426,8 @@ impl<E: Engine> Service<E> {
         // Owed until a context exists: a failure here keeps the notice for
         // the next call.
         let context = Arc::new(self.new_context(&browser.engine).await?);
+        let feed = (browser.generation, b.epoch);
+        b.forwarder = self.forward(context.as_ref(), &ws.events, feed);
         b.context = Some((browser.generation, context.clone()));
         let notice = std::mem::take(&mut b.restart_owed).then_some(Notice::Restarted);
         Ok((context, b.epoch, notice))
@@ -359,7 +449,74 @@ impl<E: Engine> Service<E> {
         let mut b = ws.binding.lock().await;
         if b.context.as_ref().is_some_and(|(g, _)| *g == generation) {
             b.context = None;
+            b.forwarder = None;
             b.epoch += 1;
+        }
+    }
+
+    /// Starts copying the tab events of `context`, in browser `generation`,
+    /// into `events`, with tab ids as the workspace's clients see them in
+    /// `epoch`. `None` when the engine pushes no events.
+    fn forward(
+        &self,
+        context: &E::Context,
+        events: &Arc<Stream>,
+        (generation, epoch): (u64, u32),
+    ) -> Option<Forwarder> {
+        if !self.capabilities.contains(&Capability::Events) {
+            return None;
+        }
+        let mut from = context.events().ok()?;
+        events.start_feed(generation);
+        let (to, nonce) = (events.clone(), self.nonce.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let event = match from.recv().await {
+                    Ok(e) => client_event(e, epoch, &nonce),
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        Event::Lagged { missed: Some(n) }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                };
+                to.feed(generation, event);
+            }
+        });
+        Some(Forwarder(task.abort_handle()))
+    }
+
+    /// Serves an [`Op::Subscribe`] connection: the workspace's events from
+    /// `events`, until the client sends anything or hangs up. A client that
+    /// reads slowly only blocks this connection; the stream drops what it
+    /// cannot keep and says how much.
+    async fn stream_events(
+        mut events: broadcast::Receiver<Event>,
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        ahead: &mut Vec<u8>,
+        write: &mut tokio::net::unix::OwnedWriteHalf,
+    ) -> std::io::Result<()> {
+        loop {
+            if !ahead.is_empty() {
+                return Ok(());
+            }
+            tokio::select! {
+                event = events.recv() => {
+                    let event = match event {
+                        Ok(e) => e,
+                        Err(broadcast::error::RecvError::Lagged(n)) => Event::Lagged { missed: Some(n) },
+                        Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    };
+                    // A client that stops reading can still end the stream.
+                    let message = ServerMessage::Event { event };
+                    tokio::select! {
+                        sent = send(write, &message) => sent?,
+                        _ = reader.read_buf(ahead) => return Ok(()),
+                    }
+                }
+                read = reader.read_buf(ahead) => {
+                    read?;
+                    return Ok(());
+                }
+            }
         }
     }
 
@@ -439,6 +596,20 @@ impl<E: Engine> Service<E> {
                 }
                 Err(e) => return reject(&mut write, ErrorCode::BadRequest, e).await,
             };
+            if let (Op::Subscribe, Grant::Workspace(w)) = (&op, &grant)
+                && self.capabilities.contains(&Capability::Events)
+            {
+                // Subscribed before the reply, so no event after it is lost.
+                let events = w.events.sender.subscribe();
+                let result = Outcome::Ok(Reply::Done);
+                let done = ServerMessage::Response {
+                    id,
+                    result,
+                    notice: None,
+                };
+                send(&mut write, &done).await?;
+                return Self::stream_events(events, &mut reader, &mut ahead, &mut write).await;
+            }
             // A client that hangs up has given up on the reply: drop the
             // request, which releases its tab locks, instead of running it
             // to completion or timeout. Bytes it sends meanwhile are kept
@@ -462,6 +633,10 @@ impl<E: Engine> Service<E> {
                 Ok(reply) => Outcome::Ok(reply),
                 Err(body) => Outcome::Err(body),
             };
+            if let (Some(notice), Grant::Workspace(w)) = (&notice, &grant) {
+                let notice = streamed_notice(notice);
+                w.events.send(Event::Notice { notice });
+            }
             let response = ServerMessage::Response { id, result, notice };
             send(&mut write, &response).await?;
         }
@@ -515,6 +690,7 @@ impl<E: Engine> Service<E> {
         };
         if crashed.is_some_and(|e| e.code == ErrorCode::BrowserCrashed) {
             self.crash_reported(ws, browser.generation).await;
+            self.mark_crashed(browser.generation).await;
         }
         let result = result.map(|reply| client_tabs(reply, epoch));
         let reloaded = page
@@ -747,6 +923,9 @@ impl<E: Engine> Service<E> {
                 }))
             }
             Op::Evidence { handle } => lock(&entry.evidence).get(epoch, &handle),
+            // The connection serves it before it gets here, when the
+            // engine has events at all ([`capability`] refuses it otherwise).
+            Op::Subscribe => Err(error(EngineError::Unsupported(Capability::Events))),
         }
     }
 
@@ -880,6 +1059,8 @@ impl<E: Engine> Service<E> {
         let _active = Active::enter(&self.activity);
         let browser = self.browser().await?;
         let context = self.new_context(&browser.engine).await?;
+        let events = Stream::new();
+        let forwarder = self.forward(&context, &events, (browser.generation, 0));
         let n = self
             .next_workspace
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -893,8 +1074,10 @@ impl<E: Engine> Service<E> {
                     context: Some((browser.generation, Arc::new(context))),
                     epoch: 0,
                     restart_owed: false,
+                    forwarder,
                 }),
                 evidence: std::sync::Mutex::default(),
+                events,
             })),
         );
         Ok(Reply::Workspace {
@@ -1045,6 +1228,64 @@ fn client_tabs(reply: Reply, epoch: u32) -> Reply {
     }
 }
 
+/// Longest page-controlled URL kept in a buffered event, as the engine
+/// cuts its own event URLs.
+const MAX_EVENT_URL: usize = 8 << 10;
+
+/// A notice as the event stream buffers it: its page-controlled URL cut
+/// to [`MAX_EVENT_URL`], so a subscriber that stops reading cannot make
+/// the stream hold huge strings (Codex review on #673). The response
+/// itself carries the notice whole.
+fn streamed_notice(notice: &Notice) -> Notice {
+    match notice {
+        Notice::Reloaded { tab, url } if url.len() > MAX_EVENT_URL => {
+            let mut cut = MAX_EVENT_URL;
+            while !url.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            Notice::Reloaded {
+                tab: tab.clone(),
+                url: format!("{} …", &url[..cut]),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// An engine's tab event as the workspace's clients see it in `epoch`,
+/// titles marked as page text with the service's `nonce`.
+fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> Event {
+    use clast_browser_engine::{LoadState as L, TabEventKind as K};
+    use clast_browser_protocol::LoadState;
+    let tab = client_tab(e.tab.0, epoch);
+    match e.kind {
+        K::Opened => Event::TabOpened { tab },
+        K::Closed => Event::TabClosed { tab },
+        K::NavigationStarted { url } => Event::NavigationStarted { tab, url },
+        K::NavigationCommitted { url } => Event::NavigationCommitted { tab, url },
+        K::NavigationFailed { url } => Event::NavigationFailed { tab, url },
+        K::UrlChanged { url } => Event::UrlChanged { tab, url },
+        K::TitleChanged { url, title } => Event::TitleChanged {
+            tab,
+            title: Untrusted {
+                origin: origin(&url),
+                nonce: nonce.to_owned(),
+                text: title,
+            },
+            url,
+        },
+        K::Load(state) => Event::LoadState {
+            tab,
+            state: match state {
+                L::Loading => LoadState::Loading,
+                L::Interactive => LoadState::Interactive,
+                L::Complete => LoadState::Complete,
+            },
+        },
+        K::Missed => Event::Lagged { missed: None },
+    }
+}
+
 fn screenshot_reply(shot: clast_browser_engine::Screenshot) -> Reply {
     Reply::Screenshot {
         png_base64: base64::engine::general_purpose::STANDARD.encode(shot.png),
@@ -1078,7 +1319,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::OpenTab { .. }
         | Op::ListTabs
         | Op::Usage
-        | Op::Evidence { .. } => None,
+        | Op::Evidence { .. }
+        | Op::Subscribe => None,
     }
 }
 
@@ -1110,7 +1352,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Console { .. }
         | Op::Network { .. }
         | Op::ResponseBody { .. }
-        | Op::Evidence { .. } => None,
+        | Op::Evidence { .. }
+        | Op::Subscribe => None,
     }
 }
 
@@ -1123,6 +1366,7 @@ fn capability(op: &Op) -> Option<Capability> {
             Capability::Open
         }
         Op::Usage => Capability::Budget,
+        Op::Subscribe => Capability::Events,
         Op::Navigate { .. } => Capability::Navigate,
         Op::Back { .. } | Op::Forward { .. } | Op::Reload { .. } | Op::Stop { .. } => {
             Capability::History
@@ -1249,9 +1493,51 @@ fn digest(token: &str) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::{
-        Activity, Arc, Duration, ErrorBody, Instant, Kind, client_tab, engine_tab, finish, lock,
-        origin, prune,
+        Activity, Arc, Duration, ErrorBody, Event, Instant, Kind, MAX_EVENT_URL, Notice, Stream,
+        client_tab, engine_tab, finish, lock, origin, prune, streamed_notice,
     };
+
+    #[test]
+    fn a_streamed_reload_notice_has_a_bounded_url() {
+        let url = format!("http://a/#{}", "é".repeat(1 << 20));
+        let notice = Notice::Reloaded {
+            tab: "t1".into(),
+            url,
+        };
+        let Notice::Reloaded { url: cut, .. } = streamed_notice(&notice) else {
+            unreachable!()
+        };
+        assert!(cut.len() <= MAX_EVENT_URL + 4, "{} bytes", cut.len());
+        assert_eq!(streamed_notice(&Notice::Restarted), Notice::Restarted);
+    }
+
+    /// A crash announced late, after the next browser began to feed the
+    /// stream, neither cuts that feed off nor follows its events (Codex
+    /// review on #673).
+    #[test]
+    fn a_late_exit_of_an_old_browser_leaves_the_new_one_alone() {
+        let stream = Stream::new();
+        let mut events = stream.sender.subscribe();
+        let opened = |tab: &str| Event::TabOpened { tab: tab.into() };
+        let exited = Event::BrowserExited { crashed: true };
+
+        stream.start_feed(1);
+        stream.feed(1, opened("t1"));
+        stream.end_feed(1, exited.clone());
+        stream.feed(1, opened("t2"));
+        assert_eq!(events.try_recv().unwrap(), opened("t1"));
+        assert_eq!(events.try_recv().unwrap(), exited);
+        assert!(
+            events.try_recv().is_err(),
+            "nothing of browser 1 after its exit"
+        );
+
+        stream.start_feed(3);
+        stream.end_feed(2, exited.clone());
+        stream.feed(3, opened("t1@2"));
+        assert_eq!(events.try_recv().unwrap(), opened("t1@2"));
+        assert!(events.try_recv().is_err(), "the late exit sent nothing");
+    }
 
     #[test]
     fn pruning_keeps_each_workspaces_newest_traces_only() {

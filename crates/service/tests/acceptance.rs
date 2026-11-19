@@ -8,8 +8,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    Area, Client, ErrorCode, Evidence, EvidenceKind, Level, NetworkFilter, Notice, Role, Step, Tab,
-    Usage,
+    Area, Client, ErrorCode, Event, Evidence, EvidenceKind, Level, LoadState, NetworkFilter,
+    Notice, Role, Step, Subscription, Tab, Usage,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -68,6 +68,20 @@ impl Service {
             .await
             .unwrap();
         Client::connect(&self.socket, &grant.token).await.unwrap()
+    }
+
+    /// A new workspace's request connection and its event stream.
+    async fn subscribed(&self) -> (Client, Subscription) {
+        let grant = Client::connect(&self.socket, &self.owner_token())
+            .await
+            .unwrap()
+            .create_workspace()
+            .await
+            .unwrap();
+        let events = Client::connect(&self.socket, &grant.token).await.unwrap();
+        let events = events.subscribe().await.unwrap();
+        let ws = Client::connect(&self.socket, &grant.token).await.unwrap();
+        (ws, events)
     }
 
     /// Browser processes the service started (Chromium's own helpers are
@@ -222,6 +236,7 @@ async fn fixtures() -> String {
                     .flatten();
                 let (status, body) = match page {
                     Some(body) => ("200 OK", body),
+                    None if name == "no-content" => ("204 No Content", String::new()),
                     None => ("404 Not Found", String::new()),
                 };
                 let response = format!(
@@ -1896,7 +1911,8 @@ async fn a_crash_reaches_every_workspace_once_and_the_next_call_runs_in_a_new_br
 #[tokio::test]
 async fn a_call_in_flight_when_the_browser_dies_is_its_crash_report() {
     let (service, base) = (Service::start().await, fixtures().await);
-    let mut ws = service.workspace().await;
+    let (mut ws, mut events) = service.subscribed().await;
+    let (_other, mut others) = service.subscribed().await;
     let tab = ws
         .open_tab(Some(&format!("{base}/hang.html")))
         .await
@@ -1918,8 +1934,18 @@ async fn a_call_in_flight_when_the_browser_dies_is_its_crash_report() {
     let err = ws.click(&tab, &hang).await.unwrap_err();
     killer.await.unwrap();
     assert_eq!(err.code(), Some(ErrorCode::BrowserCrashed), "{err}");
-    // Heard once already: the next call runs.
-    ws.open_tab(None).await.unwrap();
+    // Every stream hears of it now, without another call (Codex review on
+    // #673).
+    let exited = |e: &Event| *e == Event::BrowserExited { crashed: true };
+    events_until(&mut events, exited).await;
+    events_until(&mut others, exited).await;
+    // Heard once already: the next call runs, and nobody hears it again.
+    let new = ws.open_tab(None).await.unwrap();
+    let seen = events_until(&mut events, |e| {
+        *e == Event::TabOpened { tab: new.0.clone() }
+    })
+    .await;
+    assert!(!seen.iter().any(exited), "{seen:#?}");
 }
 
 #[tokio::test]
@@ -2036,4 +2062,276 @@ async fn a_workflow_types_clicks_waits_and_asserts_in_one_call() {
     .unwrap();
     let report = ws.workflow(&tab, steps).await.unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::BadRequest);
+}
+
+// #658: event subscription
+
+/// Events from `events` until one matches `last`, which is included.
+async fn events_until(events: &mut Subscription, last: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut seen = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), events.next())
+            .await
+            .unwrap_or_else(|_| panic!("no matching event in time; saw {seen:#?}"))
+            .unwrap()
+            .expect("the stream is open");
+        let done = last(&event);
+        seen.push(event);
+        if done {
+            return seen;
+        }
+    }
+}
+
+/// Position of the first event that matches, failing with all of them.
+fn position(events: &[Event], matches: impl Fn(&Event) -> bool) -> usize {
+    events
+        .iter()
+        .position(matches)
+        .unwrap_or_else(|| panic!("missing event in {events:#?}"))
+}
+
+#[tokio::test]
+async fn a_subscriber_sees_navigation_title_and_load_events_in_order() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let (mut other, mut others) = service.subscribed().await;
+
+    let url = format!("{base}/events.html");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    let t = tab.0.clone();
+    let complete =
+        |e: &Event| matches!(e, Event::LoadState { tab, state: LoadState::Complete } if *tab == t);
+    let mut seen = events_until(&mut events, |e| complete(e)).await;
+    // The blank page a tab starts on loads first; take the fixture's load.
+    let committed = |u: &str| {
+        let (t, u) = (t.clone(), u.to_owned());
+        move |e: &Event| matches!(e, Event::NavigationCommitted { tab, url } if *tab == t && *url == u)
+    };
+    if !seen.iter().any(committed(&url)) {
+        seen.extend(events_until(&mut events, |e| complete(e)).await);
+    }
+    let opened = position(&seen, |e| *e == Event::TabOpened { tab: t.clone() });
+    assert_eq!(opened, 0, "a tab's first event is its opening: {seen:#?}");
+    let started = position(
+        &seen,
+        |e| matches!(e, Event::NavigationStarted { tab, url: u } if *tab == t && *u == url),
+    );
+    // The blank page before it has load states of its own.
+    let commit = position(&seen, committed(&url));
+    let interactive = commit
+        + position(
+            &seen[commit..],
+            |e| matches!(e, Event::LoadState { tab, state: LoadState::Interactive } if *tab == t),
+        );
+    let done = seen.len() - 1;
+    assert!(
+        opened < started && started < commit && commit < interactive && interactive < done,
+        "{seen:#?}"
+    );
+    let titled = |want: &'static str| {
+        let t = t.clone();
+        move |e: &Event| matches!(e, Event::TitleChanged { tab, title, .. } if *tab == t && title.text == want)
+    };
+    if !seen.iter().any(titled("Events")) {
+        events_until(&mut events, titled("Events")).await;
+    }
+
+    // A script renames the page and moves within it: no new document.
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    ws.click(&tab, &ref_of(&snap, "Rename")).await.unwrap();
+    let moved = format!("{url}#moved");
+    let seen = events_until(
+        &mut events,
+        |e| matches!(e, Event::UrlChanged { tab, url } if *tab == t && *url == moved),
+    )
+    .await;
+    if !seen.iter().any(titled("Renamed")) {
+        events_until(&mut events, titled("Renamed")).await;
+    }
+    for e in &seen {
+        assert!(
+            !matches!(
+                e,
+                Event::NavigationCommitted { .. } | Event::LoadState { .. }
+            ),
+            "a move within the document is no load: {seen:#?}"
+        );
+        if let Event::TitleChanged { title, .. } = e {
+            assert_eq!(title.origin, base, "titles are page text");
+        }
+    }
+
+    let next = format!("{base}/other.html");
+    ws.navigate(&tab, &next).await.unwrap();
+    let seen = events_until(&mut events, |e| complete(e)).await;
+    position(&seen, committed(&next));
+
+    // A response with no content commits nothing: the navigation fails on
+    // the stream too, instead of leaving the tab loading.
+    let empty = format!("{base}/no-content");
+    let _ = ws.navigate(&tab, &empty).await;
+    let seen = events_until(
+        &mut events,
+        |e| matches!(e, Event::NavigationFailed { tab, url } if *tab == t && *url == empty),
+    )
+    .await;
+    assert!(
+        !seen.iter().any(|e| matches!(
+            e,
+            Event::NavigationCommitted { .. } | Event::LoadState { .. }
+        )),
+        "{seen:#?}"
+    );
+
+    // Back to the first document, fresh or from the back-forward cache:
+    // the stream's latest title is the page's own again (Codex review on
+    // #673).
+    ws.back(&tab).await.unwrap();
+    let shown = ws.tab_info(&tab).await.unwrap().title.text;
+    let title_now = |e: &Event| matches!(e, Event::TitleChanged { tab, title, .. } if *tab == t && title.text == shown);
+    events_until(&mut events, title_now).await;
+    ws.close_tab(&tab).await.unwrap();
+    events_until(&mut events, |e| *e == Event::TabClosed { tab: t.clone() }).await;
+
+    // The other workspace's stream stayed silent, and works for its own.
+    let quiet = tokio::time::timeout(Duration::from_millis(500), others.next()).await;
+    assert!(
+        quiet.is_err(),
+        "another workspace's events leaked: {quiet:?}"
+    );
+    let mine = other.open_tab(None).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(30), others.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, Some(Event::TabOpened { tab: mine.0 }));
+}
+
+/// A tab announced as opened can be listed and closed while its first page
+/// still loads (Codex critic on #673).
+#[tokio::test]
+async fn an_opened_tab_is_usable_while_its_first_page_loads() {
+    let (service, hang) = (Service::start().await, never_answers().await);
+    let token = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap()
+        .token;
+    let connect = || Client::connect(&service.socket, &token);
+    let mut events = connect().await.unwrap().subscribe().await.unwrap();
+    let mut opener = connect().await.unwrap();
+    let opening = tokio::spawn(async move { opener.open_tab(Some(&hang)).await });
+
+    let seen = events_until(&mut events, |e| matches!(e, Event::TabOpened { .. })).await;
+    let Some(Event::TabOpened { tab }) = seen.last().cloned() else {
+        unreachable!()
+    };
+    let mut ws = connect().await.unwrap();
+    let listed = ws.list_tabs().await.unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].tab.0, tab);
+    ws.close_tab(&Tab(tab.clone())).await.unwrap();
+    events_until(&mut events, |e| *e == Event::TabClosed { tab: tab.clone() }).await;
+    let opened = tokio::time::timeout(Duration::from_secs(40), opening)
+        .await
+        .expect("the open ends")
+        .unwrap();
+    assert!(opened.is_err(), "{:?}", opened.map(|t| t.0));
+}
+
+/// Serves one page: the first request at once, every later one only once
+/// `release` is notified. `held` hears of each held request.
+async fn page_held_on_revisit(
+    release: std::sync::Arc<tokio::sync::Notify>,
+    held: tokio::sync::mpsc::UnboundedSender<()>,
+) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/held", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let visits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (release, held, visits) = (release.clone(), held.clone(), visits.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let page = buf[..n].starts_with(b"GET /held ");
+                let order = std::sync::atomic::Ordering::SeqCst;
+                if page && visits.fetch_add(1, order) > 0 {
+                    let _ = held.send(());
+                    release.notified().await;
+                }
+                let body = "<!doctype html><title>Held</title><p>held</p>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    url
+}
+
+/// A tab closed while it is being loaded again sends nothing after its
+/// `tab_closed` (Codex review on #673).
+#[tokio::test]
+async fn a_tab_closed_during_its_reload_stays_quiet() {
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (held_tx, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let url = page_held_on_revisit(release.clone(), held_tx).await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--max-loaded-tabs", "1", "--unload-idle-after", "off"]);
+    })
+    .await;
+    let token = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap()
+        .token;
+    let connect = || Client::connect(&service.socket, &token);
+    let mut events = connect().await.unwrap().subscribe().await.unwrap();
+    let mut ws = connect().await.unwrap();
+    let a = ws.open_tab(Some(&url)).await.unwrap();
+    ws.open_tab(None).await.unwrap(); // unloads `a`
+
+    // Loading `a` again blocks on the held response; close it meanwhile.
+    let mut reloader = connect().await.unwrap();
+    let tab = a.clone();
+    let reload = tokio::spawn(async move { reloader.snapshot(&tab).await });
+    tokio::time::timeout(Duration::from_secs(30), held.recv())
+        .await
+        .expect("the reload reached the server");
+    ws.close_tab(&a).await.unwrap();
+    events_until(&mut events, |e| *e == Event::TabClosed { tab: a.0.clone() }).await;
+    release.notify_waiters();
+    let reloaded = tokio::time::timeout(Duration::from_secs(30), reload)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reloaded.is_err(), "the closed tab did not come back");
+
+    // Whatever else comes in the next seconds never names `a`.
+    let mut after = Vec::new();
+    while let Ok(event) = tokio::time::timeout(Duration::from_secs(2), events.next()).await {
+        after.push(event.unwrap().expect("the stream is open"));
+    }
+    let names_a = |e: &Event| {
+        matches!(
+            e,
+            Event::TabOpened { tab } | Event::TabClosed { tab }
+                | Event::NavigationStarted { tab, .. } | Event::NavigationCommitted { tab, .. }
+                | Event::NavigationFailed { tab, .. } | Event::UrlChanged { tab, .. }
+                | Event::TitleChanged { tab, .. } | Event::LoadState { tab, .. }
+                if *tab == a.0
+        )
+    };
+    assert!(
+        !after.iter().any(names_a),
+        "events after the close: {after:#?}"
+    );
 }

@@ -9,16 +9,16 @@ browser. No client ever gets a raw CDP endpoint.
 This folder is its own Rust workspace and imports nothing from clast, so it can
 move to its own repository later.
 
-| Crate                    | Role                                                                                              |
-| ------------------------ | ------------------------------------------------------------------------------------------------- |
-| `crates/protocol`        | Socket messages: `hello` with a token, then one response per request.                             |
-| `crates/engine`          | The portable engine trait over browser contexts, capability declarations, a fake engine (`fake`). |
-| `crates/engine-chromium` | Pinned `chrome-headless-shell`: download and SHA-256 check, CDP over a pipe, snapshots and refs.  |
-| `crates/engine-webkit`   | Standalone macOS engine backed by `WKWebView`.                                                    |
-| `crates/service`         | `clast-browserd`: the socket, token grants, one workspace (engine context) per token.             |
-| `crates/sdk`             | The only client of the protocol. The MCP adapter and the CLI build on it.                         |
-| `crates/mcp`             | `clast-browser-mcp`: MCP server on stdio. Each tool is one SDK call.                              |
-| `crates/cli`             | `clast-browser`: the same verbs for a shell.                                                      |
+| Crate                    | Role                                                                                               |
+| ------------------------ | -------------------------------------------------------------------------------------------------- |
+| `crates/protocol`        | Socket messages: `hello` with a token, then one response per request, or events after `subscribe`. |
+| `crates/engine`          | The portable engine trait over browser contexts, capability declarations, a fake engine (`fake`).  |
+| `crates/engine-chromium` | Pinned `chrome-headless-shell`: download and SHA-256 check, CDP over a pipe, snapshots and refs.   |
+| `crates/engine-webkit`   | Standalone macOS engine backed by `WKWebView`.                                                     |
+| `crates/service`         | `clast-browserd`: the socket, token grants, one workspace (engine context) per token.              |
+| `crates/sdk`             | The only client of the protocol. The MCP adapter and the CLI build on it.                          |
+| `crates/mcp`             | `clast-browser-mcp`: MCP server on stdio. Each tool is one SDK call.                               |
+| `crates/cli`             | `clast-browser`: the same verbs for a shell.                                                       |
 
 ## Run it
 
@@ -228,6 +228,47 @@ video. Frames are scaled to fit 1920 px. The movie goes to
 the stop names the file with its duration and frame count. A movie that reaches
 256 MiB ends there and the stop says `truncated`. Closing the tab discards its
 recording, and a tab that is recording is never unloaded while idle.
+
+## Events
+
+`subscribe` (SDK: `Client::subscribe`, which consumes the connection) turns a
+connection into its workspace's event stream; keep another connection for
+requests. Events come in order, from the subscribe on:
+
+- `tab_opened` comes first for each tab, before its first page loads. The
+  tab can be listed, used and closed from then on. An open whose page fails
+  to load closes it again (`tab_closed`).
+- `tab_closed`.
+- `navigation_started`, then `navigation_committed` (a new document: refs from
+  before are stale), or `navigation_failed` when it ended unfinished. Either
+  no document came (an HTTP 204, a download: the tab keeps its document),
+  or its load stopped before the load event (the tab shows what loaded).
+- `url_changed`: the same document, through the history API or a fragment.
+- `title_changed`: the document's own title (page text, cut at 8 KiB). It can
+  be empty, where `tab_info` shows the URL instead.
+- `load_state`: `loading` from each commit, then `interactive` and
+  `complete`, which ends the navigation. A move within the document has no
+  load state.
+- `notice`, for each notice a response of the workspace carried on any
+  connection. It can come just before or after the events of the call that
+  caused it.
+- `browser_exited`: the browser exited while idle, or crashed (`crashed`).
+  Every tab is gone, and no tab event of that browser follows; a notice of
+  a call that was already running may still come. An idle exit is
+  announced when it happens. A crash is announced once, as soon as a call
+  in flight at the crash, the next call or the idle check notices it.
+
+Events never cross workspaces. Tab ids are the ones the client uses (`t1@1`
+after a restart), and the stream outlasts restarts and crashes.
+
+Beyond what the socket buffers, the stream keeps up to 256 events a subscriber
+has not read. A subscriber that falls further behind gets `lagged` with the
+number it missed, then the newest events. If the service itself falls behind
+the browser, the subscriber gets `lagged` without a count. Either way it
+should list its tabs again. A slow subscriber never holds up the service or
+other clients. The stream ends when the client sends anything or hangs up.
+A tab that closes itself (`window.close`) sends no `tab_closed`; the next
+`list_tabs` drops it.
 
 ## Test
 

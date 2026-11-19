@@ -48,7 +48,67 @@ pub enum Capability {
     ChromiumRecord,
     /// Cap how many tabs a context keeps loaded, and report its usage.
     Budget,
+    /// Push tab events ([`Context::events`]) instead of being polled.
+    Events,
 }
+
+/// Something that happened to one of a context's tabs, in the order the
+/// engine saw it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabEvent {
+    pub tab: TabId,
+    pub kind: TabEventKind,
+}
+
+/// URLs and titles are page-controlled.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TabEventKind {
+    /// Sent before the tab's first navigation event.
+    Opened,
+    Closed,
+    /// The main frame started loading a new document from `url`.
+    NavigationStarted {
+        url: String,
+    },
+    /// The main frame committed a new document at `url`; refs from before
+    /// are stale.
+    NavigationCommitted {
+        url: String,
+    },
+    /// A navigation ended unfinished: no document came (an HTTP 204, a
+    /// download), or the committed one stopped loading before its load
+    /// event.
+    NavigationFailed {
+        url: String,
+    },
+    /// The URL changed within the same document (history API, fragment);
+    /// refs stay valid.
+    UrlChanged {
+        url: String,
+    },
+    TitleChanged {
+        url: String,
+        title: String,
+    },
+    /// The main document's load state, as `document.readyState` names it.
+    Load(LoadState),
+    /// The engine fell behind the browser and lost an unknown number of
+    /// this tab's events; read its state again.
+    Missed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadState {
+    Loading,
+    /// The DOM is parsed (`DOMContentLoaded`).
+    Interactive,
+    /// The load event fired: the navigation finished.
+    Complete,
+}
+
+/// Events a context buffers for a subscriber that has not read them yet;
+/// past this the subscriber misses the oldest ones and is told how many.
+pub const EVENT_BUFFER: usize = 256;
 
 /// What a screenshot shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,6 +461,14 @@ pub trait Context: Send + Sync + 'static {
     fn set_max_loaded_tabs(&self, max: Option<usize>) -> Result<()> {
         let _ = max;
         Err(EngineError::Unsupported(Capability::Budget))
+    }
+
+    /// A new receiver of the context's tab events from now on. Sending
+    /// never waits for a receiver: one that falls more than
+    /// [`EVENT_BUFFER`] events behind gets `Lagged` and resumes with the
+    /// newest. The channel closes with the context.
+    fn events(&self) -> Result<tokio::sync::broadcast::Receiver<TabEvent>> {
+        Err(EngineError::Unsupported(Capability::Events))
     }
 
     /// The context's loaded and unloaded tabs and its cap.
