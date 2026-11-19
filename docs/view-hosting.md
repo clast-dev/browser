@@ -1,0 +1,208 @@
+# Watched page view: which process hosts it
+
+Answers #661, part of
+#608 and
+ADR 0034.
+It closes the open item "Outside the shared service" in
+[embedded-view-prototype.md](embedded-view-prototype.md): how the service drives
+a tab whose view lives in the person's app.
+
+**Status:** approved by the owner on 2026-11-19 (#661).
+#655 builds on it.
+
+## Decision
+
+The shell process hosts the page view. The service stays the one authority.
+
+1. **The shell hosts the view.** It creates the WKWebView in its own window and
+   runs the WebKit engine (#654)
+   in-process as a library on that view. The service never holds a WKWebView
+   for a watched tab.
+2. **The service is the authority.** It authenticates, mints tab ids, keeps the
+   page revision (#659) and
+   the notes (#664), fans
+   events out (#658) and
+   answers agents as it does today. A new backend, `engine-hosted`, implements
+   the existing `Engine` and `Context` traits by forwarding each call to the
+   host. The service picks the engine per workspace. Today
+   `Service<E: Engine>` (`browser/crates/service/src/lib.rs:110`) is generic
+   over one engine, so that changes.
+3. **The host connection is a second connection on the same Unix socket.** The
+   SDK allows one outstanding request per connection
+   (`browser/crates/sdk/src/lib.rs:99`), and the host must receive calls while
+   the shell's normal client connection is busy. The host side is part of the
+   public SDK (`sdk::host`), so the shell keeps no private access and any other
+   embedding app can host a view too.
+4. **The host scope is the workspace, not the tab.** A session uses one engine,
+   so a hosted workspace has exactly one host at a time. The person browses in
+   a hosted workspace. An agent joins it with a workspace token the person
+   hands over (for example `CLAST_BROWSER_TOKEN`). Both see the same service
+   tab ids.
+5. **The picker is an engine call.** `pick{tab}` returns
+   `{ref, revision, rect, label}` from the same per-document ref map as
+   snapshots. The shell's UI calls it on its ordinary SDK connection, the
+   service forwards it to the host, and the overlay runs in the page. The ref is
+   a normal ref the agent can act on, and the shell creates the note with the
+   #664 op. On headless Chromium `pick` is `unsupported`. A future Linux or
+   Windows view backend implements it the same way.
+
+**Deciding reason.** macOS has no public API to show one process's view inside
+another process's window (see "Where the tab lives" in the prototype note). The
+view therefore has to live in the process that shows it. Hosting the engine
+there and keeping authority in the service gives one tab id space, one revision
+and one set of notes for the person and the agent.
+
+## Rejected alternatives
+
+**B, the service hosts the WKWebView and the shell displays it.** This is the
+alternative this design rejects. The routes left are private CALayerHost or
+remote-layer APIs, or a screencast. The owner ruled out a screencast stand-in on
+2026-11-19. Private APIs are unsupported and can change in any macOS release.
+
+**C, the shell is its own engine and agents reach watched tabs through the
+shell.** This splits workspace authority between two daemons. Tab ids,
+revisions and notes would have two owners. It also breaks the rule that the
+visible browser is built on the public SDK only.
+
+## Protocol messages it adds
+
+All additions are new variants or new fields. The `ClientMessage` enum in
+`browser/crates/protocol/src/lib.rs` gains `HostHello`. Existing `Hello` and
+every current client, agents included, are unchanged.
+
+| Message                 | Direction        | Key fields                                    | Purpose                                                                              |
+| ----------------------- | ---------------- | --------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `HostHello`             | client to server | `protocol`, `token`, `engine`, `capabilities` | Opens a host connection. Answered with `Welcome{role}` or `Rejected{error}`.         |
+| `create_workspace` (op) | client to server | `engine?: "hosted"`                           | Makes a hosted workspace. Default is the service's own engine. Owner token as today. |
+| `pick` (op)             | client to server | `tab`                                         | Starts the picker. Needs the engine capability `pick`.                               |
+| `HostCall`              | server to host   | `id`, `tab`, `revision?`, `deadline`, `call`  | Forwards one engine call. See below.                                                 |
+| `HostReply`             | host to server   | `id`, `revision`, `result` or `error`         | Answers one `HostCall`.                                                              |
+| `HostEvent`             | host to server   | `tab`, `event`                                | Reports what happened in the view. See below.                                        |
+
+`call` is one of `open_tab{url}`, `close_tab`, `navigate{url}`, `back`,
+`forward`, `reload`, `stop`, `snapshot`, `click{ref}`, `type{ref,text}`,
+`screenshot{area}`, `console`, `network`, `pick`, `wake`.
+
+`revision` on a `HostCall` is the document the caller expects. The host checks
+it immediately before acting and answers `stale_ref` or `stale_revision`
+instead of acting on a newer page.
+
+`event` is one of `committed{url, revision_hint}`, `title`, `load_state`,
+`view{mounted|asleep}`, `closed`. The service turns every `committed` (agent,
+person or script navigation) into the #659 revision and fans it out on the #658
+stream. The revision is assigned by the service and ordered before any later
+result on that tab.
+
+At most one host is live per workspace. A second `HostHello` gets
+`Rejected{host_taken}`.
+
+New error codes:
+
+| Code               | Meaning                                                                                                    |
+| ------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `host_unavailable` | The call did not run: no live host, or the call was never sent. Retryable.                                 |
+| `host_taken`       | The workspace already has a live host.                                                                     |
+| `outcome_unknown`  | A mutation was sent but no reply came (host dropped or timed out). It may have run; never retried for you. |
+| `stale_revision`   | The page changed since the revision the caller named. The host did not act.                                |
+
+`stale_ref` already exists in `ErrorCode`.
+
+## Shared state
+
+| State                     | Owner              | Notes                                                             |
+| ------------------------- | ------------------ | ----------------------------------------------------------------- |
+| Tab id                    | Service            | Minted by the service. Person and agent use the same id.          |
+| Tab metadata (title, URL) | Service            | The shell caches it. It survives the host.                        |
+| Refs                      | Host, per document | Die with the document. Snapshots and `pick` share one map.        |
+| Page revision             | Service            | Assigned from the host's `committed` events.                      |
+| Notes                     | Service            | The shell creates them with the #664 op. They survive the host.   |
+| Live document state       | Host               | Form input, scroll. Lost when the shell quits or the view sleeps. |
+
+## Lifecycle
+
+**View sleeps (#671).** The
+host tears down the native view and keeps a still. Refs die with the document.
+When an agent calls a sleeping tab, the service sends `wake`. The host rebuilds
+and reloads the view and replies `reloaded`. The service emits the existing
+`Notice::Reloaded` and a new revision.
+
+**Shell quits or crashes.** Tabs keep id, URL, title and notes in the service,
+marked host-gone. Agent calls answer `host_unavailable`. A mutation in flight
+when the host dropped answers `outcome_unknown`. When a host reattaches, the
+service sends `open_tab{tab, url}` per tab and emits `Notice::Reloaded` and a
+new revision. Live document state is lost.
+
+**Hung shell.** Each `HostCall` carries a deadline, and the service times it
+out. A timed-out read (snapshot, screenshot, console, network) answers
+`host_unavailable`. A timed-out mutation (navigate, back, forward, reload,
+click, type, open or close a tab) answers `outcome_unknown`, because the host
+may still run it; retrying could submit a form twice. The host skips any call
+whose deadline has passed. After a grace period the service treats the host as
+dropped.
+
+**Memory budget.** Hosted tabs count in `usage`, but the service cannot unload
+them. Sleep is host-driven (#671).
+
+## What this means for the tickets
+
+- **#654: rewrite as a
+  hostable library.** It runs in an app process with an AppKit run loop,
+  marshals calls to the main thread (`Context` is `Send + Sync`), accepts an
+  externally parented view and can run unparented. Its first acceptance test
+  checks unparented and occluded behavior (tripwire 1 below). The harness is a
+  minimal host app, not the service. Capabilities as before.
+- **New ticket: host protocol.** The host messages, `engine-hosted`,
+  per-workspace engine selection in the service and `sdk::host`. Blocks #655.
+  Tested with the fake engine as the host, so it runs on Linux CI.
+- **#655: the "app-side
+  bridge" is the host connection.** The API becomes `mount(tab, parent,
+bounds)`, `set_bounds`, `focus`, `devtools` and `unmount`, not a
+  free-standing view id. Add a two-client test: agent and shell see the same
+  tab id and revision across navigation, sleep and host loss. The public API
+  stays engine-neutral.
+- **#658,
+  #659,
+  #664: fit as written.** For
+  hosted workspaces the service assigns the revision from host `committed`
+  events.
+- **#671: wording fix.** Its
+  text says tab metadata "stays in the shell". Change it to "stays in the
+  service; the shell caches it".
+- **#656: stays open.** A CEF
+  or WebView2 view reuses the host role unchanged. A screencast would need no
+  host.
+
+## Watchable workspaces (owner decision)
+
+The owner chose (a) for v1 on 2026-11-19.
+
+**A hosted workspace is the only watchable one on macOS.** A workspace is
+watchable only if it was created hosted. An agent's existing headless Chromium
+workspace cannot be switched to a visible view later, because a session uses one
+engine. "Show me what the agent is doing" on macOS means the agent works in the
+person's hosted workspace from the start.
+
+- **(a) Accept this for v1. Recommended.** v1 is person-first browsing with
+  agents joining. It costs nothing to build.
+- **(b) Add a hand-off later.** "Open this URL in a hosted workspace" opens the
+  page in the person's view without carrying state (cookies, form input, scroll).
+
+## What would change it
+
+1. **WKWebView cannot be driven reliably while unparented or occluded.** If
+   snapshot, screenshot or JavaScript-event input fail, agents lose the tab
+   whenever the person hides it. The host would then have to be a
+   service-spawned helper, and this decision reopens. This is untested.
+   #654's first acceptance test checks it.
+2. **A supported public macOS API embeds a WKWebView owned by another process,
+   with working focus, input and overlays.** Then B wins.
+
+## Council
+
+Quick panel: Claude Fable 5.2 (asked for medium, ran at low) and GPT-6.2 Astra
+(medium). Both chose A. Ruling by the main session (Claude Opus 5.5), merging
+Fable's structure with Astra's guards. Strongest dissent, held by both seats:
+agent liveness now depends on a GUI app's main thread, so a hung or closed shell
+stalls every agent call on hosted tabs, and hosted tabs get none of the
+shared-browser saving. The timeouts and `host_unavailable` bound the stall; they
+do not remove it.

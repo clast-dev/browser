@@ -47,8 +47,8 @@ watched tab in a real native view, not on cost alone.
 - **Outside the shared service.** A WKWebView runs in the embedding app's
   process tree, so a watched tab is not in a service workspace and gets none
   of the sharing saving. How the service drives a tab that lives in the app
-  (an app-side bridge under the public SDK, with no raw CDP) is an open
-  design item.
+  (an app-side bridge under the public SDK, with no raw CDP) is designed in
+  [view-hosting.md](view-hosting.md).
 
 **Consequences for the build order.** ADR 0034 starts the WebKit backend once
 the Chromium engine interface is stable and leaves it unestimated (phase 4,
