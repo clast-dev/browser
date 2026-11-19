@@ -1,7 +1,8 @@
 //! #608's dependency direction, checked on the workspace's real graph:
-//! `mcp, cli, bench → sdk → protocol ← service → engine ← engine-chromium`. The engine side
-//! knows nothing about the socket protocol, the service or the SDK, and the
-//! SDK reaches the browser only through the protocol.
+//! `mcp, cli, bench → sdk → protocol ← service → engine`. Both backends
+//! depend on `engine`, and the standalone WebKit crate has no service caller.
+//! The engine side knows nothing about the socket protocol, the service or
+//! the SDK, and the SDK reaches the browser only through the protocol.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
@@ -14,6 +15,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-protocol", &[]),
     ("clast-browser-engine", &[]),
     ("clast-browser-engine-chromium", &["clast-browser-engine"]),
+    ("clast-browser-engine-webkit", &["clast-browser-engine"]),
     (
         "clast-browser-service",
         &[

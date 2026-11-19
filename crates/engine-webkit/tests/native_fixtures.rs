@@ -1,0 +1,10 @@
+// Cargo's default harness runs tests on worker threads. WKWebView needs
+// this executable's main() to own the AppKit thread.
+#[cfg(target_os = "macos")]
+#[path = "native_fixtures/macos.rs"]
+mod macos;
+
+fn main() {
+    #[cfg(target_os = "macos")]
+    macos::run();
+}

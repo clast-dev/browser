@@ -1,0 +1,22 @@
+<!doctype html>
+<title>Covered</title>
+<!-- A loading mask over one button, a checkbox whose state only the control
+     holds, and a button far below the fold on a smoothly scrolling page. -->
+<style>
+	html {
+		scroll-behavior: smooth;
+	}
+</style>
+<button id="under" onclick="log.textContent = 'pressed'">Under</button>
+<div style="position: fixed; inset: 0 0 auto 0; height: 60px; background: #8888"></div>
+<p style="margin-top: 80px"><input type="checkbox" aria-label="Agree" /></p>
+<p id="log">nothing pressed</p>
+<button>
+	<style>
+		.x {
+		}
+	</style>
+	<span aria-hidden="true">×</span><span style="display: none">secret</span>Close
+</button>
+<p id="farlog">far untouched</p>
+<button style="margin-top: 3000px" onclick="farlog.textContent = 'far pressed'">Far</button>

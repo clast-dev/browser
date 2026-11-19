@@ -1,0 +1,381 @@
+// Main-frame light DOM projection, not WebKit's platform accessibility tree.
+// All state lives in the isolated content world and never appears in the DOM.
+// page.rs evaluates this file as a function expression and calls it.
+// eslint-disable-next-line @typescript-eslint/no-unused-expressions
+(function (operation, argument) {
+	const maxNewRefs = 512;
+	const maxRefs = 2048;
+	const normalize = (value) => (value ?? '').slice(0, 256).replace(/\s+/g, ' ').trim();
+	const state = (globalThis.__clastPage ??= {
+		ids: new WeakMap(),
+		nodes: new Map()
+	});
+	if (!state.listening) {
+		state.listening = true;
+		// A back/forward-cache restore can revive both this global and its nodes.
+		const clear = () => {
+			state.ids = new WeakMap();
+			state.nodes.clear();
+		};
+		addEventListener(
+			'pagehide',
+			(event) => {
+				if (event.isTrusted) clear();
+			},
+			true
+		);
+		addEventListener(
+			'pageshow',
+			(event) => {
+				if (event.isTrusted && event.persisted) clear();
+			},
+			true
+		);
+	}
+
+	// 'instant' overrides CSS scroll-behavior: smooth, so the box read next
+	// is where the element ends up, not a frame of the animation.
+	const instantScroll = { block: 'nearest', inline: 'nearest', behavior: 'instant' };
+
+	if (operation === 'element') {
+		const node = state.nodes.get(argument);
+		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
+		if (visualViewport?.scale !== 1) return JSON.stringify({ status: 'unsupported' });
+		// WebKit captures only what lies inside the view's bounds.
+		node.scrollIntoView?.(instantScroll);
+		const box = node.getBoundingClientRect();
+		if (!box.width || !box.height || getComputedStyle(node).visibility !== 'visible') {
+			return JSON.stringify({ status: 'hidden' });
+		}
+		return JSON.stringify({ status: 'ok', rect: [box.x, box.y, box.width, box.height] });
+	}
+	if (operation === 'click' || operation === 'type') {
+		// Synthetic DOM events from the isolated world: page listeners run,
+		// but `event.isTrusted` is false.
+		const [ref, text] = argument;
+		const node = state.nodes.get(ref);
+		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
+		node.scrollIntoView?.(instantScroll);
+		const box = node.getBoundingClientRect();
+		if (!box.width || !box.height || getComputedStyle(node).visibility !== 'visible') {
+			return JSON.stringify({ status: 'hidden' });
+		}
+		if (node.matches(':disabled') || node.getAttribute('aria-disabled') === 'true') {
+			return JSON.stringify({ status: 'rejected', reason: 'element is disabled' });
+		}
+		// Like a pointer press: the element itself must be what the centre of
+		// its visible part hits. An oversized element's own centre can lie
+		// outside the viewport, where elementFromPoint finds nothing.
+		const left = Math.max(box.left, 0);
+		const top = Math.max(box.top, 0);
+		const right = Math.min(box.right, innerWidth);
+		const bottom = Math.min(box.bottom, innerHeight);
+		if (right <= left || bottom <= top) return JSON.stringify({ status: 'hidden' });
+		const root = node.getRootNode();
+		const hit = (root.elementFromPoint ? root : document).elementFromPoint(
+			(left + right) / 2,
+			(top + bottom) / 2
+		);
+		if (!hit || (hit !== node && !node.contains(hit))) {
+			return JSON.stringify({
+				status: 'rejected',
+				reason: 'element is covered by another element'
+			});
+		}
+		node.focus?.({ preventScroll: true });
+		if (operation === 'click') {
+			// SVG and MathML elements have no click().
+			if (node.click) node.click();
+			else node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+			return JSON.stringify({ status: 'ok' });
+		}
+		if (document.activeElement !== node) {
+			return JSON.stringify({ status: 'rejected', reason: 'element cannot take focus' });
+		}
+		// insertText edits at the selection and fires the page's input events.
+		if (node.readOnly)
+			return JSON.stringify({ status: 'rejected', reason: 'element is read-only' });
+		if (document.execCommand('insertText', false, text)) return JSON.stringify({ status: 'ok' });
+		return JSON.stringify({ status: 'rejected', reason: 'element does not accept text' });
+	}
+	if (operation === 'full') {
+		const root = document.scrollingElement;
+		const fits =
+			root &&
+			root.scrollWidth <= innerWidth &&
+			root.scrollHeight <= innerHeight &&
+			scrollX === 0 &&
+			scrollY === 0 &&
+			visualViewport?.scale === 1;
+		return fits
+			? JSON.stringify([performance.timeOrigin, location.href, innerWidth, innerHeight])
+			: 'overflow';
+	}
+
+	const interactive = new Set([
+		'button',
+		'link',
+		'textbox',
+		'searchbox',
+		'checkbox',
+		'radio',
+		'combobox',
+		'listbox',
+		'option',
+		'menuitem',
+		'menuitemcheckbox',
+		'menuitemradio',
+		'tab',
+		'switch',
+		'slider',
+		'spinbutton',
+		'treeitem'
+	]);
+	const tags = new Map(
+		Object.entries({
+			article: 'article',
+			aside: 'complementary',
+			blockquote: 'blockquote',
+			button: 'button',
+			dialog: 'dialog',
+			dl: 'list',
+			dt: 'term',
+			dd: 'definition',
+			fieldset: 'group',
+			h1: 'heading',
+			h2: 'heading',
+			h3: 'heading',
+			h4: 'heading',
+			h5: 'heading',
+			h6: 'heading',
+			img: 'img',
+			li: 'listitem',
+			main: 'main',
+			nav: 'navigation',
+			ol: 'list',
+			ul: 'list',
+			optgroup: 'group',
+			option: 'option',
+			p: 'paragraph',
+			progress: 'progressbar',
+			summary: 'button',
+			table: 'table',
+			td: 'cell',
+			textarea: 'textbox',
+			th: 'columnheader',
+			tr: 'row'
+		})
+	);
+	const inputRoles = new Map(
+		Object.entries({
+			button: 'button',
+			checkbox: 'checkbox',
+			file: 'button',
+			image: 'button',
+			number: 'spinbutton',
+			radio: 'radio',
+			range: 'slider',
+			reset: 'button',
+			search: 'searchbox',
+			submit: 'button'
+		})
+	);
+	const nameFromContents = new Set([
+		'button',
+		'link',
+		'heading',
+		'option',
+		'menuitem',
+		'menuitemcheckbox',
+		'menuitemradio',
+		'tab',
+		'treeitem',
+		'columnheader',
+		'rowheader'
+	]);
+	const skipTags = new Set([
+		'script',
+		'style',
+		'noscript',
+		'template',
+		'iframe',
+		'object',
+		'embed'
+	]);
+
+	function roleOf(node) {
+		const explicit = (node.getAttribute('role') ?? '').slice(0, 64).trim().split(/\s+/, 1)[0];
+		if (explicit === 'none' || explicit === 'presentation') return '';
+		if (interactive.has(explicit) || /^[a-z][a-z0-9-]{0,31}$/.test(explicit)) return explicit;
+		if (
+			node instanceof HTMLElement &&
+			node.isContentEditable &&
+			!node.parentElement?.isContentEditable
+		) {
+			return 'textbox';
+		}
+		switch (node.localName) {
+			case 'a':
+				return node.hasAttribute('href') ? 'link' : '';
+			case 'input':
+				return inputRoles.get(node.type) ?? 'textbox';
+			case 'select':
+				return node.multiple || node.size > 1 ? 'listbox' : 'combobox';
+			default:
+				return tags.get(node.localName) ?? '';
+		}
+	}
+
+	function textOf(root) {
+		// Walk all node types so scanning for text has a bound even in an empty
+		// subtree. Skip the subtrees the snapshot walk skips, so a name never
+		// carries script, style or hidden text.
+		const walk = document.createTreeWalker(root, NodeFilter.SHOW_ALL, (child) => {
+			if (child.nodeType !== Node.ELEMENT_NODE) return NodeFilter.FILTER_ACCEPT;
+			if (
+				skipTags.has(child.localName) ||
+				child.getAttribute('aria-hidden') === 'true' ||
+				child.hasAttribute('inert')
+			) {
+				return NodeFilter.FILTER_REJECT;
+			}
+			const style = getComputedStyle(child);
+			return style.display === 'none' || style.visibility !== 'visible'
+				? NodeFilter.FILTER_REJECT
+				: NodeFilter.FILTER_ACCEPT;
+		});
+		let value = '';
+		for (let i = 0; i < 64 && value.length < 256; i++) {
+			const child = walk.nextNode();
+			if (!child) break;
+			if (child.nodeType === Node.TEXT_NODE) value += child.substringData(0, 256 - value.length);
+		}
+		return normalize(value);
+	}
+
+	function nameOf(node, role) {
+		const labelledBy = (node.getAttribute('aria-labelledby') ?? '').slice(0, 256).trim();
+		const referenced = labelledBy
+			.split(/\s+/, 8)
+			.map((id) => {
+				const label = id && document.getElementById(id);
+				return label ? textOf(label) : '';
+			})
+			.join(' ');
+		const direct = normalize(referenced) || normalize(node.getAttribute('aria-label'));
+		if (direct) return direct;
+		const label = ['input', 'select', 'textarea', 'button'].includes(node.localName)
+			? node.labels?.item(0)
+			: null;
+		if (label) return textOf(label);
+		if (role === 'img' || (node.localName === 'input' && node.type === 'image')) {
+			return normalize(node.getAttribute('alt'));
+		}
+		if (node.localName === 'input' && role === 'button') {
+			return (
+				normalize(node.getAttribute('value')) ||
+				{ submit: 'Submit', reset: 'Reset', file: 'Choose File' }[node.type] ||
+				''
+			);
+		}
+		return (
+			(nameFromContents.has(role) && textOf(node)) ||
+			normalize(node.getAttribute('title')) ||
+			normalize(node.getAttribute('placeholder'))
+		);
+	}
+
+	let issued = 0;
+	let visited = 0;
+	let truncated = false;
+	let remaining = 64 * 1024;
+	const lines = [];
+	// The live form value, which the DOM's attributes do not reflect.
+	function valueOf(node) {
+		if (node instanceof HTMLSelectElement) {
+			return normalize([...node.selectedOptions].map((option) => option.label).join(', '));
+		}
+		if (node instanceof HTMLTextAreaElement) return node.value.slice(0, 256);
+		if (
+			node instanceof HTMLInputElement &&
+			!/^(button|checkbox|file|hidden|image|password|radio|reset|submit)$/.test(node.type)
+		) {
+			return node.value.slice(0, 256);
+		}
+		return '';
+	}
+
+	function line(depth, role, name, suffix = '') {
+		const value = `${'  '.repeat(depth)}- ${role}${name ? ` ${JSON.stringify(name)}` : ''}${suffix}\n`;
+		remaining -= value.length;
+		if (remaining >= 0) lines.push(value);
+		else truncated = true;
+	}
+
+	function walk(node, depth, parentName, nesting, visible) {
+		if (++visited > 4096 || nesting > 64) {
+			truncated = true;
+			return;
+		}
+		if (node.nodeType === Node.TEXT_NODE) {
+			const name = normalize(node.substringData(0, 256));
+			if (visible && name && name !== parentName) line(depth, 'text', name);
+			return;
+		}
+		if (
+			node.nodeType !== Node.ELEMENT_NODE ||
+			skipTags.has(node.localName) ||
+			node.getAttribute('aria-hidden') === 'true' ||
+			node.hasAttribute('inert') ||
+			(node.localName === 'input' && node.type === 'hidden')
+		)
+			return;
+		const style = getComputedStyle(node);
+		if (style.display === 'none' || style.contentVisibility === 'hidden') return;
+		const role = style.visibility === 'visible' ? roleOf(node) : '';
+		const name = role ? nameOf(node, role) : '';
+		if (role) {
+			const disabled = node.matches(':disabled') || node.getAttribute('aria-disabled') === 'true';
+			const checked =
+				node.checked === true || /^(true|mixed)$/.test(node.getAttribute('aria-checked') ?? '');
+			let suffix = (checked ? ' [checked]' : '') + (disabled ? ' [disabled]' : '');
+			if (interactive.has(role) && !disabled) {
+				let ref = state.ids.get(node);
+				if (!ref && issued < maxNewRefs && state.nodes.size < maxRefs) {
+					ref = argument + issued++;
+					state.ids.set(node, ref);
+					state.nodes.set(ref, node);
+				}
+				if (ref) suffix += ` [ref=e${ref}]`;
+				else truncated = true;
+			}
+			const value = valueOf(node);
+			if (value) suffix += `: ${JSON.stringify(value)}`;
+			line(depth, role, name, suffix);
+		}
+		for (
+			let child = node.firstChild;
+			child && visited <= 4096 && remaining > 0;
+			child = child.nextSibling
+		) {
+			walk(
+				child,
+				depth + Number(Boolean(role)),
+				name || parentName,
+				nesting + 1,
+				style.visibility === 'visible'
+			);
+		}
+	}
+
+	for (const [ref, node] of state.nodes) {
+		if (!node.isConnected) {
+			state.nodes.delete(ref);
+			state.ids.delete(node);
+		}
+	}
+	line(0, 'document', normalize(document.title));
+	if (document.body) walk(document.body, 1, '', 0, true);
+	if (truncated) lines.push('  - note "Snapshot truncated"\n');
+	return JSON.stringify({ url: location.href, text: lines.join(''), issued });
+});

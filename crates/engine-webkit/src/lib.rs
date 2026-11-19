@@ -1,0 +1,120 @@
+//! WebKit engine for macOS. The host pumps the main AppKit run loop while
+//! callers await engine operations from their async runtime.
+
+#![cfg(target_os = "macos")]
+
+mod lifecycle;
+mod navigation;
+mod page;
+
+use clast_browser_engine::{
+    Area, Capability, Context, Engine, PageSnapshot, Result, Screenshot, TabId, TabInfo,
+};
+use objc2::MainThreadMarker;
+
+/// An async handle to native WebKit contexts on the process's main thread.
+///
+/// Every operation is dispatched to the main queue, so the host must keep
+/// the AppKit main run loop running (for example `NSApplication::run`, or
+/// pumping `NSRunLoop` as the fixture test does). A host that blocks the main
+/// thread instead, say in `block_on`, sees every call end in
+/// [`clast_browser_engine::EngineError::Timeout`].
+pub struct WebKitEngine {
+    _private: (),
+}
+
+impl WebKitEngine {
+    /// `mtm` only proves construction on the AppKit main thread; callers may
+    /// then use the engine and its contexts from any thread. Await its futures
+    /// inside a Tokio runtime with the time driver enabled: each operation is
+    /// bounded by `tokio::time::timeout`.
+    pub fn new(_mtm: MainThreadMarker) -> Self {
+        Self { _private: () }
+    }
+}
+
+impl Engine for WebKitEngine {
+    type Context = WebKitContext;
+
+    fn capabilities(&self) -> &'static [Capability] {
+        &[
+            Capability::Open,
+            Capability::Navigate,
+            Capability::Snapshot,
+            Capability::Input,
+            Capability::Screenshot,
+        ]
+    }
+
+    async fn create_context(&self) -> Result<WebKitContext> {
+        lifecycle::create_context().await
+    }
+}
+
+/// A group of tabs sharing a single ephemeral website data store.
+pub struct WebKitContext {
+    id: u64,
+}
+
+impl Drop for WebKitContext {
+    fn drop(&mut self) {
+        lifecycle::drop_context(self.id);
+    }
+}
+
+impl Context for WebKitContext {
+    async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
+        lifecycle::open_tab(self.id, url.unwrap_or("about:blank")).await
+    }
+
+    async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
+        lifecycle::with_tab(self.id, tab, "read tab info", |view, delegate, reply| {
+            let _ = reply.send(Ok(lifecycle::tab_info(view, delegate)));
+        })
+        .await
+    }
+
+    async fn list_tabs(&self) -> Result<Vec<(TabId, TabInfo)>> {
+        lifecycle::list_tabs(self.id).await
+    }
+
+    async fn close_tab(&self, tab: &TabId) -> Result<()> {
+        lifecycle::close_tab(self.id, tab).await
+    }
+
+    async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
+        lifecycle::navigate(self.id, tab, url).await
+    }
+
+    async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
+        lifecycle::with_tab(self.id, tab, "snapshot", |view, delegate, reply| {
+            let url = lifecycle::tab_info(view, delegate).url;
+            page::snapshot(view, delegate.clone(), url, reply);
+        })
+        .await
+    }
+
+    async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
+        let area = area.clone();
+        lifecycle::with_tab(self.id, tab, "screenshot", move |view, delegate, reply| {
+            page::screenshot(view, delegate.clone(), area, reply);
+        })
+        .await
+    }
+
+    async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
+        let r = r.to_owned();
+        lifecycle::with_tab(self.id, tab, "click", move |view, _, reply| {
+            page::input(view, r, None, reply);
+        })
+        .await
+    }
+
+    async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
+        let (r, text) = (r.to_owned(), text.to_owned());
+        lifecycle::with_tab(self.id, tab, "type text", move |view, _, reply| {
+            page::input(view, r, Some(text), reply);
+        })
+        .await
+    }
+}
