@@ -25,7 +25,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use clast_browser_protocol::{ClientMessage, HostOutcome, PROTOCOL_VERSION, ServerMessage};
+use clast_browser_protocol::{
+    ClientMessage, HostOutcome, PROTOCOL_VERSION, ServerMessage, monotonic_now_ms,
+};
 pub use clast_browser_protocol::{HostConsoleMessage, HostEvent, HostOp, HostResult, ViewState};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -52,18 +54,32 @@ pub struct HostCall {
     /// steps back cannot defeat.
     pub remaining_ms: u64,
     pub received: Instant,
+    /// The deadline on the machine-wide monotonic clock
+    /// ([`monotonic_now_ms`]); `None` from a service without one.
+    pub deadline_mono_ms: Option<u64>,
     pub call: HostOp,
 }
 
 impl HostCall {
     /// The service has stopped waiting; running the call now is pointless.
-    /// Time the call spent unread in the socket counts, by the shared wall
-    /// clock; the time since receipt counts on the monotonic clock too.
+    /// Time the call spent unread in the socket counts, by the shared
+    /// monotonic clock and the wall clock; the time since receipt counts
+    /// too. Any one bound passing expires the call, so a wall clock that
+    /// steps back cannot revive it.
     pub fn expired(&self) -> bool {
-        let now = SystemTime::now()
+        let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
-        now >= self.deadline_unix_ms
+        self.expired_at(wall, monotonic_now_ms())
+    }
+
+    fn expired_at(&self, wall_ms: u64, mono_ms: Option<u64>) -> bool {
+        let mono_passed = match (self.deadline_mono_ms, mono_ms) {
+            (Some(deadline), Some(now)) => now >= deadline,
+            _ => false,
+        };
+        mono_passed
+            || wall_ms >= self.deadline_unix_ms
             || self.received.elapsed() >= Duration::from_millis(self.remaining_ms)
     }
 }
@@ -139,6 +155,7 @@ impl HostCalls {
                 revision,
                 deadline_unix_ms,
                 remaining_ms,
+                deadline_mono_ms,
                 call,
             } => Ok(Some(HostCall {
                 id,
@@ -147,6 +164,7 @@ impl HostCalls {
                 deadline_unix_ms,
                 remaining_ms,
                 received: Instant::now(),
+                deadline_mono_ms,
                 call,
             })),
             ServerMessage::Rejected { error } => Err(Error::Rejected(error)),
@@ -218,6 +236,7 @@ mod tests {
             deadline_unix_ms,
             remaining_ms,
             received,
+            deadline_mono_ms: None,
             call: HostOp::Snapshot,
         }
     }
@@ -232,6 +251,31 @@ mod tests {
         let long_ago = now - Duration::from_secs(5);
         assert!(call(far, 1_000, long_ago).expired(), "monotonic bound");
         assert!(call(0, 60_000, now).expired(), "wall-clock deadline");
+    }
+
+    /// Time spent unread in the socket expires the call by the monotonic
+    /// deadline, even after the wall clock stepped back a minute (#704).
+    #[test]
+    fn the_monotonic_deadline_holds_when_the_wall_clock_steps_back() {
+        let sent_wall = 1_700_000_000_000;
+        let sent_mono = 5_000_000;
+        let budget = 150;
+        let mut c = call(sent_wall + budget, 60_000, Instant::now());
+        c.deadline_mono_ms = Some(sent_mono + budget);
+        // Read 301 ms after it was written, with the wall clock 60 s behind.
+        let wall = sent_wall + 301 - 60_000;
+        assert!(c.expired_at(wall, Some(sent_mono + 301)));
+        assert!(!c.expired_at(wall, Some(sent_mono + 100)), "still in time");
+        // A host without the clock falls back to the other bounds.
+        assert!(!c.expired_at(wall, None));
+        c.deadline_mono_ms = None;
+        assert!(!c.expired_at(wall, Some(sent_mono + 301)), "older service");
+    }
+
+    #[test]
+    fn the_monotonic_clock_reads_on_this_machine() {
+        let a = monotonic_now_ms().expect("a monotonic clock");
+        assert!(monotonic_now_ms().unwrap() >= a);
     }
 
     /// A send given up mid-write still finishes its line, so the next

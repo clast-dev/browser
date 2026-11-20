@@ -21,7 +21,7 @@ use clast_browser_engine::{BodyContent, Capability, Context, Engine, EngineError
 use clast_browser_protocol::{
     Area, Bounds, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level,
     NetworkLog, NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role,
-    ServerMessage, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine,
+    ServerMessage, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine, monotonic_now_ms,
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
 use clast_browser_protocol::{Event, EvidenceHandle, EvidenceKind, WorkflowReport};
@@ -747,21 +747,26 @@ impl<E: Engine> Service<E> {
                     // A call whose time is out is not written, and one the
                     // caller took back is not. The deadline goes out as the
                     // moment the service stops waiting, so time the line
-                    // spends in a full socket counts against it.
+                    // spends in a full socket counts against it. Both clocks
+                    // are read before the time left, so a pause in between
+                    // can only make the sent deadlines early, never late.
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as u64);
+                    let mono = monotonic_now_ms();
                     let Some(left) = call.remaining() else { continue };
                     // Held until the line is written (or the write is dropped).
                     let Some(_writing) = call.begin() else {
                         continue;
                     };
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis() as u64);
+                    let left = left.as_millis() as u64;
                     let message = ServerMessage::HostCall {
                         id: call.id,
                         tab: call.tab,
                         revision: call.revision,
-                        deadline_unix_ms: now + left.as_millis() as u64,
-                        remaining_ms: left.as_millis() as u64,
+                        deadline_unix_ms: now + left,
+                        remaining_ms: left,
+                        deadline_mono_ms: mono.map(|m| m + left),
                         call: call.call,
                     };
                     // A host that stops reading only holds up the calls behind

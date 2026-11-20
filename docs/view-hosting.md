@@ -220,8 +220,12 @@ do not remove it.
   the wall clock is shared and the time a line spends unread in a full socket
   counts; a host skips a call once the clock passes it (`HostCall::expired`).
   The call also carries `remaining_ms`, measured at the write, which the SDK
-  counts from receipt on its monotonic clock, so a wall clock that steps back
-  cannot revive a call.
+  counts from receipt on its monotonic clock, and `deadline_mono_ms`, the
+  same moment on the machine-wide monotonic clock (`CLOCK_MONOTONIC`,
+  `CLOCK_UPTIME_RAW` on macOS; `protocol::monotonic_now_ms`). A wall clock
+  that steps back cannot revive a call, even one still unread in the
+  socket (#704). The field is optional, so protocol 3 is unchanged: an
+  older host ignores it and a host falls back to the other bounds without it.
 - Revisions: the host sends its own revision (`HostReply.revision`,
   `committed.revision_hint`, `picked.revision`). The service reports it plus a
   per-tab base, which a reattaching host raises to the tab's last revision, so

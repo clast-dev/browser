@@ -21,6 +21,35 @@ use serde::{Deserialize, Serialize};
 /// receives an [`ServerMessage::Event`].
 pub const PROTOCOL_VERSION: u32 = 3;
 
+/// Milliseconds on the machine-wide clock that host and service share for
+/// [`ServerMessage::HostCall`]'s `deadline_mono_ms`: `CLOCK_UPTIME_RAW` on
+/// macOS, `CLOCK_MONOTONIC` on other Unix. Every process on the machine
+/// reads the same value (host and service must share a Linux time
+/// namespace), and no wall-clock step moves it. Both stop while the machine
+/// sleeps; the wall-clock deadline still counts that time. `None` where
+/// there is no such clock.
+pub fn monotonic_now_ms() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
+        let clock = libc::CLOCK_UPTIME_RAW;
+        #[cfg(not(target_os = "macos"))]
+        let clock = libc::CLOCK_MONOTONIC;
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid, writable timespec.
+        if unsafe { libc::clock_gettime(clock, &mut now) } != 0 {
+            return None;
+        }
+        let ms = (now.tv_sec as u64).checked_mul(1000)? + now.tv_nsec as u64 / 1_000_000;
+        Some(ms)
+    }
+    #[cfg(not(unix))]
+    None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
@@ -91,6 +120,10 @@ pub enum ServerMessage {
     /// `remaining_ms` is the same wait as a duration from the write, for a
     /// host to also measure on its own monotonic clock from receipt (a wall
     /// clock that steps back must not revive a call).
+    /// `deadline_mono_ms` is the same moment on [`monotonic_now_ms`]'s
+    /// clock, which no clock step moves, so time in the socket counts even
+    /// when the wall clock steps back; absent when the service has no such
+    /// clock. A host skips the call once any of the three bounds passes.
     /// `revision` is the page revision
     /// the caller expects, in the host's own numbering: the host answers
     /// [`ErrorCode::StaleRevision`] instead of acting on a newer page.
@@ -101,6 +134,8 @@ pub enum ServerMessage {
         revision: Option<u64>,
         deadline_unix_ms: u64,
         remaining_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_mono_ms: Option<u64>,
         call: HostOp,
     },
 }
@@ -1379,12 +1414,13 @@ mod tests {
             revision: Some(2),
             deadline_unix_ms: 1_700_000_000_000,
             remaining_ms: 30000,
+            deadline_mono_ms: Some(5_030_000),
             call: HostOp::Click { r#ref: "e1".into() },
         };
         let line = serde_json::to_string(&call).unwrap();
         assert_eq!(
             line,
-            r#"{"type":"host_call","id":4,"tab":"t1","revision":2,"deadline_unix_ms":1700000000000,"remaining_ms":30000,"call":{"kind":"click","ref":"e1"}}"#
+            r#"{"type":"host_call","id":4,"tab":"t1","revision":2,"deadline_unix_ms":1700000000000,"remaining_ms":30000,"deadline_mono_ms":5030000,"call":{"kind":"click","ref":"e1"}}"#
         );
         assert_eq!(serde_json::from_str::<ServerMessage>(&line).unwrap(), call);
         let open = ServerMessage::HostCall {
@@ -1393,11 +1429,13 @@ mod tests {
             revision: None,
             deadline_unix_ms: 1,
             remaining_ms: 1,
+            deadline_mono_ms: None,
             call: HostOp::OpenTab { url: None },
         };
         let line = serde_json::to_string(&open).unwrap();
+        // A version 3 host from before `deadline_mono_ms` reads it unchanged.
         assert!(
-            !line.contains("revision") && !line.contains("url"),
+            !line.contains("revision") && !line.contains("url") && !line.contains("mono"),
             "{line}"
         );
         assert_eq!(serde_json::from_str::<ServerMessage>(&line).unwrap(), open);
