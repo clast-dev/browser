@@ -273,6 +273,19 @@ impl Client {
         self.done(Op::Stop { tab: tab.0.clone() }).await
     }
 
+    /// Takes control of the tab for a person: other clients' mutations of
+    /// it answer [`ErrorCode::UnderHumanControl`] until [`Client::hand_back`]
+    /// or this connection closes. Reads still work for everyone.
+    pub async fn take_over(&mut self, tab: &Tab) -> Result<()> {
+        self.done(Op::Takeover { tab: tab.0.clone() }).await
+    }
+
+    /// Gives control of the tab back to every client; refs issued before
+    /// are stale.
+    pub async fn hand_back(&mut self, tab: &Tab) -> Result<()> {
+        self.done(Op::HandBack { tab: tab.0.clone() }).await
+    }
+
     pub async fn snapshot(&mut self, tab: &Tab) -> Result<Snapshot> {
         match self.request(Op::Snapshot { tab: tab.0.clone() }).await? {
             Reply::Snapshot(s) => Ok(s),

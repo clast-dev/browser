@@ -1,0 +1,210 @@
+//! Takeover (#663): a person takes a tab from the agents and hands it back.
+//! The connection that took a tab holds its lease; while it does, other
+//! connections' mutations of the tab fail with
+//! [`ErrorCode::UnderHumanControl`] and their reads still work.
+
+use std::collections::HashMap;
+
+use clast_browser_protocol::{ErrorBody, ErrorCode, Op};
+
+/// Leases by the tab id clients use.
+#[derive(Default)]
+pub(crate) struct Leases(std::sync::Mutex<HashMap<String, Tab>>);
+
+#[derive(Default)]
+struct Tab {
+    /// The connection holding the tab, if any.
+    holder: Option<u64>,
+    /// How many times the tab was taken, and by whom last.
+    takeovers: u64,
+    last: u64,
+}
+
+/// A tab's takeovers when a call started, for [`Leases::check_since`].
+#[derive(Clone, Copy)]
+pub(crate) struct Mark(u64);
+
+impl Leases {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Tab>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Fails when a connection other than `conn` holds `tab`.
+    pub(crate) fn check(&self, conn: u64, tab: &str) -> Result<(), ErrorBody> {
+        match self.holder(tab) {
+            Some(holder) if holder != conn => Err(under_control(tab)),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn mark(&self, tab: &str) -> Mark {
+        Mark(self.map().get(tab).map_or(0, |t| t.takeovers))
+    }
+
+    /// As [`Leases::check`], and also fails when another connection took
+    /// the tab since `mark`, even if it has handed it back: the person may
+    /// have changed the page a running call planned against.
+    pub(crate) fn check_since(&self, conn: u64, tab: &str, mark: Mark) -> Result<(), ErrorBody> {
+        match self.map().get(tab) {
+            Some(t) if t.holder.is_some_and(|h| h != conn) => Err(under_control(tab)),
+            Some(t) if t.takeovers != mark.0 && t.last != conn => Err(under_control(tab)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Gives `conn` the lease on `tab`, calling `taken` when it was free.
+    /// Taking it again is a no-op. `taken` runs under the leases' lock, so
+    /// events it sends keep the order of the lease changes.
+    pub(crate) fn take(&self, conn: u64, tab: &str, taken: impl FnOnce()) -> Result<(), ErrorBody> {
+        let mut map = self.map();
+        let t = map.entry(tab.to_owned()).or_default();
+        match t.holder {
+            Some(holder) if holder != conn => Err(under_control(tab)),
+            Some(_) => Ok(()),
+            None => {
+                t.holder = Some(conn);
+                t.takeovers += 1;
+                t.last = conn;
+                taken();
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn holder(&self, tab: &str) -> Option<u64> {
+        self.map().get(tab).and_then(|t| t.holder)
+    }
+
+    /// Ends the lease and calls `released` under the leases' lock, as for
+    /// [`Leases::take`]; the tab's takeover count stays.
+    pub(crate) fn release(&self, tab: &str, released: impl FnOnce()) {
+        let mut map = self.map();
+        if let Some(t) = map.get_mut(tab) {
+            t.holder = None;
+        }
+        released();
+    }
+
+    /// Forgets the tab: it is closed or its browser is gone.
+    pub(crate) fn remove(&self, tab: &str) {
+        self.map().remove(tab);
+    }
+
+    /// Drops the records nobody holds whose tab `keep` rejects. Held leases
+    /// stay: one may be newer than the caller's view of the tabs.
+    pub(crate) fn prune(&self, keep: impl Fn(&str) -> bool) {
+        self.map().retain(|tab, t| t.holder.is_some() || keep(tab));
+    }
+
+    /// The tabs `conn` holds, in id order.
+    pub(crate) fn held_by(&self, conn: u64) -> Vec<String> {
+        let mut tabs: Vec<String> = self
+            .map()
+            .iter()
+            .filter(|(_, t)| t.holder == Some(conn))
+            .map(|(tab, _)| tab.clone())
+            .collect();
+        tabs.sort();
+        tabs
+    }
+}
+
+pub(crate) fn under_control(tab: &str) -> ErrorBody {
+    ErrorBody {
+        code: ErrorCode::UnderHumanControl,
+        message: format!(
+            "tab {tab} is or was under human control during this call; \
+             wait for handed_back, then take a new snapshot"
+        ),
+    }
+}
+
+/// Operations a lease blocks for everyone but its holder. Workflows are
+/// checked before each step instead, so the reply names the step.
+pub(crate) fn mutates(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::CloseTab { .. }
+            | Op::Navigate { .. }
+            | Op::Back { .. }
+            | Op::Forward { .. }
+            | Op::Reload { .. }
+            | Op::Stop { .. }
+            | Op::Click { .. }
+            | Op::Type { .. }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lease_has_one_holder_until_released() {
+        let leases = Leases::default();
+        let taken = std::cell::Cell::new(0);
+        let count = || taken.set(taken.get() + 1);
+        leases.take(1, "t1", count).unwrap();
+        leases.take(1, "t1", count).unwrap();
+        assert_eq!(taken.get(), 1, "taking it again is a no-op");
+        let refused = leases.take(2, "t1", count).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::UnderHumanControl);
+        assert_eq!(taken.get(), 1);
+        assert!(leases.check(1, "t1").is_ok());
+        assert!(leases.check(2, "t1").is_err());
+        assert!(leases.check(2, "t2").is_ok(), "other tabs are free");
+        assert_eq!(leases.held_by(1), ["t1"]);
+        leases.release("t1", || ());
+        assert!(leases.check(2, "t1").is_ok());
+        assert!(leases.held_by(1).is_empty());
+    }
+
+    #[test]
+    fn pruning_drops_only_free_records_of_gone_tabs() {
+        let leases = Leases::default();
+        leases.take(1, "t1", || ()).unwrap();
+        leases.take(1, "t2", || ()).unwrap();
+        leases.release("t2", || ());
+        leases.take(1, "t3", || ()).unwrap();
+        leases.release("t3", || ());
+        leases.prune(|t| t == "t3");
+        assert_eq!(leases.held_by(1), ["t1"], "a held lease stays");
+        assert!(
+            leases.map().contains_key("t3"),
+            "an open tab's record stays"
+        );
+        assert!(!leases.map().contains_key("t2"));
+    }
+
+    #[test]
+    fn clicks_and_types_are_blocked_mutations() {
+        let tab = || "t1".to_owned();
+        let r = || "e1".to_owned();
+        assert!(mutates(&Op::Click {
+            tab: tab(),
+            r#ref: r()
+        }));
+        assert!(mutates(&Op::Type {
+            tab: tab(),
+            r#ref: r(),
+            text: "x".into()
+        }));
+        assert!(!mutates(&Op::Snapshot { tab: tab() }));
+    }
+
+    #[test]
+    fn a_call_hears_of_a_takeover_that_ended_while_it_ran() {
+        let leases = Leases::default();
+        let mark = leases.mark("t1");
+        assert!(leases.check_since(2, "t1", mark).is_ok());
+        leases.take(1, "t1", || ()).unwrap();
+        leases.release("t1", || ());
+        assert!(leases.check(2, "t1").is_ok(), "the tab is free again");
+        assert!(leases.check_since(2, "t1", mark).is_err());
+        assert!(
+            leases.check_since(1, "t1", mark).is_ok(),
+            "its own takeover"
+        );
+        assert!(leases.check_since(2, "t1", leases.mark("t1")).is_ok());
+    }
+}

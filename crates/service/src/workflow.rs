@@ -50,21 +50,33 @@ pub(crate) fn check(steps: &[Step]) -> Result<(), ErrorBody> {
     Ok(())
 }
 
+/// Fails while a person controls the tab.
+pub(crate) type Held<'a> = dyn Fn() -> Result<(), ErrorBody> + Sync + 'a;
+
 /// Runs `steps` in order on `tab`: how many passed, and the first failure.
+/// `held` is checked before each step and while a step waits, so a
+/// takeover stops the workflow there.
 pub(crate) async fn run<C: Context>(
     ctx: &C,
     capabilities: &[Capability],
     tab: &TabId,
+    held: &Held<'_>,
     steps: Vec<Step>,
 ) -> (u32, Option<FailedStep>) {
     let runner = Runner {
         ctx,
         capabilities,
         tab,
+        held,
     };
     let total = steps.len() as u32;
     for (i, step) in (1..).zip(steps) {
-        if let Err(error) = runner.step(step).await {
+        if let Err(error) = async {
+            held()?;
+            runner.step(step).await
+        }
+        .await
+        {
             return (i - 1, Some(FailedStep { step: i, error }));
         }
     }
@@ -75,9 +87,20 @@ struct Runner<'a, C> {
     ctx: &'a C,
     capabilities: &'a [Capability],
     tab: &'a TabId,
+    held: &'a Held<'a>,
 }
 
 impl<C: Context> Runner<'_, C> {
+    /// Resolves with the lease error once a person takes the tab.
+    async fn taken(&self) -> ErrorBody {
+        loop {
+            tokio::time::sleep(POLL).await;
+            if let Err(e) = (self.held)() {
+                return e;
+            }
+        }
+    }
+
     fn needs(&self, capability: Capability) -> Result<(), ErrorBody> {
         if self.capabilities.contains(&capability) {
             Ok(())
@@ -116,7 +139,14 @@ impl<C: Context> Runner<'_, C> {
                 let mut last = None;
                 loop {
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    match tokio::time::timeout(left, self.holds(&until)).await {
+                    // A check can sit behind a navigation; a takeover
+                    // meanwhile still ends the wait.
+                    let check = tokio::time::timeout(left, self.holds(&until));
+                    let checked = tokio::select! {
+                        checked = check => checked,
+                        taken = self.taken() => return Err(taken),
+                    };
+                    match checked {
                         Ok(Ok(true)) => return Ok(()),
                         Ok(Ok(false)) | Err(_) => {}
                         Ok(Err(e)) if navigating(&e, &until) => last = Some(e),
@@ -137,6 +167,7 @@ impl<C: Context> Runner<'_, C> {
                         });
                     }
                     tokio::time::sleep(left.min(POLL)).await;
+                    (self.held)()?;
                 }
             }
             Step::Assert { that } => {

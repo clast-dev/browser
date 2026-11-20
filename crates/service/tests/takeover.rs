@@ -1,0 +1,326 @@
+//! #663: a person takes a tab from the agents and hands it back, over the
+//! socket with the fake engine. The person and the agent share one
+//! workspace token on separate connections.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clast_browser_engine::fake::FakeEngine;
+use clast_browser_sdk::{Client, ErrorCode, Event, Step, Subscription, Tab};
+use clast_browser_service::Service;
+use serde_json::json;
+
+struct Shared {
+    service: Arc<Service<FakeEngine>>,
+    person: Client,
+    agent: Client,
+    events: Subscription,
+    tab: Tab,
+    _dir: tempfile::TempDir,
+}
+
+/// A workspace with one open tab, reached by a person, an agent and an
+/// event subscriber.
+async fn shared() -> Shared {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let config = clast_browser_service::Config {
+        files_dir: dir.path().join("files"),
+        max_loaded_tabs: None,
+        relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+    };
+    let (service, owner) = Service::with_config(FakeEngine, config);
+    tokio::spawn(service.clone().serve(listener));
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let connect = || Client::connect(&socket, &grant.token);
+    let events = connect().await.unwrap().subscribe().await.unwrap();
+    let mut agent = connect().await.unwrap();
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    Shared {
+        service,
+        person: connect().await.unwrap(),
+        agent,
+        events,
+        tab,
+        _dir: dir,
+    }
+}
+
+fn steps(json: serde_json::Value) -> Vec<Step> {
+    serde_json::from_value(json).unwrap()
+}
+
+/// The next lease event, skipping page events.
+async fn lease_event(events: &mut Subscription) -> Event {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("an event in time")
+            .unwrap()
+            .expect("the stream is open");
+        if matches!(event, Event::TakenOver { .. } | Event::HandedBack { .. }) {
+            return event;
+        }
+    }
+}
+
+fn under_control<T: std::fmt::Debug>(result: clast_browser_sdk::Result<T>) {
+    let err = result.expect_err("a mutation ran on a taken-over tab");
+    assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
+}
+
+#[tokio::test]
+async fn a_takeover_blocks_other_clients_mutations_but_not_reads() {
+    let Shared {
+        mut person,
+        mut agent,
+        mut events,
+        tab,
+        ..
+    } = shared().await;
+
+    person.take_over(&tab).await.unwrap();
+    person.take_over(&tab).await.unwrap();
+    let taken = Event::TakenOver { tab: tab.0.clone() };
+    assert_eq!(lease_event(&mut events).await, taken);
+
+    under_control(agent.navigate(&tab, "http://fixture.test/b").await);
+    under_control(agent.back(&tab).await);
+    under_control(agent.forward(&tab).await);
+    under_control(agent.reload(&tab).await);
+    under_control(agent.stop(&tab).await);
+    under_control(agent.close_tab(&tab).await);
+    under_control(agent.take_over(&tab).await);
+    under_control(agent.hand_back(&tab).await);
+
+    // The fake engine has no input, so clicks and types are checked as
+    // workflow steps; the lease comes before the step's capability.
+    for step in [
+        json!({ "step": "click", "ref": "e1" }),
+        json!({ "step": "type", "ref": "e1", "text": "hi" }),
+        json!({ "step": "assert", "text": "Fake" }),
+    ] {
+        let report = agent.workflow(&tab, steps(json!([step]))).await.unwrap();
+        assert_eq!(report.passed, 0);
+        let failed = report.failed.expect("the workflow stopped");
+        assert_eq!(failed.step, 1);
+        assert_eq!(failed.error.code, ErrorCode::UnderHumanControl);
+    }
+
+    // Reads still work, and the person drives the tab.
+    assert_eq!(
+        agent.snapshot(&tab).await.unwrap().url,
+        "http://fixture.test/a"
+    );
+    assert_eq!(agent.list_tabs().await.unwrap().len(), 1);
+    person
+        .navigate(&tab, "http://fixture.test/b")
+        .await
+        .unwrap();
+    assert_eq!(
+        agent.tab_info(&tab).await.unwrap().url,
+        "http://fixture.test/b"
+    );
+}
+
+#[tokio::test]
+async fn a_running_workflow_stops_at_its_next_step_and_names_it() {
+    let Shared {
+        mut person,
+        mut agent,
+        tab,
+        ..
+    } = shared().await;
+
+    let started = Instant::now();
+    let workflow = tokio::spawn({
+        let tab = tab.clone();
+        async move {
+            let steps = steps(json!([
+                { "step": "assert", "text": "Fake page" },
+                { "step": "wait", "text": "never shown", "timeout_ms": 10000 },
+                { "step": "navigate", "url": "http://fixture.test/b" },
+            ]));
+            agent.workflow(&tab, steps).await.unwrap()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    person.take_over(&tab).await.unwrap();
+
+    let report = workflow.await.unwrap();
+    let failed = report.failed.expect("the workflow stopped");
+    // Step 2 unless a slow executor started the workflow after the takeover.
+    assert!(failed.step <= 2, "{failed:?}");
+    assert_eq!(failed.step, report.passed + 1, "the failed step is named");
+    assert_eq!(failed.error.code, ErrorCode::UnderHumanControl);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "it did not wait out"
+    );
+    assert_eq!(report.url.as_deref(), Some("http://fixture.test/a"));
+}
+
+#[tokio::test]
+async fn a_hand_back_frees_the_tab_and_stales_earlier_refs() {
+    let Shared {
+        mut person,
+        mut agent,
+        mut events,
+        tab,
+        ..
+    } = shared().await;
+    let snapshot = agent.snapshot(&tab).await.unwrap();
+    assert!(snapshot.content.text.contains("[ref=e1]"));
+
+    person.take_over(&tab).await.unwrap();
+    lease_event(&mut events).await;
+    person.hand_back(&tab).await.unwrap();
+    let back = Event::HandedBack {
+        tab: tab.0.clone(),
+        disconnected: false,
+    };
+    assert_eq!(lease_event(&mut events).await, back);
+    // A tab nobody holds hands back as a no-op.
+    person.hand_back(&tab).await.unwrap();
+
+    let stale = steps(json!([{ "step": "assert", "visible": { "ref": "e1" } }]));
+    let report = agent.workflow(&tab, stale).await.unwrap();
+    assert_eq!(report.failed.unwrap().error.code, ErrorCode::StaleRef);
+    let fresh = agent.snapshot(&tab).await.unwrap();
+    assert!(
+        fresh.content.text.contains("[ref=e2]"),
+        "{}",
+        fresh.content.text
+    );
+    agent.navigate(&tab, "http://fixture.test/b").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_holder_that_disconnects_hands_its_tabs_back() {
+    let Shared {
+        mut person,
+        mut agent,
+        mut events,
+        tab,
+        ..
+    } = shared().await;
+    let other = agent.open_tab(None).await.unwrap();
+    person.take_over(&tab).await.unwrap();
+    person.take_over(&other).await.unwrap();
+    lease_event(&mut events).await;
+    lease_event(&mut events).await;
+
+    drop(person);
+    let mut back = vec![
+        lease_event(&mut events).await,
+        lease_event(&mut events).await,
+    ];
+    back.sort_by_key(|e| format!("{e:?}"));
+    let handed = |tab: &Tab| Event::HandedBack {
+        tab: tab.0.clone(),
+        disconnected: true,
+    };
+    assert_eq!(back, [handed(&tab), handed(&other)]);
+    agent.navigate(&tab, "http://fixture.test/b").await.unwrap();
+    agent.close_tab(&other).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_holder_closing_its_tab_ends_the_lease() {
+    let Shared {
+        mut person,
+        mut agent,
+        tab,
+        ..
+    } = shared().await;
+    person.take_over(&tab).await.unwrap();
+    person.close_tab(&tab).await.unwrap();
+    let err = agent
+        .navigate(&tab, "http://fixture.test/b")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+}
+
+/// OCR on #697: a takeover that began and ended while a step ran still
+/// stops the workflow, since the person may have changed the page.
+#[tokio::test]
+async fn a_takeover_that_ended_during_a_step_still_stops_the_workflow() {
+    let Shared {
+        mut person,
+        mut agent,
+        tab,
+        ..
+    } = shared().await;
+
+    let workflow = tokio::spawn({
+        let tab = tab.clone();
+        async move {
+            let steps = steps(json!([
+                { "step": "wait", "text": "never shown", "timeout_ms": 10000 },
+            ]));
+            agent.workflow(&tab, steps).await.unwrap()
+        }
+    });
+    // Take and hand back until the workflow ends, so one cycle surely falls
+    // inside its wait whenever it started; it waits 10 s otherwise.
+    let cycles = async {
+        while !workflow.is_finished() {
+            person.take_over(&tab).await.unwrap();
+            person.hand_back(&tab).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), cycles)
+        .await
+        .expect("the workflow waited out");
+
+    let report = workflow.await.unwrap();
+    let failed = report.failed.expect("the workflow stopped");
+    assert_eq!(failed.step, 1);
+    assert_eq!(failed.error.code, ErrorCode::UnderHumanControl);
+}
+
+/// OCR on #697: a leased tab of a browser that has exited answers
+/// unknown_tab, not under_human_control.
+#[tokio::test]
+async fn a_lease_ends_with_its_browser() {
+    let Shared {
+        service,
+        mut person,
+        mut agent,
+        tab,
+        ..
+    } = shared().await;
+    person.take_over(&tab).await.unwrap();
+    assert!(service.exit_if_idle(Duration::ZERO).await);
+
+    let err = agent
+        .navigate(&tab, "http://fixture.test/b")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    let err = person.hand_back(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+}
+
+/// Codex on #697: another spelling of the tab id is the same tab.
+#[tokio::test]
+async fn an_alias_of_the_tab_id_is_blocked_too() {
+    let Shared {
+        mut person,
+        mut agent,
+        tab,
+        ..
+    } = shared().await;
+    person.take_over(&tab).await.unwrap();
+    let alias = Tab(format!("{}@0", tab.0));
+    under_control(agent.navigate(&alias, "http://fixture.test/b").await);
+    under_control(agent.close_tab(&alias).await);
+}

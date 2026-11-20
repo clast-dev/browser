@@ -2371,3 +2371,45 @@ async fn an_answer_flags_an_element_that_is_gone() {
     assert_eq!(reopened.status, NoteStatus::Open);
     assert!(reopened.answer.is_some_and(|a| a.element_missing));
 }
+
+/// Codex on #697: a leased tab that closes itself answers unknown_tab to
+/// other connections, not under_human_control until its holder leaves.
+#[tokio::test]
+async fn a_leased_tab_that_closes_itself_frees_its_lease() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut person = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = person
+        .open_tab(Some(&format!("{base}/selfclose.html")))
+        .await
+        .unwrap();
+    person.take_over(&tab).await.unwrap();
+    let snapshot = person.snapshot(&tab).await.unwrap().content.text;
+    person
+        .click(&tab, &ref_of(&snapshot, r#"button "Close me""#))
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let err = agent.navigate(&tab, &format!("{base}/other.html")).await;
+        match err.expect_err("the tab closed itself").code() {
+            Some(ErrorCode::UnknownTab) => break,
+            code => {
+                assert_eq!(code, Some(ErrorCode::UnderHumanControl));
+                assert!(Instant::now() < deadline, "the lease outlived its tab");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}

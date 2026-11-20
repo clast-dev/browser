@@ -50,6 +50,10 @@ pub enum Capability {
     Budget,
     /// Push tab events ([`Context::events`]) instead of being polled.
     Events,
+    /// Make a tab's refs stale without a navigation
+    /// ([`Context::forget_refs`]), so the service can hand a tab back after
+    /// a person drove it.
+    Takeover,
 }
 
 /// Something that happened to one of a context's tabs, in the order the
@@ -495,6 +499,14 @@ pub trait Context: Send + Sync + 'static {
     fn is_visible(&self, tab: &TabId, r: &str) -> impl Future<Output = Result<bool>> + Send {
         let _ = (tab, r);
         async { Err(EngineError::Unsupported(Capability::Locate)) }
+    }
+
+    /// Makes every ref issued for the tab so far stale, as a navigation
+    /// would, while the page stays as it is. Refs issued afterwards are new
+    /// numbers, so an old ref never names another element.
+    fn forget_refs(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Takeover)) }
     }
 
     /// Body of a finished response, at most `max_bytes` of it.

@@ -117,6 +117,18 @@ pub enum Event {
     BrowserExited {
         crashed: bool,
     },
+    /// A client took control of the tab ([`Op::Takeover`]): other clients'
+    /// mutations of it answer [`ErrorCode::UnderHumanControl`].
+    TakenOver {
+        tab: String,
+    },
+    /// Control of the tab came back, by [`Op::HandBack`] or because the
+    /// holder disconnected (`disconnected`). Refs issued before are stale.
+    HandedBack {
+        tab: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        disconnected: bool,
+    },
     /// A note left the drafts or changed status. Creating a draft sends
     /// nothing, so annotating never wakes an agent before the person sends.
     NoteChanged {
@@ -288,6 +300,22 @@ pub enum Op {
     /// reads too slowly misses events and gets [`Event::Lagged`]; it never
     /// holds up the service.
     Subscribe,
+    /// Gives this connection control of the tab, for a person to drive it
+    /// (the shell sends it). Until the hand-back, other connections'
+    /// mutations (navigate, history moves, stop, click, type, close) answer
+    /// [`ErrorCode::UnderHumanControl`], and a running workflow stops at its
+    /// next step with that error; reads still work. A call already running
+    /// when control is taken finishes. Taking a tab another connection holds
+    /// answers [`ErrorCode::UnderHumanControl`]; taking it again is a no-op.
+    Takeover {
+        tab: String,
+    },
+    /// Gives control of the tab back: refs issued before are stale, and
+    /// [`Event::HandedBack`] follows. Closing the connection hands back
+    /// every tab it holds. A tab nobody holds is a no-op.
+    HandBack {
+        tab: String,
+    },
     /// Pins a draft note on the element behind `ref`, which must belong to
     /// the tab's current `revision`. With `screenshot`, keeps a PNG of the
     /// element. Drafts stay with the person until [`Op::NoteSend`].
@@ -901,6 +929,9 @@ pub enum ErrorCode {
     /// and their ids answer `unknown_tab`. The call after it runs in a new
     /// browser.
     BrowserCrashed,
+    /// Another connection, a person's, controls the tab ([`Op::Takeover`]).
+    /// Retry after [`Event::HandedBack`]; take a new snapshot first.
+    UnderHumanControl,
     /// The note is not this workspace's, or it expired with the
     /// workspace's browser context.
     UnknownNote,

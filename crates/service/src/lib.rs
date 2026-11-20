@@ -30,6 +30,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
+mod lease;
 mod notes;
 mod workflow;
 
@@ -121,6 +122,8 @@ pub struct Service<E: Engine> {
     /// Marks page text in this process's replies; pages cannot predict it.
     nonce: String,
     next_workspace: std::sync::atomic::AtomicU64,
+    /// Names each authenticated connection, for the tab leases it holds.
+    next_connection: std::sync::atomic::AtomicU64,
     handshakes: Arc<Semaphore>,
     /// Holds the `traces` and `recordings` directories, created on first
     /// use and readable by this user only.
@@ -187,6 +190,8 @@ struct WorkspaceEntry<C> {
     notes: std::sync::Mutex<notes::Notes>,
     /// Its event stream, across browsers.
     events: Arc<Stream>,
+    /// Tabs a person took over, and the connection holding each.
+    leases: lease::Leases,
 }
 
 /// A workspace's event stream: each subscriber holds a receiver.
@@ -298,6 +303,7 @@ impl<E: Engine> Service<E> {
             grants: RwLock::new(HashMap::from([(digest(&owner), Grant::Owner)])),
             nonce: random_hex()[..16].to_owned(),
             next_workspace: 1.into(),
+            next_connection: 1.into(),
             handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
             files_dir: config.files_dir,
             max_loaded_tabs: config.max_loaded_tabs,
@@ -590,7 +596,25 @@ impl<E: Engine> Service<E> {
             },
         };
         send(&mut write, &ServerMessage::Welcome { role }).await?;
+        let conn = self
+            .next_connection
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let served = self.requests(&grant, conn, reader, ahead, write).await;
+        if let Grant::Workspace(w) = &grant {
+            self.release_leases(w, conn).await;
+        }
+        served
+    }
 
+    /// Answers an authenticated connection's requests until it hangs up.
+    async fn requests(
+        &self,
+        grant: &Grant<E::Context>,
+        conn: u64,
+        mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+        mut ahead: Vec<u8>,
+        mut write: tokio::net::unix::OwnedWriteHalf,
+    ) -> std::io::Result<()> {
         while let Some(msg) = read_message(&mut reader, &mut ahead, MAX_LINE).await? {
             let (id, op) = match msg {
                 Ok(ClientMessage::Request { id, op }) => (id, op),
@@ -600,7 +624,7 @@ impl<E: Engine> Service<E> {
                 }
                 Err(e) => return reject(&mut write, ErrorCode::BadRequest, e).await,
             };
-            if let (Op::Subscribe, Grant::Workspace(w)) = (&op, &grant)
+            if let (Op::Subscribe, Grant::Workspace(w)) = (&op, grant)
                 && self.capabilities.contains(&Capability::Events)
             {
                 // Subscribed before the reply, so no event after it is lost.
@@ -618,7 +642,7 @@ impl<E: Engine> Service<E> {
             // request, which releases its tab locks, instead of running it
             // to completion or timeout. Bytes it sends meanwhile are kept
             // for the next message, so the watch never stops.
-            let run = self.run(&grant, op);
+            let run = self.run(grant, conn, op);
             tokio::pin!(run);
             let (result, notice) = loop {
                 tokio::select! {
@@ -637,7 +661,7 @@ impl<E: Engine> Service<E> {
                 Ok(reply) => Outcome::Ok(reply),
                 Err(body) => Outcome::Err(body),
             };
-            if let (Some(notice), Grant::Workspace(w)) = (&notice, &grant) {
+            if let (Some(notice), Grant::Workspace(w)) = (&notice, grant) {
                 let notice = streamed_notice(notice);
                 w.events.send(Event::Notice { notice });
             }
@@ -650,9 +674,10 @@ impl<E: Engine> Service<E> {
     async fn run(
         &self,
         grant: &Grant<E::Context>,
+        conn: u64,
         op: Op,
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
-        let (ws, op) = match (grant, op) {
+        let (ws, mut op) = match (grant, op) {
             (Grant::Owner, Op::CreateWorkspace) => return (self.create_workspace().await, None),
             (Grant::Owner, _) => return (Err(forbidden("an owner token cannot use pages")), None),
             (Grant::Workspace(_), Op::CreateWorkspace) => {
@@ -675,11 +700,32 @@ impl<E: Engine> Service<E> {
             Ok(c) => c,
             Err(e) => return (Err(e), None),
         };
-        let mut op = op;
+        let mutates = lease::mutates(&op);
         if let Some(tab) = tab_of(&mut op) {
             match engine_tab(tab, epoch) {
-                Some(id) => *tab = id,
-                None => return (Err(retired_tab(tab)), restarted),
+                Some(id) => {
+                    // Leases are keyed by the canonical id: `t1@0` names
+                    // `t1` too.
+                    let client = client_tab(id.clone(), epoch);
+                    if mutates && let Err(e) = ws.leases.check(conn, &client) {
+                        // A tab that closed by itself, or while it was
+                        // being taken, leaves its lease behind.
+                        // `list_tabs` drops targets that are gone, as
+                        // `tab_info` does not for a page that closed itself.
+                        let open = context.list_tabs().await;
+                        let gone = open.is_ok_and(|tabs| tabs.iter().all(|(t, _)| t.0 != id));
+                        if !gone {
+                            return (Err(e), restarted);
+                        }
+                        ws.leases.remove(&client);
+                    }
+                    *tab = id;
+                }
+                None => {
+                    // The tab went with its browser, and its lease too.
+                    ws.leases.remove(tab);
+                    return (Err(retired_tab(tab)), restarted);
+                }
             }
         }
         let page = match &op {
@@ -689,7 +735,8 @@ impl<E: Engine> Service<E> {
         // The operation itself reloads an unloaded tab; tell the client
         // that its page state is gone.
         let (result, reload) =
-            clast_browser_engine::reporting_reload(self.execute(ws, &context, epoch, op)).await;
+            clast_browser_engine::reporting_reload(self.execute(ws, &context, epoch, conn, op))
+                .await;
         let crashed = match &result {
             Err(e) => Some(e),
             Ok(Reply::Workflow(report)) => report.failed.as_ref().map(|f| &f.error),
@@ -711,6 +758,7 @@ impl<E: Engine> Service<E> {
         entry: &WorkspaceEntry<E::Context>,
         ws: &Arc<E::Context>,
         epoch: u32,
+        conn: u64,
         op: Op,
     ) -> Result<Reply, ErrorBody> {
         let workspace = entry.id.as_str();
@@ -754,7 +802,8 @@ impl<E: Engine> Service<E> {
                 }))
             }
             Op::CloseTab { tab } => {
-                ws.close_tab(&TabId(tab)).await.map_err(error)?;
+                ws.close_tab(&TabId(tab.clone())).await.map_err(error)?;
+                entry.leases.remove(&client_tab(tab, epoch));
                 Ok(Reply::Done)
             }
             Op::Navigate { tab, url } => {
@@ -914,9 +963,12 @@ impl<E: Engine> Service<E> {
             }
             Op::Workflow { tab, steps } => {
                 workflow::check(&steps)?;
+                let client = client_tab(tab.clone(), epoch);
+                let mark = entry.leases.mark(&client);
+                let held = || entry.leases.check_since(conn, &client, mark);
                 let tab = TabId(tab);
                 let (passed, failed) =
-                    workflow::run(ws.as_ref(), self.capabilities, &tab, steps).await;
+                    workflow::run(ws.as_ref(), self.capabilities, &tab, &held, steps).await;
                 let info = ws.tab_info(&tab).await.ok();
                 let evidence = self.capture(entry, ws, epoch, &tab).await;
                 Ok(Reply::Workflow(WorkflowReport {
@@ -933,6 +985,37 @@ impl<E: Engine> Service<E> {
             // The connection serves it before it gets here, when the
             // engine has events at all ([`capability`] refuses it otherwise).
             Op::Subscribe => Err(error(EngineError::Unsupported(Capability::Events))),
+            Op::Takeover { tab } => {
+                ws.tab_info(&TabId(tab.clone())).await.map_err(error)?;
+                let client = client_tab(tab, epoch);
+                // Free records of tabs that are gone (closed by the page, or
+                // in an earlier browser) go, so they never pile up.
+                let open: HashSet<String> = ws
+                    .list_tabs()
+                    .await
+                    .map_err(error)?
+                    .into_iter()
+                    .map(|(t, _)| client_tab(t.0, epoch))
+                    .collect();
+                entry.leases.prune(|t| open.contains(t));
+                let taken = Event::TakenOver {
+                    tab: client.clone(),
+                };
+                entry
+                    .leases
+                    .take(conn, &client, || entry.events.send(taken))?;
+                Ok(Reply::Done)
+            }
+            Op::HandBack { tab } => {
+                let client = client_tab(tab.clone(), epoch);
+                match entry.leases.holder(&client) {
+                    None => return Ok(Reply::Done),
+                    Some(holder) if holder != conn => return Err(lease::under_control(&client)),
+                    Some(_) => {}
+                }
+                hand_back(entry, Some((ws, TabId(tab))), client, false).await?;
+                Ok(Reply::Done)
+            }
             Op::NoteCreate {
                 tab,
                 r#ref,
@@ -983,6 +1066,35 @@ impl<E: Engine> Service<E> {
                     revision,
                 }))
             }
+        }
+    }
+
+    /// Hands back every tab the closed connection `conn` held.
+    async fn release_leases(&self, entry: &Arc<WorkspaceEntry<E::Context>>, conn: u64) {
+        let tabs = entry.leases.held_by(conn);
+        if tabs.is_empty() {
+            return;
+        }
+        let (context, epoch) = {
+            let binding = entry.binding.lock().await;
+            (binding.context.clone(), binding.epoch)
+        };
+        // All at once: one tab busy with a long call must not keep the
+        // others taken.
+        let handed = tabs.into_iter().map(|client| {
+            let (entry, context) = (entry.clone(), context.clone());
+            tokio::spawn(async move {
+                // A tab of an earlier browser has no refs left to forget.
+                let live = context
+                    .as_ref()
+                    .zip(engine_tab(&client, epoch))
+                    .map(|((_, ws), id)| (ws, TabId(id)));
+                // Never fails for a disconnected holder.
+                let _ = hand_back(&entry, live, client, true).await;
+            })
+        });
+        for done in handed.collect::<Vec<_>>() {
+            let _ = done.await;
         }
     }
 
@@ -1185,6 +1297,7 @@ impl<E: Engine> Service<E> {
                 evidence: std::sync::Mutex::default(),
                 notes: std::sync::Mutex::default(),
                 events,
+                leases: lease::Leases::default(),
             })),
         );
         Ok(Reply::Workspace {
@@ -1244,6 +1357,33 @@ async fn reject(
     };
     send(write, &ServerMessage::Rejected { error }).await?;
     write.shutdown().await
+}
+
+/// Ends the lease on `client`: the tab's refs go stale first, so no client
+/// that hears [`Event::HandedBack`] can still act on a ref from before.
+/// `live` is the tab in the workspace's current context, if it is there.
+/// When its refs could not be forgotten, the lease stays and the error is
+/// returned; a disconnected holder cannot retry, so its lease ends anyway.
+async fn hand_back<C: Context>(
+    entry: &WorkspaceEntry<C>,
+    live: Option<(&Arc<C>, TabId)>,
+    client: String,
+    disconnected: bool,
+) -> Result<(), ErrorBody> {
+    if let Some((ws, tab)) = live {
+        match ws.forget_refs(&tab).await {
+            // A tab that is gone has no refs left.
+            Ok(()) | Err(EngineError::UnknownTab(_) | EngineError::Crashed(_)) => {}
+            Err(e) if !disconnected => return Err(error(e)),
+            Err(_) => {}
+        }
+    }
+    let back = Event::HandedBack {
+        tab: client.clone(),
+        disconnected,
+    };
+    entry.leases.release(&client, || entry.events.send(back));
+    Ok(())
 }
 
 fn forbidden(message: &str) -> ErrorBody {
@@ -1495,6 +1635,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::ChromiumRecordStart { tab }
         | Op::ChromiumRecordStop { tab }
         | Op::Workflow { tab, .. }
+        | Op::Takeover { tab }
+        | Op::HandBack { tab }
         | Op::NoteCreate { tab, .. } => Some(tab),
         Op::CreateWorkspace
         | Op::OpenTab { .. }
@@ -1550,7 +1692,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Network { .. }
         | Op::ResponseBody { .. }
         | Op::Evidence { .. }
-        | Op::Subscribe => None,
+        | Op::Subscribe
+        | Op::Takeover { .. }
+        | Op::HandBack { .. } => None,
     }
 }
 
@@ -1574,6 +1718,7 @@ fn capability(op: &Op) -> Option<Capability> {
         }
         Op::Usage => Capability::Budget,
         Op::Subscribe => Capability::Events,
+        Op::Takeover { .. } | Op::HandBack { .. } => Capability::Takeover,
         Op::Navigate { .. } => Capability::Navigate,
         Op::Back { .. } | Op::Forward { .. } | Op::Reload { .. } | Op::Stop { .. } => {
             Capability::History

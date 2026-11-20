@@ -32,6 +32,7 @@ impl Engine for FakeEngine {
             Capability::Snapshot,
             Capability::Locate,
             Capability::Events,
+            Capability::Takeover,
         ]
     }
 
@@ -277,6 +278,10 @@ impl Context for FakeContext {
                 _ => Err(EngineError::UnknownRef(r.into())),
             }
         })?
+    }
+
+    async fn forget_refs(&self, tab: &TabId) -> Result<()> {
+        self.with_page(tab, |page| page.current_ref = None)
     }
 
     async fn click(&self, _: &TabId, _: &str) -> Result<()> {

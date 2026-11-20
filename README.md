@@ -274,6 +274,28 @@ other clients. The stream ends when the client sends anything or hangs up.
 A tab that closes itself (`window.close`) sends no `tab_closed`; the next
 `list_tabs` drops it.
 
+## Takeover
+
+A person takes a tab from the agents with `takeover` (SDK: `Client::take_over`)
+and gives it back with `hand_back`. The lease belongs to the connection that
+took it, so the shell and the agents share one workspace token on separate
+connections. While it lasts:
+
+- Other connections' `navigate`, `back`, `forward`, `reload`, `stop`, `click`,
+  `type` and `close_tab` on the tab answer `under_human_control`. A workflow
+  checks before each step and while a step waits, and stops at that step with
+  the same error, also when the takeover already ended. A call already
+  running when the tab is taken finishes, and the hand-back waits for it.
+  A leased tab whose browser exited answers `unknown_tab` like any other.
+- Reads (snapshot, screenshot, tab info, console, network) still work.
+- The event stream says `taken_over`, then `handed_back` when the holder hands
+  the tab back, closes the connection (`disconnected`) or closes the tab
+  (`tab_closed` only).
+
+Refs issued before the hand-back are stale (`stale_ref`), because the person
+may have changed the page; take a new snapshot. An engine without the
+`Takeover` capability answers `unsupported`.
+
 ## Notes
 
 A person pins a note on an element, an agent fixes it and answers with a

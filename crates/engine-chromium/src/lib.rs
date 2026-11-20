@@ -178,6 +178,7 @@ impl Engine for Chromium {
             Capability::ChromiumRecord,
             Capability::Budget,
             Capability::Events,
+            Capability::Takeover,
         ]
     }
 
@@ -510,6 +511,13 @@ impl Refs {
             }
         };
         format!("e{n}")
+    }
+
+    /// Makes every issued ref stale; the counter goes on, so the same
+    /// element gets a new number.
+    fn forget(&mut self) {
+        self.by_ref.clear();
+        self.by_node.clear();
     }
 
     fn resolve(&self, r: &str) -> Result<i64> {
@@ -1713,6 +1721,23 @@ impl Context for ChromiumContext {
         Ok(Some(refs.assign(node)))
     }
 
+    async fn forget_refs(&self, tab: &TabId) -> Result<()> {
+        // A parked tab's refs are forgotten too: an unload that fails puts
+        // them back into the live page.
+        let live = match self.tabs.lock().await.get_mut(&tab.0) {
+            Some(Slot::Live(t)) => t.clone(),
+            Some(Slot::Unloaded(p)) => {
+                p.refs.forget();
+                return Ok(());
+            }
+            None => return Err(EngineError::UnknownTab(tab.0.clone())),
+        };
+        // After the tab's running call, which may resolve its ref again.
+        let _busy = live.busy.lock().await;
+        live.refs.lock().await.forget();
+        Ok(())
+    }
+
     async fn is_visible(&self, tab: &TabId, r: &str) -> Result<bool> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
@@ -2626,6 +2651,10 @@ mod tests {
             refs.resolve("x1"),
             Err(EngineError::UnknownRef(_))
         ));
+
+        refs.forget();
+        assert!(matches!(refs.resolve("e3"), Err(EngineError::StaleRef(_))));
+        assert_eq!(refs.assign(10), "e4", "a forgotten element gets a new ref");
     }
 
     #[test]
