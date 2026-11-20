@@ -58,6 +58,14 @@ ADR 0034 asks for a signed updater and an update window. Both live in
   the pinned build, with a warning, when it does not verify. It also uses
   the pinned build when the recorded release's build is missing. Concurrent
   updates on one cache take turns (`update.lock`).
+- **Pruning.** After each `--update`, this platform's builds other than the
+  pinned one and the current one are removed from the cache. A running
+  daemon holds a shared lock on its build (`<build-dir>.lock`) for its
+  whole run, also when `--chrome` names an executable inside the cache.
+  Pruning skips a build whose lock it cannot take; a later `--update`
+  retries it. Lock files are kept, since a process may already have one
+  open. Only directories unpacked the way the installer lays them out are
+  removed, and other platforms' builds in a shared cache stay.
 - **What the signature protects:** the download path. An installed build
   is trusted as unpacked: whoever can write the cache directory already
   runs code as this user, so hashing the unpacked files on each start would

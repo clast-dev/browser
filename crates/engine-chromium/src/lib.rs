@@ -27,7 +27,8 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 pub use download::{
-    CHROME_VERSION, UpdateOutcome, default_cache_dir, ensure_chrome, update_chrome,
+    CHROME_VERSION, HeldChrome, UpdateOutcome, default_cache_dir, ensure_chrome, hold_chrome,
+    hold_chrome_at, update_chrome,
 };
 
 use cdp::{Browser, Cdp, CdpError, Routed};
@@ -2170,7 +2171,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let (exe, warning) = tokio::task::spawn_blocking(|| {
+        let (held, warning) = tokio::task::spawn_blocking(|| {
             let offline = |url: &str, _: &mut std::fs::File| {
                 Err(std::io::Error::other(format!("{url}: offline")))
             };
@@ -2185,6 +2186,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        let exe = held.exe.clone();
         assert_eq!(exe, installed);
         assert!(warning.is_some_and(|w| w.contains("update window")));
 

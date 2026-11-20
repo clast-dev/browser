@@ -40,8 +40,8 @@ use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use clast_browser_engine_chromium::{
-    CALL_TIMEOUT, Chromium, LaunchOptions, UpdateOutcome, default_cache_dir, ensure_chrome,
-    update_chrome,
+    CALL_TIMEOUT, Chromium, HeldChrome, LaunchOptions, UpdateOutcome, default_cache_dir,
+    hold_chrome, hold_chrome_at, update_chrome,
 };
 use clast_browser_service::{Config, Service};
 
@@ -190,8 +190,8 @@ fn parse_args() -> Result<Mode, String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let result = match parse_args() {
-        Ok(Mode::Install { cache_dir }) => install(cache_dir).await.map(|exe| {
-            println!("{}", exe.display());
+        Ok(Mode::Install { cache_dir }) => install(cache_dir).await.map(|held| {
+            println!("{}", held.exe.display());
         }),
         Ok(Mode::Update { cache_dir, url }) => {
             update(cache_dir, url).await.map(|outcome| match outcome {
@@ -221,8 +221,8 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn install(cache_dir: PathBuf) -> Result<PathBuf, String> {
-    tokio::task::spawn_blocking(move || ensure_chrome(&cache_dir))
+async fn install(cache_dir: PathBuf) -> Result<HeldChrome, String> {
+    tokio::task::spawn_blocking(move || hold_chrome(&cache_dir))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("chrome-headless-shell: {e}"))
@@ -290,10 +290,15 @@ async fn run(args: Args) -> Result<(), String> {
             args.socket.display()
         ));
     }
-    let chrome = match args.chrome {
-        Some(path) => path,
+    // Held for the whole run: relaunches reuse this build, so `--update`
+    // must not prune it while the daemon lives.
+    let held = match args.chrome {
+        // Also the path `--install` printed, which lives in the cache.
+        Some(path) => hold_chrome_at(&args.cache_dir, &path)
+            .map_err(|e| format!("{}: {e}", path.display()))?,
         None => install(args.cache_dir).await?,
     };
+    let chrome = held.exe.clone();
     let opts = LaunchOptions {
         no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
         call_timeout: std::env::var("CLAST_BROWSER_CDP_TIMEOUT_MS")

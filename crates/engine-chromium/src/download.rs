@@ -109,27 +109,94 @@ fn now_unix() -> u64 {
 /// wins). Never fetches a manifest, so an installed build starts offline; a
 /// build past its update window only warns.
 pub fn ensure_chrome(cache_dir: &Path) -> io::Result<PathBuf> {
-    let (exe, warning) = ensure(cache_dir, RELEASE_KEYS, &download, now_unix())?;
+    hold_chrome(cache_dir).map(|held| held.exe)
+}
+
+/// A build a process is running from. While it lives, `--update` does not
+/// prune that build from the cache.
+#[derive(Debug)]
+pub struct HeldChrome {
+    pub exe: PathBuf,
+    /// `None` for a cache this process cannot write, which nothing here
+    /// can prune either, or an executable outside the cache.
+    _in_use: Option<File>,
+}
+
+/// Holds an explicitly given executable (`--chrome`) like [`hold_chrome`]
+/// when it resolves into one of this platform's builds in `cache_dir`, such
+/// as the path `--install` printed. Any other executable is not ours to
+/// prune and is returned unheld.
+pub fn hold_chrome_at(cache_dir: &Path, exe: &Path) -> io::Result<HeldChrome> {
+    let unheld = || HeldChrome {
+        exe: exe.to_owned(),
+        _in_use: None,
+    };
+    let (Ok(real_exe), Ok(real_cache)) = (exe.canonicalize(), cache_dir.canonicalize()) else {
+        return Ok(unheld());
+    };
+    let Some(build) = real_exe
+        .strip_prefix(&real_cache)
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .and_then(|c| c.as_os_str().to_str())
+        .filter(|name| platform().is_ok_and(|p| build_version(name, p).is_some()))
+    else {
+        return Ok(unheld());
+    };
+    let in_use = lock_in_use(&real_cache.join(build))?;
+    // A prune may have removed it just before the lock was taken.
+    if !real_exe.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} was removed by an update", exe.display()),
+        ));
+    }
+    Ok(HeldChrome {
+        exe: exe.to_owned(),
+        _in_use: in_use,
+    })
+}
+
+/// [`ensure_chrome`], keeping the build marked in use until the returned
+/// value is dropped. A daemon that may relaunch Chromium later holds it for
+/// its whole run.
+pub fn hold_chrome(cache_dir: &Path) -> io::Result<HeldChrome> {
+    let (held, warning) = ensure(cache_dir, RELEASE_KEYS, &download, now_unix())?;
     if let Some(warning) = warning {
         eprintln!("{warning}");
     }
-    Ok(exe)
+    Ok(held)
 }
 
-/// [`ensure_chrome`] with its keys, network and clock passed in: the
-/// executable and the staleness warning to print, if any.
+/// [`hold_chrome`] with its keys, network and clock passed in: the held
+/// build and the staleness warning to print, if any.
 pub(crate) fn ensure(
     cache_dir: &Path,
     keys: &[[u8; 32]],
     fetch: Fetch,
     now: u64,
-) -> io::Result<(PathBuf, Option<String>)> {
-    let release = current_release(cache_dir, keys);
-    let exe = install(cache_dir, &release, fetch)?;
-    Ok((
-        exe,
-        release::staleness_warning(&release, now, !keys.is_empty()),
-    ))
+) -> io::Result<(HeldChrome, Option<String>)> {
+    fs::create_dir_all(cache_dir)?;
+    loop {
+        let release = current_release(cache_dir, keys);
+        let (_, install_dir, exe) = platform_build(cache_dir, &release)?;
+        let in_use = lock_in_use(&install_dir)?;
+        // A prune may have removed this superseded build before the lock
+        // was taken; the next pass picks the newer current one. Only the
+        // pinned build is downloaded when missing.
+        if release.version != CHROME_VERSION && !exe.is_file() {
+            continue;
+        }
+        let exe = install(cache_dir, &release, fetch)?;
+        let warning = release::staleness_warning(&release, now, !keys.is_empty());
+        return Ok((
+            HeldChrome {
+                exe,
+                _in_use: in_use,
+            },
+            warning,
+        ));
+    }
 }
 
 /// What `--update` did.
@@ -217,9 +284,11 @@ fn apply_update(
     // One update at a time per cache, so two runs cannot both pass the
     // version check and leave the older release recorded last.
     fs::create_dir_all(cache_dir)?;
-    let _lock = lock_exclusive(&cache_dir.join("update.lock"))?;
+    let _lock = flock(&cache_dir.join("update.lock"), libc::LOCK_EX)?;
     let current = current_release(cache_dir, keys);
     if release::version_key(&offered.version) <= release::version_key(&current.version) {
+        // Retries builds an earlier prune skipped while they were in use.
+        prune(cache_dir, &current.version);
         return Ok(UpdateOutcome::UpToDate {
             version: current.version,
         });
@@ -235,6 +304,7 @@ fn apply_update(
     cached
         .persist(cached_release_path(cache_dir))
         .map_err(|e| e.error)?;
+    prune(cache_dir, &offered.version);
     Ok(UpdateOutcome::Updated {
         version: offered.version,
         exe,
@@ -245,9 +315,10 @@ fn invalid_data(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
-/// Blocks until this process holds an exclusive lock on `path`, released
-/// when the returned file is dropped.
-fn lock_exclusive(path: &Path) -> io::Result<File> {
+/// Takes the `flock` operation (`LOCK_SH` or `LOCK_EX`, optionally with
+/// `LOCK_NB`) on `path`, held until the returned file is dropped. `None`
+/// when a non-blocking lock is held elsewhere.
+fn flock(path: &Path, operation: libc::c_int) -> io::Result<Option<File>> {
     use std::os::fd::AsRawFd;
     let file = fs::OpenOptions::new()
         .create(true)
@@ -255,10 +326,96 @@ fn lock_exclusive(path: &Path) -> io::Result<File> {
         .write(true)
         .open(path)?;
     // SAFETY: flock on a file descriptor this function owns.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
+        let e = io::Error::last_os_error();
+        return match e.kind() {
+            io::ErrorKind::WouldBlock => Ok(None),
+            _ => Err(e),
+        };
+    }
+    Ok(Some(file))
+}
+
+/// The lock a process running from `install_dir` holds shared. It is never
+/// deleted: a process may already have it open, and a lock on an unlinked
+/// file would protect nothing.
+fn in_use_path(install_dir: &Path) -> PathBuf {
+    let mut name = install_dir.as_os_str().to_owned();
+    name.push(".lock");
+    name.into()
+}
+
+/// Blocks until `install_dir` is marked in use by this process. In a cache
+/// this process cannot write, opens an existing lock read-only, or goes
+/// without one: such a cache cannot be pruned by this user either.
+fn lock_in_use(install_dir: &Path) -> io::Result<Option<File>> {
+    use std::os::fd::AsRawFd;
+    let path = in_use_path(install_dir);
+    let file = match flock(&path, libc::LOCK_SH) {
+        Err(e) if is_read_only(&e) => File::open(&path),
+        locked => return locked,
+    };
+    let Ok(file) = file else { return Ok(None) };
+    // SAFETY: flock on a file descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(file)
+    Ok(Some(file))
+}
+
+fn is_read_only(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// The version in a build directory name `chrome-headless-shell-<version>-<platform>`.
+fn build_version<'n>(name: &'n str, platform: &str) -> Option<&'n str> {
+    name.strip_prefix("chrome-headless-shell-")?
+        .strip_suffix(platform)?
+        .strip_suffix('-')
+        .filter(|version| release::version_key(version).is_some())
+}
+
+/// Removes this platform's installed builds other than the pinned one and
+/// `current`. Skips a build a running process holds ([`HeldChrome`]) and
+/// leaves other platforms' builds alone. Called under `update.lock`; a build
+/// it cannot remove only warns, since the update itself succeeded.
+fn prune(cache_dir: &Path, current: &str) {
+    let Ok(platform) = platform() else { return };
+    let entries = match fs::read_dir(cache_dir) {
+        Ok(entries) => entries,
+        Err(e) => return eprintln!("warning: {}: {e}", cache_dir.display()),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(version) = name.to_str().and_then(|n| build_version(n, platform)) else {
+            continue;
+        };
+        let dir = entry.path();
+        // Only a directory laid out the way `install` unpacks one (a
+        // symlink is not followed).
+        let unpacked = dir
+            .join(format!("chrome-headless-shell-{platform}"))
+            .join("chrome-headless-shell");
+        if version == CHROME_VERSION
+            || version == current
+            || !entry.file_type().is_ok_and(|t| t.is_dir())
+            || !unpacked.is_file()
+        {
+            continue;
+        }
+        let removed =
+            flock(&in_use_path(&dir), libc::LOCK_EX | libc::LOCK_NB).and_then(|held| match held {
+                // In use by a running process; a later update retries it.
+                None => Ok(()),
+                Some(_held) => fs::remove_dir_all(&dir),
+            });
+        if let Err(e) = removed {
+            eprintln!("warning: could not remove {}: {e}", dir.display());
+        }
+    }
 }
 
 /// This platform's build of `release`, its install directory and its
@@ -558,8 +715,8 @@ mod tests {
 
         // The start path with no network: the installed build is used and
         // the warning is returned for printing, not raised as an error.
-        let (exe, warning) = ensure(cache.path(), &keys, &offline, now_unix()).unwrap();
-        assert!(exe.ends_with(format!(
+        let (held, warning) = ensure(cache.path(), &keys, &offline, now_unix()).unwrap();
+        assert!(held.exe.ends_with(format!(
             "chrome-headless-shell-999.0.0.1-{0}/chrome-headless-shell-{0}/chrome-headless-shell",
             platform().unwrap()
         )));
@@ -625,6 +782,132 @@ mod tests {
             }
         );
         assert_eq!(current_release(cache.path(), &keys).version, "999.0.0.2");
+    }
+
+    /// Applies a signed update to `version` served from a fake build.
+    fn update_to(cache: &Path, version: &str) -> UpdateOutcome {
+        let signer = key(1);
+        let keys = [signer.verifying_key().to_bytes()];
+        let (zip, sha) = fake_build();
+        let bytes = manifest(version, now_unix(), platform().unwrap(), &sha);
+        apply_update(cache, &bytes, &sign(&signer, &bytes), &keys, &serve(zip)).unwrap()
+    }
+
+    fn build_dir(cache: &Path, version: &str, platform: &str) -> PathBuf {
+        cache.join(format!("chrome-headless-shell-{version}-{platform}"))
+    }
+
+    #[test]
+    fn updates_prune_superseded_builds_but_keep_the_pinned_and_current_ones() {
+        let cache = tempfile::tempdir().unwrap();
+        let platform = platform().unwrap();
+        let pinned = build_dir(cache.path(), CHROME_VERSION, platform);
+        fs::create_dir_all(&pinned).unwrap();
+
+        update_to(cache.path(), "999.0.0.1");
+        update_to(cache.path(), "999.0.0.2");
+
+        assert!(pinned.is_dir());
+        assert!(build_dir(cache.path(), "999.0.0.2", platform).is_dir());
+        let superseded = build_dir(cache.path(), "999.0.0.1", platform);
+        assert!(!superseded.exists());
+    }
+
+    #[test]
+    fn pruning_keeps_a_matching_name_that_is_not_an_unpacked_build() {
+        let cache = tempfile::tempdir().unwrap();
+        let theirs = build_dir(cache.path(), "1", platform().unwrap());
+        fs::create_dir_all(&theirs).unwrap();
+        fs::write(theirs.join("notes.txt"), "not a build").unwrap();
+
+        update_to(cache.path(), "999.0.0.1");
+
+        assert!(theirs.join("notes.txt").is_file());
+    }
+
+    #[test]
+    fn an_explicit_chrome_path_into_the_cache_is_held() {
+        let cache = tempfile::tempdir().unwrap();
+        let UpdateOutcome::Updated { exe, .. } = update_to(cache.path(), "999.0.0.1") else {
+            panic!("not installed")
+        };
+        // The daemon given `--chrome` with the path `--install` printed.
+        let held = hold_chrome_at(cache.path(), &exe).unwrap();
+
+        update_to(cache.path(), "999.0.0.2");
+        assert!(held.exe.is_file(), "pruned while in use");
+
+        // An executable outside the cache is used as given, unheld.
+        let elsewhere = tempfile::NamedTempFile::new().unwrap();
+        assert_eq!(
+            hold_chrome_at(cache.path(), elsewhere.path()).unwrap().exe,
+            elsewhere.path()
+        );
+    }
+
+    #[test]
+    fn a_lock_opened_before_a_prune_still_protects_a_reinstalled_build() {
+        // An older clast-browserd with another pin opens its build's lock,
+        // a newer one prunes that build, then the older one reinstalls it.
+        let cache = tempfile::tempdir().unwrap();
+        let platform = platform().unwrap();
+        update_to(cache.path(), "999.0.0.1");
+        let dir = build_dir(cache.path(), "999.0.0.1", platform);
+        let opened_early = File::create(in_use_path(&dir)).unwrap();
+
+        update_to(cache.path(), "999.0.0.2");
+        assert!(!dir.exists());
+
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock on a file descriptor this test owns.
+        assert_eq!(
+            unsafe { libc::flock(opened_early.as_raw_fd(), libc::LOCK_SH) },
+            0
+        );
+        let unpacked = dir.join(format!("chrome-headless-shell-{platform}"));
+        fs::create_dir_all(&unpacked).unwrap();
+        fs::write(unpacked.join("chrome-headless-shell"), "#!/bin/sh\n").unwrap();
+
+        update_to(cache.path(), "999.0.0.2");
+        assert!(dir.is_dir(), "pruned while in use");
+    }
+
+    #[test]
+    fn pruning_leaves_other_platforms_builds_alone() {
+        let cache = tempfile::tempdir().unwrap();
+        let other = PINNED
+            .iter()
+            .map(|&(p, _)| p)
+            .find(|&p| p != platform().unwrap())
+            .unwrap();
+        let theirs = build_dir(cache.path(), "999.0.0.1", other);
+        fs::create_dir_all(&theirs).unwrap();
+
+        update_to(cache.path(), "999.0.0.1");
+        update_to(cache.path(), "999.0.0.2");
+
+        assert!(theirs.is_dir());
+    }
+
+    #[test]
+    fn a_build_in_use_survives_pruning_until_released() {
+        let cache = tempfile::tempdir().unwrap();
+        let keys = [key(1).verifying_key().to_bytes()];
+        update_to(cache.path(), "999.0.0.1");
+        let (held, _) = ensure(cache.path(), &keys, &offline, now_unix()).unwrap();
+
+        update_to(cache.path(), "999.0.0.2");
+        assert!(held.exe.is_file(), "pruned while in use");
+
+        // The next update run removes it once the daemon has let go.
+        drop(held);
+        assert_eq!(
+            update_to(cache.path(), "999.0.0.2"),
+            UpdateOutcome::UpToDate {
+                version: "999.0.0.2".into()
+            }
+        );
+        assert!(!build_dir(cache.path(), "999.0.0.1", platform().unwrap()).exists());
     }
 
     #[test]
