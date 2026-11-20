@@ -209,6 +209,7 @@ impl Engine for Chromium {
             cdp,
             context: str_field(&reply, "browserContextId")?,
             tabs: Mutex::default(),
+            gone: std::sync::Mutex::default(),
             next_tab: AtomicU64::new(1),
             budget: std::sync::Mutex::default(),
             events: tokio::sync::broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
@@ -219,6 +220,9 @@ impl Engine for Chromium {
         self.browser.cdp.exited()
     }
 }
+
+/// Browser-closed tabs a context remembers for a racing client close.
+const GONE_KEPT: usize = 1024;
 
 /// One browser context: its own cookies, storage, tabs and lock. A handle:
 /// work that must outlive a dropped call (an unload under way) holds the
@@ -242,6 +246,11 @@ mod shared {
         pub(crate) cdp: Arc<Cdp>,
         pub(crate) context: String,
         pub(crate) tabs: Mutex<HashMap<String, Slot>>,
+        /// The latest [`GONE_KEPT`] tabs the browser closed without a client
+        /// asking, already sent as `Closed`: a client's close racing it
+        /// still succeeds, once. Tab ids never repeat. Locked only inside
+        /// the `tabs` lock, never across an await.
+        pub(crate) gone: std::sync::Mutex<std::collections::VecDeque<String>>,
         pub(crate) next_tab: AtomicU64,
         /// Locked only inside the `tabs` lock, never across an await.
         pub(crate) budget: std::sync::Mutex<Budget>,
@@ -539,6 +548,46 @@ impl Shared {
         let _ = self.events.send(TabEvent { tab, kind });
     }
 
+    /// Unregisters loaded tab `id` if `target` is still its page, after the
+    /// browser closed that page on its own (the page closed itself, or a
+    /// close that timed out still ran). Sends its one `Closed` and nothing
+    /// after it (#682). Called with the `tabs` lock held, as `registry`.
+    fn forget_gone(&self, registry: &mut HashMap<String, Slot>, id: &str, target: &str) -> bool {
+        if !matches!(registry.get(id), Some(Slot::Live(t)) if t.target == target) {
+            return false;
+        }
+        if let Some(Slot::Live(tab)) = registry.remove(id) {
+            tab.watcher.abort();
+            *tab.open.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        }
+        self.closed_by_browser(id);
+        true
+    }
+
+    /// Records tab `id`, already unregistered, as closed by the browser and
+    /// sends its `Closed`. Called with the `tabs` lock held.
+    fn closed_by_browser(&self, id: &str) {
+        let mut gone = self.gone.lock().unwrap_or_else(|e| e.into_inner());
+        // A client that saw the `Closed` never closes the tab itself: keep
+        // only the latest, far more than closes racing the browser's.
+        if gone.len() == GONE_KEPT {
+            gone.pop_front();
+        }
+        gone.push_back(id.to_owned());
+        drop(gone);
+        self.emit(&TabId(id.to_owned()), TabEventKind::Closed);
+    }
+
+    /// Whether tab `id` was closed by the browser; forgets it, so only the
+    /// first client close after succeeds. Called with the `tabs` lock held.
+    fn take_gone(&self, id: &str) -> bool {
+        let mut gone = self.gone.lock().unwrap_or_else(|e| e.into_inner());
+        match gone.iter().position(|g| g == id) {
+            Some(i) => gone.remove(i).is_some(),
+            None => false,
+        }
+    }
+
     /// URL and title of every page target in this context, by target id.
     async fn live_targets(&self) -> Result<HashMap<String, (String, String)>> {
         let reply = self
@@ -798,6 +847,7 @@ impl Shared {
                 // The page went away on its own before it could be read:
                 // nothing to reload, like a page that closed itself.
                 registry.remove(id);
+                self.closed_by_browser(id);
                 false
             }
             (true, false, _) => {
@@ -901,11 +951,8 @@ impl Shared {
         let mut registry = self.tabs.lock().await;
         let mut forgot = false;
         for (id, target) in known {
-            if !live.contains_key(&target)
-                && matches!(registry.get(&id), Some(Slot::Live(t)) if t.target == target)
-            {
-                registry.remove(&id);
-                forgot = true;
+            if !live.contains_key(&target) {
+                forgot |= self.forget_gone(&mut registry, &id, &target);
             }
         }
         forgot
@@ -979,7 +1026,7 @@ impl Shared {
     /// Attaches to a new target for tab `id` and enables the events tabs
     /// rely on. Its events wait for `gate`, if given ([`events::watch`]).
     async fn attach(
-        &self,
+        self: &Arc<Self>,
         id: &TabId,
         target: &str,
         log: Arc<std::sync::Mutex<evidence::Log>>,
@@ -1005,14 +1052,31 @@ impl Shared {
         ))
         .abort_handle();
         let open = Arc::new(std::sync::Mutex::new(true));
-        let watcher = tokio::spawn(events::watch(
+        let watch = events::watch(
             self.cdp.subscribe(),
             session.clone(),
             target.to_owned(),
             (id.clone(), open.clone()),
             self.events.clone(),
             gate,
-        ))
+        );
+        // A page the browser closed leaves the registry when it goes, not
+        // at the next list (#682). Weak: the tab must not keep its context.
+        // A detached session alone is no proof: another inspector can take
+        // it over while the page lives on, so the target must be gone too.
+        let (this, gone) = (Arc::downgrade(self), (id.0.clone(), target.to_owned()));
+        let watcher = tokio::spawn(async move {
+            if watch.await
+                && let Some(this) = this.upgrade()
+                && this
+                    .live_targets()
+                    .await
+                    .is_ok_and(|live| !live.contains_key(&gone.1))
+            {
+                let mut registry = this.tabs.lock().await;
+                this.forget_gone(&mut registry, &gone.0, &gone.1);
+            }
+        })
         .abort_handle();
         let tab = Tab {
             target: target.to_owned(),
@@ -1463,7 +1527,7 @@ impl Context for ChromiumContext {
                 Some(Slot::Live(t)) if t.target == target => match live.get(&target) {
                     Some(info) => listed.push((TabId(id), t.clone(), info, revision)),
                     None => {
-                        registry.remove(&id);
+                        self.forget_gone(&mut registry, &id, &target);
                     }
                 },
                 Some(Slot::Unloaded(p)) => tabs.push((TabId(id), p.info.clone())),
@@ -1510,6 +1574,8 @@ impl Context for ChromiumContext {
             let unloading = {
                 let mut registry = self.tabs.lock().await;
                 match registry.get(&tab.0) {
+                    // Closed by the browser first: its `Closed` went out then.
+                    None if self.take_gone(&tab.0) => return Ok(()),
                     None => return Err(EngineError::UnknownTab(tab.0.clone())),
                     // Its page is still closing: wait for the unload, so the
                     // tab keeps its place under the budget until the page
@@ -1539,7 +1605,8 @@ impl Context for ChromiumContext {
         {
             return Err(engine(e));
         }
-        if self.tabs.lock().await.remove(&tab.0).is_some() {
+        let mut registry = self.tabs.lock().await;
+        if registry.remove(&tab.0).is_some() {
             // A call in flight may hold the tab a while longer; its page
             // sends nothing after the close, not even from a watcher that
             // is sending right now.
@@ -1547,6 +1614,9 @@ impl Context for ChromiumContext {
             let mut open = entry.open.lock().unwrap_or_else(|e| e.into_inner());
             *open = false;
             self.emit(tab, TabEventKind::Closed);
+        } else {
+            // Its detach was seen first and already sent the one `Closed`.
+            self.take_gone(&tab.0);
         }
         Ok(())
     }
@@ -2306,6 +2376,139 @@ mod tests {
             context.close_tab(&tab).await.unwrap_err(),
             EngineError::UnknownTab(_)
         ));
+    }
+
+    async fn launched() -> (Chromium, ChromiumContext) {
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            ..LaunchOptions::default()
+        };
+        let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+        let context = chromium.create_context().await.unwrap();
+        (chromium, context)
+    }
+
+    /// How many `Closed` events for `tab` arrive within `wait`.
+    async fn closes(
+        events: &mut tokio::sync::broadcast::Receiver<TabEvent>,
+        tab: &TabId,
+        wait: Duration,
+    ) -> usize {
+        let mut n = 0;
+        let _ = tokio::time::timeout(wait, async {
+            loop {
+                match events.recv().await {
+                    Ok(e) if e.tab == *tab && e.kind == TabEventKind::Closed => n += 1,
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => return,
+                }
+            }
+        })
+        .await;
+        n
+    }
+
+    /// #682: a page that closes itself sends one `Closed` and leaves the
+    /// list without anyone listing first; its client's close still succeeds.
+    #[tokio::test]
+    async fn a_page_that_closes_itself_sends_one_closed() {
+        let (_chromium, context) = launched().await;
+        let kept = context.open_tab(None).await.unwrap();
+        let tab = context.open_tab(None).await.unwrap();
+        let mut events = context.events().unwrap();
+        let session = context.tab(&tab).await.unwrap().session.clone();
+        // The reply may never come: the session goes with the page.
+        let _ = context
+            .cdp
+            .call(
+                Some(&session),
+                "Runtime.evaluate",
+                json!({ "expression": "window.close()" }),
+            )
+            .await;
+
+        assert_eq!(closes(&mut events, &tab, Duration::from_secs(3)).await, 1);
+        assert!(
+            !context.tabs.lock().await.contains_key(&tab.0),
+            "unregistered by the close itself"
+        );
+        let ids: Vec<TabId> = context
+            .list_tabs()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, [kept]);
+        context.close_tab(&tab).await.unwrap();
+        assert_eq!(
+            closes(&mut events, &tab, Duration::from_millis(300)).await,
+            0
+        );
+    }
+
+    /// #682: a client's close racing the browser's close of the same page
+    /// succeeds, and exactly one `Closed` goes out, whichever lands first.
+    #[tokio::test]
+    async fn a_close_racing_the_browser_sends_one_closed() {
+        let (_chromium, context) = launched().await;
+        let mut events = context.events().unwrap();
+        for _ in 0..5 {
+            let tab = context.open_tab(None).await.unwrap();
+            let target = context.tab(&tab).await.unwrap().target.clone();
+            context
+                .cdp
+                .send_and_forget(None, "Target.closeTarget", json!({ "targetId": target }));
+            context.close_tab(&tab).await.unwrap();
+            assert_eq!(closes(&mut events, &tab, Duration::from_secs(1)).await, 1);
+        }
+    }
+
+    /// #682 (OCR on 17997b45): a session detached while its page lives on
+    /// is no close: the tab stays registered and no `Closed` goes out.
+    #[tokio::test]
+    async fn a_detached_session_on_a_live_page_is_no_close() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(None).await.unwrap();
+        let mut events = context.events().unwrap();
+        let session = context.tab(&tab).await.unwrap().session.clone();
+        context
+            .cdp
+            .call(
+                None,
+                "Target.detachFromTarget",
+                json!({ "sessionId": session }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(closes(&mut events, &tab, Duration::from_secs(1)).await, 0);
+        assert!(context.tabs.lock().await.contains_key(&tab.0));
+    }
+
+    /// #682: unloading closes the page itself; the tab stays listed and no
+    /// `Closed` goes out.
+    #[tokio::test]
+    async fn unloading_a_tab_sends_no_closed() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(None).await.unwrap();
+        let mut events = context.events().unwrap();
+        assert_eq!(
+            context.unload_idle(Duration::ZERO).await.unwrap(),
+            std::slice::from_ref(&tab)
+        );
+        assert_eq!(closes(&mut events, &tab, Duration::from_secs(1)).await, 0);
+        let ids: Vec<TabId> = context
+            .list_tabs()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, [tab]);
     }
 
     /// Time a call spends using a tab is not idle time: a call longer than

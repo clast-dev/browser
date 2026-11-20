@@ -47,7 +47,8 @@ pub const TITLE_WATCH: &str = "(() => {
 /// target id. With a `gate`, nothing is sent before it opens (events wait
 /// in `events`), and nothing at all if it is dropped instead. Each send
 /// happens under the tab's `open` lock and only while it is true, so none
-/// follows the tab's close.
+/// follows the tab's close. Returns true when the browser detached the
+/// session: its page is gone, whoever closed it (#682).
 pub async fn watch(
     mut events: broadcast::Receiver<Event>,
     session: String,
@@ -55,11 +56,11 @@ pub async fn watch(
     (tab, open): (TabId, Arc<Mutex<bool>>),
     out: broadcast::Sender<TabEvent>,
     gate: Option<tokio::sync::oneshot::Receiver<()>>,
-) {
+) -> bool {
     if let Some(gate) = gate
         && gate.await.is_err()
     {
-        return;
+        return false;
     }
     let mut page = Page {
         main: target,
@@ -68,16 +69,17 @@ pub async fn watch(
     };
     loop {
         let kinds = match events.recv().await {
+            Ok(ev) if detached(&ev, &session) => return true,
             Ok(ev) if ev.session.as_deref() == Some(&session) => page.on(&ev.method, &ev.params),
             Ok(_) => Vec::new(),
             // The browser's stream is shared by every tab; a busy one can
             // push this tab's events out. Say so rather than drop quietly.
             Err(RecvError::Lagged(_)) => vec![TabEventKind::Missed],
-            Err(RecvError::Closed) => return,
+            Err(RecvError::Closed) => return false,
         };
         let open = open.lock().unwrap_or_else(|e| e.into_inner());
         if !*open {
-            return;
+            return false;
         }
         for kind in kinds {
             let _ = out.send(TabEvent {
@@ -185,6 +187,18 @@ fn page_event(method: &str, p: &Value, main: &str) -> Option<TabEventKind> {
 
 fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
     v.pointer(pointer).and_then(Value::as_str)
+}
+
+/// Whether `ev` ends `session`: the browser reports the detach on its own
+/// session, and the page's session may say so too before it goes.
+fn detached(ev: &Event, session: &str) -> bool {
+    match ev.session.as_deref() {
+        None => {
+            ev.method == "Target.detachedFromTarget"
+                && str_at(&ev.params, "/sessionId") == Some(session)
+        }
+        Some(s) => s == session && ev.method == "Inspector.detached",
+    }
 }
 
 #[cfg(test)]
