@@ -24,8 +24,42 @@ pub const PROTOCOL_VERSION: u32 = 3;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
-    Hello { protocol: u32, token: String },
-    Request { id: u64, op: Op },
+    Hello {
+        protocol: u32,
+        token: String,
+    },
+    Request {
+        id: u64,
+        op: Op,
+    },
+    /// Opens a host connection (see `docs/view-hosting.md`): the first
+    /// message of a connection that hosts a hosted workspace's tabs instead
+    /// of using them. `token` is the workspace's; `engine` names what drives
+    /// the views (informational) and `capabilities` the engine abilities
+    /// the host implements (`open`, `navigate`, `history`, `snapshot`,
+    /// `input`, `screenshot`, `console`, `network`, `pick`; others are
+    /// ignored). Answered by [`ServerMessage::Welcome`] or
+    /// [`ServerMessage::Rejected`] (`host_taken` when the workspace has a
+    /// live host).
+    HostHello {
+        protocol: u32,
+        token: String,
+        engine: String,
+        capabilities: Vec<String>,
+    },
+    /// The host's answer to one [`ServerMessage::HostCall`]. `revision` is
+    /// the host's revision of the tab's page after the call.
+    HostReply {
+        id: u64,
+        revision: u64,
+        #[serde(flatten)]
+        outcome: HostOutcome,
+    },
+    /// Something that happened in a hosted tab's view.
+    HostEvent {
+        tab: String,
+        event: HostEvent,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -49,6 +83,182 @@ pub enum ServerMessage {
     Event {
         event: Event,
     },
+    /// To a host connection: run one engine call on `tab`'s view. A tab's
+    /// calls come in order; the host skips a call once the wall clock passes
+    /// `deadline_unix_ms`, when the service stops waiting for the answer (host
+    /// and service share a machine, so a clock). It is set when the call is
+    /// written, not when it is received: time spent in the socket counts.
+    /// `remaining_ms` is the same wait as a duration from the write, for a
+    /// host to also measure on its own monotonic clock from receipt (a wall
+    /// clock that steps back must not revive a call).
+    /// `revision` is the page revision
+    /// the caller expects, in the host's own numbering: the host answers
+    /// [`ErrorCode::StaleRevision`] instead of acting on a newer page.
+    HostCall {
+        id: u64,
+        tab: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+        deadline_unix_ms: u64,
+        remaining_ms: u64,
+        call: HostOp,
+    },
+}
+
+/// What a host runs, one per [`ServerMessage::HostCall`]. `open_tab` names
+/// the new tab in the call's `tab`; `wake` rebuilds a view that went to
+/// sleep and loads its last URL again.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HostOp {
+    OpenTab {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+    CloseTab,
+    Navigate {
+        url: String,
+    },
+    Back,
+    Forward,
+    Reload,
+    Stop,
+    Snapshot,
+    Click {
+        r#ref: String,
+    },
+    Type {
+        r#ref: String,
+        text: String,
+    },
+    Screenshot {
+        #[serde(default, skip_serializing_if = "Area::is_viewport")]
+        area: Area,
+    },
+    Console,
+    Network,
+    PickStart,
+    PickCancel,
+    Wake,
+}
+
+impl HostOp {
+    /// Whether the call changes the page or the tab set, so that running
+    /// it twice may do harm: its outcome is never guessed ([`ErrorCode::OutcomeUnknown`]).
+    pub fn mutates(&self) -> bool {
+        matches!(
+            self,
+            HostOp::OpenTab { .. }
+                | HostOp::CloseTab
+                | HostOp::Navigate { .. }
+                | HostOp::Back
+                | HostOp::Forward
+                | HostOp::Reload
+                | HostOp::Click { .. }
+                | HostOp::Type { .. }
+        )
+    }
+}
+
+/// A host's answer: what the call returned, or why it failed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostOutcome {
+    Result(HostResult),
+    Error(ErrorBody),
+}
+
+/// Page text is plain here; the service marks it untrusted for clients.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HostResult {
+    Done,
+    Snapshot {
+        url: String,
+        content: String,
+    },
+    Screenshot {
+        png_base64: String,
+    },
+    Console {
+        messages: Vec<HostConsoleMessage>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        missed_events: bool,
+    },
+    Network {
+        requests: Vec<NetworkRequest>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        missed_events: bool,
+    },
+    /// Answers [`HostOp::Wake`]: the view was rebuilt and loaded `url`.
+    Reloaded {
+        url: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostConsoleMessage {
+    pub level: Level,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// What happened in a hosted tab's view, in order. The service turns each
+/// into the matching [`Event`] and keeps the tab's URL, title and page
+/// revision from them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HostEvent {
+    /// A new main-frame document, by anyone: an agent, the person or the
+    /// page. `revision_hint` is the host's revision of it.
+    Committed {
+        url: String,
+        revision_hint: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        can_go_back: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        can_go_forward: bool,
+    },
+    NavigationStarted {
+        url: String,
+    },
+    NavigationFailed {
+        url: String,
+    },
+    /// Same-document URL change; the revision stays.
+    UrlChanged {
+        url: String,
+    },
+    Title {
+        url: String,
+        title: String,
+    },
+    LoadState {
+        state: LoadState,
+    },
+    /// The view is on screen (`mounted`) or was torn down to save memory
+    /// (`asleep`; the service sends [`HostOp::Wake`] before the next call
+    /// that needs the page).
+    View {
+        state: ViewState,
+    },
+    /// The view closed (the person closed the tab).
+    Closed,
+    /// The pick ended on an element; `revision` is the host's.
+    Picked {
+        r#ref: String,
+        bounds: Bounds,
+        revision: u64,
+    },
+    PickCancelled,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewState {
+    Mounted,
+    Asleep,
 }
 
 /// What happened in the subscribed workspace, in order. Tab ids are the
@@ -201,7 +411,13 @@ pub enum Role {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
-    CreateWorkspace,
+    /// Owner only. `engine` absent: a workspace on the service's own
+    /// engine. `hosted`: one whose tabs live in an app that connects as its
+    /// host ([`ClientMessage::HostHello`]).
+    CreateWorkspace {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<WorkspaceEngine>,
+    },
     OpenTab {
         url: Option<String>,
     },
@@ -400,6 +616,12 @@ pub enum Op {
         note: String,
         image: NoteImage,
     },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceEngine {
+    Hosted,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -893,7 +1115,9 @@ pub struct Snapshot {
     /// Tab-local page revision that owns the refs in this snapshot.
     pub revision: u64,
     /// The accessibility tree as indented lines; elements an agent can act on
-    /// carry `[ref=eN]`. All of it is page-controlled text.
+    /// carry `[ref=eN]`; in a hosted workspace a later host's refs have a
+    /// suffix (`[ref=eN~n]`): use a ref as written. All of it is
+    /// page-controlled text.
     pub content: Untrusted,
 }
 
@@ -977,6 +1201,18 @@ pub enum ErrorCode {
     NoteState,
     /// The workspace holds as many notes, or note image bytes, as it may.
     NoteLimit,
+    /// The workspace's tabs live in a host app and none is connected, or
+    /// the call never reached it. The call did not run; retry once a host
+    /// is back.
+    HostUnavailable,
+    /// The workspace already has a live host.
+    HostTaken,
+    /// A change (navigate, click, type, open or close a tab) was sent to the
+    /// host and no answer came: it dropped or timed out. It may have run;
+    /// it is never retried for you.
+    OutcomeUnknown,
+    /// The page changed since the revision the caller named; nothing ran.
+    StaleRevision,
     Engine,
     /// A code this client does not know yet, from a newer service. New
     /// codes are added without a protocol version change; the message
@@ -1107,6 +1343,135 @@ mod tests {
             r#"{"op":"screenshot","tab":"t1","area":{"element":"e3"}}"#
         );
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), element);
+    }
+
+    /// #676: the host messages are additions; a plain `create_workspace`
+    /// and `hello` read and write as before.
+    #[test]
+    fn host_messages_on_the_wire() {
+        let plain = r#"{"op":"create_workspace"}"#;
+        let op = serde_json::from_str::<Op>(plain).unwrap();
+        assert_eq!(op, Op::CreateWorkspace { engine: None });
+        assert_eq!(serde_json::to_string(&op).unwrap(), plain);
+        let hosted = Op::CreateWorkspace {
+            engine: Some(WorkspaceEngine::Hosted),
+        };
+        let line = serde_json::to_string(&hosted).unwrap();
+        assert_eq!(line, r#"{"op":"create_workspace","engine":"hosted"}"#);
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), hosted);
+
+        let hello = ClientMessage::HostHello {
+            protocol: PROTOCOL_VERSION,
+            token: "tok".into(),
+            engine: "webkit".into(),
+            capabilities: vec!["open".into(), "pick".into()],
+        };
+        let line = serde_json::to_string(&hello).unwrap();
+        assert_eq!(
+            line,
+            r#"{"type":"host_hello","protocol":3,"token":"tok","engine":"webkit","capabilities":["open","pick"]}"#
+        );
+        assert_eq!(serde_json::from_str::<ClientMessage>(&line).unwrap(), hello);
+
+        let call = ServerMessage::HostCall {
+            id: 4,
+            tab: "t1".into(),
+            revision: Some(2),
+            deadline_unix_ms: 1_700_000_000_000,
+            remaining_ms: 30000,
+            call: HostOp::Click { r#ref: "e1".into() },
+        };
+        let line = serde_json::to_string(&call).unwrap();
+        assert_eq!(
+            line,
+            r#"{"type":"host_call","id":4,"tab":"t1","revision":2,"deadline_unix_ms":1700000000000,"remaining_ms":30000,"call":{"kind":"click","ref":"e1"}}"#
+        );
+        assert_eq!(serde_json::from_str::<ServerMessage>(&line).unwrap(), call);
+        let open = ServerMessage::HostCall {
+            id: 5,
+            tab: "t2".into(),
+            revision: None,
+            deadline_unix_ms: 1,
+            remaining_ms: 1,
+            call: HostOp::OpenTab { url: None },
+        };
+        let line = serde_json::to_string(&open).unwrap();
+        assert!(
+            !line.contains("revision") && !line.contains("url"),
+            "{line}"
+        );
+        assert_eq!(serde_json::from_str::<ServerMessage>(&line).unwrap(), open);
+
+        for (outcome, json) in [
+            (
+                HostOutcome::Result(HostResult::Done),
+                r#"{"type":"host_reply","id":4,"revision":3,"result":{"kind":"done"}}"#,
+            ),
+            (
+                HostOutcome::Error(ErrorBody {
+                    code: ErrorCode::StaleRevision,
+                    message: "m".into(),
+                }),
+                r#"{"type":"host_reply","id":4,"revision":3,"error":{"code":"stale_revision","message":"m"}}"#,
+            ),
+        ] {
+            let reply = ClientMessage::HostReply {
+                id: 4,
+                revision: 3,
+                outcome,
+            };
+            assert_eq!(serde_json::to_string(&reply).unwrap(), json);
+            assert_eq!(serde_json::from_str::<ClientMessage>(json).unwrap(), reply);
+        }
+
+        let event = ClientMessage::HostEvent {
+            tab: "t1".into(),
+            event: HostEvent::Committed {
+                url: "http://a/".into(),
+                revision_hint: 2,
+                can_go_back: true,
+                can_go_forward: false,
+            },
+        };
+        let line = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            line,
+            r#"{"type":"host_event","tab":"t1","event":{"kind":"committed","url":"http://a/","revision_hint":2,"can_go_back":true}}"#
+        );
+        assert_eq!(serde_json::from_str::<ClientMessage>(&line).unwrap(), event);
+        let view = r#"{"type":"host_event","tab":"t1","event":{"kind":"view","state":"asleep"}}"#;
+        assert!(matches!(
+            serde_json::from_str::<ClientMessage>(view).unwrap(),
+            ClientMessage::HostEvent {
+                event: HostEvent::View {
+                    state: ViewState::Asleep
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn host_error_codes_and_mutation_classes() {
+        for (code, name) in [
+            (ErrorCode::HostUnavailable, "host_unavailable"),
+            (ErrorCode::HostTaken, "host_taken"),
+            (ErrorCode::OutcomeUnknown, "outcome_unknown"),
+            (ErrorCode::StaleRevision, "stale_revision"),
+        ] {
+            let json = format!(r#""{name}""#);
+            assert_eq!(serde_json::to_string(&code).unwrap(), json);
+            assert_eq!(serde_json::from_str::<ErrorCode>(&json).unwrap(), code);
+        }
+        let mutates = |op: HostOp| op.mutates();
+        assert!(mutates(HostOp::Navigate { url: "u".into() }));
+        assert!(mutates(HostOp::Click { r#ref: "e1".into() }));
+        assert!(mutates(HostOp::OpenTab { url: None }));
+        assert!(!mutates(HostOp::Snapshot));
+        assert!(!mutates(HostOp::Screenshot {
+            area: Area::Viewport
+        }));
+        assert!(!mutates(HostOp::Wake));
     }
 
     #[test]

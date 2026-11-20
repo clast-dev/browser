@@ -949,7 +949,7 @@ fn tools() -> Value {
         },
         {
             "name": "snapshot",
-            "description": format!("The tab's accessibility tree; elements you can act on carry [ref=eN]. {UNTRUSTED_NOTE}"),
+            "description": format!("The tab's accessibility tree; elements you can act on carry [ref=eN] (a hosted workspace may add a suffix, [ref=eN~n]: use the ref as written). {UNTRUSTED_NOTE}"),
             "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
         },
         {

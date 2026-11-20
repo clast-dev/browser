@@ -1,0 +1,1611 @@
+//! The `hosted` engine backend (`docs/view-hosting.md`): a context whose tabs
+//! live in an app that hosts their page views. Each [`Context`] call is
+//! forwarded to the workspace's host as one [`HostOp`]; the host's answers
+//! and [`HostEvent`]s come back through a [`HostSession`]. The crate does no
+//! I/O of its own: whoever owns the host's connection (the service) moves
+//! the session's calls out and the replies and events in.
+//!
+//! The context, not the host, keeps what must outlive the host: each tab's
+//! id, URL, title and page revision. Revisions are the host's own numbers
+//! plus a per-tab base that only grows (when a host reattaches and loads the
+//! tabs again), so a tab's revision never goes back and every number a
+//! client holds stays valid across a host loss.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use clast_browser_engine::{
+    Area, Bounds, Capability, ConsoleMessage, Context, EVENT_BUFFER, Engine, EngineError, Level,
+    LoadState, NetworkRequest, PageSnapshot, Recorded, Result, Screenshot, TabEvent, TabEventKind,
+    TabId, TabInfo, Usage,
+};
+use clast_browser_protocol as wire;
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+
+/// What a hosted context can forward. `Events` and `Budget` the context
+/// provides itself; the rest a host declares in its hello.
+pub const CAPABILITIES: &[Capability] = &[
+    Capability::Open,
+    Capability::Navigate,
+    Capability::History,
+    Capability::Snapshot,
+    Capability::Input,
+    Capability::Screenshot,
+    Capability::Console,
+    Capability::Network,
+    Capability::Events,
+    Capability::Pick,
+    Capability::Budget,
+];
+
+/// The capability a host names in its hello, if it is one a host can
+/// declare.
+pub fn declared_capability(name: &str) -> Option<Capability> {
+    Some(match name {
+        "open" => Capability::Open,
+        "navigate" => Capability::Navigate,
+        "history" => Capability::History,
+        "snapshot" => Capability::Snapshot,
+        "input" => Capability::Input,
+        "screenshot" => Capability::Screenshot,
+        "console" => Capability::Console,
+        "network" => Capability::Network,
+        "pick" => Capability::Pick,
+        _ => return None,
+    })
+}
+
+/// How long a host gets to answer a call, and how long a host that missed
+/// a deadline may stay silent before it counts as gone.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    pub deadline: Duration,
+    pub grace: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            deadline: Duration::from_secs(30),
+            grace: Duration::from_secs(10),
+        }
+    }
+}
+
+/// The engine whose contexts are hosted. It runs no browser: its contexts
+/// wait for a host.
+pub struct HostedEngine(pub Timing);
+
+impl Engine for HostedEngine {
+    type Context = HostedContext;
+
+    fn capabilities(&self) -> &'static [Capability] {
+        CAPABILITIES
+    }
+
+    async fn create_context(&self) -> Result<HostedContext> {
+        Ok(HostedContext::new(self.0))
+    }
+}
+
+/// A workspace whose host already holds it.
+#[derive(Debug)]
+pub struct HostTaken;
+
+/// One call for the host, ready to go on its connection.
+pub struct OutgoingCall {
+    pub id: u64,
+    pub tab: String,
+    pub revision: Option<u64>,
+    pub call: wire::HostOp,
+    /// When the service stops waiting for the answer.
+    expires: Instant,
+    claim: Claim,
+    shared: Arc<Shared>,
+    generation: u64,
+}
+
+impl std::fmt::Debug for OutgoingCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutgoingCall")
+            .field("id", &self.id)
+            .field("tab", &self.tab)
+            .field("call", &self.call)
+            .finish()
+    }
+}
+
+/// A call being written. While it lives the host counts as writing: one that
+/// stays at it past the deadline and grace is not reading, and is dropped,
+/// whatever else it sends.
+pub struct Writing {
+    shared: Arc<Shared>,
+    generation: u64,
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let mut st = self.shared.lock();
+        if let Some(h) = st.host.as_mut().filter(|h| h.generation == self.generation) {
+            h.writing_since = None;
+        }
+    }
+}
+
+impl OutgoingCall {
+    /// How long the service still waits for the answer; `None` once it has
+    /// stopped. The writer sends this, measured when it writes, as the call's
+    /// deadline, and does not write a call that has none left.
+    pub fn remaining(&self) -> Option<Duration> {
+        self.expires.checked_duration_since(Instant::now())
+    }
+
+    /// The writer starts writing the call: from here it counts as sent, and
+    /// its caller can no longer take it back. `None` when the caller gave
+    /// up first; the call must not be written. Keep the result until the
+    /// write ends.
+    pub fn begin(&self) -> Option<Writing> {
+        let mut st = self.shared.lock();
+        if !self.claim.begin() {
+            return None;
+        }
+        if let Some(h) = st.host.as_mut().filter(|h| h.generation == self.generation) {
+            h.writing_since = Some(Instant::now());
+        }
+        Some(Writing {
+            shared: self.shared.clone(),
+            generation: self.generation,
+        })
+    }
+}
+
+/// Whether a queued call has left for the host. The writer takes the claim
+/// before it writes; a caller that gives up cancels it first, so a call
+/// nobody waits for is never delivered late, and a caller can tell a call
+/// that never left from one that may have run.
+#[derive(Debug, Clone, Default)]
+struct Claim(Arc<AtomicU8>);
+
+const QUEUED: u8 = 0;
+const WRITTEN: u8 = 1;
+const CANCELLED: u8 = 2;
+
+impl Claim {
+    /// The writer may send the call.
+    fn begin(&self) -> bool {
+        self.0
+            .compare_exchange(QUEUED, WRITTEN, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == CANCELLED
+    }
+
+    fn written(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == WRITTEN
+    }
+
+    /// The call will never be sent; false when it already was.
+    fn cancel(&self) -> bool {
+        self.0
+            .compare_exchange(QUEUED, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
+/// The host's answer as the caller needs it: the tab's service revision it
+/// reports (translated with the base of the host that answered), the ref
+/// epoch of that host, and the result.
+struct Answer {
+    revision: u64,
+    epoch: u64,
+    result: wire::HostResult,
+}
+
+/// Refs are scoped to the host that issued them: a ref from a later host
+/// carries `~epoch`, so one from before a reattach is stale even when the new
+/// host numbers a different element the same way. The first host's are bare.
+fn scope_ref(r: &str, epoch: u64) -> String {
+    if epoch == 0 {
+        r.to_owned()
+    } else {
+        format!("{r}~{epoch}")
+    }
+}
+
+/// The host's own ref for a client's `r`, or `None` when it belongs to
+/// another host.
+fn unscope_ref(r: &str, epoch: u64) -> Option<&str> {
+    match r.rsplit_once('~') {
+        None => (epoch == 0).then_some(r),
+        Some((host, n)) => (n.parse() == Ok(epoch)).then_some(host),
+    }
+}
+
+/// `text`, a snapshot, with each `[ref=..]` attribute scoped. Quoted page text
+/// is left alone, as the snapshot's own readers do.
+fn scope_snapshot(text: &str, epoch: u64) -> String {
+    if epoch == 0 {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (mut quoted, mut escaped, mut last) = (false, false, 0);
+        for (i, c) in line.char_indices() {
+            if quoted {
+                match (escaped, c) {
+                    (true, _) => escaped = false,
+                    (false, '\\') => escaped = true,
+                    (false, '"') => quoted = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match c {
+                '"' => quoted = true,
+                ':' if line[i..].starts_with(": ") => break,
+                '[' if line[..i].ends_with(' ') && line[i..].starts_with("[ref=") => {
+                    if let Some(end) = line[i..].find(']') {
+                        out.push_str(&line[last..i + end]);
+                        out.push_str(&format!("~{epoch}"));
+                        last = i + end;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push_str(&line[last..]);
+    }
+    out
+}
+
+struct Tab {
+    url: String,
+    title: String,
+    /// Service revision: `base` plus the host's revision of the document.
+    revision: u64,
+    base: u64,
+    host_revision: u64,
+    can_go_back: bool,
+    can_go_forward: bool,
+    /// The host tore the view down; the next call that needs the page
+    /// wakes it.
+    asleep: bool,
+    /// A reattached host was told to load the tab again: the next call that
+    /// needs the page reports it as reloaded.
+    reload_owed: bool,
+}
+
+impl Tab {
+    fn info(&self) -> TabInfo {
+        TabInfo {
+            url: self.url.clone(),
+            title: self.title.clone(),
+            revision: self.revision,
+            can_go_back: self.can_go_back,
+            can_go_forward: self.can_go_forward,
+        }
+    }
+
+    /// Takes in the host's revision; revisions only go forward.
+    fn adopt(&mut self, host_revision: u64) {
+        if host_revision > 0 {
+            self.host_revision = self.host_revision.max(host_revision);
+            self.revision = self.revision.max(self.base + host_revision);
+        }
+    }
+}
+
+enum Waiter {
+    Caller(oneshot::Sender<(u64, u64, wire::HostOutcome)>),
+    /// A reattach's `open_tab`: nobody waits, the reply sets the tab up.
+    Reopen,
+}
+
+struct Pending {
+    generation: u64,
+    tab: TabId,
+    waiter: Waiter,
+    claim: Claim,
+    /// The call opens a new tab for a caller; the tab exists only if the
+    /// call is (or may have been) sent.
+    opens: bool,
+    /// The call closes the tab; an answer removes it at once.
+    closes: bool,
+    /// The call while it waits to be written. Held here, not in the queue, so
+    /// a caller that gives up (or a host that goes) frees its payload at once.
+    outgoing: Option<OutgoingCall>,
+}
+
+struct Host {
+    generation: u64,
+    /// Woken when the host is dropped, so its connection can end.
+    gone: Arc<Notify>,
+    /// Ids of calls waiting in `pending`, in order.
+    calls: mpsc::UnboundedSender<u64>,
+    capabilities: Vec<Capability>,
+    heard: Instant,
+    /// Since when the writer has been on its current line.
+    writing_since: Option<Instant>,
+}
+
+#[derive(Default)]
+struct State {
+    tabs: Vec<(TabId, Tab)>,
+    next_tab: u64,
+    next_call: u64,
+    next_generation: u64,
+    host: Option<Host>,
+    pending: HashMap<u64, Pending>,
+}
+
+impl State {
+    fn tab(&mut self, id: &TabId) -> Result<&mut Tab> {
+        self.tabs
+            .iter_mut()
+            .find(|(t, _)| t == id)
+            .map(|(_, t)| t)
+            .ok_or_else(|| EngineError::UnknownTab(id.0.clone()))
+    }
+}
+
+struct Shared {
+    state: Mutex<State>,
+    events: broadcast::Sender<TabEvent>,
+    timing: Timing,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn emit(&self, tab: &TabId, kind: TabEventKind) {
+        let _ = self.events.send(TabEvent {
+            tab: tab.clone(),
+            kind,
+        });
+    }
+
+    /// Forgets a tab the host does not have, and says it closed. Whether it
+    /// was there.
+    fn remove_tab(&self, st: &mut State, tab: &TabId) -> bool {
+        let before = st.tabs.len();
+        st.tabs.retain(|(t, _)| t != tab);
+        let removed = st.tabs.len() != before;
+        if removed {
+            // A reopen still queued for it is taken back with it, so a host
+            // is never told to open a tab that no longer exists.
+            for p in st.pending.values() {
+                if p.tab == *tab && matches!(p.waiter, Waiter::Reopen) {
+                    p.claim.cancel();
+                }
+            }
+            st.pending
+                .retain(|_, p| !(p.tab == *tab && matches!(p.waiter, Waiter::Reopen)));
+            self.emit(tab, TabEventKind::Closed);
+        }
+        removed
+    }
+
+    /// The host of `generation` went away: its calls will never be answered.
+    /// A tab opened for a caller by a call that never left is removed here,
+    /// under the lock, before any replacement host can be told to reopen it;
+    /// one whose open may have run stays, and the next host opens it.
+    fn drop_host(&self, st: &mut State, generation: u64) {
+        if !st.host.as_ref().is_some_and(|h| h.generation == generation) {
+            return;
+        }
+        if let Some(host) = st.host.take() {
+            host.gone.notify_one();
+        }
+        let dropped: Vec<Pending> = {
+            let ids: Vec<u64> = st
+                .pending
+                .iter()
+                .filter(|(_, p)| p.generation == generation)
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| st.pending.remove(&id))
+                .collect()
+        };
+        for p in dropped {
+            // An open that never left has no view behind it, whether this
+            // cancelled it or its caller already had.
+            p.claim.cancel();
+            if p.opens && !p.claim.written() {
+                self.remove_tab(st, &p.tab);
+            }
+        }
+    }
+}
+
+/// A workspace's tabs, held for a host that may come and go.
+pub struct HostedContext {
+    shared: Arc<Shared>,
+    /// Held while a sleeping view is woken, so concurrent calls wake it once.
+    waking: tokio::sync::Mutex<()>,
+}
+
+impl HostedContext {
+    pub fn new(timing: Timing) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::default(),
+                events: broadcast::channel(EVENT_BUFFER).0,
+                timing,
+            }),
+            waking: tokio::sync::Mutex::default(),
+        }
+    }
+
+    /// The abilities the live host declared, or `None` while no host is
+    /// connected.
+    pub fn capabilities(&self) -> Option<Vec<Capability>> {
+        let st = self.shared.lock();
+        st.host.as_ref().map(|h| h.capabilities.clone())
+    }
+
+    /// Makes the caller the workspace's host. Every tab is opened again in
+    /// the new host by its URL; nothing a client asked before is replayed.
+    /// Fails while another host is live.
+    pub fn attach(&self, declared: &[String]) -> std::result::Result<HostSession, HostTaken> {
+        let mut st = self.shared.lock();
+        if st.host.is_some() {
+            return Err(HostTaken);
+        }
+        st.next_generation += 1;
+        let generation = st.next_generation;
+        let (calls, queue) = mpsc::unbounded_channel();
+        let mut capabilities: Vec<Capability> = declared
+            .iter()
+            .filter_map(|n| declared_capability(n))
+            .collect();
+        capabilities.extend([Capability::Events, Capability::Budget]);
+        capabilities.dedup();
+        let expires = Instant::now() + self.shared.timing.deadline;
+        let mut reopen = Vec::new();
+        for (id, tab) in &mut st.tabs {
+            tab.base = tab.revision;
+            tab.host_revision = 0;
+            tab.asleep = false;
+            tab.can_go_back = false;
+            tab.can_go_forward = false;
+            // Owed from now, not from the host's reply: a call queued behind
+            // the reopen must already report it.
+            tab.reload_owed = true;
+            reopen.push((id.clone(), tab.url.clone()));
+        }
+        let reopened = !reopen.is_empty();
+        // Queued before any other call, so the host knows each tab first.
+        for (tab, url) in reopen {
+            st.next_call += 1;
+            let id = st.next_call;
+            let claim = Claim::default();
+            let call = wire::HostOp::OpenTab { url: Some(url) };
+            let outgoing = OutgoingCall {
+                id,
+                tab: tab.0.clone(),
+                revision: None,
+                call,
+                expires,
+                claim: claim.clone(),
+                shared: self.shared.clone(),
+                generation,
+            };
+            st.pending.insert(
+                id,
+                Pending {
+                    generation,
+                    tab,
+                    waiter: Waiter::Reopen,
+                    claim,
+                    opens: false,
+                    closes: false,
+                    outgoing: Some(outgoing),
+                },
+            );
+            let _ = calls.send(id);
+        }
+        let gone = Arc::new(Notify::new());
+        st.host = Some(Host {
+            generation,
+            gone: gone.clone(),
+            calls,
+            capabilities,
+            heard: Instant::now(),
+            writing_since: None,
+        });
+        // A host that stays on one line past the deadline and the grace period
+        // is not reading: it is dropped, whatever else it sends.
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            let limit = shared.timing.deadline + shared.timing.grace;
+            let tick =
+                (shared.timing.grace / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
+            loop {
+                tokio::time::sleep(tick).await;
+                let mut st = shared.lock();
+                match st.host.as_ref() {
+                    Some(h) if h.generation == generation => {
+                        if h.writing_since.is_some_and(|t| t.elapsed() >= limit) {
+                            shared.drop_host(&mut st, generation);
+                            return;
+                        }
+                    }
+                    _ => return,
+                }
+            }
+        });
+        if reopened {
+            // A host that has not answered its reopens by the deadline and the
+            // grace period after it is dropped, whatever else it says: its
+            // tabs are not known to be open there.
+            let shared = self.shared.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(shared.timing.deadline + shared.timing.grace).await;
+                let mut st = shared.lock();
+                let unanswered = st
+                    .pending
+                    .values()
+                    .any(|p| p.generation == generation && matches!(p.waiter, Waiter::Reopen));
+                if unanswered {
+                    shared.drop_host(&mut st, generation);
+                }
+            });
+        }
+        Ok(HostSession {
+            shared: self.shared.clone(),
+            generation,
+            queue: Some(queue),
+            gone,
+        })
+    }
+
+    /// Queues `op` for the host, under the caller's lock so that nothing
+    /// (a reattach, say) comes between what the caller decided and the call.
+    fn enqueue(&self, st: &mut State, tab: &TabId, mut op: wire::HostOp) -> Result<Queued> {
+        let mutates = op.mutates();
+        let subject = match &op {
+            wire::HostOp::Click { r#ref } | wire::HostOp::Type { r#ref, .. } => r#ref.clone(),
+            wire::HostOp::Screenshot {
+                area: wire::Area::Element(r),
+            } => r.clone(),
+            _ => tab.0.clone(),
+        };
+        let host_revision = st.tab(tab)?.host_revision;
+        let Some(host) = &st.host else {
+            return Err(unavailable("no host is connected to this workspace"));
+        };
+        let (generation, epoch) = (host.generation, host.generation - 1);
+        let calls = host.calls.clone();
+        // A ref names an element of the host that issued it.
+        match &mut op {
+            wire::HostOp::Click { r#ref }
+            | wire::HostOp::Type { r#ref, .. }
+            | wire::HostOp::Screenshot {
+                area: wire::Area::Element(r#ref),
+            } => match unscope_ref(r#ref, epoch) {
+                Some(own) => *r#ref = own.to_owned(),
+                None => return Err(EngineError::StaleRef(subject)),
+            },
+            _ => {}
+        }
+        // The page the caller's refs belong to is the one the service last
+        // saw; the host refuses to act on another.
+        let revision = (host_revision > 0
+            && matches!(op, wire::HostOp::Click { .. } | wire::HostOp::Type { .. }))
+        .then_some(host_revision);
+        st.next_call += 1;
+        let id = st.next_call;
+        let claim = Claim::default();
+        let opens = matches!(op, wire::HostOp::OpenTab { .. });
+        let closes = matches!(op, wire::HostOp::CloseTab);
+        let call = OutgoingCall {
+            id,
+            tab: tab.0.clone(),
+            revision,
+            call: op,
+            expires: Instant::now() + self.shared.timing.deadline,
+            claim: claim.clone(),
+            shared: self.shared.clone(),
+            generation,
+        };
+        let (tx, answer) = oneshot::channel();
+        st.pending.insert(
+            id,
+            Pending {
+                generation,
+                tab: tab.clone(),
+                waiter: Waiter::Caller(tx),
+                claim: claim.clone(),
+                opens,
+                closes,
+                outgoing: Some(call),
+            },
+        );
+        if calls.send(id).is_err() {
+            st.pending.remove(&id);
+            return Err(unavailable("the host connection is closing"));
+        }
+        Ok(Queued {
+            answer,
+            generation,
+            id,
+            claim,
+            mutates,
+            subject,
+        })
+    }
+
+    /// Waits for the answer to a queued call. A change that left for the host
+    /// and got no answer is [`EngineError::OutcomeUnknown`]; anything that
+    /// never left, and any read, is [`EngineError::HostUnavailable`].
+    /// `opens` is the tab the call opens, if it does.
+    async fn wait(&self, queued: Queued, opens: Option<TabId>) -> Result<Answer> {
+        let Queued {
+            answer,
+            generation,
+            id,
+            claim,
+            mutates,
+            subject,
+        } = queued;
+        // A caller that gives up leaves nothing behind, and its call is not
+        // sent late.
+        let mut forget = Forget {
+            shared: &self.shared,
+            id,
+            claim: claim.clone(),
+            opens,
+            keep: None,
+        };
+        let lost = |why: &str| {
+            // Taken back if it had not left; whatever left may have run.
+            claim.cancel();
+            if mutates && claim.written() {
+                (
+                    true,
+                    EngineError::OutcomeUnknown(format!("{why}; the call may have run")),
+                )
+            } else {
+                (false, unavailable(why))
+            }
+        };
+        let (keep, result) = match tokio::time::timeout(self.shared.timing.deadline, answer).await {
+            Ok(Ok((revision, epoch, wire::HostOutcome::Result(result)))) => (
+                true,
+                Ok(Answer {
+                    revision,
+                    epoch,
+                    result,
+                }),
+            ),
+            // A host that says the outcome is unknown may have opened the view.
+            Ok(Ok((_, _, wire::HostOutcome::Error(e)))) => (
+                e.code == wire::ErrorCode::OutcomeUnknown,
+                Err(host_error(e, &subject)),
+            ),
+            Ok(Err(_)) => {
+                let (keep, e) = lost("the host disconnected");
+                (keep, Err(e))
+            }
+            Err(_) => {
+                self.drop_if_silent(generation);
+                let (keep, e) = lost("the host did not answer in time");
+                (keep, Err(e))
+            }
+        };
+        // An unknown outcome keeps the tab a call opened: the view may exist,
+        // and a host that attaches later opens it.
+        forget.keep = Some(keep);
+        result
+    }
+
+    async fn call(&self, tab: &TabId, op: wire::HostOp) -> Result<Answer> {
+        let queued = self.enqueue(&mut self.shared.lock(), tab, op)?;
+        self.wait(queued, None).await
+    }
+
+    /// A host that missed a deadline and then says nothing for the grace
+    /// period counts as gone: its connection is closed.
+    fn drop_if_silent(&self, generation: u64) {
+        tokio::spawn(silent_host(self.shared.clone(), generation));
+    }
+
+    /// For a call that needs the page: wakes a sleeping view, and reports a
+    /// tab a reattached host loaded again as reloaded.
+    async fn page_call(&self, tab: &TabId, op: wire::HostOp) -> Result<Answer> {
+        // One wake at a time: a call that waited behind another's wake finds
+        // the view awake and does not reload it again.
+        let wake_turn = if self.shared.lock().tab(tab)?.asleep {
+            Some(self.waking.lock().await)
+        } else {
+            None
+        };
+        if wake_turn.is_some() && self.shared.lock().tab(tab)?.asleep {
+            let woke = self.call(tab, wire::HostOp::Wake).await?;
+            if let wire::HostResult::Reloaded { url } = woke.result {
+                clast_browser_engine::report_reload(url);
+            }
+            self.shared.lock().tab(tab)?.asleep = false;
+        }
+        let reload = {
+            let mut st = self.shared.lock();
+            let t = st.tab(tab)?;
+            std::mem::take(&mut t.reload_owed).then(|| t.url.clone())
+        };
+        if let Some(url) = reload {
+            clast_browser_engine::report_reload(url);
+        }
+        self.call(tab, op).await
+    }
+
+    async fn done(&self, tab: &TabId, op: wire::HostOp) -> Result<()> {
+        self.call(tab, op).await.map(|_| ())
+    }
+}
+
+/// A call in the host's queue and what its caller needs to wait for it.
+struct Queued {
+    answer: oneshot::Receiver<(u64, u64, wire::HostOutcome)>,
+    generation: u64,
+    id: u64,
+    claim: Claim,
+    mutates: bool,
+    subject: String,
+}
+
+/// A waiting call's bookkeeping, settled in one critical section when its
+/// caller is done or gone: the pending entry goes, the call is kept from being
+/// sent if it has not been, and the tab a call opened goes with it unless the
+/// open may have run. One lock, so nothing (a reattach) can see one without
+/// the other.
+struct Forget<'a> {
+    shared: &'a Shared,
+    id: u64,
+    claim: Claim,
+    /// The tab the call opens for its caller.
+    opens: Option<TabId>,
+    /// Whether the opened tab stays; unset while the caller is still
+    /// waiting, so a caller dropped then keeps it only if the call was written.
+    keep: Option<bool>,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        // Cancelled under the lock: a host dropping meanwhile sees either the
+        // whole cleanup or none of it.
+        let mut st = self.shared.lock();
+        self.claim.cancel();
+        st.pending.remove(&self.id);
+        if let Some(tab) = &self.opens
+            && !self.keep.unwrap_or(self.claim.written())
+        {
+            self.shared.remove_tab(&mut st, tab);
+        }
+    }
+}
+
+/// After a missed deadline: the host gets the grace period to say anything,
+/// and counts as gone if it does not.
+async fn silent_host(shared: Arc<Shared>, generation: u64) {
+    let missed = Instant::now();
+    tokio::time::sleep(shared.timing.grace).await;
+    let mut st = shared.lock();
+    let silent = st
+        .host
+        .as_ref()
+        .is_some_and(|h| h.generation == generation && h.heard < missed);
+    if silent {
+        shared.drop_host(&mut st, generation);
+    }
+}
+
+fn unavailable(why: &str) -> EngineError {
+    EngineError::HostUnavailable(why.to_owned())
+}
+
+/// A host's failure as the engine error the service maps back to the same
+/// code. `subject` is the ref or tab the call named.
+fn host_error(e: wire::ErrorBody, subject: &str) -> EngineError {
+    use wire::ErrorCode as C;
+    let subject = subject.to_owned();
+    match e.code {
+        C::UnknownTab => EngineError::UnknownTab(subject),
+        C::StaleRef => EngineError::StaleRef(subject),
+        C::UnknownRef => EngineError::UnknownRef(subject),
+        C::NotInteractable => EngineError::NotInteractable(subject, e.message),
+        C::NavigationFailed => EngineError::NavigationFailed(e.message),
+        C::Timeout => EngineError::Timeout(e.message),
+        C::Busy => EngineError::Busy(e.message),
+        C::UnknownRequest => EngineError::UnknownRequest(e.message),
+        C::StaleRevision => EngineError::StaleRevision(e.message),
+        C::HostUnavailable => EngineError::HostUnavailable(e.message),
+        C::OutcomeUnknown => EngineError::OutcomeUnknown(e.message),
+        C::BrowserCrashed => EngineError::Crashed(e.message),
+        _ => EngineError::Engine(e.message),
+    }
+}
+
+/// The host's end of a workspace: calls to send it, its replies and events
+/// to hand back. Dropping it is the host's loss.
+pub struct HostSession {
+    shared: Arc<Shared>,
+    generation: u64,
+    queue: Option<mpsc::UnboundedReceiver<u64>>,
+    gone: Arc<Notify>,
+}
+
+/// The calls for a host, apart from its replies and events: a connection
+/// reads one and writes the other at the same time, so neither waits on the
+/// other.
+pub struct HostCalls {
+    queue: mpsc::UnboundedReceiver<u64>,
+    shared: Arc<Shared>,
+    generation: u64,
+}
+
+impl HostCalls {
+    /// See [`HostSession::next_call`].
+    pub async fn next_call(&mut self) -> Option<OutgoingCall> {
+        next_live(&mut self.queue, &self.shared, self.generation).await
+    }
+}
+
+/// The next call still worth writing. A call that is out of time, or whose
+/// caller gave up, is let go here, payload and all.
+async fn next_live(
+    queue: &mut mpsc::UnboundedReceiver<u64>,
+    shared: &Shared,
+    generation: u64,
+) -> Option<OutgoingCall> {
+    loop {
+        let id = queue.recv().await?;
+        let call = {
+            let mut st = shared.lock();
+            st.pending
+                .get_mut(&id)
+                .filter(|p| p.generation == generation)
+                .and_then(|p| p.outgoing.take())
+        };
+        if let Some(call) = call
+            && !call.claim.cancelled()
+            && call.remaining().is_some()
+        {
+            return Some(call);
+        }
+    }
+}
+
+impl HostSession {
+    /// Moves the calls out, for a task that only writes them. After this,
+    /// [`HostSession::next_call`] has none.
+    pub fn take_calls(&mut self) -> HostCalls {
+        let (_, closed) = mpsc::unbounded_channel();
+        HostCalls {
+            queue: self.queue.take().unwrap_or(closed),
+            shared: self.shared.clone(),
+            generation: self.generation,
+        }
+    }
+
+    /// The next call for the host; `None` once the host counts as gone. A
+    /// call whose caller has given up, or whose time is out, is skipped. The
+    /// writer must [`OutgoingCall::begin`] the one it gets before writing it.
+    pub async fn next_call(&mut self) -> Option<OutgoingCall> {
+        next_live(self.queue.as_mut()?, &self.shared, self.generation).await
+    }
+
+    /// Notified once the host counts as gone (it missed a deadline and then
+    /// stayed silent), so its connection can end even while a write blocks.
+    pub fn gone(&self) -> Arc<Notify> {
+        self.gone.clone()
+    }
+
+    /// The host answered call `id` with the tab's `revision`. The revision
+    /// is taken in before the caller wakes, so it is ordered before any
+    /// later result.
+    pub fn reply(&self, id: u64, revision: u64, outcome: wire::HostOutcome) {
+        let mut st = self.shared.lock();
+        let Some(h) = st.host.as_mut().filter(|h| h.generation == self.generation) else {
+            return;
+        };
+        h.heard = Instant::now();
+        let epoch = self.generation - 1;
+        let Some(p) = st
+            .pending
+            .get(&id)
+            .filter(|p| p.generation == self.generation)
+        else {
+            return;
+        };
+        let tab = p.tab.clone();
+        let p = st.pending.remove(&id).expect("just found");
+        // Translated here, with the base of the host that answered: a later
+        // reattach cannot change what this answer's revision means.
+        let mut mapped = 0;
+        if let Ok(t) = st.tab(&tab) {
+            t.adopt(revision);
+            mapped = if revision > 0 {
+                t.base + revision
+            } else {
+                t.revision
+            };
+        }
+        // A tab the host cannot open, or says it does not have, is not a tab:
+        // it closes, instead of staying listed to answer `unknown_tab`.
+        // A caller's open that failed outright goes too, under this lock,
+        // before a replacement host could be told to reopen it. So does a
+        // tab the host closed.
+        let missing = match (&p.waiter, &outcome) {
+            (_, wire::HostOutcome::Result(_)) => p.closes,
+            // Any open, a caller's or a reopen: only an unknown outcome keeps it.
+            (waiter, wire::HostOutcome::Error(e))
+                if p.opens || matches!(waiter, Waiter::Reopen) =>
+            {
+                e.code != wire::ErrorCode::OutcomeUnknown
+            }
+            (_, wire::HostOutcome::Error(e)) => e.code == wire::ErrorCode::UnknownTab,
+        };
+        if missing {
+            self.shared.remove_tab(&mut st, &tab);
+        }
+        drop(st);
+        if let Waiter::Caller(tx) = p.waiter {
+            let _ = tx.send((mapped, epoch, outcome));
+        }
+    }
+
+    /// Something happened in `tab`'s view; unknown tabs are ignored.
+    pub fn event(&self, tab: &str, event: wire::HostEvent) {
+        use wire::HostEvent as H;
+        let id = TabId(tab.to_owned());
+        let mut st = self.shared.lock();
+        // Only the live host's view of the world counts.
+        let Some(h) = st.host.as_mut().filter(|h| h.generation == self.generation) else {
+            return;
+        };
+        h.heard = Instant::now();
+        let epoch = self.generation - 1;
+        let Ok(t) = st.tab(&id) else { return };
+        let kind = match event {
+            H::Committed {
+                url,
+                revision_hint,
+                can_go_back,
+                can_go_forward,
+            } => {
+                t.url = url.clone();
+                t.adopt(revision_hint);
+                t.can_go_back = can_go_back;
+                t.can_go_forward = can_go_forward;
+                Some(TabEventKind::NavigationCommitted { url })
+            }
+            H::NavigationStarted { url } => Some(TabEventKind::NavigationStarted { url }),
+            H::NavigationFailed { url } => Some(TabEventKind::NavigationFailed { url }),
+            H::UrlChanged { url } => {
+                t.url = url.clone();
+                Some(TabEventKind::UrlChanged { url })
+            }
+            H::Title { url, title } => {
+                t.title = title.clone();
+                Some(TabEventKind::TitleChanged { url, title })
+            }
+            H::LoadState { state } => Some(TabEventKind::Load(match state {
+                wire::LoadState::Loading => LoadState::Loading,
+                wire::LoadState::Interactive => LoadState::Interactive,
+                wire::LoadState::Complete => LoadState::Complete,
+            })),
+            H::View { state } => {
+                t.asleep = state == wire::ViewState::Asleep;
+                None
+            }
+            H::Closed => {
+                self.shared.remove_tab(&mut st, &id);
+                None
+            }
+            H::Picked {
+                r#ref,
+                bounds: b,
+                revision,
+            } => Some(TabEventKind::Picked {
+                r#ref: scope_ref(&r#ref, epoch),
+                bounds: Bounds {
+                    x: b.x,
+                    y: b.y,
+                    width: b.width,
+                    height: b.height,
+                },
+                revision: t.base + revision,
+            }),
+            H::PickCancelled => Some(TabEventKind::PickCancelled),
+        };
+        // Sent under the lock, so events keep the order the state changed in.
+        if let Some(kind) = kind {
+            self.shared.emit(&id, kind);
+        }
+    }
+}
+
+impl Drop for HostSession {
+    fn drop(&mut self) {
+        let mut st = self.shared.lock();
+        self.shared.drop_host(&mut st, self.generation);
+    }
+}
+
+impl Context for HostedContext {
+    async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
+        let open = wire::HostOp::OpenTab {
+            url: url.map(str::to_owned),
+        };
+        // Registered and queued under one lock: a reattach cannot slip in
+        // between and open the tab a second time.
+        let (id, queued) = {
+            let mut st = self.shared.lock();
+            if st.host.is_none() {
+                return Err(unavailable("no host is connected to this workspace"));
+            }
+            st.next_tab += 1;
+            let id = TabId(format!("t{}", st.next_tab));
+            let tab = Tab {
+                url: url.unwrap_or("about:blank").to_owned(),
+                title: String::new(),
+                revision: 0,
+                base: 0,
+                host_revision: 0,
+                can_go_back: false,
+                can_go_forward: false,
+                asleep: false,
+                reload_owed: false,
+            };
+            st.tabs.push((id.clone(), tab));
+            let queued = match self.enqueue(&mut st, &id, open) {
+                Ok(q) => q,
+                Err(e) => {
+                    st.tabs.pop();
+                    return Err(e);
+                }
+            };
+            // Known before the host can say anything about it.
+            self.shared.emit(&id, TabEventKind::Opened);
+            (id, queued)
+        };
+        // Taken back, with its call, when the open did not happen, also if
+        // this future is dropped first.
+        self.wait(queued, Some(id.clone())).await?;
+        Ok(id)
+    }
+
+    async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
+        Ok(self.shared.lock().tab(tab)?.info())
+    }
+
+    async fn list_tabs(&self) -> Result<Vec<(TabId, TabInfo)>> {
+        let st = self.shared.lock();
+        Ok(st
+            .tabs
+            .iter()
+            .map(|(id, t)| (id.clone(), t.info()))
+            .collect())
+    }
+
+    async fn close_tab(&self, tab: &TabId) -> Result<()> {
+        // The answer removes the tab under the reply's lock, before another
+        // host could attach and be told to reopen it.
+        self.done(tab, wire::HostOp::CloseTab).await
+    }
+
+    async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
+        let op = wire::HostOp::Navigate {
+            url: url.to_owned(),
+        };
+        self.page_call(tab, op).await.map(|_| ())
+    }
+
+    async fn back(&self, tab: &TabId) -> Result<()> {
+        self.done(tab, wire::HostOp::Back).await
+    }
+
+    async fn forward(&self, tab: &TabId) -> Result<()> {
+        self.done(tab, wire::HostOp::Forward).await
+    }
+
+    async fn reload(&self, tab: &TabId) -> Result<()> {
+        self.page_call(tab, wire::HostOp::Reload).await.map(|_| ())
+    }
+
+    async fn stop(&self, tab: &TabId) -> Result<()> {
+        self.done(tab, wire::HostOp::Stop).await
+    }
+
+    async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
+        let answer = self.page_call(tab, wire::HostOp::Snapshot).await?;
+        match answer.result {
+            wire::HostResult::Snapshot { url, content } => Ok(PageSnapshot {
+                url,
+                text: scope_snapshot(&content, answer.epoch),
+                revision: answer.revision,
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
+        let op = wire::HostOp::Click {
+            r#ref: r.to_owned(),
+        };
+        self.page_call(tab, op).await.map(|_| ())
+    }
+
+    async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
+        let op = wire::HostOp::Type {
+            r#ref: r.to_owned(),
+            text: text.to_owned(),
+        };
+        self.page_call(tab, op).await.map(|_| ())
+    }
+
+    async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
+        let area = match area {
+            Area::Viewport => wire::Area::Viewport,
+            Area::FullPage => wire::Area::FullPage,
+            Area::Element(r) => wire::Area::Element(r.clone()),
+        };
+        let answer = self
+            .page_call(tab, wire::HostOp::Screenshot { area })
+            .await?;
+        match answer.result {
+            wire::HostResult::Screenshot { png_base64 } => {
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(png_base64)
+                    .map_err(|e| EngineError::Engine(format!("host screenshot: {e}")))?;
+                Ok(Screenshot {
+                    png,
+                    revision: answer.revision,
+                })
+            }
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {
+        match self.call(tab, wire::HostOp::Console).await?.result {
+            wire::HostResult::Console {
+                messages,
+                missed_events,
+            } => Ok(Recorded {
+                entries: messages
+                    .into_iter()
+                    .map(|m| ConsoleMessage {
+                        level: match m.level {
+                            wire::Level::Debug => Level::Debug,
+                            wire::Level::Info => Level::Info,
+                            wire::Level::Warning => Level::Warning,
+                            wire::Level::Error => Level::Error,
+                        },
+                        text: m.text,
+                        url: m.url,
+                    })
+                    .collect(),
+                missed_events,
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn network(&self, tab: &TabId) -> Result<Recorded<NetworkRequest>> {
+        match self.call(tab, wire::HostOp::Network).await?.result {
+            wire::HostResult::Network {
+                requests,
+                missed_events,
+            } => Ok(Recorded {
+                entries: requests
+                    .into_iter()
+                    .map(|r| NetworkRequest {
+                        id: r.id,
+                        method: r.method,
+                        url: r.url,
+                        resource_type: r.resource_type,
+                        status: r.status,
+                        mime_type: r.mime_type,
+                        failure: r.failure,
+                    })
+                    .collect(),
+                missed_events,
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn events(&self) -> Result<broadcast::Receiver<TabEvent>> {
+        Ok(self.shared.events.subscribe())
+    }
+
+    async fn pick_start(&self, tab: &TabId) -> Result<()> {
+        self.page_call(tab, wire::HostOp::PickStart)
+            .await
+            .map(|_| ())
+    }
+
+    async fn pick_cancel(&self, tab: &TabId) -> Result<()> {
+        self.done(tab, wire::HostOp::PickCancel).await
+    }
+
+    /// Hosted tabs count here, but only the host can unload them: asleep
+    /// ones are the unloaded ones.
+    async fn usage(&self) -> Result<Usage> {
+        let st = self.shared.lock();
+        let unloaded = st.tabs.iter().filter(|(_, t)| t.asleep).count();
+        Ok(Usage {
+            loaded_tabs: st.tabs.len() - unloaded,
+            unloaded_tabs: unloaded,
+            max_loaded_tabs: None,
+        })
+    }
+}
+
+fn unexpected(result: &wire::HostResult) -> EngineError {
+    EngineError::Engine(format!("the host answered with {result:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn timing(deadline_ms: u64, grace_ms: u64) -> Timing {
+        Timing {
+            deadline: Duration::from_millis(deadline_ms),
+            grace: Duration::from_millis(grace_ms),
+        }
+    }
+
+    fn done() -> wire::HostOutcome {
+        wire::HostOutcome::Result(wire::HostResult::Done)
+    }
+
+    /// A context with host `session` attached and one open tab.
+    async fn with_tab(timing: Timing) -> (Arc<HostedContext>, HostSession, TabId) {
+        let ctx = Arc::new(HostedContext::new(timing));
+        let mut session = ctx.attach(&["open".into()]).unwrap();
+        let opening = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { ctx.open_tab(Some("http://a/")).await }
+        });
+        let call = session.next_call().await.unwrap();
+        session.reply(call.id, 1, done());
+        let tab = opening.await.unwrap().unwrap();
+        (ctx, session, tab)
+    }
+
+    /// Two calls on a sleeping tab wake it once: the second waits for the
+    /// first wake instead of reloading the view again.
+    #[tokio::test]
+    async fn concurrent_calls_on_a_sleeping_tab_wake_it_once() {
+        let (ctx, mut session, tab) = with_tab(Timing::default()).await;
+        session.event(
+            &tab.0,
+            wire::HostEvent::View {
+                state: wire::ViewState::Asleep,
+            },
+        );
+        let snap = |ctx: Arc<HostedContext>, tab: TabId| async move { ctx.snapshot(&tab).await };
+        let a = tokio::spawn(snap(ctx.clone(), tab.clone()));
+        let b = tokio::spawn(snap(ctx.clone(), tab.clone()));
+        let wake = session.next_call().await.unwrap();
+        assert_eq!(wake.call, wire::HostOp::Wake);
+        let url = "http://a/".to_owned();
+        session.reply(
+            wake.id,
+            2,
+            wire::HostOutcome::Result(wire::HostResult::Reloaded { url: url.clone() }),
+        );
+        for _ in 0..2 {
+            let call = session.next_call().await.unwrap();
+            assert_eq!(call.call, wire::HostOp::Snapshot, "woken twice");
+            let content = wire::HostResult::Snapshot {
+                url: url.clone(),
+                content: String::new(),
+            };
+            session.reply(call.id, 2, wire::HostOutcome::Result(content));
+        }
+        a.await.unwrap().unwrap();
+        b.await.unwrap().unwrap();
+    }
+
+    /// An open the host refuses is gone as soon as the refusal arrives: a
+    /// host that attaches before the caller resumes is not told to open it.
+    #[tokio::test]
+    async fn a_refused_open_is_not_reopened_by_the_next_host() {
+        let ctx = Arc::new(HostedContext::new(Timing::default()));
+        let mut first = ctx.attach(&["open".into()]).unwrap();
+        let opening = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { ctx.open_tab(Some("http://a/")).await }
+        });
+        let call = first.next_call().await.unwrap();
+        assert!(call.begin().is_some());
+        let refused = wire::ErrorBody {
+            code: wire::ErrorCode::NavigationFailed,
+            message: "refused".into(),
+        };
+        // Refused and gone before the caller runs again: this test's
+        // runtime is single-threaded, so `opening` is not polled in between.
+        first.reply(call.id, 0, wire::HostOutcome::Error(refused));
+        drop(first);
+        let mut second = ctx.attach(&["open".into()]).unwrap();
+        let orphan = tokio::time::timeout(Duration::from_millis(100), second.next_call()).await;
+        assert!(orphan.is_err(), "the new host was told to open: {orphan:?}");
+        assert!(opening.await.unwrap().is_err());
+        assert!(ctx.list_tabs().await.unwrap().is_empty());
+    }
+
+    /// A reopen the host answers with `outcome_unknown` may have opened the
+    /// view: the tab stays.
+    #[tokio::test]
+    async fn a_reopen_the_host_calls_unknown_keeps_its_tab() {
+        let (ctx, first, _tab) = with_tab(Timing::default()).await;
+        drop(first);
+        let mut second = ctx.attach(&["open".into()]).unwrap();
+        let reopen = second.next_call().await.unwrap();
+        assert!(matches!(reopen.call, wire::HostOp::OpenTab { .. }));
+        let unknown = wire::ErrorBody {
+            code: wire::ErrorCode::OutcomeUnknown,
+            message: "lost".into(),
+        };
+        second.reply(reopen.id, 0, wire::HostOutcome::Error(unknown));
+        assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
+    }
+
+    /// A tab the host closed is gone when the answer arrives: a host that
+    /// attaches before the caller resumes is not told to open it.
+    #[tokio::test]
+    async fn a_closed_tab_is_not_reopened_by_the_next_host() {
+        let (ctx, mut first, tab) = with_tab(Timing::default()).await;
+        let closing = tokio::spawn({
+            let ctx = ctx.clone();
+            let tab = tab.clone();
+            async move { ctx.close_tab(&tab).await }
+        });
+        let call = first.next_call().await.unwrap();
+        assert_eq!(call.call, wire::HostOp::CloseTab);
+        assert!(call.begin().is_some());
+        first.reply(call.id, 0, done());
+        drop(first);
+        let mut second = ctx.attach(&["open".into()]).unwrap();
+        let orphan = tokio::time::timeout(Duration::from_millis(100), second.next_call()).await;
+        assert!(orphan.is_err(), "the new host was told to open: {orphan:?}");
+        closing.await.unwrap().unwrap();
+        assert!(ctx.list_tabs().await.unwrap().is_empty());
+    }
+
+    /// A host that answers an open with `outcome_unknown` may have opened
+    /// the view: the tab stays.
+    #[tokio::test]
+    async fn an_open_the_host_calls_unknown_keeps_its_tab() {
+        let ctx = Arc::new(HostedContext::new(Timing::default()));
+        let mut session = ctx.attach(&["open".into()]).unwrap();
+        let opening = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { ctx.open_tab(Some("http://a/")).await }
+        });
+        let call = session.next_call().await.unwrap();
+        let unknown = wire::ErrorBody {
+            code: wire::ErrorCode::OutcomeUnknown,
+            message: "lost".into(),
+        };
+        session.reply(call.id, 0, wire::HostOutcome::Error(unknown));
+        let err = opening.await.unwrap().unwrap_err();
+        assert!(matches!(err, EngineError::OutcomeUnknown(_)), "{err}");
+        assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
+    }
+
+    /// A change whose caller timed out before the host's connection wrote
+    /// it never left: it says so, and is not delivered late with a fresh
+    /// deadline.
+    #[tokio::test]
+    async fn an_unwritten_call_is_not_delivered_after_its_deadline() {
+        let (ctx, mut session, tab) = with_tab(timing(50, 10_000)).await;
+        let err = ctx.navigate(&tab, "http://b/").await.unwrap_err();
+        assert!(matches!(err, EngineError::HostUnavailable(_)), "{err}");
+        let late = tokio::time::timeout(Duration::from_millis(100), session.next_call()).await;
+        assert!(late.is_err(), "the timed-out call was delivered: {late:?}");
+    }
+
+    /// An answer's revision means what it meant to the host that gave it,
+    /// also when a reattach raises the tab's base before the caller runs.
+    #[tokio::test]
+    async fn a_revision_is_translated_with_the_base_of_the_host_that_answered() {
+        let (ctx, mut session, tab) = with_tab(Timing::default()).await;
+        let snapshot = tokio::spawn({
+            let ctx = ctx.clone();
+            let tab = tab.clone();
+            async move { ctx.snapshot(&tab).await }
+        });
+        let call = session.next_call().await.unwrap();
+        let content = wire::HostResult::Snapshot {
+            url: "http://a/".into(),
+            content: "- button \"B\" [ref=e1]\n".into(),
+        };
+        session.reply(call.id, 3, wire::HostOutcome::Result(content));
+        // Before the caller wakes, the host is replaced.
+        drop(session);
+        let _next = ctx.attach(&["open".into()]).unwrap();
+        let snap = snapshot.await.unwrap().unwrap();
+        assert_eq!(snap.revision, 3, "{snap:?}");
+        assert!(snap.text.contains("[ref=e1]"), "{}", snap.text);
+    }
+
+    /// A host that never answers its reopens is dropped like one that misses
+    /// any other deadline.
+    #[tokio::test]
+    async fn a_host_silent_on_its_reopens_is_dropped() {
+        let (ctx, session, _tab) = with_tab(timing(40, 40)).await;
+        drop(session);
+        let second = ctx.attach(&["open".into()]).unwrap();
+        let gone = second.gone();
+        let dropped = tokio::time::timeout(Duration::from_secs(2), gone.notified()).await;
+        assert!(dropped.is_ok(), "the silent host was never dropped");
+    }
+
+    /// An open whose call never left when its host dropped is resolved with
+    /// the tab removed, before a replacement host can be told to reopen it.
+    #[tokio::test]
+    async fn an_open_that_never_left_is_not_reopened_by_the_next_host() {
+        let ctx = Arc::new(HostedContext::new(Timing::default()));
+        let first = ctx.attach(&["open".into()]).unwrap();
+        let opening = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { ctx.open_tab(Some("http://a/")).await }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
+        drop(first);
+        let mut second = ctx.attach(&["open".into()]).unwrap();
+        let err = opening.await.unwrap().unwrap_err();
+        assert!(matches!(err, EngineError::HostUnavailable(_)), "{err}");
+        assert!(ctx.list_tabs().await.unwrap().is_empty());
+        let orphan = tokio::time::timeout(Duration::from_millis(100), second.next_call()).await;
+        assert!(orphan.is_err(), "the new host was told to open: {orphan:?}");
+    }
+
+    /// An open that was sent and not answered may have run: it stays, and the
+    /// next host opens it.
+    #[tokio::test]
+    async fn an_open_with_an_unknown_outcome_is_reopened_by_the_next_host() {
+        let ctx = Arc::new(HostedContext::new(Timing::default()));
+        let mut first = ctx.attach(&["open".into()]).unwrap();
+        let opening = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { ctx.open_tab(Some("http://a/")).await }
+        });
+        let call = first.next_call().await.unwrap();
+        assert!(call.begin().is_some());
+        drop(first);
+        let err = opening.await.unwrap().unwrap_err();
+        assert!(matches!(err, EngineError::OutcomeUnknown(_)), "{err}");
+        assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
+        let mut second = ctx.attach(&["open".into()]).unwrap();
+        let reopen = second.next_call().await.unwrap();
+        assert_eq!(
+            reopen.call,
+            wire::HostOp::OpenTab {
+                url: Some("http://a/".into())
+            }
+        );
+    }
+
+    /// The deadline the host is given is what is left when the call is
+    /// written; a call the service stopped waiting for is neither written nor
+    /// counted as sent.
+    #[tokio::test]
+    async fn a_call_carries_the_time_left_and_is_not_written_after_it() {
+        let (ctx, mut session, tab) = with_tab(timing(200, 10_000)).await;
+        let navigating = tokio::spawn({
+            let ctx = ctx.clone();
+            let tab = tab.clone();
+            async move { ctx.navigate(&tab, "http://b/").await }
+        });
+        let call = session.next_call().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let left = call.remaining().expect("time left");
+        assert!(left < Duration::from_millis(150), "{left:?}");
+        // The writer is blocked past the deadline: the caller gives up first.
+        let err = navigating.await.unwrap().unwrap_err();
+        assert!(matches!(err, EngineError::HostUnavailable(_)), "{err}");
+        assert!(call.remaining().is_none());
+        assert!(
+            call.begin().is_none(),
+            "a call the caller took back was begun"
+        );
+    }
+
+    /// A reopen still queued for a tab that goes away is taken back with it:
+    /// no host is told to open a tab that no longer exists.
+    #[tokio::test]
+    async fn removing_a_tab_retracts_its_queued_reopen() {
+        let (ctx, session, tab) = with_tab(Timing::default()).await;
+        drop(session);
+        let mut second = ctx.attach(&["open".into()]).unwrap();
+        // The reopen is queued; the tab closes before the host reads it.
+        second.event(&tab.0, wire::HostEvent::Closed);
+        assert!(ctx.list_tabs().await.unwrap().is_empty());
+        let orphan = tokio::time::timeout(Duration::from_millis(100), second.next_call()).await;
+        assert!(orphan.is_err(), "the host was told to open: {orphan:?}");
+    }
+
+    /// An open abandoned by its caller removes its pending call and its tab in
+    /// one step: a host that attaches right after is told of neither.
+    #[tokio::test]
+    async fn an_abandoned_open_leaves_neither_call_nor_tab() {
+        let ctx = Arc::new(HostedContext::new(Timing::default()));
+        let _first = ctx.attach(&["open".into()]).unwrap();
+        let opening = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { ctx.open_tab(Some("http://a/")).await }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
+        opening.abort();
+        let _ = opening.await;
+        assert!(ctx.list_tabs().await.unwrap().is_empty());
+        assert!(ctx.shared.lock().pending.is_empty());
+    }
+
+    /// An open whose caller already took its call back, but whose cleanup has
+    /// not run yet, is unsent when the host goes: its tab is removed then, so
+    /// no replacement can be told to reopen it.
+    #[tokio::test]
+    async fn a_cancelled_open_is_unsent_when_the_host_drops_first() {
+        let ctx = Arc::new(HostedContext::new(Timing::default()));
+        let first = ctx.attach(&["open".into()]).unwrap();
+        let opening = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { ctx.open_tab(Some("http://a/")).await }
+        });
+        tokio::task::yield_now().await;
+        // The caller's guard has cancelled the claim and not yet locked.
+        for p in ctx.shared.lock().pending.values() {
+            p.claim.cancel();
+        }
+        drop(first);
+        assert!(ctx.list_tabs().await.unwrap().is_empty());
+        let mut second = ctx.attach(&["open".into()]).unwrap();
+        let orphan = tokio::time::timeout(Duration::from_millis(100), second.next_call()).await;
+        assert!(orphan.is_err(), "the new host was told to open: {orphan:?}");
+        let _ = opening.await;
+    }
+
+    /// A call that timed out unwritten leaves no payload behind: the queue
+    /// holds ids, and the call itself goes with its caller.
+    #[tokio::test]
+    async fn a_given_up_call_frees_its_payload() {
+        let (ctx, _session, tab) = with_tab(timing(40, 10_000)).await;
+        let paste = "z".repeat(1 << 20);
+        let err = ctx.type_text(&tab, "e1", &paste).await.unwrap_err();
+        assert!(matches!(err, EngineError::HostUnavailable(_)), "{err}");
+        assert!(ctx.shared.lock().pending.is_empty());
+    }
+
+    #[test]
+    fn scoped_refs_name_the_host_that_issued_them() {
+        let snap = "- button \"a [ref=e9]\" [ref=e1]\n  - textbox \"T\" [ref=e2]: \"x [ref=e7]\"\n";
+        assert_eq!(scope_snapshot(snap, 0), snap);
+        assert_eq!(
+            scope_snapshot(snap, 2),
+            "- button \"a [ref=e9]\" [ref=e1~2]\n  - textbox \"T\" [ref=e2~2]: \"x [ref=e7]\"\n"
+        );
+        assert_eq!(scope_ref("e1", 0), "e1");
+        assert_eq!(unscope_ref("e1", 0), Some("e1"));
+        assert_eq!(unscope_ref("e1~2", 2), Some("e1"));
+        assert_eq!(unscope_ref("e1", 2), None);
+        assert_eq!(unscope_ref("e1~1", 2), None);
+        assert_eq!(unscope_ref("e1~2", 0), None);
+    }
+}

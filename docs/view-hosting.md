@@ -7,7 +7,9 @@ It closes the open item "Outside the shared service" in
 [embedded-view-prototype.md](embedded-view-prototype.md): how the service drives
 a tab whose view lives in the person's app.
 
-**Status:** approved by the owner on 2026-11-19 (#661).
+**Status:** approved by the owner on 2026-11-19 (#661). Implemented in
+#676; "As built" at the end
+lists where the code differs from the text above.
 #655 builds on it.
 
 ## Decision
@@ -206,3 +208,55 @@ agent liveness now depends on a GUI app's main thread, so a hung or closed shell
 stalls every agent call on hosted tabs, and hosted tabs get none of the
 shared-browser saving. The timeouts and `host_unavailable` bound the stall; they
 do not remove it.
+
+## As built (#676)
+
+- The picker is the existing `pick_start`/`pick_cancel` pair (#666): they
+  forward as the host calls `pick_start` and `pick_cancel`, and the result is
+  the host's `picked`/`pick_cancelled` event, relayed on the `subscribe`
+  stream. There is no `pick{tab}` op.
+- `HostCall.deadline_unix_ms` is the moment the service stops waiting, in
+  Unix milliseconds. The host is on the service's machine (a Unix socket), so
+  the wall clock is shared and the time a line spends unread in a full socket
+  counts; a host skips a call once the clock passes it (`HostCall::expired`).
+  The call also carries `remaining_ms`, measured at the write, which the SDK
+  counts from receipt on its monotonic clock, so a wall clock that steps back
+  cannot revive a call.
+- Revisions: the host sends its own revision (`HostReply.revision`,
+  `committed.revision_hint`, `picked.revision`). The service reports it plus a
+  per-tab base, which a reattaching host raises to the tab's last revision, so
+  a tab's revision only grows. `HostCall.revision` is sent on `click` and
+  `type` in the host's numbering.
+- `engine-hosted` depends on `protocol` as well as `engine` (the host call and
+  event types are its interface); it does no I/O. The service owns the host
+  connection, and its per-workspace choice is an enum context wrapper.
+- The first version forwards `open_tab`, `close_tab`, `navigate`, `back`,
+  `forward`, `reload`, `stop`, `snapshot`, `click`, `type`, `screenshot`,
+  `console`, `network`, `pick_start`, `pick_cancel` and `wake`. Takeover,
+  `locate`, response bodies and the Chromium traces and recordings answer
+  `unsupported` on a hosted workspace.
+- Refs are scoped to the host that issued them: the first host's are bare, a
+  later host's carry `~n` (`e1~1`). A ref from before a reattach answers
+  `stale_ref` and never reaches the new host, which may number another element
+  the same way.
+- A call counts as sent once the connection begins writing it, not when it is
+  queued. A caller that gives up first takes it back, and a call whose time is
+  out is never written, so `host_unavailable` always means it did not run. A
+  mutation that was begun and not answered is `outcome_unknown`. The service
+  reads and writes a host connection independently, so a big reply and a big
+  call cross without waiting on each other; a slow write only holds up the
+  calls behind it, which expire on their own and are skipped by the host. A
+  host that stops answering, or stays on one write past the deadline and the
+  grace period, is dropped whatever else it sends. A waiting call is held in
+  the host's state, not the queue, so a caller that gives up or a host that goes
+  frees its payload at once. A host's lines
+  may be up to 64 MiB (page captures), framed in one pass; a client's stay at
+  1 MiB.
+- A tab and its host agree on what exists: a tab whose open never left is
+  removed when its host drops, before a replacement can be told to reopen it;
+  one whose open may have run stays and is reopened. A tab the host refuses to
+  reopen, or answers `unknown_tab` for, is closed (`tab_closed`). Whatever takes
+  a tab away also takes back a reopen still queued for it, and an abandoned
+  open drops its call and its tab in one step. A host that
+  has not answered its reopens by the deadline plus the grace period is dropped,
+  whatever else it sends.

@@ -118,6 +118,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "clast-browser-engine-hosted"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "clast-browser-engine",
+ "clast-browser-protocol",
+ "tokio",
+]
+
+[[package]]
 name = "clast-browser-engine-webkit"
 version = "0.1.0"
 dependencies = [
@@ -175,6 +185,7 @@ dependencies = [
  "base64",
  "clast-browser-engine",
  "clast-browser-engine-chromium",
+ "clast-browser-engine-hosted",
  "clast-browser-protocol",
  "clast-browser-sdk",
  "getrandom 0.4.3",

@@ -244,7 +244,7 @@ def check(mcp: Mcp, tab: str, expect: list[str], grace: float = 2.0) -> tuple[bo
 def find_ref(snapshot: str, name: str) -> str:
     for line in snapshot.split("\n"):
         if f'"{name}"' in line:
-            m = re.search(r"\[ref=(e\d+)\]", line)
+            m = re.search(r"\[ref=(e\d+(?:~\d+)?)\]", line)
             if m:
                 return m.group(1)
     raise LookupError(f"no element named {name!r} with a ref")

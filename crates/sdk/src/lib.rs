@@ -1,4 +1,5 @@
-//! Client for the clast browser service (0.x, Chromium-only).
+//! Client for the clast browser service (0.x). An app that shows a workspace's
+//! tabs itself serves them through [`host`].
 //!
 //! ```no_run
 //! # async fn demo(owner_token: &str) -> Result<(), clast_browser_sdk::Error> {
@@ -15,6 +16,7 @@
 use std::path::Path;
 
 mod endpoint;
+pub mod host;
 pub use endpoint::Endpoint;
 
 use base64::Engine as _;
@@ -26,7 +28,7 @@ pub use clast_browser_protocol::{
     Area, Bounds, Condition, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Event,
     EvidenceHandle, EvidenceKind, FailedStep, Level, LoadState, LoadTimings, LongTask, NetworkLog,
     NetworkRequest, Note, NoteAnswer, NoteImage, NoteStatus, Notice, Recording, ResponseBody, Role,
-    Snapshot, Step, Target, TraceSummary, Untrusted, Usage, WorkflowReport,
+    Snapshot, Step, Target, TraceSummary, Untrusted, Usage, WorkflowReport, WorkspaceEngine,
 };
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
@@ -172,7 +174,18 @@ impl Client {
 
     /// Owner only: a new isolated workspace in the shared browser.
     pub async fn create_workspace(&mut self) -> Result<WorkspaceGrant> {
-        match self.request(Op::CreateWorkspace).await? {
+        self.new_workspace(None).await
+    }
+
+    /// Owner only: a new workspace whose tabs live in an app that connects
+    /// as its host ([`host::Host::connect`]) with the grant's token. Calls
+    /// answer [`ErrorCode::HostUnavailable`] until one does.
+    pub async fn create_hosted_workspace(&mut self) -> Result<WorkspaceGrant> {
+        self.new_workspace(Some(WorkspaceEngine::Hosted)).await
+    }
+
+    async fn new_workspace(&mut self, engine: Option<WorkspaceEngine>) -> Result<WorkspaceGrant> {
+        match self.request(Op::CreateWorkspace { engine }).await? {
             Reply::Workspace { workspace, token } => Ok(WorkspaceGrant { workspace, token }),
             other => Err(unexpected(other)),
         }

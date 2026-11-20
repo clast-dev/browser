@@ -1,6 +1,8 @@
 //! #608's dependency direction, checked on the workspace's real graph:
-//! `mcp, cli, bench → sdk → protocol ← service → engine`. Both backends
+//! `mcp, cli, bench → sdk → protocol ← service → engine`. The backends
 //! depend on `engine`, and the standalone WebKit crate has no service caller.
+//! The hosted backend (#676) also speaks the host messages of `protocol`: it
+//! forwards calls to an app, so those types are its interface.
 //! The engine side knows nothing about the socket protocol, the service or
 //! the SDK, and the SDK reaches the browser only through the protocol.
 
@@ -17,11 +19,16 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-engine-chromium", &["clast-browser-engine"]),
     ("clast-browser-engine-webkit", &["clast-browser-engine"]),
     (
+        "clast-browser-engine-hosted",
+        &["clast-browser-engine", "clast-browser-protocol"],
+    ),
+    (
         "clast-browser-service",
         &[
             "clast-browser-protocol",
             "clast-browser-engine",
             "clast-browser-engine-chromium",
+            "clast-browser-engine-hosted",
         ],
     ),
     ("clast-browser-sdk", &["clast-browser-protocol"]),

@@ -16,6 +16,7 @@ publish = false
 clast-browser-protocol = { path = "crates/protocol" }
 clast-browser-engine = { path = "crates/engine" }
 clast-browser-engine-chromium = { path = "crates/engine-chromium" }
+clast-browser-engine-hosted = { path = "crates/engine-hosted" }
 clast-browser-sdk = { path = "crates/sdk" }
 clast-browser-service = { path = "crates/service" }
 base64 = "=0.23.1"

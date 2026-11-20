@@ -8,6 +8,7 @@
 //! another through [`Config::relaunch`] and gives each workspace a new
 //! context there. Tab ids of a workspace's earlier browsers stay retired.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ use clast_browser_engine::{BodyContent, Capability, Context, Engine, EngineError
 use clast_browser_protocol::{
     Area, Bounds, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level,
     NetworkLog, NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role,
-    ServerMessage, Snapshot, TabEntry, Untrusted, Usage,
+    ServerMessage, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine,
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
 use clast_browser_protocol::{Event, EvidenceHandle, EvidenceKind, WorkflowReport};
@@ -30,12 +31,20 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
+mod hosted;
 mod lease;
 mod notes;
 mod workflow;
 
+use clast_browser_engine_hosted::{HostedContext, HostedEngine, Timing};
+use hosted::Ctx;
+
 /// Longest accepted message line from an authenticated client.
 const MAX_LINE: u64 = 1 << 20;
+
+/// Longest line from a host: its replies carry page captures (a full-page
+/// screenshot is base64 in one line), where a client's request is small.
+const MAX_HOST_LINE: u64 = 64 << 20;
 
 /// Before `hello` succeeds a peer is unknown. Its first line is capped at
 /// [`MAX_HELLO`], it must arrive within [`HANDSHAKE_TIMEOUT`], and at most
@@ -118,7 +127,7 @@ pub struct Service<E: Engine> {
     crashed: std::sync::Mutex<HashSet<u64>>,
     activity: Arc<std::sync::Mutex<Activity>>,
     /// SHA-256 of each token → what it grants. Plain tokens are never stored.
-    grants: RwLock<HashMap<[u8; 32], Grant<E::Context>>>,
+    grants: RwLock<HashMap<[u8; 32], Granted<E>>>,
     /// Marks page text in this process's replies; pages cannot predict it.
     nonce: String,
     next_workspace: std::sync::atomic::AtomicU64,
@@ -130,7 +139,12 @@ pub struct Service<E: Engine> {
     files_dir: PathBuf,
     /// Cap on loaded tabs for each new workspace.
     max_loaded_tabs: Option<usize>,
+    /// How long a host gets to answer a call, for each new hosted workspace.
+    host_timing: std::sync::Mutex<Timing>,
 }
+
+/// What a token grants in a service on engine `E`.
+type Granted<E> = Grant<Ctx<<E as Engine>::Context>>;
 
 enum Grant<W> {
     Owner,
@@ -192,6 +206,9 @@ struct WorkspaceEntry<C> {
     events: Arc<Stream>,
     /// Tabs a person took over, and the connection holding each.
     leases: lease::Leases,
+    /// Set for a workspace whose tabs live in a host app (#676): it has no
+    /// context in the browser, and its tabs outlive any one host.
+    hosted: Option<Arc<HostedContext>>,
 }
 
 /// A workspace's event stream: each subscriber holds a receiver.
@@ -307,6 +324,7 @@ impl<E: Engine> Service<E> {
             handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
             files_dir: config.files_dir,
             max_loaded_tabs: config.max_loaded_tabs,
+            host_timing: std::sync::Mutex::new(Timing::default()),
         };
         (Arc::new(service), owner)
     }
@@ -396,7 +414,10 @@ impl<E: Engine> Service<E> {
     /// `event`: that browser ended.
     async fn announce(&self, generation: u64, event: Event) {
         for grant in self.grants.read().await.values() {
-            if let Grant::Workspace(w) = grant {
+            // A hosted workspace has no browser to lose.
+            if let Grant::Workspace(w) = grant
+                && w.hosted.is_none()
+            {
                 w.events.end_feed(generation, event.clone());
             }
         }
@@ -411,9 +432,9 @@ impl<E: Engine> Service<E> {
     /// is its answer instead.
     async fn context(
         &self,
-        ws: &WorkspaceEntry<E::Context>,
+        ws: &WorkspaceEntry<Ctx<E::Context>>,
         browser: &Running<E>,
-    ) -> Result<(Arc<E::Context>, u32, Option<Notice>), ErrorBody> {
+    ) -> Result<(Arc<Ctx<E::Context>>, u32, Option<Notice>), ErrorBody> {
         let mut b = ws.binding.lock().await;
         if let Some((generation, context)) = &b.context
             && *generation == browser.generation
@@ -443,19 +464,19 @@ impl<E: Engine> Service<E> {
         Ok((context, b.epoch, notice))
     }
 
-    async fn new_context(&self, engine: &E) -> Result<E::Context, ErrorBody> {
+    async fn new_context(&self, engine: &E) -> Result<Ctx<E::Context>, ErrorBody> {
         let context = engine.create_context().await.map_err(error)?;
         if self.max_loaded_tabs.is_some() {
             context
                 .set_max_loaded_tabs(self.max_loaded_tabs)
                 .map_err(error)?;
         }
-        Ok(context)
+        Ok(Ctx::Local(context))
     }
 
     /// After a call failed because the browser crashed: the workspace has
     /// heard of it, so its next call runs in a new browser.
-    async fn crash_reported(&self, ws: &WorkspaceEntry<E::Context>, generation: u64) {
+    async fn crash_reported(&self, ws: &WorkspaceEntry<Ctx<E::Context>>, generation: u64) {
         let mut b = ws.binding.lock().await;
         if b.context.as_ref().is_some_and(|(g, _)| *g == generation) {
             b.context = None;
@@ -469,13 +490,23 @@ impl<E: Engine> Service<E> {
     /// `epoch`. `None` when the engine pushes no events.
     fn forward(
         &self,
-        context: &E::Context,
+        context: &Ctx<E::Context>,
         events: &Arc<Stream>,
         (generation, epoch): (u64, u32),
     ) -> Option<Forwarder> {
         if !self.capabilities.contains(&Capability::Events) {
             return None;
         }
+        self.pipe(context, events, (generation, epoch))
+    }
+
+    /// [`Service::forward`] for an engine already known to push events.
+    fn pipe(
+        &self,
+        context: &Ctx<E::Context>,
+        events: &Arc<Stream>,
+        (generation, epoch): (u64, u32),
+    ) -> Option<Forwarder> {
         let mut from = context.events().ok()?;
         events.start_feed(generation);
         let (to, nonce) = (events.clone(), self.nonce.clone());
@@ -577,6 +608,17 @@ impl<E: Engine> Service<E> {
                     }
                 }
             }
+            Some(Ok(ClientMessage::HostHello {
+                protocol,
+                token,
+                capabilities,
+                ..
+            })) => {
+                let peer = (reader, ahead, write);
+                return self
+                    .host_connection(protocol, &token, &capabilities, handshake, peer)
+                    .await;
+            }
             Some(Ok(_)) => {
                 return reject(
                     &mut write,
@@ -606,10 +648,142 @@ impl<E: Engine> Service<E> {
         served
     }
 
+    /// Serves a host connection (#676): the app that hosts a hosted
+    /// workspace's tabs. Calls the workspace's context makes go out as
+    /// [`ServerMessage::HostCall`]; the host's replies and events come back
+    /// in. Ends when the host hangs up or counts as gone; the tabs stay.
+    async fn host_connection(
+        &self,
+        protocol: u32,
+        token: &str,
+        declared: &[String],
+        handshake: OwnedSemaphorePermit,
+        (mut reader, mut ahead, mut write): (
+            BufReader<tokio::net::unix::OwnedReadHalf>,
+            Vec<u8>,
+            tokio::net::unix::OwnedWriteHalf,
+        ),
+    ) -> std::io::Result<()> {
+        if protocol != PROTOCOL_VERSION {
+            let e = format!("protocol {protocol} unsupported, service speaks {PROTOCOL_VERSION}");
+            return reject(&mut write, ErrorCode::BadRequest, e).await;
+        }
+        let grant = self.grants.read().await.get(&digest(token)).cloned();
+        let (workspace, hosted) = match grant {
+            Some(Grant::Workspace(w)) => match &w.hosted {
+                Some(h) => (w.id.clone(), h.clone()),
+                None => {
+                    let e = "this workspace is not hosted";
+                    return reject(&mut write, ErrorCode::Forbidden, e).await;
+                }
+            },
+            Some(Grant::Owner) => {
+                let e = "an owner token cannot host a workspace";
+                return reject(&mut write, ErrorCode::Forbidden, e).await;
+            }
+            None => return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await,
+        };
+        let Ok(mut session) = hosted.attach(declared) else {
+            let e = "this workspace already has a live host";
+            return reject(&mut write, ErrorCode::HostTaken, e).await;
+        };
+        drop(handshake);
+        let role = Role::Workspace { workspace };
+        send(&mut write, &ServerMessage::Welcome { role }).await?;
+        let gone = session.gone();
+        let mut calls = session.take_calls();
+        // Reading and writing are independent: a big reply from the host and a
+        // big call to it cross on the wire, so neither may wait for the other.
+        // Whichever ends first ends the connection; a refusal found while
+        // reading is sent once the writer is out of the way.
+        let refused = tokio::select! {
+            refused = async {
+                // How much of `ahead` is known to hold no newline: reads are
+                // scanned once, however many it takes to make a line.
+                let mut scanned = 0;
+                loop {
+                    while let Some(line) = take_line(&mut ahead, &mut scanned) {
+                        // Checked per line, so where reads happened to split
+                        // the stream decides nothing.
+                        if line.len() as u64 > MAX_HOST_LINE {
+                            let e = format!("message longer than {MAX_HOST_LINE} bytes");
+                            return Ok(Some((ErrorCode::BadRequest, e)));
+                        }
+                        match serde_json::from_slice::<ClientMessage>(&line) {
+                            Ok(ClientMessage::HostReply {
+                                id,
+                                revision,
+                                outcome,
+                            }) => session.reply(id, revision, outcome),
+                            Ok(ClientMessage::HostEvent { tab, event }) => {
+                                session.event(&tab, event);
+                            }
+                            Ok(_) => {
+                                let e = "a host connection takes host replies and events";
+                                return Ok(Some((ErrorCode::BadRequest, e.to_owned())));
+                            }
+                            Err(e) => {
+                                let e = format!("malformed message: {e}");
+                                return Ok(Some((ErrorCode::BadRequest, e)));
+                            }
+                        }
+                    }
+                    if ahead.len() as u64 > MAX_HOST_LINE {
+                        let e = format!("message longer than {MAX_HOST_LINE} bytes");
+                        return Ok(Some((ErrorCode::BadRequest, e)));
+                    }
+                    if reader.read_buf(&mut ahead).await? == 0 {
+                        return Ok::<_, std::io::Error>(None);
+                    }
+                }
+            } => refused?,
+            written = async {
+                loop {
+                    let call = tokio::select! {
+                        () = gone.notified() => return Ok(()),
+                        call = calls.next_call() => call,
+                    };
+                    let Some(call) = call else { return Ok(()) };
+                    // A call whose time is out is not written, and one the
+                    // caller took back is not. The deadline goes out as the
+                    // moment the service stops waiting, so time the line
+                    // spends in a full socket counts against it.
+                    let Some(left) = call.remaining() else { continue };
+                    // Held until the line is written (or the write is dropped).
+                    let Some(_writing) = call.begin() else {
+                        continue;
+                    };
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as u64);
+                    let message = ServerMessage::HostCall {
+                        id: call.id,
+                        tab: call.tab,
+                        revision: call.revision,
+                        deadline_unix_ms: now + left.as_millis() as u64,
+                        remaining_ms: left.as_millis() as u64,
+                        call: call.call,
+                    };
+                    // A host that stops reading only holds up the calls behind
+                    // this one, which expire on their own; one that stops
+                    // answering is dropped at the end of its grace.
+                    tokio::select! {
+                        sent = send(&mut write, &message) => sent?,
+                        () = gone.notified() => return Ok(()),
+                    }
+                }
+            } => return written,
+        };
+        match refused {
+            Some((code, message)) => reject(&mut write, code, message).await,
+            None => Ok(()),
+        }
+    }
+
     /// Answers an authenticated connection's requests until it hangs up.
     async fn requests(
         &self,
-        grant: &Grant<E::Context>,
+        grant: &Grant<Ctx<E::Context>>,
         conn: u64,
         mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
         mut ahead: Vec<u8>,
@@ -618,14 +792,18 @@ impl<E: Engine> Service<E> {
         while let Some(msg) = read_message(&mut reader, &mut ahead, MAX_LINE).await? {
             let (id, op) = match msg {
                 Ok(ClientMessage::Request { id, op }) => (id, op),
-                Ok(ClientMessage::Hello { .. }) => {
+                Ok(ClientMessage::Hello { .. } | ClientMessage::HostHello { .. }) => {
                     return reject(&mut write, ErrorCode::BadRequest, "already authenticated")
                         .await;
+                }
+                Ok(ClientMessage::HostReply { .. } | ClientMessage::HostEvent { .. }) => {
+                    let e = "host replies and events belong on a host connection";
+                    return reject(&mut write, ErrorCode::BadRequest, e).await;
                 }
                 Err(e) => return reject(&mut write, ErrorCode::BadRequest, e).await,
             };
             if let (Op::Subscribe, Grant::Workspace(w)) = (&op, grant)
-                && self.capabilities.contains(&Capability::Events)
+                && self.caps(w).contains(&Capability::Events)
             {
                 // Subscribed before the reply, so no event after it is lost.
                 let events = w.events.sender.subscribe();
@@ -673,32 +851,41 @@ impl<E: Engine> Service<E> {
 
     async fn run(
         &self,
-        grant: &Grant<E::Context>,
+        grant: &Grant<Ctx<E::Context>>,
         conn: u64,
         op: Op,
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
         let (ws, mut op) = match (grant, op) {
-            (Grant::Owner, Op::CreateWorkspace) => return (self.create_workspace().await, None),
+            (Grant::Owner, Op::CreateWorkspace { engine }) => {
+                return (self.create_workspace(engine).await, None);
+            }
             (Grant::Owner, _) => return (Err(forbidden("an owner token cannot use pages")), None),
-            (Grant::Workspace(_), Op::CreateWorkspace) => {
+            (Grant::Workspace(_), Op::CreateWorkspace { .. }) => {
                 let denied = forbidden("a workspace token cannot create workspaces");
                 return (Err(denied), None);
             }
             (Grant::Workspace(w), op) => (w, op),
         };
+        let caps = self.caps(ws);
         if let Some(needed) = capability(&op)
-            && !self.capabilities.contains(&needed)
+            && !caps.contains(&needed)
         {
             return (Err(error(EngineError::Unsupported(needed))), None);
         }
         let _active = Active::enter(&self.activity);
-        let browser = match self.browser().await {
-            Ok(b) => b,
-            Err(e) => return (Err(e), None),
-        };
-        let (context, epoch, restarted) = match self.context(ws, &browser).await {
-            Ok(c) => c,
-            Err(e) => return (Err(e), None),
+        // A hosted workspace lives outside the browser: no browser starts
+        // for it, and tab ids never change epoch.
+        let (context, epoch, restarted, generation) = if let Some(h) = &ws.hosted {
+            (Arc::new(Ctx::Hosted(h.clone())), 0, None, None)
+        } else {
+            let browser = match self.browser().await {
+                Ok(b) => b,
+                Err(e) => return (Err(e), None),
+            };
+            match self.context(ws, &browser).await {
+                Ok((c, epoch, restarted)) => (c, epoch, restarted, Some(browser.generation)),
+                Err(e) => return (Err(e), None),
+            }
         };
         let mutates = lease::mutates(&op);
         if let Some(tab) = tab_of(&mut op) {
@@ -742,9 +929,11 @@ impl<E: Engine> Service<E> {
             Ok(Reply::Workflow(report)) => report.failed.as_ref().map(|f| &f.error),
             Ok(_) => None,
         };
-        if crashed.is_some_and(|e| e.code == ErrorCode::BrowserCrashed) {
-            self.crash_reported(ws, browser.generation).await;
-            self.mark_crashed(browser.generation).await;
+        if let Some(generation) = generation
+            && crashed.is_some_and(|e| e.code == ErrorCode::BrowserCrashed)
+        {
+            self.crash_reported(ws, generation).await;
+            self.mark_crashed(generation).await;
         }
         let result = result.map(|reply| client_tabs(reply, epoch));
         let reloaded = page
@@ -755,15 +944,15 @@ impl<E: Engine> Service<E> {
 
     async fn execute(
         &self,
-        entry: &WorkspaceEntry<E::Context>,
-        ws: &Arc<E::Context>,
+        entry: &WorkspaceEntry<Ctx<E::Context>>,
+        ws: &Arc<Ctx<E::Context>>,
         epoch: u32,
         conn: u64,
         op: Op,
     ) -> Result<Reply, ErrorBody> {
         let workspace = entry.id.as_str();
         match op {
-            Op::CreateWorkspace => unreachable!("handled above"),
+            Op::CreateWorkspace { .. } => unreachable!("handled above"),
             Op::OpenTab { url } => {
                 let tab = ws.open_tab(url.as_deref()).await.map_err(error)?;
                 Ok(Reply::Tab { tab: tab.0 })
@@ -976,7 +1165,7 @@ impl<E: Engine> Service<E> {
                 let held = || entry.leases.check_since(conn, &client, mark);
                 let tab = TabId(tab);
                 let (passed, failed) =
-                    workflow::run(ws.as_ref(), self.capabilities, &tab, &held, steps).await;
+                    workflow::run(ws.as_ref(), &self.caps(entry), &tab, &held, steps).await;
                 let info = ws.tab_info(&tab).await.ok();
                 let evidence = self.capture(entry, ws, epoch, &tab).await;
                 Ok(Reply::Workflow(WorkflowReport {
@@ -1031,6 +1220,11 @@ impl<E: Engine> Service<E> {
                 text,
                 screenshot,
             } => {
+                // The text is checked first, as `note_create` does.
+                check_text(&text)?;
+                if screenshot && !self.caps(entry).contains(&Capability::Screenshot) {
+                    return Err(error(EngineError::Unsupported(Capability::Screenshot)));
+                }
                 let pin = (tab.clone(), r#ref);
                 let (note, element, pinned) = self
                     .note_create(ws.as_ref(), epoch, pin, revision, text, screenshot)
@@ -1078,7 +1272,7 @@ impl<E: Engine> Service<E> {
     }
 
     /// Hands back every tab the closed connection `conn` held.
-    async fn release_leases(&self, entry: &Arc<WorkspaceEntry<E::Context>>, conn: u64) {
+    async fn release_leases(&self, entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>, conn: u64) {
         let tabs = entry.leases.held_by(conn);
         if tabs.is_empty() {
             return;
@@ -1110,7 +1304,7 @@ impl<E: Engine> Service<E> {
     /// against the tab's current revision.
     async fn note_create(
         &self,
-        ws: &E::Context,
+        ws: &Ctx<E::Context>,
         epoch: u32,
         (tab, r): (String, String),
         revision: u64,
@@ -1118,9 +1312,6 @@ impl<E: Engine> Service<E> {
         screenshot: bool,
     ) -> Result<(Note, notes::Element, Option<notes::Png>), ErrorBody> {
         check_text(&text)?;
-        if screenshot && !self.capabilities.contains(&Capability::Screenshot) {
-            return Err(error(EngineError::Unsupported(Capability::Screenshot)));
-        }
         let id = TabId(tab.clone());
         let snap = ws.snapshot(&id).await.map_err(error)?;
         if snap.revision != revision {
@@ -1159,15 +1350,16 @@ impl<E: Engine> Service<E> {
     /// evidence, as far as the engine can take them.
     async fn capture(
         &self,
-        entry: &WorkspaceEntry<E::Context>,
-        ws: &E::Context,
+        entry: &WorkspaceEntry<Ctx<E::Context>>,
+        ws: &Ctx<E::Context>,
         epoch: u32,
         tab: &TabId,
     ) -> Vec<EvidenceHandle> {
         let mut captured = Vec::new();
+        let caps = self.caps(entry);
         // A hung page must not hold the reply for two more call deadlines.
         let deadline = tokio::time::Instant::now() + CAPTURE_TIME;
-        if self.capabilities.contains(&Capability::Snapshot)
+        if caps.contains(&Capability::Snapshot)
             && let Ok(Ok(snap)) = tokio::time::timeout_at(deadline, ws.snapshot(tab)).await
         {
             let reply = Reply::Snapshot(Snapshot {
@@ -1177,7 +1369,7 @@ impl<E: Engine> Service<E> {
             });
             captured.push((EvidenceKind::Snapshot, reply));
         }
-        if self.capabilities.contains(&Capability::Screenshot)
+        if caps.contains(&Capability::Screenshot)
             && let Ok(Ok(shot)) = tokio::time::timeout_at(
                 deadline,
                 ws.screenshot(tab, &clast_browser_engine::Area::Viewport),
@@ -1281,12 +1473,58 @@ impl<E: Engine> Service<E> {
         }
     }
 
-    async fn create_workspace(&self) -> Result<Reply, ErrorBody> {
+    /// The capabilities a workspace's engine has: the service's own, or the
+    /// live host's. A hosted workspace without a host reports every one a
+    /// host can have, so its calls answer `host_unavailable` rather than
+    /// `unsupported`.
+    fn caps(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) -> Cow<'static, [Capability]> {
+        match &ws.hosted {
+            None => Cow::Borrowed(self.capabilities),
+            Some(h) => h.capabilities().map_or(
+                Cow::Borrowed(clast_browser_engine_hosted::CAPABILITIES),
+                Cow::Owned,
+            ),
+        }
+    }
+
+    /// How long a host gets to answer a call, and how long one that missed
+    /// a deadline may stay silent, for hosted workspaces created from now
+    /// on.
+    pub fn set_host_timing(&self, deadline: Duration, grace: Duration) {
+        *lock(&self.host_timing) = Timing { deadline, grace };
+    }
+
+    async fn create_workspace(&self, engine: Option<WorkspaceEngine>) -> Result<Reply, ErrorBody> {
         let _active = Active::enter(&self.activity);
-        let browser = self.browser().await?;
-        let context = self.new_context(&browser.engine).await?;
         let events = Stream::new();
-        let forwarder = self.forward(&context, &events, (browser.generation, 0));
+        let (binding, hosted) = match engine {
+            None => {
+                let browser = self.browser().await?;
+                let context = self.new_context(&browser.engine).await?;
+                let forwarder = self.forward(&context, &events, (browser.generation, 0));
+                let binding = Binding {
+                    context: Some((browser.generation, Arc::new(context))),
+                    epoch: 0,
+                    restart_owed: false,
+                    forwarder,
+                };
+                (binding, None)
+            }
+            Some(WorkspaceEngine::Hosted) => {
+                let timing = *lock(&self.host_timing);
+                let context = HostedEngine(timing).create_context().await.map_err(error)?;
+                let context = Arc::new(context);
+                // Generation 0 is no browser's: only this context feeds it.
+                let forwarder = self.pipe(&Ctx::Hosted(context.clone()), &events, (0, 0));
+                let binding = Binding {
+                    context: None,
+                    epoch: 0,
+                    restart_owed: false,
+                    forwarder,
+                };
+                (binding, Some(context))
+            }
+        };
         let n = self
             .next_workspace
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1296,16 +1534,12 @@ impl<E: Engine> Service<E> {
             digest(&token),
             Grant::Workspace(Arc::new(WorkspaceEntry {
                 id: id.clone(),
-                binding: tokio::sync::Mutex::new(Binding {
-                    context: Some((browser.generation, Arc::new(context))),
-                    epoch: 0,
-                    restart_owed: false,
-                    forwarder,
-                }),
+                binding: tokio::sync::Mutex::new(binding),
                 evidence: std::sync::Mutex::default(),
                 notes: std::sync::Mutex::default(),
                 events,
                 leases: lease::Leases::default(),
+                hosted,
             })),
         );
         Ok(Reply::Workspace {
@@ -1343,6 +1577,19 @@ async fn read_message(
     Ok(Some(
         serde_json::from_slice(&line).map_err(|e| format!("malformed message: {e}")),
     ))
+}
+
+/// The first line of `buf`, taken out of it, if it holds a whole one.
+/// `scanned` is how much of `buf` is known to hold no newline; it is kept
+/// between calls so a long line is scanned once, not after every read.
+fn take_line(buf: &mut Vec<u8>, scanned: &mut usize) -> Option<Vec<u8>> {
+    let Some(at) = buf[*scanned..].iter().position(|&b| b == b'\n') else {
+        *scanned = buf.len();
+        return None;
+    };
+    let rest = buf.split_off(*scanned + at + 1);
+    *scanned = 0;
+    Some(std::mem::replace(buf, rest))
 }
 
 async fn send(
@@ -1415,6 +1662,9 @@ fn error(e: EngineError) -> ErrorBody {
         EngineError::Unsupported(_) => ErrorCode::Unsupported,
         EngineError::Busy(_) => ErrorCode::Busy,
         EngineError::Crashed(_) => ErrorCode::BrowserCrashed,
+        EngineError::HostUnavailable(_) => ErrorCode::HostUnavailable,
+        EngineError::OutcomeUnknown(_) => ErrorCode::OutcomeUnknown,
+        EngineError::StaleRevision(_) => ErrorCode::StaleRevision,
         EngineError::Engine(_) => ErrorCode::Engine,
     };
     ErrorBody {
@@ -1664,7 +1914,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Takeover { tab }
         | Op::HandBack { tab }
         | Op::NoteCreate { tab, .. } => Some(tab),
-        Op::CreateWorkspace
+        Op::CreateWorkspace { .. }
         | Op::OpenTab { .. }
         | Op::ListTabs
         | Op::Usage
@@ -1706,7 +1956,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteResolve { .. }
         | Op::NoteReopen { .. }
         | Op::NoteImage { .. } => None,
-        Op::CreateWorkspace
+        Op::CreateWorkspace { .. }
         | Op::OpenTab { .. }
         | Op::TabInfo { .. }
         | Op::ListTabs
@@ -1730,7 +1980,7 @@ fn needs_page(op: &Op) -> Option<&str> {
 /// check their own.
 fn capability(op: &Op) -> Option<Capability> {
     Some(match op {
-        Op::CreateWorkspace
+        Op::CreateWorkspace { .. }
         | Op::Workflow { .. }
         | Op::Evidence { .. }
         | Op::NoteSend
@@ -1875,7 +2125,7 @@ fn digest(token: &str) -> [u8; 32] {
 mod tests {
     use super::{
         Activity, Arc, Duration, ErrorBody, Event, Instant, Kind, MAX_EVENT_URL, Notice, Stream,
-        client_tab, engine_tab, finish, lock, origin, prune, streamed_notice,
+        client_tab, engine_tab, finish, lock, origin, prune, streamed_notice, take_line,
     };
 
     #[test]
@@ -1977,6 +2227,27 @@ mod tests {
             assert!(Instant::now() < deadline, "the stop never ended");
             tokio::task::yield_now().await;
         }
+    }
+
+    /// A host's multi-MiB reply arrives in small reads; framing it takes one
+    /// scan of the bytes, not one per read.
+    #[test]
+    fn a_long_line_in_small_reads_is_framed_in_one_pass() {
+        let mut line = vec![b'x'; 8 << 20];
+        line.push(b'\n');
+        line.extend_from_slice(b"next\n");
+        let (mut buf, mut scanned, mut lines) = (Vec::new(), 0, Vec::new());
+        let started = Instant::now();
+        for chunk in line.chunks(8 << 10) {
+            buf.extend_from_slice(chunk);
+            while let Some(l) = take_line(&mut buf, &mut scanned) {
+                lines.push(l.len());
+            }
+        }
+        assert_eq!(lines, [(8 << 20) + 1, 5]);
+        assert!(buf.is_empty());
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(500), "framing took {took:?}");
     }
 
     #[test]

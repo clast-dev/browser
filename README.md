@@ -15,6 +15,7 @@ move to its own repository later.
 | `crates/engine`          | The portable engine trait over browser contexts, capability declarations, a fake engine (`fake`).  |
 | `crates/engine-chromium` | Pinned `chrome-headless-shell`: download and SHA-256 check, CDP over a pipe, snapshots and refs.   |
 | `crates/engine-webkit`   | Standalone macOS engine backed by `WKWebView`.                                                     |
+| `crates/engine-hosted`   | Backend that forwards a workspace's calls to the app hosting its page views (host role, below).    |
 | `crates/service`         | `clast-browserd`: the socket, token grants, one workspace (engine context) per token.              |
 | `crates/sdk`             | The only client of the protocol. The MCP adapter and the CLI build on it.                          |
 | `crates/mcp`             | `clast-browser-mcp`: MCP server on stdio. Each tool is one SDK call.                               |
@@ -353,6 +354,31 @@ workflow evidence, because their tabs do. A workspace keeps at most 256
 notes and 64 MiB of note PNGs (`note_limit`); a note's text is at most 4 KiB.
 A step its status does not allow, such as answering a draft, is `note_state`.
 
+## Hosted workspaces
+
+An owner can create a workspace with `create_workspace{engine: "hosted"}` (SDK:
+`Client::create_hosted_workspace`). Its tabs live in an app that shows the page
+views, not in the service's browser; the service stays the one authority for
+tab ids, titles, URLs and page revisions. The app connects with the
+workspace token as its host (`sdk::host::Host::connect`, a second connection
+on the same socket, `host_hello`), receives each engine call as a `host_call`
+(`open_tab`, `navigate`, `click`, `snapshot`, `pick_start`, ...), answers with
+`host_reply` and reports the view with `host_event` (`committed`, `title`,
+`view`, `picked`, ...). Agents and the app's own client use the same token on
+ordinary connections. One host per workspace: a second gets `host_taken`.
+`docs/view-hosting.md` has the design.
+
+- No host, or a call that never reached it: `host_unavailable` (retry later).
+- A change (navigate, back, forward, reload, click, type, open or close a
+  tab) that was sent and got no answer, because the host dropped or missed the
+  call's deadline: `outcome_unknown`. It may have run; it is never retried.
+  A read that gets no answer is `host_unavailable`. A host that stays silent
+  past the grace period after a missed deadline is dropped.
+- The page changed since the revision a click or type expected: `stale_revision`.
+- Tabs keep their id, URL, title and revision while no host is connected. A
+  host that attaches again gets one `open_tab` per tab; the next call on a
+  tab reports `reloaded` and its revision is new. Nothing is replayed.
+
 ## Test
 
 ```sh
@@ -363,8 +389,9 @@ cargo test --locked
 ```
 
 `crates/service/tests/fake_engine.rs` runs the SDK, socket and service against
-the in-memory fake engine. `crates/service/tests/acceptance.rs` starts the real
+the in-memory fake engine; `crates/service/tests/hosted.rs` does the same for
+hosted workspaces, with the fake engine behind an `sdk::host` connection. `crates/service/tests/acceptance.rs` starts the real
 service with real Chromium against the pages in `fixtures/`, served from the
 test. `crates/engine/tests/dependency_direction.rs` keeps the crate graph to
-`sdk → protocol ← service → engine ← engine-chromium`. The `browser` CI workflow
+`sdk → protocol ← service → engine ← engine-chromium` (and `engine-hosted`). The `browser` CI workflow
 runs these checks when `browser/` changes.

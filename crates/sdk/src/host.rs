@@ -1,0 +1,269 @@
+//! The host role (`docs/view-hosting.md`): how an app that shows a tab's page
+//! view serves a hosted workspace. The service forwards each engine call on
+//! the workspace's tabs as a [`HostCall`]; the app runs it on its view,
+//! answers with [`HostSender::reply`] and reports what the view does with
+//! [`HostSender::event`].
+//!
+//! ```no_run
+//! # async fn demo(socket: &str, token: &str) -> Result<(), clast_browser_sdk::Error> {
+//! use clast_browser_sdk::host::{Host, HostResult};
+//! let (mut calls, sender) = Host::connect(socket, token, "webkit", &["open", "navigate"]).await?;
+//! while let Some(call) = calls.next_call().await? {
+//!     // Run `call.call` on the view for `call.tab`, then answer it.
+//!     sender.reply(call.id, 1, Ok(HostResult::Done)).await?;
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! The workspace is made hosted by an owner connection
+//! ([`Client::create_hosted_workspace`](crate::Client::create_hosted_workspace));
+//! agents and the app's own client reach its tabs with the same token on
+//! ordinary connections. One host at a time: a second gets
+//! [`ErrorCode::HostTaken`](crate::ErrorCode::HostTaken).
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use clast_browser_protocol::{ClientMessage, HostOutcome, PROTOCOL_VERSION, ServerMessage};
+pub use clast_browser_protocol::{HostConsoleMessage, HostEvent, HostOp, HostResult, ViewState};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::Mutex;
+
+use crate::{Error, ErrorBody, Result};
+
+/// One engine call for the host to run on `tab`'s view. The host handles a
+/// tab's calls in the order they arrive.
+#[derive(Debug, Clone)]
+pub struct HostCall {
+    pub id: u64,
+    pub tab: String,
+    /// The page revision the caller expects, in the host's own numbering:
+    /// answer [`ErrorCode::StaleRevision`](crate::ErrorCode::StaleRevision)
+    /// instead of acting on a newer page.
+    pub revision: Option<u64>,
+    /// When the service stops waiting for the answer, in milliseconds since
+    /// the Unix epoch on this machine's clock.
+    pub deadline_unix_ms: u64,
+    /// The same wait, as a duration from the service's write, and when this
+    /// side received the call: the monotonic bound, which a wall clock that
+    /// steps back cannot defeat.
+    pub remaining_ms: u64,
+    pub received: Instant,
+    pub call: HostOp,
+}
+
+impl HostCall {
+    /// The service has stopped waiting; running the call now is pointless.
+    /// Time the call spent unread in the socket counts, by the shared wall
+    /// clock; the time since receipt counts on the monotonic clock too.
+    pub fn expired(&self) -> bool {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        now >= self.deadline_unix_ms
+            || self.received.elapsed() >= Duration::from_millis(self.remaining_ms)
+    }
+}
+
+pub struct Host;
+
+impl Host {
+    /// Connects as the host of the hosted workspace `token` reaches.
+    /// `engine` names what drives the views; `capabilities` are the engine
+    /// abilities the host implements (`open`, `navigate`, `history`,
+    /// `snapshot`, `input`, `screenshot`, `console`, `network`, `pick`).
+    /// The service sends one `open_tab` per tab it already knows first, when
+    /// a host takes over a workspace that has had one before.
+    pub async fn connect(
+        socket: impl AsRef<Path>,
+        token: &str,
+        engine: &str,
+        capabilities: &[&str],
+    ) -> Result<(HostCalls, HostSender)> {
+        let (read, writer) = UnixStream::connect(socket).await?.into_split();
+        let mut reader = BufReader::new(read);
+        let hello = ClientMessage::HostHello {
+            protocol: PROTOCOL_VERSION,
+            token: token.to_owned(),
+            engine: engine.to_owned(),
+            capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+        };
+        let sender = HostSender(Arc::new(Mutex::new(writer)));
+        sender.send(&hello).await?;
+        let mut line = String::new();
+        if reader.read_line(&mut line).await? == 0 {
+            return Err(Error::Protocol("service closed the connection".into()));
+        }
+        match serde_json::from_str(&line) {
+            Ok(ServerMessage::Welcome { .. }) => {}
+            Ok(ServerMessage::Rejected { error }) => return Err(Error::Rejected(error)),
+            Ok(other) => return Err(Error::Protocol(format!("expected welcome, got {other:?}"))),
+            Err(e) => return Err(Error::Protocol(format!("{e}: {line}"))),
+        }
+        let calls = HostCalls {
+            reader,
+            partial: Vec::new(),
+        };
+        Ok((calls, sender))
+    }
+}
+
+/// The calls the service forwards to this host.
+pub struct HostCalls {
+    reader: BufReader<OwnedReadHalf>,
+    /// The part of the next line read so far, kept so a cancelled
+    /// [`HostCalls::next_call`] loses nothing.
+    partial: Vec<u8>,
+}
+
+impl HostCalls {
+    /// The next call; `None` once the service closed the connection (the
+    /// host was dropped as unresponsive, or the service ended). Cancellation
+    /// safe.
+    pub async fn next_call(&mut self) -> Result<Option<HostCall>> {
+        if self.reader.read_until(b'\n', &mut self.partial).await? == 0 && self.partial.is_empty() {
+            return Ok(None);
+        }
+        let line = std::mem::take(&mut self.partial);
+        let message = serde_json::from_slice(&line).map_err(|e| {
+            let line = String::from_utf8_lossy(&line);
+            Error::Protocol(format!("{e}: {line}"))
+        })?;
+        match message {
+            ServerMessage::HostCall {
+                id,
+                tab,
+                revision,
+                deadline_unix_ms,
+                remaining_ms,
+                call,
+            } => Ok(Some(HostCall {
+                id,
+                tab,
+                revision,
+                deadline_unix_ms,
+                remaining_ms,
+                received: Instant::now(),
+                call,
+            })),
+            ServerMessage::Rejected { error } => Err(Error::Rejected(error)),
+            other => Err(Error::Protocol(format!(
+                "expected a host call, got {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Answers and events to the service; clone it for each task that has some.
+#[derive(Clone)]
+pub struct HostSender(Arc<Mutex<OwnedWriteHalf>>);
+
+impl HostSender {
+    /// Answers call `id`. `revision` is the host's revision of the tab's
+    /// page after the call; a failure is an [`ErrorBody`] whose code the
+    /// agent sees (`stale_ref`, `navigation_failed`, ...).
+    pub async fn reply(
+        &self,
+        id: u64,
+        revision: u64,
+        result: std::result::Result<HostResult, ErrorBody>,
+    ) -> Result<()> {
+        let outcome = match result {
+            Ok(r) => HostOutcome::Result(r),
+            Err(e) => HostOutcome::Error(e),
+        };
+        self.send(&ClientMessage::HostReply {
+            id,
+            revision,
+            outcome,
+        })
+        .await
+    }
+
+    /// Reports what happened in `tab`'s view: a new document, a title, the
+    /// view sleeping, the person closing the tab, a pick's result.
+    pub async fn event(&self, tab: &str, event: HostEvent) -> Result<()> {
+        self.send(&ClientMessage::HostEvent {
+            tab: tab.to_owned(),
+            event,
+        })
+        .await
+    }
+
+    async fn send(&self, msg: &ClientMessage) -> Result<()> {
+        let mut line = serde_json::to_vec(msg).map_err(|e| Error::Protocol(e.to_string()))?;
+        line.push(b'\n');
+        // Written by a task of its own: a caller that gives up mid-write
+        // cannot leave half a line for the next message to run into.
+        let writer = self.0.clone();
+        tokio::spawn(async move { writer.lock().await.write_all(&line).await })
+            .await
+            .map_err(|e| Error::Protocol(e.to_string()))??;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(deadline_unix_ms: u64, remaining_ms: u64, received: Instant) -> HostCall {
+        HostCall {
+            id: 1,
+            tab: "t1".into(),
+            revision: None,
+            deadline_unix_ms,
+            remaining_ms,
+            received,
+            call: HostOp::Snapshot,
+        }
+    }
+
+    /// A wall clock stepped back leaves the absolute deadline in the future;
+    /// the time since receipt still expires the call.
+    #[test]
+    fn a_call_expires_by_either_clock() {
+        let now = Instant::now();
+        let far = u64::MAX;
+        assert!(!call(far, 60_000, now).expired());
+        let long_ago = now - Duration::from_secs(5);
+        assert!(call(far, 1_000, long_ago).expired(), "monotonic bound");
+        assert!(call(0, 60_000, now).expired(), "wall-clock deadline");
+    }
+
+    /// A send given up mid-write still finishes its line, so the next
+    /// message starts on a line of its own.
+    #[tokio::test]
+    async fn a_cancelled_send_leaves_whole_lines() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (_read, write) = ours.into_split();
+        let sender = HostSender(Arc::new(Mutex::new(write)));
+        let big = "x".repeat(4 << 20);
+        let event = HostEvent::Title {
+            url: "http://a/".into(),
+            title: big,
+        };
+        // Nobody reads yet, so the write blocks and the caller gives up.
+        let gave_up =
+            tokio::time::timeout(Duration::from_millis(50), sender.event("t1", event)).await;
+        assert!(gave_up.is_err(), "the 4 MiB write did not block");
+        let reading = tokio::spawn(async move {
+            let mut lines = BufReader::new(theirs).lines();
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                got.push(lines.next_line().await.unwrap().unwrap());
+            }
+            got
+        });
+        sender.event("t1", HostEvent::Closed).await.unwrap();
+        let lines = tokio::time::timeout(Duration::from_secs(10), reading)
+            .await
+            .expect("two whole lines");
+        for line in lines.unwrap() {
+            serde_json::from_str::<ClientMessage>(&line).expect("a whole message");
+        }
+    }
+}

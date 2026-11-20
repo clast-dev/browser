@@ -343,6 +343,16 @@ pub enum EngineError {
     /// the context is gone.
     #[error("the browser crashed: {0}")]
     Crashed(String),
+    /// A hosted context has no live host, or the call never reached it.
+    /// The call did not run.
+    #[error("host unavailable: {0}")]
+    HostUnavailable(String),
+    /// A change was sent to the host and no answer came. It may have run.
+    #[error("outcome unknown: {0}")]
+    OutcomeUnknown(String),
+    /// The page is at another revision than the caller named; nothing ran.
+    #[error("stale revision: {0}")]
+    StaleRevision(String),
     #[error("engine: {0}")]
     Engine(String),
 }

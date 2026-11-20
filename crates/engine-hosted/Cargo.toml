@@ -1,0 +1,17 @@
+[package]
+name = "clast-browser-engine-hosted"
+description = "The engine backend that forwards a workspace's calls to the app hosting its page views."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clast-browser-engine.workspace = true
+clast-browser-protocol.workspace = true
+base64.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

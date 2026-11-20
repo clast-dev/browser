@@ -1,0 +1,83 @@
+//! Per-workspace engine selection (#676): a workspace's context is either
+//! the service's own engine's or a hosted one, whose tabs live in an app
+//! that connects as the workspace's host. [`Ctx`] is that choice as a
+//! [`Context`], so everything else in the service runs unchanged on either.
+
+use std::future::Future;
+use std::path::Path;
+use std::time::Duration;
+
+use clast_browser_engine::{
+    Area, ConsoleMessage, Context, NetworkRequest, PageSnapshot, Recorded, Recording, ResponseBody,
+    Result, Screenshot, TabEvent, TabId, TabInfo, TraceSummary, Usage,
+};
+use clast_browser_engine_hosted::HostedContext;
+use std::sync::Arc;
+use tokio::sync::broadcast;
+
+pub(crate) enum Ctx<C> {
+    Local(C),
+    Hosted(Arc<HostedContext>),
+}
+
+/// Forwards each listed async method to whichever context `self` holds.
+macro_rules! forward {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        $(
+            fn $name(&self, $($arg: $ty),*) -> impl Future<Output = Result<$ret>> + Send {
+                async move {
+                    match self {
+                        Ctx::Local(c) => c.$name($($arg),*).await,
+                        Ctx::Hosted(c) => c.$name($($arg),*).await,
+                    }
+                }
+            }
+        )*
+    };
+}
+
+impl<C: Context> Context for Ctx<C> {
+    forward! {
+        open_tab(url: Option<&str>) -> TabId;
+        tab_info(tab: &TabId) -> TabInfo;
+        list_tabs() -> Vec<(TabId, TabInfo)>;
+        close_tab(tab: &TabId) -> ();
+        navigate(tab: &TabId, url: &str) -> ();
+        back(tab: &TabId) -> ();
+        forward(tab: &TabId) -> ();
+        reload(tab: &TabId) -> ();
+        stop(tab: &TabId) -> ();
+        snapshot(tab: &TabId) -> PageSnapshot;
+        click(tab: &TabId, r: &str) -> ();
+        type_text(tab: &TabId, r: &str, text: &str) -> ();
+        screenshot(tab: &TabId, area: &Area) -> Screenshot;
+        console(tab: &TabId) -> Recorded<ConsoleMessage>;
+        network(tab: &TabId) -> Recorded<NetworkRequest>;
+        unload_idle(idle: Duration) -> Vec<TabId>;
+        pick_start(tab: &TabId) -> ();
+        pick_cancel(tab: &TabId) -> ();
+        usage() -> Usage;
+        locate(tab: &TabId, selector: &str) -> Option<String>;
+        is_visible(tab: &TabId, r: &str) -> bool;
+        forget_refs(tab: &TabId) -> ();
+        response_body(tab: &TabId, request: &str, max_bytes: usize) -> ResponseBody;
+        trace_start(tab: &TabId) -> ();
+        trace_stop(tab: &TabId, out: &Path) -> TraceSummary;
+        record_start(tab: &TabId, out: &Path) -> ();
+        record_stop(tab: &TabId) -> Recording;
+    }
+
+    fn set_max_loaded_tabs(&self, max: Option<usize>) -> Result<()> {
+        match self {
+            Ctx::Local(c) => c.set_max_loaded_tabs(max),
+            Ctx::Hosted(c) => c.set_max_loaded_tabs(max),
+        }
+    }
+
+    fn events(&self) -> Result<broadcast::Receiver<TabEvent>> {
+        match self {
+            Ctx::Local(c) => c.events(),
+            Ctx::Hosted(c) => c.events(),
+        }
+    }
+}

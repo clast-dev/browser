@@ -1,0 +1,1017 @@
+//! #676: a hosted workspace over the socket. The fake engine stands in for
+//! the app's page views: the host here is an SDK `host` connection that runs
+//! each forwarded call on a `FakeContext` and reports what that context does,
+//! the way a shell's view would. Agents use ordinary clients.
+
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clast_browser_engine::fake::{FAKE_TITLE, FakeContext, FakeEngine};
+use clast_browser_engine::{Context, EngineError, TabEventKind, TabId};
+use clast_browser_sdk::host::{
+    Host, HostCall, HostEvent, HostOp, HostResult, HostSender, ViewState,
+};
+use clast_browser_sdk::{
+    Client, ErrorBody, ErrorCode, Event, LoadState, Notice, Subscription, Tab,
+};
+use clast_browser_service::Service;
+use tokio::task::JoinHandle;
+
+struct Env {
+    socket: std::path::PathBuf,
+    service: Arc<Service<FakeEngine>>,
+    owner: String,
+    _dir: tempfile::TempDir,
+}
+
+async fn start() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
+    tokio::spawn(service.clone().serve(listener));
+    Env {
+        socket,
+        service,
+        owner,
+        _dir: dir,
+    }
+}
+
+impl Env {
+    async fn hosted_workspace(&self) -> String {
+        let mut owner = Client::connect(&self.socket, &self.owner).await.unwrap();
+        owner.create_hosted_workspace().await.unwrap().token
+    }
+
+    async fn client(&self, token: &str) -> Client {
+        Client::connect(&self.socket, token).await.unwrap()
+    }
+
+    /// A host app whose views are a fresh fake context.
+    async fn host(&self, token: &str) -> FakeHost {
+        FakeHost::connect(&self.socket, token).await.unwrap()
+    }
+}
+
+/// The app side: a fake context behind a host connection.
+struct FakeHost {
+    ctx: Arc<FakeContext>,
+    /// Every call the service forwarded, in order.
+    log: Arc<Mutex<Vec<(String, HostOp)>>>,
+    /// Receives calls but never answers them.
+    stall: Arc<AtomicBool>,
+    /// Keeps the view's events from the service.
+    mute: Arc<AtomicBool>,
+    /// Holds back the answer to `open_tab` while set.
+    hold_open: Arc<AtomicBool>,
+    /// Refuses every `open_tab` while set.
+    reject_open: Arc<AtomicBool>,
+    /// Does not read the next call while set.
+    pause: Arc<AtomicBool>,
+    sender: HostSender,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+type Ids = Arc<Mutex<Vec<(String, TabId)>>>;
+
+impl FakeHost {
+    async fn connect(
+        socket: &std::path::Path,
+        token: &str,
+    ) -> Result<Self, clast_browser_sdk::Error> {
+        Self::connect_with(socket, token, false).await
+    }
+
+    async fn connect_with(
+        socket: &std::path::Path,
+        token: &str,
+        hold_open: bool,
+    ) -> Result<Self, clast_browser_sdk::Error> {
+        let caps = [
+            "open",
+            "navigate",
+            "history",
+            "snapshot",
+            "input",
+            "pick",
+            "screenshot",
+        ];
+        let (mut calls, sender) = Host::connect(socket, token, "fake", &caps).await?;
+        let host = FakeHost {
+            ctx: Arc::new(FakeContext::default()),
+            log: Arc::default(),
+            stall: Arc::default(),
+            mute: Arc::default(),
+            hold_open: Arc::new(AtomicBool::new(hold_open)),
+            reject_open: Arc::default(),
+            pause: Arc::default(),
+            sender: sender.clone(),
+            tasks: Vec::new(),
+        };
+        let ids: Ids = Arc::default();
+        let relay = tokio::spawn(relay(
+            host.ctx.clone(),
+            ids.clone(),
+            sender.clone(),
+            host.mute.clone(),
+        ));
+        let (ctx, log, stall) = (host.ctx.clone(), host.log.clone(), host.stall.clone());
+        let (hold, reject) = (host.hold_open.clone(), host.reject_open.clone());
+        let pause = host.pause.clone();
+        let serve = tokio::spawn(async move {
+            loop {
+                // Reads only while not paused: a paused host leaves calls in
+                // the socket. (`next_call` is cancellation safe.)
+                let call = loop {
+                    if pause.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    let next = tokio::time::timeout(Duration::from_millis(20), calls.next_call());
+                    if let Ok(call) = next.await {
+                        break call;
+                    }
+                };
+                let Ok(Some(call)) = call else {
+                    break;
+                };
+                log.lock()
+                    .unwrap()
+                    .push((call.tab.clone(), call.call.clone()));
+                // A host skips a call the service stopped waiting for.
+                if stall.load(Ordering::SeqCst) || call.expired() {
+                    continue;
+                }
+                let opens = matches!(call.call, HostOp::OpenTab { .. });
+                while opens && hold.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if opens && reject.load(Ordering::SeqCst) {
+                    let no = error(ErrorCode::Engine, "no view");
+                    let _ = sender.reply(call.id, 0, Err(no)).await;
+                    continue;
+                }
+                let (revision, result) = run(&ctx, &ids, &sender, &call).await;
+                let _ = sender.reply(call.id, revision, result).await;
+            }
+        });
+        Ok(FakeHost {
+            tasks: vec![relay, serve],
+            ..host
+        })
+    }
+
+    async fn connect_rejecting(socket: &std::path::Path, token: &str) -> Self {
+        // Held until the flag is set, so no open is answered before it is.
+        let host = Self::connect_with(socket, token, true).await.unwrap();
+        host.reject_open.store(true, Ordering::SeqCst);
+        host.hold_open.store(false, Ordering::SeqCst);
+        host
+    }
+
+    fn fake_tab(&self, tab: &str) -> TabId {
+        // The fake mints t1, t2 in the order tabs open, as the service does.
+        TabId(tab.to_owned())
+    }
+
+    async fn revision(&self, tab: &str) -> u64 {
+        self.ctx
+            .tab_info(&self.fake_tab(tab))
+            .await
+            .unwrap()
+            .revision
+    }
+
+    fn calls(&self) -> Vec<HostOp> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect()
+    }
+
+    /// The app quits: its connection closes without a goodbye.
+    async fn quit(self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+        for t in self.tasks {
+            let _ = t.await;
+        }
+    }
+}
+
+fn error(code: ErrorCode, message: &str) -> ErrorBody {
+    ErrorBody {
+        code,
+        message: message.into(),
+    }
+}
+
+fn failed(e: EngineError) -> ErrorBody {
+    match e {
+        EngineError::StaleRef(r) => error(ErrorCode::StaleRef, &r),
+        EngineError::UnknownRef(r) => error(ErrorCode::UnknownRef, &r),
+        EngineError::NavigationFailed(m) => error(ErrorCode::NavigationFailed, &m),
+        e => error(ErrorCode::Engine, &e.to_string()),
+    }
+}
+
+/// Runs one call on the fake context: the host's reply revision and result.
+async fn run(
+    ctx: &FakeContext,
+    ids: &Ids,
+    sender: &HostSender,
+    call: &HostCall,
+) -> (u64, Result<HostResult, ErrorBody>) {
+    let fake = |service: &str| {
+        let ids = ids.lock().unwrap();
+        ids.iter()
+            .find(|(s, _)| s == service)
+            .map(|(_, f)| f.clone())
+    };
+    if let HostOp::OpenTab { url } = &call.call {
+        let id = ctx.open_tab(url.as_deref()).await.unwrap();
+        ids.lock().unwrap().push((call.tab.clone(), id.clone()));
+        let info = ctx.tab_info(&id).await.unwrap();
+        // The view reports its title once it has loaded.
+        let title = HostEvent::Title {
+            url: info.url,
+            title: FAKE_TITLE.into(),
+        };
+        let _ = sender.event(&call.tab, title).await;
+        return (info.revision, Ok(HostResult::Done));
+    }
+    let Some(tab) = fake(&call.tab) else {
+        return (0, Err(error(ErrorCode::UnknownTab, &call.tab)));
+    };
+    let revision = || async { ctx.tab_info(&tab).await.map_or(0, |i| i.revision) };
+    if let Some(expected) = call.revision
+        && expected != revision().await
+    {
+        let e = error(ErrorCode::StaleRevision, "the page changed");
+        return (revision().await, Err(e));
+    }
+    let done = |r: Result<(), EngineError>| r.map(|()| HostResult::Done).map_err(failed);
+    let result = match &call.call {
+        HostOp::OpenTab { .. } => unreachable!("handled above"),
+        HostOp::CloseTab => done(ctx.close_tab(&tab).await),
+        HostOp::Navigate { url } => done(ctx.navigate(&tab, url).await),
+        HostOp::Back => done(ctx.back(&tab).await),
+        HostOp::Forward => done(ctx.forward(&tab).await),
+        HostOp::Reload => done(ctx.reload(&tab).await),
+        HostOp::Stop => done(ctx.stop(&tab).await),
+        HostOp::Snapshot => ctx
+            .snapshot(&tab)
+            .await
+            .map(|s| HostResult::Snapshot {
+                url: s.url,
+                content: s.text,
+            })
+            .map_err(failed),
+        // The fake has no input: a click lands when its ref is current.
+        HostOp::Click { r#ref } => done(ctx.is_visible(&tab, r#ref).await.map(|_| ())),
+        // A capture bigger than a client's request limit.
+        HostOp::Screenshot { .. } => Ok(HostResult::Screenshot {
+            png_base64: "QUJD".repeat(1 << 20),
+        }),
+        HostOp::Type { .. } => Ok(HostResult::Done),
+        HostOp::PickStart => done(ctx.pick_start(&tab).await),
+        HostOp::PickCancel => done(ctx.pick_cancel(&tab).await),
+        HostOp::Wake => ctx
+            .reload(&tab)
+            .await
+            .map(|()| HostResult::Reloaded {
+                url: "woken".into(),
+            })
+            .map_err(failed),
+        other => Err(error(ErrorCode::Unsupported, &format!("{other:?}"))),
+    };
+    let result = match (&call.call, result) {
+        (HostOp::Wake, Ok(HostResult::Reloaded { .. })) => {
+            let url = ctx.tab_info(&tab).await.unwrap().url;
+            Ok(HostResult::Reloaded { url })
+        }
+        (_, r) => r,
+    };
+    (revision().await, result)
+}
+
+/// Reports what the fake context's pages do, as a view's events.
+async fn relay(ctx: Arc<FakeContext>, ids: Ids, sender: HostSender, mute: Arc<AtomicBool>) {
+    let mut events = ctx.events().unwrap();
+    while let Ok(event) = events.recv().await {
+        let service = {
+            let ids = ids.lock().unwrap();
+            ids.iter()
+                .find(|(_, f)| *f == event.tab)
+                .map(|(s, _)| s.clone())
+        };
+        let (Some(tab), false) = (service, mute.load(Ordering::SeqCst)) else {
+            continue;
+        };
+        let info = ctx.tab_info(&event.tab).await;
+        let host_event = match event.kind {
+            TabEventKind::NavigationCommitted { url } => {
+                let info = info.unwrap();
+                HostEvent::Committed {
+                    url,
+                    revision_hint: info.revision,
+                    can_go_back: info.can_go_back,
+                    can_go_forward: info.can_go_forward,
+                }
+            }
+            TabEventKind::NavigationStarted { url } => HostEvent::NavigationStarted { url },
+            TabEventKind::UrlChanged { url } => HostEvent::UrlChanged { url },
+            TabEventKind::TitleChanged { url, title } => HostEvent::Title { url, title },
+            TabEventKind::Load(s) => HostEvent::LoadState {
+                state: match s {
+                    clast_browser_engine::LoadState::Loading => LoadState::Loading,
+                    clast_browser_engine::LoadState::Interactive => LoadState::Interactive,
+                    clast_browser_engine::LoadState::Complete => LoadState::Complete,
+                },
+            },
+            TabEventKind::Picked {
+                r#ref,
+                bounds: b,
+                revision,
+            } => HostEvent::Picked {
+                r#ref,
+                bounds: clast_browser_sdk::Bounds {
+                    x: b.x,
+                    y: b.y,
+                    width: b.width,
+                    height: b.height,
+                },
+                revision,
+            },
+            TabEventKind::PickCancelled => HostEvent::PickCancelled,
+            TabEventKind::Closed => HostEvent::Closed,
+            _ => continue,
+        };
+        let _ = sender.event(&tab, host_event).await;
+    }
+}
+
+async fn within<T>(what: &str, f: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), f)
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {what}"))
+}
+
+/// Polls the async condition until it holds.
+macro_rules! eventually {
+    ($what:expr, $cond:expr) => {
+        within($what, async {
+            while !$cond {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    };
+}
+
+async fn next_event(events: &mut Subscription, mut want: impl FnMut(&Event) -> bool) -> Event {
+    within("an event", async {
+        loop {
+            let event = events.next().await.unwrap().expect("the stream is open");
+            if want(&event) {
+                return event;
+            }
+        }
+    })
+    .await
+}
+
+fn ref_of(content: &str) -> String {
+    let start = content.find("[ref=").unwrap() + "[ref=".len();
+    content[start..].split(']').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn an_agent_and_the_host_share_one_tab_id_and_revision() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut agent = env.client(&token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    // The service minted the id and the host opened its view under it.
+    assert_eq!(host.log.lock().unwrap()[0].0, tab.0);
+    assert_eq!(
+        host.calls()[0],
+        HostOp::OpenTab {
+            url: Some("http://fixture.test/a".into())
+        }
+    );
+
+    // Navigate: both sides name the same revision.
+    agent.navigate(&tab, "http://fixture.test/b").await.unwrap();
+    let info = agent.tab_info(&tab).await.unwrap();
+    assert_eq!(info.url, "http://fixture.test/b");
+    assert_eq!(info.revision, host.revision(&tab.0).await);
+    assert_eq!(info.revision, 2);
+
+    // The person navigates in the host's own view: the service learns it
+    // from the host's `committed` event, with the same revision.
+    let fake = host.fake_tab(&tab.0);
+    host.ctx
+        .navigate(&fake, "http://fixture.test/c")
+        .await
+        .unwrap();
+    next_event(
+        &mut events,
+        |e| matches!(e, Event::NavigationCommitted { url, .. } if url == "http://fixture.test/c"),
+    )
+    .await;
+    let info = agent.tab_info(&tab).await.unwrap();
+    assert_eq!(info.url, "http://fixture.test/c");
+    assert_eq!(info.revision, host.revision(&tab.0).await);
+    assert_eq!(info.revision, 3);
+
+    // Snapshot and click: the refs belong to the shared revision.
+    let snap = agent.snapshot(&tab).await.unwrap();
+    assert_eq!(snap.revision, info.revision);
+    assert_eq!(snap.url, "http://fixture.test/c");
+    let r = ref_of(&snap.content.text);
+    agent.click(&tab, &r).await.unwrap();
+    assert!(host.calls().contains(&HostOp::Click { r#ref: r.clone() }));
+    agent.navigate(&tab, "http://fixture.test/d").await.unwrap();
+    let err = agent.click(&tab, &r).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    assert_eq!(agent.snapshot(&tab).await.unwrap().revision, 4);
+
+    // Pick: the host's overlay picks, the stream carries it, the ref acts.
+    agent.pick_start(&tab).await.unwrap();
+    let picked = next_event(&mut events, |e| matches!(e, Event::Picked { .. })).await;
+    let Event::Picked {
+        tab: on,
+        r#ref,
+        revision,
+        ..
+    } = picked
+    else {
+        unreachable!()
+    };
+    assert_eq!((on.as_str(), revision), (tab.0.as_str(), 4));
+    agent.click(&tab, &r#ref).await.unwrap();
+
+    // The tab list is the service's and shows the same tab and revision.
+    let tabs = agent.list_tabs().await.unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!((&tabs[0].tab, tabs[0].revision), (&tab, 4));
+    host.quit().await;
+}
+
+#[tokio::test]
+async fn a_call_names_the_revision_it_expects() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let r = ref_of(&agent.snapshot(&tab).await.unwrap().content.text);
+
+    // The page changes and the service has not heard yet: the host sees
+    // the stale revision and does not act.
+    host.mute.store(true, Ordering::SeqCst);
+    let fake = host.fake_tab(&tab.0);
+    host.ctx
+        .navigate(&fake, "http://fixture.test/b")
+        .await
+        .unwrap();
+    let err = agent.click(&tab, &r).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRevision), "{err}");
+    host.quit().await;
+}
+
+#[tokio::test]
+async fn a_second_host_gets_host_taken_and_only_hosted_workspaces_take_hosts() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let first = env.host(&token).await;
+
+    let err = FakeHost::connect(&env.socket, &token).await.err().unwrap();
+    assert_eq!(err.code(), Some(ErrorCode::HostTaken), "{err}");
+    // The first host is unharmed.
+    let mut agent = env.client(&token).await;
+    agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+
+    // Once it is gone, another may take over.
+    first.quit().await;
+    let mut retry = 0;
+    let second = loop {
+        match FakeHost::connect(&env.socket, &token).await {
+            Ok(h) => break h,
+            Err(e) if e.code() == Some(ErrorCode::HostTaken) && retry < 100 => {
+                retry += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    second.quit().await;
+
+    // A default workspace has no host role, nor does the owner.
+    let mut owner = env.client(&env.owner).await;
+    let plain = owner.create_workspace().await.unwrap();
+    let err = FakeHost::connect(&env.socket, &plain.token)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), Some(ErrorCode::Forbidden), "{err}");
+    let err = FakeHost::connect(&env.socket, &env.owner)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), Some(ErrorCode::Forbidden), "{err}");
+    let err = FakeHost::connect(&env.socket, "nope").await.err().unwrap();
+    assert_eq!(err.code(), Some(ErrorCode::Unauthorized), "{err}");
+    // And the service's own engine still serves ordinary workspaces.
+    let mut ws = env.client(&plain.token).await;
+    ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_workspace_without_a_host_answers_host_unavailable() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let mut agent = env.client(&token).await;
+    let err = agent
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::HostUnavailable), "{err}");
+    assert!(agent.list_tabs().await.unwrap().is_empty());
+    let err = agent.snapshot(&Tab("t1".into())).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+}
+
+/// Opens a tab on `host`'s workspace and returns it with its agent client.
+async fn with_tab(env: &Env, token: &str) -> (Client, Tab) {
+    let mut agent = env.client(token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    (agent, tab)
+}
+
+#[tokio::test]
+async fn host_loss_answers_host_unavailable_and_outcome_unknown() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let (mut agent, tab) = with_tab(&env, &token).await;
+    agent.navigate(&tab, "http://fixture.test/b").await.unwrap();
+    eventually!(
+        "the title",
+        agent.tab_info(&tab).await.unwrap().title.text == FAKE_TITLE
+    );
+
+    // A mutation and a read are in flight when the host goes: the change
+    // may have run, the read did not matter.
+    host.stall.store(true, Ordering::SeqCst);
+    let (change, read) = (env.client(&token).await, env.client(&token).await);
+    let (t1, t2) = (tab.clone(), tab.clone());
+    let change = tokio::spawn(async move {
+        let mut c = change;
+        c.navigate(&t1, "http://fixture.test/never").await
+    });
+    let read = tokio::spawn(async move {
+        let mut c = read;
+        c.snapshot(&t2).await
+    });
+    eventually!("both calls reach the host", host.calls().len() >= 3);
+    host.quit().await;
+    let err = within("the change", change).await.unwrap().unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::OutcomeUnknown), "{err}");
+    let err = within("the read", read).await.unwrap().unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::HostUnavailable), "{err}");
+
+    // Later calls never reach anyone: reads and changes alike say so.
+    let err = agent.snapshot(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::HostUnavailable), "{err}");
+    let err = agent
+        .navigate(&tab, "http://fixture.test/c")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::HostUnavailable), "{err}");
+    let err = agent.click(&tab, "e1").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::HostUnavailable), "{err}");
+    let err = agent.open_tab(None).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::HostUnavailable), "{err}");
+
+    // The tab keeps what the service knew: id, URL, title.
+    let info = agent.tab_info(&tab).await.unwrap();
+    assert_eq!(
+        (info.url.as_str(), info.title.text.as_str(), info.revision),
+        ("http://fixture.test/b", FAKE_TITLE, 2)
+    );
+    assert_eq!(agent.list_tabs().await.unwrap()[0].tab, tab);
+    assert_eq!(agent.usage().await.unwrap().loaded_tabs, 1);
+}
+
+#[tokio::test]
+async fn a_call_the_host_never_answers_times_out() {
+    let env = start().await;
+    env.service
+        .set_host_timing(Duration::from_millis(200), Duration::from_millis(400));
+    let token = env.hosted_workspace().await;
+    let mut host = env.host(&token).await;
+    let (mut agent, tab) = with_tab(&env, &token).await;
+
+    host.stall.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let err = agent
+        .navigate(&tab, "http://fixture.test/b")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::OutcomeUnknown), "{err}");
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    let err = agent.snapshot(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::HostUnavailable), "{err}");
+
+    // Silent past the grace period, the host counts as gone: its connection
+    // closes and later calls never leave the service.
+    let serve = host.tasks.remove(1);
+    within("the host connection to close", serve).await.unwrap();
+    let err = agent
+        .navigate(&tab, "http://fixture.test/c")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::HostUnavailable), "{err}");
+    assert_eq!(
+        host.calls()
+            .iter()
+            .filter(|c| matches!(c, HostOp::Navigate { .. }))
+            .count(),
+        1,
+        "only the first navigation ever reached the host"
+    );
+}
+
+#[tokio::test]
+async fn a_reattached_host_reopens_tabs_by_url_and_replays_nothing() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let first = env.host(&token).await;
+    let (mut agent, tab) = with_tab(&env, &token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    agent.navigate(&tab, "http://fixture.test/b").await.unwrap();
+    let before = agent.snapshot(&tab).await.unwrap();
+    assert_eq!(before.revision, 2);
+
+    first.quit().await;
+    eventually!("host loss", agent.snapshot(&tab).await.is_err());
+    // A change asked while nobody hosts never reaches a host, now or later.
+    let err = agent
+        .navigate(&tab, "http://fixture.test/lost")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::HostUnavailable), "{err}");
+
+    let second = env.host(&token).await;
+    let after = agent.snapshot(&tab).await.unwrap();
+    // The same tab came back at its last URL, as a new document.
+    assert_eq!(after.url, "http://fixture.test/b");
+    assert!(after.revision > before.revision, "{after:?} {before:?}");
+    assert_eq!(
+        agent.take_notice(),
+        Some(Notice::Reloaded {
+            tab: tab.0.clone(),
+            url: "http://fixture.test/b".into()
+        })
+    );
+    next_event(&mut events, |e| {
+        matches!(
+            e,
+            Event::Notice {
+                notice: Notice::Reloaded { .. }
+            }
+        )
+    })
+    .await;
+    assert_eq!(
+        second.calls(),
+        [
+            HostOp::OpenTab {
+                url: Some("http://fixture.test/b".into())
+            },
+            HostOp::Snapshot
+        ],
+        "the new host got one open per tab and no replayed navigation"
+    );
+    assert_eq!(second.log.lock().unwrap()[0].0, tab.0);
+    // The revision keeps growing from there, and the tab list agrees.
+    agent.navigate(&tab, "http://fixture.test/c").await.unwrap();
+    let list = agent.list_tabs().await.unwrap();
+    assert_eq!(list[0].url, "http://fixture.test/c");
+    assert!(list[0].revision > after.revision);
+    second.quit().await;
+}
+
+#[tokio::test]
+async fn a_sleeping_view_is_woken_before_the_next_call() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let (mut agent, tab) = with_tab(&env, &token).await;
+    let before = agent.snapshot(&tab).await.unwrap();
+
+    host.sender
+        .event(
+            &tab.0,
+            HostEvent::View {
+                state: ViewState::Asleep,
+            },
+        )
+        .await
+        .unwrap();
+    eventually!(
+        "the view to sleep",
+        agent.usage().await.unwrap().unloaded_tabs == 1
+    );
+    // Reading what the service holds does not wake it.
+    agent.tab_info(&tab).await.unwrap();
+    assert!(!host.calls().contains(&HostOp::Wake));
+
+    let after = agent.snapshot(&tab).await.unwrap();
+    let calls = host.calls();
+    assert_eq!(&calls[calls.len() - 2..], [HostOp::Wake, HostOp::Snapshot]);
+    assert!(after.revision > before.revision);
+    assert_eq!(
+        agent.take_notice(),
+        Some(Notice::Reloaded {
+            tab: tab.0.clone(),
+            url: "http://fixture.test/a".into()
+        })
+    );
+    assert_eq!(agent.usage().await.unwrap().unloaded_tabs, 0);
+    host.quit().await;
+}
+
+#[tokio::test]
+async fn a_ref_from_before_a_reattach_is_stale_in_the_new_host() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let first = env.host(&token).await;
+    let (mut old, tab) = with_tab(&env, &token).await;
+    let old_ref = ref_of(&old.snapshot(&tab).await.unwrap().content.text);
+
+    first.quit().await;
+    eventually!("host loss", old.snapshot(&tab).await.is_err());
+    let second = env.host(&token).await;
+
+    // The new host numbers a different element the same way; a second client
+    // sees its ref, scoped to the new host.
+    let mut other = env.client(&token).await;
+    let new_ref = ref_of(&other.snapshot(&tab).await.unwrap().content.text);
+    assert_ne!(new_ref, old_ref, "{new_ref}");
+    other.click(&tab, &new_ref).await.unwrap();
+
+    // The first client's ref is from the old document: it never acts.
+    let err = old.click(&tab, &old_ref).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    let clicks = |h: &FakeHost| {
+        let calls = h.calls();
+        calls
+            .iter()
+            .filter(|c| matches!(c, HostOp::Click { .. }))
+            .count()
+    };
+    assert_eq!(clicks(&second), 1);
+    second.quit().await;
+}
+
+#[tokio::test]
+async fn a_call_queued_behind_the_reopen_reports_the_reload() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let first = env.host(&token).await;
+    let (mut agent, tab) = with_tab(&env, &token).await;
+    first.quit().await;
+    eventually!("host loss", agent.snapshot(&tab).await.is_err());
+
+    // The host holds its answer to the reopen while a snapshot queues up.
+    let second = FakeHost::connect_with(&env.socket, &token, true)
+        .await
+        .unwrap();
+    let snapshot = tokio::spawn(async move {
+        let snap = agent.snapshot(&tab).await;
+        (snap, agent.take_notice())
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    second.hold_open.store(false, Ordering::SeqCst);
+    let (snap, notice) = within("the snapshot", snapshot).await.unwrap();
+    assert!(snap.is_ok());
+    assert!(
+        matches!(notice, Some(Notice::Reloaded { .. })),
+        "{notice:?}"
+    );
+    second.quit().await;
+}
+
+#[tokio::test]
+async fn a_large_capture_reply_does_not_disconnect_the_host() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let (mut agent, tab) = with_tab(&env, &token).await;
+    let shot = agent.screenshot(&tab).await.unwrap();
+    assert_eq!(shot.png.len(), 3 << 20);
+    // Still connected.
+    agent.snapshot(&tab).await.unwrap();
+    host.quit().await;
+}
+
+/// A tab the host refuses to reopen closes, instead of staying listed to
+/// answer `unknown_tab`.
+#[tokio::test]
+async fn a_reopen_the_host_rejects_closes_the_tab() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let first = env.host(&token).await;
+    let (mut agent, tab) = with_tab(&env, &token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    first.quit().await;
+    eventually!("host loss", agent.snapshot(&tab).await.is_err());
+
+    // The second host refuses; wait for it to be asked, then for the verdict.
+    let second = FakeHost::connect_rejecting(&env.socket, &token).await;
+    next_event(
+        &mut events,
+        |e| matches!(e, Event::TabClosed { tab: t } if *t == tab.0),
+    )
+    .await;
+    assert!(agent.list_tabs().await.unwrap().is_empty());
+    let err = agent.snapshot(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    second.quit().await;
+}
+
+/// A host that keeps talking but never answers its reopens is dropped all
+/// the same.
+#[tokio::test]
+async fn a_host_that_never_answers_its_reopens_is_dropped_whatever_else_it_says() {
+    let env = start().await;
+    env.service
+        .set_host_timing(Duration::from_millis(200), Duration::from_millis(200));
+    let token = env.hosted_workspace().await;
+    let first = env.host(&token).await;
+    let (agent, tab) = with_tab(&env, &token).await;
+    first.quit().await;
+
+    let second = FakeHost::connect_with(&env.socket, &token, true)
+        .await
+        .unwrap();
+    let chatter = {
+        let (sender, tab) = (second.sender.clone(), tab.0.clone());
+        tokio::spawn(async move {
+            loop {
+                let title = HostEvent::Title {
+                    url: "http://fixture.test/a".into(),
+                    title: "busy".into(),
+                };
+                let _ = sender.event(&tab, title).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    // Another host can take over once the silent one is dropped.
+    within("the silent host to be dropped", async {
+        loop {
+            match FakeHost::connect(&env.socket, &token).await {
+                Ok(h) => break h.quit().await,
+                Err(e) if e.code() == Some(ErrorCode::HostTaken) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    })
+    .await;
+    chatter.abort();
+    second.hold_open.store(false, Ordering::SeqCst);
+    second.quit().await;
+    drop(agent);
+}
+
+/// A call that sat unread in the socket past its deadline is skipped, not
+/// run: the deadline is a moment on the shared clock, not a time from receipt.
+#[tokio::test]
+async fn a_call_that_waited_in_the_socket_past_its_deadline_is_not_run() {
+    let env = start().await;
+    env.service
+        .set_host_timing(Duration::from_millis(200), Duration::from_secs(30));
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let (mut agent, tab) = with_tab(&env, &token).await;
+
+    host.pause.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let err = agent
+        .navigate(&tab, "http://fixture.test/b")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::OutcomeUnknown), "{err}");
+    // The host reads the line only now, after the service gave up.
+    host.pause.store(false, Ordering::SeqCst);
+    eventually!(
+        "the host to read the call",
+        host.calls()
+            .iter()
+            .any(|c| matches!(c, HostOp::Navigate { .. }))
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let info = host.ctx.tab_info(&host.fake_tab(&tab.0)).await.unwrap();
+    assert_eq!(info.url, "http://fixture.test/a", "the late call ran");
+    host.quit().await;
+}
+
+/// A big reply from the host and a big call to it cross on the connection;
+/// neither side's write may wait for the other's read.
+#[tokio::test]
+async fn a_large_reply_and_a_large_call_cross_without_deadlock() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let (mut shooter, tab) = with_tab(&env, &token).await;
+    let mut typist = env.client(&token).await;
+    let r = ref_of(&shooter.snapshot(&tab).await.unwrap().content.text);
+
+    let shot = tokio::spawn({
+        let tab = tab.clone();
+        async move { shooter.screenshot(&tab).await.map(|s| s.png.len()) }
+    });
+    let typed = tokio::spawn({
+        let tab = tab.clone();
+        async move {
+            let text = "y".repeat(768 << 10);
+            typist.type_text(&tab, &r, &text).await
+        }
+    });
+    assert_eq!(
+        within("the screenshot", shot).await.unwrap().unwrap(),
+        3 << 20
+    );
+    within("the paste", typed).await.unwrap().unwrap();
+    host.quit().await;
+}
+
+/// A host that keeps sending events but never reads cannot hold the writer
+/// for ever: it is dropped once a write has stalled past the deadline and the
+/// grace period, and another host can take over.
+#[tokio::test]
+async fn a_host_that_sends_but_never_reads_is_dropped() {
+    let env = start().await;
+    env.service
+        .set_host_timing(Duration::from_millis(200), Duration::from_millis(200));
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let (mut agent, tab) = with_tab(&env, &token).await;
+    let r = ref_of(&agent.snapshot(&tab).await.unwrap().content.text);
+
+    host.pause.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let chatter = {
+        let (sender, tab) = (host.sender.clone(), tab.0.clone());
+        tokio::spawn(async move {
+            loop {
+                let title = HostEvent::Title {
+                    url: "http://fixture.test/a".into(),
+                    title: "busy".into(),
+                };
+                let _ = sender.event(&tab, title).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    // Bigger than the socket buffers, so the write cannot finish.
+    let err = agent
+        .type_text(&tab, &r, &"y".repeat(768 << 10))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::OutcomeUnknown), "{err}");
+    within("the stalled host to be dropped", async {
+        loop {
+            match FakeHost::connect(&env.socket, &token).await {
+                Ok(h) => break h.quit().await,
+                Err(e) if e.code() == Some(ErrorCode::HostTaken) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    })
+    .await;
+    chatter.abort();
+    let err = agent
+        .navigate(&tab, "http://fixture.test/b")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::HostUnavailable), "{err}");
+    host.quit().await;
+}
