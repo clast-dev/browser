@@ -2335,3 +2335,39 @@ async fn a_tab_closed_during_its_reload_stays_quiet() {
         "events after the close: {after:#?}"
     );
 }
+
+// #664: a note whose element is gone at the new revision says so.
+#[tokio::test]
+async fn an_answer_flags_an_element_that_is_gone() {
+    use clast_browser_sdk::{NoteImage, NoteStatus};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    let button = ref_of(&snap.content.text, r#"button "Add one""#);
+    let note = ws
+        .create_note(&tab, &button, snap.revision, "rename this", false)
+        .await
+        .unwrap();
+    ws.send_notes().await.unwrap();
+
+    ws.navigate(&tab, &format!("{base}/other.html"))
+        .await
+        .unwrap();
+    let answered = ws.answer_note(&note.note, "removed it").await.unwrap();
+    let answer = answered.answer.expect("answered");
+    assert!(answer.element_missing, "{answer:?}");
+    assert!(answer.url.ends_with("/other.html"), "{answer:?}");
+    let shot = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
+    assert_eq!(shot.revision, answer.revision);
+    let (w, h, _) = decode(&shot.png);
+    assert!(w > 0 && h > 0, "the viewport instead");
+
+    // Reopening keeps the answer, so the flag is not lost.
+    let reopened = ws.reopen_note(&note.note).await.unwrap();
+    assert_eq!(reopened.status, NoteStatus::Open);
+    assert!(reopened.answer.is_some_and(|a| a.element_missing));
+}

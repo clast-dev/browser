@@ -24,11 +24,13 @@ use clast_browser_protocol::{
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
 use clast_browser_protocol::{Event, EvidenceHandle, EvidenceKind, WorkflowReport};
+use clast_browser_protocol::{Note, NoteAnswer, NoteStatus, NoteStatus as S};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
+mod notes;
 mod workflow;
 
 /// Longest accepted message line from an authenticated client.
@@ -181,6 +183,8 @@ struct WorkspaceEntry<C> {
     binding: tokio::sync::Mutex<Binding<C>>,
     /// What its workflows captured in its current context.
     evidence: std::sync::Mutex<workflow::Evidence>,
+    /// Its notes in its current context.
+    notes: std::sync::Mutex<notes::Notes>,
     /// Its event stream, across browsers.
     events: Arc<Stream>,
 }
@@ -678,7 +682,10 @@ impl<E: Engine> Service<E> {
                 None => return (Err(retired_tab(tab)), restarted),
             }
         }
-        let page = needs_page(&op).map(|t| client_tab(t.to_owned(), epoch));
+        let page = match &op {
+            Op::NoteAnswer { note, .. } => lock(&ws.notes).client_tab(epoch, note),
+            op => needs_page(op).map(|t| client_tab(t.to_owned(), epoch)),
+        };
         // The operation itself reloads an unloaded tab; tell the client
         // that its page state is gone.
         let (result, reload) =
@@ -926,7 +933,106 @@ impl<E: Engine> Service<E> {
             // The connection serves it before it gets here, when the
             // engine has events at all ([`capability`] refuses it otherwise).
             Op::Subscribe => Err(error(EngineError::Unsupported(Capability::Events))),
+            Op::NoteCreate {
+                tab,
+                r#ref,
+                revision,
+                text,
+                screenshot,
+            } => {
+                let pin = (tab.clone(), r#ref);
+                let (note, element, pinned) = self
+                    .note_create(ws.as_ref(), epoch, pin, revision, text, screenshot)
+                    .await?;
+                let note = lock(&entry.notes).create(epoch, note, tab, element, pinned)?;
+                Ok(Reply::Note(Box::new(note)))
+            }
+            Op::NoteSend => {
+                // Announced under the lock, so events keep the store's order.
+                let mut store = lock(&entry.notes);
+                let notes = store.send(epoch);
+                for n in &notes {
+                    entry.events.send(note_changed(n));
+                }
+                Ok(Reply::Notes { notes })
+            }
+            Op::NoteList { drafts } => Ok(Reply::Notes {
+                notes: lock(&entry.notes).list(epoch, drafts),
+            }),
+            Op::NoteAck { note } => note_step(entry, epoch, &note, &[S::Open], S::Acknowledged),
+            Op::NoteResolve { note } => {
+                let from = &[S::Open, S::Acknowledged, S::Answered];
+                note_step(entry, epoch, &note, from, S::Resolved)
+            }
+            Op::NoteReopen { note } => {
+                note_step(entry, epoch, &note, &[S::Answered, S::Resolved], S::Open)
+            }
+            Op::NoteAnswer { note, text } => {
+                check_text(&text)?;
+                let target = lock(&entry.notes).target(epoch, &note)?;
+                let (answer, png) = note_capture(ws.as_ref(), &target, text).await?;
+                let mut store = lock(&entry.notes);
+                let note = store.answer(epoch, &note, &target, answer, png)?;
+                entry.events.send(note_changed(&note));
+                Ok(Reply::Note(Box::new(note)))
+            }
+            Op::NoteImage { note, image } => {
+                let (png, revision) = lock(&entry.notes).image(epoch, &note, image)?;
+                Ok(screenshot_reply(clast_browser_engine::Screenshot {
+                    png,
+                    revision,
+                }))
+            }
         }
+    }
+
+    /// The note to pin on `r` in `tab`, its element and its PNG, checked
+    /// against the tab's current revision.
+    async fn note_create(
+        &self,
+        ws: &E::Context,
+        epoch: u32,
+        (tab, r): (String, String),
+        revision: u64,
+        text: String,
+        screenshot: bool,
+    ) -> Result<(Note, notes::Element, Option<notes::Png>), ErrorBody> {
+        check_text(&text)?;
+        if screenshot && !self.capabilities.contains(&Capability::Screenshot) {
+            return Err(error(EngineError::Unsupported(Capability::Screenshot)));
+        }
+        let id = TabId(tab.clone());
+        let snap = ws.snapshot(&id).await.map_err(error)?;
+        if snap.revision != revision {
+            return Err(stale_note_ref(&r, revision, snap.revision));
+        }
+        let element = notes::locate(&snap.text, &r).ok_or_else(|| ErrorBody {
+            code: ErrorCode::UnknownRef,
+            message: format!("ref {r} is not in the tab's snapshot at revision {revision}"),
+        })?;
+        let pinned = if screenshot {
+            let area = clast_browser_engine::Area::Element(r.clone());
+            let shot = ws.screenshot(&id, &area).await.map_err(error)?;
+            if shot.revision != revision {
+                return Err(stale_note_ref(&r, revision, shot.revision));
+            }
+            Some((shot.png, shot.revision))
+        } else {
+            None
+        };
+        let note = Note {
+            note: String::new(),
+            tab: client_tab(tab, epoch),
+            element: self.untrusted(&snap.url, element.line.clone()),
+            url: snap.url,
+            revision,
+            r#ref: r,
+            text,
+            status: NoteStatus::Draft,
+            screenshot,
+            answer: None,
+        };
+        Ok((note, element, pinned))
     }
 
     /// The tab's snapshot and viewport screenshot, kept as the workspace's
@@ -1077,6 +1183,7 @@ impl<E: Engine> Service<E> {
                     forwarder,
                 }),
                 evidence: std::sync::Mutex::default(),
+                notes: std::sync::Mutex::default(),
                 events,
             })),
         );
@@ -1166,6 +1273,79 @@ fn error(e: EngineError) -> ErrorBody {
         code,
         message: e.to_string(),
     }
+}
+
+fn check_text(text: &str) -> Result<(), ErrorBody> {
+    if text.len() > notes::MAX_TEXT {
+        return Err(ErrorBody {
+            code: ErrorCode::BadRequest,
+            message: format!("a note's text is at most {} bytes", notes::MAX_TEXT),
+        });
+    }
+    Ok(())
+}
+
+fn stale_note_ref(r: &str, asked: u64, now: u64) -> ErrorBody {
+    ErrorBody {
+        code: ErrorCode::StaleRef,
+        message: format!(
+            "ref {r} was given for revision {asked}, but the tab is at revision {now}; take a new snapshot"
+        ),
+    }
+}
+
+/// Moves a note of `entry` from one of `from` to `to`, announcing it.
+fn note_step<C>(
+    entry: &WorkspaceEntry<C>,
+    epoch: u32,
+    note: &str,
+    from: &[NoteStatus],
+    to: NoteStatus,
+) -> Result<Reply, ErrorBody> {
+    // Announced under the lock, so events keep the store's order.
+    let mut store = lock(&entry.notes);
+    let (note, changed) = store.step(epoch, note, from, to)?;
+    if changed {
+        entry.events.send(note_changed(&note));
+    }
+    Ok(Reply::Note(Box::new(note)))
+}
+
+fn note_changed(note: &Note) -> Event {
+    Event::NoteChanged {
+        note: note.note.clone(),
+        status: note.status,
+    }
+}
+
+/// The answer's capture: the note's element in the tab's current revision,
+/// or the viewport when the element is gone.
+async fn note_capture<C: Context>(
+    ws: &C,
+    target: &notes::Target,
+    text: String,
+) -> Result<(NoteAnswer, Vec<u8>), ErrorBody> {
+    let tab = TabId(target.tab.clone());
+    let snap = ws.snapshot(&tab).await.map_err(error)?;
+    let found = notes::find(&snap.text, &target.element);
+    let area = match &found {
+        Some(r) => clast_browser_engine::Area::Element(r.clone()),
+        None => clast_browser_engine::Area::Viewport,
+    };
+    let shot = ws.screenshot(&tab, &area).await.map_err(error)?;
+    if shot.revision != snap.revision {
+        return Err(ErrorBody {
+            code: ErrorCode::Engine,
+            message: "the page changed during the capture; answer again".into(),
+        });
+    }
+    let answer = NoteAnswer {
+        text,
+        url: snap.url,
+        revision: snap.revision,
+        element_missing: found.is_none(),
+    };
+    Ok((answer, shot.png))
 }
 
 fn crashed_error() -> ErrorBody {
@@ -1314,13 +1494,21 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::ChromiumTraceStop { tab }
         | Op::ChromiumRecordStart { tab }
         | Op::ChromiumRecordStop { tab }
-        | Op::Workflow { tab, .. } => Some(tab),
+        | Op::Workflow { tab, .. }
+        | Op::NoteCreate { tab, .. } => Some(tab),
         Op::CreateWorkspace
         | Op::OpenTab { .. }
         | Op::ListTabs
         | Op::Usage
         | Op::Evidence { .. }
-        | Op::Subscribe => None,
+        | Op::Subscribe
+        | Op::NoteSend
+        | Op::NoteList { .. }
+        | Op::NoteAck { .. }
+        | Op::NoteAnswer { .. }
+        | Op::NoteResolve { .. }
+        | Op::NoteReopen { .. }
+        | Op::NoteImage { .. } => None,
     }
 }
 
@@ -1339,7 +1527,16 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ChromiumTraceStop { tab }
         | Op::ChromiumRecordStart { tab }
         | Op::ChromiumRecordStop { tab }
-        | Op::Workflow { tab, .. } => Some(tab),
+        | Op::Workflow { tab, .. }
+        | Op::NoteCreate { tab, .. } => Some(tab),
+        // A note's answer reloads the note's tab; `run` names it.
+        Op::NoteAnswer { .. }
+        | Op::NoteSend
+        | Op::NoteList { .. }
+        | Op::NoteAck { .. }
+        | Op::NoteResolve { .. }
+        | Op::NoteReopen { .. }
+        | Op::NoteImage { .. } => None,
         Op::CreateWorkspace
         | Op::OpenTab { .. }
         | Op::TabInfo { .. }
@@ -1361,7 +1558,17 @@ fn needs_page(op: &Op) -> Option<&str> {
 /// check their own.
 fn capability(op: &Op) -> Option<Capability> {
     Some(match op {
-        Op::CreateWorkspace | Op::Workflow { .. } | Op::Evidence { .. } => return None,
+        Op::CreateWorkspace
+        | Op::Workflow { .. }
+        | Op::Evidence { .. }
+        | Op::NoteSend
+        | Op::NoteList { .. }
+        | Op::NoteAck { .. }
+        | Op::NoteResolve { .. }
+        | Op::NoteReopen { .. }
+        | Op::NoteImage { .. } => return None,
+        Op::NoteCreate { .. } => Capability::Snapshot,
+        Op::NoteAnswer { .. } => Capability::Screenshot,
         Op::OpenTab { .. } | Op::TabInfo { .. } | Op::ListTabs | Op::CloseTab { .. } => {
             Capability::Open
         }

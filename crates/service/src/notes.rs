@@ -1,0 +1,533 @@
+//! Notes (#664): a person pins a note on an element, an agent acknowledges
+//! it and answers with a capture of that element at a newer revision, and
+//! the person resolves or reopens it. Notes are a workspace's, like its
+//! tabs, and expire with its browser context.
+//!
+//! A ref only names an element in one revision, so a note also keeps the
+//! element's path in the snapshot: its line without the ref (`- button
+//! "Save"`) under the lines of its ancestors, and which of the elements on
+//! that path it was. An answer finds the element again by that path in the
+//! tab's current snapshot. When no element is on it, or the number of
+//! elements on it changed so the note's one cannot be told apart, the
+//! answer is flagged `element_missing` instead of capturing a lookalike.
+
+use clast_browser_protocol::{ErrorBody, ErrorCode, Note, NoteAnswer, NoteImage, NoteStatus};
+use sha2::{Digest, Sha256};
+
+/// Most notes a workspace keeps, and most bytes of PNG between them.
+const MAX_NOTES: usize = 256;
+const MAX_IMAGE_BYTES: usize = 64 << 20;
+/// Longest note or answer text, in bytes.
+pub(crate) const MAX_TEXT: usize = 4 << 10;
+/// Longest element line a note shows; the path itself is kept as a hash.
+const MAX_LINE: usize = 1 << 10;
+
+/// Where a note's element is: the hash of its path, its place among the
+/// elements on that path and how many there were.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Element {
+    /// The element's own line without its ref, cut to [`MAX_LINE`].
+    pub(crate) line: String,
+    path: [u8; 32],
+    nth: usize,
+    count: usize,
+}
+
+/// A PNG and the revision it shows.
+pub(crate) type Png = (Vec<u8>, u64);
+
+struct Entry {
+    note: Note,
+    /// The engine's id of the note's tab.
+    tab: String,
+    element: Element,
+    pinned: Option<Png>,
+    answer: Option<Png>,
+    /// Bumped by every change, so an answer whose capture outlived one
+    /// does not overwrite it.
+    version: u64,
+}
+
+impl Entry {
+    fn image_bytes(&self) -> usize {
+        [&self.pinned, &self.answer]
+            .into_iter()
+            .flatten()
+            .map(|(png, _)| png.len())
+            .sum()
+    }
+}
+
+/// A workspace's notes in its current browser context.
+#[derive(Default)]
+pub(crate) struct Notes {
+    epoch: u32,
+    /// Never reset, so an expired note's id never names a newer note.
+    next: u64,
+    items: Vec<Entry>,
+}
+
+/// What an answer needs to find the note's element again.
+pub(crate) struct Target {
+    pub(crate) tab: String,
+    pub(crate) element: Element,
+    version: u64,
+}
+
+impl Notes {
+    /// Forgets the notes of an older context.
+    fn at(&mut self, epoch: u32) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.items.clear();
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.items.iter().map(Entry::image_bytes).sum()
+    }
+
+    /// Keeps a new draft. `note` names its client tab; `tab` is the
+    /// engine's id for it.
+    pub(crate) fn create(
+        &mut self,
+        epoch: u32,
+        mut note: Note,
+        tab: String,
+        element: Element,
+        pinned: Option<Png>,
+    ) -> Result<Note, ErrorBody> {
+        self.at(epoch);
+        let png = pinned.as_ref().map_or(0, |(p, _)| p.len());
+        if self.items.len() >= MAX_NOTES || self.bytes() + png > MAX_IMAGE_BYTES {
+            return Err(limit());
+        }
+        self.next += 1;
+        note.note = format!("n{}", self.next);
+        note.status = NoteStatus::Draft;
+        note.screenshot = pinned.is_some();
+        note.answer = None;
+        self.items.push(Entry {
+            note: note.clone(),
+            tab,
+            element,
+            pinned,
+            answer: None,
+            version: 0,
+        });
+        Ok(note)
+    }
+
+    /// Opens every draft; returns them.
+    pub(crate) fn send(&mut self, epoch: u32) -> Vec<Note> {
+        self.at(epoch);
+        self.items
+            .iter_mut()
+            .filter(|e| e.note.status == NoteStatus::Draft)
+            .map(|e| {
+                e.note.status = NoteStatus::Open;
+                e.version += 1;
+                e.note.clone()
+            })
+            .collect()
+    }
+
+    pub(crate) fn list(&mut self, epoch: u32, drafts: bool) -> Vec<Note> {
+        self.at(epoch);
+        self.items
+            .iter()
+            .filter(|e| drafts || e.note.status != NoteStatus::Draft)
+            .map(|e| e.note.clone())
+            .collect()
+    }
+
+    fn entry(&mut self, epoch: u32, id: &str) -> Result<&mut Entry, ErrorBody> {
+        self.at(epoch);
+        self.items
+            .iter_mut()
+            .find(|e| e.note.note == id)
+            .ok_or_else(|| ErrorBody {
+                code: ErrorCode::UnknownNote,
+                message: format!(
+                    "no note {id} in this workspace: it expired with the browser context, or is another workspace's"
+                ),
+            })
+    }
+
+    /// The client tab of a note, for the reload notice of its answer.
+    pub(crate) fn client_tab(&mut self, epoch: u32, id: &str) -> Option<String> {
+        self.entry(epoch, id).ok().map(|e| e.note.tab.clone())
+    }
+
+    /// Moves the note to `to` when its status is one of `from`. Returns
+    /// the note and whether its status changed.
+    pub(crate) fn step(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        from: &[NoteStatus],
+        to: NoteStatus,
+    ) -> Result<(Note, bool), ErrorBody> {
+        let e = self.entry(epoch, id)?;
+        if e.note.status == to && to == NoteStatus::Acknowledged {
+            return Ok((e.note.clone(), false));
+        }
+        check(&e.note, from, to)?;
+        e.note.status = to;
+        e.version += 1;
+        Ok((e.note.clone(), true))
+    }
+
+    /// Where an answer must look for the note's element; fails when the
+    /// note cannot be answered now.
+    pub(crate) fn target(&mut self, epoch: u32, id: &str) -> Result<Target, ErrorBody> {
+        let e = self.entry(epoch, id)?;
+        check(&e.note, ANSWERABLE, NoteStatus::Answered)?;
+        Ok(Target {
+            tab: e.tab.clone(),
+            element: e.element.clone(),
+            version: e.version,
+        })
+    }
+
+    /// Records an answer and its capture, unless the note changed since
+    /// `target` was read.
+    pub(crate) fn answer(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        target: &Target,
+        answer: NoteAnswer,
+        png: Vec<u8>,
+    ) -> Result<Note, ErrorBody> {
+        let total = self.bytes();
+        let e = self.entry(epoch, id)?;
+        if e.version != target.version {
+            return Err(ErrorBody {
+                code: ErrorCode::NoteState,
+                message: format!(
+                    "note {id} changed while its capture ran; list the notes and answer again"
+                ),
+            });
+        }
+        let old = e.answer.as_ref().map_or(0, |(p, _)| p.len());
+        if total - old + png.len() > MAX_IMAGE_BYTES {
+            return Err(limit());
+        }
+        e.answer = Some((png, answer.revision));
+        e.note.answer = Some(answer);
+        e.note.status = NoteStatus::Answered;
+        e.version += 1;
+        Ok(e.note.clone())
+    }
+
+    pub(crate) fn image(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        which: NoteImage,
+    ) -> Result<Png, ErrorBody> {
+        let e = self.entry(epoch, id)?;
+        let image = match which {
+            NoteImage::Pinned => &e.pinned,
+            NoteImage::Answer => &e.answer,
+        };
+        image.clone().ok_or_else(|| ErrorBody {
+            code: ErrorCode::NoteState,
+            message: match which {
+                NoteImage::Pinned => format!("note {id} was pinned without a screenshot"),
+                NoteImage::Answer => format!("note {id} has no answer yet"),
+            },
+        })
+    }
+}
+
+/// Statuses an agent may answer from; answering again replaces the answer.
+const ANSWERABLE: &[NoteStatus] = &[
+    NoteStatus::Open,
+    NoteStatus::Acknowledged,
+    NoteStatus::Answered,
+];
+
+fn check(note: &Note, from: &[NoteStatus], to: NoteStatus) -> Result<(), ErrorBody> {
+    if from.contains(&note.status) {
+        return Ok(());
+    }
+    let status = |s: NoteStatus| serde_json::to_value(s).unwrap_or_default();
+    let hint = if note.status == NoteStatus::Draft {
+        "; the person has not sent it yet"
+    } else {
+        ""
+    };
+    Err(ErrorBody {
+        code: ErrorCode::NoteState,
+        message: format!(
+            "note {} is {}, so it cannot become {}{hint}",
+            note.note,
+            status(note.status),
+            status(to)
+        ),
+    })
+}
+
+fn limit() -> ErrorBody {
+    ErrorBody {
+        code: ErrorCode::NoteLimit,
+        message: format!(
+            "this workspace holds its most notes ({MAX_NOTES}) or note images ({} MiB)",
+            MAX_IMAGE_BYTES >> 20
+        ),
+    }
+}
+
+/// One snapshot line: its indent, the line without attributes or value
+/// (`- button "Save"`), and its ref if it has one. Names and values are
+/// JSON-quoted, so brackets inside quotes are page text, never attributes.
+fn parse(line: &str) -> (usize, &str, Option<&str>) {
+    let indent = line.len() - line.trim_start().len();
+    let line = line.trim_start();
+    let (mut quoted, mut escaped) = (false, false);
+    let mut key_end = None;
+    for (i, c) in line.char_indices() {
+        if quoted {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => quoted = true,
+            ':' if line[i..].starts_with(": ") => {
+                key_end.get_or_insert(i);
+                break;
+            }
+            '[' if line[..i].ends_with(' ') => {
+                let end = *key_end.get_or_insert(i - 1);
+                if let Some(rest) = line[i..].strip_prefix("[ref=") {
+                    return (indent, &line[..end], rest.split(']').next());
+                }
+            }
+            _ => {}
+        }
+    }
+    (indent, &line[..key_end.unwrap_or(line.len())], None)
+}
+
+/// Each element with a ref in `snapshot`: its ref, the hash of its path
+/// and its own line. The root (the document, whose name is its title) is
+/// left out of paths, so retitling the page moves no element.
+fn elements(snapshot: &str) -> Vec<(&str, [u8; 32], &str)> {
+    let mut ancestors: Vec<(usize, &str)> = Vec::new();
+    let mut out = Vec::new();
+    for line in snapshot.lines().filter(|l| !l.trim().is_empty()) {
+        let (indent, key, r) = parse(line);
+        while ancestors.last().is_some_and(|(i, _)| *i >= indent) {
+            ancestors.pop();
+        }
+        if let Some(r) = r {
+            let mut path = Sha256::new();
+            for (_, a) in ancestors.iter().filter(|(i, _)| *i > 0) {
+                path.update(a.as_bytes());
+                path.update(b"\n");
+            }
+            path.update(key.as_bytes());
+            out.push((r, path.finalize().into(), key));
+        }
+        ancestors.push((indent, key));
+    }
+    out
+}
+
+/// Where the element behind `r` is in `snapshot`.
+pub(crate) fn locate(snapshot: &str, r: &str) -> Option<Element> {
+    let all = elements(snapshot);
+    let (at, &(_, path, key)) = all.iter().enumerate().find(|(_, (got, ..))| *got == r)?;
+    let same = |(_, p, _): &&(&str, [u8; 32], &str)| *p == path;
+    let mut line = key.to_owned();
+    if line.len() > MAX_LINE {
+        let mut cut = MAX_LINE;
+        while !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        line.truncate(cut);
+        line.push_str(" …");
+    }
+    Some(Element {
+        line,
+        path,
+        nth: all[..at].iter().filter(same).count(),
+        count: all.iter().filter(same).count(),
+    })
+}
+
+/// The ref the element has in `snapshot`: `None` when nothing is on its
+/// path, or a different number of elements is, so it cannot be told apart.
+pub(crate) fn find(snapshot: &str, element: &Element) -> Option<String> {
+    let on_path: Vec<&str> = elements(snapshot)
+        .into_iter()
+        .filter(|(_, p, _)| *p == element.path)
+        .map(|(r, ..)| r)
+        .collect();
+    if on_path.len() != element.count {
+        return None;
+    }
+    on_path.get(element.nth).map(|r| (*r).to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: &str = "- document \"Shop\"\n  - heading \"Cart\" [level=1]\n  - button \"Save\" [ref=e2]\n  - button \"Save \\\" [ref=e9]\" [ref=e3]\n  - button \"Save\" [ref=e4]\n  - textbox \"Name\" [ref=e5]: \"a [ref=e7]\"\n";
+
+    #[test]
+    fn an_element_is_its_line_and_its_place_among_lines_like_it() {
+        let second = locate(PAGE, "e4").unwrap();
+        assert_eq!(second.line, "- button \"Save\"");
+        assert_eq!((second.nth, second.count), (1, 2));
+        // Brackets in quoted page text are never a ref.
+        assert_eq!(locate(PAGE, "e9"), None);
+        assert_eq!(locate(PAGE, "e7"), None);
+        assert_eq!(
+            locate(PAGE, "e3").unwrap().line,
+            "- button \"Save \\\" [ref=e9]\""
+        );
+        assert_eq!(locate(PAGE, "e5").unwrap().line, "- textbox \"Name\"");
+        assert_eq!(locate(PAGE, "e1"), None);
+    }
+
+    #[test]
+    fn an_element_is_found_again_under_its_new_ref() {
+        let element = locate(PAGE, "e4").unwrap();
+        let after = "- document \"Shop, edited\"\n  - button \"Save\" [ref=e10]\n  - button \"Save\" [ref=e11]\n";
+        assert_eq!(find(after, &element).as_deref(), Some("e11"));
+        let one_left = "- document \"Shop\"\n  - button \"Save\" [ref=e10]\n";
+        assert_eq!(find(one_left, &element), None, "cannot tell which is left");
+    }
+
+    /// Review R3 on #664: a lookalike in another group is not the element.
+    #[test]
+    fn a_lookalike_under_another_parent_is_not_the_element() {
+        let page = "- document \"Checkout\"\n  - group \"Billing\"\n    - button \"Save\" [ref=e1]\n  - group \"Shipping\"\n    - button \"Save\" [ref=e2]\n";
+        let billing = locate(page, "e1").unwrap();
+        assert_eq!(billing.count, 1);
+        let moved = "- document \"Checkout\"\n  - group \"Shipping\"\n    - button \"Save\" [ref=e5]\n  - group \"Billing\"\n    - button \"Save\" [ref=e6]\n";
+        assert_eq!(find(moved, &billing).as_deref(), Some("e6"));
+        let removed = "- document \"Checkout\"\n  - group \"Billing\"\n  - group \"Shipping\"\n    - button \"Save\" [ref=e5]\n";
+        assert_eq!(find(removed, &billing), None);
+    }
+
+    #[test]
+    fn a_long_name_is_cut_for_display_but_still_matches() {
+        let name = "x".repeat(MAX_LINE * 4);
+        let page = format!("- document\n  - button \"{name}\" [ref=e1]\n");
+        let element = locate(&page, "e1").unwrap();
+        assert!(element.line.len() <= MAX_LINE + 4, "{}", element.line.len());
+        let again = format!("- document\n  - button \"{name}\" [ref=e8]\n");
+        assert_eq!(find(&again, &element).as_deref(), Some("e8"));
+    }
+
+    fn draft(notes: &mut Notes, epoch: u32) -> Note {
+        let note = Note {
+            note: String::new(),
+            tab: "t1".into(),
+            url: "http://a/".into(),
+            revision: 1,
+            r#ref: "e2".into(),
+            element: clast_browser_protocol::Untrusted {
+                origin: "http://a".into(),
+                nonce: "n".into(),
+                text: "- button \"Save\"".into(),
+            },
+            text: "too small".into(),
+            status: NoteStatus::Open,
+            screenshot: false,
+            answer: None,
+        };
+        let element = locate(PAGE, "e2").unwrap();
+        notes
+            .create(epoch, note, "t1".into(), element, None)
+            .unwrap()
+    }
+
+    fn answer(revision: u64) -> NoteAnswer {
+        NoteAnswer {
+            text: "bigger now".into(),
+            url: "http://a/".into(),
+            revision,
+            element_missing: false,
+        }
+    }
+
+    #[test]
+    fn a_note_moves_through_its_loop_and_refuses_skipped_steps() {
+        let mut notes = Notes::default();
+        let n = draft(&mut notes, 0);
+        assert_eq!(n.status, NoteStatus::Draft);
+        assert!(
+            notes.list(0, false).is_empty(),
+            "drafts stay with the person"
+        );
+        let ack = &[NoteStatus::Open];
+        let err = notes.step(0, &n.note, ack, NoteStatus::Acknowledged);
+        assert_eq!(err.unwrap_err().code, ErrorCode::NoteState);
+        assert!(notes.target(0, &n.note).is_err(), "a draft has no answer");
+
+        assert_eq!(notes.send(0).len(), 1);
+        assert!(notes.send(0).is_empty(), "sent once");
+        let (_, changed) = notes
+            .step(0, &n.note, ack, NoteStatus::Acknowledged)
+            .unwrap();
+        assert!(changed);
+        let (_, changed) = notes
+            .step(0, &n.note, ack, NoteStatus::Acknowledged)
+            .unwrap();
+        assert!(!changed, "acknowledging twice is harmless");
+        let target = notes.target(0, &n.note).unwrap();
+        let answered = notes
+            .answer(0, &n.note, &target, answer(2), vec![1, 2])
+            .unwrap();
+        assert_eq!(answered.status, NoteStatus::Answered);
+        assert_eq!(notes.image(0, &n.note, NoteImage::Answer).unwrap().1, 2);
+        let err = notes.image(0, &n.note, NoteImage::Pinned).unwrap_err();
+        assert_eq!(err.code, ErrorCode::NoteState);
+    }
+
+    /// Review R5 on #664: a capture that outlived a reopen does not undo it.
+    #[test]
+    fn an_answer_whose_note_changed_meanwhile_is_refused() {
+        let mut notes = Notes::default();
+        let n = draft(&mut notes, 0);
+        notes.send(0);
+        let first = notes.target(0, &n.note).unwrap();
+        let second = notes.target(0, &n.note).unwrap();
+        notes
+            .answer(0, &n.note, &second, answer(2), vec![1])
+            .unwrap();
+        notes
+            .step(0, &n.note, &[NoteStatus::Answered], NoteStatus::Open)
+            .unwrap();
+        let err = notes
+            .answer(0, &n.note, &first, answer(2), vec![1])
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NoteState);
+        assert_eq!(notes.list(0, false)[0].status, NoteStatus::Open);
+    }
+
+    /// Review R4 on #664: an expired id never names a newer note.
+    #[test]
+    fn notes_expire_with_their_context_and_their_ids_stay_retired() {
+        let mut notes = Notes::default();
+        let old = draft(&mut notes, 0);
+        assert_eq!(notes.list(1, true), []);
+        let err = notes.step(1, &old.note, &[NoteStatus::Draft], NoteStatus::Open);
+        assert_eq!(err.unwrap_err().code, ErrorCode::UnknownNote);
+        let new = draft(&mut notes, 1);
+        assert_ne!(new.note, old.note);
+        let err = notes.step(1, &old.note, &[NoteStatus::Draft], NoteStatus::Open);
+        assert_eq!(err.unwrap_err().code, ErrorCode::UnknownNote);
+    }
+}

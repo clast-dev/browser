@@ -16,7 +16,8 @@ use std::sync::Arc;
 use base64::Engine as _;
 use clast_browser_sdk::{
     Area, Client, ConsoleLog, Endpoint, Error, Evidence, EvidenceKind, Level, NetworkFilter,
-    NetworkLog, Notice, ResponseBody, Step, Tab, TraceSummary, WorkflowReport, describe_notice,
+    NetworkLog, Note, NoteImage, Notice, ResponseBody, Step, Tab, TraceSummary, WorkflowReport,
+    describe_notice,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -276,6 +277,7 @@ enum Kind {
 type Arg = (&'static str, Kind, bool);
 
 const TAB: Arg = ("tab", Kind::Str, true);
+const NOTE: Arg = ("note", Kind::Str, true);
 const LEVELS: &[&str] = &["debug", "info", "warning", "error"];
 
 /// The arguments of each tool.
@@ -310,6 +312,10 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         "tabs" => &[],
         "workflow" => &[TAB, ("steps", Kind::Steps, true)],
         "evidence" => &[("handle", Kind::Str, true)],
+        "notes" => &[],
+        "note_ack" => &[NOTE],
+        "note_answer" => &[NOTE, ("text", Kind::Str, true)],
+        "note_image" => &[NOTE, ("image", Kind::OneOf(&["pinned", "answer"]), true)],
         _ => return None,
     })
 }
@@ -597,6 +603,39 @@ impl Session {
                     })],
                 }
             }
+            "notes" => {
+                let notes = c.list_notes(false).await;
+                *notice = c.take_notice();
+                let notes = notes?;
+                let text = if notes.is_empty() {
+                    "no notes".to_owned()
+                } else {
+                    notes.iter().map(note_text).collect::<Vec<_>>().join("\n\n")
+                };
+                vec![text_item(text)]
+            }
+            "note_ack" | "note_answer" => {
+                let note = if name == "note_ack" {
+                    c.acknowledge_note(arg("note")).await
+                } else {
+                    c.answer_note(arg("note"), arg("text")).await
+                };
+                *notice = c.take_notice();
+                vec![text_item(note_text(&note?))]
+            }
+            "note_image" => {
+                let image = match arg("image") {
+                    "pinned" => NoteImage::Pinned,
+                    _ => NoteImage::Answer,
+                };
+                let shot = c.note_image(arg("note"), image).await;
+                *notice = c.take_notice();
+                vec![json!({
+                    "type": "image",
+                    "mimeType": "image/png",
+                    "data": base64::engine::general_purpose::STANDARD.encode(shot?.png),
+                })]
+            }
             other => unreachable!("parse_call admits only known tools, not {other}"),
         };
         if broken {
@@ -800,6 +839,41 @@ fn workflow_text(tab: &Tab, total: usize, r: &WorkflowReport) -> String {
     out.join("\n")
 }
 
+/// A note for an agent: what the person asked, on which element, and the
+/// last answer. The element's line is page text; the note's text is the
+/// person's.
+fn note_text(n: &Note) -> String {
+    let status = serde_json::to_value(n.status).unwrap_or_default();
+    let status = status.as_str().unwrap_or("unknown");
+    let shot = if n.screenshot {
+        "; pinned screenshot: note_image with image pinned"
+    } else {
+        ""
+    };
+    let mut text = format!(
+        "note {} ({status}) on tab {} at revision {} of {}{shot}\nelement (ref {} in that revision):\n{}\nthe person wrote: {}",
+        n.note,
+        n.tab,
+        n.revision,
+        n.url,
+        n.r#ref,
+        n.element.marked(),
+        n.text
+    );
+    if let Some(a) = &n.answer {
+        let missing = if a.element_missing {
+            "; ELEMENT MISSING: no element like it in that revision, the capture is the viewport"
+        } else {
+            ""
+        };
+        text.push_str(&format!(
+            "\nanswer at revision {} of {}{missing}: {}",
+            a.revision, a.url, a.text
+        ));
+    }
+    text
+}
+
 fn text_item(text: String) -> Value {
     json!({ "type": "text", "text": text })
 }
@@ -945,6 +1019,32 @@ fn tools() -> Value {
             "name": "evidence",
             "description": format!("Fetch a snapshot or screenshot a workflow captured, by the handle it printed. Handles belong to this session's workspace and expire when its browser restarts or newer evidence pushes them out. {UNTRUSTED_NOTE}"),
             "inputSchema": schema(json!({ "handle": { "type": "string" } }), &["handle"]),
+        },
+        {
+            "name": "notes",
+            "description": format!("Notes the person sent you, pinned on page elements, oldest first: id, status, tab, the element, what the person wrote, and your last answer. Take one on with note_ack, fix it, reload the page, then note_answer. {UNTRUSTED_NOTE}"),
+            "inputSchema": schema(json!({}), &[]),
+        },
+        {
+            "name": "note_ack",
+            "description": "Tell the person you took a note on.",
+            "inputSchema": schema(json!({ "note": { "type": "string", "description": "Note id, such as n1." } }), &["note"]),
+        },
+        {
+            "name": "note_answer",
+            "description": "Answer a note once the fix shows in its tab (reload or navigate first). The service captures the note's element at the tab's current revision, found again by its role and name, for the person to check. If the element is gone, the answer says so and captures the viewport.",
+            "inputSchema": schema(json!({
+                "note": { "type": "string", "description": "Note id, such as n1." },
+                "text": { "type": "string", "description": "What you changed, for the person." },
+            }), &["note", "text"]),
+        },
+        {
+            "name": "note_image",
+            "description": "PNG of a note's element: as pinned by the person (pinned), or your answer's capture (answer).",
+            "inputSchema": schema(json!({
+                "note": { "type": "string", "description": "Note id, such as n1." },
+                "image": { "type": "string", "enum": ["pinned", "answer"] },
+            }), &["note", "image"]),
         },
         {
             "name": "chromium_trace_start",

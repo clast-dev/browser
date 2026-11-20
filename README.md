@@ -97,7 +97,9 @@ browser without seeing each other's tabs. Its tools are `open`, `navigate`,
 `snapshot`, `click`, `type`, `screenshot` (viewport, full page or one element),
 `tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
 ref. `workflow` runs several steps in one call and `evidence` fetches what it
-captured (see [Workflows](#workflows)). The evidence tools are `console`,
+captured (see [Workflows](#workflows)). `notes`, `note_ack`, `note_answer`
+and `note_image` work the person's notes (see [Notes](#notes)). The evidence
+tools are `console`,
 `network` and `response_body`, plus
 `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start` and
 `chromium_record_stop` for the `chromium.*` operations below. MCP clients such
@@ -257,6 +259,8 @@ requests. Events come in order, from the subscribe on:
   a call that was already running may still come. An idle exit is
   announced when it happens. A crash is announced once, as soon as a call
   in flight at the crash, the next call or the idle check notices it.
+- `note_changed`: a note was sent or changed status (see [Notes](#notes)).
+  Creating a draft sends nothing.
 
 Events never cross workspaces. Tab ids are the ones the client uses (`t1@1`
 after a restart), and the stream outlasts restarts and crashes.
@@ -269,6 +273,37 @@ should list its tabs again. A slow subscriber never holds up the service or
 other clients. The stream ends when the client sends anything or hangs up.
 A tab that closes itself (`window.close`) sends no `tab_closed`; the next
 `list_tabs` drops it.
+
+## Notes
+
+A person pins a note on an element, an agent fixes it and answers with a
+capture, and the person resolves it. The SDK has every step; the MCP server
+gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
+
+1. `Client::create_note(tab, ref, revision, text, screenshot)` pins a draft on
+   the element behind a ref of the tab's current revision (`stale_ref`
+   otherwise), optionally with a PNG of the element. Drafts queue with the
+   person: agents do not list them and no event announces them.
+2. `send_notes` sends every draft: each becomes `open` and sends
+   `note_changed`.
+3. The agent lists the notes and acknowledges one (`acknowledged`).
+4. After its fix shows in the tab (a reload or navigation), the agent answers.
+   The service finds the element again in the tab's current snapshot by its
+   path: its line without the ref (`- button "Save"`) under its ancestors'
+   lines (the document's own line, its title, left out), and its place among
+   the elements on that path. It keeps a PNG of it with the revision. When
+   nothing is on the path, or a different number of elements is so the note's
+   one cannot be told apart, the answer is flagged `element_missing` and the
+   capture is the viewport. A fix that hot reloads the page keeps its
+   revision; the capture still shows the page as it is now.
+5. The person resolves the note, or reopens it (`open` again, keeping the
+   last answer).
+
+Notes belong to their workspace: another workspace's note id answers
+`unknown_note`. They expire with the workspace's browser context, like
+workflow evidence, because their tabs do. A workspace keeps at most 256
+notes and 64 MiB of note PNGs (`note_limit`); a note's text is at most 4 KiB.
+A step its status does not allow, such as answering a draft, is `note_state`.
 
 ## Test
 

@@ -25,8 +25,8 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 pub use clast_browser_protocol::{
     Area, Condition, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Event,
     EvidenceHandle, EvidenceKind, FailedStep, Level, LoadState, LoadTimings, LongTask, NetworkLog,
-    NetworkRequest, Notice, Recording, ResponseBody, Role, Snapshot, Step, Target, TraceSummary,
-    Untrusted, Usage, WorkflowReport,
+    NetworkRequest, Note, NoteAnswer, NoteImage, NoteStatus, Notice, Recording, ResponseBody, Role,
+    Snapshot, Step, Target, TraceSummary, Untrusted, Usage, WorkflowReport,
 };
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
@@ -457,6 +457,86 @@ impl Client {
             partial: Vec::new(),
             _writer: self.writer,
         })
+    }
+
+    /// Pins a draft note on the element behind `r`, a ref from the tab's
+    /// snapshot at `revision`. With `screenshot`, the service keeps a PNG
+    /// of the element ([`NoteImage::Pinned`]). Agents see the note only
+    /// after [`Client::send_notes`].
+    pub async fn create_note(
+        &mut self,
+        tab: &Tab,
+        r: &str,
+        revision: u64,
+        text: &str,
+        screenshot: bool,
+    ) -> Result<Note> {
+        self.note(Op::NoteCreate {
+            tab: tab.0.clone(),
+            r#ref: r.to_owned(),
+            revision,
+            text: text.to_owned(),
+            screenshot,
+        })
+        .await
+    }
+
+    /// Sends every draft note to the workspace's agents; returns them.
+    pub async fn send_notes(&mut self) -> Result<Vec<Note>> {
+        self.notes(Op::NoteSend).await
+    }
+
+    /// The workspace's notes, oldest first; drafts only with `drafts`.
+    pub async fn list_notes(&mut self, drafts: bool) -> Result<Vec<Note>> {
+        self.notes(Op::NoteList { drafts }).await
+    }
+
+    pub async fn acknowledge_note(&mut self, note: &str) -> Result<Note> {
+        let note = note.to_owned();
+        self.note(Op::NoteAck { note }).await
+    }
+
+    /// Answers with a capture of the note's element at the tab's current
+    /// revision; [`NoteAnswer::element_missing`] when it is gone.
+    pub async fn answer_note(&mut self, note: &str, text: &str) -> Result<Note> {
+        let (note, text) = (note.to_owned(), text.to_owned());
+        self.note(Op::NoteAnswer { note, text }).await
+    }
+
+    pub async fn resolve_note(&mut self, note: &str) -> Result<Note> {
+        let note = note.to_owned();
+        self.note(Op::NoteResolve { note }).await
+    }
+
+    /// Opens the note again; it keeps its last answer.
+    pub async fn reopen_note(&mut self, note: &str) -> Result<Note> {
+        let note = note.to_owned();
+        self.note(Op::NoteReopen { note }).await
+    }
+
+    pub async fn note_image(&mut self, note: &str, image: NoteImage) -> Result<Screenshot> {
+        let note = note.to_owned();
+        match self.request(Op::NoteImage { note, image }).await? {
+            Reply::Screenshot {
+                png_base64,
+                revision,
+            } => Screenshot::decode(png_base64, revision),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn note(&mut self, op: Op) -> Result<Note> {
+        match self.request(op).await? {
+            Reply::Note(note) => Ok(*note),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn notes(&mut self, op: Op) -> Result<Vec<Note>> {
+        match self.request(op).await? {
+            Reply::Notes { notes } => Ok(notes),
+            other => Err(unexpected(other)),
+        }
     }
 
     async fn done(&mut self, op: Op) -> Result<()> {

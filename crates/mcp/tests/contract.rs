@@ -281,6 +281,10 @@ async fn lists_the_tools() {
             "response_body",
             "workflow",
             "evidence",
+            "notes",
+            "note_ack",
+            "note_answer",
+            "note_image",
             "chromium_trace_start",
             "chromium_trace_stop",
             "chromium_record_start",
@@ -930,4 +934,137 @@ async fn a_workflow_runs_in_one_call_and_its_evidence_is_fetched_by_handle() {
             .await;
         assert!(err.starts_with("bad_request: "), "{steps}: {err}");
     }
+}
+
+// #664: the notes loop, the person on the SDK and the agent on MCP, in one
+// workspace.
+#[tokio::test]
+async fn a_note_goes_from_the_person_to_the_agent_and_back() {
+    use clast_browser_sdk::{Client, Event, NoteImage, NoteStatus, Tab};
+    let (browser, base) = (browser().await, fixtures().await);
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let socket = browser.state.path().join("browser.sock");
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut person = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut events = Client::connect(&socket, &grant.token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
+    let mut agent = Mcp::start_with(|cmd| {
+        cmd.env_clear()
+            .env("CLAST_BROWSER_SOCKET", &socket)
+            .env("CLAST_BROWSER_TOKEN", &grant.token);
+    })
+    .await;
+
+    let url = format!("{base}/counter.html");
+    let tab = person.open_tab(Some(&url)).await.unwrap();
+    let snap = person.snapshot(&tab).await.unwrap();
+    let button = ref_of(&snap.content.text, r#"button "Add one""#);
+    let note = person
+        .create_note(
+            &tab,
+            &button,
+            snap.revision,
+            "make this button bigger",
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agent.ok("notes", json!({})).await,
+        "no notes",
+        "a draft stays with the person"
+    );
+    person.send_notes().await.unwrap();
+
+    let listed = agent.ok("notes", json!({})).await;
+    assert!(
+        listed.contains(&format!("note {} (open) on tab {}", note.note, tab.0)),
+        "{listed}"
+    );
+    assert!(listed.contains(r#"- button "Add one""#), "{listed}");
+    assert!(
+        listed.contains("the person wrote: make this button bigger"),
+        "{listed}"
+    );
+    let (err, pinned) = agent
+        .tool(
+            "note_image",
+            json!({ "note": note.note, "image": "pinned" }),
+        )
+        .await;
+    assert!(!err);
+    assert!(png_size(&pinned).0 > 0);
+    let acked = agent.ok("note_ack", json!({ "note": note.note })).await;
+    assert!(acked.contains("(acknowledged)"), "{acked}");
+
+    // The agent's fix lands as a new document in the person's tab.
+    agent
+        .ok("navigate", json!({ "tab": tab.0, "url": url }))
+        .await;
+    let answered = agent
+        .ok(
+            "note_answer",
+            json!({ "note": note.note, "text": "made it bigger" }),
+        )
+        .await;
+    assert!(answered.contains("(answered)"), "{answered}");
+    assert!(!answered.contains("ELEMENT MISSING"), "{answered}");
+    let (err, capture) = agent
+        .tool(
+            "note_image",
+            json!({ "note": note.note, "image": "answer" }),
+        )
+        .await;
+    assert!(!err && png_size(&capture).0 > 0, "{capture:?}");
+
+    let seen = person.list_notes(false).await.unwrap();
+    let answer = seen[0].answer.clone().expect("answered");
+    assert!(answer.revision > note.revision, "{answer:?} after {note:?}");
+    assert!(!answer.element_missing);
+    assert_eq!(answer.text, "made it bigger");
+    let shot = person
+        .note_image(&note.note, NoteImage::Answer)
+        .await
+        .unwrap();
+    assert_eq!(shot.revision, answer.revision);
+    assert_eq!(
+        person.tab_info(&Tab(tab.0.clone())).await.unwrap().revision,
+        answer.revision
+    );
+    let resolved = person.resolve_note(&note.note).await.unwrap();
+    assert_eq!(resolved.status, NoteStatus::Resolved);
+
+    // The person's stream heard each step the agent took.
+    let mut statuses = Vec::new();
+    while statuses.last() != Some(&NoteStatus::Resolved) {
+        let event = tokio::time::timeout(REPLY_TIMEOUT, events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Event::NoteChanged { note: n, status } = event {
+            assert_eq!(n, note.note);
+            statuses.push(status);
+        }
+    }
+    assert_eq!(
+        statuses,
+        [
+            NoteStatus::Open,
+            NoteStatus::Acknowledged,
+            NoteStatus::Answered,
+            NoteStatus::Resolved
+        ]
+    );
+    let err = agent.err("note_ack", json!({ "note": "n99" })).await;
+    assert!(err.starts_with("unknown_note: "), "{err}");
 }

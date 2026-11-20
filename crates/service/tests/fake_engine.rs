@@ -9,8 +9,8 @@ use std::time::Duration;
 use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
 use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, Evidence, EvidenceKind, LoadState, Notice, Role, Step, Subscription,
-    Tab, Untrusted,
+    Client, ErrorCode, Event, Evidence, EvidenceKind, LoadState, NoteStatus, Notice, Role, Step,
+    Subscription, Tab, Untrusted,
 };
 use clast_browser_service::Service;
 use serde_json::json;
@@ -902,4 +902,113 @@ async fn notices_reach_the_stream_too() {
         notice: Notice::Restarted,
     };
     assert!(got.contains(&opened) && got.contains(&notice), "{got:?}");
+}
+
+// #664: notes.
+
+/// The next note event, skipping the tabs' own events.
+async fn next_note(events: &mut Subscription) -> (String, NoteStatus) {
+    loop {
+        if let Event::NoteChanged { note, status } = next(events).await {
+            return (note, status);
+        }
+    }
+}
+
+#[tokio::test]
+async fn drafts_wake_no_agent_until_the_person_sends_them() {
+    let running = start().await;
+    let (mut ws, mut events) = subscribed(&running).await;
+    let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let revision = ws.tab_info(&tab).await.unwrap().revision;
+
+    let note = ws
+        .create_note(&tab, "e1", revision, "make it blue", false)
+        .await
+        .unwrap();
+    assert_eq!(note.status, NoteStatus::Draft);
+    assert_eq!(note.element.text, "- button \"Fake button\"");
+    assert_eq!(note.element.origin, "http://fixture.test");
+    assert_eq!(ws.list_notes(false).await.unwrap(), []);
+    let err = ws.acknowledge_note(&note.note).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NoteState), "{err}");
+
+    let sent = ws.send_notes().await.unwrap();
+    assert_eq!(sent.len(), 1);
+    // The first note event is the send: creating the draft sent none.
+    assert_eq!(
+        next_note(&mut events).await,
+        (note.note.clone(), NoteStatus::Open)
+    );
+    let acked = ws.acknowledge_note(&note.note).await.unwrap();
+    assert_eq!(acked.status, NoteStatus::Acknowledged);
+    assert_eq!(
+        next_note(&mut events).await,
+        (note.note.clone(), NoteStatus::Acknowledged)
+    );
+    let resolved = ws.resolve_note(&note.note).await.unwrap();
+    assert_eq!(resolved.status, NoteStatus::Resolved);
+    let err = ws.resolve_note(&note.note).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NoteState), "{err}");
+
+    // A ref of another revision, or one the page never had, pins nothing.
+    let err = ws
+        .create_note(&tab, "e1", revision + 1, "x", false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    let err = ws
+        .create_note(&tab, "e9", revision, "x", false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownRef), "{err}");
+    // The fake engine takes no screenshots, so it cannot keep one.
+    let err = ws
+        .create_note(&tab, "e1", revision, "x", true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+}
+
+#[tokio::test]
+async fn notes_stay_in_their_workspace_and_expire_with_its_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let config = clast_browser_service::Config {
+        files_dir: dir.path().join("files"),
+        max_loaded_tabs: None,
+        relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+    };
+    let (service, owner) = Service::with_config(FakeEngine, config);
+    tokio::spawn(service.clone().serve(listener));
+    let running = Running {
+        socket,
+        owner,
+        _dir: dir,
+    };
+    let mut ws = running.workspace().await;
+    let mut other = running.workspace().await;
+    let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let revision = ws.tab_info(&tab).await.unwrap().revision;
+    let note = ws
+        .create_note(&tab, "e1", revision, "fix", false)
+        .await
+        .unwrap();
+    ws.send_notes().await.unwrap();
+
+    assert_eq!(other.list_notes(true).await.unwrap(), []);
+    let err = other.acknowledge_note(&note.note).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownNote), "{err}");
+    assert_eq!(
+        ws.list_notes(false).await.unwrap().len(),
+        1,
+        "still the owner's"
+    );
+
+    assert!(service.exit_if_idle(Duration::ZERO).await);
+    assert_eq!(ws.list_notes(true).await.unwrap(), []);
+    assert_eq!(ws.take_notice(), Some(Notice::Restarted));
+    let err = ws.acknowledge_note(&note.note).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownNote), "{err}");
 }

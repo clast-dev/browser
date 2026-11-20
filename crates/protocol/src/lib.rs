@@ -117,6 +117,12 @@ pub enum Event {
     BrowserExited {
         crashed: bool,
     },
+    /// A note left the drafts or changed status. Creating a draft sends
+    /// nothing, so annotating never wakes an agent before the person sends.
+    NoteChanged {
+        note: String,
+        status: NoteStatus,
+    },
     /// An event this client does not know yet, from a newer service.
     #[serde(other)]
     Unknown,
@@ -282,6 +288,113 @@ pub enum Op {
     /// reads too slowly misses events and gets [`Event::Lagged`]; it never
     /// holds up the service.
     Subscribe,
+    /// Pins a draft note on the element behind `ref`, which must belong to
+    /// the tab's current `revision`. With `screenshot`, keeps a PNG of the
+    /// element. Drafts stay with the person until [`Op::NoteSend`].
+    NoteCreate {
+        tab: String,
+        r#ref: String,
+        revision: u64,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        screenshot: bool,
+    },
+    /// Sends every draft: they become `open` and each sends
+    /// [`Event::NoteChanged`]. Replies with the notes it sent.
+    NoteSend,
+    /// The workspace's notes in the order they were created; drafts only
+    /// with `drafts`.
+    NoteList {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drafts: bool,
+    },
+    /// An agent took the note on.
+    NoteAck {
+        note: String,
+    },
+    /// Answers the note with a capture: a PNG of its element in the tab's
+    /// current revision, found again by its role and name. When the
+    /// element is gone, the capture is the viewport and the answer is
+    /// flagged `element_missing`.
+    NoteAnswer {
+        note: String,
+        text: String,
+    },
+    /// The person accepts the answer; the note is done.
+    NoteResolve {
+        note: String,
+    },
+    /// The person rejects the answer: the note is `open` again and keeps
+    /// its last answer.
+    NoteReopen {
+        note: String,
+    },
+    /// A note's PNG as a [`Reply::Screenshot`]: the one taken when it was
+    /// pinned, or its answer's capture.
+    NoteImage {
+        note: String,
+        image: NoteImage,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteImage {
+    Pinned,
+    Answer,
+}
+
+/// Where a note is in its loop: `draft` → `open` → `acknowledged` →
+/// `answered` → `resolved`, and `answered` or `resolved` back to `open`
+/// when reopened.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteStatus {
+    Draft,
+    Open,
+    Acknowledged,
+    Answered,
+    Resolved,
+    /// A status this client does not know yet, from a newer service.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A note a person pinned on an element. Its `text` is the person's; the
+/// element's role and name come from the page and are untrusted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Note {
+    pub note: String,
+    pub tab: String,
+    /// The document and revision the note was pinned on.
+    pub url: String,
+    pub revision: u64,
+    /// The ref the note was pinned on, valid only in `revision`.
+    pub r#ref: String,
+    /// The element's snapshot line without its ref, such as
+    /// `- button "Save"`.
+    pub element: Untrusted,
+    pub text: String,
+    pub status: NoteStatus,
+    /// A PNG of the element was kept when it was pinned
+    /// ([`NoteImage::Pinned`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub screenshot: bool,
+    /// The latest answer, kept when the note is reopened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<NoteAnswer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NoteAnswer {
+    pub text: String,
+    /// The document and revision the capture ([`NoteImage::Answer`]) shows.
+    pub url: String,
+    pub revision: u64,
+    /// No element with the note's role and name was in that revision: the
+    /// capture is the viewport.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub element_missing: bool,
 }
 
 /// One step of a workflow, such as `{"step":"click","selector":"#go"}` or
@@ -516,6 +629,10 @@ pub enum Reply {
     Recording(Recording),
     Usage(Usage),
     Workflow(WorkflowReport),
+    Note(Box<Note>),
+    Notes {
+        notes: Vec<Note>,
+    },
 }
 
 /// The outcome of a workflow in one reply. Evidence comes as handles, so a
@@ -784,6 +901,14 @@ pub enum ErrorCode {
     /// and their ids answer `unknown_tab`. The call after it runs in a new
     /// browser.
     BrowserCrashed,
+    /// The note is not this workspace's, or it expired with the
+    /// workspace's browser context.
+    UnknownNote,
+    /// The note's status does not allow this step, such as answering a
+    /// draft or resolving a resolved note.
+    NoteState,
+    /// The workspace holds as many notes, or note image bytes, as it may.
+    NoteLimit,
     Engine,
     /// A code this client does not know yet, from a newer service. New
     /// codes are added without a protocol version change; the message
@@ -1008,6 +1133,48 @@ mod tests {
             serde_json::to_string(&Op::Subscribe).unwrap(),
             r#"{"op":"subscribe"}"#
         );
+    }
+
+    /// #664: note ops and events on the wire; defaults stay off the line.
+    #[test]
+    fn notes_on_the_wire() {
+        let create = Op::NoteCreate {
+            tab: "t1".into(),
+            r#ref: "e3".into(),
+            revision: 2,
+            text: "bigger".into(),
+            screenshot: false,
+        };
+        let line = serde_json::to_string(&create).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"note_create","tab":"t1","ref":"e3","revision":2,"text":"bigger"}"#
+        );
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), create);
+        let image = Op::NoteImage {
+            note: "n1".into(),
+            image: NoteImage::Answer,
+        };
+        assert_eq!(
+            serde_json::to_string(&image).unwrap(),
+            r#"{"op":"note_image","note":"n1","image":"answer"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Op::NoteList { drafts: false }).unwrap(),
+            r#"{"op":"note_list"}"#
+        );
+        let changed = Event::NoteChanged {
+            note: "n1".into(),
+            status: NoteStatus::Acknowledged,
+        };
+        let line = serde_json::to_string(&changed).unwrap();
+        assert_eq!(
+            line,
+            r#"{"kind":"note_changed","note":"n1","status":"acknowledged"}"#
+        );
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), changed);
+        let newer: NoteStatus = serde_json::from_str(r#""archived""#).unwrap();
+        assert_eq!(newer, NoteStatus::Unknown);
     }
 
     #[test]
