@@ -2413,3 +2413,200 @@ async fn a_leased_tab_that_closes_itself_frees_its_lease() {
         }
     }
 }
+
+// #666: element picker
+
+/// The next pick event of `tab`, with the events before it.
+async fn pick_result(events: &mut Subscription, tab: &str) -> Event {
+    let seen = events_until(
+        events,
+        |e| matches!(e, Event::Picked { tab: t, .. } | Event::PickCancelled { tab: t } if t == tab),
+    )
+    .await;
+    seen.into_iter().last().unwrap()
+}
+
+/// A person's click on the button (the pick is what takes it), then the
+/// ref the pick returns: the snapshot's own for that element, accepted by
+/// click, with the page unchanged by the picking click itself.
+#[tokio::test]
+async fn a_picked_element_is_a_ref_snapshot_and_click_accept() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    let button = ref_of(&snap.content.text, "Add one");
+
+    ws.pick_start(&tab).await.unwrap();
+    let again = ws.pick_start(&tab).await.unwrap_err();
+    assert_eq!(again.code(), Some(ErrorCode::Busy), "{again}");
+    ws.click(&tab, &button).await.unwrap();
+    let Event::Picked {
+        r#ref,
+        bounds,
+        revision,
+        ..
+    } = pick_result(&mut events, &tab.0).await
+    else {
+        panic!("the click did not pick");
+    };
+    assert_eq!(r#ref, button, "the snapshot's ref for the same element");
+    assert_eq!(revision, snap.revision);
+    assert!(bounds.width > 0.0 && bounds.height > 0.0, "{bounds:?}");
+    let text = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(text.contains("Count: 0"), "the page never saw the click");
+
+    // The pick is over: the page takes clicks again, by the returned ref.
+    ws.click(&tab, &r#ref).await.unwrap();
+    let text = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(text.contains("Count: 1"), "{text}");
+
+    // Another pick works, and cancelling it is an event too.
+    ws.pick_start(&tab).await.unwrap();
+    ws.pick_cancel(&tab).await.unwrap();
+    assert_eq!(
+        pick_result(&mut events, &tab.0).await,
+        Event::PickCancelled { tab: tab.0.clone() }
+    );
+    ws.pick_cancel(&tab).await.unwrap();
+    let console = ws.console(&tab, None).await.unwrap();
+    assert!(console.messages.is_empty(), "{console:?}");
+}
+
+/// A pick ends with its document: the page navigating cancels it.
+#[tokio::test]
+async fn a_navigation_cancels_the_pick() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    ws.pick_start(&tab).await.unwrap();
+    ws.navigate(&tab, &format!("{base}/other.html"))
+        .await
+        .unwrap();
+    assert_eq!(
+        pick_result(&mut events, &tab.0).await,
+        Event::PickCancelled { tab: tab.0.clone() }
+    );
+    ws.pick_start(&tab).await.unwrap();
+}
+
+/// A tab evicted under the cap while it picks still settles its pick, and
+/// ending the pick of an unloaded tab does not load it again.
+#[tokio::test]
+async fn an_unloaded_tab_settles_its_pick_and_stays_unloaded() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--max-loaded-tabs", "1", "--unload-idle-after", "off"]);
+    })
+    .await;
+    let token = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap()
+        .token;
+    let connect = || Client::connect(&service.socket, &token);
+    let mut events = connect().await.unwrap().subscribe().await.unwrap();
+    let mut ws = connect().await.unwrap();
+    let a = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    ws.pick_start(&a).await.unwrap();
+    ws.open_tab(None).await.unwrap(); // unloads `a`
+
+    assert_eq!(
+        pick_result(&mut events, &a.0).await,
+        Event::PickCancelled { tab: a.0.clone() }
+    );
+    let before = ws.usage().await.unwrap();
+    assert_eq!((before.loaded_tabs, before.unloaded_tabs), (1, 1));
+    ws.pick_cancel(&a).await.unwrap();
+    let after = ws.usage().await.unwrap();
+    assert_eq!(after, before, "a cancel loaded the tab again");
+}
+
+/// Picking inside a closed shadow root names the element there, with the
+/// snapshot's own ref for it, not the component's host.
+#[tokio::test]
+async fn a_pick_inside_a_closed_shadow_root_names_the_inner_element() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/closed-shadow.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    let inside = ref_of(&snap.content.text, "Inside");
+
+    ws.pick_start(&tab).await.unwrap();
+    ws.click(&tab, &inside).await.unwrap();
+    let Event::Picked { r#ref, bounds, .. } = pick_result(&mut events, &tab.0).await else {
+        panic!("the click did not pick");
+    };
+    assert_eq!(r#ref, inside);
+    assert!(bounds.width > 0.0 && bounds.height > 0.0, "{bounds:?}");
+    let text = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(text.contains("nothing clicked"), "the page saw no click");
+    ws.click(&tab, &r#ref).await.unwrap();
+    let text = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(text.contains("inside clicked"), "{text}");
+}
+
+/// Starting a pick on an unloaded tab loads it again and says so, as every
+/// call that needs the page does.
+#[tokio::test]
+async fn a_pick_on_an_unloaded_tab_reports_the_reload() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--max-loaded-tabs", "1", "--unload-idle-after", "off"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let a = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    ws.open_tab(None).await.unwrap(); // unloads `a`
+    assert_eq!(ws.take_notice(), None);
+    ws.pick_start(&a).await.unwrap();
+    assert!(
+        matches!(ws.take_notice(), Some(Notice::Reloaded { tab, .. }) if tab == a.0),
+        "the reload was not reported"
+    );
+}
+
+/// Pages the pick must hit as a click does: a button under a decoration
+/// that lets pointer events through, and one in a modal dialog.
+#[tokio::test]
+async fn a_pick_names_what_a_click_hits_under_decoration_and_in_a_modal() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    for (page, name, clicked) in [
+        ("overlaid", "Under glass", "button clicked"),
+        ("modal", "In dialog", "dialog clicked"),
+    ] {
+        let tab = ws
+            .open_tab(Some(&format!("{base}/{page}.html")))
+            .await
+            .unwrap();
+        let snap = ws.snapshot(&tab).await.unwrap();
+        let button = ref_of(&snap.content.text, name);
+        ws.pick_start(&tab).await.unwrap();
+        ws.click(&tab, &button).await.unwrap();
+        let Event::Picked { r#ref, .. } = pick_result(&mut events, &tab.0).await else {
+            panic!("{page}: the click did not pick");
+        };
+        assert_eq!(r#ref, button, "{page}");
+        ws.click(&tab, &r#ref).await.unwrap();
+        let text = ws.snapshot(&tab).await.unwrap().content.text;
+        assert!(text.contains(clicked), "{page}: {text}");
+    }
+}

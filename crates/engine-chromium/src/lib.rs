@@ -7,6 +7,7 @@ mod events;
 mod evidence;
 mod movie;
 mod navigation;
+mod pick;
 mod release;
 mod snapshot;
 mod trace;
@@ -178,6 +179,7 @@ impl Engine for Chromium {
             Capability::ChromiumRecord,
             Capability::Budget,
             Capability::Events,
+            Capability::Pick,
             Capability::Takeover,
         ]
     }
@@ -443,6 +445,10 @@ struct Tab {
     tracing: std::sync::atomic::AtomicBool,
     /// The running recording, if any; unloading would end it.
     recording: Mutex<Option<Recorder>>,
+    /// The running element pick, if any ([`pick`]).
+    picking: std::sync::Mutex<Option<pick::Picking>>,
+    /// Starts and cancels of a pick take turns ([`pick`]).
+    pick_gate: Mutex<()>,
 }
 
 /// A running recording: `stop` ends it, `done` finishes its file.
@@ -486,6 +492,14 @@ impl Drop for Tab {
         // A closed tab's recording is discarded with its unfinished file.
         if let Some(r) = self.recording.get_mut().take() {
             r.done.abort();
+        }
+        if let Some(p) = self
+            .picking
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            p.task.abort();
         }
     }
 }
@@ -809,6 +823,8 @@ impl Shared {
             registry.insert(id.to_owned(), Slot::Unloaded(Box::new(parked)));
             tab
         };
+        self.settle_pick_on_unload(&mut tab, &TabId(id.to_owned()))
+            .await;
         // Read while no call can change the page: what it shows now.
         let info = self.target_info(target).await;
         let closed = match &info {
@@ -1093,6 +1109,8 @@ impl Shared {
             last_used: std::sync::Mutex::new(Instant::now()),
             tracing: Default::default(),
             recording: Mutex::default(),
+            picking: Default::default(),
+            pick_gate: Mutex::default(),
         };
         self.call(&tab, "Page.enable", json!({})).await?;
         self.call(&tab, "Runtime.enable", json!({})).await?;
@@ -1107,6 +1125,13 @@ impl Shared {
             &tab,
             "Page.addScriptToEvaluateOnNewDocument",
             json!({ "source": events::TITLE_WATCH, "worldName": events::TITLE_WORLD }),
+        )
+        .await?;
+        // The element picker's report, from its own isolated world only.
+        self.call(
+            &tab,
+            "Runtime.addBinding",
+            json!({ "name": pick::BINDING, "executionContextName": pick::WORLD }),
         )
         .await?;
         // Chromium keeps bodies for `response_body` within these bounds; a
@@ -1729,6 +1754,14 @@ impl Context for ChromiumContext {
         )
         .await?;
         self.checked_click(&tab, r, node, x, y).await
+    }
+
+    async fn pick_start(&self, tab: &TabId) -> Result<()> {
+        self.start_pick(tab).await
+    }
+
+    async fn pick_cancel(&self, tab: &TabId) -> Result<()> {
+        self.end_pick(tab).await
     }
 
     async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<String>> {

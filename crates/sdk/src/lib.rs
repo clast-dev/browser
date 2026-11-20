@@ -23,7 +23,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub use clast_browser_protocol::{
-    Area, Condition, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Event,
+    Area, Bounds, Condition, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Event,
     EvidenceHandle, EvidenceKind, FailedStep, Level, LoadState, LoadTimings, LongTask, NetworkLog,
     NetworkRequest, Note, NoteAnswer, NoteImage, NoteStatus, Notice, Recording, ResponseBody, Role,
     Snapshot, Step, Target, TraceSummary, Untrusted, Usage, WorkflowReport,
@@ -265,6 +265,19 @@ impl Client {
     /// Reloads the page and waits for it to load.
     pub async fn reload(&mut self, tab: &Tab) -> Result<()> {
         self.done(Op::Reload { tab: tab.0.clone() }).await
+    }
+
+    /// Starts picking an element on the tab: the page highlights what the
+    /// pointer is over, a click picks it and Escape cancels. Returns at
+    /// once; the result is an [`Event::Picked`] or [`Event::PickCancelled`]
+    /// on a [`Client::subscribe`] stream. Its ref works like a snapshot's.
+    pub async fn pick_start(&mut self, tab: &Tab) -> Result<()> {
+        self.done(Op::PickStart { tab: tab.0.clone() }).await
+    }
+
+    /// Ends the tab's pick; does nothing when none runs.
+    pub async fn pick_cancel(&mut self, tab: &Tab) -> Result<()> {
+        self.done(Op::PickCancel { tab: tab.0.clone() }).await
     }
 
     /// Stops a pending load. Use a second connection to interrupt an

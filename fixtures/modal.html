@@ -1,0 +1,10 @@
+<!doctype html>
+<title>Modal</title>
+<button>Behind</button>
+<dialog id="d">
+	<button onclick="log.textContent = 'dialog clicked'">In dialog</button>
+	<p id="log">nothing clicked</p>
+</dialog>
+<script>
+	d.showModal();
+</script>

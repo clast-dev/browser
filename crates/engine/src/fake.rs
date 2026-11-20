@@ -1,6 +1,8 @@
 //! An in-memory engine for tests: tabs are entries in a map and every
 //! snapshot shows the same canned page. The selector `button` locates its
-//! visible button. It exercises SDK → socket → service →
+//! visible button, and a pick ends at once on that button
+//! unless the tab's URL contains `pending`, which keeps it running until a
+//! cancel or a new document. It exercises SDK → socket → service →
 //! engine without a browser. Enable with the `fake` feature.
 
 use std::sync::Mutex;
@@ -8,8 +10,8 @@ use std::sync::Mutex;
 use tokio::sync::broadcast;
 
 use crate::{
-    Area, Capability, Context, EVENT_BUFFER, Engine, EngineError, LoadState, PageSnapshot, Result,
-    Screenshot, TabEvent, TabEventKind, TabId, TabInfo,
+    Area, Bounds, Capability, Context, EVENT_BUFFER, Engine, EngineError, LoadState, PageSnapshot,
+    Result, Screenshot, TabEvent, TabEventKind, TabId, TabInfo,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -32,6 +34,7 @@ impl Engine for FakeEngine {
             Capability::Snapshot,
             Capability::Locate,
             Capability::Events,
+            Capability::Pick,
             Capability::Takeover,
         ]
     }
@@ -65,6 +68,7 @@ struct Page {
     revision: u64,
     next_ref: u64,
     current_ref: Option<u64>,
+    picking: bool,
 }
 
 impl Page {
@@ -81,6 +85,11 @@ impl Page {
     fn commit(&mut self) {
         self.revision += 1;
         self.current_ref = None;
+    }
+
+    /// A new document ends the pick; whether there was one.
+    fn end_pick(&mut self) -> bool {
+        std::mem::take(&mut self.picking)
     }
 
     /// Moves through history; returns the URL now shown and whether it is
@@ -116,6 +125,9 @@ impl FakeContext {
 
     /// What a page load sends: start, commit, title, load states.
     fn emit_load(&self, tab: &TabId, url: &str) {
+        if self.with_page(tab, Page::end_pick).unwrap_or(false) {
+            self.emit(tab, TabEventKind::PickCancelled);
+        }
         let url = url.to_owned();
         self.emit(tab, TabEventKind::NavigationStarted { url: url.clone() });
         self.emit(tab, TabEventKind::NavigationCommitted { url: url.clone() });
@@ -168,6 +180,7 @@ impl Context for FakeContext {
                     revision: 1,
                     next_ref: 0,
                     current_ref: None,
+                    picking: false,
                 },
             ));
             id
@@ -278,6 +291,42 @@ impl Context for FakeContext {
                 _ => Err(EngineError::UnknownRef(r.into())),
             }
         })?
+    }
+
+    async fn pick_start(&self, tab: &TabId) -> Result<()> {
+        let started = self.with_page(tab, |page| {
+            if page.picking {
+                return None;
+            }
+            let hold = page.history[page.index].0.contains("pending");
+            page.picking = hold;
+            Some((page.button_ref(), page.revision, hold))
+        })?;
+        let Some((r#ref, revision, hold)) = started else {
+            return Err(EngineError::Busy("a pick is already running".into()));
+        };
+        if !hold {
+            let bounds = Bounds {
+                x: 10.0,
+                y: 20.0,
+                width: 30.0,
+                height: 40.0,
+            };
+            let picked = TabEventKind::Picked {
+                r#ref,
+                bounds,
+                revision,
+            };
+            self.emit(tab, picked);
+        }
+        Ok(())
+    }
+
+    async fn pick_cancel(&self, tab: &TabId) -> Result<()> {
+        if self.with_page(tab, |page| std::mem::take(&mut page.picking))? {
+            self.emit(tab, TabEventKind::PickCancelled);
+        }
+        Ok(())
     }
 
     async fn forget_refs(&self, tab: &TabId) -> Result<()> {

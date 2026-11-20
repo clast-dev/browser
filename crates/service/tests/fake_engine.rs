@@ -9,8 +9,8 @@ use std::time::Duration;
 use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
 use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, Evidence, EvidenceKind, LoadState, NoteStatus, Notice, Role, Step,
-    Subscription, Tab, Untrusted,
+    Bounds, Client, ErrorCode, Event, Evidence, EvidenceKind, LoadState, NoteStatus, Notice, Role,
+    Step, Subscription, Tab, Untrusted,
 };
 use clast_browser_service::Service;
 use serde_json::json;
@@ -778,6 +778,68 @@ async fn a_subscriber_gets_its_tabs_events_in_order() {
     for want in want {
         assert_eq!(without_nonce(next(&mut events).await), want);
     }
+}
+
+/// #666: a pick's result is a tab event, in the workspace's own tab ids.
+#[tokio::test]
+async fn a_pick_ends_in_an_event_for_its_tab() {
+    let running = start().await;
+    let (mut ws, mut events) = subscribed(&running).await;
+    let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    for _ in 0..7 {
+        next(&mut events).await;
+    }
+
+    ws.pick_start(&tab).await.unwrap();
+    let want = Event::Picked {
+        tab: tab.0.clone(),
+        r#ref: "e1".into(),
+        bounds: Bounds {
+            x: 10.0,
+            y: 20.0,
+            width: 30.0,
+            height: 40.0,
+        },
+        revision: snap.revision,
+    };
+    assert_eq!(next(&mut events).await, want);
+    // Nothing runs now: a cancel sends nothing.
+    ws.pick_cancel(&tab).await.unwrap();
+}
+
+/// A cancel settles a running pick with an event, once; a start while one
+/// runs is busy; a new document ends it too.
+#[tokio::test]
+async fn a_running_pick_settles_with_one_cancel_event() {
+    let running = start().await;
+    let (mut ws, mut events) = subscribed(&running).await;
+    let tab = ws
+        .open_tab(Some("http://fixture.test/pending"))
+        .await
+        .unwrap();
+    for _ in 0..7 {
+        next(&mut events).await;
+    }
+    let cancelled = Event::PickCancelled { tab: tab.0.clone() };
+
+    ws.pick_start(&tab).await.unwrap();
+    let busy = ws.pick_start(&tab).await.unwrap_err();
+    assert_eq!(busy.code(), Some(ErrorCode::Busy), "{busy}");
+    ws.pick_cancel(&tab).await.unwrap();
+    ws.pick_cancel(&tab).await.unwrap();
+    assert_eq!(next(&mut events).await, cancelled);
+
+    ws.pick_start(&tab).await.unwrap();
+    ws.navigate(&tab, "http://fixture.test/pending2")
+        .await
+        .unwrap();
+    assert_eq!(next(&mut events).await, cancelled);
+    // Nothing else was sent for the cancels in between.
+    assert!(matches!(
+        next(&mut events).await,
+        Event::NavigationStarted { .. }
+    ));
 }
 
 /// History moves send what the move was: a load of another document, or a

@@ -54,6 +54,31 @@ pub enum Capability {
     /// ([`Context::forget_refs`]), so the service can hand a tab back after
     /// a person drove it.
     Takeover,
+    /// Let a person pick an element on the page ([`Context::pick_start`]).
+    Pick,
+}
+
+/// The overlay every engine's picker runs ([`Context::pick_start`]): one
+/// engine-neutral JavaScript function expression, `(report) => controller`.
+/// An engine injects [`picker_expression`] with a binding of its own for `report` and nothing
+/// else; see the script's header for what it reports and the controller's
+/// calls.
+const PICKER_JS: &str = include_str!("picker.js");
+
+/// [`PICKER_JS`] as one expression to evaluate, ready to be called with the
+/// engine's `report`. The file ends in a statement semicolon (the repo's
+/// formatter adds it); an expression cannot.
+pub fn picker_expression() -> &'static str {
+    PICKER_JS.trim_end().trim_end_matches(';')
+}
+
+/// An element's border box in viewport CSS pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 /// Something that happened to one of a context's tabs, in the order the
@@ -99,6 +124,17 @@ pub enum TabEventKind {
     /// The engine fell behind the browser and lost an unknown number of
     /// this tab's events; read its state again.
     Missed,
+    /// The pick ([`Context::pick_start`]) ended on an element: its ref (in
+    /// the series snapshots use), its box when picked, and the revision the
+    /// ref belongs to.
+    Picked {
+        r#ref: String,
+        bounds: Bounds,
+        revision: u64,
+    },
+    /// The pick ended without an element: cancelled, the page navigated, or
+    /// the element could not be named.
+    PickCancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,6 +509,23 @@ pub trait Context: Send + Sync + 'static {
     /// newest. The channel closes with the context.
     fn events(&self) -> Result<tokio::sync::broadcast::Receiver<TabEvent>> {
         Err(EngineError::Unsupported(Capability::Events))
+    }
+
+    /// Starts picking on the tab: the page shows a hover highlight, a click
+    /// picks the element under the pointer (the page never sees that click)
+    /// and Escape cancels. The result arrives as one
+    /// [`TabEventKind::Picked`] or [`TabEventKind::PickCancelled`]; the
+    /// overlay leaves nothing behind in the page either way. Fails with
+    /// [`EngineError::Busy`] while a pick runs on the tab.
+    fn pick_start(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Pick)) }
+    }
+
+    /// Ends the tab's pick like Escape does; does nothing when none runs.
+    fn pick_cancel(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Pick)) }
     }
 
     /// The context's loaded and unloaded tabs and its cap.

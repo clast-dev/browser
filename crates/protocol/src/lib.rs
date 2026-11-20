@@ -111,6 +111,20 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         missed: Option<u64>,
     },
+    /// The pick ([`Op::PickStart`]) ended on an element: `ref` is accepted
+    /// by [`Op::Click`] and named in snapshots like any other, for the page
+    /// at `revision`. `bounds` is the element's box at the click.
+    Picked {
+        tab: String,
+        r#ref: String,
+        bounds: Bounds,
+        revision: u64,
+    },
+    /// The pick ended without an element: cancelled ([`Op::PickCancel`] or
+    /// Escape), the page navigated, or the element could not be named.
+    PickCancelled {
+        tab: String,
+    },
     /// The browser ended: it crashed (`crashed`) or exited while every
     /// workspace was idle. Every tab of the workspace is gone and its id
     /// retired; the next call starts a new browser.
@@ -138,6 +152,15 @@ pub enum Event {
     /// An event this client does not know yet, from a newer service.
     #[serde(other)]
     Unknown,
+}
+
+/// A box in viewport CSS pixels.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Bounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -292,6 +315,20 @@ pub enum Op {
     /// answers [`ErrorCode::UnknownEvidence`].
     Evidence {
         handle: String,
+    },
+    /// Starts picking an element on the tab: the page shows a hover
+    /// highlight, a click picks the element under the pointer (the page
+    /// never sees it) and Escape cancels. Answers [`Reply::Done`] at once;
+    /// the result is one [`Event::Picked`] or [`Event::PickCancelled`] on a
+    /// [`Op::Subscribe`] stream. One pick per tab: another start answers
+    /// [`ErrorCode::Busy`]. The overlay leaves nothing in the page after
+    /// it.
+    PickStart {
+        tab: String,
+    },
+    /// Ends the tab's pick like Escape; does nothing when none runs.
+    PickCancel {
+        tab: String,
     },
     /// Turns this connection into the workspace's event stream: after the
     /// [`Reply::Done`], the service sends only [`ServerMessage::Event`]s,

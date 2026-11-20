@@ -1,0 +1,8 @@
+<!doctype html>
+<title>Overlaid</title>
+<button id="b" onclick="log.textContent = 'button clicked'">Under glass</button>
+<p id="log">nothing clicked</p>
+<!-- A decoration over the button that lets pointer events through. -->
+<div
+	style="position: absolute; left: 0; top: 0; width: 300px; height: 100px; pointer-events: none"
+></div>

@@ -254,6 +254,7 @@ requests. Events come in order, from the subscribe on:
 - `notice`, for each notice a response of the workspace carried on any
   connection. It can come just before or after the events of the call that
   caused it.
+- `picked` and `pick_cancelled`: the result of a pick, see below.
 - `browser_exited`: the browser exited while idle, or crashed (`crashed`).
   Every tab is gone, and no tab event of that browser follows; a notice of
   a call that was already running may still come. An idle exit is
@@ -273,6 +274,31 @@ should list its tabs again. A slow subscriber never holds up the service or
 other clients. The stream ends when the client sends anything or hangs up.
 A tab that closes itself (`window.close`) sends no `tab_closed`; the next
 `list_tabs` drops it.
+
+## Element picker
+
+`pick_start` (SDK: `Client::pick_start`) lets a person point at an element in
+a tab. The page shows a hover highlight; a click picks the element under the
+pointer (the page never sees that click) and Escape cancels. The call returns
+at once, and the result is one event on the `subscribe` stream:
+
+- `picked`: `ref`, `bounds` (the element's border box in viewport CSS pixels
+  at the click) and `revision`. The ref is in the series snapshots use, so
+  `click` accepts it and a snapshot that names the element gives it the same
+  ref. It goes stale with the page's revision like any ref.
+- `pick_cancelled`: Escape, `pick_cancel` (a no-op when no pick runs), a
+  navigation, or an element that could not be named.
+
+One pick per tab: another start answers `busy`. The overlay is one
+engine-neutral script (`crates/engine/src/picker.js`) in a closed shadow root,
+removed with all its listeners when the pick ends: nothing stays in the page's
+DOM or console. Only real input counts, not events a page script dispatches.
+It covers the top document, not iframes. A capture-phase listener the page
+added on `window` before the pick started still sees the picking click first.
+On Chromium the script runs in an
+isolated world and reports through a CDP binding that page scripts cannot call
+and clients never see; another engine only has to bring its own binding. The
+MCP server and CLI have no event stream, so they do not expose it.
 
 ## Takeover
 

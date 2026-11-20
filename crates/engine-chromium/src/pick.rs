@@ -1,0 +1,820 @@
+//! The element picker on Chromium (#666): the engine-neutral overlay
+//! ([`picker_expression`]) runs in an isolated world of the main frame, and this
+//! module is its binding.
+//!
+//! The binding is [`BINDING`], exposed only in the world named [`WORLD`], so
+//! the page's own scripts can neither see the overlay nor report a pick.
+//! The overlay reports `{"kind":"pick",..}` or `{"kind":"cancel"}`; one task
+//! per pick waits for that, turns the picked element into a ref of the same
+//! series snapshots use, and sends the tab event.
+//!
+//! The isolated world protects the binding and the controller. The overlay's
+//! host element is in the page's shared DOM: page code can see and remove it,
+//! which ends the pick (the overlay checks at its next event).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+
+use clast_browser_engine::{
+    Bounds, EngineError, Result, TabEvent, TabEventKind, TabId, picker_expression, report_reload,
+    reporting_reload,
+};
+use serde_json::{Value, json};
+use tokio::sync::broadcast::{self, error::RecvError};
+
+use crate::cdp::{Cdp, Event};
+use crate::{Tab, str_field};
+
+/// The isolated world the overlay runs in; the binding exists only there.
+pub const WORLD: &str = "clast-pick";
+pub const BINDING: &str = "clastPick";
+
+const GROUP: &str = "clast-pick";
+
+/// A running pick: its id, the overlay's world and the task that waits for
+/// it. Isolated worlds of one name are reused across picks, so everything
+/// the page side holds is keyed by the pick's id: a late or repeated call
+/// for one pick can never touch another.
+pub struct Picking {
+    id: u64,
+    context: i64,
+    pub(crate) task: tokio::task::AbortHandle,
+}
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+/// Where pick `id`'s controller lives in the overlay's world.
+fn key(id: u64) -> String {
+    format!("globalThis.__clastPicker{id}")
+}
+
+/// Ends pick `id`'s overlay, if it is still there; it reports the cancel.
+fn cancel_src(id: u64) -> String {
+    let k = key(id);
+    format!("(() => {{ const p = {k}; delete {k}; if (p) p.cancel(); }})()")
+}
+
+/// Pick `id`'s picked element, once, as an object.
+fn take_src(id: u64) -> String {
+    let k = key(id);
+    format!("(() => {{ const p = {k}; delete {k}; return p && p.take(); }})()")
+}
+
+fn forget_src(id: u64) -> String {
+    format!("delete {}", key(id))
+}
+
+impl crate::Shared {
+    /// Runs as its own task: a client that hangs up mid-start does not leave
+    /// the tab half set up, because the start still ends one way or the
+    /// other (running, or rolled back).
+    pub(crate) async fn start_pick(self: &Arc<Self>, id: &TabId) -> Result<()> {
+        let (this, id) = (self.clone(), id.clone());
+        // The task has no reload scope of its own: it reports a reload of
+        // the tab (an unloaded one is loaded first) to the caller's.
+        let (done, reloaded) =
+            tokio::spawn(reporting_reload(
+                async move { this.start_pick_now(&id).await },
+            ))
+            .await
+            .map_err(|e| EngineError::Engine(format!("pick start: {e}")))?;
+        if let Some(url) = reloaded {
+            report_reload(url);
+        }
+        done
+    }
+
+    async fn start_pick_now(self: &Arc<Self>, id: &TabId) -> Result<()> {
+        let tab = self.tab(id).await?;
+        // Starts and cancels of one tab take turns, so a cancel never lands
+        // between the state being published and the overlay being there.
+        let _gate = tab.pick_gate.lock().await;
+        let _busy = tab.busy.lock().await;
+        if lock(&tab).is_some() {
+            return Err(EngineError::Busy(
+                "a pick is already running on this tab".into(),
+            ));
+        }
+        let pick = NEXT.fetch_add(1, Ordering::Relaxed);
+        let revision = tab.revision.get();
+        let frame = self.main_frame(&tab).await?;
+        let world = self
+            .call(
+                &tab,
+                "Page.createIsolatedWorld",
+                json!({ "frameId": str_field(&frame, "id")?, "worldName": WORLD }),
+            )
+            .await?;
+        let context = world
+            .get("executionContextId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| EngineError::Engine("isolated world without a context".into()))?;
+        // Subscribed before the overlay starts, so no report is missed.
+        let task = tokio::spawn(wait(
+            self.cdp.subscribe(),
+            self.cdp.clone(),
+            (tab.session.clone(), (pick, revision), context),
+            (id.clone(), Arc::downgrade(&tab.0)),
+            self.events.clone(),
+        ))
+        .abort_handle();
+        *lock(&tab) = Some(Picking {
+            id: pick,
+            context,
+            task,
+        });
+        let source = format!(
+            "{} = ({})(s => {BINDING}('{pick}:' + s)); undefined",
+            key(pick),
+            picker_expression()
+        );
+        let started = self
+            .call(
+                &tab,
+                "Runtime.evaluate",
+                json!({ "expression": source, "contextId": context }),
+            )
+            .await
+            .and_then(|r| match r.get("exceptionDetails") {
+                None => Ok(()),
+                Some(_) => Err(EngineError::Engine("the picker did not start".into())),
+            });
+        if started.is_err() {
+            if let Some(p) = lock(&tab).take() {
+                p.task.abort();
+            }
+            // The install may still run, late (a timed-out call is sent
+            // all the same): commands of a session run in order, so this
+            // one removes it.
+            let _ = self
+                .call(
+                    &tab,
+                    "Runtime.evaluate",
+                    json!({ "expression": cancel_src(pick), "contextId": context }),
+                )
+                .await;
+        }
+        started
+    }
+
+    /// Does nothing for a tab that is unloaded: it has no pick, and ending
+    /// one must not load it again.
+    pub(crate) async fn end_pick(self: &Arc<Self>, id: &TabId) -> Result<()> {
+        let Some(tab) = self.live_tab(id).await? else {
+            return Ok(());
+        };
+        let _gate = tab.pick_gate.lock().await;
+        let Some((pick, context)) = lock(&tab).as_ref().map(|p| (p.id, p.context)) else {
+            return Ok(());
+        };
+        // The overlay reports the cancel itself; the task sends the event.
+        self.call(
+            &tab,
+            "Runtime.evaluate",
+            json!({ "expression": cancel_src(pick), "contextId": context }),
+        )
+        .await?;
+        // Returns once the pick is over, so a start may follow at once.
+        let over = async {
+            while lock(&tab).as_ref().is_some_and(|p| p.id == pick) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), over).await;
+        Ok(())
+    }
+
+    /// A tab about to be unloaded ends its pick first, so the subscriber
+    /// still gets a result: the page and its overlay go with it.
+    pub(crate) async fn settle_pick_on_unload(&self, tab: &mut Tab, id: &TabId) {
+        let Some(p) = tab
+            .picking
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return;
+        };
+        p.task.abort();
+        // Should the page stay (the unload can fail), it has no overlay.
+        let _ = self
+            .cdp
+            .call(
+                Some(&tab.session),
+                "Runtime.evaluate",
+                json!({ "expression": cancel_src(p.id), "contextId": p.context }),
+            )
+            .await;
+        let open = tab.open.lock().unwrap_or_else(|e| e.into_inner());
+        if *open {
+            let kind = TabEventKind::PickCancelled;
+            let _ = self.events.send(TabEvent {
+                tab: id.clone(),
+                kind,
+            });
+        }
+    }
+}
+
+fn lock(tab: &Tab) -> std::sync::MutexGuard<'_, Option<Picking>> {
+    tab.picking.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits for the overlay's report, or for its world to go away (the page
+/// navigated), and sends the tab's pick event.
+async fn wait(
+    mut events: broadcast::Receiver<Event>,
+    cdp: Arc<Cdp>,
+    (session, (pick, revision), context): (String, (u64, u64), i64),
+    (id, tab): (TabId, Weak<Tab>),
+    out: broadcast::Sender<TabEvent>,
+) {
+    let report = loop {
+        match events.recv().await {
+            Ok(ev) if ev.session.as_deref() == Some(&session) => {
+                let p = &ev.params;
+                let ours = p.get("executionContextId").and_then(Value::as_i64) == Some(context);
+                match ev.method.as_str() {
+                    "Runtime.bindingCalled" if ours && str_at(p, "/name") == Some(BINDING) => {
+                        // Only this pick's: the world is shared by all.
+                        let payload = str_at(p, "/payload").unwrap_or("");
+                        if let Some(report) = payload.strip_prefix(&format!("{pick}:")) {
+                            break parse(report);
+                        }
+                    }
+                    "Runtime.executionContextDestroyed" if ours => break None,
+                    "Runtime.executionContextsCleared" => break None,
+                    _ => {}
+                }
+            }
+            Ok(_) => {}
+            // The report may be among the lost events: end the pick.
+            Err(RecvError::Lagged(_)) => {
+                let _ = cdp
+                    .call(
+                        Some(&session),
+                        "Runtime.evaluate",
+                        json!({ "expression": cancel_src(pick), "contextId": context }),
+                    )
+                    .await;
+                break None;
+            }
+            Err(RecvError::Closed) => return,
+        }
+    };
+    let Some(tab) = tab.upgrade() else { return };
+    let kind = match report {
+        Some(report) => picked(&cdp, &session, (pick, context), (&tab, revision), report).await,
+        None => {
+            let _ = cdp
+                .call(
+                    Some(&session),
+                    "Runtime.evaluate",
+                    json!({ "expression": forget_src(pick), "contextId": context }),
+                )
+                .await;
+            None
+        }
+    };
+    // Free for the next pick before the event says this one is over.
+    lock(&tab).take();
+    // As the tab's watcher does: nothing follows the tab's close.
+    let open = tab.open.lock().unwrap_or_else(|e| e.into_inner());
+    if *open {
+        let kind = kind.unwrap_or(TabEventKind::PickCancelled);
+        let _ = out.send(TabEvent { tab: id, kind });
+    }
+}
+
+/// The picked element as a ref of the page it was picked on; `None` when
+/// the page moved on meanwhile or the element is gone.
+async fn picked(
+    cdp: &Cdp,
+    session: &str,
+    (pick, context): (u64, i64),
+    (tab, revision): (&Tab, u64),
+    (mut bounds, point): (Bounds, Option<(f64, f64)>),
+) -> Option<TabEventKind> {
+    // Bound to the document the pick started on, not to whatever the tab
+    // shows when this runs: a commit can come first.
+    if tab.revision.get() != revision {
+        return None;
+    }
+    let node = async {
+        let found = cdp
+            .call(
+                Some(session),
+                "Runtime.evaluate",
+                json!({ "expression": take_src(pick), "contextId": context, "objectGroup": GROUP }),
+            )
+            .await
+            .ok()?;
+        let object = found.pointer("/result/objectId")?.as_str()?.to_owned();
+        let node = cdp
+            .call(
+                Some(session),
+                "DOM.describeNode",
+                json!({ "objectId": object }),
+            )
+            .await
+            .ok()?;
+        Some((object, node.pointer("/node/backendNodeId")?.as_i64()?))
+    }
+    .await;
+    let node_id = node.as_ref().map(|(_, id)| *id);
+    // What is at the click is what a person picked, also inside a closed
+    // shadow root, which the overlay only sees as its host.
+    let hit = match point.filter(|_| node.is_some()) {
+        Some((x, y)) => cdp
+            .call(
+                Some(session),
+                "DOM.getNodeForLocation",
+                // As a click hits: elements with `pointer-events: none` are
+                // looked through, as the overlay's own host is.
+                json!({ "x": x.round() as i64, "y": y.round() as i64,
+                    "includeUserAgentShadowDOM": false, "ignorePointerEventsNone": false }),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.get("backendNodeId").and_then(Value::as_i64)),
+        None => None,
+    };
+    // The overlay's element stays the pick unless the click's point is in
+    // its own tree (a closed shadow root): the layout may have moved since
+    // the click, and whatever is there now is not what was clicked.
+    let hit = match (hit, &node) {
+        (Some(hit), Some((object, _))) if inside(cdp, session, context, hit, object).await => {
+            Some(hit)
+        }
+        _ => None,
+    };
+    if let Some(hit) = hit.filter(|h| Some(*h) != node_id) {
+        let model = cdp
+            .call(
+                Some(session),
+                "DOM.getBoxModel",
+                json!({ "backendNodeId": hit }),
+            )
+            .await
+            .ok();
+        if let Some((l, t, r, b)) = model
+            .as_ref()
+            .and_then(|m| m.pointer("/model/border"))
+            .and_then(crate::bounds)
+        {
+            bounds = Bounds {
+                x: l,
+                y: t,
+                width: r - l,
+                height: b - t,
+            };
+        }
+    }
+    // No element from the overlay's own document: it is gone.
+    let node = node_id.map(|n| hit.unwrap_or(n));
+    let _ = cdp
+        .call(
+            Some(session),
+            "Runtime.releaseObjectGroup",
+            json!({ "objectGroup": GROUP }),
+        )
+        .await;
+    let mut refs = tab.refs.lock().await;
+    // Under the refs lock, so a snapshot of a newer page cannot be reset
+    // to this older one's table.
+    if tab.revision.get() != revision {
+        return None;
+    }
+    refs.enter(revision);
+    Some(TabEventKind::Picked {
+        r#ref: refs.assign(node?),
+        bounds,
+        revision,
+    })
+}
+
+/// Whether node `hit` is `object` or below it, shadow roots included.
+async fn inside(cdp: &Cdp, session: &str, context: i64, hit: i64, object: &str) -> bool {
+    let Ok(resolved) = cdp
+        .call(
+            Some(session),
+            "DOM.resolveNode",
+            json!({ "backendNodeId": hit, "executionContextId": context, "objectGroup": GROUP }),
+        )
+        .await
+    else {
+        return false;
+    };
+    let Some(hit_object) = resolved.pointer("/object/objectId").and_then(Value::as_str) else {
+        return false;
+    };
+    cdp.call(
+        Some(session),
+        "Runtime.callFunctionOn",
+        json!({
+            "objectId": hit_object,
+            "functionDeclaration": "function (root) { \
+                for (let n = this; n; n = n.parentNode || n.host) if (n === root) return true; \
+                return false; }",
+            "arguments": [{ "objectId": object }],
+            "returnByValue": true,
+        }),
+    )
+    .await
+    .is_ok_and(|r| r.pointer("/result/value") == Some(&json!(true)))
+}
+
+/// The overlay's report: `Some` for a pick. The numbers are page-controlled
+/// (an element's own geometry), so anything not finite becomes 0.
+fn parse(payload: &str) -> Option<(Bounds, Option<(f64, f64)>)> {
+    let v: Value = serde_json::from_str(payload).ok()?;
+    if str_at(&v, "/kind") != Some("pick") {
+        return None;
+    }
+    let n = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0)
+    };
+    let at = |k: &str| v.get(k).and_then(Value::as_f64).filter(|n| n.is_finite());
+    let bounds = Bounds {
+        x: n("x"),
+        y: n("y"),
+        width: n("width"),
+        height: n("height"),
+    };
+    Some((bounds, at("cx").zip(at("cy"))))
+}
+
+fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
+    v.pointer(pointer).and_then(Value::as_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome};
+    use clast_browser_engine::{Context, Engine};
+    use std::time::Duration;
+
+    const PAGE: &str =
+        "data:text/html,<title>t</title><button onclick=\"document.title='clicked'\">b</button>";
+
+    async fn setup() -> (crate::Chromium, ChromiumContext, TabId) {
+        setup_at(PAGE).await
+    }
+
+    async fn setup_at(page: &str) -> (crate::Chromium, ChromiumContext, TabId) {
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            ..LaunchOptions::default()
+        };
+        let chromium = crate::Chromium::launch(&exe, &opts).await.unwrap();
+        let context = chromium.create_context().await.unwrap();
+        let tab = context.open_tab(Some(page)).await.unwrap();
+        (chromium, context, tab)
+    }
+
+    /// Runs `expression` in the page's own world and returns its value.
+    async fn eval(context: &ChromiumContext, tab: &TabId, expression: &str) -> Value {
+        let tab = context.tab(tab).await.unwrap();
+        let reply = context
+            .cdp
+            .call(
+                Some(&tab.session),
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": true }),
+            )
+            .await
+            .unwrap();
+        reply
+            .pointer("/result/value")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    async fn input(context: &ChromiumContext, tab: &TabId, method: &str, params: Value) {
+        let tab = context.tab(tab).await.unwrap();
+        context
+            .cdp
+            .call(Some(&tab.session), method, params)
+            .await
+            .unwrap();
+    }
+
+    async fn next(events: &mut broadcast::Receiver<TabEvent>) -> TabEventKind {
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(30), events.recv())
+                .await
+                .expect("a pick event")
+                .unwrap();
+            if matches!(
+                e.kind,
+                TabEventKind::Picked { .. } | TabEventKind::PickCancelled
+            ) {
+                return e.kind;
+            }
+        }
+    }
+
+    /// Escape cancels, and neither that nor a pick leaves a node, an
+    /// attribute or a console entry in the page; the page's own click
+    /// handler never runs for the picking click, and its scripts can reach
+    /// neither the binding nor the overlay.
+    #[tokio::test]
+    async fn the_overlay_leaves_no_trace_after_escape_or_a_pick() {
+        let (_chromium, context, tab) = setup().await;
+        let mut events = context.events().unwrap();
+        let before = eval(&context, &tab, "document.documentElement.outerHTML").await;
+        let count = eval(&context, &tab, "document.getElementsByTagName('*').length").await;
+        assert!(before.as_str().unwrap().contains("<button"));
+
+        context.pick_start(&tab).await.unwrap();
+        // Only the overlay's own world has the binding and the controller.
+        let seen = eval(
+            &context,
+            &tab,
+            "typeof clastPick + typeof __clastPicker + typeof clastTitle",
+        )
+        .await;
+        assert_eq!(seen, "undefinedundefinedundefined");
+        let moved = json!({ "type": "mouseMoved", "x": 20, "y": 18 });
+        input(&context, &tab, "Input.dispatchMouseEvent", moved.clone()).await;
+        // The host is in the page's DOM while picking, nothing inside it.
+        let during = eval(&context, &tab, "document.getElementsByTagName('*').length").await;
+        assert_eq!(during.as_i64(), Some(count.as_i64().unwrap() + 1));
+        // A script's own events are not a person's.
+        eval(
+            &context,
+            &tab,
+            "document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+             document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));",
+        )
+        .await;
+        for kind in ["keyDown", "keyUp"] {
+            let key = json!({ "type": kind, "key": "Escape", "code": "Escape",
+                "windowsVirtualKeyCode": 27 });
+            input(&context, &tab, "Input.dispatchKeyEvent", key).await;
+        }
+        assert_eq!(next(&mut events).await, TabEventKind::PickCancelled);
+        let after = eval(&context, &tab, "document.documentElement.outerHTML").await;
+        assert_eq!(after, before);
+
+        context.pick_start(&tab).await.unwrap();
+        input(&context, &tab, "Input.dispatchMouseEvent", moved).await;
+        for kind in ["mousePressed", "mouseReleased"] {
+            let click =
+                json!({ "type": kind, "x": 20, "y": 18, "button": "left", "clickCount": 1 });
+            input(&context, &tab, "Input.dispatchMouseEvent", click).await;
+        }
+        let TabEventKind::Picked { r#ref, bounds, .. } = next(&mut events).await else {
+            panic!("the click did not pick");
+        };
+        assert!(bounds.width > 0.0 && bounds.height > 0.0);
+        assert_eq!(eval(&context, &tab, "document.title").await, "t");
+        assert_eq!(
+            eval(&context, &tab, "document.documentElement.outerHTML").await,
+            before
+        );
+        let tab_state = context.tab(&tab).await.unwrap();
+        let node = tab_state.refs.lock().await.resolve(&r#ref);
+        assert!(node.is_ok(), "{ref}: {node:?}", ref = r#ref);
+
+        let console = context.console(&tab).await.unwrap();
+        assert!(console.entries.is_empty(), "{:?}", console.entries);
+    }
+
+    /// A page script removing the overlay's host ends the pick, instead of
+    /// leaving clicks taken with nothing shown.
+    #[tokio::test]
+    async fn a_removed_host_cancels_the_pick() {
+        let (_chromium, context, tab) = setup().await;
+        let mut events = context.events().unwrap();
+        context.pick_start(&tab).await.unwrap();
+        eval(
+            &context,
+            &tab,
+            "document.documentElement.lastElementChild.remove()",
+        )
+        .await;
+        let moved = json!({ "type": "mouseMoved", "x": 20, "y": 18 });
+        input(&context, &tab, "Input.dispatchMouseEvent", moved).await;
+        assert_eq!(next(&mut events).await, TabEventKind::PickCancelled);
+        context.pick_start(&tab).await.unwrap();
+    }
+
+    /// A start whose caller gave up, at any point, ends running or rolled
+    /// back: the tab is never left busy with no overlay or no listener.
+    #[tokio::test]
+    async fn a_start_dropped_midway_leaves_the_tab_usable() {
+        let (_chromium, context, tab) = setup().await;
+        for micros in [50, 200, 600, 2000] {
+            let started =
+                tokio::time::timeout(Duration::from_micros(micros), context.pick_start(&tab)).await;
+            // Let the start finish on its own, then end whatever runs.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            context.pick_cancel(&tab).await.unwrap();
+            let again = context.pick_start(&tab).await;
+            assert!(again.is_ok(), "{micros}us ({started:?}): {again:?}");
+            context.pick_cancel(&tab).await.unwrap();
+        }
+    }
+
+    /// Ending a pick of another id, or one already over, touches nothing:
+    /// the controller of a running pick is its own.
+    #[tokio::test]
+    async fn a_stale_cancel_does_not_end_a_newer_pick() {
+        let (_chromium, context, tab) = setup().await;
+        let mut events = context.events().unwrap();
+        context.pick_start(&tab).await.unwrap();
+        let state = context.tab(&tab).await.unwrap();
+        let (old, world) = {
+            let p = lock(&state);
+            let p = p.as_ref().unwrap();
+            (p.id, p.context)
+        };
+        context.pick_cancel(&tab).await.unwrap();
+        assert_eq!(next(&mut events).await, TabEventKind::PickCancelled);
+
+        context.pick_start(&tab).await.unwrap();
+        // The first pick's cancel, late, in the same reused world.
+        let late = json!({ "expression": cancel_src(old), "contextId": world });
+        input(&context, &tab, "Runtime.evaluate", late).await;
+        let moved = json!({ "type": "mouseMoved", "x": 20, "y": 18 });
+        input(&context, &tab, "Input.dispatchMouseEvent", moved).await;
+        for kind in ["mousePressed", "mouseReleased"] {
+            let click =
+                json!({ "type": kind, "x": 20, "y": 18, "button": "left", "clickCount": 1 });
+            input(&context, &tab, "Input.dispatchMouseEvent", click).await;
+        }
+        assert!(matches!(
+            next(&mut events).await,
+            TabEventKind::Picked { .. }
+        ));
+    }
+
+    /// A document leaving (into the back-forward cache, say, where its DOM
+    /// and listeners outlive the CDP world) ends the overlay while the
+    /// world still runs. Headless Chromium does not keep a page in the cache
+    /// deterministically, so this fires the event the cache entry sends.
+    #[tokio::test]
+    async fn pagehide_removes_the_overlay_and_ends_the_pick() {
+        let (_chromium, context, tab) = setup().await;
+        let mut events = context.events().unwrap();
+        let before = eval(&context, &tab, "document.documentElement.outerHTML").await;
+        context.pick_start(&tab).await.unwrap();
+        eval(&context, &tab, "dispatchEvent(new Event('pagehide'))").await;
+        assert_eq!(next(&mut events).await, TabEventKind::PickCancelled);
+        let after = eval(&context, &tab, "document.documentElement.outerHTML").await;
+        assert_eq!(after, before);
+        // No listener is left to take a click.
+        let moved = json!({ "type": "mouseMoved", "x": 20, "y": 18 });
+        input(&context, &tab, "Input.dispatchMouseEvent", moved).await;
+        for kind in ["mousePressed", "mouseReleased"] {
+            let click =
+                json!({ "type": kind, "x": 20, "y": 18, "button": "left", "clickCount": 1 });
+            input(&context, &tab, "Input.dispatchMouseEvent", click).await;
+        }
+        assert_eq!(eval(&context, &tab, "document.title").await, "clicked");
+    }
+
+    /// With a modal dialog open the highlight's host is in the top layer,
+    /// above the dialog, and the pick still goes away without a trace.
+    #[tokio::test]
+    async fn the_host_is_in_the_top_layer_above_a_modal_dialog() {
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            ..LaunchOptions::default()
+        };
+        let chromium = crate::Chromium::launch(&exe, &opts).await.unwrap();
+        let context = chromium.create_context().await.unwrap();
+        let page = "data:text/html,<dialog id=d><button>in</button></dialog><script>d.showModal()</script>";
+        let tab = context.open_tab(Some(page)).await.unwrap();
+        let mut events = context.events().unwrap();
+        let before = eval(&context, &tab, "document.documentElement.outerHTML").await;
+
+        context.pick_start(&tab).await.unwrap();
+        let host = "document.documentElement.lastElementChild";
+        let open = eval(&context, &tab, &format!("{host}.matches(':popover-open')")).await;
+        assert_eq!(open, true, "the host is a shown popover");
+        let at = eval(
+            &context,
+            &tab,
+            "(() => { const r = document.querySelector('button').getBoundingClientRect(); \
+             return [r.x + 2, r.y + 2]; })()",
+        )
+        .await;
+        let (x, y) = (at[0].as_f64().unwrap(), at[1].as_f64().unwrap());
+        input(
+            &context,
+            &tab,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseMoved", "x": x, "y": y }),
+        )
+        .await;
+        for kind in ["mousePressed", "mouseReleased"] {
+            let click = json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 });
+            input(&context, &tab, "Input.dispatchMouseEvent", click).await;
+        }
+        assert!(matches!(
+            next(&mut events).await,
+            TabEventKind::Picked { .. }
+        ));
+        let after = eval(&context, &tab, "document.documentElement.outerHTML").await;
+        assert_eq!(after, before);
+    }
+
+    /// A keyboard click has no point: the pick names the focused element,
+    /// not whatever is at the top-left corner.
+    #[tokio::test]
+    async fn enter_on_a_focused_button_picks_that_button() {
+        let (_chromium, context, tab) = setup().await;
+        let mut events = context.events().unwrap();
+        // A second button first, so (0, 0) is not the one focused.
+        eval(
+            &context,
+            &tab,
+            "document.body.prepend(document.createElement('input')); \
+             document.querySelector('button').focus()",
+        )
+        .await;
+        context.pick_start(&tab).await.unwrap();
+        let key = |kind: &str| {
+            json!({ "type": kind, "key": "Enter", "code": "Enter",
+                "windowsVirtualKeyCode": 13, "text": "\r" })
+        };
+        input(&context, &tab, "Input.dispatchKeyEvent", key("keyDown")).await;
+        input(&context, &tab, "Input.dispatchKeyEvent", key("keyUp")).await;
+        let TabEventKind::Picked { r#ref, .. } = next(&mut events).await else {
+            panic!("Enter did not pick");
+        };
+        let button = eval(
+            &context,
+            &tab,
+            "document.querySelector('button').getBoundingClientRect().width",
+        )
+        .await
+        .as_f64()
+        .unwrap();
+        assert!(button > 0.0);
+        // The ref is the button's: its box is the button's, not the input's.
+        let state = context.tab(&tab).await.unwrap();
+        let node = state.refs.lock().await.resolve(&r#ref).unwrap();
+        let described = context
+            .cdp
+            .call(
+                Some(&state.session),
+                "DOM.describeNode",
+                json!({ "backendNodeId": node }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(described.pointer("/node/nodeName"), Some(&json!("BUTTON")));
+        assert_eq!(eval(&context, &tab, "document.title").await, "t");
+    }
+
+    /// The layout shifting between the click and the hit test does not
+    /// change what was picked: the clicked button stays the pick although
+    /// the point now lands on the page behind it.
+    #[tokio::test]
+    async fn the_clicked_element_stays_picked_when_the_layout_shifts() {
+        // A listener the page registered first runs before the overlay's,
+        // and hides the button the click is about to pick.
+        let page = "data:text/html,<button id=b>b</button><script>\
+            addEventListener('click', () => b.style.display = 'none', true)</script>";
+        let (_chromium, context, tab) = setup_at(page).await;
+        let mut events = context.events().unwrap();
+        context.pick_start(&tab).await.unwrap();
+        let moved = json!({ "type": "mouseMoved", "x": 20, "y": 18 });
+        input(&context, &tab, "Input.dispatchMouseEvent", moved).await;
+        for kind in ["mousePressed", "mouseReleased"] {
+            let click =
+                json!({ "type": kind, "x": 20, "y": 18, "button": "left", "clickCount": 1 });
+            input(&context, &tab, "Input.dispatchMouseEvent", click).await;
+        }
+        let TabEventKind::Picked { r#ref, .. } = next(&mut events).await else {
+            panic!("the click did not pick");
+        };
+        let state = context.tab(&tab).await.unwrap();
+        let node = state.refs.lock().await.resolve(&r#ref).unwrap();
+        let described = context
+            .cdp
+            .call(
+                Some(&state.session),
+                "DOM.describeNode",
+                json!({ "backendNodeId": node }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(described.pointer("/node/nodeName"), Some(&json!("BUTTON")));
+    }
+}

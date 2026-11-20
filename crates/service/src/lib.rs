@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{BodyContent, Capability, Context, Engine, EngineError, TabId};
 use clast_browser_protocol::{
-    Area, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level, NetworkLog,
-    NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role,
+    Area, Bounds, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level,
+    NetworkLog, NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role,
     ServerMessage, Snapshot, TabEntry, Untrusted, Usage,
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
@@ -923,6 +923,14 @@ impl<E: Engine> Service<E> {
                     truncated: body.truncated,
                 }))
             }
+            Op::PickStart { tab } => {
+                ws.pick_start(&TabId(tab)).await.map_err(error)?;
+                Ok(Reply::Done)
+            }
+            Op::PickCancel { tab } => {
+                ws.pick_cancel(&TabId(tab)).await.map_err(error)?;
+                Ok(Reply::Done)
+            }
             Op::ChromiumTraceStart { tab } => {
                 ws.trace_start(&TabId(tab)).await.map_err(error)?;
                 Ok(Reply::Done)
@@ -1602,6 +1610,22 @@ fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> E
                 L::Complete => LoadState::Complete,
             },
         },
+        K::Picked {
+            r#ref,
+            bounds: b,
+            revision,
+        } => Event::Picked {
+            tab,
+            r#ref,
+            bounds: Bounds {
+                x: b.x,
+                y: b.y,
+                width: b.width,
+                height: b.height,
+            },
+            revision,
+        },
+        K::PickCancelled => Event::PickCancelled { tab },
         K::Missed => Event::Lagged { missed: None },
     }
 }
@@ -1623,6 +1647,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Forward { tab }
         | Op::Reload { tab }
         | Op::Stop { tab }
+        | Op::PickStart { tab }
+        | Op::PickCancel { tab }
         | Op::Snapshot { tab }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
@@ -1661,6 +1687,7 @@ fn needs_page(op: &Op) -> Option<&str> {
     match op {
         Op::Navigate { tab, .. }
         | Op::Reload { tab }
+        | Op::PickStart { tab }
         | Op::Snapshot { tab }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
@@ -1688,6 +1715,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Back { .. }
         | Op::Forward { .. }
         | Op::Stop { .. }
+        | Op::PickCancel { .. }
         | Op::Console { .. }
         | Op::Network { .. }
         | Op::ResponseBody { .. }
@@ -1723,6 +1751,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Back { .. } | Op::Forward { .. } | Op::Reload { .. } | Op::Stop { .. } => {
             Capability::History
         }
+        Op::PickStart { .. } | Op::PickCancel { .. } => Capability::Pick,
         Op::Snapshot { .. } => Capability::Snapshot,
         Op::Click { .. } | Op::Type { .. } => Capability::Input,
         Op::Screenshot { .. } => Capability::Screenshot,

@@ -132,6 +132,10 @@ pub(crate) fn mutates(op: &Op) -> bool {
             | Op::Stop { .. }
             | Op::Click { .. }
             | Op::Type { .. }
+            // A pick takes over the page's clicks, and ending one ends the
+            // holder's.
+            | Op::PickStart { .. }
+            | Op::PickCancel { .. }
     )
 }
 
