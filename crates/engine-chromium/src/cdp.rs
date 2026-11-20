@@ -29,6 +29,10 @@ pub struct CdpError {
     pub timed_out: bool,
     /// The browser is gone: its pipe closed before the reply.
     pub exited: bool,
+    /// The call's session detached before the reply: its page closed, or
+    /// another client took the session over. Chromium may drop the reply
+    /// then, so the call fails at once instead of at its deadline (#705).
+    pub detached: bool,
 }
 
 impl CdpError {
@@ -37,6 +41,7 @@ impl CdpError {
             message: message.into(),
             timed_out: false,
             exited: false,
+            detached: false,
         }
     }
 
@@ -59,11 +64,17 @@ enum Waiter {
     Abandoned(Late),
 }
 
+/// A call waiting for its reply, with the session it was sent on.
+struct Entry {
+    session: Option<String>,
+    waiter: Waiter,
+}
+
 /// In-flight calls by id; `None` once the browser is gone, so a late call
 /// fails at once instead of waiting for a reply that never comes. The reader
 /// delivers a reply while holding this lock, so a caller that times out can
 /// tell "no reply yet" from "reply already delivered".
-type Pending = Arc<Mutex<Option<HashMap<u64, Waiter>>>>;
+type Pending = Arc<Mutex<Option<HashMap<u64, Entry>>>>;
 
 /// Events of one method in one session that go to their own receiver
 /// instead of the broadcast (see [`Cdp::route`]).
@@ -119,7 +130,13 @@ impl Cdp {
         bytes.push(0);
         let (tx, rx) = oneshot::channel();
         match lock(&self.pending).as_mut() {
-            Some(pending) => pending.insert(id, Waiter::Caller(tx)),
+            Some(pending) => pending.insert(
+                id,
+                Entry {
+                    session: session.map(str::to_owned),
+                    waiter: Waiter::Caller(tx),
+                },
+            ),
             None => return Err(CdpError::exited("browser exited")),
         };
         let mut waiting = Waiting {
@@ -133,13 +150,19 @@ impl Cdp {
             return Err(CdpError::exited("browser pipe closed"));
         }
         if let Ok(reply) = tokio::time::timeout(self.timeout, &mut waiting.rx).await {
-            return reply.unwrap_or_else(|_| Err(CdpError::exited("browser pipe closed")));
+            return reply
+                .unwrap_or_else(|_| Err(CdpError::exited("browser pipe closed")))
+                .map_err(|mut e| {
+                    if e.detached {
+                        e.message = format!("{method}: {}", e.message);
+                    }
+                    e
+                });
         }
         waiting.settle().unwrap_or_else(|| {
             Err(CdpError {
-                message: format!("{method}: no reply within {:?}", self.timeout),
                 timed_out: true,
-                exited: false,
+                ..CdpError::new(format!("{method}: no reply within {:?}", self.timeout))
             })
         })
     }
@@ -256,9 +279,10 @@ impl Waiting<'_> {
         self.settled = true;
         let mut guard = lock(self.pending);
         match guard.as_mut().map(|p| p.remove(&self.id)) {
-            Some(Some(_)) => {
+            Some(Some(Entry { session, .. })) => {
                 if let (Some(pending), Some(on_late)) = (guard.as_mut(), self.on_late.take()) {
-                    pending.insert(self.id, Waiter::Abandoned(on_late));
+                    let waiter = Waiter::Abandoned(on_late);
+                    pending.insert(self.id, Entry { session, waiter });
                 }
                 None
             }
@@ -442,7 +466,7 @@ fn read_loop(
             // outside it, since it may send another command.
             let late = {
                 let mut guard = lock(&pending);
-                match guard.as_mut().and_then(|p| p.remove(&id)) {
+                match guard.as_mut().and_then(|p| p.remove(&id)).map(|e| e.waiter) {
                     Some(Waiter::Caller(tx)) => {
                         let _ = tx.send(result);
                         None
@@ -464,6 +488,12 @@ fn read_loop(
                 .get_mut("params")
                 .map(Value::take)
                 .unwrap_or(Value::Null);
+            if method == "Target.detachedFromTarget"
+                && session.is_none()
+                && let Some(gone) = params.get("sessionId").and_then(Value::as_str)
+            {
+                fail_session(&pending, gone);
+            }
             if method == "Page.frameNavigated"
                 && let Some(frame) = params.get("frame")
                 && frame.get("parentId").is_none()
@@ -487,9 +517,29 @@ fn read_loop(
     }
     // Browser gone: fail every in-flight call instead of hanging it.
     let gone = lock(&pending).take().unwrap_or_default();
-    for (_, waiter) in gone {
-        if let Waiter::Caller(tx) = waiter {
+    for (_, entry) in gone {
+        if let Waiter::Caller(tx) = entry.waiter {
             let _ = tx.send(Err(CdpError::exited("browser exited")));
+        }
+    }
+}
+
+/// Fails every call still waiting on `session`, which has detached: no
+/// reply to it can come any more. A late handler is dropped with its call.
+fn fail_session(pending: &Pending, session: &str) {
+    let mut guard = lock(pending);
+    let Some(calls) = guard.as_mut() else { return };
+    let ids: Vec<u64> = calls
+        .iter()
+        .filter(|(_, e)| e.session.as_deref() == Some(session))
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        if let Some(Waiter::Caller(tx)) = calls.remove(&id).map(|e| e.waiter) {
+            let _ = tx.send(Err(CdpError {
+                detached: true,
+                ..CdpError::new("session detached before the reply")
+            }));
         }
     }
 }
@@ -636,6 +686,36 @@ mod tests {
             std::task::Poll::Ready(v) => Some(v),
             std::task::Poll::Pending => None,
         }
+    }
+
+    /// #705: a page that closes itself can take its reply with it; its
+    /// calls fail when its session detaches, other sessions' calls wait on.
+    #[tokio::test]
+    async fn a_detached_session_fails_its_calls_at_once() {
+        let (cdp, _sent, events) = detached_cdp(Duration::from_secs(30));
+        let mut closing = Box::pin(cdp.call(Some("S1"), "Input.dispatchMouseEvent", json!({})));
+        let mut other = Box::pin(cdp.call(Some("S2"), "Runtime.evaluate", json!({})));
+        assert!(futures_poll(&mut closing).is_none());
+        assert!(futures_poll(&mut other).is_none());
+        let detach = json!({
+            "method": "Target.detachedFromTarget",
+            "params": { "sessionId": "S1", "targetId": "T1" },
+        });
+        let mut wire = detach.to_string().into_bytes();
+        wire.push(0);
+        read_loop(
+            std::io::Cursor::new(wire),
+            cdp.pending.clone(),
+            events,
+            cdp.routes.clone(),
+            cdp.revisions.clone(),
+        );
+        let err = closing.await.unwrap_err();
+        assert!(err.detached && !err.timed_out && !err.exited, "{err:?}");
+        assert!(err.message.starts_with("Input.dispatchMouseEvent: "));
+        // S2 waited past the detach: only the reader's end failed it.
+        let err = other.await.unwrap_err();
+        assert!(err.exited && !err.detached, "{err:?}");
     }
 
     #[tokio::test]

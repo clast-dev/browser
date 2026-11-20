@@ -1327,11 +1327,33 @@ impl Shared {
             "Input.dispatchMouseEvent",
             mouse("mouseReleased"),
         );
-        self.call(tab, "Input.dispatchMouseEvent", mouse("mousePressed"))
-            .await?;
+        // A page that closes itself on the click detaches its session, and
+        // Chromium may drop the input's reply: the click was delivered (#705).
+        // A detach alone is no proof (another inspector can take the session
+        // over), so the target must be gone too. Returns whether it is.
+        let input = |kind| async move {
+            let Err(e) = self
+                .cdp
+                .call(Some(&tab.session), "Input.dispatchMouseEvent", mouse(kind))
+                .await
+            else {
+                return Ok(false);
+            };
+            if e.detached
+                && self
+                    .live_targets()
+                    .await
+                    .is_ok_and(|live| !live.contains_key(&tab.target))
+            {
+                return Ok(true);
+            }
+            Err(engine(e))
+        };
+        let closed = input("mousePressed").await?;
         release.disarm();
-        self.call(tab, "Input.dispatchMouseEvent", mouse("mouseReleased"))
-            .await?;
+        if !closed {
+            input("mouseReleased").await?;
+        }
         Ok(())
     }
 
