@@ -385,6 +385,8 @@ ordinary connections. One host per workspace: a second gets `host_taken`.
 On macOS, [mount a hosted tab in an AppKit window](docs/view-hosting.md#native-view-api-655)
 with `clast-browser-view`. The runnable sample walks through mounting,
 resizing, focusing, inspection in Safari and closing the tab.
+The [macOS shell](crates/shell/README.md) creates a hosted workspace by
+default and can share its token with an agent to work in the visible tab.
 
 Hosted WebKit supports Back, Forward, Reload and the element picker. It
 reports page-initiated navigation, title and history changes to subscribers.

@@ -1,10 +1,23 @@
 # Clast Browser shell
 
-The macOS shell opens a standalone window with tabs, an address bar and
-history controls. Its page area is empty until #669
-mounts the page view. The shell needs a running `clast-browserd`. It uses the
-SDK's endpoint settings and creates a Chromium workspace unless you supply a
-workspace token through `CLAST_BROWSER_TOKEN`.
+The macOS shell opens a standalone browser window with tabs, an address bar,
+history controls and a native WebKit page view. With a running
+`clast-browserd`, it creates a hosted workspace by default. Set
+`CLAST_BROWSER_TOKEN` to reopen an existing hosted workspace. The shell
+attaches the host before it starts its SDK session, using the same token on
+both connections. Only one host can attach to a workspace at a time.
+If the token belongs to a non-hosted workspace or a workspace with a live
+host, the shell explains the refusal. Choose **Open Fresh Hosted Workspace**
+to start over in the same window when the service's state directory is
+available. Creating that workspace requires its owner token.
+
+If the host disconnects, the shell does not reattach in place. To reopen a
+workspace, relaunch with its hosted workspace token once the old host has
+disconnected. A relaunch without a token creates a fresh workspace.
+
+The shell uses the public SDK for all service calls and the app-side
+`clast-browser-view` API to present the active tab. Switching tabs detaches
+the previous view and keeps its document alive.
 
 ## Run on macOS
 
@@ -27,9 +40,39 @@ CLAST_BROWSER_STATE_DIR=/tmp/clast-shell.XXXXXX \
 
 Use **⌘T** or **+** for a new tab, **⌘L** to focus the address, and **⌘W** or the
 tab's close button to close a tab. Type an HTTP or HTTPS URL and press Return.
-A hostname without a scheme uses HTTPS. The window selects a neighboring tab
-when you close the active tab. Quit with **⌘Q** and stop the service with
-**Ctrl+C** when done.
+A hostname without a scheme uses HTTPS. Click the page or press **⌘⇧L** to
+return focus to the page. The window selects a neighboring tab when you
+close the active tab. Quit with **⌘Q** and stop the service with **Ctrl+C**
+when done.
+
+To let an agent join the visible workspace, choose **File → Copy Workspace
+Token** and pass that value as `CLAST_BROWSER_TOKEN` to the agent's CLI or MCP
+process. Set its `CLAST_BROWSER_STATE_DIR` to the same directory as the
+shell, or pass the daemon's socket as `CLAST_BROWSER_SOCKET`. The agent's
+`tabs` command lists the shell's tabs, and its navigation and clicks run in
+those same views.
+
+## Native page acceptance
+
+From `browser/` in a logged-in macOS desktop session, run the native shell
+test against an isolated `clast-browserd`.
+
+```sh
+BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
+  cargo test --locked -p clast-browser-shell --test page_view
+```
+
+The test launches the shell's GPUI window with no workspace token. A second
+SDK client navigates and clicks in the visible tab, and the test checks the
+DOM of the mounted WebKit view. The harness enters two URLs in the address
+bar, clicks Back and Forward, checks that Reload advances the page revision,
+and stops a held response without showing an error. It also checks that a
+native link click and a page's `history.pushState` update the shell chrome.
+Other checks cover editing shortcuts, page focus after toolbar clicks,
+resizing in points, the display's backing scale, tab state across switches,
+and focus restoration when an agent wakes a sleeping tab.
+If a higher-density display is connected, the test moves the window there
+and verifies that the page keeps its logical dimensions.
 
 ## Real-keyboard IME check
 
@@ -53,11 +96,10 @@ Record which step failed and repeat from a fresh tab if a step fails.
 A reproducible real-keyboard failure triggers the Tauri comparison from
 #662.
 
-`cargo test -p clast-browser-shell --locked` exercises shell actions and
-event handling with the real daemon and Chromium. On macOS it also sends
-marked and committed text to the GPUI input handler in a test window.
-AppKit's physical keyboard and candidate window are exercised by the
-manual check.
+`cargo test -p clast-browser-shell --locked` also exercises SDK session
+actions and events with the real daemon and Chromium. On macOS it sends
+marked and committed text to the GPUI input handler in a test window. The
+manual check covers the physical keyboard and AppKit's candidate window.
 
 ## GPUI dependencies
 

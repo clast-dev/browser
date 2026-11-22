@@ -14,7 +14,7 @@ use clast_browser_sdk::host::{
     Host, HostCall, HostEvent, HostOp, HostResult, HostSender, ViewState,
 };
 use clast_browser_sdk::{
-    Client, ErrorBody, ErrorCode, Event, LoadState, Notice, Subscription, Tab,
+    Client, Endpoint, ErrorBody, ErrorCode, Event, LoadState, Notice, Subscription, Tab,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -54,6 +54,32 @@ impl Env {
     async fn host(&self, token: &str) -> FakeHost {
         FakeHost::connect(&self.socket, token).await.unwrap()
     }
+}
+
+#[tokio::test]
+async fn endpoint_mints_a_hosted_workspace_and_reuses_an_explicit_token() {
+    let env = start().await;
+    let state_dir = env.socket.parent().unwrap().to_owned();
+    tokio::fs::write(state_dir.join("owner-token"), format!("{}\n", env.owner))
+        .await
+        .unwrap();
+    let endpoint = Endpoint {
+        socket: env.socket.clone(),
+        state_dir: Some(state_dir),
+        token: None,
+    };
+    let token = endpoint.hosted_workspace_token().await.unwrap();
+    let _host = env.host(&token).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    assert_eq!(agent.list_tabs().await.unwrap()[0].tab, tab);
+
+    let explicit = Endpoint {
+        socket: env.socket.with_extension("missing"),
+        state_dir: None,
+        token: Some(token.clone()),
+    };
+    assert_eq!(explicit.hosted_workspace_token().await.unwrap(), token);
 }
 
 /// The app side: a fake context behind a host connection.

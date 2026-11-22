@@ -60,15 +60,28 @@ impl Endpoint {
     /// the owner token. Each call without a configured token makes a new
     /// workspace, so callers keep the result for reconnects.
     pub async fn workspace_token(&self) -> Result<String> {
+        self.resolve_workspace_token(false).await
+    }
+
+    /// The configured workspace token, or a new hosted workspace's token.
+    /// An app should resolve this once and use it for both its host and its
+    /// ordinary SDK connections. The host handshake checks the workspace kind.
+    pub async fn hosted_workspace_token(&self) -> Result<String> {
+        self.resolve_workspace_token(true).await
+    }
+
+    async fn resolve_workspace_token(&self, hosted: bool) -> Result<String> {
         if let Some(token) = &self.token {
             return Ok(token.clone());
         }
         let state_dir = self.state_dir.as_deref().ok_or_else(no_state_dir)?;
         let owner = owner_token(state_dir).await?;
-        let grant = Client::connect(&self.socket, &owner)
-            .await?
-            .create_workspace()
-            .await?;
+        let mut owner = Client::connect(&self.socket, &owner).await?;
+        let grant = if hosted {
+            owner.create_hosted_workspace().await?
+        } else {
+            owner.create_workspace().await?
+        };
         Ok(grant.token)
     }
 }

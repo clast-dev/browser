@@ -42,7 +42,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ),
     ("clast-browser-mcp", &["clast-browser-sdk"]),
     ("clast-browser-cli", &["clast-browser-sdk"]),
-    ("clast-browser-shell", &["clast-browser-sdk"]),
+    (
+        "clast-browser-shell",
+        &["clast-browser-sdk", "clast-browser-view"],
+    ),
     // The memory bench (#613) drives running daemons as a client.
     ("clast-browser-bench", &["clast-browser-sdk"]),
 ];

@@ -1,40 +1,70 @@
-use clast_browser_sdk::{Endpoint, Error, Tab};
-use clast_browser_shell::{
-    Action, ActionError, Frame, FrameTab, Session, SessionEvent, navigation_url,
-};
+mod page_slot;
+
+use clast_browser_sdk::{Endpoint, Error, ErrorCode, Tab};
+use clast_browser_view::{AppKitHost, Error as ViewError, ViewEvent};
 use gpui::{
-    AppContext as _, Bounds, Context, Entity, EntityInputHandler, FocusHandle, Focusable as _,
-    KeyBinding, Render, ScrollHandle, SharedString, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
+    App, AppContext as _, Bounds, Context, Entity, EntityInputHandler, FocusHandle, Focusable as _,
+    KeyBinding, Menu, MenuItem, OsAction, Render, ScrollHandle, SharedString, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, prelude::*, px,
+    size,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Root, Sizable as _,
+    ActiveTheme as _, Disableable as _, Placement, Root, Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{Input, InputEvent, InputState},
+    input::{Copy, Cut, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo},
 };
 use gpui_kit_assets::IconName;
-use tokio::sync::mpsc;
+use objc2::{MainThreadMarker, runtime::ProtocolObject, sel};
+use objc2_app_kit::{NSApplication, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString};
+use objc2_foundation::{NSArray, NSData, NSString};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
-actions!(shell, [FocusAddress, NewTab, CloseTab, Quit]);
+use self::page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome};
+use crate::{Action, ActionError, Frame, FrameTab, Session, SessionEvent, navigation_url};
+
+actions!(
+    shell,
+    [
+        FocusAddress,
+        FocusPage,
+        NewTab,
+        CloseTab,
+        CopyWorkspaceToken,
+        Quit
+    ]
+);
 
 enum Update {
-    Ready(Frame),
+    Ready(Frame, AppKitHost, String),
     Changed(Frame),
+    Selected(Frame),
     Finished(Frame, Option<String>),
+    ViewChanged(Option<Tab>),
+    WorkspaceRejected(&'static str, Option<oneshot::Sender<()>>),
     Disconnected(String),
 }
 
-async fn drive(mut actions: mpsc::Receiver<Action>, updates: mpsc::Sender<Update>) {
+async fn drive(
+    endpoint: Endpoint,
+    token: String,
+    host: AppKitHost,
+    mut actions: mpsc::Receiver<Action>,
+    updates: mpsc::Sender<Update>,
+) {
     async fn run(
+        endpoint: Endpoint,
+        token: String,
+        mut host: AppKitHost,
         actions: &mut mpsc::Receiver<Action>,
         updates: &mpsc::Sender<Update>,
     ) -> Result<(), ActionError> {
-        let mut session = Session::connect(&Endpoint::from_env()?).await?;
+        let mut view_events = host.take_view_events().expect("new host receiver");
+        let mut session = Session::connect(&endpoint).await?;
         if session.frame().active().is_none() && session.frame().browser_exit_message().is_none() {
             session.act(Action::Open).await?;
         }
         if updates
-            .send(Update::Ready(session.frame().clone()))
+            .send(Update::Ready(session.frame().clone(), host, token))
             .await
             .is_err()
         {
@@ -44,6 +74,7 @@ async fn drive(mut actions: mpsc::Receiver<Action>, updates: mpsc::Sender<Update
             let update = tokio::select! {
                 action = actions.recv() => {
                     let Some(action) = action else { return Ok(()) };
+                    let selected_from_chrome = matches!(action, Action::Select(_));
                     let error = match session.act(action).await {
                         Ok(()) => None,
                         Err(error @ (ActionError::InvalidAddress | ActionError::Sdk(Error::Service(_)))) => {
@@ -51,7 +82,12 @@ async fn drive(mut actions: mpsc::Receiver<Action>, updates: mpsc::Sender<Update
                         }
                         Err(error) => return Err(error),
                     };
-                    Update::Finished(session.frame().clone(), error)
+                    let frame = session.frame().clone();
+                    if selected_from_chrome && error.is_none() {
+                        Update::Selected(frame)
+                    } else {
+                        Update::Finished(frame, error)
+                    }
                 }
                 event = session.recv() => {
                     if let SessionEvent::Browser(event) = event? {
@@ -59,27 +95,43 @@ async fn drive(mut actions: mpsc::Receiver<Action>, updates: mpsc::Sender<Update
                     }
                     Update::Changed(session.frame().clone())
                 }
+                event = view_events.recv() => match event {
+                    Ok(ViewEvent::Ready(tab) | ViewEvent::Slept(tab)) => Update::ViewChanged(Some(tab)),
+                    Ok(ViewEvent::Attached) | Err(broadcast::error::RecvError::Lagged(_)) => Update::ViewChanged(None),
+                    Err(broadcast::error::RecvError::Closed) => {
+                        let _ = updates.send(Update::Disconnected("The workspace host disconnected.".into())).await;
+                        return Ok(());
+                    }
+                },
             };
             if updates.send(update).await.is_err() {
                 return Ok(());
             }
         }
     }
-    if let Err(error) = run(&mut actions, &updates).await {
+    if let Err(error) = run(endpoint, token, host, &mut actions, &updates).await {
         let _ = updates.send(Update::Disconnected(error.to_string())).await;
     }
 }
 
-struct Shell {
+/// The native chrome inside the window's GPUI root.
+pub struct Shell {
     frame: Frame,
     address: Entity<InputState>,
     synced_address: String,
     focus: FocusHandle,
     tab_scroll: ScrollHandle,
+    page: PageSlot,
+    focus_page_on_mount: bool,
+    page_should_have_focus: bool,
+    page_had_focus_on_mouse_down: bool,
+    workspace_token: Option<String>,
     actions: mpsc::Sender<Action>,
     connected: bool,
     error: Option<String>,
+    retry_workspace: Option<oneshot::Sender<()>>,
     _address_events: Subscription,
+    _focus_monitor: Option<FocusMonitor>,
 }
 
 impl Shell {
@@ -101,6 +153,15 @@ impl Shell {
                 shell.submit_address(window, cx);
             }
         });
+        let entity = cx.entity().downgrade();
+        let focus_monitor = FocusMonitor::new(window, cx.to_async(), move |window, cx| {
+            let _ = entity.update(cx, |shell, cx| {
+                if shell.page.has_focus(window) {
+                    shell.page_should_have_focus = true;
+                    shell.focus.focus(window, cx);
+                }
+            });
+        });
         cx.spawn_in(window, async move |shell, cx| {
             while let Some(update) = updates.recv().await {
                 if cx
@@ -120,11 +181,46 @@ impl Shell {
             synced_address: String::new(),
             focus: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
+            page: PageSlot::default(),
+            focus_page_on_mount: false,
+            page_should_have_focus: false,
+            page_had_focus_on_mouse_down: false,
+            workspace_token: None,
             actions,
             connected: false,
             error: None,
+            retry_workspace: None,
             _address_events: address_events,
+            _focus_monitor: focus_monitor,
         }
+    }
+
+    /// The service tab summaries and current selection.
+    pub fn frame(&self) -> &Frame {
+        &self.frame
+    }
+
+    /// The credential an SDK client can use to join this window's workspace.
+    pub fn workspace_token(&self) -> Option<&str> {
+        self.workspace_token.as_deref()
+    }
+
+    /// The address field's current value, including unsubmitted edits.
+    pub fn address_text(&self, cx: &App) -> SharedString {
+        self.address.read(cx).value()
+    }
+
+    /// Whether the address field currently has keyboard focus in the shell.
+    pub fn address_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.address.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// Release a tab's native view while retaining its service state.
+    pub fn sleep_tab(
+        &self,
+        tab: &Tab,
+    ) -> Option<impl Future<Output = clast_browser_view::Result<Vec<u8>>> + Send + 'static> {
+        Some(self.page.host.as_ref()?.sleep(tab))
     }
 
     fn can_act(&self) -> bool {
@@ -176,12 +272,15 @@ impl Shell {
             // Once submitted, a navigation event may replace this value
             // with the committed URL unless the user has started a new edit.
             self.synced_address = value.to_string();
-            self.focus.focus(window, cx);
+            self.focus_page(window, cx);
         }
     }
 
-    fn focus_address(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.connected && self.frame.active().is_some() {
+            self.page_should_have_focus = false;
+            self.focus_page_on_mount = false;
+            focus_chrome(window);
             self.address.update(cx, |state, cx| {
                 state.focus(window, cx);
                 state.select_all(window, cx);
@@ -189,21 +288,51 @@ impl Shell {
         }
     }
 
+    fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connected && self.frame.active().is_some() {
+            self.page_should_have_focus = true;
+            self.focus.focus(window, cx);
+            self.focus_page_on_mount = !self.page.has_focus(window) && !self.page.focus();
+        }
+    }
+
     fn update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        let selected_from_chrome = matches!(&update, Update::Selected(_));
         let frame = match update {
-            Update::Ready(frame) => {
+            Update::Ready(frame, host, token) => {
                 self.connected = true;
+                self.page.host = Some(host);
+                self.workspace_token = Some(token);
                 frame
             }
-            Update::Changed(frame) => frame,
+            Update::Changed(frame) | Update::Selected(frame) => frame,
             Update::Finished(frame, error) => {
                 if error.is_some() {
                     self.error = error;
                 }
                 frame
             }
+            Update::ViewChanged(tab) => {
+                if tab
+                    .as_ref()
+                    .is_none_or(|tab| self.frame.active().is_some_and(|active| active.tab == *tab))
+                {
+                    self.focus_page_on_mount |= self.page_should_have_focus;
+                    cx.notify();
+                }
+                return;
+            }
+            Update::WorkspaceRejected(message, retry) => {
+                self.retry_workspace = retry;
+                self.error = Some(message.into());
+                cx.notify();
+                return;
+            }
             Update::Disconnected(error) => {
                 self.connected = false;
+                self.workspace_token = None;
+                self.page.unmount();
+                self.page.host = None;
                 self.error = Some(error);
                 cx.notify();
                 return;
@@ -224,10 +353,21 @@ impl Shell {
         }
         self.frame = frame;
         if selected {
+            self.page.unmount();
             match self.frame.active() {
+                Some(_) if self.page_should_have_focus => self.focus_page(window, cx),
                 Some(tab) if tab.url == "about:blank" => self.focus_address(window, cx),
-                None => self.focus.focus(window, cx),
-                _ => {}
+                Some(_) if selected_from_chrome => {
+                    focus_chrome(window);
+                    self.focus.focus(window, cx);
+                }
+                Some(_) => self.focus_page(window, cx),
+                None => {
+                    self.page_should_have_focus = false;
+                    self.focus_page_on_mount = false;
+                    focus_chrome(window);
+                    self.focus.focus(window, cx);
+                }
             }
         }
         cx.notify();
@@ -244,7 +384,8 @@ impl Shell {
             .filter(|tab| tab.url != "about:blank")
             .map_or("", |tab| &tab.url);
         let updated = self.address.update(cx, |state, cx| {
-            let editing = state.focus_handle(cx).is_focused(window)
+            let editing = chrome_has_focus(window)
+                && state.focus_handle(cx).is_focused(window)
                 && (state.value().as_ref() != self.synced_address
                     || state.marked_text_range(window, cx).is_some());
             if selected || !editing {
@@ -304,6 +445,7 @@ impl Shell {
                     .min_w_0()
                     .label(label.clone())
                     .tooltip(label.clone())
+                    .tooltip_placement(Placement::Top)
                     .disabled(!self.can_act())
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         shell.send(Action::Select(select.clone()), cx);
@@ -315,12 +457,16 @@ impl Shell {
                     .small()
                     .icon(IconName::Close)
                     .tooltip("Close tab")
+                    .tooltip_placement(Placement::Top)
                     .accessibility_label(format!("Close {label}"))
                     .flex_shrink_0()
                     .disabled(!self.can_act())
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.send(Action::Close(close.clone()), cx);
-                    })),
+                    .on_click(
+                        cx.listener(move |shell, click: &gpui::ClickEvent, window, cx| {
+                            shell.restore_page_after_click(click, window, cx);
+                            shell.send(Action::Close(close.clone()), cx);
+                        }),
+                    ),
             )
     }
 
@@ -337,13 +483,40 @@ impl Shell {
             .ghost()
             .icon(icon)
             .tooltip(label)
+            .tooltip_placement(Placement::Top)
             .accessibility_label(label)
             .disabled(!available || !self.can_act())
-            .on_click(cx.listener(move |shell, _, _, cx| {
-                if let Some(tab) = &tab {
-                    shell.send(action(tab.clone()), cx);
-                }
-            }))
+            .on_click(
+                cx.listener(move |shell, click: &gpui::ClickEvent, window, cx| {
+                    shell.restore_page_after_click(click, window, cx);
+                    if let Some(tab) = &tab {
+                        shell.send(action(tab.clone()), cx);
+                    }
+                }),
+            )
+    }
+
+    fn restore_page_after_click(
+        &mut self,
+        click: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if click.mouse_position().is_some()
+            && std::mem::take(&mut self.page_had_focus_on_mouse_down)
+        {
+            self.focus_page(window, cx);
+        }
+    }
+
+    fn open_fresh_workspace(&mut self, cx: &mut Context<Self>) {
+        if let Some(retry) = self.retry_workspace.take() {
+            self.error = retry
+                .send(())
+                .err()
+                .map(|()| "The browser connection closed.".into());
+            cx.notify();
+        }
     }
 }
 
@@ -357,6 +530,86 @@ fn submitted_address(
         .marked_text_range(window, cx)
         .is_none()
         .then_some(value)
+}
+
+async fn connect_workspace(
+    endpoint: Result<Endpoint, Error>,
+    runtime: &tokio::runtime::Handle,
+    updates: &mpsc::Sender<Update>,
+) -> Result<Option<(Endpoint, String, AppKitHost)>, String> {
+    let mut endpoint = endpoint.map_err(|error| error.to_string())?;
+    loop {
+        let resolve = endpoint.clone();
+        let token = runtime
+            .spawn(async move { resolve.hosted_workspace_token().await })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        let mtm = MainThreadMarker::new().expect("AppKit startup runs on the main thread");
+        let result = runtime
+            .spawn(AppKitHost::connect(mtm, &endpoint.socket, &token))
+            .await
+            .map_err(|error| error.to_string())?;
+        let message = match result {
+            Ok(host) => {
+                endpoint.token = Some(token.clone());
+                return Ok(Some((endpoint, token, host)));
+            }
+            Err(ViewError::Service(Error::Service(error)))
+                if error.code == ErrorCode::HostTaken =>
+            {
+                "Another Clast Browser window is using this workspace."
+            }
+            Err(ViewError::Service(Error::Service(error)))
+                if error.code == ErrorCode::Forbidden =>
+            {
+                "This token is not for a hosted workspace."
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let (retry, requested) = oneshot::channel();
+        let update =
+            Update::WorkspaceRejected(message, endpoint.state_dir.is_some().then_some(retry));
+        if updates.send(update).await.is_err() || requested.await.is_err() {
+            return Ok(None);
+        }
+        endpoint.token = None;
+    }
+}
+
+fn copy_token(board: &NSPasteboard, token: &str) {
+    let item = NSPasteboardItem::new();
+    let empty = NSData::new();
+    // SAFETY: AppKit's string pasteboard type is a process-lifetime constant.
+    let string_type = unsafe { NSPasteboardTypeString };
+    item.setString_forType(&NSString::from_str(token), string_type);
+    for kind in [
+        "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.TransientType",
+    ] {
+        item.setData_forType(&empty, &NSString::from_str(kind));
+    }
+    board.clearContents();
+    board.writeObjects(&NSArray::from_slice(&[ProtocolObject::from_ref(&*item)]));
+}
+
+fn connect_undo_menu() {
+    let mtm = MainThreadMarker::new().expect("AppKit menus run on the main thread");
+    let edit = NSApplication::sharedApplication(mtm)
+        .mainMenu()
+        .and_then(|menu| menu.itemWithTitle(&NSString::from_str("Edit")))
+        .and_then(|item| item.submenu())
+        .expect("shell Edit menu");
+    // GPUI maps its Undo and Redo OS actions to its own menu dispatcher.
+    // WebKit exposes these actions through AppKit's responder chain.
+    for (title, selector) in [("Undo", sel!(undo:)), ("Redo", sel!(redo:))] {
+        let item = edit.itemWithTitle(&NSString::from_str(title)).expect(title);
+        // SAFETY: A nil target asks AppKit to resolve the standard action.
+        unsafe {
+            item.setTarget(None);
+            item.setAction(Some(selector));
+        }
+    }
 }
 
 impl Render for Shell {
@@ -375,6 +628,7 @@ impl Render for Shell {
             .clone()
             .or_else(|| active.and_then(|tab| tab.navigation_error.clone()));
         let theme = cx.theme().clone();
+        let shell = cx.entity().downgrade();
         div()
             .size_full()
             .flex()
@@ -386,8 +640,26 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|shell, _: &FocusAddress, window, cx| shell.focus_address(window, cx)),
             )
+            .on_action(cx.listener(|shell, _: &FocusPage, window, cx| shell.focus_page(window, cx)))
+            .on_action(cx.listener(|shell, _: &CopyWorkspaceToken, _, _| {
+                if let Some(token) = &shell.workspace_token {
+                    copy_token(&NSPasteboard::generalPasteboard(), token);
+                }
+            }))
+            .capture_any_mouse_down(cx.listener(|shell, _, window, cx| {
+                // Native page clicks are delivered directly to WebKit. A
+                // click in GPUI chrome returns native input to GPUI.
+                shell.page_had_focus_on_mouse_down = shell.page_should_have_focus;
+                shell.page_should_have_focus = false;
+                shell.focus_page_on_mount = false;
+                focus_chrome(window);
+                shell.focus.focus(window, cx);
+            }))
             .on_action(cx.listener(|shell, _: &NewTab, _, cx| {
-                shell.send(Action::Open, cx);
+                if shell.send(Action::Open, cx) {
+                    shell.page_should_have_focus = false;
+                    shell.focus_page_on_mount = false;
+                }
             }))
             .on_action(cx.listener(|shell, _: &CloseTab, _, cx| {
                 if let Some(tab) = shell.frame.active() {
@@ -421,6 +693,7 @@ impl Render for Shell {
                             .small()
                             .icon(IconName::Plus)
                             .tooltip("New tab")
+                            .tooltip_placement(Placement::Top)
                             .accessibility_label("New tab")
                             .flex_shrink_0()
                             .disabled(!self.can_act())
@@ -465,7 +738,17 @@ impl Render for Shell {
                         .text_sm()
                         .text_color(theme.danger)
                         .bg(theme.muted)
-                        .child(error),
+                        .child(error)
+                        .when(self.retry_workspace.is_some(), |banner| {
+                            banner.child(
+                                Button::new("open-fresh-workspace")
+                                    .ml_3()
+                                    .label("Open Fresh Hosted Workspace")
+                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                        shell.open_fresh_workspace(cx);
+                                    })),
+                            )
+                        }),
                 )
             })
             .when_some(self.frame.browser_exit_message(), |frame, message| {
@@ -488,58 +771,152 @@ impl Render for Shell {
                         .child("Connecting to browser service…"),
                 )
             })
-            .child(div().flex_1())
+            .child(
+                div().id("page-area").flex_1().min_h_0().child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, cx| {
+                            window.defer(cx, move |window, cx| {
+                                let _ = shell.update(cx, |shell, _| {
+                                    let active = shell.frame.active().map(|tab| &tab.tab);
+                                    shell.page.layout(window, bounds, active);
+                                    if shell.focus_page_on_mount
+                                        && (shell.page.has_focus(window) || shell.page.focus())
+                                    {
+                                        shell.focus_page_on_mount = false;
+                                    }
+                                });
+                            });
+                        },
+                    )
+                    .size_full(),
+                ),
+            )
     }
 }
 
-pub fn run() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("start SDK runtime");
+/// Open the native browser shell and start connecting to the service.
+pub fn open_shell(
+    cx: &mut gpui::App,
+    runtime: &tokio::runtime::Handle,
+    endpoint: Result<Endpoint, Error>,
+) -> gpui::WindowHandle<Root> {
     let (actions, commands) = mpsc::channel(32);
     let (updates, changes) = mpsc::channel(32);
-    runtime.spawn(drive(commands, updates));
+    let runtime = runtime.clone();
+    cx.spawn(
+        async move |_| match connect_workspace(endpoint, &runtime, &updates).await {
+            Ok(Some((endpoint, token, host))) => {
+                runtime.spawn(drive(endpoint, token, host, commands, updates));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = updates.send(Update::Disconnected(error)).await;
+            }
+        },
+    )
+    .detach();
 
-    gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
-        .run(move |cx| {
-            gpui_component::init(cx);
-            cx.bind_keys([
-                KeyBinding::new("cmd-l", FocusAddress, Some("BrowserShell")),
-                KeyBinding::new("cmd-t", NewTab, Some("BrowserShell")),
-                KeyBinding::new("cmd-w", CloseTab, Some("BrowserShell")),
-                KeyBinding::new("cmd-q", Quit, None),
-            ]);
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(960.), px(640.)),
-                        cx,
-                    ))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Clast Browser".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let shell = cx.new(|cx| Shell::new(window, cx, actions, changes));
-                    cx.new(|cx| Root::new(shell, window, cx))
-                },
-            )
-            .expect("open Clast Browser window");
-            cx.activate(true);
-        });
-    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    gpui_component::init(cx);
+    cx.bind_keys([
+        KeyBinding::new("cmd-l", FocusAddress, Some("BrowserShell")),
+        KeyBinding::new("cmd-shift-l", FocusPage, Some("BrowserShell")),
+        KeyBinding::new("cmd-t", NewTab, Some("BrowserShell")),
+        KeyBinding::new("cmd-w", CloseTab, Some("BrowserShell")),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
+    // AppKit needs menu equivalents when WebKit owns the first responder.
+    cx.set_menus([
+        Menu::new("Clast Browser").items([MenuItem::action("Quit Clast Browser", Quit)]),
+        Menu::new("File").items([
+            MenuItem::action("New Tab", NewTab),
+            MenuItem::action("Close Tab", CloseTab),
+            MenuItem::separator(),
+            MenuItem::action("Copy Workspace Token", CopyWorkspaceToken),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Focus Address Bar", FocusAddress),
+            MenuItem::action("Focus Page", FocusPage),
+        ]),
+    ]);
+    connect_undo_menu();
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_window_closed(|cx, _| cx.quit()).detach();
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(960.), px(640.)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Clast Browser".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        |window, cx| {
+            let shell = cx.new(|cx| Shell::new(window, cx, actions, changes));
+            cx.new(|cx| Root::new(shell, window, cx))
+        },
+    )
+    .expect("open Clast Browser window")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_token_is_concealed_and_transient() {
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        let token = "test-workspace-token";
+        copy_token(&board, token);
+        let items = board.pasteboardItems().unwrap();
+        let item = items.firstObject().unwrap();
+        let types = item.types();
+        for kind in [
+            "org.nspasteboard.ConcealedType",
+            "org.nspasteboard.TransientType",
+        ] {
+            assert!(types.containsObject(&NSString::from_str(kind)));
+        }
+        // SAFETY: AppKit owns the process-lifetime string type constant.
+        let text = item
+            .stringForType(unsafe { NSPasteboardTypeString })
+            .unwrap();
+        assert_eq!(text.to_string(), token);
+    }
+
+    #[gpui::test]
+    fn rejected_workspace_can_request_a_fresh_one(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let window = cx.add_window(|window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates)
+        });
+        let (retry, mut requested) = oneshot::channel();
+        window
+            .update(cx, |shell, window, cx| {
+                let reason = "Another Clast Browser window is using this workspace.";
+                shell.update(Update::WorkspaceRejected(reason, Some(retry)), window, cx);
+                assert_eq!(shell.error.as_deref(), Some(reason));
+                shell.open_fresh_workspace(cx);
+                assert!(shell.error.is_none());
+                assert_eq!(requested.try_recv(), Ok(()));
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     fn full_action_queue_reports_the_dropped_action(cx: &mut gpui::TestAppContext) {

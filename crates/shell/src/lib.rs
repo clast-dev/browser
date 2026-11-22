@@ -1,6 +1,11 @@
 //! Browser chrome state and its SDK session.
 #![cfg(unix)]
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{Shell, open_shell};
+
 use std::collections::HashMap;
 
 use clast_browser_sdk::{
@@ -160,7 +165,6 @@ impl Frame {
             Event::NavigationCommitted { tab, url } => {
                 if let Some(tab) = self.tab_mut(tab) {
                     tab.url.clone_from(url);
-                    tab.set_browser_loading(true);
                     tab.navigation_error = None;
                 }
             }
@@ -555,6 +559,26 @@ mod tests {
         let background = frame.tab_mut("background").unwrap();
         assert_eq!(background.url, "https://example.com/");
         assert!(background.navigation_error.is_none());
+    }
+
+    #[test]
+    fn navigation_commit_does_not_imply_a_load_is_in_progress() {
+        let mut frame = Frame::default();
+        let tab = Tab("hosted".into());
+        frame.opened(tab.clone());
+        let commit = Event::NavigationCommitted {
+            tab: tab.0.clone(),
+            url: "https://example.com/".into(),
+        };
+
+        frame.apply(&commit);
+        assert!(!frame.active().unwrap().loading);
+        frame.apply(&Event::NavigationStarted {
+            tab: tab.0,
+            url: "https://example.com/next".into(),
+        });
+        frame.apply(&commit);
+        assert!(frame.active().unwrap().loading);
     }
 
     #[test]

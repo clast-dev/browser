@@ -1,0 +1,951 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use block2::RcBlock;
+use clast_browser_sdk::Client;
+use clast_browser_shell::{Shell, open_shell};
+use gpui::{AppContext as _, AsyncApp, Entity, Window, WindowHandle};
+use gpui_component::Root;
+use objc2::{
+    MainThreadMarker,
+    rc::Retained,
+    runtime::{AnyObject, ProtocolObject},
+};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSPasteboard, NSPasteboardItem,
+    NSPasteboardTypeString, NSPasteboardWriting, NSScreen, NSView, NSWindow,
+};
+use objc2_foundation::{NSArray, NSError, NSPoint, NSSize, NSString};
+use objc2_web_kit::WKWebView;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, oneshot};
+
+type ShellWindow = WindowHandle<Root>;
+
+fn chrome(window: &Window) -> &NSView {
+    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).unwrap().as_raw()
+    else {
+        panic!("the native harness needs an AppKit window");
+    };
+    // SAFETY: GPUI owns the live AppKit view for this window borrow.
+    unsafe { handle.ns_view.cast::<NSView>().as_ref() }
+}
+
+fn mounted_web_view(parent: &NSView) -> Option<Retained<WKWebView>> {
+    for view in parent.subviews().to_vec() {
+        match view.downcast::<WKWebView>() {
+            Ok(view) => return Some(view),
+            Err(view) => {
+                if let Some(page) = mounted_web_view(&view) {
+                    return Some(page);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mounted(cx: &mut AsyncApp, window: ShellWindow) -> Option<Retained<WKWebView>> {
+    window
+        .update(cx, |_, window, _| mounted_web_view(chrome(window)))
+        .unwrap()
+}
+
+async fn wait_for<T>(
+    cx: &mut AsyncApp,
+    label: &str,
+    mut check: impl FnMut(&mut AsyncApp) -> Option<T>,
+) -> T {
+    for _ in 0..400 {
+        if let Some(result) = check(cx) {
+            return result;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    panic!("timed out waiting for {label}");
+}
+
+async fn javascript(page: &WKWebView, script: &str) -> String {
+    let (send, receive) = oneshot::channel();
+    let send = std::cell::Cell::new(Some(send));
+    let callback = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
+        // SAFETY: WebKit lends both pointers for the duration of the callback.
+        let value = unsafe { result.as_ref() }
+            .and_then(AnyObject::downcast_ref::<NSString>)
+            .map(ToString::to_string);
+        let error = unsafe { error.as_ref() }.map(|error| error.localizedDescription().to_string());
+        if let Some(send) = send.take() {
+            let _ = send.send((value, error));
+        }
+    });
+    // SAFETY: The block owns its captures and borrows the result only in the callback.
+    unsafe {
+        page.evaluateJavaScript_completionHandler(&NSString::from_str(script), Some(&callback))
+    };
+    let (value, error) = receive.await.unwrap();
+    value.unwrap_or_else(|| panic!("JavaScript did not return a string: {script}: {error:?}"))
+}
+
+fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let chars = NSString::from_str(c);
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown,
+        NSPoint::ZERO,
+        modifiers,
+        0.,
+        window.windowNumber(),
+        None,
+        &chars,
+        &chars,
+        false,
+        code,
+    )
+    .unwrap();
+    app.sendEvent(&event);
+}
+
+fn click(view: &NSView, x: f64, y: f64) {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let window = view.window().unwrap();
+    let y = if view.isFlipped() {
+        y
+    } else {
+        view.bounds().size.height - y
+    };
+    let point = view.convertPoint_toView(NSPoint::new(x, y), None);
+    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 1, 1, 1.,
+        )
+        .unwrap();
+        app.sendEvent(&event);
+    }
+}
+
+struct Clipboard {
+    board: Retained<NSPasteboard>,
+    saved: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>>,
+    last_write: isize,
+}
+
+impl Clipboard {
+    fn save() -> Self {
+        let board = NSPasteboard::generalPasteboard();
+        let last_write = board.changeCount();
+        let saved = board
+            .pasteboardItems()
+            .into_iter()
+            .flat_map(|items| items.to_vec())
+            .map(|item| {
+                let saved = NSPasteboardItem::new();
+                for kind in item.types().to_vec() {
+                    if let Some(data) = item.dataForType(&kind) {
+                        saved.setData_forType(&data, &kind);
+                    }
+                }
+                ProtocolObject::from_retained(saved)
+            })
+            .collect();
+        Self {
+            board,
+            saved,
+            last_write,
+        }
+    }
+
+    fn write(&mut self, text: &str) {
+        self.board.clearContents();
+        // SAFETY: AppKit owns the process-lifetime string type constant.
+        assert!(
+            self.board
+                .setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
+        );
+        self.last_write = self.board.changeCount();
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        if self.board.changeCount() == self.last_write {
+            self.board.clearContents();
+            if !self.saved.is_empty() {
+                self.board
+                    .writeObjects(&NSArray::from_retained_slice(&self.saved));
+            }
+        }
+    }
+}
+
+fn page_has_focus(page: &WKWebView) -> bool {
+    page.window()
+        .and_then(|window| window.firstResponder())
+        .and_then(|responder| responder.downcast::<NSView>().ok())
+        .is_some_and(|view| view.isDescendantOf(page))
+}
+
+async fn page_click_routes_edit_shortcuts(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    page: &WKWebView,
+) {
+    let native = page.window().unwrap();
+    let center = javascript(page, "(() => { const r = document.querySelector('#draft').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2].join(','); })()").await;
+    let (x, y) = center.split_once(',').unwrap();
+    let address = |cx: &mut AsyncApp| {
+        window
+            .update(cx, |_, _, cx| shell.read(cx).address_text(cx))
+            .unwrap()
+    };
+    let original = address(cx);
+    key(&native, "l", 37, NSEventModifierFlags::Command);
+    click(page, x.parse().unwrap(), y.parse().unwrap());
+    assert_eq!(javascript(page, "document.activeElement.id").await, "draft");
+    assert!(page_has_focus(page));
+    wait_for(cx, "page click to drop address focus", |cx| {
+        window
+            .update(cx, |_, window, cx| {
+                (!shell.read(cx).address_has_focus(window, cx)).then_some(())
+            })
+            .unwrap()
+    })
+    .await;
+
+    key(&native, "a", 0, NSEventModifierFlags::Command);
+    let selection = javascript(page, "(() => { const field = document.querySelector('#draft'); return field.value.slice(field.selectionStart, field.selectionEnd); })()").await;
+    assert_eq!(
+        selection, "x",
+        "Cmd+A must select the page field after clicking out of the address bar"
+    );
+    {
+        let mut clipboard = Clipboard::save();
+        clipboard.write("abc");
+        key(&native, "v", 9, NSEventModifierFlags::Command);
+        assert_eq!(
+            javascript(page, "document.querySelector('#draft').value").await,
+            "abc"
+        );
+    }
+    assert_eq!(address(cx), original);
+    println!("ok page_click_routes_edit_shortcuts");
+}
+
+async fn page_editing_keys_reach_the_field(cx: &mut AsyncApp, page: &WKWebView) {
+    let native = page.window().unwrap();
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    cx.update(|cx| cx.activate(true));
+    native.makeKeyAndOrderFront(None);
+    wait_for(
+        cx,
+        "the shell to become the key window for Edit menu actions",
+        |_| (app.isActive() && native.isKeyWindow() && page_has_focus(page)).then_some(()),
+    )
+    .await;
+    javascript(page, "const draft = document.querySelector('#draft'); draft.setSelectionRange(2, 2); draft.onkeydown = event => { draft.dataset.key = event.key; }; draft.value").await;
+    let function = NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
+    key(&native, "\u{f702}", 123, function);
+    assert_eq!(
+        javascript(page, "[draft.dataset.key, draft.selectionStart].join(':')").await,
+        "ArrowLeft:1"
+    );
+    key(&native, "\u{f703}", 124, function);
+    assert_eq!(
+        javascript(page, "[draft.dataset.key, draft.selectionStart].join(':')").await,
+        "ArrowRight:2"
+    );
+    key(&native, "\u{7f}", 51, NSEventModifierFlags::empty());
+    assert_eq!(
+        javascript(page, "[draft.dataset.key, draft.value].join(':')").await,
+        "Backspace:ac"
+    );
+    key(&native, "\r", 36, NSEventModifierFlags::empty());
+    assert_eq!(javascript(page, "draft.dataset.key").await, "Enter");
+    let journal = "document.querySelector('#journal').value";
+    assert_eq!(
+        javascript(page, "const journal = document.querySelector('#journal'); journal.focus(); journal.setSelectionRange(2, 2); journal.value").await,
+        "ab"
+    );
+    key(&native, "c", 8, NSEventModifierFlags::empty());
+    assert_eq!(javascript(page, journal).await, "abc");
+    key(&native, "z", 6, NSEventModifierFlags::Command);
+    assert_eq!(javascript(page, journal).await, "ab");
+    let edit = app
+        .mainMenu()
+        .unwrap()
+        .itemWithTitle(&NSString::from_str("Edit"))
+        .unwrap()
+        .submenu()
+        .unwrap();
+    let redo = edit.itemWithTitle(&NSString::from_str("Redo")).unwrap();
+    wait_for(
+        cx,
+        "Edit menu to enable Redo after undoing the edit",
+        |_| {
+            edit.update();
+            redo.isEnabled().then_some(())
+        },
+    )
+    .await;
+    assert_eq!(redo.keyEquivalent().to_string(), "z");
+    assert_eq!(
+        redo.keyEquivalentModifierMask(),
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift
+    );
+    edit.performActionForItemAtIndex(edit.indexOfItem(&redo));
+    assert_eq!(javascript(page, journal).await, "abc");
+    println!("ok page_editing_keys_reach_the_field");
+}
+
+struct Fixtures {
+    base: String,
+    held: Arc<Notify>,
+}
+
+impl Fixtures {
+    fn url(&self, path: &str) -> String {
+        format!("{}/{path}", self.base)
+    }
+}
+
+async fn serve_fixtures() -> Fixtures {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let held = Arc::new(Notify::new());
+    let requests = held.clone();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let requests = requests.clone();
+            tokio::spawn(async move {
+                let mut request = BufReader::new(&mut client);
+                let mut first = String::new();
+                request.read_line(&mut first).await.unwrap();
+                let mut header = String::new();
+                while request
+                    .read_line(&mut header)
+                    .await
+                    .is_ok_and(|size| size > 2)
+                {
+                    header.clear();
+                }
+                let body = match first.split_whitespace().nth(1) {
+                    Some("/held") => {
+                        requests.notify_one();
+                        // Hold the response until WebKit abandons the request.
+                        let _ = request.fill_buf().await;
+                        return;
+                    }
+                    Some("/a") => {
+                        "<!doctype html><title>Page A</title><a id='next' href='/b'>Page B</a>"
+                    }
+                    Some("/b") => "<!doctype html><title>Page B</title><h1>Page B</h1>",
+                    _ => concat!(
+                        include_str!("../../../../fixtures/counter.html"),
+                        "<label>Draft <input id='draft'></label>",
+                        "<label>Journal <input id='journal' value='ab'></label>",
+                    ),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = client.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    Fixtures { base, held }
+}
+
+fn enter_address(window: &NSWindow, url: &str) {
+    let mut clipboard = Clipboard::save();
+    clipboard.write(url);
+    key(window, "l", 37, NSEventModifierFlags::Command);
+    key(window, "v", 9, NSEventModifierFlags::Command);
+    key(window, "\r", 36, NSEventModifierFlags::empty());
+}
+
+async fn wait_for_page_chrome(
+    cx: &mut AsyncApp,
+    shell: &Entity<Shell>,
+    url: &str,
+    title: &str,
+    history: (bool, bool),
+    label: &str,
+) {
+    wait_for(cx, label, |cx| {
+        cx.read_entity(shell, |shell, cx| {
+            let tab = shell.frame().active()?;
+            (shell.address_text(cx).as_ref() == url
+                && tab.title == title
+                && !tab.loading
+                && (tab.can_go_back, tab.can_go_forward) == history)
+                .then_some(())
+        })
+    })
+    .await;
+}
+
+async fn hosted_page_navigation_updates_shell_chrome(
+    cx: &mut AsyncApp,
+    shell: &Entity<Shell>,
+    page: &WKWebView,
+    chrome: &NSView,
+    fixtures: &Fixtures,
+) {
+    let a = fixtures.url("a");
+    let b = fixtures.url("b");
+    wait_for_page_chrome(cx, shell, &a, "Page A", (false, false), "seeded page A").await;
+
+    let center = javascript(page, "(() => { const r = document.querySelector('#next').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2].join(','); })()").await;
+    let (x, y) = center.split_once(',').unwrap();
+    click(page, x.parse().unwrap(), y.parse().unwrap());
+    wait_for_page_chrome(
+        cx,
+        shell,
+        &b,
+        "Page B",
+        (true, false),
+        "native link click to B",
+    )
+    .await;
+    assert_eq!(javascript(page, "location.href").await, b);
+    println!("ok hosted_link_click_updates_shell_chrome");
+
+    click(chrome, 24., 68.);
+    wait_for_page_chrome(
+        cx,
+        shell,
+        &a,
+        "Page A",
+        (false, true),
+        "Back after link click",
+    )
+    .await;
+    let state = fixtures.url("a?mode=detail");
+    assert_eq!(
+        javascript(
+            page,
+            "history.pushState({}, '', '/a?mode=detail'); location.href"
+        )
+        .await,
+        state
+    );
+    wait_for_page_chrome(
+        cx,
+        shell,
+        &state,
+        "Page A",
+        (true, false),
+        "pushState updates address and enables Back",
+    )
+    .await;
+    println!("ok hosted_push_state_updates_shell_chrome");
+}
+
+async fn hosted_toolbar_controls_the_mounted_page(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    fixtures: &Fixtures,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    key(&native, "t", 17, NSEventModifierFlags::Command);
+    let page = wait_for(cx, "history tab to mount", |cx| mounted(cx, window)).await;
+
+    let a = fixtures.url("a");
+    let b = fixtures.url("b");
+    enter_address(&native, &a);
+    wait_for_page_chrome(cx, shell, &a, "Page A", (true, false), "typed URL A").await;
+    assert_eq!(javascript(&page, "location.href").await, a);
+    enter_address(&native, &b);
+    wait_for_page_chrome(cx, shell, &b, "Page B", (true, false), "typed URL B").await;
+    assert_eq!(javascript(&page, "location.href").await, b);
+
+    click(&chrome, 24., 68.);
+    wait_for_page_chrome(
+        cx,
+        shell,
+        &a,
+        "Page A",
+        (true, true),
+        "Back enables Forward",
+    )
+    .await;
+    assert_eq!(javascript(&page, "location.href").await, a);
+    click(&chrome, 60., 68.);
+    wait_for_page_chrome(
+        cx,
+        shell,
+        &b,
+        "Page B",
+        (true, false),
+        "Forward returns to B",
+    )
+    .await;
+    assert_eq!(javascript(&page, "location.href").await, b);
+
+    let (token, tab) = cx.read_entity(shell, |shell, _| {
+        (
+            shell.workspace_token().unwrap().to_owned(),
+            shell.frame().active().unwrap().tab.clone(),
+        )
+    });
+    let (mut agent, tab, before) = runtime
+        .spawn(async move {
+            let mut agent = Client::connect(socket, &token).await.unwrap();
+            let before = agent.tab_info(&tab).await.unwrap().revision;
+            (agent, tab, before)
+        })
+        .await
+        .unwrap();
+    click(&chrome, 96., 68.);
+    assert!(page_has_focus(&page), "Reload returns focus to the page");
+    let mut agent = runtime
+        .spawn(async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if agent.tab_info(&tab).await.unwrap().revision > before {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("Reload must bump the hosted revision");
+            agent
+        })
+        .await
+        .unwrap();
+    wait_for_page_chrome(cx, shell, &b, "Page B", (true, false), "Reload keeps B").await;
+    assert_eq!(javascript(&page, "location.href").await, b);
+    println!("ok hosted_toolbar_navigates_back_forward_and_reloads");
+
+    let content_bounds = page.frame();
+    enter_address(&native, &fixtures.url("held"));
+    runtime
+        .spawn({
+            let held = fixtures.held.clone();
+            async move { tokio::time::timeout(Duration::from_secs(10), held.notified()).await }
+        })
+        .await
+        .unwrap()
+        .expect("WebKit reached the held response");
+    wait_for(cx, "the hosted load to show Stop", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            shell.frame().active()?.loading.then_some(())
+        })
+    })
+    .await;
+    // SAFETY: The mounted view stays on the AppKit thread.
+    assert!(unsafe { page.isLoading() });
+    let held_tab = cx.read_entity(shell, |shell, _| {
+        shell.frame().active().unwrap().tab.clone()
+    });
+    let (agent_back, held_tab, before_stop) = runtime
+        .spawn(async move {
+            let revision = agent.tab_info(&held_tab).await.unwrap().revision;
+            (agent, held_tab, revision)
+        })
+        .await
+        .unwrap();
+    let mut agent = agent_back;
+    // Give GPUI frames to repaint the toolbar's Reload slot as Stop.
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    click(&chrome, 96., 68.);
+    wait_for(cx, "Stop to end the held hosted load", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let tab = shell.frame().active()?;
+            // SAFETY: The mounted view stays on the AppKit thread.
+            (!tab.loading && !unsafe { page.isLoading() }).then_some(())
+        })
+    })
+    .await;
+    assert_eq!(javascript(&page, "location.href").await, b);
+    // A Reload of B would also end the held load, but it commits a new document.
+    let (agent_back, after_stop) = runtime
+        .spawn(async move {
+            let revision = agent.tab_info(&held_tab).await.unwrap().revision;
+            (agent, revision)
+        })
+        .await
+        .unwrap();
+    agent = agent_back;
+    assert_eq!(after_stop, before_stop, "the click must Stop, not Reload");
+    assert!(
+        cx.read_entity(shell, |shell, _| shell
+            .frame()
+            .active()
+            .unwrap()
+            .navigation_error
+            .is_none()),
+        "Stop must not leave a navigation error"
+    );
+    assert_eq!(
+        page.frame(),
+        content_bounds,
+        "Stop must not show an error banner"
+    );
+    assert_eq!(mounted(cx, window).as_ref(), Some(&page));
+    println!("ok hosted_toolbar_stops_a_held_load_without_an_error_banner");
+
+    // Opening A directly leaves no blank entry behind it, so the in-page
+    // navigation must enable Back on its own.
+    let seeded = runtime
+        .spawn(async move { agent.open_tab(Some(&a)).await.unwrap() })
+        .await
+        .unwrap();
+    wait_for(cx, "seeded tab to appear in the shell", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            shell
+                .frame()
+                .tabs()
+                .iter()
+                .any(|tab| tab.tab == seeded)
+                .then_some(())
+        })
+    })
+    .await;
+    click(&chrome, 250., 24.);
+    let seeded_page = wait_for(cx, "seeded page to mount", |cx| {
+        mounted(cx, window).filter(|mounted| mounted != &page)
+    })
+    .await;
+    hosted_page_navigation_updates_shell_chrome(cx, shell, &seeded_page, &chrome, fixtures).await;
+}
+
+async fn check_shell_page(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: Entity<Shell>,
+    socket: PathBuf,
+    fixtures: Fixtures,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let native = window
+        .update(cx, |_, window, _| chrome(window).window().unwrap())
+        .unwrap();
+    native.makeKeyAndOrderFront(None);
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    wait_for(cx, "default shell window to become key", |_| {
+        (app.isActive() && native.isKeyWindow()).then_some(())
+    })
+    .await;
+    wait_for(cx, "default shell to connect to a hosted workspace", |cx| {
+        cx.read_entity(&shell, |shell, _| shell.workspace_token().map(|_| ()))
+    })
+    .await;
+    let page = wait_for(cx, "default launch to mount a WKWebView", |cx| {
+        mounted(cx, window)
+    })
+    .await;
+    let (token, tab) = cx.update(|cx| {
+        let shell = shell.read(cx);
+        (
+            shell.workspace_token().unwrap().to_owned(),
+            shell.frame().active().unwrap().tab.clone(),
+        )
+    });
+    let original = tab.clone();
+    let agent_socket = socket.clone();
+    let url = fixtures.url("counter.html");
+    let mut agent = runtime
+        .spawn(async move {
+            let mut agent = Client::connect(agent_socket, &token).await.unwrap();
+            let tabs = agent.list_tabs().await.unwrap();
+            assert_eq!(tabs.len(), 1, "launch opens exactly one tab");
+            assert_eq!(tabs[0].tab, tab);
+            agent.navigate(&tab, &url).await.unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "agent navigation to reach the mounted page", |_| {
+        // SAFETY: The mounted view is retained on the AppKit thread.
+        (unsafe { page.title() }.as_deref() == Some(&NSString::from_str("Counter"))).then_some(())
+    })
+    .await;
+    wait_for(
+        cx,
+        "shell chrome to settle after the hosted navigation",
+        |cx| {
+            cx.read_entity(&shell, |shell, _| {
+                shell
+                    .frame()
+                    .active()
+                    .and_then(|tab| (tab.title == "Counter" && !tab.loading).then_some(()))
+            })
+        },
+    )
+    .await;
+    assert_eq!(
+        javascript(&page, "document.querySelector('h1').textContent").await,
+        "Count: 0"
+    );
+    let tab = original.clone();
+    agent = runtime
+        .spawn(async move {
+            let snapshot = agent.snapshot(&tab).await.unwrap();
+            let button = snapshot
+                .content
+                .text
+                .lines()
+                .find(|line| line.contains("button \"Add one\""))
+                .unwrap();
+            let reference = button.split_once("[ref=").unwrap().1.trim_end_matches(']');
+            agent.click(&tab, reference).await.unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        javascript(&page, "document.querySelector('h1').textContent").await,
+        "Count: 1"
+    );
+    assert_eq!(mounted(cx, window).as_ref(), Some(&page));
+    println!("ok agent_click_updates_the_default_shells_mounted_view");
+
+    let native_window = page.window().unwrap();
+    let original_size = page.frame().size;
+    let original_scale = native_window.backingScaleFactor();
+    if let Some(screen) = NSScreen::screens(MainThreadMarker::new().unwrap())
+        .to_vec()
+        .into_iter()
+        .find(|screen| screen.backingScaleFactor() > original_scale)
+    {
+        let display = screen.visibleFrame();
+        let mut frame = native_window.frame();
+        frame.origin.x = display.origin.x + (display.size.width - frame.size.width) / 2.;
+        frame.origin.y = display.origin.y + (display.size.height - frame.size.height) / 2.;
+        native_window.setFrame_display(frame, true);
+        let expected_scale = screen.backingScaleFactor();
+        wait_for(cx, "AppKit and GPUI to pick up the HiDPI display", |cx| {
+            let layout_scale = window
+                .update(cx, |_, window, _| f64::from(window.scale_factor()))
+                .unwrap();
+            (native_window.backingScaleFactor() == expected_scale && layout_scale == expected_scale)
+                .then_some(())
+        })
+        .await;
+        assert_eq!(page.frame().size, original_size);
+        println!(
+            "ok moving_to_hidpi_preserves_page_points ({original_scale}x to {expected_scale}x)"
+        );
+    }
+    native_window.setContentSize(NSSize::new(740., 520.));
+    assert_ne!(
+        page.frame().size,
+        original_size,
+        "the native view resizes before the next GPUI frame"
+    );
+    // SAFETY: WebKit is still mounted in its AppKit parent on this thread.
+    let parent = unsafe { page.superview() }.unwrap();
+    assert_eq!(page.frame(), parent.bounds());
+    assert_eq!(parent.frame().size.width, 740.);
+    assert!(parent.frame().origin.y.abs() < 1. && parent.frame().size.height < 520.);
+    let scale = native_window.backingScaleFactor();
+    assert!(
+        (page.convertRectToBacking(page.bounds()).size.width / page.bounds().size.width - scale)
+            .abs()
+            < 0.01
+    );
+
+    key(
+        &native_window,
+        "L",
+        37,
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+    );
+    wait_for(cx, "WebKit to receive focus from the address bar", |_| {
+        let responder = native_window.firstResponder()?.downcast::<NSView>().ok()?;
+        responder.isDescendantOf(&page).then_some(())
+    })
+    .await;
+    assert_eq!(
+        javascript(
+            &page,
+            "document.querySelector('#draft').focus(); document.activeElement.id"
+        )
+        .await,
+        "draft"
+    );
+    key(&native_window, "x", 7, NSEventModifierFlags::empty());
+    assert_eq!(
+        javascript(&page, "document.querySelector('#draft').value").await,
+        "x"
+    );
+    key(&native_window, "l", 37, NSEventModifierFlags::Command);
+    // GPUI applies the focus change on a later turn of the run loop.
+    wait_for(cx, "⌘L to focus the address bar", |cx| {
+        window
+            .update(cx, |_, window, cx| {
+                shell.read(cx).address_has_focus(window, cx).then_some(())
+            })
+            .unwrap()
+    })
+    .await;
+    assert!(
+        window
+            .update(cx, |_, window, cx| {
+                shell.read(cx).address_has_focus(window, cx)
+            })
+            .unwrap()
+    );
+    assert_eq!(
+        native_window
+            .firstResponder()
+            .unwrap()
+            .downcast::<NSView>()
+            .as_deref()
+            .ok(),
+        window
+            .update(cx, |_, window, _| Some(Retained::from(chrome(window))))
+            .unwrap()
+            .as_deref(),
+    );
+    println!("ok native_focus_keyboard_resize_and_backing_scale ({scale}x)");
+    page_click_routes_edit_shortcuts(cx, window, &shell, &page).await;
+    page_editing_keys_reach_the_field(cx, &page).await;
+
+    let chrome = window
+        .update(cx, |_, window, _| Retained::from(chrome(window)))
+        .unwrap();
+    key(&native_window, "t", 17, NSEventModifierFlags::Command);
+    let second = wait_for(cx, "second tab to replace the mounted view", |cx| {
+        mounted(cx, window).filter(|mounted| mounted != &page)
+    })
+    .await;
+    // SAFETY: Both retained views belong to this AppKit thread.
+    assert!(unsafe { page.superview() }.is_none());
+    click(&chrome, 70., 24.);
+    wait_for(cx, "first tab to remount the original view", |cx| {
+        (mounted(cx, window).as_ref() == Some(&page)).then_some(())
+    })
+    .await;
+    assert!(
+        !page_has_focus(&page),
+        "selecting a tab in the strip keeps focus in chrome"
+    );
+    assert!(unsafe { second.superview() }.is_none());
+    assert_eq!(
+        javascript(&page, "document.querySelector('#draft').value").await,
+        "ac"
+    );
+    assert_eq!(
+        javascript(&page, "document.querySelector('h1').textContent").await,
+        "Count: 1"
+    );
+    println!("ok switching_tabs_preserves_the_live_document");
+
+    key(
+        &native_window,
+        "L",
+        37,
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+    );
+    assert!(page_has_focus(&page));
+    click(&chrome, 172., 24.);
+    wait_for(cx, "close to mount the neighboring tab", |cx| {
+        (mounted(cx, window).as_ref() == Some(&second)).then_some(())
+    })
+    .await;
+    assert!(unsafe { page.superview() }.is_none());
+    assert!(
+        page_has_focus(&second),
+        "closing the focused tab transfers page focus"
+    );
+    let (tabs, mut agent) = runtime
+        .spawn(async move { (agent.list_tabs().await.unwrap(), agent) })
+        .await
+        .unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_ne!(tabs[0].tab, original);
+    println!("ok closing_a_tab_detaches_its_view");
+
+    let tab = tabs[0].tab.clone();
+    let sleep = cx.update(|cx| runtime.spawn(shell.read(cx).sleep_tab(&tab).unwrap()));
+    sleep.await.unwrap().unwrap();
+    assert!(unsafe { second.superview() }.is_none());
+    runtime
+        .spawn(async move { agent.snapshot(&tab).await.unwrap() })
+        .await
+        .unwrap();
+    let rebuilt = wait_for(cx, "woken tab to mount a rebuilt view", |cx| {
+        mounted(cx, window).filter(|view| view != &second)
+    })
+    .await;
+    wait_for(cx, "woken page to regain native focus", |_| {
+        page_has_focus(&rebuilt).then_some(())
+    })
+    .await;
+    println!("ok ready_event_remounts_a_woken_tab");
+
+    key(&native_window, "l", 37, NSEventModifierFlags::Command);
+    assert!(
+        window
+            .update(cx, |_, window, cx| shell
+                .read(cx)
+                .address_has_focus(window, cx))
+            .unwrap()
+    );
+    key(&native_window, "w", 13, NSEventModifierFlags::Command);
+    wait_for(cx, "last tab to detach", |cx| {
+        mounted(cx, window).is_none().then_some(())
+    })
+    .await;
+    assert!(unsafe { rebuilt.superview() }.is_none());
+    println!("ok closing_the_last_tab_detaches_its_view");
+    hosted_toolbar_controls_the_mounted_page(cx, window, &shell, &fixtures, socket, runtime).await;
+}
+
+pub(crate) fn shell_mounts_the_default_workspace() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
+    let fixtures = runtime.block_on(serve_fixtures());
+    assert!(endpoint.token.is_none());
+    let socket = endpoint.socket.clone();
+
+    gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
+        .run(move |cx| {
+            let window = open_shell(cx, runtime.handle(), Ok(endpoint));
+            let shell = window
+                .update(cx, |root, _, _| {
+                    root.view().clone().downcast().ok().unwrap()
+                })
+                .unwrap();
+            cx.activate(true);
+            cx.spawn(async move |cx| {
+                let result = {
+                    let mut test = std::pin::pin!(check_shell_page(
+                        cx, window, shell, socket, fixtures, &runtime
+                    ));
+                    std::future::poll_fn(|cx| {
+                        catch_unwind(AssertUnwindSafe(|| test.as_mut().poll(cx))).map_or_else(
+                            |panic| std::task::Poll::Ready(Err(panic)),
+                            |poll| poll.map(Ok),
+                        )
+                    })
+                    .await
+                };
+                drop(daemon);
+                if result.is_err() {
+                    std::process::exit(1);
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+}
