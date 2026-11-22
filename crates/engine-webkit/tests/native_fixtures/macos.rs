@@ -128,9 +128,20 @@ fn run_on_worker<T: Send + 'static>(
     run_loop: &NSRunLoop,
     future: impl Future<Output = T> + Send + 'static,
 ) -> T {
+    run_on_worker_checked(runtime, run_loop, || {}, future)
+}
+
+fn run_on_worker_checked<T: Send + 'static>(
+    runtime: &Runtime,
+    run_loop: &NSRunLoop,
+    check: impl Fn(),
+    future: impl Future<Output = T> + Send + 'static,
+) -> T {
+    check();
     let worker = runtime.spawn(future);
     while !worker.is_finished() {
         pump(run_loop);
+        check();
     }
     runtime
         .block_on(worker)
@@ -171,26 +182,41 @@ fn exercise_host(mtm: MainThreadMarker, runtime: &Runtime, run_loop: &NSRunLoop)
         (context, tab)
     });
 
-    // An opaque, equally sized window above the host covers it without
-    // removing the host from the screen list or detaching the view.
     let cover = test_window(mtm, window.frame());
     cover.setBackgroundColor(Some(&NSColor::blackColor()));
+    // AppKit can intermittently report Visible under a same-level opaque
+    // cover even while the cover stays above the host in WindowServer order.
+    cover.setLevel(window.level() + 1);
     cover.orderWindow_relativeTo(NSWindowOrderingMode::Above, window.windowNumber());
     wait_for_occlusion(run_loop, &window, true);
-    assert!(window.isVisible(), "occluded host stays ordered onscreen");
     assert_eq!(view.window().as_deref(), Some(&*window));
-    let (context, tab) = run_on_worker(runtime, run_loop, async move {
-        exercise_hosted_page(&context, &tab, "occluded host")
-            .await
-            .expect("drive the occluded host");
-        context.close_tab(&tab).await.expect("close host tab");
-        assert_unknown_tab(&tab, context.tab_info(&tab).await);
-        (context, tab)
-    });
-    assert!(
-        !window
-            .occlusionState()
-            .contains(NSWindowOcclusionState::Visible)
+    let started = Instant::now();
+    let (context, tab) = run_on_worker_checked(
+        runtime,
+        run_loop,
+        || {
+            let host_ordered = window.isVisible();
+            let cover_ordered = cover.isVisible();
+            let occlusion = window.occlusionState();
+            assert!(
+                host_ordered
+                    && cover_ordered
+                    && !occlusion.contains(NSWindowOcclusionState::Visible),
+                "host lost onscreen occlusion after {:?}: host ordered={host_ordered}, \
+                 occlusion={occlusion:?}, level={}; cover ordered={cover_ordered}, level={}",
+                started.elapsed(),
+                window.level(),
+                cover.level()
+            );
+        },
+        async move {
+            exercise_hosted_page(&context, &tab, "occluded host")
+                .await
+                .expect("drive the occluded host");
+            context.close_tab(&tab).await.expect("close host tab");
+            assert_unknown_tab(&tab, context.tab_info(&tab).await);
+            (context, tab)
+        },
     );
     assert!(matches!(context.view(mtm, &tab), Err(EngineError::UnknownTab(id)) if id == tab.0));
     assert!(parent.subviews().is_empty(), "close detaches the view");
