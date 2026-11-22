@@ -378,17 +378,32 @@ async fn wait_for_page_chrome(
     history: (bool, bool),
     label: &str,
 ) {
-    wait_for(cx, label, |cx| {
-        cx.read_entity(shell, |shell, cx| {
-            let tab = shell.frame().active()?;
-            (shell.address_text(cx).as_ref() == url
+    let mut seen = String::from("no active tab");
+    for _ in 0..400 {
+        let settled = cx.read_entity(shell, |shell, cx| {
+            let Some(tab) = shell.frame().active() else {
+                return false;
+            };
+            let address = shell.address_text(cx);
+            seen = format!(
+                "{address} {:?} loading={} history={:?}",
+                tab.title,
+                tab.loading,
+                (tab.can_go_back, tab.can_go_forward)
+            );
+            address.as_ref() == url
                 && tab.title == title
                 && !tab.loading
-                && (tab.can_go_back, tab.can_go_forward) == history)
-                .then_some(())
-        })
-    })
-    .await;
+                && (tab.can_go_back, tab.can_go_forward) == history
+        });
+        if settled {
+            return;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    panic!("timed out waiting for {label}: expected {url} {title:?} {history:?}, saw {seen}");
 }
 
 async fn hosted_page_navigation_updates_shell_chrome(
@@ -600,6 +615,56 @@ async fn hosted_toolbar_controls_the_mounted_page(
     );
     assert_eq!(mounted(cx, window).as_ref(), Some(&page));
     println!("ok hosted_toolbar_stops_a_held_load_without_an_error_banner");
+
+    // The shell sends no request for an agent's load: Stop shows only
+    // because the hosted view reports the load's start.
+    let held_tab = cx.read_entity(shell, |shell, _| {
+        shell.frame().active().unwrap().tab.clone()
+    });
+    let held = fixtures.url("held");
+    let navigation = runtime.spawn(async move {
+        let result = agent.navigate(&held_tab, &held).await;
+        (agent, result)
+    });
+    runtime
+        .spawn({
+            let held = fixtures.held.clone();
+            async move { tokio::time::timeout(Duration::from_secs(10), held.notified()).await }
+        })
+        .await
+        .unwrap()
+        .expect("WebKit reached the agent's held response");
+    wait_for(cx, "the agent's hosted load to show Stop", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            shell.frame().active()?.loading.then_some(())
+        })
+    })
+    .await;
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    click(&chrome, 96., 68.);
+    wait_for(cx, "Stop to end the agent's held load", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let tab = shell.frame().active()?;
+            // SAFETY: The mounted view stays on the AppKit thread.
+            (!tab.loading && !unsafe { page.isLoading() }).then_some(())
+        })
+    })
+    .await;
+    let (agent_back, stopped) = runtime
+        .spawn(async move { tokio::time::timeout(Duration::from_secs(10), navigation).await })
+        .await
+        .unwrap()
+        .expect("Stop must end the agent's navigation")
+        .unwrap();
+    let mut agent = agent_back;
+    assert_eq!(
+        stopped.unwrap_err().code(),
+        Some(clast_browser_sdk::ErrorCode::NavigationFailed)
+    );
+    assert_eq!(javascript(&page, "location.href").await, b);
+    println!("ok hosted_toolbar_stops_an_agents_held_load");
 
     // Opening A directly leaves no blank entry behind it, so the in-page
     // navigation must enable Back on its own.

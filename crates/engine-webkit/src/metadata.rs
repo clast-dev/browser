@@ -4,12 +4,32 @@ use clast_browser_engine::{TabId, TabInfo};
 use objc2_web_kit::WKWebView;
 use tokio::sync::broadcast;
 
-/// Metadata for a committed document. The sequence orders updates within
-/// one native tab, including updates that retain the same page revision.
+/// How the tab's latest main-frame load stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadPhase {
+    Running,
+    Finished,
+    Failed,
+}
+
+/// The tab's latest main-frame load, whoever started it. `id` counts the
+/// loads this native view has started; 0 means none yet. A load abandoned
+/// for a newer one is never settled: the newer `id` replaces it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadStatus {
+    pub id: u64,
+    pub url: String,
+    pub phase: LoadPhase,
+}
+
+/// Metadata for a committed document and the tab's latest load. The
+/// sequence orders updates within one native tab, including updates that
+/// retain the same page revision.
 #[derive(Clone, Debug)]
 pub struct TabMetadata {
     pub sequence: u64,
     pub info: TabInfo,
+    pub load: LoadStatus,
 }
 
 pub(super) struct Metadata {
@@ -30,6 +50,11 @@ impl Metadata {
                     revision: 0,
                     can_go_back: false,
                     can_go_forward: false,
+                },
+                load: LoadStatus {
+                    id: 0,
+                    url: String::new(),
+                    phase: LoadPhase::Finished,
                 },
             }),
             sender,
@@ -61,19 +86,51 @@ impl Metadata {
                 can_go_forward: view.canGoForward(),
             }
         };
-        let mut current = self.current.borrow_mut();
-        let previous = &current.info;
-        if previous.revision != info.revision
-            || previous.url != info.url
-            || previous.title != info.title
-            || previous.can_go_back != info.can_go_back
-            || previous.can_go_forward != info.can_go_forward
-        {
+        let changed = {
+            let previous = &self.current.borrow().info;
+            previous.revision != info.revision
+                || previous.url != info.url
+                || previous.title != info.title
+                || previous.can_go_back != info.can_go_back
+                || previous.can_go_forward != info.can_go_forward
+        };
+        if changed {
+            self.publish(|current| current.info = info);
+        }
+    }
+
+    /// A new load replaces the latest one.
+    pub(super) fn start_load(&self, url: String) {
+        self.publish(|current| {
+            current.load = LoadStatus {
+                id: current.load.id + 1,
+                url,
+                phase: LoadPhase::Running,
+            };
+        });
+    }
+
+    /// Names the running load by its committed document, which a redirect
+    /// can change. The commit's own metadata update carries it.
+    pub(super) fn retarget_load(&self, url: String) {
+        self.current.borrow_mut().load.url = url;
+    }
+
+    pub(super) fn end_load(&self, phase: LoadPhase) {
+        if self.current.borrow().load.phase == LoadPhase::Running {
+            self.publish(|current| current.load.phase = phase);
+        }
+    }
+
+    fn publish(&self, change: impl FnOnce(&mut TabMetadata)) {
+        let update = {
+            let mut current = self.current.borrow_mut();
+            change(&mut current);
             current.sequence += 1;
-            current.info = info;
-            if let Some(sender) = self.sender.upgrade() {
-                let _ = sender.send((self.tab.clone(), current.clone()));
-            }
+            current.clone()
+        };
+        if let Some(sender) = self.sender.upgrade() {
+            let _ = sender.send((self.tab.clone(), update));
         }
     }
 }

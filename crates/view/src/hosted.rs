@@ -5,11 +5,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::{
     Capability, Context, EngineError, TabEvent, TabEventKind, TabId, TabInfo,
 };
-use clast_browser_engine_webkit::{TabMetadata, WebKitContext};
+use clast_browser_engine_webkit::{LoadPhase, LoadStatus, TabMetadata, WebKitContext};
 use clast_browser_sdk::host::{
     HostCall, HostCalls, HostEvent, HostOp, HostResult, HostSender, ViewState,
 };
-use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, Tab};
+use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, LoadState, Tab};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
@@ -67,9 +67,28 @@ struct Delivery {
 struct HostedTab {
     page: Option<TabId>,
     info: TabInfo,
+    load: LoadStatus,
     sequence: u64,
     /// Offset from this view's native revision to the host's tab revision.
     base: u64,
+}
+
+impl HostedTab {
+    /// This tab as its native view's `metadata` describes it.
+    fn with(&self, metadata: TabMetadata) -> Self {
+        let TabMetadata {
+            sequence,
+            mut info,
+            load,
+        } = metadata;
+        info.revision += self.base;
+        Self {
+            info,
+            load,
+            sequence,
+            ..self.clone()
+        }
+    }
 }
 
 struct Answer {
@@ -93,22 +112,17 @@ impl Answer {
         captured: Option<u64>,
         metadata: clast_browser_engine::Result<TabMetadata>,
     ) -> clast_browser_engine::Result<Self> {
-        let TabMetadata { sequence, mut info } = match metadata {
+        let state = match metadata {
             // Navigation and input already succeeded. Refresh metadata on a
             // later call if this lookup failed.
             Err(_) if matches!(outcome, HostResult::Done) => {
                 return Ok(Self::live(tab.clone(), outcome));
             }
-            result => result?,
+            result => tab.with(result?),
         };
-        info.revision += tab.base;
         Ok(Self {
-            revision: captured.map_or(info.revision, |revision| revision + tab.base),
-            state: Some(HostedTab {
-                info,
-                sequence,
-                ..tab.clone()
-            }),
+            revision: captured.map_or(state.info.revision, |revision| revision + tab.base),
+            state: Some(state),
             outcome,
         })
     }
@@ -326,9 +340,7 @@ impl HostedViews {
             // Catch up on updates that arrived before the page was mapped.
             // Newer updates can now be published while AppKit reads metadata.
             if let Ok(latest) = self.context.tab_metadata(page).await {
-                state.sequence = latest.sequence;
-                state.info = latest.info;
-                state.info.revision += state.base;
+                *state = state.with(latest);
             }
         }
         let mut delivery = self.delivery.lock().await;
@@ -400,31 +412,52 @@ impl HostedViews {
     ) -> clast_browser_sdk::Result<()> {
         // Bound one drain by the events already queued. A page that
         // continuously changes its state cannot starve a caller's reply.
+        let mut lagged = false;
         for _ in 0..updates.len() {
             let (page, update) = match updates.try_recv() {
                 Ok(update) => update,
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                Err(_) => return Ok(()),
+                // A tab that went idle after its lost update would never be
+                // repaired by a later one: catch up below.
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    lagged = true;
+                    continue;
+                }
+                Err(_) => break,
             };
-            let mapped = self.tabs.lock().unwrap().iter().find_map(|(id, tab)| {
-                (tab.page.as_ref() == Some(&page) && tab.sequence < update.sequence)
-                    .then(|| (id.clone(), tab.clone()))
-            });
-            if let Some((id, previous)) = mapped {
-                let mut info = update.info;
-                info.revision += previous.base;
-                self.publish_tab(
-                    sender,
-                    &id,
-                    HostedTab {
-                        sequence: update.sequence,
-                        info,
-                        ..previous.clone()
-                    },
-                    Some(&previous),
-                )
-                .await?;
+            self.adopt(&page, update, sender).await?;
+        }
+        if lagged {
+            let awake: Vec<_> = self
+                .tabs
+                .lock()
+                .unwrap()
+                .values()
+                .filter_map(|tab| tab.page.clone())
+                .collect();
+            for page in awake {
+                if let Ok(latest) = self.context.tab_metadata(&page).await {
+                    self.adopt(&page, latest, sender).await?;
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// Publishes `update` for the service tab `page` is mapped to, unless
+    /// that tab already reflects it.
+    async fn adopt(
+        &self,
+        page: &TabId,
+        update: TabMetadata,
+        sender: &HostSender,
+    ) -> clast_browser_sdk::Result<()> {
+        let mapped = self.tabs.lock().unwrap().iter().find_map(|(id, tab)| {
+            (tab.page.as_ref() == Some(page) && tab.sequence < update.sequence)
+                .then(|| (id.clone(), tab.clone()))
+        });
+        if let Some((id, previous)) = mapped {
+            self.publish_tab(sender, &id, previous.with(update), Some(&previous))
+                .await?;
         }
         Ok(())
     }
@@ -522,7 +555,11 @@ impl HostedViews {
 
     async fn open(&self, url: Option<&str>, base: u64) -> clast_browser_engine::Result<HostedTab> {
         let page = self.context.open_tab(url).await?;
-        let TabMetadata { sequence, mut info } = match self.context.tab_metadata(&page).await {
+        let TabMetadata {
+            sequence,
+            mut info,
+            load,
+        } = match self.context.tab_metadata(&page).await {
             Ok(metadata) => metadata,
             Err(error) => {
                 let _ = self.context.close_tab(&page).await;
@@ -534,6 +571,7 @@ impl HostedViews {
             page: Some(page),
             base,
             info,
+            load,
             sequence,
         })
     }
@@ -559,12 +597,12 @@ impl HostedViews {
                 .screenshot(page, &clast_browser_engine::Area::Viewport)
                 .await
                 .map_err(engine_error)?;
-            let TabMetadata { sequence, mut info } = self
+            let metadata = self
                 .context
                 .tab_metadata(page)
                 .await
                 .map_err(engine_error)?;
-            if info.revision != still.revision {
+            if metadata.info.revision != still.revision {
                 return Err(engine_error(EngineError::StaleRevision(
                     "page changed while capturing the still".into(),
                 )));
@@ -573,16 +611,16 @@ impl HostedViews {
                 .close_tab_for_sleep(page)
                 .await
                 .map_err(engine_error)?;
-            info.revision += previous.base;
-            Ok((
-                HostedTab {
-                    page: None,
-                    info,
-                    base: previous.base,
-                    sequence,
-                },
-                still.png,
-            ))
+            let mut asleep = HostedTab {
+                page: None,
+                ..previous.with(metadata)
+            };
+            // Closing the view fails the load it was running. That update
+            // is not delivered once the page is unmapped.
+            if asleep.load.phase == LoadPhase::Running {
+                asleep.load.phase = LoadPhase::Failed;
+            }
+            Ok((asleep, still.png))
         }
         .await;
         match result {
@@ -621,9 +659,51 @@ impl HostedViews {
         previous: Option<&HostedTab>,
     ) -> clast_browser_sdk::Result<()> {
         let info = tab.info.clone();
+        let (started, ended) = load_events(&tab, previous);
         self.tabs.lock().unwrap().insert(id.to_owned(), tab);
-        publish(sender, id, &info, previous.map(|tab| &tab.info)).await
+        if let Some(event) = started {
+            sender.event(id, event).await?;
+        }
+        publish(sender, id, &info, previous.map(|tab| &tab.info)).await?;
+        if let Some(event) = ended {
+            sender.event(id, event).await?;
+        }
+        Ok(())
     }
+}
+
+/// The load events between what the service last saw and `tab`: a newer
+/// load, or one on a page the service has not seen, starts, and a load
+/// that has since settled ends. Forwarded calls report no load progress,
+/// so these are the only load events a hosted tab produces.
+fn load_events(
+    tab: &HostedTab,
+    previous: Option<&HostedTab>,
+) -> (Option<HostEvent>, Option<HostEvent>) {
+    let load = &tab.load;
+    if load.id == 0 {
+        return (None, None);
+    }
+    let started =
+        tab.page.is_some() && previous.is_none_or(|p| p.page != tab.page || p.load.id != load.id);
+    let was_running =
+        previous.is_some_and(|p| p.load.id == load.id && p.load.phase == LoadPhase::Running);
+    let ended = match load.phase {
+        LoadPhase::Running => None,
+        _ if !started && !was_running => None,
+        LoadPhase::Finished => Some(HostEvent::LoadState {
+            state: LoadState::Complete,
+        }),
+        LoadPhase::Failed => Some(HostEvent::NavigationFailed {
+            url: load.url.clone(),
+        }),
+    };
+    (
+        started.then(|| HostEvent::NavigationStarted {
+            url: load.url.clone(),
+        }),
+        ended,
+    )
 }
 
 async fn finish_load<T, Stop>(
@@ -773,10 +853,9 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn successful_mutation_survives_failed_metadata_refresh() {
-        let tab = HostedTab {
-            page: Some(TabId("view-1".into())),
+    fn hosted(page: Option<&str>, id: u64, phase: LoadPhase) -> HostedTab {
+        HostedTab {
+            page: page.map(|page| TabId(page.into())),
             info: TabInfo {
                 url: "about:blank".into(),
                 title: "Before navigation".into(),
@@ -784,9 +863,73 @@ mod tests {
                 can_go_back: false,
                 can_go_forward: false,
             },
+            load: LoadStatus {
+                id,
+                url: format!("https://example.test/{id}"),
+                phase,
+            },
             base: 4,
             sequence: 1,
-        };
+        }
+    }
+
+    fn names(events: (Option<HostEvent>, Option<HostEvent>)) -> Vec<String> {
+        [events.0, events.1]
+            .into_iter()
+            .flatten()
+            .map(|event| match event {
+                HostEvent::NavigationStarted { url } => format!("started {url}"),
+                HostEvent::LoadState { .. } => "complete".into(),
+                HostEvent::NavigationFailed { url } => format!("failed {url}"),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn load_events_follow_the_load_status() {
+        use LoadPhase::{Failed, Finished, Running};
+        let page = Some("view-1");
+        let running = hosted(page, 2, Running);
+        // A start, then its end once settled; nothing repeats.
+        let previous = hosted(page, 1, Finished);
+        assert_eq!(
+            names(load_events(&running, Some(&previous))),
+            ["started https://example.test/2"]
+        );
+        assert!(names(load_events(&running, Some(&running))).is_empty());
+        let finished = hosted(page, 2, Finished);
+        assert_eq!(names(load_events(&finished, Some(&running))), ["complete"]);
+        assert!(names(load_events(&finished, Some(&finished))).is_empty());
+        assert_eq!(
+            names(load_events(&hosted(page, 2, Failed), Some(&running))),
+            ["failed https://example.test/2"]
+        );
+        // Lost updates: a load that started and ended unseen still pairs.
+        assert_eq!(
+            names(load_events(&hosted(page, 3, Finished), Some(&running))),
+            ["started https://example.test/3", "complete"]
+        );
+        // Sleep settles the running load without a new start; a woken page
+        // starts again even when its native load IDs restart.
+        let asleep = hosted(None, 2, Failed);
+        assert_eq!(
+            names(load_events(&asleep, Some(&running))),
+            ["failed https://example.test/2"]
+        );
+        assert_eq!(
+            names(load_events(
+                &hosted(Some("view-2"), 2, Finished),
+                Some(&asleep)
+            )),
+            ["started https://example.test/2", "complete"]
+        );
+        assert!(names(load_events(&hosted(page, 0, Finished), None)).is_empty());
+    }
+
+    #[test]
+    fn successful_mutation_survives_failed_metadata_refresh() {
+        let tab = hosted(Some("view-1"), 0, LoadPhase::Finished);
         let answer = Answer::after_page_call(
             &tab,
             HostResult::Done,

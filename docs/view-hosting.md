@@ -348,6 +348,19 @@ event. When an older host omits those fields, the service keeps its previous
 history flags. An older service ignores the optional flags and can keep stale
 Back and Forward availability after a same-document traversal.
 
+The host also reports each main-frame load, whoever started it:
+`navigation_started` when WebKit starts it, `load_state` `complete` when it
+finishes, and `navigation_failed` when it fails, is stopped, or its view
+closes, sleeps or loses its content process first. The tab's latest load
+is part of its sequenced metadata, and the host derives these events from
+the difference to what it last published. A load's start therefore
+precedes its commit, its completion follows it, and no event repeats. A
+load that WebKit abandons for a newer one reports no end of its own: the
+newer load ends the loading state. If the host falls behind and loses
+updates, it republishes each awake tab's current metadata, so a load that
+started and ended unseen still reports both. Hosted WebKit reports no
+`loading` or `interactive` state.
+
 While WebKit still reports that the view is loading, metadata refresh skips
 same-document changes. A load that never finishes can leave `pushState`,
 title and history changes unpublished. Same-document Back in that state

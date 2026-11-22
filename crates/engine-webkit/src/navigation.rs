@@ -13,7 +13,7 @@ use objc2_foundation::{
 use objc2_web_kit::{WKBackForwardListItem, WKNavigation, WKNavigationDelegate, WKWebView};
 use tokio::sync::oneshot;
 
-use crate::metadata::{Metadata, TabMetadata};
+use crate::metadata::{LoadPhase, Metadata, TabMetadata};
 use crate::picker::Picker;
 
 const OBSERVED: &[&str] = &["URL", "title", "loading", "canGoBack", "canGoForward"];
@@ -52,8 +52,24 @@ impl Navigation {
     }
 }
 
+/// The main-frame load WebKit is running, whoever started it. Its URL and
+/// phase are published with the tab's metadata.
+struct Load {
+    navigation: Option<Retained<WKNavigation>>,
+}
+
+impl Load {
+    fn is(&self, navigation: Option<&WKNavigation>) -> bool {
+        match (&self.navigation, navigation) {
+            (Some(current), Some(navigation)) => std::ptr::eq(&**current, navigation),
+            _ => true,
+        }
+    }
+}
+
 pub(super) struct DelegateState {
     pending: RefCell<Option<Pending>>,
+    load: RefCell<Option<Load>>,
     picker: Retained<Picker>,
     metadata: Metadata,
     /// Committed main-frame documents so far: the tab's revision.
@@ -73,12 +89,41 @@ define_class!(
     unsafe impl WKNavigationDelegate for NavigationDelegate {
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish(&self, view: &WKWebView, navigation: Option<&WKNavigation>) {
+            self.end_load(navigation, false);
             self.finish_after_title(view, navigation);
+        }
+
+        #[unsafe(method(webView:didStartProvisionalNavigation:))]
+        fn did_start(&self, view: &WKWebView, navigation: Option<&WKNavigation>) {
+            self.ivars().load.replace(Some(Load {
+                navigation: navigation.map(WKNavigation::retain),
+            }));
+            self.ivars().metadata.start_load(current_url(view));
         }
 
         // A new main-frame document; same-document changes do not commit.
         #[unsafe(method(webView:didCommitNavigation:))]
-        fn did_commit(&self, view: &WKWebView, _: Option<&WKNavigation>) {
+        fn did_commit(&self, view: &WKWebView, navigation: Option<&WKNavigation>) {
+            {
+                // A redirect can change the URL after the start; the
+                // document's own URL is the one a later failure names. A
+                // commit with no start seen begins tracking its load; an
+                // older load's commit leaves a newer pending load alone.
+                let mut load = self.ivars().load.borrow_mut();
+                match load.as_ref() {
+                    Some(load) if load.is(navigation) => {
+                        self.ivars().metadata.retarget_load(current_url(view));
+                    }
+                    Some(_) => {}
+                    None => {
+                        *load = Some(Load {
+                            navigation: navigation.map(WKNavigation::retain),
+                        });
+                        drop(load);
+                        self.ivars().metadata.start_load(current_url(view));
+                    }
+                }
+            }
             let revision = &self.ivars().revision;
             revision.set(revision.get() + 1);
             self.ivars().metadata.refresh(view, revision.get(), true);
@@ -92,16 +137,19 @@ define_class!(
             navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
+            self.end_load(navigation, true);
             self.complete(navigation, Err(navigation_error(error)));
         }
 
         #[unsafe(method(webView:didFailNavigation:withError:))]
         fn did_fail(&self, _: &WKWebView, navigation: Option<&WKNavigation>, error: &NSError) {
+            self.end_load(navigation, true);
             self.complete(navigation, Err(navigation_error(error)));
         }
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn did_terminate(&self, view: &WKWebView) {
+            self.abandon_load();
             self.picker().invalidate(view);
             if let Some(pending) = self.ivars().pending.borrow_mut().take() {
                 let _ = pending.reply.send(Err(EngineError::NavigationFailed(
@@ -143,6 +191,7 @@ impl NavigationDelegate {
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(DelegateState {
             pending: RefCell::default(),
+            load: RefCell::default(),
             picker,
             metadata,
             revision: Cell::new(0),
@@ -336,7 +385,31 @@ impl NavigationDelegate {
         }
     }
 
+    /// Ends the load `navigation` belongs to. A load WebKit abandoned for a
+    /// newer one reports nothing: the newer load owns the tab's progress.
+    fn end_load(&self, navigation: Option<&WKNavigation>, failed: bool) {
+        let mut load = self.ivars().load.borrow_mut();
+        if !load.as_ref().is_some_and(|load| load.is(navigation)) {
+            return;
+        }
+        load.take();
+        drop(load);
+        self.ivars().metadata.end_load(if failed {
+            LoadPhase::Failed
+        } else {
+            LoadPhase::Finished
+        });
+    }
+
+    /// A view going away fails the load it was running.
+    fn abandon_load(&self) {
+        if self.ivars().load.borrow_mut().take().is_some() {
+            self.ivars().metadata.end_load(LoadPhase::Failed);
+        }
+    }
+
     pub(super) fn close(&self, tab: &str) {
+        self.abandon_load();
         if let Some(pending) = self.ivars().pending.borrow_mut().take() {
             let _ = pending.reply.send(Err(EngineError::UnknownTab(tab.into())));
         }
@@ -391,6 +464,13 @@ fn document_key(url: &str) -> String {
         scheme.to_ascii_lowercase(),
         authority.to_ascii_lowercase()
     )
+}
+
+fn current_url(view: &WKWebView) -> String {
+    // SAFETY: WebKit calls the delegate on AppKit, where the view lives.
+    unsafe { view.URL() }
+        .and_then(|url| url.absoluteString())
+        .map_or_else(|| "about:blank".into(), |url| url.to_string())
 }
 
 fn navigation_error(error: &NSError) -> EngineError {

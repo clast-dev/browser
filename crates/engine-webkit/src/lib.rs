@@ -19,7 +19,7 @@ use tokio::sync::broadcast;
 
 use navigation::Navigation;
 
-pub use metadata::TabMetadata;
+pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 
 /// An async handle to native WebKit contexts on the process's main thread.
 ///
@@ -74,7 +74,8 @@ pub struct WebKitContext {
 }
 
 impl WebKitContext {
-    /// The current committed page metadata, including its update sequence.
+    /// The current committed page metadata and latest load, including
+    /// their update sequence.
     pub async fn tab_metadata(&self, tab: &TabId) -> Result<TabMetadata> {
         lifecycle::with_tab(self.id, tab, "read tab info", |view, delegate, reply| {
             let _ = reply.send(Ok(delegate.metadata(view)));
@@ -82,8 +83,10 @@ impl WebKitContext {
         .await
     }
 
-    /// Observe committed navigation, same-document changes and titles on
-    /// native tabs, including changes initiated outside this context's calls.
+    /// Observe load progress, committed navigation, same-document changes
+    /// and titles on native tabs, including changes initiated outside this
+    /// context's calls. Each update is a full snapshot ordered by its
+    /// sequence, so a reader that lags can catch up from `tab_metadata`.
     pub fn tab_updates(&self) -> broadcast::Receiver<(TabId, TabMetadata)> {
         self.metadata.subscribe()
     }

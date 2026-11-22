@@ -3,7 +3,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use block2::RcBlock;
-use clast_browser_sdk::{Client, ErrorCode, Event, Notice, Subscription, Tab};
+use clast_browser_sdk::{Client, ErrorCode, Event, LoadState, Notice, Subscription, Tab};
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
@@ -459,6 +459,28 @@ fn page_initiated_navigation_reaches_the_sdk(
             clients.agent.tab_info(&tab).await.unwrap().revision,
             before + 2
         );
+    });
+
+    // Nothing listens on a port just released, so the load fails before it commits.
+    let refused = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/refused", listener.local_addr().unwrap())
+    };
+    evaluate(&view, &format!("location.href = '{refused}'"));
+    drive(runtime, async {
+        wait_event(&mut events, "the refused load's start", |event| {
+            matches!(event, Event::NavigationStarted { tab: id, url } if id == &tab.0 && url == &refused)
+        })
+        .await;
+        wait_event(&mut events, "the refused load's failure", |event| {
+            assert!(!matches!(event, Event::NavigationCommitted { tab: id, .. } if id == &tab.0));
+            matches!(event, Event::NavigationFailed { tab: id, url } if id == &tab.0 && url == &refused)
+        })
+        .await;
+        assert_eq!(
+            clients.agent.tab_info(&tab).await.unwrap().revision,
+            before + 2
+        );
         clients.app.close_tab(&tab).await.unwrap();
     });
     server.abort();
@@ -562,7 +584,21 @@ async fn slow_navigation_does_not_block_another_tab(
 ) {
     let other = clients.app.open_tab(Some(SECOND)).await.unwrap();
     let slow = clients.app.open_tab(Some(FIRST)).await.unwrap();
+    let mut events = Client::connect(daemon.socket(), token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
     let (mut stream, navigation) = hold_navigation(daemon, token, &slow).await;
+    let Event::NavigationStarted { url: slow_url, .. } =
+        wait_event(&mut events, "the held load's start", |event| {
+            matches!(event, Event::NavigationStarted { tab, url } if tab == &slow.0 && url.ends_with("/slow"))
+        })
+        .await
+    else {
+        unreachable!()
+    };
     let snapshot = tokio::time::timeout(Duration::from_secs(4), clients.agent.snapshot(&other))
         .await
         .expect("tab B's snapshot was blocked by tab A's held navigation")
@@ -578,6 +614,20 @@ async fn slow_navigation_does_not_block_another_tab(
         .await
         .unwrap();
     navigation.await.unwrap().unwrap();
+    let mut committed = false;
+    wait_event(&mut events, "the released load's completion", |event| {
+        if matches!(event, Event::NavigationCommitted { tab, url } if tab == &slow.0 && url == &slow_url)
+        {
+            committed = true;
+        }
+        assert!(
+            !matches!(event, Event::NavigationFailed { tab, .. } if tab == &slow.0),
+            "the released load failed: {event:?}"
+        );
+        matches!(event, Event::LoadState { tab, state: LoadState::Complete } if tab == &slow.0)
+    })
+    .await;
+    assert!(committed, "the load completed before it committed");
     assert!(
         clients.agent.snapshot(&other).await.is_ok(),
         "host is still attached"
