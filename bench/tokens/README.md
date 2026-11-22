@@ -12,15 +12,36 @@ disagree, the split goes to the owner.
 cd browser
 cargo build --release --locked
 python3 bench/tokens/run.py --dry-run          # every task, scripted, no model
-uv run bench/tokens/run.py --out bench/tokens/results/<os>-<arch>-<date>.jsonl
-uv run bench/tokens/run.py --report bench/tokens/results/<file>.jsonl
+uv run bench/tokens/run.py --repeats 3 --out bench/tokens/results/<os>-<arch>-<date>.jsonl
+python3 bench/tokens/run.py --report bench/tokens/results/<file>.jsonl
 ```
 
 For the measurement, the Anthropic SDK reads `ANTHROPIC_API_KEY` (and
-`ANTHROPIC_BASE_URL` for a proxy). Flags: `--models`, `--modes`, `--tasks` (comma-separated),
-`--budget USD` (hard cap, default 30: each request needs room for its worst case, and every response's cost goes to `<out>.spend` before the next request, so an interrupted run still counts), `--cache proxy`
-for an API proxy that sets its own cache breakpoints. Results append one JSON
-line per run; a rerun skips finished runs and counts their cost toward the cap.
+`ANTHROPIC_BASE_URL` for a proxy). `--models`, `--modes` and `--tasks` take
+comma-separated values. Use `--cache proxy` when the proxy sets its own cache
+breakpoints.
+
+`--repeats N` runs each model, mode and task combination `N` times (default 1).
+Rows record a zero-based `repetition`. Resuming with the same `--out` skips
+every recorded repetition, including finished failures. Increasing `N` adds
+repetitions to the same file. Resume with the same model and cache settings,
+and keep the `.spend` sidecar next to the JSONL file.
+
+`--budget USD` caps spend across the whole results file (default $30). Each
+request reserves its worst-case cost in the sidecar before it starts. An
+interrupted or budget-stopped run keeps its spend, and a later invocation can
+retry its repetition. The November 19 rows have no `repetition` field and used
+earlier completion and error checks. Copy that JSONL to a new output path once
+to charge its $2.653819 against the same $30 cap while scheduling all 360 new
+runs with `--repeats 3`. The report shows the legacy rows separately.
+
+`--report` splits results by model and mode. Tokens and cost per completed
+task divide totals for all recorded attempts by the number that succeeded.
+Successful runs also get a mean and min/median/max. Each paired comparison
+matches successful runs by task and repetition, then reports the mean and
+range of their token and cost differences for each task. Negative differences
+favor the first mode. Each task with at least one pair contributes one mean
+difference and one vote. The exact two-sided sign test excludes ties.
 
 ## What it runs
 

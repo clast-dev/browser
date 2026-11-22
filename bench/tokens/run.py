@@ -16,7 +16,7 @@ Results append to a JSONL file, so an interrupted run resumes where it
 stopped and the budget counts what earlier invocations spent.
 
   uv run run.py --dry-run                 # check tasks with scripted solutions, no model
-  uv run run.py --out results/run.jsonl   # the measurement; needs ANTHROPIC_API_KEY
+  uv run run.py --out results/run.jsonl --repeats 3  # needs ANTHROPIC_API_KEY
   uv run run.py --report results/run.jsonl
 """
 
@@ -25,20 +25,26 @@ from __future__ import annotations
 import argparse
 import functools
 import http.server
+import itertools
 import json
+import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections import defaultdict
+from decimal import Decimal
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BROWSER = HERE.parent.parent
 MODES = ("full", "filtered", "workflow")
+COMPARISONS = (("workflow", "full"), ("filtered", "full"), ("filtered", "workflow"))
 MODELS = ("claude-sonnet-5-5", "claude-haiku-5-5")
 EFFORT = "medium"
 MAX_TOKENS = 8000
@@ -387,29 +393,105 @@ def agent_run(client, model: str, mode: str, mcp: Mcp, base: str, task: dict, bu
 # ---------------------------------------------------------------- report
 
 
-def report(rows: list[dict], spent: float | None = None) -> str:
-    """`spent` is every response paid for, from the sidecar, including runs
-    that were interrupted and never recorded."""
+def spread(values: list, fmt: str) -> str:
+    if not values:
+        return "n/a"
+    mean, low, median, high = map(fmt.format, (
+        statistics.mean(values), min(values), statistics.median(values), max(values),
+    ))
+    return f"{mean} ({low} / {median} / {high})"
+
+
+def mode_table(rows: list[dict]) -> list[str]:
     out = [
-        "| Model | Mode | Completed | Tokens per completed task | Cost per completed task | Tool calls per task | Tool errors | Mean turns |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Model | Mode | Completed | Tokens per completed task | Cost per completed task | Successful run tokens, mean (min / median / max) | Successful run cost, mean (min / median / max) | Tool calls per run | Tool errors | Mean turns |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for model in MODELS:
         for mode in MODES:
             rs = [r for r in rows if r["model"] == model and r["mode"] == mode]
             if not rs:
                 continue
-            done = sum(r["success"] for r in rs)
+            completed = [r for r in rs if r["success"]]
+            done = len(completed)
             tokens = sum(r["tokens"] for r in rs)
             usd = sum(r["cost_usd"] for r in rs)
             per = lambda v, fmt: fmt.format(v / done) if done else "n/a"
             out.append(
                 f"| {model} | {mode} | {done}/{len(rs)} | {per(tokens, '{:,.0f}')} | {per(usd, '${:.4f}')} "
+                f"| {spread([r['tokens'] for r in completed], '{:,.0f}')} "
+                f"| {spread([r['cost_usd'] for r in completed], '${:.4f}')} "
                 f"| {sum(r['tool_calls'] for r in rs) / len(rs):.1f} | {sum(r['tool_errors'] for r in rs)} "
                 f"| {sum(r['turns'] for r in rs) / len(rs):.1f} |"
             )
+    return out
+
+
+def sign_test(left_wins: int, right_wins: int) -> float | None:
+    """Exact two-sided binomial sign test, excluding ties."""
+    n = left_wins + right_wins
+    if n == 0:
+        return None
+    tail = sum(math.comb(n, k) for k in range(min(left_wins, right_wins) + 1))
+    return min(1.0, 2 * tail / 2**n)
+
+
+def paired_summary(metric: str, left: str, right: str, means: list, fmt: str) -> str:
+    left_wins = sum(delta < 0 for delta in means)
+    right_wins = sum(delta > 0 for delta in means)
+    ties = len(means) - left_wins - right_wins
+    p = sign_test(left_wins, right_wins)
+    p_text = f"{p:.4f}" if p is not None else "n/a"
+    mean = fmt.format(statistics.mean(means))
+    return (f"{metric}: {left_wins} {left} wins, {right_wins} {right} wins, {ties} ties, "
+            f"sign-test p={p_text}, mean task difference {mean}.")
+
+
+def paired_tables(rows: list[dict]) -> list[str]:
+    out = ["", "Only matching successful repetitions contribute to paired differences. "
+           "Differences subtract the second mode from the first. Each task with a pair gets one vote."]
+    for model in MODELS:
+        for left, right in COMPARISONS:
+            a, b = ({(r["task"], r["repetition"]): r for r in rows
+                     if r["model"] == model and r["mode"] == mode and r["success"]}
+                    for mode in (left, right))
+            if not a and not b:
+                continue
+            out.extend(["", f"### {model}: {left} vs {right}", ""])
+            by_task = defaultdict(list)
+            for task, repetition in sorted(a.keys() & b.keys()):
+                first, second = a[task, repetition], b[task, repetition]
+                by_task[task].append((first["tokens"] - second["tokens"],
+                                      Decimal(str(first["cost_usd"])) - Decimal(str(second["cost_usd"]))))
+            if not by_task:
+                out.append("No matching successful repetitions.")
+                continue
+            out.extend(["| Task | Pairs | Token difference, mean [min, max] | Cost difference (USD), mean [min, max] |",
+                        "| --- | --- | --- | --- |"])
+            mean_tokens, mean_costs = [], []
+            for task, pairs in by_task.items():
+                tokens, costs = zip(*pairs)
+                token_mean = statistics.mean(tokens)
+                cost_mean = statistics.mean(costs)
+                mean_tokens.append(token_mean)
+                mean_costs.append(cost_mean)
+                out.append(f"| {task} | {len(pairs)} | {token_mean:+,.1f} [{min(tokens):+,}, {max(tokens):+,}] "
+                           f"| {cost_mean:+.6f} [{min(costs):+.6f}, {max(costs):+.6f}] |")
+            out.extend(["", paired_summary("Tokens", left, right, mean_tokens, "{:+,.1f}"),
+                        paired_summary("Cost (USD)", left, right, mean_costs, "{:+.6f}")])
+    return out
+
+
+def report(rows: list[dict], spent: float | None = None) -> str:
+    """`spent` includes sidecar reservations for runs that were never recorded."""
+    current = [r for r in rows if "repetition" in r]
+    legacy = [r for r in rows if "repetition" not in r]
+    out = []
+    if current:
+        out.extend(["## Repeated-run results", "", *mode_table(current), *paired_tables(current), ""])
+    if legacy:
+        out.extend(["## Legacy single-run results", "", *mode_table(legacy), ""])
     total = sum(r["cost_usd"] for r in rows)
-    out.append("")
     extra = f" (${spent:.2f} with interrupted runs)" if spent is not None and spent - total > 0.005 else ""
     out.append(f"Runs: {len(rows)}. Spent: ${total:.2f}{extra}. Tokens count uncached input, cache writes, cache reads and output.")
     return "\n".join(out)
@@ -420,16 +502,19 @@ def report(rows: list[dict], spent: float | None = None) -> str:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--out", type=Path, help="JSONL results file; existing rows are kept and skipped")
+    ap.add_argument("--out", type=Path, help="JSONL results file; finished repetitions are skipped")
     ap.add_argument("--dry-run", action="store_true", help="solve every task with its scripted solution, no model calls")
-    ap.add_argument("--report", type=Path, help="print the table for a results file and exit")
+    ap.add_argument("--report", type=Path, help="print summary and paired comparisons for a results file and exit")
     ap.add_argument("--models", default=",".join(MODELS))
     ap.add_argument("--modes", default=",".join(MODES))
     ap.add_argument("--tasks", help="comma-separated task ids (default: all)")
+    ap.add_argument("--repeats", type=int, default=1, help="runs per model, mode and task (default: 1)")
     ap.add_argument("--budget", type=float, default=30.0, help="hard cap in USD across the results file (default 30)")
     ap.add_argument("--cache", choices=("auto", "proxy"), default="auto", help="auto: one top-level 1h breakpoint; proxy: none, the API proxy sets them")
     ap.add_argument("--bin-dir", type=Path, default=BROWSER / "target" / "release")
     args = ap.parse_args()
+    if args.repeats < 1:
+        ap.error("--repeats must be at least 1")
 
     if args.report:
         rows = [json.loads(l) for l in args.report.read_text().splitlines() if l.strip()]
@@ -482,30 +567,31 @@ def measure(args, state: Path, base: str, tasks: list[dict]):
         sys.exit("--out is required for a measurement")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     rows = [json.loads(l) for l in args.out.read_text().splitlines() if l.strip()] if args.out.exists() else []
-    done = {(r["model"], r["mode"], r["task"]) for r in rows}
+    done = {(r["model"], r["mode"], r["task"], r["repetition"]) for r in rows if "repetition" in r}
     budget = Budget(args.budget, args.out.with_suffix(".spend"), rows)
     client = anthropic.Anthropic(max_retries=4)
     models, modes = args.models.split(","), args.modes.split(",")
-    for model in models:
-        for task in tasks:
-            for mode in modes:
-                if (model, mode, task["id"]) in done:
-                    continue
-                mcp = Mcp(args.bin_dir, state)
-                try:
-                    row = agent_run(client, model, mode, mcp, base, task, budget, args.cache)
-                finally:
-                    mcp.close()
-                if row["stop"] == "budget":
-                    # Unfinished: not recorded, so a rerun with a larger cap retries it.
-                    # Its spend is already in the sidecar.
-                    print(f"budget of ${args.budget:.2f} reached in {model} {mode} {task['id']}; stopping", file=sys.stderr)
-                    print(report(rows, budget.spent))
-                    return
-                rows.append(row)
-                with args.out.open("a") as f:
-                    f.write(json.dumps(row) + "\n")
-                print(f"{model} {mode:8} {task['id']:28} {'ok  ' if row['success'] else 'FAIL'} {row['tokens']:>8,} tok ${row['cost_usd']:.4f}  total ${budget.spent:.2f}", flush=True)
+    for repetition, model, task, mode in itertools.product(range(args.repeats), models, tasks, modes):
+        key = (model, mode, task["id"], repetition)
+        if key in done:
+            continue
+        mcp = Mcp(args.bin_dir, state)
+        try:
+            row = agent_run(client, model, mode, mcp, base, task, budget, args.cache)
+        finally:
+            mcp.close()
+        if row["stop"] == "budget":
+            # Its spend is already in the sidecar. Leave the repetition open for resume.
+            print(f"budget of ${args.budget:.2f} reached in {model} {mode} {task['id']} rep {repetition}", file=sys.stderr)
+            print(report(rows, budget.spent))
+            return
+        row["repetition"] = repetition
+        with args.out.open("a") as f:
+            f.write(json.dumps(row) + "\n")
+        rows.append(row)
+        done.add(key)
+        print(f"{model} {mode:8} {task['id']:28} rep {repetition} {'ok  ' if row['success'] else 'FAIL'} "
+              f"{row['tokens']:>8,} tok ${row['cost_usd']:.4f}  total ${budget.spent:.2f}", flush=True)
     print(report(rows, budget.spent))
 
 
