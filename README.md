@@ -401,3 +401,27 @@ service with real Chromium against the pages in `fixtures/`, served from the
 test. `crates/engine/tests/dependency_direction.rs` keeps the crate graph to
 `sdk → protocol ← service → engine ← engine-chromium` (and `engine-hosted`). The `browser` CI workflow
 runs these checks when `browser/` changes.
+
+## Licences and advisories
+
+The workspace is `UNLICENSED` and may ship as a binary, so dependencies may use
+only the permissive and file-level copyleft licences in `deny.toml`. RustSec
+vulnerabilities, unsound crates and yanked versions fail the check too, as do
+unmaintained direct dependencies. Both scripts resolve the Linux and macOS
+graphs, so a Linux runner also checks the macOS-only shell crates. They run on
+Linux (x86_64, aarch64) and Apple silicon Macs; the tools publish no Intel Mac
+build.
+
+```sh
+cd browser
+scripts/licenses.sh check     # cargo deny check licenses advisories
+scripts/licenses.sh notices   # writes target/THIRD-PARTY-NOTICES.md
+```
+
+CI runs both in the `browser-licenses` job on every change and weekly, and
+uploads the notices as an artifact. No packaging step exists yet: whoever
+builds a distributable must ship `target/THIRD-PARTY-NOTICES.md` with it. A
+crate that bundles assets under a licence its manifest omits gets a `clarify`
+entry in `about.toml`. The `gpui-kit-assets` entry adds the ISC licence of the
+Lucide icons the macOS shell (#667) bundles; until that crate is in the graph,
+cargo-about warns that the entry matches nothing.

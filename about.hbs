@@ -1,0 +1,25 @@
+# Third-party notices
+
+This build of the clast browser includes the third-party software listed
+below. Each licence's full text follows the list of components it covers.
+
+## Licences
+
+{{#each overview}}
+- {{{name}}}: {{count}} component(s)
+{{/each}}
+
+{{#each licenses}}
+## {{{name}}}
+
+Used by:
+
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{crate.repository}}){{/if}}
+{{/each}}
+
+~~~~text
+{{{text}}}
+~~~~
+
+{{/each}}
