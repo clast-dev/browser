@@ -1,0 +1,196 @@
+use std::future::Future;
+use std::path::Path;
+use std::sync::{Arc, Weak};
+
+use clast_browser_engine::Engine;
+use clast_browser_engine_webkit::WebKitEngine;
+use clast_browser_sdk::{Tab, host::Host};
+use objc2::rc::Retained;
+use objc2::runtime::NSObjectProtocol;
+use objc2::{MainThreadMarker, sel};
+use objc2_app_kit::NSView;
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_web_kit::WKWebView;
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::hosted::{HostedViews, SleepRequest};
+use crate::{Bounds, Error, Result, ViewHost, engine_error};
+
+/// Notifications for an app presenting service tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewEvent {
+    /// The host attached to the workspace, including on reattachment.
+    Attached,
+    /// A native view was opened or rebuilt and is ready to mount.
+    Ready(Tab),
+    /// The native view was destroyed by sleep. The service tab still exists.
+    Slept(Tab),
+}
+
+/// Hosts one service workspace using views in this app's AppKit run loop.
+/// Dropping the host disconnects it and disposes of its native views.
+pub struct AppKitHost {
+    views: Weak<HostedViews>,
+    sleep: mpsc::Sender<SleepRequest>,
+    events: Option<broadcast::Receiver<ViewEvent>>,
+    task: tokio::task::JoinHandle<clast_browser_sdk::Result<()>>,
+}
+
+impl AppKitHost {
+    /// Start the workspace's host connection. Await the result on a Tokio
+    /// runtime while the main thread pumps AppKit. Use a separate ordinary
+    /// SDK client with the same workspace token for tab operations.
+    pub fn connect(
+        mtm: MainThreadMarker,
+        socket: &Path,
+        token: &str,
+    ) -> impl Future<Output = Result<Self>> + Send + 'static {
+        let engine = WebKitEngine::new(mtm);
+        let socket = socket.to_owned();
+        let token = token.to_owned();
+        async move {
+            let context = engine.create_context().await.map_err(engine_error)?;
+            let (calls, sender) = Host::connect(
+                socket,
+                &token,
+                "webkit",
+                &["open", "navigate", "snapshot", "input", "screenshot"],
+            )
+            .await?;
+            let (events, receiver) = broadcast::channel(64);
+            let _ = events.send(ViewEvent::Attached);
+            let views = Arc::new(HostedViews::new(context, events));
+            let (sleep, requests) = mpsc::channel(8);
+            let task = tokio::spawn(views.clone().serve(calls, sender, requests));
+            Ok(Self {
+                views: Arc::downgrade(&views),
+                sleep,
+                events: Some(receiver),
+                task,
+            })
+        }
+    }
+
+    /// Take the lifecycle receiver once. It buffers up to 64 events from
+    /// connection time. On `Lagged`, reconcile with the SDK's tab list and
+    /// mount the live views the app wants to present. `Closed` signals loss
+    /// of the host after any buffered events have been read.
+    pub fn take_view_events(&mut self) -> Option<broadcast::Receiver<ViewEvent>> {
+        self.events.take()
+    }
+
+    /// Capture a viewport PNG for the app's placeholder, then destroy the
+    /// native view. The service keeps the tab and wakes it on the next page
+    /// call. Mount the rebuilt view when it emits [`ViewEvent::Ready`].
+    /// A concurrent page call can return `host_unavailable` if it reaches the
+    /// host after sleep. It did not run and is safe to retry.
+    pub fn sleep(&self, tab: &Tab) -> impl Future<Output = Result<Vec<u8>>> + Send + 'static {
+        let tab = tab.0.clone();
+        let requests = self.sleep.clone();
+        async move {
+            let (reply, result) = oneshot::channel();
+            requests
+                .send(SleepRequest { tab, reply })
+                .await
+                .map_err(|_| Error::Disconnected)?;
+            result.await.map_err(|_| Error::Disconnected)?
+        }
+    }
+
+    fn view(&self, tab: &Tab) -> Result<Retained<WKWebView>> {
+        let mtm = MainThreadMarker::new().ok_or(Error::WrongThread)?;
+        let views = self.views.upgrade().ok_or(Error::Disconnected)?;
+        let page = views.page(&tab.0)?;
+        views.context.view(mtm, &page).map_err(engine_error)
+    }
+}
+
+impl Drop for AppKitHost {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl ViewHost for AppKitHost {
+    type Parent = NSView;
+
+    fn mount(&self, tab: &Tab, parent: &NSView, bounds: Bounds) -> Result<()> {
+        let frame = frame(bounds)?;
+        let view = self.view(tab)?;
+        if parent.isDescendantOf(&view) {
+            return Err(Error::InvalidParent);
+        }
+        // SAFETY: AppKit owns the superview on the main thread.
+        let current = unsafe { view.superview() };
+        if !current.is_some_and(|view| std::ptr::eq(&*view, parent)) {
+            parent.addSubview(&view);
+        }
+        view.setFrame(frame);
+        Ok(())
+    }
+
+    fn set_bounds(&self, tab: &Tab, bounds: Bounds) -> Result<()> {
+        let view = self.view(tab)?;
+        require_mounted(&view, tab)?;
+        view.setFrame(frame(bounds)?);
+        Ok(())
+    }
+
+    fn focus(&self, tab: &Tab) -> Result<()> {
+        let view = self.view(tab)?;
+        require_mounted(&view, tab)?;
+        let window = view.window().ok_or(Error::FocusRejected)?;
+        if window.makeFirstResponder(Some(&view)) {
+            Ok(())
+        } else {
+            Err(Error::FocusRejected)
+        }
+    }
+
+    /// Enable inspection, then select the tab in Safari's Develop menu.
+    /// Disabling inspection closes an open inspector for this view.
+    fn devtools(&self, tab: &Tab, enabled: bool) -> Result<()> {
+        let view = self.view(tab)?;
+        require_mounted(&view, tab)?;
+        if !set_inspectable(&view, enabled) {
+            return Err(Error::InspectorUnavailable);
+        }
+        Ok(())
+    }
+
+    fn unmount(&self, tab: &Tab) -> Result<()> {
+        let view = self.view(tab)?;
+        set_inspectable(&view, false);
+        view.removeFromSuperview();
+        Ok(())
+    }
+}
+
+fn frame(bounds: Bounds) -> Result<NSRect> {
+    let Bounds {
+        x,
+        y,
+        width,
+        height,
+    } = bounds;
+    if ![x, y, width, height].into_iter().all(f64::is_finite) || width < 0.0 || height < 0.0 {
+        return Err(Error::InvalidBounds);
+    }
+    Ok(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)))
+}
+
+fn require_mounted(view: &NSView, tab: &Tab) -> Result<()> {
+    // SAFETY: AppKit owns the superview on the main thread.
+    unsafe { view.superview() }
+        .map(|_| ())
+        .ok_or_else(|| Error::NotMounted(tab.0.clone()))
+}
+
+fn set_inspectable(view: &WKWebView, enabled: bool) -> bool {
+    if !view.respondsToSelector(sel!(setInspectable:)) {
+        return false;
+    }
+    // SAFETY: the view is main-thread-only and supports this selector.
+    unsafe { view.setInspectable(enabled) };
+    true
+}

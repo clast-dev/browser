@@ -30,5 +30,17 @@ png.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+clast-browser-view.workspace = true
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSGraphics", "NSView", "NSWindow"] }
+objc2-foundation = { workspace = true, features = ["NSDate", "NSGeometry", "NSRunLoop"] }
+objc2-web-kit = { workspace = true, features = ["objc2-app-kit", "WKWebView"] }
+
+[[test]]
+name = "embedded_view"
+path = "tests/embedded_view.rs"
+harness = false
+
 [lints]
 workspace = true

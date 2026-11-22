@@ -102,7 +102,7 @@ New error codes:
 
 | Code               | Meaning                                                                                                    |
 | ------------------ | ---------------------------------------------------------------------------------------------------------- |
-| `host_unavailable` | The call did not run: no live host, or the call was never sent. Retryable.                                 |
+| `host_unavailable` | The call did not run. Retryable.                                                                           |
 | `host_taken`       | The workspace already has a live host.                                                                     |
 | `outcome_unknown`  | A mutation was sent but no reply came (host dropped or timed out). It may have run; never retried for you. |
 | `stale_revision`   | The page changed since the revision the caller named. The host did not act.                                |
@@ -291,3 +291,80 @@ operation to exercise.
   open drops its call and its tab in one step. A host that
   has not answered its reopens by the deadline plus the grace period is dropped,
   whatever else it sends.
+
+## Native view API (#655)
+
+`clast-browser-view` provides the platform-independent `ViewHost` interface
+for apps presenting service tabs. Its macOS implementation, `AppKitHost`,
+takes an AppKit `NSView` parent and bounds in that parent's local points.
+The origin is bottom left in a non-flipped parent and top left in a flipped
+parent. The y-axis increases upward and downward, respectively. It uses
+`sdk::host` to serve the workspace on a second connection and maps the
+service tab IDs to the in-process WebKit views.
+
+- Connect on a Tokio runtime while the main thread pumps AppKit. Use an
+  ordinary SDK client with the same workspace token to open, navigate, read
+  or close the tab.
+- On the main thread, call `mount`, `set_bounds` and `focus` with the SDK
+  `Tab`. Call `unmount` to detach it with its document still live. Calling
+  `unmount` again on that live view succeeds as a no-op.
+- Call `devtools(tab, true)` on macOS 13.3+ to make the mounted view
+  inspectable. In Safari, select the app's page in **Develop → Inspect Apps
+  and Devices**. Disabling inspection or unmounting closes its inspector.
+  [Apple’s WKWebView inspection API](https://developer.apple.com/documentation/webkit/wkwebview/isinspectable)
+- An app can explicitly call `sleep` to keep a PNG still and release the
+  native view. The next SDK page call rebuilds it and returns a new revision
+  and a `Reloaded` notice. A page call racing with `sleep` can receive
+  `host_unavailable` if the view went to sleep before the call ran. That
+  call is safe to retry. Idle policy and presenting the still in the shell
+  are part of #671.
+- Call `take_view_events` once on the host to receive `ViewEvent::Attached`
+  and updates from connection time. On `Ready(tab)`, dispatch `mount` to the
+  AppKit thread if the app wants to show that tab. This event also arrives
+  when an agent wakes a view or the daemon reopens a tab on a replacement
+  host. `Slept(tab)` signals that the native view was removed and the service
+  tab is still open. If the receiver reports `Lagged`, reconcile with the
+  SDK's tab list and mount the live views the app wants to show.
+- Dropping the host frees its views and closes its host connection. An app
+  receives `Closed` after draining the event stream when the host disconnects.
+  It can attach a new host with the same token and take its new receiver.
+
+The host processes each tab's forwarded calls and local sleep requests in
+order. Other tabs can answer while a navigation is in flight. The host
+refreshes page metadata after forwarded calls. If that refresh fails after
+navigation or input succeeds, the host still reports the operation's success
+and keeps the last known metadata. Spontaneous page changes surface on a
+later forwarded page call that refreshes metadata.
+
+### Sample and native acceptance
+
+From `browser/` on a logged-in macOS desktop, start a daemon in a temporary
+state directory.
+
+```sh
+demo_dir=$(mktemp -d /tmp/clast-embedded.XXXXXX)
+echo "$demo_dir"
+cargo run --locked -p clast-browser-service --bin clast-browserd -- \
+  --socket "$demo_dir/browser.sock" --state-dir "$demo_dir"
+```
+
+Once the daemon says it is listening, use the printed directory in
+another terminal. Press Return at each prompt. The sample opens the
+counter fixture by default. Pass a third argument to open a different URL.
+
+```sh
+demo_dir=/tmp/clast-embedded.REPLACE_ME
+cargo run --locked -p clast-browser-view --example embedded -- \
+  "$demo_dir/browser.sock" "$demo_dir/owner-token"
+```
+
+The acceptance harness uses SDK clients and a real daemon. It checks
+navigation across tabs, AppKit resize and focus, inspector opt-in, view sleep
+and wake, and host disconnect and reattach. With inspection enabled, it
+checks for listening TCP sockets in the fixture and daemon process trees.
+The check covers processes reachable via parent PID. WebKit XPC helpers
+parented by launchd fall outside those trees.
+
+```sh
+cargo test --locked -p clast-browser-service --test embedded_view
+```

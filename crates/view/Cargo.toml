@@ -1,0 +1,29 @@
+[package]
+name = "clast-browser-view"
+description = "In-process native views of hosted clast browser tabs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clast-browser-sdk.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+base64.workspace = true
+clast-browser-engine.workspace = true
+clast-browser-engine-webkit.workspace = true
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { workspace = true, features = ["NSGeometry"] }
+objc2-web-kit = { workspace = true, features = ["objc2-app-kit", "WKWebView"] }
+tokio.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSEvent", "NSGraphics", "NSRunningApplication"] }
+objc2-foundation = { workspace = true, features = ["NSDate", "NSRunLoop", "NSString"] }
+
+[lints]
+workspace = true

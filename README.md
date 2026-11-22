@@ -381,6 +381,10 @@ ordinary connections. One host per workspace: a second gets `host_taken`.
   host that attaches again gets one `open_tab` per tab; the next call on a
   tab reports `reloaded` and its revision is new. Nothing is replayed.
 
+On macOS, [mount a hosted tab in an AppKit window](docs/view-hosting.md#native-view-api-655)
+with `clast-browser-view`. The runnable sample walks through mounting,
+resizing, focusing, inspection in Safari and closing the tab.
+
 ## Test
 
 ```sh

@@ -17,8 +17,10 @@ clast-browser-protocol = { path = "crates/protocol" }
 clast-browser-engine = { path = "crates/engine" }
 clast-browser-engine-chromium = { path = "crates/engine-chromium" }
 clast-browser-engine-hosted = { path = "crates/engine-hosted" }
+clast-browser-engine-webkit = { path = "crates/engine-webkit" }
 clast-browser-sdk = { path = "crates/sdk" }
 clast-browser-service = { path = "crates/service" }
+clast-browser-view = { path = "crates/view" }
 base64 = "=0.23.1"
 block2 = "=0.6.2"
 dispatch2 = { version = "=0.3.1", default-features = false, features = ["std"] }

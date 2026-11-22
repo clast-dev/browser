@@ -1,6 +1,6 @@
 //! #608's dependency direction, checked on the workspace's real graph:
 //! `mcp, cli, bench, shell → sdk → protocol ← service → engine`. The backends
-//! depend on `engine`, and the standalone WebKit crate has no service caller.
+//! depend on `engine`. Native views use the SDK and WebKit on the app side.
 //! The hosted backend (#676) also speaks the host messages of `protocol`: it
 //! forwards calls to an app, so those types are its interface.
 //! The engine side knows nothing about the socket protocol, the service or
@@ -32,6 +32,14 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     ("clast-browser-sdk", &["clast-browser-protocol"]),
+    (
+        "clast-browser-view",
+        &[
+            "clast-browser-sdk",
+            "clast-browser-engine",
+            "clast-browser-engine-webkit",
+        ],
+    ),
     ("clast-browser-mcp", &["clast-browser-sdk"]),
     ("clast-browser-cli", &["clast-browser-sdk"]),
     ("clast-browser-shell", &["clast-browser-sdk"]),
@@ -40,10 +48,13 @@ const ALLOWED: &[(&str, &[&str])] = &[
 ];
 
 /// Extra workspace crates allowed as dev-dependencies only: the service's
-/// tests drive it through the SDK and the fake engine, and the MCP adapter's
-/// tests run a real service in-process.
+/// tests drive it through the SDK, fake engine and native view host. The MCP
+/// adapter's tests run a real service in-process.
 const DEV_ONLY: &[(&str, &[&str])] = &[
-    ("clast-browser-service", &["clast-browser-sdk"]),
+    (
+        "clast-browser-service",
+        &["clast-browser-sdk", "clast-browser-view"],
+    ),
     (
         "clast-browser-mcp",
         &[
