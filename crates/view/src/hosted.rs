@@ -2,13 +2,15 @@ use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::sync::{Arc, Mutex};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use clast_browser_engine::{Capability, Context, EngineError, TabId, TabInfo};
-use clast_browser_engine_webkit::WebKitContext;
+use clast_browser_engine::{
+    Capability, Context, EngineError, TabEvent, TabEventKind, TabId, TabInfo,
+};
+use clast_browser_engine_webkit::{TabMetadata, WebKitContext};
 use clast_browser_sdk::host::{
     HostCall, HostCalls, HostEvent, HostOp, HostResult, HostSender, ViewState,
 };
-use clast_browser_sdk::{Area, ErrorBody, ErrorCode, Tab};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, Tab};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::{Error, Result, ViewEvent, engine_error};
@@ -23,16 +25,49 @@ enum ViewWork {
     Sleep(SleepRequest),
 }
 
+#[derive(Default)]
+struct TabQueue {
+    pending: VecDeque<ViewWork>,
+    /// Only loads accept out-of-order work, and only Stop can enter here.
+    stops: Option<mpsc::UnboundedSender<HostCall>>,
+}
+
+impl TabQueue {
+    fn push(&mut self, work: ViewWork) {
+        let work = match work {
+            ViewWork::Call(call) if matches!(call.call, HostOp::Stop) => {
+                if let Some(stops) = &self.stops {
+                    match stops.send(call) {
+                        Ok(()) => return,
+                        Err(error) => ViewWork::Call(error.0),
+                    }
+                } else {
+                    ViewWork::Call(call)
+                }
+            }
+            work => work,
+        };
+        self.pending.push_back(work);
+    }
+}
+
 pub(super) struct HostedViews {
     pub(super) context: WebKitContext,
     tabs: Mutex<HashMap<String, HostedTab>>,
     events: broadcast::Sender<ViewEvent>,
+    delivery: AsyncMutex<Delivery>,
+}
+
+struct Delivery {
+    updates: broadcast::Receiver<(TabId, TabMetadata)>,
+    picks: broadcast::Receiver<TabEvent>,
 }
 
 #[derive(Clone)]
 struct HostedTab {
     page: Option<TabId>,
     info: TabInfo,
+    sequence: u64,
     /// Offset from this view's native revision to the host's tab revision.
     base: u64,
 }
@@ -56,9 +91,9 @@ impl Answer {
         tab: &HostedTab,
         outcome: HostResult,
         captured: Option<u64>,
-        info: clast_browser_engine::Result<TabInfo>,
+        metadata: clast_browser_engine::Result<TabMetadata>,
     ) -> clast_browser_engine::Result<Self> {
-        let mut info = match info {
+        let TabMetadata { sequence, mut info } = match metadata {
             // Navigation and input already succeeded. Refresh metadata on a
             // later call if this lookup failed.
             Err(_) if matches!(outcome, HostResult::Done) => {
@@ -71,6 +106,7 @@ impl Answer {
             revision: captured.map_or(info.revision, |revision| revision + tab.base),
             state: Some(HostedTab {
                 info,
+                sequence,
                 ..tab.clone()
             }),
             outcome,
@@ -80,10 +116,17 @@ impl Answer {
 
 impl HostedViews {
     pub(super) fn new(context: WebKitContext, events: broadcast::Sender<ViewEvent>) -> Self {
+        let delivery = AsyncMutex::new(Delivery {
+            updates: context.tab_updates(),
+            picks: context
+                .events()
+                .expect("WebKit always provides a picker stream"),
+        });
         Self {
             context,
             tabs: Mutex::default(),
             events,
+            delivery,
         }
     }
 
@@ -106,7 +149,14 @@ impl HostedViews {
         let mut running = JoinSet::new();
         // A queue exists only while its tab has a job in flight. Sleep and
         // forwarded calls both change the same view, so they share its queue.
-        let mut pending = HashMap::<String, VecDeque<ViewWork>>::new();
+        let mut queues = HashMap::<String, TabQueue>::new();
+        // These subscriptions only wake the loop. The shared cursors let
+        // calls drain updates and pick results before changing a tab.
+        let (mut update_ready, mut pick_ready) = {
+            let delivery = self.delivery.lock().await;
+            (delivery.updates.resubscribe(), delivery.picks.resubscribe())
+        };
+        self.flush_events(&sender).await?;
         loop {
             let (tab, work) = tokio::select! {
                 call = calls.next_call() => {
@@ -117,23 +167,40 @@ impl HostedViews {
                     let Some(request) = request else { return Ok(()) };
                     (request.tab.clone(), ViewWork::Sleep(request))
                 }
+                ready = pick_ready.recv() => {
+                    if matches!(ready, Err(broadcast::error::RecvError::Closed)) {
+                        return Ok(());
+                    }
+                    self.flush_events(&sender).await?;
+                    continue;
+                }
+                ready = update_ready.recv() => {
+                    if matches!(ready, Err(broadcast::error::RecvError::Closed)) {
+                        return Ok(());
+                    }
+                    self.flush_updates(&sender).await?;
+                    continue;
+                }
                 finished = running.join_next(), if !running.is_empty() => {
                     let (tab, result) = finished.unwrap()
                         .map_err(|error| clast_browser_sdk::Error::Protocol(error.to_string()))?;
                     result?;
-                    if let Some(work) = pending.get_mut(&tab).unwrap().pop_front() {
-                        self.start(&mut running, &sender, tab, work);
+                    let queue = queues.get_mut(&tab).unwrap();
+                    if let Some(work) = queue.pending.pop_front() {
+                        queue.stops = self.start(&mut running, &sender, tab, work);
                     } else {
-                        pending.remove(&tab);
+                        queues.remove(&tab);
                     }
                     continue;
                 }
             };
-            match pending.entry(tab.clone()) {
-                Entry::Occupied(mut queue) => queue.get_mut().push_back(work),
+            match queues.entry(tab.clone()) {
+                Entry::Occupied(mut queue) => queue.get_mut().push(work),
                 Entry::Vacant(queue) => {
-                    queue.insert(VecDeque::new());
-                    self.start(&mut running, &sender, tab, work);
+                    queue.insert(TabQueue {
+                        stops: self.start(&mut running, &sender, tab, work),
+                        ..TabQueue::default()
+                    });
                 }
             }
         }
@@ -145,43 +212,221 @@ impl HostedViews {
         sender: &HostSender,
         tab: String,
         work: ViewWork,
-    ) {
+    ) -> Option<mpsc::UnboundedSender<HostCall>> {
+        let (stops, requests) = match &work {
+            ViewWork::Call(call) if is_load(&call.call) => {
+                let (stops, requests) = mpsc::unbounded_channel();
+                (Some(stops), Some(requests))
+            }
+            _ => (None, None),
+        };
         let views = self.clone();
         let sender = sender.clone();
         running.spawn(async move {
             let result = match work {
-                ViewWork::Call(call) if !call.expired() => views.answer(call, &sender).await,
-                ViewWork::Call(_) => Ok(()),
+                ViewWork::Call(call) => views.answer_work(call, &sender, requests).await,
                 ViewWork::Sleep(request) => views.sleep(request, &sender).await,
             };
             (tab, result)
         });
+        stops
+    }
+
+    async fn answer_work(
+        &self,
+        call: HostCall,
+        sender: &HostSender,
+        stops: Option<mpsc::UnboundedReceiver<HostCall>>,
+    ) -> clast_browser_sdk::Result<()> {
+        let answer = async {
+            if call.expired() {
+                return Ok(());
+            }
+            if matches!(call.call, HostOp::Stop) {
+                self.answer_stop(call, sender).await
+            } else {
+                self.answer(call, sender).await
+            }
+        };
+        let Some(stops) = stops else {
+            return answer.await;
+        };
+        finish_load(answer, stops, |stop| self.answer_stop(stop, sender)).await
+    }
+
+    async fn answer_stop(
+        &self,
+        call: HostCall,
+        sender: &HostSender,
+    ) -> clast_browser_sdk::Result<()> {
+        if call.expired() {
+            return Ok(());
+        }
+        let result = async {
+            let tab = self
+                .tab(&call.tab)
+                .ok_or_else(|| EngineError::UnknownTab(call.tab.clone()))?;
+            if let Some(page) = tab.page {
+                self.context.stop(&page).await?;
+            }
+            Ok(HostResult::Done)
+        }
+        .await;
+        self.flush_updates(sender).await?;
+        sender.reply(call.id, 0, result.map_err(error_body)).await
+    }
+
+    async fn relay_picker_event(
+        &self,
+        event: TabEvent,
+        sender: &HostSender,
+    ) -> clast_browser_sdk::Result<()> {
+        let tab = self.tabs.lock().unwrap().iter().find_map(|(id, tab)| {
+            (tab.page.as_ref() == Some(&event.tab)).then(|| (id.clone(), tab.base))
+        });
+        let Some((tab, base)) = tab else {
+            return Ok(());
+        };
+        let event = match event.kind {
+            TabEventKind::Picked {
+                r#ref,
+                bounds,
+                revision,
+            } => HostEvent::Picked {
+                r#ref,
+                bounds: Bounds {
+                    x: bounds.x,
+                    y: bounds.y,
+                    width: bounds.width,
+                    height: bounds.height,
+                },
+                revision: revision + base,
+            },
+            TabEventKind::PickCancelled => HostEvent::PickCancelled,
+            _ => return Ok(()),
+        };
+        sender.event(&tab, event).await
     }
 
     async fn answer(&self, call: HostCall, sender: &HostSender) -> clast_browser_sdk::Result<()> {
         let previous = self.tab(&call.tab);
-        let result = self.run(&call, previous.as_ref()).await;
-        match result {
-            Ok(Answer {
-                state,
-                outcome,
-                revision,
-            }) => {
-                if let Some(state) = state {
-                    let ready = state.page.is_some()
-                        && previous.as_ref().is_none_or(|tab| tab.page != state.page);
-                    self.publish_tab(sender, &call.tab, state, previous.as_ref())
-                        .await?;
+        let mut result = self.run(&call, previous.as_ref()).await;
+        let mut ready = false;
+        if let Ok(answer) = &mut result
+            && let Some(state) = &mut answer.state
+            && let Some(page) = &state.page
+            && previous.as_ref().and_then(|tab| tab.page.as_ref()) != Some(page)
+        {
+            ready = true;
+            {
+                let _delivery = self.delivery.lock().await;
+                self.publish_tab(sender, &call.tab, state.clone(), previous.as_ref())
+                    .await?;
+            }
+            // Catch up on updates that arrived before the page was mapped.
+            // Newer updates can now be published while AppKit reads metadata.
+            if let Ok(latest) = self.context.tab_metadata(page).await {
+                state.sequence = latest.sequence;
+                state.info = latest.info;
+                state.info.revision += state.base;
+            }
+        }
+        let mut delivery = self.delivery.lock().await;
+        self.drain_updates(&mut delivery.updates, sender).await?;
+        let (revision, outcome) = match result {
+            Ok(answer) => {
+                let mut revision = answer.revision;
+                if let Some(state) = answer.state {
+                    let current = self.tab(&call.tab);
+                    if current
+                        .as_ref()
+                        .is_some_and(|tab| state.sequence > tab.sequence)
+                    {
+                        self.publish_tab(sender, &call.tab, state, current.as_ref())
+                            .await?;
+                    }
                     if ready {
+                        revision = self.tab(&call.tab).unwrap().info.revision;
                         let _ = self.events.send(ViewEvent::Ready(Tab(call.tab)));
                     }
                 } else {
                     self.tabs.lock().unwrap().remove(&call.tab);
                 }
-                sender.reply(call.id, revision, Ok(outcome)).await
+                (revision, Ok(answer.outcome))
             }
-            Err(error) => sender.reply(call.id, 0, Err(error_body(error))).await,
+            Err(error) => (0, Err(error_body(error))),
+        };
+        self.drain_picks(&mut delivery, sender).await?;
+        drop(delivery);
+        sender.reply(call.id, revision, outcome).await
+    }
+
+    async fn flush_updates(&self, sender: &HostSender) -> clast_browser_sdk::Result<()> {
+        let mut delivery = self.delivery.lock().await;
+        self.drain_updates(&mut delivery.updates, sender).await
+    }
+
+    async fn flush_events(&self, sender: &HostSender) -> clast_browser_sdk::Result<()> {
+        let mut delivery = self.delivery.lock().await;
+        self.drain_updates(&mut delivery.updates, sender).await?;
+        self.drain_picks(&mut delivery, sender).await
+    }
+
+    async fn drain_picks(
+        &self,
+        delivery: &mut Delivery,
+        sender: &HostSender,
+    ) -> clast_browser_sdk::Result<()> {
+        for _ in 0..delivery.picks.len() {
+            match delivery.picks.try_recv() {
+                Ok(event) => self.relay_picker_event(event, sender).await?,
+                Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                    // The cursor cannot tell which tabs lost their result.
+                    // Disconnect so the service settles outstanding picks.
+                    return Err(clast_browser_sdk::Error::Protocol(format!(
+                        "native picker stream lost {missed} results"
+                    )));
+                }
+                Err(_) => break,
+            }
         }
+        Ok(())
+    }
+
+    async fn drain_updates(
+        &self,
+        updates: &mut broadcast::Receiver<(TabId, TabMetadata)>,
+        sender: &HostSender,
+    ) -> clast_browser_sdk::Result<()> {
+        // Bound one drain by the events already queued. A page that
+        // continuously changes its state cannot starve a caller's reply.
+        for _ in 0..updates.len() {
+            let (page, update) = match updates.try_recv() {
+                Ok(update) => update,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => return Ok(()),
+            };
+            let mapped = self.tabs.lock().unwrap().iter().find_map(|(id, tab)| {
+                (tab.page.as_ref() == Some(&page) && tab.sequence < update.sequence)
+                    .then(|| (id.clone(), tab.clone()))
+            });
+            if let Some((id, previous)) = mapped {
+                let mut info = update.info;
+                info.revision += previous.base;
+                self.publish_tab(
+                    sender,
+                    &id,
+                    HostedTab {
+                        sequence: update.sequence,
+                        info,
+                        ..previous.clone()
+                    },
+                    Some(&previous),
+                )
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn run(
@@ -230,10 +475,10 @@ impl HostedViews {
         }
         let mut captured = None;
         let outcome = match &call.call {
-            HostOp::Navigate { url } => {
-                ctx.navigate(page, url).await?;
-                HostResult::Done
-            }
+            HostOp::Navigate { url } => ctx.navigate(page, url).await.map(|()| HostResult::Done)?,
+            HostOp::Back => ctx.back(page).await.map(|()| HostResult::Done)?,
+            HostOp::Forward => ctx.forward(page).await.map(|()| HostResult::Done)?,
+            HostOp::Reload => ctx.reload(page).await.map(|()| HostResult::Done)?,
             HostOp::Snapshot => {
                 let snapshot = ctx.snapshot(page).await?;
                 captured = Some(snapshot.revision);
@@ -264,23 +509,21 @@ impl HostedViews {
                     png_base64: STANDARD.encode(screenshot.png),
                 }
             }
-            HostOp::Back | HostOp::Forward | HostOp::Reload | HostOp::Stop => {
-                return Err(EngineError::Unsupported(Capability::History));
-            }
             HostOp::Console => return Err(EngineError::Unsupported(Capability::Console)),
             HostOp::Network => return Err(EngineError::Unsupported(Capability::Network)),
-            HostOp::PickStart | HostOp::PickCancel => {
-                return Err(EngineError::Unsupported(Capability::Pick));
+            HostOp::PickStart => ctx.pick_start(page).await.map(|()| HostResult::Done)?,
+            HostOp::PickCancel => ctx.pick_cancel(page).await.map(|()| HostResult::Done)?,
+            HostOp::OpenTab { .. } | HostOp::CloseTab | HostOp::Wake | HostOp::Stop => {
+                unreachable!()
             }
-            HostOp::OpenTab { .. } | HostOp::CloseTab | HostOp::Wake => unreachable!(),
         };
-        Answer::after_page_call(tab, outcome, captured, ctx.tab_info(page).await)
+        Answer::after_page_call(tab, outcome, captured, ctx.tab_metadata(page).await)
     }
 
     async fn open(&self, url: Option<&str>, base: u64) -> clast_browser_engine::Result<HostedTab> {
         let page = self.context.open_tab(url).await?;
-        let mut info = match self.context.tab_info(&page).await {
-            Ok(info) => info,
+        let TabMetadata { sequence, mut info } = match self.context.tab_metadata(&page).await {
+            Ok(metadata) => metadata,
             Err(error) => {
                 let _ = self.context.close_tab(&page).await;
                 return Err(error);
@@ -291,6 +534,7 @@ impl HostedViews {
             page: Some(page),
             base,
             info,
+            sequence,
         })
     }
 
@@ -315,28 +559,41 @@ impl HostedViews {
                 .screenshot(page, &clast_browser_engine::Area::Viewport)
                 .await
                 .map_err(engine_error)?;
-            let mut info = self.context.tab_info(page).await.map_err(engine_error)?;
+            let TabMetadata { sequence, mut info } = self
+                .context
+                .tab_metadata(page)
+                .await
+                .map_err(engine_error)?;
             if info.revision != still.revision {
                 return Err(engine_error(EngineError::StaleRevision(
                     "page changed while capturing the still".into(),
                 )));
             }
-            self.context.close_tab(page).await.map_err(engine_error)?;
+            self.context
+                .close_tab_for_sleep(page)
+                .await
+                .map_err(engine_error)?;
             info.revision += previous.base;
             Ok((
                 HostedTab {
                     page: None,
                     info,
                     base: previous.base,
+                    sequence,
                 },
-                previous,
                 still.png,
             ))
         }
         .await;
         match result {
-            Ok((asleep, previous, png)) => {
-                self.publish_tab(sender, &request.tab, asleep, Some(&previous))
+            Ok((asleep, png)) => {
+                let mut delivery = self.delivery.lock().await;
+                self.drain_updates(&mut delivery.updates, sender).await?;
+                // Deliver cancellation while the closed native page still
+                // maps to this service tab.
+                self.drain_picks(&mut delivery, sender).await?;
+                let previous = self.tab(&request.tab);
+                self.publish_tab(sender, &request.tab, asleep, previous.as_ref())
                     .await?;
                 sender
                     .event(
@@ -369,6 +626,50 @@ impl HostedViews {
     }
 }
 
+async fn finish_load<T, Stop>(
+    answer: impl Future<Output = clast_browser_sdk::Result<()>>,
+    mut stops: mpsc::UnboundedReceiver<T>,
+    mut stop: impl FnMut(T) -> Stop,
+) -> clast_browser_sdk::Result<()>
+where
+    Stop: Future<Output = clast_browser_sdk::Result<()>>,
+{
+    tokio::pin!(answer);
+    loop {
+        tokio::select! {
+            // Poll the load first so its AppKit work is queued before a stop.
+            biased;
+            result = &mut answer => {
+                stops.close();
+                result?;
+                break;
+            }
+            Some(request) = stops.recv() => {
+                let stopping = stop(request);
+                tokio::pin!(stopping);
+                tokio::select! {
+                    biased;
+                    result = &mut answer => {
+                        // Both paths publish under the same lock. The load
+                        // must keep running while Stop waits for the lock.
+                        stops.close();
+                        result?;
+                        stopping.await?;
+                        break;
+                    }
+                    result = &mut stopping => result?,
+                }
+            }
+        }
+    }
+    // Settle stops already accepted by this load before advancing its
+    // queue. A later stop goes through the ordinary queue.
+    while let Ok(request) = stops.try_recv() {
+        stop(request).await?;
+    }
+    Ok(())
+}
+
 async fn publish(
     sender: &HostSender,
     tab: &str,
@@ -387,12 +688,18 @@ async fn publish(
                 },
             )
             .await?;
-    } else if previous.is_some_and(|p| p.url != info.url) {
+    } else if previous.is_some_and(|p| {
+        p.url != info.url
+            || p.can_go_back != info.can_go_back
+            || p.can_go_forward != info.can_go_forward
+    }) {
         sender
             .event(
                 tab,
                 HostEvent::UrlChanged {
                     url: info.url.clone(),
+                    can_go_back: Some(info.can_go_back),
+                    can_go_forward: Some(info.can_go_forward),
                 },
             )
             .await?;
@@ -411,6 +718,13 @@ async fn publish(
     Ok(())
 }
 
+fn is_load(op: &HostOp) -> bool {
+    matches!(
+        op,
+        HostOp::Navigate { .. } | HostOp::Back | HostOp::Forward | HostOp::Reload
+    )
+}
+
 fn error_body(error: EngineError) -> ErrorBody {
     let code = match error {
         EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
@@ -421,6 +735,7 @@ fn error_body(error: EngineError) -> ErrorBody {
         EngineError::NavigationFailed(_) => ErrorCode::NavigationFailed,
         EngineError::HostUnavailable(_) => ErrorCode::HostUnavailable,
         EngineError::Unsupported(_) => ErrorCode::Unsupported,
+        EngineError::Busy(_) => ErrorCode::Busy,
         EngineError::Timeout(_) => ErrorCode::Timeout,
         _ => ErrorCode::Engine,
     };
@@ -434,6 +749,30 @@ fn error_body(error: EngineError) -> ErrorBody {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn stop_and_completed_load_keep_polling_while_publishing() {
+        let updates = AsyncMutex::new(());
+        let (stop, stops) = mpsc::unbounded_channel();
+        let (stop_entered, publishing) = oneshot::channel();
+        let load = async {
+            let _publishing = updates.lock().await;
+            // The engine has returned. Hold the publication guard until Stop
+            // enters, as when a HostSender write has yielded.
+            stop.send(stop_entered).unwrap();
+            publishing.await.unwrap();
+            Ok(())
+        };
+        let run = finish_load(load, stops, |entered: oneshot::Sender<()>| async {
+            entered.send(()).unwrap();
+            let _publishing = updates.lock().await;
+            Ok(())
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), run)
+            .await
+            .expect("Stop blocked publication of the completed load")
+            .unwrap();
+    }
+
     #[test]
     fn successful_mutation_survives_failed_metadata_refresh() {
         let tab = HostedTab {
@@ -446,6 +785,7 @@ mod tests {
                 can_go_forward: false,
             },
             base: 4,
+            sequence: 1,
         };
         let answer = Answer::after_page_call(
             &tab,

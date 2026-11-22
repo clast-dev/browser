@@ -261,9 +261,13 @@ pub enum HostEvent {
     NavigationFailed {
         url: String,
     },
-    /// Same-document URL change; the revision stays.
+    /// Same-document change; the revision stays. Older hosts omit history.
     UrlChanged {
         url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        can_go_back: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        can_go_forward: Option<bool>,
     },
     Title {
         url: String,
@@ -326,8 +330,7 @@ pub enum Event {
         tab: String,
         url: String,
     },
-    /// The URL changed within the document (history API, fragment); refs
-    /// stay valid.
+    /// A same-document URL or history availability change. Refs stay valid.
     UrlChanged {
         tab: String,
         url: String,
@@ -1575,6 +1578,17 @@ mod tests {
         ] {
             let err = serde_json::from_str::<Step>(bad).unwrap_err();
             assert!(!err.to_string().is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hosted_url_changes_round_trip_with_optional_history_flags() {
+        for line in [
+            r#"{"kind":"url_changed","url":"https://example.test/"}"#,
+            r#"{"kind":"url_changed","url":"https://example.test/","can_go_back":false,"can_go_forward":true}"#,
+        ] {
+            let event = serde_json::from_str::<HostEvent>(line).unwrap();
+            assert_eq!(serde_json::to_string(&event).unwrap(), line);
         }
     }
 

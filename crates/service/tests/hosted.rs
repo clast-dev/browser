@@ -326,7 +326,11 @@ async fn relay(ctx: Arc<FakeContext>, ids: Ids, sender: HostSender, mute: Arc<At
                 }
             }
             TabEventKind::NavigationStarted { url } => HostEvent::NavigationStarted { url },
-            TabEventKind::UrlChanged { url } => HostEvent::UrlChanged { url },
+            TabEventKind::UrlChanged { url } => HostEvent::UrlChanged {
+                url,
+                can_go_back: None,
+                can_go_forward: None,
+            },
             TabEventKind::TitleChanged { url, title } => HostEvent::Title { url, title },
             TabEventKind::Load(s) => HostEvent::LoadState {
                 state: match s {

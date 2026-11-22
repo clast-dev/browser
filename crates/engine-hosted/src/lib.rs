@@ -278,6 +278,7 @@ struct Tab {
     /// A reattached host was told to load the tab again: the next call that
     /// needs the page reports it as reloaded.
     reload_owed: bool,
+    picking: bool,
 }
 
 impl Tab {
@@ -316,6 +317,8 @@ struct Pending {
     opens: bool,
     /// The call closes the tab; an answer removes it at once.
     closes: bool,
+    /// A successful start needs a picker result unless it already arrived.
+    awaits_pick: bool,
     /// The call while it waits to be written. Held here, not in the queue, so
     /// a caller that gives up (or a host that goes) frees its payload at once.
     outgoing: Option<OutgoingCall>,
@@ -422,6 +425,11 @@ impl Shared {
                 self.remove_tab(st, &p.tab);
             }
         }
+        for (id, tab) in &mut st.tabs {
+            if std::mem::take(&mut tab.picking) {
+                self.emit(id, TabEventKind::PickCancelled);
+            }
+        }
     }
 }
 
@@ -507,6 +515,7 @@ impl HostedContext {
                     claim,
                     opens: false,
                     closes: false,
+                    awaits_pick: false,
                     outgoing: Some(outgoing),
                 },
             );
@@ -606,6 +615,7 @@ impl HostedContext {
         let claim = Claim::default();
         let opens = matches!(op, wire::HostOp::OpenTab { .. });
         let closes = matches!(op, wire::HostOp::CloseTab);
+        let awaits_pick = matches!(op, wire::HostOp::PickStart);
         let call = OutgoingCall {
             id,
             tab: tab.0.clone(),
@@ -626,6 +636,7 @@ impl HostedContext {
                 claim: claim.clone(),
                 opens,
                 closes,
+                awaits_pick,
                 outgoing: Some(call),
             },
         );
@@ -931,6 +942,9 @@ impl HostSession {
         // reattach cannot change what this answer's revision means.
         let mut mapped = 0;
         if let Ok(t) = st.tab(&tab) {
+            if p.awaits_pick && matches!(outcome, wire::HostOutcome::Result(_)) {
+                t.picking = true;
+            }
             t.adopt(revision);
             mapped = if revision > 0 {
                 t.base + revision
@@ -974,6 +988,8 @@ impl HostSession {
         h.heard = Instant::now();
         let epoch = self.generation - 1;
         let Ok(t) = st.tab(&id) else { return };
+        let completes_pick = matches!(&event, H::Picked { .. } | H::PickCancelled);
+        let early_pick_result = completes_pick && !std::mem::take(&mut t.picking);
         let kind = match event {
             H::Committed {
                 url,
@@ -989,8 +1005,14 @@ impl HostSession {
             }
             H::NavigationStarted { url } => Some(TabEventKind::NavigationStarted { url }),
             H::NavigationFailed { url } => Some(TabEventKind::NavigationFailed { url }),
-            H::UrlChanged { url } => {
+            H::UrlChanged {
+                url,
+                can_go_back,
+                can_go_forward,
+            } => {
                 t.url = url.clone();
+                t.can_go_back = can_go_back.unwrap_or(t.can_go_back);
+                t.can_go_forward = can_go_forward.unwrap_or(t.can_go_forward);
                 Some(TabEventKind::UrlChanged { url })
             }
             H::Title { url, title } => {
@@ -1026,6 +1048,17 @@ impl HostSession {
             }),
             H::PickCancelled => Some(TabEventKind::PickCancelled),
         };
+        if early_pick_result
+            && let Some((_, start)) = st
+                .pending
+                .iter_mut()
+                .filter(|(_, call)| call.tab == id && call.awaits_pick && call.claim.written())
+                .min_by_key(|(call_id, _)| **call_id)
+        {
+            // A host can send the result before replying to its start. The
+            // earliest written start for this tab already has its result.
+            start.awaits_pick = false;
+        }
         // Sent under the lock, so events keep the order the state changed in.
         if let Some(kind) = kind {
             self.shared.emit(&id, kind);
@@ -1064,6 +1097,7 @@ impl Context for HostedContext {
                 can_go_forward: false,
                 asleep: false,
                 reload_owed: false,
+                picking: false,
             };
             st.tabs.push((id.clone(), tab));
             let queued = match self.enqueue(&mut st, &id, open) {
@@ -1282,6 +1316,100 @@ mod tests {
         session.reply(call.id, 1, done());
         let tab = opening.await.unwrap().unwrap();
         (ctx, session, tab)
+    }
+
+    #[tokio::test]
+    async fn a_pick_result_before_the_start_reply_is_not_cancelled_again_on_disconnect() {
+        let (ctx, mut session, tab) = with_tab(Timing::default()).await;
+        let mut events = ctx.events().unwrap();
+        let start = ctx.pick_start(&tab);
+        tokio::pin!(start);
+        let call = tokio::select! {
+            result = &mut start => panic!("pick answered before reaching the host: {result:?}"),
+            call = session.next_call() => call.unwrap(),
+        };
+        drop(call.begin().unwrap());
+        session.event(&tab.0, wire::HostEvent::PickCancelled);
+        session.reply(call.id, 1, done());
+        start.await.unwrap();
+        drop(session);
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.tab, tab);
+        assert!(matches!(event.kind, TabEventKind::PickCancelled));
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_pick_can_start_after_the_previous_caller_gives_up() {
+        let (ctx, mut session, tab) = with_tab(Timing::default()).await;
+        let mut events = ctx.events().unwrap();
+        let mut abandoned = Box::pin(ctx.pick_start(&tab));
+        let call = tokio::select! {
+            result = &mut abandoned => panic!("pick answered before reaching the host: {result:?}"),
+            call = session.next_call() => call.unwrap(),
+        };
+        drop(call.begin().unwrap());
+        drop(abandoned);
+
+        let start = ctx.pick_start(&tab);
+        tokio::pin!(start);
+        let call = tokio::select! {
+            result = &mut start => panic!("retry answered before reaching the host: {result:?}"),
+            call = session.next_call() => call.unwrap(),
+        };
+        drop(call.begin().unwrap());
+        session.reply(call.id, 1, done());
+        start.await.unwrap();
+        drop(session);
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.tab, tab);
+        assert!(matches!(event.kind, TabEventKind::PickCancelled));
+    }
+
+    #[tokio::test]
+    async fn same_document_history_updates_flags_at_the_same_revision() {
+        let (ctx, session, tab) = with_tab(Timing::default()).await;
+        session.event(
+            &tab.0,
+            wire::HostEvent::Committed {
+                url: "http://a/#fragment".into(),
+                revision_hint: 4,
+                can_go_back: true,
+                can_go_forward: false,
+            },
+        );
+        let before = ctx.tab_info(&tab).await.unwrap();
+        session.event(
+            &tab.0,
+            wire::HostEvent::UrlChanged {
+                url: "http://a/".into(),
+                can_go_back: Some(false),
+                can_go_forward: Some(true),
+            },
+        );
+        let after = ctx.tab_info(&tab).await.unwrap();
+        assert_eq!(
+            (after.url.as_str(), after.revision),
+            ("http://a/", before.revision)
+        );
+        assert!(!after.can_go_back && after.can_go_forward, "{after:?}");
+        session.event(
+            &tab.0,
+            wire::HostEvent::UrlChanged {
+                url: "http://a/#legacy".into(),
+                can_go_back: None,
+                can_go_forward: None,
+            },
+        );
+        let legacy = ctx.tab_info(&tab).await.unwrap();
+        assert_eq!(
+            (legacy.url.as_str(), legacy.revision),
+            ("http://a/#legacy", before.revision)
+        );
+        assert!(!legacy.can_go_back && legacy.can_go_forward, "{legacy:?}");
     }
 
     /// Two calls on a sleeping tab wake it once: the second waits for the

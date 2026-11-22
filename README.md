@@ -288,7 +288,8 @@ at once, and the result is one event on the `subscribe` stream:
   `click` accepts it and a snapshot that names the element gives it the same
   ref. It goes stale with the page's revision like any ref.
 - `pick_cancelled`: Escape, `pick_cancel` (a no-op when no pick runs), a
-  navigation, or an element that could not be named.
+  navigation, an element that could not be named, or a hosted WebKit view
+  sleeping or losing its host.
 
 One pick per tab: another start answers `busy`. The overlay is one
 engine-neutral script (`crates/engine/src/picker.js`) in a closed shadow root,
@@ -384,6 +385,13 @@ ordinary connections. One host per workspace: a second gets `host_taken`.
 On macOS, [mount a hosted tab in an AppKit window](docs/view-hosting.md#native-view-api-655)
 with `clast-browser-view`. The runnable sample walks through mounting,
 resizing, focusing, inspection in Safari and closing the tab.
+
+Hosted WebKit supports Back, Forward, Reload and the element picker. It
+reports page-initiated navigation, title and history changes to subscribers.
+Send Stop from a separate SDK connection to interrupt an active load.
+Sleep runs in the tab's queue, captures a viewport still and cancels any
+active pick before releasing the native view. The next page call wakes the
+tab and reloads its URL.
 
 ## Test
 

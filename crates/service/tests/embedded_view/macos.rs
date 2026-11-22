@@ -2,12 +2,17 @@ use std::future::Future;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use clast_browser_sdk::{Client, ErrorCode, Notice, Tab};
+use block2::RcBlock;
+use clast_browser_sdk::{Client, ErrorCode, Event, Notice, Subscription, Tab};
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost};
 use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSApplication, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask};
-use objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize};
+use objc2_app_kit::{
+    NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSView,
+    NSWindow, NSWindowStyleMask,
+};
+use objc2_foundation::{NSDate, NSError, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 use objc2_web_kit::WKWebView;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -16,6 +21,10 @@ use tokio::sync::broadcast::error::RecvError;
 const FIRST: &str = "data:text/html,%3Ctitle%3EFirst%3C/title%3E%3Ch1%3EFirst%20document%3C/h1%3E";
 const SECOND: &str =
     "data:text/html,%3Ctitle%3ESecond%3C/title%3E%3Ch1%3ESecond%20document%3C/h1%3E";
+const PICK_PAGE: &str = concat!(
+    "data:text/html,%3Cbutton%20style%3D%22position%3Aabsolute%3Btop%3A20px%3B",
+    "left%3A20px%3Bwidth%3A100px%3Bheight%3A50px%22%3EPick%20me%3C%2Fbutton%3E",
+);
 const FRAME: Bounds = Bounds {
     x: 12.0,
     y: 16.0,
@@ -35,7 +44,7 @@ pub(super) fn run() {
     assert_eq!(events.try_recv(), Ok(ViewEvent::Attached));
     let mut clients = drive(&runtime, Clients::connect(daemon.socket(), &token));
     assert_eq!(events.try_recv(), Ok(ViewEvent::Ready(clients.tab.clone())));
-    let window = window(mtm);
+    let window = test_window(mtm, NSWindowStyleMask::Titled);
     let parent = window.contentView().unwrap();
     host.mount(&clients.tab, &parent, FRAME).unwrap();
     assert_eq!(parent.subviews().count(), 1);
@@ -70,6 +79,16 @@ pub(super) fn run() {
     host.mount(&clients.tab, &parent, FRAME).unwrap();
     assert_eq!(parent.subviews().count(), 1);
     println!("agent_wake_notifies_app_to_remount passed");
+    let mut pick_events = drive(&runtime, async {
+        let events = Client::connect(daemon.socket(), &token)
+            .await
+            .unwrap()
+            .subscribe()
+            .await
+            .unwrap();
+        clients.app.pick_start(&clients.tab).await.unwrap();
+        events
+    });
     drop(host);
     drive(&runtime, async {
         clients.wait_for_host_loss(revision).await;
@@ -85,6 +104,10 @@ pub(super) fn run() {
         &runtime,
         two_clients_keep_the_same_tab_across_host_loss(&mut clients, revision, replacement),
     );
+    drive(
+        &runtime,
+        sdk_pick_settles_across_reattach(&mut clients, &mut pick_events),
+    );
     let mut events = host.take_view_events().unwrap();
     assert_eq!(events.try_recv(), Ok(ViewEvent::Attached));
     assert_eq!(events.try_recv(), Ok(ViewEvent::Ready(clients.tab.clone())));
@@ -94,10 +117,442 @@ pub(super) fn run() {
     println!("two_clients_keep_the_same_tab_across_host_loss passed");
     drive(
         &runtime,
+        embedded_tab_history_works_through_the_sdk(&mut clients),
+    );
+    drive(
+        &runtime,
         slow_navigation_does_not_block_another_tab(&daemon, &token, &mut clients),
     );
     println!("slow_navigation_does_not_block_another_tab passed");
+    drive(
+        &runtime,
+        sdk_stop_interrupts_a_hosted_load(&daemon, &token, &mut clients),
+    );
+    // Use the picker fixture's window setup so the synthesized first click
+    // reaches WebKit even when this test app is not active.
+    let input_window = test_window(mtm, NSWindowStyleMask::Borderless);
+    input_window.center();
+    page_initiated_navigation_reaches_the_sdk(
+        &runtime,
+        &daemon,
+        &token,
+        &host,
+        &input_window,
+        &mut clients,
+    );
+    sdk_picker_delivers_native_input(
+        &runtime,
+        &daemon,
+        &token,
+        &host,
+        &input_window,
+        &mut clients,
+    );
+    sdk_pick_settles_when_hosted_view_sleeps(&runtime, &daemon, &token, &host, &input_window);
+    input_window.close();
     window.close();
+}
+
+async fn sdk_pick_settles_across_reattach(clients: &mut Clients, events: &mut Subscription) {
+    let cancelled = Event::PickCancelled {
+        tab: clients.tab.0.clone(),
+    };
+    assert_eq!(next_pick_event(events).await, cancelled);
+    clients.app.pick_start(&clients.tab).await.unwrap();
+    clients.app.pick_cancel(&clients.tab).await.unwrap();
+    assert_eq!(next_pick_event(events).await, cancelled);
+    println!("sdk_pick_settles_across_reattach passed");
+}
+
+fn sdk_pick_settles_when_hosted_view_sleeps(
+    runtime: &tokio::runtime::Runtime,
+    daemon: &Daemon,
+    token: &str,
+    host: &AppKitHost,
+    window: &NSWindow,
+) {
+    let (mut client, tab, mut events) = drive(runtime, async {
+        let mut client = Client::connect(daemon.socket(), token).await.unwrap();
+        let tab = client.open_tab(Some(PICK_PAGE)).await.unwrap();
+        let events = Client::connect(daemon.socket(), token)
+            .await
+            .unwrap()
+            .subscribe()
+            .await
+            .unwrap();
+        client.pick_start(&tab).await.unwrap();
+        (client, tab, events)
+    });
+    host.mount(&tab, &window.contentView().unwrap(), FRAME)
+        .unwrap();
+    drive(runtime, host.sleep(&tab)).unwrap();
+    drive(runtime, async {
+        assert!(matches!(next_pick_event(&mut events).await,
+            Event::PickCancelled { tab: id } if id == tab.0));
+        client.close_tab(&tab).await.unwrap();
+    });
+    println!("sdk_pick_settles_when_hosted_view_sleeps passed");
+}
+
+async fn embedded_tab_history_works_through_the_sdk(clients: &mut Clients) {
+    let tab = clients.app.open_tab(Some(FIRST)).await.unwrap();
+    let first = clients.agent.tab_info(&tab).await.unwrap();
+    let error = clients.app.back(&tab).await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NavigationFailed), "{error}");
+    clients.app.navigate(&tab, SECOND).await.unwrap();
+    let second = clients.agent.tab_info(&tab).await.unwrap();
+    assert!(second.can_go_back && !second.can_go_forward, "{second:?}");
+
+    clients.app.back(&tab).await.unwrap();
+    let back = clients.agent.tab_info(&tab).await.unwrap();
+    assert_eq!(
+        (back.url.as_str(), back.title.text.as_str()),
+        (FIRST, "First")
+    );
+    assert_eq!(back.revision, second.revision + 1);
+    assert!(!back.can_go_back && back.can_go_forward, "{back:?}");
+    clients.app.forward(&tab).await.unwrap();
+    let forward = clients.agent.tab_info(&tab).await.unwrap();
+    assert_eq!(
+        (forward.url.as_str(), forward.revision),
+        (SECOND, back.revision + 1)
+    );
+    assert!(
+        forward.can_go_back && !forward.can_go_forward,
+        "{forward:?}"
+    );
+    let error = clients.app.forward(&tab).await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NavigationFailed), "{error}");
+    clients.app.reload(&tab).await.unwrap();
+    let reloaded = clients.agent.snapshot(&tab).await.unwrap();
+    assert_eq!(
+        (reloaded.url.as_str(), reloaded.revision),
+        (SECOND, forward.revision + 1)
+    );
+    assert!(second.revision > first.revision);
+    clients.app.close_tab(&tab).await.unwrap();
+    println!("embedded_tab_history_works_through_the_sdk passed");
+}
+
+async fn sdk_stop_interrupts_a_hosted_load(daemon: &Daemon, token: &str, clients: &mut Clients) {
+    let tab = clients.app.open_tab(Some(FIRST)).await.unwrap();
+    let other = clients.app.open_tab(Some(SECOND)).await.unwrap();
+    let mut peer = Client::connect(daemon.socket(), token).await.unwrap();
+    let before = clients.agent.tab_info(&tab).await.unwrap();
+    let (held, navigation) = hold_navigation(daemon, token, &tab).await;
+    assert!(!navigation.is_finished());
+    let (stop, snapshot) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(clients.agent.stop(&tab), peer.snapshot(&other))
+    })
+    .await
+    .expect("stop or the other tab waited behind the held navigation");
+    stop.unwrap();
+    assert!(snapshot.unwrap().content.text.contains("Second document"));
+    let error = tokio::time::timeout(Duration::from_secs(4), navigation)
+        .await
+        .expect("the stopped navigation kept waiting")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NavigationFailed), "{error}");
+    assert!(error.to_string().contains("load stopped"), "{error}");
+    let after = clients.agent.tab_info(&tab).await.unwrap();
+    assert_eq!((after.url, after.revision), (before.url, before.revision));
+    assert!(
+        clients
+            .agent
+            .snapshot(&tab)
+            .await
+            .unwrap()
+            .content
+            .text
+            .contains("First document")
+    );
+    drop(held);
+    clients.app.close_tab(&tab).await.unwrap();
+    clients.app.close_tab(&other).await.unwrap();
+    println!("sdk_stop_interrupts_a_hosted_load passed");
+}
+
+fn sdk_picker_delivers_native_input(
+    runtime: &tokio::runtime::Runtime,
+    daemon: &Daemon,
+    token: &str,
+    host: &AppKitHost,
+    window: &NSWindow,
+    clients: &mut Clients,
+) {
+    let (tab, mut events, before) = drive(runtime, async {
+        // A sleeping and woken view has a different engine ID and a
+        // revision offset relative to the service tab.
+        let tab = clients.app.open_tab(Some(PICK_PAGE)).await.unwrap();
+        let before = clients.agent.tab_info(&tab).await.unwrap().revision;
+        let events = Client::connect(daemon.socket(), token)
+            .await
+            .unwrap()
+            .subscribe()
+            .await
+            .unwrap();
+        (tab, events, before)
+    });
+    let parent = window.contentView().unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(runtime, host.sleep(&tab)).unwrap();
+    let snapshot = drive(runtime, async {
+        eventually(async {
+            while clients.agent.usage().await.unwrap().unloaded_tabs != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        clients.agent.snapshot(&tab).await.unwrap()
+    });
+    assert!(snapshot.revision > before);
+    host.mount(&tab, &parent, FRAME).unwrap();
+    host.focus(&tab).unwrap();
+    window.orderFrontRegardless();
+    let view = parent
+        .subviews()
+        .firstObject()
+        .unwrap()
+        .downcast::<WKWebView>()
+        .unwrap();
+    let reference = snapshot
+        .content
+        .text
+        .lines()
+        .find_map(|line| {
+            line.contains("Pick me")
+                .then(|| line.split_once("[ref=").unwrap().1.trim_end_matches(']'))
+        })
+        .unwrap();
+
+    drive(runtime, clients.app.pick_start(&tab)).unwrap();
+    click_page(&view, window, 70.0, 45.0);
+    let picked = drive(runtime, next_pick_event(&mut events));
+    let Event::Picked {
+        tab: picked_tab,
+        r#ref,
+        bounds,
+        revision,
+    } = picked
+    else {
+        panic!("native click did not pick: {picked:?}");
+    };
+    assert_eq!(
+        (picked_tab, r#ref.as_str(), revision),
+        (tab.0.clone(), reference, snapshot.revision)
+    );
+    assert!(bounds.width > 0.0 && bounds.height > 0.0);
+
+    drive(runtime, async {
+        clients.app.pick_start(&tab).await.unwrap();
+        clients.app.pick_cancel(&tab).await.unwrap();
+        assert_eq!(
+            next_pick_event(&mut events).await,
+            Event::PickCancelled { tab: tab.0.clone() }
+        );
+        clients.app.close_tab(&tab).await.unwrap();
+    });
+    println!("sdk_picker_delivers_native_input passed");
+}
+
+fn click_page(view: &WKWebView, window: &NSWindow, x: f64, y: f64) {
+    let y = if view.isFlipped() {
+        y
+    } else {
+        view.bounds().size.height - y
+    };
+    let point = view.convertPoint_toView(NSPoint::new(x, y), None);
+    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, point, NSEventModifierFlags::empty(), 0.0, window.windowNumber(), None, 0, 1, 1.0,
+        ).unwrap();
+        window.sendEvent(&event);
+    }
+}
+
+fn page_initiated_navigation_reaches_the_sdk(
+    runtime: &tokio::runtime::Runtime,
+    daemon: &Daemon,
+    token: &str,
+    host: &AppKitHost,
+    window: &NSWindow,
+    clients: &mut Clients,
+) {
+    let (tab, mut events, origin, before, server) = drive(runtime, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = runtime.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve_navigation_fixture(stream));
+            }
+        });
+        let tab = clients
+            .app
+            .open_tab(Some(&format!("{origin}/first")))
+            .await
+            .unwrap();
+        let before = clients.agent.tab_info(&tab).await.unwrap().revision;
+        let events = Client::connect(daemon.socket(), token)
+            .await
+            .unwrap()
+            .subscribe()
+            .await
+            .unwrap();
+        (tab, events, origin, before, server)
+    });
+    let parent = window.contentView().unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    host.focus(&tab).unwrap();
+    window.orderFrontRegardless();
+    let view = parent
+        .subviews()
+        .firstObject()
+        .unwrap()
+        .downcast::<WKWebView>()
+        .unwrap();
+
+    evaluate(&view, "history.pushState({}, '', '/pushed')");
+    drive(runtime, async {
+        let pushed = format!("{origin}/pushed");
+        wait_event(&mut events, "pushState URL", |event| {
+            assert!(!matches!(event, Event::NavigationCommitted { tab: id, .. } if id == &tab.0));
+            matches!(event, Event::UrlChanged { tab: id, url } if id == &tab.0 && url == &pushed)
+        })
+        .await;
+        let info = clients.agent.tab_info(&tab).await.unwrap();
+        assert_eq!((info.url, info.revision), (pushed, before));
+        assert!(info.can_go_back && !info.can_go_forward);
+    });
+
+    evaluate(
+        &view,
+        "if (document.elementFromPoint(70, 45)?.tagName !== 'A') throw Error('link missed')",
+    );
+    click_page(&view, window, 70.0, 45.0);
+    drive(runtime, async {
+        let linked = format!("{origin}/linked");
+        wait_for_commit_and_title(&mut events, &tab, &linked, "Linked").await;
+        let info = clients.agent.tab_info(&tab).await.unwrap();
+        assert_eq!((info.url, info.revision), (linked, before + 1));
+        assert!(info.can_go_back);
+    });
+
+    evaluate(&view, "location.href = '/redirected'");
+    drive(runtime, async {
+        let redirected = format!("{origin}/redirected");
+        wait_for_commit_and_title(&mut events, &tab, &redirected, "Redirected").await;
+        let info = clients.agent.tab_info(&tab).await.unwrap();
+        assert_eq!((info.url, info.revision), (redirected, before + 2));
+        assert!(info.can_go_back);
+    });
+
+    evaluate(&view, "document.title = 'Updated'");
+    drive(runtime, async {
+        wait_event(&mut events, "updated title", |event| {
+            assert!(!matches!(event, Event::NavigationCommitted { tab: id, .. } if id == &tab.0));
+            matches!(event, Event::TitleChanged { tab: id, title, .. }
+                if id == &tab.0 && title.text == "Updated")
+        })
+        .await;
+        assert_eq!(
+            clients.agent.tab_info(&tab).await.unwrap().revision,
+            before + 2
+        );
+        clients.app.close_tab(&tab).await.unwrap();
+    });
+    server.abort();
+    println!("page_initiated_navigation_reaches_the_sdk passed");
+}
+
+fn evaluate(view: &WKWebView, script: &str) {
+    let (done, receive) = std::sync::mpsc::channel();
+    let callback = RcBlock::new(move |_: *mut AnyObject, error: *mut NSError| {
+        // SAFETY: WebKit owns the error for the duration of the callback.
+        let error = unsafe { error.as_ref() }.map(|error| error.localizedDescription().to_string());
+        let _ = done.send(error);
+    });
+    // SAFETY: the fixture owns the AppKit thread and the callback only sends Rust values.
+    unsafe {
+        view.evaluateJavaScript_completionHandler(&NSString::from_str(script), Some(&callback))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        if let Ok(error) = receive.try_recv() {
+            assert_eq!(error, None);
+            return;
+        }
+        autoreleasepool(|_| {
+            NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01))
+        });
+    }
+    panic!("page script did not complete");
+}
+
+async fn serve_navigation_fixture(stream: tokio::net::TcpStream) {
+    let mut stream = BufReader::new(stream);
+    let mut request = String::new();
+    if stream.read_line(&mut request).await.unwrap_or_default() == 0 {
+        return;
+    }
+    let page = match request.split_whitespace().nth(1) {
+        Some("/first") => {
+            "<title>First</title><a href='/linked' style='position:absolute;top:20px;left:20px;width:100px;height:50px'>Follow</a>"
+        }
+        Some("/linked") => "<title>Linked</title><p>Linked page</p>",
+        Some("/redirected") => "<title>Redirected</title><p>Redirected page</p>",
+        _ => "",
+    };
+    read_headers(&mut stream).await;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        page.len()
+    );
+    let _ = stream.get_mut().write_all(response.as_bytes()).await;
+}
+
+async fn wait_for_commit_and_title(events: &mut Subscription, tab: &Tab, url: &str, title: &str) {
+    let mut committed = false;
+    wait_event(events, url, |event| {
+        if let Event::NavigationCommitted {
+            tab: id,
+            url: actual,
+        } = event
+            && id == &tab.0
+        {
+            assert_eq!(actual, url);
+            assert!(!committed, "duplicate commit for {url}");
+            committed = true;
+        }
+        matches!(event, Event::TitleChanged { tab: id, url: actual, title: actual_title }
+            if id == &tab.0 && actual == url && actual_title.text == title)
+    })
+    .await;
+    assert!(committed, "title arrived before commit for {url}");
+}
+
+async fn next_pick_event(events: &mut Subscription) -> Event {
+    wait_event(events, "picker result", |event| {
+        matches!(event, Event::Picked { .. } | Event::PickCancelled { .. })
+    })
+    .await
+}
+
+async fn wait_event(
+    events: &mut Subscription,
+    expected: &str,
+    mut matches: impl FnMut(&Event) -> bool,
+) -> Event {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let event = events.next().await.unwrap().expect("subscription closed");
+            if matches(&event) {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("event did not reach the SDK: {expected}"))
 }
 
 async fn slow_navigation_does_not_block_another_tab(
@@ -107,28 +562,7 @@ async fn slow_navigation_does_not_block_another_tab(
 ) {
     let other = clients.app.open_tab(Some(SECOND)).await.unwrap();
     let slow = clients.app.open_tab(Some(FIRST)).await.unwrap();
-    let navigating_tab = slow.clone();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/slow", listener.local_addr().unwrap());
-    let mut navigator = Client::connect(daemon.socket(), token).await.unwrap();
-    let navigation = tokio::spawn(async move { navigator.navigate(&navigating_tab, &url).await });
-    let (stream, _) = tokio::time::timeout(Duration::from_secs(4), listener.accept())
-        .await
-        .expect("tab A did not start its navigation")
-        .unwrap();
-    let mut stream = BufReader::new(stream);
-    eventually(async {
-        let mut headers = String::new();
-        loop {
-            headers.clear();
-            assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
-            if headers == "\r\n" {
-                break;
-            }
-        }
-    })
-    .await;
-
+    let (mut stream, navigation) = hold_navigation(daemon, token, &slow).await;
     let snapshot = tokio::time::timeout(Duration::from_secs(4), clients.agent.snapshot(&other))
         .await
         .expect("tab B's snapshot was blocked by tab A's held navigation")
@@ -150,6 +584,65 @@ async fn slow_navigation_does_not_block_another_tab(
     );
     clients.app.close_tab(&slow).await.unwrap();
     clients.app.close_tab(&other).await.unwrap();
+}
+
+async fn hold_navigation(
+    daemon: &Daemon,
+    token: &str,
+    tab: &Tab,
+) -> (
+    BufReader<tokio::net::TcpStream>,
+    tokio::task::JoinHandle<clast_browser_sdk::Result<()>>,
+) {
+    let navigating_tab = tab.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/slow", listener.local_addr().unwrap());
+    let mut navigator = Client::connect(daemon.socket(), token).await.unwrap();
+    let navigation = tokio::spawn(async move { navigator.navigate(&navigating_tab, &url).await });
+    let stream = tokio::time::timeout(Duration::from_secs(4), accept_held_request(listener))
+        .await
+        .expect("tab A did not send its held HTTP request");
+    (stream, navigation)
+}
+
+async fn accept_held_request(listener: TcpListener) -> BufReader<tokio::net::TcpStream> {
+    // WebKit can open an idle TCP connection before sending the actual
+    // request on another one. Hold the connection that sends the request.
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            incoming = listener.accept() => {
+                let (stream, _) = incoming.unwrap();
+                connections.spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut request = String::new();
+                    stream.read_line(&mut request).await.unwrap();
+                    if request.starts_with("GET /slow ") {
+                        read_headers(&mut stream).await;
+                        Some(stream)
+                    } else {
+                        None
+                    }
+                });
+            }
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Some(stream) = result.unwrap() {
+                    return stream;
+                }
+            }
+        }
+    }
+}
+
+async fn read_headers(stream: &mut BufReader<tokio::net::TcpStream>) {
+    let mut line = String::new();
+    loop {
+        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        line.clear();
+    }
 }
 
 async fn embedded_tab_navigates_through_the_sdk(clients: &mut Clients) -> u64 {
@@ -313,13 +806,13 @@ fn resize_focus_inspect_and_detach(
     println!("resize_focus_inspect_and_detach passed");
 }
 
-fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
+fn test_window(mtm: MainThreadMarker, style: NSWindowStyleMask) -> Retained<NSWindow> {
     // SAFETY: this is the AppKit thread and Retained owns the window.
     unsafe {
         let window = NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
             NSRect::new(NSPoint::ZERO, NSSize::new(640.0, 480.0)),
-            NSWindowStyleMask::Titled,
+            style,
             NSBackingStoreType::Buffered,
             false,
         );

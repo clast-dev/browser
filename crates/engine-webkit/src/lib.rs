@@ -4,6 +4,7 @@
 #![cfg(target_os = "macos")]
 
 mod lifecycle;
+mod metadata;
 mod navigation;
 mod page;
 mod picker;
@@ -15,6 +16,10 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_web_kit::WKWebView;
 use tokio::sync::broadcast;
+
+use navigation::Navigation;
+
+pub use metadata::TabMetadata;
 
 /// An async handle to native WebKit contexts on the process's main thread.
 ///
@@ -48,6 +53,7 @@ impl Engine for WebKitEngine {
         &[
             Capability::Open,
             Capability::Navigate,
+            Capability::History,
             Capability::Snapshot,
             Capability::Input,
             Capability::Screenshot,
@@ -64,9 +70,30 @@ impl Engine for WebKitEngine {
 pub struct WebKitContext {
     id: u64,
     events: broadcast::Sender<TabEvent>,
+    metadata: broadcast::Sender<(TabId, TabMetadata)>,
 }
 
 impl WebKitContext {
+    /// The current committed page metadata, including its update sequence.
+    pub async fn tab_metadata(&self, tab: &TabId) -> Result<TabMetadata> {
+        lifecycle::with_tab(self.id, tab, "read tab info", |view, delegate, reply| {
+            let _ = reply.send(Ok(delegate.metadata(view)));
+        })
+        .await
+    }
+
+    /// Observe committed navigation, same-document changes and titles on
+    /// native tabs, including changes initiated outside this context's calls.
+    pub fn tab_updates(&self) -> broadcast::Receiver<(TabId, TabMetadata)> {
+        self.metadata.subscribe()
+    }
+
+    /// Disposes of a native view whose hosted tab still exists. Any active
+    /// pick emits its cancellation before the native view goes away.
+    pub async fn close_tab_for_sleep(&self, tab: &TabId) -> Result<()> {
+        lifecycle::close_tab(self.id, tab, true).await
+    }
+
     /// Gets an open tab's view on the AppKit thread so the host can size it,
     /// attach it to its own view hierarchy, or detach it again.
     ///
@@ -89,10 +116,7 @@ impl Context for WebKitContext {
     }
 
     async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
-        lifecycle::with_tab(self.id, tab, "read tab info", |view, delegate, reply| {
-            let _ = reply.send(Ok(lifecycle::tab_info(view, delegate)));
-        })
-        .await
+        self.tab_metadata(tab).await.map(|state| state.info)
     }
 
     async fn list_tabs(&self) -> Result<Vec<(TabId, TabInfo)>> {
@@ -100,16 +124,36 @@ impl Context for WebKitContext {
     }
 
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
-        lifecycle::close_tab(self.id, tab).await
+        lifecycle::close_tab(self.id, tab, false).await
     }
 
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
-        lifecycle::navigate(self.id, tab, url).await
+        lifecycle::navigate(self.id, tab, Navigation::Url(url.into()), false).await
+    }
+
+    async fn back(&self, tab: &TabId) -> Result<()> {
+        lifecycle::navigate(self.id, tab, Navigation::Back, false).await
+    }
+
+    async fn forward(&self, tab: &TabId) -> Result<()> {
+        lifecycle::navigate(self.id, tab, Navigation::Forward, false).await
+    }
+
+    async fn reload(&self, tab: &TabId) -> Result<()> {
+        lifecycle::navigate(self.id, tab, Navigation::Reload, false).await
+    }
+
+    async fn stop(&self, tab: &TabId) -> Result<()> {
+        lifecycle::with_tab(self.id, tab, "stop", |view, delegate, reply| {
+            delegate.stop(view);
+            let _ = reply.send(Ok(()));
+        })
+        .await
     }
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
         lifecycle::with_tab(self.id, tab, "snapshot", |view, delegate, reply| {
-            let url = lifecycle::tab_info(view, delegate).url;
+            let url = delegate.metadata(view).info.url;
             page::snapshot(view, delegate.clone(), url, reply);
         })
         .await

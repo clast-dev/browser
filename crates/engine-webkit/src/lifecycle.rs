@@ -14,7 +14,12 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 use tokio::sync::{broadcast, oneshot};
 
-use crate::{WebKitContext, navigation::NavigationDelegate, picker::Picker};
+use crate::{
+    WebKitContext,
+    metadata::{Metadata, TabMetadata},
+    navigation::{Navigation, NavigationDelegate},
+    picker::Picker,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -28,6 +33,7 @@ struct NativeContext {
     next_tab: Cell<u64>,
     tabs: RefCell<Vec<Rc<Tab>>>,
     events: broadcast::Sender<TabEvent>,
+    metadata: broadcast::Sender<(TabId, TabMetadata)>,
 }
 
 struct Tab {
@@ -46,10 +52,12 @@ impl Tab {
             let config = WKWebViewConfiguration::new(mtm);
             config.setWebsiteDataStore(&context.store);
             let picker = Picker::install(&config, id.clone(), context.events.downgrade());
-            let delegate = NavigationDelegate::new(mtm, picker);
+            let metadata = Metadata::new(id.clone(), context.metadata.downgrade());
+            let delegate = NavigationDelegate::new(mtm, picker, metadata);
             let view =
                 WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config);
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            delegate.observe(&view);
             (view, delegate)
         };
         Self {
@@ -63,6 +71,7 @@ impl Tab {
 
 impl Drop for Tab {
     fn drop(&mut self) {
+        self.delegate.unobserve(&self.view);
         self.delegate.picker().close(&self.view);
         self.delegate.close(&self.id.0);
         // SAFETY: only the main-thread registry and its callbacks own tabs.
@@ -178,15 +187,21 @@ pub(super) async fn create_context() -> Result<WebKitContext> {
         // SAFETY: WebKit's store constructor requires main-thread access.
         let store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
         let (events, _) = broadcast::channel(EVENT_BUFFER);
+        let (metadata, _) = broadcast::channel(EVENT_BUFFER);
         let context = NativeContext {
             store,
             next_tab: Cell::new(0),
             tabs: RefCell::default(),
             events: events.clone(),
+            metadata: metadata.clone(),
         };
         CONTEXTS.with(|contexts| contexts.borrow_mut().insert(id, Rc::new(context)));
         // A dropped reply owns this handle and so also cleans up the native context.
-        let _ = reply.send(Ok(WebKitContext { id, events }));
+        let _ = reply.send(Ok(WebKitContext {
+            id,
+            events,
+            metadata,
+        }));
     })
     .await
 }
@@ -241,7 +256,13 @@ pub(super) async fn open_tab(id: u64, url: &str) -> Result<TabId> {
         }));
     })
     .await?;
-    navigate_tab(id, opening.id.as_ref().unwrap(), url, true).await?;
+    navigate(
+        id,
+        opening.id.as_ref().unwrap(),
+        Navigation::Url(url.into()),
+        true,
+    )
+    .await?;
     opening.published.store(true, Ordering::Relaxed);
     Ok(opening.id.take().unwrap())
 }
@@ -252,37 +273,22 @@ pub(super) async fn list_tabs(id: u64) -> Result<Vec<(TabId, TabInfo)>> {
         let listed = tabs
             .iter()
             .filter(|tab| tab.published.load(Ordering::Relaxed))
-            .map(|tab| (tab.id.clone(), tab_info(&tab.view, &tab.delegate)))
+            .map(|tab| (tab.id.clone(), tab.delegate.metadata(&tab.view).info))
             .collect();
         let _ = reply.send(Ok(listed));
     })
     .await
 }
 
-pub(super) fn tab_info(view: &WKWebView, delegate: &NavigationDelegate) -> TabInfo {
-    // SAFETY: callers access this main-thread-only view on its owning thread.
-    unsafe {
-        TabInfo {
-            url: view
-                .URL()
-                .and_then(|url| url.absoluteString())
-                .map_or_else(|| "about:blank".into(), |url| url.to_string()),
-            title: view
-                .title()
-                .map_or_else(String::new, |title| title.to_string()),
-            revision: delegate.revision(),
-            can_go_back: view.canGoBack(),
-            can_go_forward: view.canGoForward(),
-        }
-    }
-}
-
-pub(super) async fn close_tab(id: u64, tab: &TabId) -> Result<()> {
+pub(super) async fn close_tab(id: u64, tab: &TabId, cancel_pick: bool) -> Result<()> {
     let tab = tab.clone();
     with_context(id, "close tab", move |_, context, reply| {
-        let result = context
-            .tab(&tab, false)
-            .and_then(|_| context.remove_tab(&tab));
+        let result = context.tab(&tab, false).and_then(|native| {
+            if cancel_pick {
+                native.delegate.picker().invalidate(&native.view);
+            }
+            context.remove_tab(&tab)
+        });
         let _ = reply.send(result);
     })
     .await
@@ -308,30 +314,56 @@ impl Drop for CancelNavigation {
     }
 }
 
-pub(super) async fn navigate(id: u64, tab: &TabId, url: &str) -> Result<()> {
-    navigate_tab(id, tab, url, false).await
-}
-
-async fn navigate_tab(id: u64, tab: &TabId, url: &str, include_opening: bool) -> Result<()> {
+pub(super) async fn navigate(
+    id: u64,
+    tab: &TabId,
+    operation: Navigation,
+    include_opening: bool,
+) -> Result<()> {
     let ticket = Arc::new(());
     let mut cancel = CancelNavigation {
         context: id,
         tab: tab.clone(),
         ticket: Some(ticket.clone()),
     };
+    let name = operation.operation();
+    let traverses_history = operation.traverses_history();
+    let probe_ticket = ticket.clone();
+    let probe_tab = tab.clone();
     let tab = tab.clone();
-    let url = url.to_owned();
-    let result = with_context(id, "navigate", move |_, context, reply| {
+    let done = with_context(id, name, move |_, context, reply| {
         match context.tab(&tab, include_opening) {
-            Ok(tab) => tab.delegate.start(&tab.view, &url, ticket, reply),
+            Ok(tab) => tab.delegate.start(&tab.view, operation, ticket, reply),
             Err(error) => {
                 let _ = reply.send(Err(error));
             }
         }
-    })
-    .await;
+    });
+    let result = if traverses_history {
+        tokio::select! {
+            result = done => result,
+            error = probe_history(id, probe_tab, probe_ticket) => Err(error),
+        }
+    } else {
+        done.await
+    };
     if !matches!(result, Err(EngineError::Timeout(_))) {
         cancel.ticket = None;
     }
     result
+}
+
+async fn probe_history(id: u64, tab: TabId, ticket: Arc<()>) -> EngineError {
+    loop {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let ticket = ticket.clone();
+        if let Err(error) = with_tab(id, &tab, "read history", move |view, delegate, reply| {
+            delegate.check_history(view, &ticket);
+            let _ = reply.send(Ok(()));
+        })
+        .await
+        {
+            return error;
+        }
+    }
 }

@@ -54,7 +54,15 @@ impl AppKitHost {
                 socket,
                 &token,
                 "webkit",
-                &["open", "navigate", "snapshot", "input", "screenshot"],
+                &[
+                    "open",
+                    "navigate",
+                    "history",
+                    "snapshot",
+                    "input",
+                    "screenshot",
+                    "pick",
+                ],
             )
             .await?;
             let (events, receiver) = broadcast::channel(64);

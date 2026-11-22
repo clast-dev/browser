@@ -6,21 +6,56 @@ use clast_browser_engine::{EngineError, Result};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
-use objc2_foundation::{NSError, NSString, NSURL, NSURLRequest};
-use objc2_web_kit::{WKNavigation, WKNavigationDelegate, WKWebView};
+use objc2_foundation::{
+    NSError, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSString, NSURL,
+    NSURLRequest,
+};
+use objc2_web_kit::{WKBackForwardListItem, WKNavigation, WKNavigationDelegate, WKWebView};
 use tokio::sync::oneshot;
 
+use crate::metadata::{Metadata, TabMetadata};
 use crate::picker::Picker;
+
+const OBSERVED: &[&str] = &["URL", "title", "loading", "canGoBack", "canGoForward"];
 
 pub(super) struct Pending {
     ticket: Arc<()>,
     navigation: Retained<WKNavigation>,
     reply: oneshot::Sender<Result<()>>,
+    history: Option<HistoryStep>,
+}
+
+struct HistoryStep {
+    before: Retained<WKBackForwardListItem>,
+    revision: u64,
+}
+
+pub(super) enum Navigation {
+    Url(String),
+    Back,
+    Forward,
+    Reload,
+}
+
+impl Navigation {
+    pub(super) fn traverses_history(&self) -> bool {
+        matches!(self, Self::Back | Self::Forward)
+    }
+
+    pub(super) fn operation(&self) -> &'static str {
+        match self {
+            Self::Url(_) => "navigate",
+            Self::Back => "back",
+            Self::Forward => "forward",
+            Self::Reload => "reload",
+        }
+    }
 }
 
 pub(super) struct DelegateState {
     pending: RefCell<Option<Pending>>,
     picker: Retained<Picker>,
+    metadata: Metadata,
     /// Committed main-frame documents so far: the tab's revision.
     revision: Cell<u64>,
 }
@@ -46,6 +81,7 @@ define_class!(
         fn did_commit(&self, view: &WKWebView, _: Option<&WKNavigation>) {
             let revision = &self.ivars().revision;
             revision.set(revision.get() + 1);
+            self.ivars().metadata.refresh(view, revision.get(), true);
             self.picker().invalidate(view);
         }
 
@@ -74,6 +110,21 @@ define_class!(
             }
         }
     }
+
+    impl NavigationDelegate {
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn metadata_changed(
+            &self,
+            _: &NSString,
+            object: &AnyObject,
+            _: Option<&AnyObject>,
+            _: *mut std::ffi::c_void,
+        ) {
+            if let Some(view) = object.downcast_ref::<WKWebView>() {
+                self.ivars().metadata.refresh(view, self.revision(), false);
+            }
+        }
+    }
 );
 
 impl NavigationDelegate {
@@ -85,29 +136,86 @@ impl NavigationDelegate {
         &self.ivars().picker
     }
 
-    pub(super) fn new(mtm: MainThreadMarker, picker: Retained<Picker>) -> Retained<Self> {
+    pub(super) fn new(
+        mtm: MainThreadMarker,
+        picker: Retained<Picker>,
+        metadata: Metadata,
+    ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(DelegateState {
             pending: RefCell::default(),
             picker,
+            metadata,
             revision: Cell::new(0),
         });
         // SAFETY: the superclass initializer is called once on an allocated NSObject.
         unsafe { msg_send![super(this), init] }
     }
 
+    pub(super) fn observe(&self, view: &WKWebView) {
+        for key in OBSERVED {
+            // SAFETY: the tab owns both objects on AppKit and calls
+            // unobserve with the same view before releasing either one.
+            unsafe {
+                view.addObserver_forKeyPath_options_context(
+                    self,
+                    &NSString::from_str(key),
+                    NSKeyValueObservingOptions::empty(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
+
+    pub(super) fn unobserve(&self, view: &WKWebView) {
+        for key in OBSERVED {
+            // SAFETY: the tab registered each key with this observer once.
+            unsafe { view.removeObserver_forKeyPath(self, &NSString::from_str(key)) };
+        }
+    }
+
+    pub(super) fn metadata(&self, view: &WKWebView) -> TabMetadata {
+        self.ivars().metadata.refresh(view, self.revision(), false);
+        self.ivars().metadata.current()
+    }
+
     pub(super) fn start(
         &self,
         view: &WKWebView,
-        url: &str,
+        operation: Navigation,
         ticket: Arc<()>,
         reply: oneshot::Sender<Result<()>>,
     ) {
-        match self.load(view, url) {
+        if self
+            .ivars()
+            .pending
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| !p.reply.is_closed())
+        {
+            let _ = reply.send(Err(EngineError::Busy("tab is navigating".into())));
+            return;
+        }
+        let abandoned = self.ivars().pending.borrow_mut().take();
+        if abandoned.is_some() {
+            // SAFETY: this runs on AppKit with the delegate borrow released.
+            unsafe { view.stopLoading() };
+        }
+        let history = if operation.traverses_history() {
+            // SAFETY: the view and its history are read on AppKit.
+            unsafe { view.backForwardList().currentItem() }.map(|before| HistoryStep {
+                before,
+                revision: self.revision(),
+            })
+        } else {
+            None
+        };
+        match self.load(view, operation, abandoned.is_some()) {
             Ok((navigation, same_document)) => {
                 self.ivars().pending.replace(Some(Pending {
                     ticket,
                     navigation: navigation.clone(),
                     reply,
+                    history,
                 }));
                 // WebKit sends no delegate callback for a fragment-only
                 // load; its scroll is done once a script round trip returns.
@@ -121,8 +229,37 @@ impl NavigationDelegate {
         }
     }
 
-    fn load(&self, view: &WKWebView, url: &str) -> Result<(Retained<WKNavigation>, bool)> {
-        let request_url = NSURL::URLWithString(&NSString::from_str(url))
+    fn load(
+        &self,
+        view: &WKWebView,
+        operation: Navigation,
+        abandoned: bool,
+    ) -> Result<(Retained<WKNavigation>, bool)> {
+        let url = match operation {
+            Navigation::Url(url) => url,
+            operation => {
+                // SAFETY: the view is main-thread-only and the delegate is unborrowed.
+                let navigation = unsafe {
+                    match operation {
+                        Navigation::Back => view.goBack(),
+                        Navigation::Forward => view.goForward(),
+                        Navigation::Reload => view.reload(),
+                        Navigation::Url(_) => unreachable!(),
+                    }
+                };
+                return navigation
+                    .map(|navigation| (navigation, false))
+                    .ok_or_else(|| {
+                        let reason = if operation.traverses_history() {
+                            "no history entry"
+                        } else {
+                            "WebKit did not start the load"
+                        };
+                        EngineError::NavigationFailed(reason.into())
+                    });
+            }
+        };
+        let request_url = NSURL::URLWithString(&NSString::from_str(&url))
             .filter(|url| url.scheme().is_some())
             .ok_or_else(|| EngineError::NavigationFailed("expected an absolute URL".into()))?;
         let request = NSURLRequest::requestWithURL(&request_url);
@@ -133,34 +270,46 @@ impl NavigationDelegate {
             .map(|url| url.to_string());
         // While an abandoned load is pending, `URL` is its provisional URL,
         // not the committed document that `stopLoading` returns to.
-        let abandoning = self.ivars().pending.borrow().is_some();
         let same_document = match (&target, &current) {
-            (Some(target), Some(current)) if !abandoning => {
+            (Some(target), Some(current)) if !abandoned => {
                 target.contains('#') && document_key(target) == document_key(current)
             }
             _ => false,
         };
 
-        if self
-            .ivars()
-            .pending
-            .borrow()
-            .as_ref()
-            .is_some_and(|p| !p.reply.is_closed())
-        {
-            return Err(EngineError::Busy("tab is navigating".into()));
+        // SAFETY: the delegate and view are main-thread-only.
+        unsafe { view.loadRequest(&request) }
+            .map(|navigation| (navigation, same_document))
+            .ok_or_else(|| EngineError::NavigationFailed("WebKit did not start the load".into()))
+    }
+
+    pub(super) fn check_history(&self, view: &WKWebView, ticket: &Arc<()>) {
+        let mut pending = self.ivars().pending.borrow_mut();
+        let Some(load) = pending
+            .as_mut()
+            .filter(|load| Arc::ptr_eq(&load.ticket, ticket))
+        else {
+            return;
+        };
+        let Some(history) = &load.history else { return };
+        // The public delegate has no callback for a same-document traversal.
+        // A changed item with loading settled and no main-frame commit also
+        // covers distinct history entries with the same top-level URL.
+        // SAFETY: both the view and delegate are confined to AppKit.
+        let traversed = unsafe {
+            !view.isLoading()
+                && self.revision() == history.revision
+                && view
+                    .backForwardList()
+                    .currentItem()
+                    .is_some_and(|item| !std::ptr::eq(&*item, &*history.before))
+        };
+        if traversed {
+            load.history = None;
+            let navigation = load.navigation.clone();
+            drop(pending);
+            self.finish_after_title(view, Some(&navigation));
         }
-        let cancelled = self.ivars().pending.borrow_mut().take();
-        // SAFETY: the delegate and view are main-thread-only. Release the
-        // ivar borrow before calling WebKit, which can call the delegate.
-        unsafe {
-            if cancelled.is_some() {
-                view.stopLoading();
-            }
-            view.loadRequest(&request)
-        }
-        .map(|navigation| (navigation, same_document))
-        .ok_or_else(|| EngineError::NavigationFailed("WebKit did not start the load".into()))
     }
 
     pub(super) fn cancel(&self, view: &WKWebView, ticket: &Arc<()>) {
@@ -173,6 +322,17 @@ impl NavigationDelegate {
             drop(pending);
             // SAFETY: the view is on the main thread and the delegate borrow is released.
             unsafe { view.stopLoading() };
+        }
+    }
+
+    pub(super) fn stop(&self, view: &WKWebView) {
+        let pending = self.ivars().pending.borrow_mut().take();
+        // SAFETY: this runs on AppKit with the delegate borrow released.
+        unsafe { view.stopLoading() };
+        if let Some(pending) = pending {
+            let _ = pending
+                .reply
+                .send(Err(EngineError::NavigationFailed("load stopped".into())));
         }
     }
 

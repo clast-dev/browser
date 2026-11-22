@@ -49,6 +49,11 @@ pub(super) fn run() {
             .enable_all()
             .build()
             .expect("start fixture test runtime");
+        run_on_worker(&runtime, &run_loop, async move {
+            back_forward_and_reload_move_through_the_tabs_history(&engine).await;
+            fragment_history_preserves_the_document(&engine).await;
+            stop_interrupts_a_held_load(&engine).await;
+        });
         run_on_worker(
             &runtime,
             &run_loop,
@@ -59,12 +64,127 @@ pub(super) fn run() {
         run_on_worker(
             &runtime,
             &run_loop,
-            exercise(engine, [counter, other, form, covered, tall]),
+            exercise(
+                WebKitEngine::new(mtm),
+                [counter, other, form, covered, tall],
+            ),
         );
     });
     finished.send(()).expect("fixture watchdog");
     watchdog.join().expect("join fixture watchdog");
     println!("native WebKit fixtures passed");
+}
+
+async fn back_forward_and_reload_move_through_the_tabs_history(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let counter = fixture_url("counter.html");
+    let other = fixture_url("other.html");
+    let tab = context.open_tab(Some(&counter)).await.unwrap();
+    let first = context.tab_info(&tab).await.unwrap();
+    assert!(!first.can_go_back && !first.can_go_forward, "{first:?}");
+    assert!(matches!(
+        context.back(&tab).await,
+        Err(EngineError::NavigationFailed(message)) if message == "no history entry"
+    ));
+
+    context.navigate(&tab, &other).await.unwrap();
+    let second = context.tab_info(&tab).await.unwrap();
+    assert!(second.can_go_back && !second.can_go_forward, "{second:?}");
+    context.back(&tab).await.unwrap();
+    let back = context.tab_info(&tab).await.unwrap();
+    assert_eq!(
+        (back.url.as_str(), back.title.as_str()),
+        (counter.as_str(), "Counter")
+    );
+    assert!(back.can_go_forward && !back.can_go_back, "{back:?}");
+    assert_eq!(back.revision, second.revision + 1);
+    context.forward(&tab).await.unwrap();
+    let forward = context.tab_info(&tab).await.unwrap();
+    assert_eq!(forward.url, other);
+    assert_eq!(forward.revision, back.revision + 1);
+    assert!(matches!(
+        context.forward(&tab).await,
+        Err(EngineError::NavigationFailed(message)) if message == "no history entry"
+    ));
+    assert_eq!(
+        context.tab_info(&tab).await.unwrap().revision,
+        forward.revision
+    );
+
+    context.back(&tab).await.unwrap();
+    let before = context.snapshot(&tab).await.unwrap();
+    let button = before
+        .text
+        .lines()
+        .find(|line| line.contains("Add one"))
+        .unwrap();
+    context.click(&tab, ref_of(button)).await.unwrap();
+    assert!(
+        context
+            .snapshot(&tab)
+            .await
+            .unwrap()
+            .text
+            .contains("Count: 1")
+    );
+    context.reload(&tab).await.unwrap();
+    let reloaded = context.snapshot(&tab).await.unwrap();
+    assert_eq!(reloaded.revision, before.revision + 1);
+    assert_eq!(reloaded.url, counter);
+    assert!(reloaded.text.contains("Count: 0"));
+    assert!(engine.capabilities().contains(&Capability::History));
+    println!("back_forward_and_reload_move_through_the_tabs_history passed");
+}
+
+async fn fragment_history_preserves_the_document(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let url = fixture_url("tall.html");
+    let fragment = format!("{url}#later");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let revision = context.tab_info(&tab).await.unwrap().revision;
+    context.navigate(&tab, &fragment).await.unwrap();
+    for (forward, expected) in [(false, url), (true, fragment)] {
+        let step = async {
+            if forward {
+                context.forward(&tab).await
+            } else {
+                context.back(&tab).await
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(4), step)
+            .await
+            .expect("fragment history waited for a new document")
+            .unwrap();
+        let info = context.tab_info(&tab).await.unwrap();
+        assert_eq!((info.url, info.revision), (expected, revision));
+        assert_eq!((info.can_go_back, info.can_go_forward), (forward, !forward));
+    }
+    println!("fragment_history_preserves_the_document passed");
+}
+
+async fn stop_interrupts_a_held_load(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let initial = fixture_url("counter.html");
+    let tab = context.open_tab(Some(&initial)).await.unwrap();
+    let before = context.tab_info(&tab).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let held = format!("http://{}/held", listener.local_addr().unwrap());
+    let (navigation, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(context.navigate(&tab, &held), async {
+            let (_stream, _) = listener.accept().await.unwrap();
+            context.stop(&tab).await.unwrap();
+        })
+    })
+    .await
+    .expect("stop waited for the held load");
+    assert!(matches!(
+        navigation,
+        Err(EngineError::NavigationFailed(message)) if message == "load stopped"
+    ));
+    let after = context.tab_info(&tab).await.unwrap();
+    assert_eq!((after.url, after.revision), (initial, before.revision));
+    context.reload(&tab).await.unwrap();
+    println!("stop_interrupts_a_held_load passed");
 }
 
 async fn picker_cancels_once(engine: WebKitEngine) {
@@ -306,11 +426,12 @@ fn fixture_url(name: &str) -> String {
 
 async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
     let [counter_url, other_url, form_url, covered_url, tall_url] = urls;
-    use Capability::{Input, Navigate, Open, Screenshot, Snapshot};
+    use Capability::{History, Input, Navigate, Open, Screenshot, Snapshot};
 
     let expected = [
         Open,
         Navigate,
+        History,
         Snapshot,
         Input,
         Screenshot,

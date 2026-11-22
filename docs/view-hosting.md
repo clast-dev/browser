@@ -330,11 +330,37 @@ service tab IDs to the in-process WebKit views.
   It can attach a new host with the same token and take its new receiver.
 
 The host processes each tab's forwarded calls and local sleep requests in
-order. Other tabs can answer while a navigation is in flight. The host
-refreshes page metadata after forwarded calls. If that refresh fails after
-navigation or input succeeds, the host still reports the operation's success
-and keeps the last known metadata. Spontaneous page changes surface on a
-later forwarded page call that refreshes metadata.
+order. Stop can interrupt an active navigate, back, forward or reload on
+the same tab. The load returns `navigation_failed` with `load stopped`.
+The tab's queue resumes once both calls settle. Other tabs can answer while
+a navigation is in flight.
+
+Stop only interrupts a load that has reached the native view. If a load is
+queued behind other work on the same tab, Stop can queue behind it. Stop can
+also reach WebKit before a load whose host call is still checking the tab's
+revision, and then it has no pending load to interrupt.
+
+WebKit publishes a main-frame commit as it happens. The host also forwards
+title and same-document changes from the native view, including changes
+initiated by the person or the page. Same-document updates keep the revision
+and can carry `can_go_back` and `can_go_forward` on the hosted `url_changed`
+event. When an older host omits those fields, the service keeps its previous
+history flags. An older service ignores the optional flags and can keep stale
+Back and Forward availability after a same-document traversal.
+
+While WebKit still reports that the view is loading, metadata refresh skips
+same-document changes. A load that never finishes can leave `pushState`,
+title and history changes unpublished. Same-document Back in that state
+can wait for the navigation timeout.
+
+The host advertises history and pick. Start and cancel the picker through the
+SDK. The host forwards the result or cancellation with the service tab ID
+and translates a pick's revision from its native view.
+Sleeping a view cancels its pick before marking the tab asleep. Closing the
+tab discards its pending pick. If the host disconnects, the service reports
+`pick_cancelled` for each outstanding pick before any replacement host
+opens the tabs. An overflow in the native picker stream disconnects the
+host so the service can settle those picks and the app can reattach.
 
 ### Sample and native acceptance
 
@@ -359,8 +385,9 @@ cargo run --locked -p clast-browser-view --example embedded -- \
 ```
 
 The acceptance harness uses SDK clients and a real daemon. It checks
-navigation across tabs, AppKit resize and focus, inspector opt-in, view sleep
-and wake, and host disconnect and reattach. With inspection enabled, it
+navigation across tabs, history and Stop, page-initiated navigation, native
+picker input, AppKit resize and focus, inspector opt-in, view sleep and wake,
+and host disconnect and reattach. With inspection enabled, it
 checks for listening TCP sockets in the fixture and daemon process trees.
 The check covers processes reachable via parent PID. WebKit XPC helpers
 parented by launchd fall outside those trees.
