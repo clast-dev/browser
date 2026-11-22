@@ -658,18 +658,40 @@ mod tests {
         ));
     }
 
-    /// A document leaving (into the back-forward cache, say, where its DOM
-    /// and listeners outlive the CDP world) ends the overlay while the
-    /// world still runs. Headless Chromium does not keep a page in the cache
-    /// deterministically, so this fires the event the cache entry sends.
+    #[tokio::test]
+    async fn synthetic_pagehide_leaves_the_pick_active() {
+        let (_chromium, context, tab) = setup().await;
+        let mut events = context.events().unwrap();
+        context.pick_start(&tab).await.unwrap();
+        let html = "document.documentElement.outerHTML";
+        let during = eval(&context, &tab, html).await;
+        eval(&context, &tab, "dispatchEvent(new Event('pagehide'))").await;
+        assert_eq!(
+            eval(&context, &tab, html).await,
+            during,
+            "synthetic pagehide removed the overlay"
+        );
+        assert!(matches!(
+            context.pick_start(&tab).await,
+            Err(EngineError::Busy(_))
+        ));
+        context.pick_cancel(&tab).await.unwrap();
+        assert_eq!(next(&mut events).await, TabEventKind::PickCancelled);
+    }
+
+    /// A trusted navigation ends the pick and leaves the history entry usable.
     #[tokio::test]
     async fn pagehide_removes_the_overlay_and_ends_the_pick() {
         let (_chromium, context, tab) = setup().await;
         let mut events = context.events().unwrap();
         let before = eval(&context, &tab, "document.documentElement.outerHTML").await;
         context.pick_start(&tab).await.unwrap();
-        eval(&context, &tab, "dispatchEvent(new Event('pagehide'))").await;
+        context
+            .navigate(&tab, "data:text/html,<title>other</title>")
+            .await
+            .unwrap();
         assert_eq!(next(&mut events).await, TabEventKind::PickCancelled);
+        context.back(&tab).await.unwrap();
         let after = eval(&context, &tab, "document.documentElement.outerHTML").await;
         assert_eq!(after, before);
         // No listener is left to take a click.

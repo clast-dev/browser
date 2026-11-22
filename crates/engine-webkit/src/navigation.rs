@@ -10,15 +10,17 @@ use objc2_foundation::{NSError, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{WKNavigation, WKNavigationDelegate, WKWebView};
 use tokio::sync::oneshot;
 
+use crate::picker::Picker;
+
 pub(super) struct Pending {
     ticket: Arc<()>,
     navigation: Retained<WKNavigation>,
     reply: oneshot::Sender<Result<()>>,
 }
 
-#[derive(Default)]
 pub(super) struct DelegateState {
     pending: RefCell<Option<Pending>>,
+    picker: Retained<Picker>,
     /// Committed main-frame documents so far: the tab's revision.
     revision: Cell<u64>,
 }
@@ -41,9 +43,10 @@ define_class!(
 
         // A new main-frame document; same-document changes do not commit.
         #[unsafe(method(webView:didCommitNavigation:))]
-        fn did_commit(&self, _: &WKWebView, _: Option<&WKNavigation>) {
+        fn did_commit(&self, view: &WKWebView, _: Option<&WKNavigation>) {
             let revision = &self.ivars().revision;
             revision.set(revision.get() + 1);
+            self.picker().invalidate(view);
         }
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
@@ -62,7 +65,8 @@ define_class!(
         }
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
-        fn did_terminate(&self, _: &WKWebView) {
+        fn did_terminate(&self, view: &WKWebView) {
+            self.picker().invalidate(view);
             if let Some(pending) = self.ivars().pending.borrow_mut().take() {
                 let _ = pending.reply.send(Err(EngineError::NavigationFailed(
                     "WebKit content process terminated".into(),
@@ -77,8 +81,16 @@ impl NavigationDelegate {
         self.ivars().revision.get()
     }
 
-    pub(super) fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(DelegateState::default());
+    pub(super) fn picker(&self) -> &Picker {
+        &self.ivars().picker
+    }
+
+    pub(super) fn new(mtm: MainThreadMarker, picker: Retained<Picker>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(DelegateState {
+            pending: RefCell::default(),
+            picker,
+            revision: Cell::new(0),
+        });
         // SAFETY: the superclass initializer is called once on an allocated NSObject.
         unsafe { msg_send![super(this), init] }
     }

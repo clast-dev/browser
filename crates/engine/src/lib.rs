@@ -525,8 +525,9 @@ pub trait Context: Send + Sync + 'static {
     /// picks the element under the pointer (the page never sees that click)
     /// and Escape cancels. The result arrives as one
     /// [`TabEventKind::Picked`] or [`TabEventKind::PickCancelled`]; the
-    /// overlay leaves nothing behind in the page either way. Fails with
-    /// [`EngineError::Busy`] while a pick runs on the tab.
+    /// overlay leaves nothing behind either way. Closing the tab ends a
+    /// pending pick without a result event. Fails with [`EngineError::Busy`]
+    /// while a pick runs on the tab.
     fn pick_start(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
         let _ = tab;
         async { Err(EngineError::Unsupported(Capability::Pick)) }

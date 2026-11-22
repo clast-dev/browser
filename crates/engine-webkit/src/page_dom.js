@@ -37,6 +37,30 @@
 	// is where the element ends up, not a frame of the animation.
 	const instantScroll = { block: 'nearest', inline: 'nearest', behavior: 'instant' };
 
+	function pruneRefs() {
+		for (const [ref, node] of state.nodes) {
+			if (!node.isConnected) {
+				state.nodes.delete(ref);
+				state.ids.delete(node);
+			}
+		}
+	}
+
+	function register(node, candidate) {
+		const existing = state.ids.get(node);
+		if (existing) return existing;
+		if (!candidate || state.nodes.size >= maxRefs) return null;
+		state.ids.set(node, candidate);
+		state.nodes.set(candidate, node);
+		return candidate;
+	}
+
+	if (operation === 'pick') {
+		const [candidate, node] = argument;
+		pruneRefs();
+		return node?.isConnected ? register(node, candidate) : null;
+	}
+
 	if (operation === 'element') {
 		const node = state.nodes.get(argument);
 		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
@@ -340,12 +364,9 @@
 				node.checked === true || /^(true|mixed)$/.test(node.getAttribute('aria-checked') ?? '');
 			let suffix = (checked ? ' [checked]' : '') + (disabled ? ' [disabled]' : '');
 			if (interactive.has(role) && !disabled) {
-				let ref = state.ids.get(node);
-				if (!ref && issued < maxNewRefs && state.nodes.size < maxRefs) {
-					ref = argument + issued++;
-					state.ids.set(node, ref);
-					state.nodes.set(ref, node);
-				}
+				const candidate = issued < maxNewRefs ? argument + issued : null;
+				const ref = register(node, candidate);
+				if (ref === candidate && ref !== null) issued++;
 				if (ref) suffix += ` [ref=e${ref}]`;
 				else truncated = true;
 			}
@@ -368,12 +389,7 @@
 		}
 	}
 
-	for (const [ref, node] of state.nodes) {
-		if (!node.isConnected) {
-			state.nodes.delete(ref);
-			state.ids.delete(node);
-		}
-	}
+	pruneRefs();
 	line(0, 'document', normalize(document.title));
 	if (document.body) walk(document.body, 1, '', 0, true);
 	if (truncated) lines.push('  - note "Snapshot truncated"\n');

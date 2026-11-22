@@ -296,10 +296,12 @@ removed with all its listeners when the pick ends: nothing stays in the page's
 DOM or console. Only real input counts, not events a page script dispatches.
 It covers the top document, not iframes. A capture-phase listener the page
 added on `window` before the pick started still sees the picking click first.
-On Chromium the script runs in an
-isolated world and reports through a CDP binding that page scripts cannot call
-and clients never see; another engine only has to bring its own binding. The
-MCP server and CLI have no event stream, so they do not expose it.
+Chromium uses an isolated world with a CDP binding. The macOS WebKit engine
+loads the same script through `WKUserScript` and registers its message
+handler in the isolated client world. Only the engine can access these
+bindings. WebKit sees the host of a closed shadow root when a click comes
+from inside it. The MCP server and CLI have no event stream, so they do not
+expose the picker.
 
 ## Takeover
 

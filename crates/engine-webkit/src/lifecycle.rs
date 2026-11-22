@@ -5,16 +5,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use clast_browser_engine::{EngineError, Result, TabId, TabInfo};
+use clast_browser_engine::{EVENT_BUFFER, EngineError, Result, TabEvent, TabId, TabInfo};
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot};
 
-use crate::{WebKitContext, navigation::NavigationDelegate};
+use crate::{WebKitContext, navigation::NavigationDelegate, picker::Picker};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -27,6 +27,7 @@ struct NativeContext {
     store: Retained<WKWebsiteDataStore>,
     next_tab: Cell<u64>,
     tabs: RefCell<Vec<Rc<Tab>>>,
+    events: broadcast::Sender<TabEvent>,
 }
 
 struct Tab {
@@ -37,18 +38,19 @@ struct Tab {
 }
 
 impl Tab {
-    fn new(mtm: MainThreadMarker, id: TabId, store: &WKWebsiteDataStore) -> Self {
-        let delegate = NavigationDelegate::new(mtm);
+    fn new(mtm: MainThreadMarker, id: TabId, context: &NativeContext) -> Self {
         let frame = NSRect::new(NSPoint::ZERO, NSSize::new(1280.0, 720.0));
         // SAFETY: the marker proves main-thread access. Configure the
         // store before WebKit copies the configuration, and retain its weak delegate.
-        let view = unsafe {
+        let (view, delegate) = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
-            config.setWebsiteDataStore(store);
+            config.setWebsiteDataStore(&context.store);
+            let picker = Picker::install(&config, id.clone(), context.events.downgrade());
+            let delegate = NavigationDelegate::new(mtm, picker);
             let view =
                 WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config);
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-            view
+            (view, delegate)
         };
         Self {
             id,
@@ -61,6 +63,7 @@ impl Tab {
 
 impl Drop for Tab {
     fn drop(&mut self) {
+        self.delegate.picker().close(&self.view);
         self.delegate.close(&self.id.0);
         // SAFETY: only the main-thread registry and its callbacks own tabs.
         unsafe {
@@ -174,14 +177,16 @@ pub(super) async fn create_context() -> Result<WebKitContext> {
         };
         // SAFETY: WebKit's store constructor requires main-thread access.
         let store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
         let context = NativeContext {
             store,
             next_tab: Cell::new(0),
             tabs: RefCell::default(),
+            events: events.clone(),
         };
         CONTEXTS.with(|contexts| contexts.borrow_mut().insert(id, Rc::new(context)));
         // A dropped reply owns this handle and so also cleans up the native context.
-        let _ = reply.send(Ok(WebKitContext { id }));
+        let _ = reply.send(Ok(WebKitContext { id, events }));
     })
     .await
 }
@@ -226,7 +231,7 @@ pub(super) async fn open_tab(id: u64, url: &str) -> Result<TabId> {
             return;
         };
         let tab_id = TabId(format!("t{number}"));
-        let tab = Tab::new(mtm, tab_id.clone(), &context.store);
+        let tab = Tab::new(mtm, tab_id.clone(), context);
         let published = tab.published.clone();
         context.tabs.borrow_mut().push(Rc::new(tab));
         let _ = reply.send(Ok(OpeningTab {

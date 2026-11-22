@@ -1,0 +1,582 @@
+use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, mpsc};
+use std::task::{Context as TaskContext, Waker};
+use std::time::{Duration, Instant};
+
+use block2::{DynBlock, RcBlock};
+use clast_browser_engine::{Context, Engine, PageSnapshot, TabEvent, TabEventKind, TabId};
+use clast_browser_engine_webkit::{WebKitContext, WebKitEngine};
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
+use objc2_foundation::{NSError, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
+use objc2_web_kit::{WKContentWorld, WKFrameInfo, WKUIDelegate, WKWebView};
+use tokio::{
+    runtime::Runtime,
+    sync::{broadcast, oneshot},
+};
+
+use super::{fixture_url, pump, run_on_worker, test_window};
+
+#[path = "../../../../fixtures/picker_cases.rs"]
+mod picker_cases;
+
+pub(super) fn exercise_picks(mtm: MainThreadMarker, runtime: &Runtime, run_loop: &NSRunLoop) {
+    let engine = WebKitEngine::new(mtm);
+    let (context, tab) = run_on_worker(runtime, run_loop, async move {
+        let context = engine.create_context().await.unwrap();
+        let tab = context
+            .open_tab(Some(&fixture_url("counter.html")))
+            .await
+            .unwrap();
+        (Arc::new(context), tab)
+    });
+    let view = context.view(mtm, &tab).unwrap();
+    let frame = NSRect::new(NSPoint::ZERO, NSSize::new(480.0, 320.0));
+    let window = test_window(mtm, frame);
+    window.setContentView(Some(&view));
+    window.center();
+    window.orderFrontRegardless();
+    view.setFrame(frame);
+
+    let mut fixture = PickerFixture {
+        runtime,
+        run_loop,
+        context: &context,
+        tab: &tab,
+        view: &view,
+        window: &window,
+        events: context.events().unwrap(),
+    };
+    watch_console(run_loop, &view);
+    fixture.page_scripts_cannot_forge_a_pick();
+    fixture.escape_cancels_the_pick();
+    assert_eq!(fixture.client_eval("JSON.stringify(pickerConsole)"), "[]");
+    println!("empty picker console after click and Escape");
+    for (page, name, result) in picker_cases::HIT_TARGETS {
+        fixture.navigate(&format!("{page}.html"));
+        let snapshot = fixture.snapshot();
+        fixture.start();
+        fixture.click(name);
+        fixture.picked_button(&snapshot, name);
+        fixture.assert_action(button_ref(&snapshot.text, name), result);
+    }
+    println!("picker hit targets passed (pointer-events decoration and modal)");
+    fixture.navigate("counter.html");
+    fixture.a_removed_host_cancels_the_pick();
+    fixture.a_start_dropped_midway_leaves_the_tab_usable();
+    fixture.a_stale_cancel_does_not_end_a_newer_pick(mtm);
+    fixture.enter_on_a_focused_button_picks_that_button();
+    fixture.pagehide_removes_the_overlay_and_ends_the_pick();
+    fixture.the_clicked_element_stays_picked_when_the_layout_shifts();
+    fixture.closes_tab();
+    window.close();
+}
+
+struct PickerFixture<'a> {
+    runtime: &'a Runtime,
+    run_loop: &'a NSRunLoop,
+    context: &'a Arc<WebKitContext>,
+    tab: &'a TabId,
+    view: &'a WKWebView,
+    window: &'a NSWindow,
+    events: broadcast::Receiver<TabEvent>,
+}
+
+impl PickerFixture<'_> {
+    fn start(&self) {
+        run_on_worker(self.runtime, self.run_loop, self.start_operation());
+    }
+
+    fn start_operation(&self) -> impl Future<Output = ()> + Send + 'static {
+        let (context, tab) = (self.context.clone(), self.tab.clone());
+        async move { context.pick_start(&tab).await.unwrap() }
+    }
+
+    fn navigate(&self, fixture: &str) {
+        let url = fixture_url(fixture);
+        let (context, tab) = (self.context.clone(), self.tab.clone());
+        run_on_worker(self.runtime, self.run_loop, async move {
+            context.navigate(&tab, &url).await.unwrap()
+        });
+    }
+
+    fn snapshot(&self) -> PageSnapshot {
+        let (context, tab) = (self.context.clone(), self.tab.clone());
+        run_on_worker(self.runtime, self.run_loop, async move {
+            context.snapshot(&tab).await.unwrap()
+        })
+    }
+
+    fn eval(&self, script: &str) -> String {
+        eval(self.run_loop, self.view, script)
+    }
+
+    fn client_eval(&self, script: &str) -> String {
+        eval_in_world(self.run_loop, self.view, script, true)
+    }
+
+    fn cancelled(&mut self) {
+        let event = wait(self.run_loop, || self.events.try_recv().ok());
+        assert_eq!(&event.tab, self.tab);
+        assert_eq!(event.kind, TabEventKind::PickCancelled);
+    }
+
+    fn picked_button(&mut self, snapshot: &PageSnapshot, name: &str) {
+        let (reference, revision) = picked(self.run_loop, self.tab, &mut self.events);
+        assert_eq!(reference, button_ref(&snapshot.text, name));
+        assert_eq!(revision, snapshot.revision);
+    }
+
+    fn click(&self, name: &str) {
+        click_button(self.run_loop, self.view, self.window, name);
+    }
+
+    fn assert_action(&self, reference: &str, expected: &str) {
+        assert!(!self.snapshot().text.contains(expected));
+        let (context, tab, reference) =
+            (self.context.clone(), self.tab.clone(), reference.to_owned());
+        run_on_worker(self.runtime, self.run_loop, async move {
+            context.click(&tab, &reference).await.unwrap()
+        });
+        assert!(self.snapshot().text.contains(expected));
+    }
+
+    fn key(&self, kind: NSEventType, characters: &NSString, key_code: u16) {
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            kind, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0,
+            self.window.windowNumber(), None, characters, characters, false, key_code,
+        ).unwrap();
+        if kind == NSEventType::KeyDown {
+            self.view.keyDown(&event);
+        } else {
+            self.view.keyUp(&event);
+        }
+    }
+
+    fn escape_cancels_the_pick(&mut self) {
+        let html = "document.documentElement.outerHTML";
+        let before = self.eval(html);
+        self.start();
+        self.key(NSEventType::KeyDown, &NSString::from_str("\u{1b}"), 53);
+        self.cancelled();
+        assert_eq!(self.eval(html), before);
+        println!("native Escape cancelled and removed the picker");
+    }
+
+    fn page_scripts_cannot_forge_a_pick(&mut self) {
+        let html = "document.documentElement.outerHTML";
+        let before = self.eval(html);
+        let snapshot = self.snapshot();
+        self.start();
+        assert_eq!(
+            self.eval(
+                r#"
+                (() => {
+                    const picker = globalThis.__clastPicker;
+                    const handler = window.webkit?.messageHandlers?.clastPick;
+                    picker?.cancel(1);
+                    handler?.postMessage(JSON.stringify({
+                        id: 1, result: { kind: 'pick', x: 1, y: 1, width: 10, height: 10 },
+                        reference: 1
+                    }));
+                    document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                    return typeof picker + ':' + typeof handler;
+                })()
+                "#
+            ),
+            "undefined:undefined"
+        );
+        assert!(
+            self.events.try_recv().is_err(),
+            "page scripts settled the pick"
+        );
+        let during = self.eval(html);
+        assert_ne!(during, before);
+        self.eval("dispatchEvent(new Event('pagehide')); 'ok'");
+        assert_eq!(
+            self.eval(html),
+            during,
+            "synthetic pagehide removed the overlay"
+        );
+        self.click("Add one");
+        self.picked_button(&snapshot, "Add one");
+        assert_eq!(self.eval(html), before);
+        self.assert_action(button_ref(&snapshot.text, "Add one"), "Count: 1");
+        println!("page_scripts_cannot_forge_a_pick passed");
+    }
+
+    fn a_removed_host_cancels_the_pick(&mut self) {
+        let before = self.eval("document.documentElement.outerHTML");
+        self.start();
+        assert_ne!(self.eval("document.documentElement.outerHTML"), before);
+        self.eval("document.documentElement.lastElementChild.remove(); 'ok'");
+        self.click("Add one");
+        self.cancelled();
+        let snapshot = self.snapshot();
+        self.start();
+        self.click("Add one");
+        self.picked_button(&snapshot, "Add one");
+        println!("a_removed_host_cancels_the_pick passed");
+    }
+
+    fn a_start_dropped_midway_leaves_the_tab_usable(&mut self) {
+        let before = self.eval("document.documentElement.outerHTML");
+        let start = queue_operation(self.runtime, self.start_operation());
+        // The start block is already queued. Drop its receiver in the next
+        // main-queue block, before WebKit can dispatch the evaluation reply.
+        DispatchQueue::main().exec_async(move || drop(start));
+        self.cancelled();
+        assert_eq!(self.eval("document.documentElement.outerHTML"), before);
+        let snapshot = self.snapshot();
+        self.start();
+        self.click("Add one");
+        self.picked_button(&snapshot, "Add one");
+        println!("a_start_dropped_midway_leaves_the_tab_usable passed");
+    }
+
+    fn a_stale_cancel_does_not_end_a_newer_pick(&mut self, mtm: MainThreadMarker) {
+        let dialog = CancelDialog::new(mtm);
+        // SAFETY: the delegate is retained locally on the view's AppKit thread.
+        unsafe {
+            self.view
+                .setUIDelegate(Some(ProtocolObject::from_ref(&*dialog)))
+        };
+        self.start();
+        // The controller posts the old cancellation before the alert. WebKit
+        // withholds the Rust evaluation callback until the alert is completed.
+        self.client_eval(
+            r#"
+            (() => {
+                const picker = __clastPicker;
+                const cancel = picker.cancel;
+                picker.cancel = (id) => {
+                    picker.cancel = cancel;
+                    const result = cancel(id);
+                    alert('hold picker cancel');
+                    return result;
+                };
+                return 'ok';
+            })()
+        "#,
+        );
+        let (context, tab) = (self.context.clone(), self.tab.clone());
+        let mut cancel = queue_operation(self.runtime, async move {
+            context.pick_cancel(&tab).await.unwrap()
+        });
+        let complete = wait(self.run_loop, || dialog.ivars().take());
+        self.cancelled();
+        {
+            let _tokio = self.runtime.enter();
+            assert!(
+                cancel
+                    .as_mut()
+                    .poll(&mut TaskContext::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+
+        let start = queue_operation(self.runtime, self.start_operation());
+        let (dispatched, ready) = oneshot::channel();
+        DispatchQueue::main().exec_async(move || dispatched.send(()).unwrap());
+        run_on_worker(
+            self.runtime,
+            self.run_loop,
+            async move { ready.await.unwrap() },
+        );
+        complete.call(());
+        run_on_worker(self.runtime, self.run_loop, async move {
+            cancel.await;
+            start.await;
+        });
+        // SAFETY: this fixture owns the delegate assignment on the AppKit thread.
+        unsafe { self.view.setUIDelegate(None) };
+        let snapshot = self.snapshot();
+        self.click("Add one");
+        self.picked_button(&snapshot, "Add one");
+        println!("a_stale_cancel_does_not_end_a_newer_pick passed");
+    }
+
+    fn enter_on_a_focused_button_picks_that_button(&mut self) {
+        let count = "document.querySelector('h1').textContent";
+        let before = self.eval(count);
+        assert!(self.window.makeFirstResponder(Some(self.view)));
+        self.eval(
+            r#"
+            document.body.prepend(document.createElement('input'));
+            document.querySelector('button').focus();
+            addEventListener('click', e => { window.pickerClickDetail = e.detail; }, true);
+            'ok'
+        "#,
+        );
+        assert_eq!(self.eval("document.activeElement.tagName"), "BUTTON");
+        let snapshot = self.snapshot();
+        self.start();
+        let enter = NSString::from_str("\r");
+        for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+            self.key(kind, &enter, 36);
+        }
+        self.picked_button(&snapshot, "Add one");
+        assert_eq!(self.eval("String(pickerClickDetail)"), "0");
+        assert_eq!(self.eval(count), before);
+        println!("enter_on_a_focused_button_picks_that_button passed");
+    }
+
+    fn pagehide_removes_the_overlay_and_ends_the_pick(&mut self) {
+        self.navigate("counter.html");
+        self.eval(
+            r#"
+            addEventListener('pagehide', e => {
+                window.cachedPickerPage = [e.isTrusted, e.persisted];
+            }, { once: true });
+            'ok'
+        "#,
+        );
+        let before = self.eval("document.documentElement.outerHTML");
+        let revision = self.snapshot().revision;
+        self.start();
+        self.navigate("other.html");
+        self.cancelled();
+        // Block this document's picker listener so only the native commit
+        // invalidation can end the pick when going back.
+        self.client_eval(
+            "addEventListener('pagehide', e => e.stopImmediatePropagation(), true); 'ok'",
+        );
+        self.start();
+        // SAFETY: the view and the native history API are used on the AppKit thread.
+        assert!(unsafe { self.view.goBack() }.is_some());
+        self.cancelled();
+        wait(self.run_loop, || {
+            // SAFETY: the fixture is on the AppKit thread.
+            (!unsafe { self.view.isLoading() }).then_some(())
+        });
+        assert_eq!(
+            self.eval("JSON.stringify(window.cachedPickerPage ?? null)"),
+            "[true,true]"
+        );
+        assert!(self.snapshot().revision > revision + 1);
+        assert_eq!(self.eval("document.documentElement.outerHTML"), before);
+        self.click("Add one");
+        wait(self.run_loop, || {
+            (self.eval("document.querySelector('h1').textContent") == "Count: 1").then_some(())
+        });
+        assert!(
+            self.events.try_recv().is_err(),
+            "navigation cancelled twice"
+        );
+        println!("pagehide_removes_the_overlay_and_ends_the_pick passed");
+    }
+
+    fn the_clicked_element_stays_picked_when_the_layout_shifts(&mut self) {
+        self.eval(
+            r#"
+            addEventListener('click', () => {
+                document.querySelector('button').style.transform = 'translateX(200px)';
+            }, { capture: true, once: true });
+            'ok'
+        "#,
+        );
+        let snapshot = self.snapshot();
+        self.start();
+        self.click("Add one");
+        self.picked_button(&snapshot, "Add one");
+        assert_eq!(
+            self.eval("document.querySelector('button').style.transform"),
+            "translateX(200px)"
+        );
+        assert_eq!(
+            self.eval("document.querySelector('h1').textContent"),
+            "Count: 1"
+        );
+        println!("the_clicked_element_stays_picked_when_the_layout_shifts passed");
+    }
+
+    fn closes_tab(&mut self) {
+        let html = "document.documentElement.outerHTML";
+        let before = self.eval(html);
+        self.start();
+        assert_ne!(self.eval(html), before);
+        let (context, tab) = (self.context.clone(), self.tab.clone());
+        run_on_worker(self.runtime, self.run_loop, async move {
+            context.close_tab(&tab).await.unwrap()
+        });
+        // A host can still retain the detached view. The script round trip
+        // checks teardown and gives any late script report time to arrive.
+        assert_eq!(self.eval(html), before);
+        assert!(matches!(
+            self.events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        println!("closes_tab passed (overlay removed and no picker event)");
+    }
+}
+
+fn queue_operation<F: Future>(runtime: &Runtime, operation: F) -> Pin<Box<F>> {
+    let _tokio = runtime.enter();
+    let mut operation = Box::pin(operation);
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    assert!(operation.as_mut().poll(&mut cx).is_pending());
+    operation
+}
+
+define_class!(
+    // SAFETY: NSObject supports subclassing and WebKit invokes its UI delegate on AppKit.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Cell<Option<RcBlock<dyn Fn()>>>]
+    struct CancelDialog;
+
+    unsafe impl NSObjectProtocol for CancelDialog {}
+
+    unsafe impl WKUIDelegate for CancelDialog {
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn alert(&self, _: &WKWebView, message: &NSString, _: &WKFrameInfo, complete: &DynBlock<dyn Fn()>) {
+            assert_eq!(message.to_string(), "hold picker cancel");
+            self.ivars().set(Some(complete.copy()));
+        }
+    }
+);
+
+impl CancelDialog {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Cell::default());
+        // SAFETY: the allocated NSObject is initialized exactly once.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn watch_console(run_loop: &NSRunLoop, view: &WKWebView) {
+    // WebKit has no Console capability. Record calls and exceptions where the picker runs.
+    eval_in_world(
+        run_loop,
+        view,
+        r#"
+        (() => {
+            const messages = globalThis.pickerConsole = [];
+            for (const method of ['log', 'debug', 'info', 'warn', 'error', 'assert', 'trace']) {
+                const original = console[method];
+                console[method] = (...args) => {
+                    messages.push(method);
+                    original.apply(console, args);
+                };
+            }
+            addEventListener('error', e => messages.push(e.message));
+            addEventListener('unhandledrejection', e => messages.push(String(e.reason)));
+            return 'ok';
+        })()
+    "#,
+        true,
+    );
+}
+
+fn button_ref<'a>(text: &'a str, name: &str) -> &'a str {
+    let role = format!(" - button \"{name}\" [ref=");
+    let line = text
+        .lines()
+        .find(|line| line.contains(&role))
+        .unwrap_or_else(|| panic!("missing {name} in {text}"));
+    super::ref_of(line)
+}
+
+fn click_button(run_loop: &NSRunLoop, view: &WKWebView, window: &NSWindow, name: &str) {
+    let name = serde_json::to_string(name).unwrap();
+    let point = eval(
+        run_loop,
+        view,
+        &format!(
+            r#"
+        (() => {{
+            const button = [...document.querySelectorAll('button')]
+                .find(node => node.textContent.trim() === {name});
+            const r = button.getBoundingClientRect();
+            return JSON.stringify([r.x + r.width / 2, r.y + r.height / 2]);
+        }})()
+    "#
+        ),
+    );
+    let [x, y]: [f64; 2] = serde_json::from_str(&point).unwrap();
+    let local_y = if view.isFlipped() {
+        y
+    } else {
+        view.bounds().size.height - y
+    };
+    let point = view.convertPoint_toView(NSPoint::new(x, local_y), None);
+    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, point, NSEventModifierFlags::empty(), 0.0, window.windowNumber(), None, 0, 1, 1.0,
+        ).unwrap();
+        window.sendEvent(&event);
+    }
+}
+
+fn picked(
+    run_loop: &NSRunLoop,
+    tab: &TabId,
+    events: &mut broadcast::Receiver<TabEvent>,
+) -> (String, u64) {
+    let event = wait(run_loop, || events.try_recv().ok());
+    assert_eq!(&event.tab, tab);
+    let TabEventKind::Picked {
+        r#ref,
+        bounds,
+        revision,
+    } = event.kind
+    else {
+        panic!("native input did not pick: {event:?}");
+    };
+    assert!(bounds.width > 0.0 && bounds.height > 0.0);
+    (r#ref, revision)
+}
+
+fn eval(run_loop: &NSRunLoop, view: &WKWebView, script: &str) -> String {
+    eval_in_world(run_loop, view, script, false)
+}
+
+fn eval_in_world(run_loop: &NSRunLoop, view: &WKWebView, script: &str, isolated: bool) -> String {
+    let (send, receive) = mpsc::channel();
+    let callback = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
+        // SAFETY: WebKit owns both arguments for the length of the callback.
+        let (value, error) = unsafe { (value.as_ref(), error.as_ref()) };
+        let result = if let Some(error) = error {
+            Err(error.localizedDescription().to_string())
+        } else {
+            Ok(value
+                .unwrap()
+                .downcast_ref::<NSString>()
+                .unwrap()
+                .to_string())
+        };
+        send.send(result).unwrap();
+    });
+    // SAFETY: the fixture pumps the view's main thread until WebKit completes.
+    unsafe {
+        let world = if isolated {
+            WKContentWorld::defaultClientWorld(view.mtm())
+        } else {
+            WKContentWorld::pageWorld(view.mtm())
+        };
+        view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+            &NSString::from_str(script),
+            None,
+            &world,
+            Some(&callback),
+        );
+    };
+    wait(run_loop, || receive.try_recv().ok()).unwrap()
+}
+
+fn wait<T>(run_loop: &NSRunLoop, mut get: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(value) = get() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "WebKit picker fixture timed out");
+        pump(run_loop);
+    }
+}

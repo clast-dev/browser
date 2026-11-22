@@ -128,13 +128,13 @@
 			finish({ kind: 'cancel' });
 			return;
 		}
+		if (!e.isTrusted) return;
 		// The document is leaving, possibly into a back-forward cache where
 		// its DOM and listeners outlive this world: clean up while it runs.
 		if (e.type === 'pagehide') {
 			finish({ kind: 'cancel' });
 			return;
 		}
-		if (!e.isTrusted) return;
 		switch (e.type) {
 			case 'scroll':
 			case 'resize':

@@ -6,13 +6,15 @@
 mod lifecycle;
 mod navigation;
 mod page;
+mod picker;
 
 use clast_browser_engine::{
-    Area, Capability, Context, Engine, PageSnapshot, Result, Screenshot, TabId, TabInfo,
+    Area, Capability, Context, Engine, PageSnapshot, Result, Screenshot, TabEvent, TabId, TabInfo,
 };
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_web_kit::WKWebView;
+use tokio::sync::broadcast;
 
 /// An async handle to native WebKit contexts on the process's main thread.
 ///
@@ -38,6 +40,10 @@ impl WebKitEngine {
 impl Engine for WebKitEngine {
     type Context = WebKitContext;
 
+    /// `Events` is not advertised: [`Context::events`] carries only pick
+    /// events, not the navigation and title events that capability promises.
+    /// The service never runs this engine directly; a WebKit tab reaches it
+    /// through `engine-hosted`, whose host forwards these pick events.
     fn capabilities(&self) -> &'static [Capability] {
         &[
             Capability::Open,
@@ -45,6 +51,7 @@ impl Engine for WebKitEngine {
             Capability::Snapshot,
             Capability::Input,
             Capability::Screenshot,
+            Capability::Pick,
         ]
     }
 
@@ -56,6 +63,7 @@ impl Engine for WebKitEngine {
 /// A group of tabs sharing a single ephemeral website data store.
 pub struct WebKitContext {
     id: u64,
+    events: broadcast::Sender<TabEvent>,
 }
 
 impl WebKitContext {
@@ -127,6 +135,24 @@ impl Context for WebKitContext {
         let (r, text) = (r.to_owned(), text.to_owned());
         lifecycle::with_tab(self.id, tab, "type text", move |view, _, reply| {
             page::input(view, r, Some(text), reply);
+        })
+        .await
+    }
+
+    fn events(&self) -> Result<broadcast::Receiver<TabEvent>> {
+        Ok(self.events.subscribe())
+    }
+
+    async fn pick_start(&self, tab: &TabId) -> Result<()> {
+        lifecycle::with_tab(self.id, tab, "start pick", |view, delegate, reply| {
+            delegate.picker().start(view, delegate.revision(), reply);
+        })
+        .await
+    }
+
+    async fn pick_cancel(&self, tab: &TabId) -> Result<()> {
+        lifecycle::with_tab(self.id, tab, "cancel pick", |view, delegate, reply| {
+            delegate.picker().cancel(view, reply);
         })
         .await
     }

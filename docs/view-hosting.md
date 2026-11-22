@@ -225,6 +225,12 @@ in a host window and fully covered by a second opaque window. It checks
 `NSWindow.occlusionState` before and after the covered run, then verifies
 that closing the tab removed the view from the host.
 
+The native picker fixture delivers AppKit mouse events to the owned view and
+checks the resulting `Context::events` stream. It uses the same counter,
+pointer-events and modal fixtures as Chromium. The page-world probe checks
+that both the controller and its message handler are absent and that
+synthetic DOM input leaves the pick active.
+
 The fixture checks typed `Unsupported` errors for trace and recording.
 Request mocking is outside the engine and socket APIs. The fixture checks
 WebKit's full capability list. A typed mock rejection has no callable

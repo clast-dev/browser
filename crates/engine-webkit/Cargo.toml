@@ -14,14 +14,15 @@ dispatch2.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSBitmapImageRep", "NSImage", "NSImageRep", "NSView"] }
 objc2-foundation = { workspace = true, features = ["NSData", "NSDictionary", "NSError", "NSGeometry", "NSString", "NSURL", "NSURLRequest"] }
-objc2-web-kit = { workspace = true, features = ["block2", "objc2-app-kit", "objc2-core-foundation", "WKContentWorld", "WKFrameInfo", "WKNavigation", "WKNavigationDelegate", "WKSnapshotConfiguration", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore"] }
+objc2-web-kit = { workspace = true, features = ["block2", "objc2-app-kit", "objc2-core-foundation", "WKContentWorld", "WKFrameInfo", "WKNavigation", "WKNavigationDelegate", "WKScriptMessage", "WKScriptMessageHandler", "WKSnapshotConfiguration", "WKUserContentController", "WKUserScript", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-objc2-app-kit = { workspace = true, features = ["NSApplication", "NSColor", "NSEvent", "NSGraphics", "NSResponder", "NSWindow"] }
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSColor", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSResponder", "NSWindow"] }
 objc2-foundation = { workspace = true, features = ["NSDate", "NSObjCRuntime", "NSRunLoop"] }
+objc2-web-kit = { workspace = true, features = ["WKUIDelegate"] }
 png.workspace = true
 tempfile.workspace = true
 

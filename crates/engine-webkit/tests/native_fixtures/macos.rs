@@ -4,7 +4,9 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use clast_browser_engine::{Area, Capability, Context, Engine, EngineError, Result, TabId};
+use clast_browser_engine::{
+    Area, Capability, Context, Engine, EngineError, Result, TabEventKind, TabId,
+};
 use clast_browser_engine_webkit::WebKitEngine;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::{MainThreadMarker, MainThreadOnly};
@@ -14,6 +16,9 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop, NSSize, NSURL};
 use tokio::runtime::Runtime;
+
+#[path = "picker.rs"]
+mod picker;
 
 pub(super) fn run() {
     // A timeout on the async task alone cannot catch an AppKit call that
@@ -44,6 +49,12 @@ pub(super) fn run() {
             .enable_all()
             .build()
             .expect("start fixture test runtime");
+        run_on_worker(
+            &runtime,
+            &run_loop,
+            picker_cancels_once(WebKitEngine::new(mtm)),
+        );
+        picker::exercise_picks(mtm, &runtime, &run_loop);
         exercise_host(mtm, &runtime, &run_loop);
         run_on_worker(
             &runtime,
@@ -54,6 +65,43 @@ pub(super) fn run() {
     finished.send(()).expect("fixture watchdog");
     watchdog.join().expect("join fixture watchdog");
     println!("native WebKit fixtures passed");
+}
+
+async fn picker_cancels_once(engine: WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let tab = context
+        .open_tab(Some(&fixture_url("counter.html")))
+        .await
+        .unwrap();
+    context.pick_start(&tab).await.unwrap();
+    let mut events = context.events().unwrap();
+    assert!(engine.capabilities().contains(&Capability::Pick));
+    assert!(matches!(
+        context.pick_start(&tab).await,
+        Err(EngineError::Busy(_))
+    ));
+    context.pick_cancel(&tab).await.unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.tab, tab);
+    assert_eq!(event.kind, TabEventKind::PickCancelled);
+    context.pick_cancel(&tab).await.unwrap();
+    assert!(events.try_recv().is_err());
+    context.pick_start(&tab).await.unwrap();
+    context
+        .navigate(&tab, &fixture_url("other.html"))
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.tab, tab);
+    assert_eq!(event.kind, TabEventKind::PickCancelled);
+    assert!(events.try_recv().is_err());
+    println!("picker_cancels_once passed (explicit cancel and navigation)");
 }
 
 fn pump(run_loop: &NSRunLoop) {
@@ -234,7 +282,14 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
     let [counter_url, other_url, form_url, covered_url, tall_url] = urls;
     use Capability::{Input, Navigate, Open, Screenshot, Snapshot};
 
-    let expected = [Open, Navigate, Snapshot, Input, Screenshot];
+    let expected = [
+        Open,
+        Navigate,
+        Snapshot,
+        Input,
+        Screenshot,
+        Capability::Pick,
+    ];
     let advertised = engine.capabilities();
     assert!(
         advertised.len() == expected.len() && expected.iter().all(|cap| advertised.contains(cap)),

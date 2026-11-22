@@ -20,7 +20,7 @@ use objc2_web_kit::{WKContentWorld, WKSnapshotConfiguration, WKWebView};
 use serde::Deserialize;
 use tokio::sync::oneshot::Sender;
 
-const DOM: &str = include_str!("page_dom.js");
+pub(super) const DOM: &str = include_str!("page_dom.js");
 // Keep in sync with maxNewRefs in the DOM projection. Disjoint ranges make
 // concurrent snapshots and same-URL replacements safe without host hooks.
 const REF_BATCH: u64 = 512;
@@ -37,7 +37,7 @@ thread_local! {
     static ISSUED_REFS: RefCell<HashMap<*const WKWebView, IssuedRefs>> = RefCell::new(HashMap::new());
 }
 
-fn remember(view: &WKWebView, range: Range<u64>) {
+pub(super) fn remember(view: &WKWebView, range: Range<u64>) {
     if range.is_empty() {
         return;
     }
@@ -78,17 +78,12 @@ pub(crate) fn snapshot(
     reply: Sender<Result<PageSnapshot>>,
 ) {
     let revision = delegate.revision();
-    let first = NEXT_REF.with(|next| {
-        let first = next.get();
-        if first > MAX_JS_INTEGER - REF_BATCH {
-            return None;
+    let first = match reserve_refs(REF_BATCH) {
+        Ok(first) => first,
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            return;
         }
-        next.set(first + REF_BATCH);
-        Some(first)
-    });
-    let Some(first) = first else {
-        let _ = reply.send(Err(engine("page reference space exhausted")));
-        return;
     };
 
     let weak_view = Weak::new(view);
@@ -111,6 +106,17 @@ pub(crate) fn snapshot(
         });
         let _ = reply.send(result);
     });
+}
+
+pub(super) fn reserve_refs(count: u64) -> Result<u64> {
+    NEXT_REF.with(|next| {
+        let first = next.get();
+        if first > MAX_JS_INTEGER - count {
+            return Err(engine("page reference space exhausted"));
+        }
+        next.set(first + count);
+        Ok(first)
+    })
 }
 
 /// Fails with a retryable error when a new document commits during the
@@ -306,7 +312,19 @@ fn evaluate(
 ) {
     // The file is one function expression; Prettier ends it with `;`.
     let function = DOM.trim_end().trim_end_matches(';');
-    let script = NSString::from_str(&format!("({function})(\"{operation}\", {argument})"));
+    evaluate_script(
+        view,
+        &format!("({function})(\"{operation}\", {argument})"),
+        finish,
+    );
+}
+
+pub(super) fn evaluate_script(
+    view: &WKWebView,
+    script: &str,
+    finish: impl FnOnce(Result<String>) + 'static,
+) {
+    let script = NSString::from_str(script);
     let finish = Cell::new(Some(finish));
     let callback = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
         let Some(finish) = finish.take() else { return };

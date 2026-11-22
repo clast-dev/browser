@@ -2589,10 +2589,7 @@ async fn a_pick_on_an_unloaded_tab_reports_the_reload() {
 async fn a_pick_names_what_a_click_hits_under_decoration_and_in_a_modal() {
     let (service, base) = (Service::start().await, fixtures().await);
     let (mut ws, mut events) = service.subscribed().await;
-    for (page, name, clicked) in [
-        ("overlaid", "Under glass", "button clicked"),
-        ("modal", "In dialog", "dialog clicked"),
-    ] {
+    for (page, name, clicked) in picker_cases::HIT_TARGETS {
         let tab = ws
             .open_tab(Some(&format!("{base}/{page}.html")))
             .await
@@ -2610,3 +2607,6 @@ async fn a_pick_names_what_a_click_hits_under_decoration_and_in_a_modal() {
         assert!(text.contains(clicked), "{page}: {text}");
     }
 }
+
+#[path = "../../../fixtures/picker_cases.rs"]
+mod picker_cases;
