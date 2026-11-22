@@ -1,0 +1,599 @@
+//! Browser chrome state and its SDK session.
+#![cfg(unix)]
+
+use std::collections::HashMap;
+
+use clast_browser_sdk::{
+    Client, Endpoint, Error, ErrorCode, Event, LoadState, Result, Subscription, Tab, TabSummary,
+};
+use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
+
+/// A user intent. Tab-specific actions keep the id the user acted on, even
+/// if a workspace event changes the selection while the action is queued.
+#[derive(Debug)]
+pub enum Action {
+    Open,
+    Select(Tab),
+    Close(Tab),
+    Submit(Tab, String),
+    Back(Tab),
+    Forward(Tab),
+    Reload(Tab),
+    Stop(Tab),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ActionError {
+    #[error("Enter an HTTP or HTTPS address.")]
+    InvalidAddress,
+    #[error(transparent)]
+    Sdk(#[from] Error),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameTab {
+    pub tab: Tab,
+    pub url: String,
+    pub title: String,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub loading: bool,
+    browser_loading: bool,
+    pub navigation_error: Option<String>,
+}
+
+impl FrameTab {
+    fn set_browser_loading(&mut self, loading: bool) {
+        self.browser_loading = loading;
+        self.loading = loading;
+    }
+}
+
+impl From<TabSummary> for FrameTab {
+    fn from(tab: TabSummary) -> Self {
+        Self {
+            tab: tab.tab,
+            url: tab.url,
+            title: tab.title.text,
+            can_go_back: tab.can_go_back,
+            can_go_forward: tab.can_go_forward,
+            loading: false,
+            browser_loading: false,
+            navigation_error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Frame {
+    tabs: Vec<FrameTab>,
+    active: Option<Tab>,
+    browser_exit: Option<bool>,
+}
+
+impl Frame {
+    pub fn tabs(&self) -> &[FrameTab] {
+        &self.tabs
+    }
+
+    pub fn active(&self) -> Option<&FrameTab> {
+        self.tabs
+            .iter()
+            .find(|tab| Some(&tab.tab) == self.active.as_ref())
+    }
+
+    pub fn browser_exit_message(&self) -> Option<&'static str> {
+        self.browser_exit.map(|crashed| {
+            if crashed {
+                "The browser crashed. Open a new tab to continue."
+            } else {
+                "The browser stopped. Open a new tab to continue."
+            }
+        })
+    }
+
+    fn tab_mut(&mut self, id: &str) -> Option<&mut FrameTab> {
+        self.tabs.iter_mut().find(|tab| tab.tab.0 == id)
+    }
+
+    fn opened(&mut self, tab: Tab) {
+        self.browser_exit = None;
+        if self.tab_mut(&tab.0).is_none() {
+            self.tabs.push(FrameTab {
+                tab: tab.clone(),
+                url: "about:blank".into(),
+                title: String::new(),
+                can_go_back: false,
+                can_go_forward: false,
+                loading: false,
+                browser_loading: false,
+                navigation_error: None,
+            });
+        }
+        self.active.get_or_insert(tab);
+    }
+
+    fn closed(&mut self, id: &str) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.tab.0 == id) {
+            let removed = self.tabs.remove(index);
+            if self.active.as_ref() == Some(&removed.tab) {
+                self.active = self
+                    .tabs
+                    .get(index)
+                    .or_else(|| self.tabs.last())
+                    .map(|tab| tab.tab.clone());
+            }
+        }
+    }
+
+    fn replace_tabs(&mut self, tabs: Vec<TabSummary>) {
+        if !tabs.is_empty() {
+            self.browser_exit = None;
+        }
+        let previous = std::mem::take(&mut self.tabs);
+        self.tabs = tabs
+            .into_iter()
+            .map(|summary| {
+                let mut tab = FrameTab::from(summary);
+                if let Some(old) = previous.iter().find(|old| old.tab == tab.tab) {
+                    tab.loading = old.loading;
+                    tab.browser_loading = old.browser_loading;
+                    tab.navigation_error.clone_from(&old.navigation_error);
+                }
+                tab
+            })
+            .collect();
+        if self.active().is_none() {
+            self.active = self.tabs.first().map(|tab| tab.tab.clone());
+        }
+    }
+
+    fn apply(&mut self, event: &Event) {
+        match event {
+            Event::TabOpened { tab } => self.opened(Tab(tab.clone())),
+            Event::TabClosed { tab } => self.closed(tab),
+            Event::NavigationStarted { tab, .. } => {
+                if let Some(tab) = self.tab_mut(tab) {
+                    tab.set_browser_loading(true);
+                }
+            }
+            Event::NavigationCommitted { tab, url } => {
+                if let Some(tab) = self.tab_mut(tab) {
+                    tab.url.clone_from(url);
+                    tab.set_browser_loading(true);
+                    tab.navigation_error = None;
+                }
+            }
+            Event::LoadState { tab, state } => {
+                if let Some(tab) = self.tab_mut(tab) {
+                    tab.set_browser_loading(*state != LoadState::Complete);
+                }
+            }
+            Event::NavigationFailed { tab, .. } => {
+                if let Some(tab) = self.tab_mut(tab) {
+                    tab.set_browser_loading(false);
+                }
+            }
+            Event::UrlChanged { tab, url } => {
+                if let Some(tab) = self.tab_mut(tab) {
+                    tab.url.clone_from(url);
+                }
+            }
+            Event::TitleChanged { tab, title, .. } => {
+                if let Some(tab) = self.tab_mut(tab) {
+                    tab.title.clone_from(&title.text);
+                }
+            }
+            Event::BrowserExited { crashed } => {
+                self.tabs.clear();
+                self.active = None;
+                self.browser_exit = Some(*crashed);
+            }
+            _ => {}
+        }
+    }
+}
+
+enum Navigation {
+    Submit(String),
+    Back,
+    Forward,
+    Reload,
+}
+
+type LoadCompletion = std::result::Result<(Id, Result<()>), JoinError>;
+
+fn finish_load(
+    frame: &mut Frame,
+    handles: &mut HashMap<String, AbortHandle>,
+    result: LoadCompletion,
+) {
+    let (id, error) = match result {
+        Ok((id, result)) => (id, result.err().map(|error| error.to_string())),
+        Err(error) if error.is_cancelled() => return,
+        Err(error) => (error.id(), Some(format!("Navigation task failed: {error}"))),
+    };
+    let Some((tab, _)) = handles.iter().find(|(_, handle)| handle.id() == id) else {
+        // The tab closed or this load was superseded.
+        return;
+    };
+    let tab = tab.clone();
+    handles.remove(&tab);
+    if let Some(tab) = frame.tab_mut(&tab) {
+        tab.loading = tab.browser_loading;
+        tab.navigation_error = error;
+    }
+}
+
+pub enum SessionEvent {
+    Browser(Event),
+    NavigationFinished,
+}
+
+/// The window's request connection, subscription and in-flight navigation.
+/// The GUI renders the frame after dispatching an action or receiving an event.
+pub struct Session {
+    requests: Client,
+    events: Subscription,
+    endpoint: Endpoint,
+    token: String,
+    frame: Frame,
+    loads: JoinSet<Result<()>>,
+    load_handles: HashMap<String, AbortHandle>,
+}
+
+impl Session {
+    pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
+        let token = endpoint.workspace_token().await?;
+        let events = subscribe(endpoint, &token).await?;
+        let mut requests = Client::connect(&endpoint.socket, &token).await?;
+        let mut frame = Frame::default();
+        let tabs = match requests.list_tabs().await {
+            Err(error) if error.code() == Some(ErrorCode::BrowserCrashed) => {
+                // A crash before subscription may only be reported by this receipt.
+                frame.apply(&Event::BrowserExited { crashed: true });
+                requests.list_tabs().await?
+            }
+            result => result?,
+        };
+        frame.replace_tabs(tabs);
+        Ok(Self {
+            requests,
+            events,
+            endpoint: endpoint.clone(),
+            token,
+            frame,
+            loads: JoinSet::new(),
+            load_handles: HashMap::new(),
+        })
+    }
+
+    pub fn frame(&self) -> &Frame {
+        &self.frame
+    }
+
+    pub async fn act(&mut self, action: Action) -> std::result::Result<(), ActionError> {
+        match action {
+            Action::Open => {
+                let tab = match self.requests.open_tab(None).await {
+                    // The first call after a crash can be the workspace's
+                    // crash receipt. The service accepts a new tab after it.
+                    Err(error) if error.code() == Some(ErrorCode::BrowserCrashed) => {
+                        self.requests.open_tab(None).await?
+                    }
+                    result => result?,
+                };
+                self.frame.opened(tab.clone());
+                self.frame.active = Some(tab);
+            }
+            Action::Select(tab) => {
+                // Selection is local to the window. Confirm the tab still
+                // exists on the service; metadata continues to come from events.
+                self.refresh_history(&tab).await?;
+                self.frame.active = Some(tab);
+            }
+            Action::Close(tab) => {
+                self.requests.close_tab(&tab).await?;
+                self.cancel_load(&tab.0);
+            }
+            Action::Submit(tab, address) => {
+                self.start_load(tab, Navigation::Submit(navigation_url(&address)?))
+                    .await?;
+            }
+            Action::Back(tab) => self.start_load(tab, Navigation::Back).await?,
+            Action::Forward(tab) => self.start_load(tab, Navigation::Forward).await?,
+            Action::Reload(tab) => self.start_load(tab, Navigation::Reload).await?,
+            Action::Stop(tab) => self.stop_load(&tab).await?,
+        }
+        Ok(())
+    }
+
+    async fn start_load(&mut self, tab: Tab, navigation: Navigation) -> Result<()> {
+        // Some hosted engines support Navigate without the History capability
+        // required by Stop. Let their navigation request decide what can run.
+        match self.stop_load(&tab).await {
+            Err(error) if error.code() == Some(ErrorCode::Unsupported) => {}
+            result => result?,
+        }
+        let Some(frame_tab) = self.frame.tab_mut(&tab.0) else {
+            return Ok(());
+        };
+        frame_tab.loading = true;
+        frame_tab.navigation_error = None;
+        let socket = self.endpoint.socket.clone();
+        let token = self.token.clone();
+        let id = tab.0.clone();
+        let handle = self.loads.spawn(async move {
+            // A Client serves one request at a time. Keep the frame's
+            // request connection free for tab controls and event handling.
+            let mut client = Client::connect(&socket, &token).await?;
+            match navigation {
+                Navigation::Submit(url) => client.navigate(&tab, &url).await,
+                Navigation::Back => client.back(&tab).await,
+                Navigation::Forward => client.forward(&tab).await,
+                Navigation::Reload => client.reload(&tab).await,
+            }
+        });
+        self.load_handles.insert(id, handle);
+        Ok(())
+    }
+
+    fn cancel_load(&mut self, tab: &str) -> Option<Id> {
+        let handle = self.load_handles.remove(tab)?;
+        handle.abort();
+        Some(handle.id())
+    }
+
+    async fn stop_load(&mut self, tab: &Tab) -> Result<()> {
+        if let Some(id) = self.cancel_load(&tab.0) {
+            // Let the cancelled task close its socket before sending Stop
+            // on the window's separate request connection.
+            while let Some(completed) = self.loads.join_next_with_id().await {
+                if completed.as_ref().map_or_else(JoinError::id, |(id, _)| *id) == id {
+                    break;
+                }
+                finish_load(&mut self.frame, &mut self.load_handles, completed);
+            }
+            if let Some(tab) = self.frame.tab_mut(&tab.0) {
+                tab.loading = tab.browser_loading;
+            }
+        }
+        // A peer may be navigating even if its start event hasn't arrived.
+        match self.requests.stop(tab).await {
+            // A peer may have closed the tab before its TabClosed event arrived.
+            Err(error) if error.code() == Some(ErrorCode::UnknownTab) => {}
+            result => result?,
+        }
+        if let Some(tab) = self.frame.tab_mut(&tab.0) {
+            tab.set_browser_loading(false);
+        }
+        Ok(())
+    }
+
+    /// Wait for a browser event or consume a finished navigation. Both
+    /// waits are cancellation safe when the window receives a user action.
+    pub async fn recv(&mut self) -> Result<SessionEvent> {
+        tokio::select! {
+            event = self.events.next() => event?
+                .map(SessionEvent::Browser)
+                .ok_or_else(|| Error::Protocol("The browser service disconnected.".into())),
+            completed = self.loads.join_next_with_id(), if !self.loads.is_empty() => {
+                finish_load(&mut self.frame, &mut self.load_handles, completed.expect("nonempty navigation set"));
+                Ok(SessionEvent::NavigationFinished)
+            }
+        }
+    }
+
+    /// Apply a received event. History flags are read in response to
+    /// history-changing events since those events do not carry the flags.
+    pub async fn apply_event(&mut self, event: &Event) -> Result<()> {
+        self.frame.apply(event);
+        match event {
+            Event::Lagged { .. } => {
+                self.events = subscribe(&self.endpoint, &self.token).await?;
+                self.frame.replace_tabs(self.requests.list_tabs().await?);
+                self.load_handles.retain(|id, handle| {
+                    let exists = self.frame.tabs().iter().any(|tab| &tab.tab.0 == id);
+                    if !exists {
+                        handle.abort();
+                    }
+                    exists
+                });
+            }
+            Event::TabClosed { tab } => {
+                self.cancel_load(tab);
+            }
+            Event::BrowserExited { .. } => {
+                self.loads.abort_all();
+                self.load_handles.clear();
+            }
+            Event::NavigationCommitted { tab, .. }
+            | Event::UrlChanged { tab, .. }
+            | Event::LoadState {
+                tab,
+                state: LoadState::Complete,
+            } => {
+                if let Err(error) = self.refresh_history(&Tab(tab.clone())).await
+                    && !matches!(error, Error::Service(_))
+                {
+                    return Err(error);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn refresh_history(&mut self, id: &Tab) -> Result<()> {
+        let info = self.requests.tab_info(id).await?;
+        if let Some(tab) = self.frame.tab_mut(&id.0) {
+            tab.can_go_back = info.can_go_back;
+            tab.can_go_forward = info.can_go_forward;
+        }
+        Ok(())
+    }
+}
+
+async fn subscribe(endpoint: &Endpoint, token: &str) -> Result<Subscription> {
+    Client::connect(&endpoint.socket, token)
+        .await?
+        .subscribe()
+        .await
+}
+
+pub fn navigation_url(address: &str) -> std::result::Result<String, ActionError> {
+    let address = address.trim();
+    // A scheme only counts at the start, so a bare host may carry a URL in its query.
+    let has_scheme = address.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    let full = if has_scheme || address == "about:blank" {
+        address.to_owned()
+    } else {
+        format!("https://{address}")
+    };
+    let url = url::Url::parse(&full).map_err(|_| ActionError::InvalidAddress)?;
+    match url.scheme() {
+        "http" | "https" => Ok(url.into()),
+        "about" if address == "about:blank" => Ok(full),
+        _ => Err(ActionError::InvalidAddress),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Event, Frame, HashMap, JoinSet, LoadState, Tab, finish_load, navigation_url};
+
+    #[test]
+    fn browser_loading_events_update_only_their_tab() {
+        let mut frame = Frame::default();
+        let active = Tab("active".into());
+        let background = Tab("background".into());
+        frame.opened(active);
+        frame.opened(background.clone());
+
+        for (state, loading) in [
+            (LoadState::Loading, true),
+            (LoadState::Interactive, true),
+            (LoadState::Complete, false),
+        ] {
+            frame.apply(&Event::LoadState {
+                tab: background.0.clone(),
+                state,
+            });
+            assert_eq!(frame.tabs()[1].loading, loading, "{state:?}");
+            assert!(!frame.active().unwrap().loading);
+        }
+
+        let url = "https://example.com/".to_owned();
+        frame.apply(&Event::NavigationStarted {
+            tab: background.0.clone(),
+            url: url.clone(),
+        });
+        assert!(frame.tabs()[1].loading);
+        frame.apply(&Event::NavigationFailed {
+            tab: background.0,
+            url,
+        });
+        assert!(!frame.tabs()[1].loading);
+        assert!(frame.tabs()[1].navigation_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn panicked_load_only_fails_its_own_tab() {
+        let mut frame = Frame::default();
+        for id in ["healthy", "panicked"] {
+            frame.opened(Tab(id.into()));
+            frame.tab_mut(id).unwrap().loading = true;
+        }
+        let mut tasks = JoinSet::new();
+        let healthy = tasks.spawn(std::future::pending());
+        let panicked = tasks.spawn(async { panic!("injected navigation panic") });
+        let mut handles =
+            HashMap::from([("healthy".into(), healthy), ("panicked".into(), panicked)]);
+
+        finish_load(
+            &mut frame,
+            &mut handles,
+            tasks.join_next_with_id().await.unwrap(),
+        );
+
+        assert!(frame.active().unwrap().loading);
+        assert!(frame.active().unwrap().navigation_error.is_none());
+        assert_eq!(handles.len(), 1);
+        let failed = frame.tab_mut("panicked").unwrap();
+        assert!(!failed.loading);
+        assert!(
+            failed
+                .navigation_error
+                .as_deref()
+                .unwrap()
+                .contains("injected navigation panic")
+        );
+    }
+
+    #[test]
+    fn navigation_commit_clears_only_its_tabs_error() {
+        let mut frame = Frame::default();
+        for id in ["active", "background"] {
+            frame.opened(Tab(id.into()));
+            frame.tab_mut(id).unwrap().navigation_error = Some("Earlier failure".into());
+        }
+
+        frame.apply(&Event::NavigationCommitted {
+            tab: "background".into(),
+            url: "https://example.com/".into(),
+        });
+
+        assert_eq!(
+            frame.active().unwrap().navigation_error.as_deref(),
+            Some("Earlier failure")
+        );
+        let background = frame.tab_mut("background").unwrap();
+        assert_eq!(background.url, "https://example.com/");
+        assert!(background.navigation_error.is_none());
+    }
+
+    #[test]
+    fn browser_exit_explains_the_reason_until_a_new_tab_opens() {
+        for (crashed, message) in [
+            (false, "The browser stopped. Open a new tab to continue."),
+            (true, "The browser crashed. Open a new tab to continue."),
+        ] {
+            let mut frame = Frame::default();
+            frame.opened(Tab("old".into()));
+            frame.apply(&Event::BrowserExited { crashed });
+            assert!(frame.tabs().is_empty());
+            assert!(frame.active().is_none());
+            assert_eq!(frame.browser_exit_message(), Some(message));
+
+            let new_tab = Tab("new".into());
+            frame.apply(&Event::TabOpened {
+                tab: new_tab.0.clone(),
+            });
+            assert_eq!(frame.active().unwrap().tab, new_tab);
+            assert!(frame.browser_exit_message().is_none());
+        }
+    }
+
+    #[test]
+    fn bare_host_with_url_in_query_gets_https() {
+        assert_eq!(
+            navigation_url("example.com/login?next=https://example.com/home").unwrap(),
+            "https://example.com/login?next=https://example.com/home"
+        );
+    }
+
+    #[test]
+    fn explicit_scheme_is_kept_and_checked() {
+        assert_eq!(
+            navigation_url(" http://example.com ").unwrap(),
+            "http://example.com/"
+        );
+        assert!(navigation_url("file:///etc/passwd").is_err());
+        assert_eq!(navigation_url("about:blank").unwrap(), "about:blank");
+    }
+}

@@ -1,5 +1,5 @@
 //! #608's dependency direction, checked on the workspace's real graph:
-//! `mcp, cli, bench → sdk → protocol ← service → engine`. The backends
+//! `mcp, cli, bench, shell → sdk → protocol ← service → engine`. The backends
 //! depend on `engine`, and the standalone WebKit crate has no service caller.
 //! The hosted backend (#676) also speaks the host messages of `protocol`: it
 //! forwards calls to an app, so those types are its interface.
@@ -34,6 +34,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-sdk", &["clast-browser-protocol"]),
     ("clast-browser-mcp", &["clast-browser-sdk"]),
     ("clast-browser-cli", &["clast-browser-sdk"]),
+    ("clast-browser-shell", &["clast-browser-sdk"]),
     // The memory bench (#613) drives running daemons as a client.
     ("clast-browser-bench", &["clast-browser-sdk"]),
 ];
