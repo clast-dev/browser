@@ -194,8 +194,8 @@ person's hosted workspace from the start.
 1. **WKWebView cannot be driven reliably while unparented or occluded.** If
    snapshot, screenshot or JavaScript-event input fail, agents lose the tab
    whenever the person hides it. The host would then have to be a
-   service-spawned helper, and this decision reopens. This is untested.
-   #654's first acceptance test checks it.
+   service-spawned helper, and this decision reopens. #654's native fixture
+   checks this in both states.
 2. **A supported public macOS API embeds a WKWebView owned by another process,
    with working focus, input and overlays.** Then B wins.
 
@@ -208,6 +208,27 @@ agent liveness now depends on a GUI app's main thread, so a hung or closed shell
 stalls every agent call on hosted tabs, and hosted tabs get none of the
 shared-browser saving. The timeouts and `host_unavailable` bound the stall; they
 do not remove it.
+
+## AppKit host fixture (#654)
+
+`WebKitContext::view` returns the open tab's `WKWebView` on the AppKit main
+thread. The host sets its frame and can add it to its own `NSView` hierarchy
+or remove it. The context owns navigation and its delegate. Closing the tab
+detaches the view.
+
+From `browser/`, run
+`cargo test --locked -p clast-browser-engine-webkit --test native_fixtures`
+in a logged-in macOS desktop session. The fixture pumps AppKit on the main
+thread and runs engine calls on a Tokio worker. It navigates, snapshots,
+captures a rendered PNG, clicks and types with the view unparented, visible
+in a host window and fully covered by a second opaque window. It checks
+`NSWindow.occlusionState` before and after the covered run, then verifies
+that closing the tab removed the view from the host.
+
+The fixture checks typed `Unsupported` errors for trace and recording.
+Request mocking is outside the engine and socket APIs. The fixture checks
+WebKit's full capability list. A typed mock rejection has no callable
+operation to exercise.
 
 ## As built (#676)
 

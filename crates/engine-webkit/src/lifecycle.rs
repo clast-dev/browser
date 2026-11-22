@@ -67,6 +67,7 @@ impl Drop for Tab {
             self.view.setNavigationDelegate(None);
             self.view.stopLoading();
         }
+        self.view.removeFromSuperview();
     }
 }
 
@@ -122,6 +123,10 @@ fn context(id: u64, _: MainThreadMarker) -> Result<Rc<NativeContext>> {
     CONTEXTS
         .with(|contexts| contexts.borrow().get(&id).cloned())
         .ok_or_else(|| EngineError::Engine("WebKit context is closed".into()))
+}
+
+pub(super) fn tab_view(id: u64, mtm: MainThreadMarker, tab: &TabId) -> Result<Retained<WKWebView>> {
+    Ok(context(id, mtm)?.tab(tab, false)?.view.clone())
 }
 
 async fn with_context<T: Send + 'static>(

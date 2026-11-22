@@ -1,14 +1,19 @@
+use std::future::Future;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clast_browser_engine::{Area, Capability, Context, Engine, EngineError, Result, TabId};
 use clast_browser_engine_webkit::WebKitEngine;
-use objc2::MainThreadMarker;
-use objc2::rc::autoreleasepool;
-use objc2_app_kit::NSApplication;
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop, NSURL};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSBackingStoreType, NSColor, NSEventMask, NSView, NSWindow,
+    NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
+};
+use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop, NSSize, NSURL};
+use tokio::runtime::Runtime;
 
 pub(super) fn run() {
     // A timeout on the async task alone cannot catch an AppKit call that
@@ -25,7 +30,8 @@ pub(super) fn run() {
     autoreleasepool(|_| {
         let mtm =
             MainThreadMarker::new().expect("WKWebView test must run on the process main thread");
-        let _app = NSApplication::sharedApplication(mtm);
+        let app = NSApplication::sharedApplication(mtm);
+        app.finishLaunching();
         let run_loop = NSRunLoop::currentRunLoop();
         let engine = WebKitEngine::new(mtm);
         let counter = fixture_url("counter.html");
@@ -38,22 +44,178 @@ pub(super) fn run() {
             .enable_all()
             .build()
             .expect("start fixture test runtime");
-        let worker = runtime.spawn(exercise(engine, [counter, other, form, covered, tall]));
-
-        while !worker.is_finished() {
-            autoreleasepool(|_| {
-                // SAFETY: Foundation initializes this immutable mode constant.
-                let mode = unsafe { NSDefaultRunLoopMode };
-                run_loop.runMode_beforeDate(mode, &NSDate::dateWithTimeIntervalSinceNow(0.01));
-            });
-        }
-        if let Err(error) = runtime.block_on(worker) {
-            std::panic::resume_unwind(error.into_panic());
-        }
+        exercise_host(mtm, &runtime, &run_loop);
+        run_on_worker(
+            &runtime,
+            &run_loop,
+            exercise(engine, [counter, other, form, covered, tall]),
+        );
     });
     finished.send(()).expect("fixture watchdog");
     watchdog.join().expect("join fixture watchdog");
     println!("native WebKit fixtures passed");
+}
+
+fn pump(run_loop: &NSRunLoop) {
+    autoreleasepool(|_| {
+        // SAFETY: Foundation initializes this immutable mode constant.
+        let mode = unsafe { NSDefaultRunLoopMode };
+        run_loop.runMode_beforeDate(mode, &NSDate::dateWithTimeIntervalSinceNow(0.01));
+        let mtm = MainThreadMarker::new().expect("pump AppKit on the main thread");
+        let app = NSApplication::sharedApplication(mtm);
+        // WindowServer occlusion changes arrive as AppKit events.
+        if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::Any,
+            Some(&NSDate::distantPast()),
+            mode,
+            true,
+        ) {
+            app.sendEvent(&event);
+        }
+    });
+}
+
+fn run_on_worker<T: Send + 'static>(
+    runtime: &Runtime,
+    run_loop: &NSRunLoop,
+    future: impl Future<Output = T> + Send + 'static,
+) -> T {
+    let worker = runtime.spawn(future);
+    while !worker.is_finished() {
+        pump(run_loop);
+    }
+    runtime
+        .block_on(worker)
+        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+}
+
+fn exercise_host(mtm: MainThreadMarker, runtime: &Runtime, run_loop: &NSRunLoop) {
+    let engine = WebKitEngine::new(mtm);
+    let (context, tab) = run_on_worker(runtime, run_loop, async move {
+        let context = engine.create_context().await.expect("create host context");
+        let tab = context.open_tab(None).await.expect("open host tab");
+        (context, tab)
+    });
+    let view = context.view(mtm, &tab).expect("get host tab view");
+    assert!(view.window().is_none(), "tab starts unparented");
+    let (context, tab) = run_on_worker(runtime, run_loop, async move {
+        exercise_hosted_page(&context, &tab, "unparented")
+            .await
+            .expect("drive the unparented view");
+        (context, tab)
+    });
+    println!("WebKit hosting tripwire passed for unparented view");
+
+    let frame = NSRect::new(NSPoint::ZERO, NSSize::new(480.0, 320.0));
+    let window = test_window(mtm, frame);
+    let parent = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    window.setContentView(Some(&parent));
+    view.setFrame(parent.bounds());
+    parent.addSubview(&view);
+    assert_eq!(view.window().as_deref(), Some(&*window));
+    window.center();
+    window.orderFrontRegardless();
+    wait_for_occlusion(run_loop, &window, false);
+    let (context, tab) = run_on_worker(runtime, run_loop, async move {
+        exercise_hosted_page(&context, &tab, "visible host")
+            .await
+            .expect("drive the visible host");
+        (context, tab)
+    });
+
+    // An opaque, equally sized window above the host covers it without
+    // removing the host from the screen list or detaching the view.
+    let cover = test_window(mtm, window.frame());
+    cover.setBackgroundColor(Some(&NSColor::blackColor()));
+    cover.orderWindow_relativeTo(NSWindowOrderingMode::Above, window.windowNumber());
+    wait_for_occlusion(run_loop, &window, true);
+    assert!(window.isVisible(), "occluded host stays ordered onscreen");
+    assert_eq!(view.window().as_deref(), Some(&*window));
+    let (context, tab) = run_on_worker(runtime, run_loop, async move {
+        exercise_hosted_page(&context, &tab, "occluded host")
+            .await
+            .expect("drive the occluded host");
+        context.close_tab(&tab).await.expect("close host tab");
+        assert_unknown_tab(&tab, context.tab_info(&tab).await);
+        (context, tab)
+    });
+    assert!(
+        !window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible)
+    );
+    assert!(matches!(context.view(mtm, &tab), Err(EngineError::UnknownTab(id)) if id == tab.0));
+    assert!(parent.subviews().is_empty(), "close detaches the view");
+    cover.close();
+    window.close();
+    println!("WebKit hosting tripwire passed for occluded window");
+}
+
+fn test_window(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSWindow> {
+    // SAFETY: this is the AppKit thread, and Retained owns the window.
+    let window = unsafe {
+        let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Borderless,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        window.setReleasedWhenClosed(false);
+        window
+    };
+    window.setHasShadow(false);
+    window.setOpaque(true);
+    window
+}
+
+fn wait_for_occlusion(run_loop: &NSRunLoop, window: &NSWindow, occluded: bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while window
+        .occlusionState()
+        .contains(NSWindowOcclusionState::Visible)
+        == occluded
+    {
+        assert!(
+            Instant::now() < deadline,
+            "host window did not reach occluded={occluded}: {:?}",
+            window.occlusionState()
+        );
+        pump(run_loop);
+    }
+}
+
+async fn exercise_hosted_page(context: &impl Context, tab: &TabId, state: &str) -> Result<()> {
+    context.navigate(tab, &fixture_url("counter.html")).await?;
+    let snapshot = context.snapshot(tab).await?;
+    assert!(
+        snapshot.text.contains("Count: 0"),
+        "{state}: {}",
+        snapshot.text
+    );
+    let screenshot = context.screenshot(tab, &Area::Viewport).await?;
+    assert_eq!(screenshot.revision, snapshot.revision, "{state}");
+    assert_rendered_png(state, &screenshot.png);
+    let button = snapshot
+        .text
+        .lines()
+        .find(|line| line.contains("Add one"))
+        .unwrap_or_else(|| panic!("{state}: snapshot missing Add one: {}", snapshot.text));
+    context.click(tab, ref_of(button)).await?;
+    let after = context.snapshot(tab).await?;
+    assert!(after.text.contains("Count: 1"), "{state}: {}", after.text);
+
+    context.navigate(tab, &fixture_url("form.html")).await?;
+    let form = context.snapshot(tab).await?;
+    let field = form
+        .text
+        .lines()
+        .find(|line| line.contains("textbox \"Name\""))
+        .unwrap_or_else(|| panic!("{state}: snapshot missing Name: {}", form.text));
+    context.type_text(tab, ref_of(field), "Ada").await?;
+    let typed = context.snapshot(tab).await?;
+    assert!(typed.text.contains("Hello Ada"), "{state}: {}", typed.text);
+    Ok(())
 }
 
 fn fixture_url(name: &str) -> String {

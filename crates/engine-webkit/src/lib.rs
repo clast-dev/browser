@@ -11,6 +11,8 @@ use clast_browser_engine::{
     Area, Capability, Context, Engine, PageSnapshot, Result, Screenshot, TabId, TabInfo,
 };
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_web_kit::WKWebView;
 
 /// An async handle to native WebKit contexts on the process's main thread.
 ///
@@ -54,6 +56,17 @@ impl Engine for WebKitEngine {
 /// A group of tabs sharing a single ephemeral website data store.
 pub struct WebKitContext {
     id: u64,
+}
+
+impl WebKitContext {
+    /// Gets an open tab's view on the AppKit thread so the host can size it,
+    /// attach it to its own view hierarchy, or detach it again.
+    ///
+    /// The context owns navigation and the view's navigation delegate. Closing
+    /// the tab or dropping the context detaches the view from its superview.
+    pub fn view(&self, mtm: MainThreadMarker, tab: &TabId) -> Result<Retained<WKWebView>> {
+        lifecycle::tab_view(self.id, mtm, tab)
+    }
 }
 
 impl Drop for WebKitContext {
