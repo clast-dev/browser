@@ -58,6 +58,11 @@ fn descendant<T: objc2::Message + objc2::DowncastTarget>(view: &NSView) -> Optio
     })
 }
 
+/// The vertical center of the sidebar's tab row at `index`.
+fn tab_row(index: u32) -> f64 {
+    87. + 32. * f64::from(index)
+}
+
 fn click(view: &NSView, x: f64, y: f64) {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     let window = view.window().unwrap();
@@ -357,7 +362,7 @@ async fn idle_tab_keeps_still_and_metadata_and_wakes_on_click(
         println!("CAPTURE window={}", chrome.window().unwrap().windowNumber());
         delay(cx, Duration::from_secs(3)).await;
     }
-    click(&chrome, 70. + 3. * 180., 24.);
+    click(&chrome, 70., tab_row(3));
     wait_for(cx, "media tab selected", Duration::from_secs(10), |cx| {
         cx.read_entity(&app.shell, |shell, _| {
             (shell.frame().active()?.tab == media).then_some(())
@@ -379,7 +384,7 @@ async fn idle_tab_keeps_still_and_metadata_and_wakes_on_click(
     }
     assert_eq!(media_state(&page).await, WKMediaPlaybackState::Playing);
     drop(page);
-    click(&chrome, 70. + 180., 24.);
+    click(&chrome, 70., tab_row(1));
     wait_for(cx, "idle tab to sleep", Duration::from_secs(10), |cx| {
         app.asleep(cx, &first).then_some(())
     })
@@ -391,7 +396,7 @@ async fn idle_tab_keeps_still_and_metadata_and_wakes_on_click(
     println!("ok active_and_exempt_tabs_survive_the_idle_timeout");
 
     hold.hold.store(true, Ordering::Relaxed);
-    click(&chrome, 70., 24.);
+    click(&chrome, 70., tab_row(0));
     let still = wait_for(
         cx,
         "last-look image in the slot",

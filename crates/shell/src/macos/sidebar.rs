@@ -1,0 +1,328 @@
+use gpui::{Context, MouseButton, SharedString, div, prelude::*, px, relative};
+use gpui_component::{
+    Disableable as _, Icon, Placement, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    tooltip::Tooltip,
+};
+use gpui_kit_assets::IconName;
+
+use super::{Shell, theme};
+use crate::{Action, FrameTab, save_sidebar_collapsed, usage_label};
+
+pub(super) const SIDEBAR_WIDTH: f32 = 200.;
+pub(super) const RAIL_WIDTH: f32 = 52.;
+/// The header's height, which also holds the traffic lights in the sidebar.
+pub(super) const TOOLBAR_HEIGHT: f32 = 44.;
+/// Where the traffic lights end, measured from the window's leading edge.
+pub(super) const TRAFFIC_LIGHTS_END: f32 = 76.;
+/// Toolbar buttons have fixed point sizes, whatever the theme's base size.
+pub(super) const TOOLBAR_BUTTON: f32 = 28.;
+const ROW_HEIGHT: f32 = 30.;
+
+impl Shell {
+    pub(super) fn sidebar_width(&self) -> f32 {
+        if self.sidebar_collapsed {
+            RAIL_WIDTH
+        } else {
+            SIDEBAR_WIDTH
+        }
+    }
+
+    pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        if let Some(dir) = &self.preferences
+            && let Err(error) = save_sidebar_collapsed(dir, self.sidebar_collapsed)
+        {
+            self.error = Some(format!("Could not save the sidebar setting: {error}"));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sidebar_button(&self, cx: &mut Context<Self>) -> Button {
+        let label = if self.sidebar_collapsed {
+            "Show sidebar"
+        } else {
+            "Hide sidebar"
+        };
+        Button::new("toggle-sidebar")
+            .ghost()
+            .size(px(TOOLBAR_BUTTON))
+            .icon(if self.sidebar_collapsed {
+                IconName::PanelLeftOpen
+            } else {
+                IconName::PanelLeftClose
+            })
+            .tooltip(label)
+            .tooltip_placement(Placement::Bottom)
+            .accessibility_label(label)
+            .on_click(cx.listener(|shell, click: &gpui::ClickEvent, window, cx| {
+                shell.restore_page_after_click(click, window, cx);
+                shell.toggle_sidebar(cx);
+            }))
+    }
+
+    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let collapsed = self.sidebar_collapsed;
+        div()
+            .id("sidebar")
+            .w(px(self.sidebar_width()))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(theme::LINE)
+            // The traffic lights sit in this strip; it also moves the window.
+            .child(
+                self.window_drag_area("sidebar-titlebar", cx)
+                    .h(px(TOOLBAR_HEIGHT)),
+            )
+            .child(
+                div()
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .map(|header| {
+                        if collapsed {
+                            header.justify_center()
+                        } else {
+                            header
+                                .justify_between()
+                                .pl(px(14.))
+                                .pr(px(9.))
+                                .text_size(theme::TEXT_XS)
+                                .text_color(theme::FG_3)
+                                .child("TABS")
+                        }
+                    })
+                    .child(
+                        Button::new("new-tab")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip("New tab (⌘T)")
+                            .tooltip_placement(Placement::Right)
+                            .accessibility_label("New tab")
+                            .disabled(!self.can_act())
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.send(Action::Open, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("tabs")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .px(px(6.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.tab_scroll)
+                    .children(self.frame.tabs().iter().map(|tab| self.tab_row(tab, cx))),
+            )
+            .child(self.usage_footer())
+    }
+
+    fn tab_row(&self, tab: &FrameTab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let active = self
+            .frame
+            .active()
+            .is_some_and(|active| active.tab == tab.tab);
+        let label = tab_label(tab);
+        let select = tab.tab.clone();
+        let close = tab.tab.clone();
+        let asleep = self.tab_is_asleep(&tab.tab);
+        let tooltip: SharedString = if asleep {
+            format!("{label} (sleeping)").into()
+        } else {
+            label.clone()
+        };
+        let row = div()
+            .id(SharedString::from(format!("tab-{}", tab.tab.0)))
+            .group("tab-row")
+            .relative()
+            .h(px(ROW_HEIGHT))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded(theme::RADIUS_SM)
+            .text_size(theme::TEXT_SM)
+            .text_color(if active { theme::FG } else { theme::FG_2 })
+            .when(active, |row| row.bg(theme::SURFACE_2))
+            .when(!active, |row| row.hover(|row| row.bg(theme::SURFACE)))
+            // A sleeping tab shows its last screenshot until selected (#671).
+            .when(asleep, |row| row.opacity(0.55))
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                shell.send(Action::Select(select.clone()), cx);
+            }))
+            .child(favicon(tab, &label));
+        if self.sidebar_collapsed {
+            return row.justify_center().when(tab.loading, |row| {
+                row.child(activity_dot().absolute().top(px(5.)).right(px(7.)))
+            });
+        }
+        row.pl(px(8.))
+            .pr(px(3.))
+            .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+            .when(asleep, |row| {
+                row.child(
+                    Icon::new(IconName::Moon)
+                        .size(px(12.))
+                        .text_color(theme::FG_3),
+                )
+            })
+            .when(tab.loading, |row| row.child(activity_dot()))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    // The active row keeps its close button; others show it on hover.
+                    .when(!active, |slot| {
+                        slot.invisible()
+                            .group_hover("tab-row", |slot| slot.visible())
+                    })
+                    .child(
+                        Button::new(SharedString::from(format!("close-{}", tab.tab.0)))
+                            .ghost()
+                            .small()
+                            .size(px(22.))
+                            .icon(IconName::Close)
+                            .tooltip("Close tab (⌘W)")
+                            .tooltip_placement(Placement::Right)
+                            .accessibility_label(format!("Close {label}"))
+                            .disabled(!self.can_act())
+                            .on_click(cx.listener(
+                                move |shell, click: &gpui::ClickEvent, window, cx| {
+                                    shell.restore_page_after_click(click, window, cx);
+                                    shell.send(Action::Close(close.clone()), cx);
+                                },
+                            )),
+                    ),
+            )
+    }
+
+    fn usage_footer(&self) -> impl IntoElement {
+        let usage = self.frame.usage();
+        let label = usage.map(usage_label);
+        div()
+            .id("usage")
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(32.))
+            .px(px(10.))
+            .border_t_1()
+            .border_color(theme::LINE)
+            .text_size(theme::TEXT_XS)
+            .text_color(theme::FG_3)
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .when(self.sidebar_collapsed, |footer| footer.justify_center())
+            .when_some(usage, |footer, usage| {
+                footer
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(theme::POSITIVE),
+                    )
+                    .child(if self.sidebar_collapsed {
+                        format!("{}", usage.loaded_tabs)
+                    } else {
+                        label.clone().unwrap_or_default()
+                    })
+            })
+            .when_some(label, |footer, label| {
+                footer.tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            })
+    }
+
+    /// An empty strip of chrome that moves the window, as a title bar would.
+    pub(super) fn window_drag_area(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .flex_shrink_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, event: &gpui::MouseDownEvent, window, _| {
+                    // A button that took the press prevents the default.
+                    let free = !window.default_prevented();
+                    shell.drag_window = free && event.click_count == 1;
+                    if free && event.click_count == 2 {
+                        window.titlebar_double_click();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|shell, _, _, _| shell.drag_window = false),
+            )
+            .on_mouse_move(
+                cx.listener(|shell, event: &gpui::MouseMoveEvent, window, _| {
+                    if std::mem::take(&mut shell.drag_window)
+                        && event.pressed_button == Some(MouseButton::Left)
+                    {
+                        window.start_window_move();
+                    }
+                }),
+            )
+    }
+}
+
+fn tab_label(tab: &FrameTab) -> SharedString {
+    let title = tab.title.trim();
+    if !title.is_empty() && title != "about:blank" {
+        title.to_owned()
+    } else if tab.url == "about:blank" {
+        "New tab".into()
+    } else {
+        tab.url.clone()
+    }
+    .into()
+}
+
+/// The service reports no favicons, so each row shows its host's initial.
+fn favicon(tab: &FrameTab, label: &str) -> impl IntoElement {
+    let host = url::Url::parse(&tab.url).ok().and_then(|url| {
+        url.host_str()
+            .map(|host| host.trim_start_matches("www.").to_owned())
+    });
+    // An IP address has no useful initial, so it falls back to the title.
+    let initial = host
+        .as_deref()
+        .filter(|host| host.starts_with(char::is_alphabetic))
+        .unwrap_or(label)
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or_else(String::new, |c| c.to_uppercase().collect());
+    div()
+        .size(px(16.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::RADIUS_XS)
+        .bg(theme::SURFACE_3)
+        .text_color(theme::FG)
+        .text_size(px(9.))
+        .line_height(relative(1.))
+        .font_weight(gpui::FontWeight::BOLD)
+        .child(initial)
+}
+
+fn activity_dot() -> gpui::Div {
+    div()
+        .size(px(6.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(theme::INFO)
+}

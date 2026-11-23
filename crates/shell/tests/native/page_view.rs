@@ -27,6 +27,21 @@ use tokio::sync::{Notify, oneshot};
 
 type ShellWindow = WindowHandle<Root>;
 
+// Chrome geometry in points from the window's top-left corner, with the
+// sidebar expanded: a 44-point header beside a 200-point sidebar.
+const SIDEBAR_WIDTH: f64 = 200.;
+const PAGE_INSET: f64 = 8.;
+const TOOLBAR_Y: f64 = 22.;
+// 28-point buttons, 4 points apart, after the sidebar button at x = 210.
+const BACK: (f64, f64) = (256., TOOLBAR_Y);
+const FORWARD: (f64, f64) = (288., TOOLBAR_Y);
+const RELOAD: (f64, f64) = (320., TOOLBAR_Y);
+
+/// The vertical center of the sidebar's tab row `index`.
+fn tab_row(index: u32) -> f64 {
+    87. + 32. * f64::from(index)
+}
+
 fn chrome(window: &Window) -> &NSView {
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).unwrap().as_raw()
     else {
@@ -468,7 +483,7 @@ async fn hosted_page_navigation_updates_shell_chrome(
     assert_eq!(javascript(page, "location.href").await, b);
     println!("ok hosted_link_click_updates_shell_chrome");
 
-    click(chrome, 24., 68.);
+    click(chrome, BACK.0, BACK.1);
     wait_for_page_chrome(
         cx,
         shell,
@@ -523,7 +538,7 @@ async fn hosted_toolbar_controls_the_mounted_page(
     wait_for_page_chrome(cx, shell, &b, "Page B", (true, false), "typed URL B").await;
     assert_eq!(javascript(&page, "location.href").await, b);
 
-    click(&chrome, 24., 68.);
+    click(&chrome, BACK.0, BACK.1);
     wait_for_page_chrome(
         cx,
         shell,
@@ -534,7 +549,7 @@ async fn hosted_toolbar_controls_the_mounted_page(
     )
     .await;
     assert_eq!(javascript(&page, "location.href").await, a);
-    click(&chrome, 60., 68.);
+    click(&chrome, FORWARD.0, FORWARD.1);
     wait_for_page_chrome(
         cx,
         shell,
@@ -560,7 +575,7 @@ async fn hosted_toolbar_controls_the_mounted_page(
         })
         .await
         .unwrap();
-    click(&chrome, 96., 68.);
+    click(&chrome, RELOAD.0, RELOAD.1);
     assert!(page_has_focus(&page), "Reload returns focus to the page");
     let mut agent = runtime
         .spawn(async move {
@@ -615,7 +630,7 @@ async fn hosted_toolbar_controls_the_mounted_page(
     cx.background_executor()
         .timer(Duration::from_millis(300))
         .await;
-    click(&chrome, 96., 68.);
+    click(&chrome, RELOAD.0, RELOAD.1);
     wait_for(cx, "Stop to end the held hosted load", |cx| {
         cx.read_entity(shell, |shell, _| {
             let tab = shell.frame().active()?;
@@ -679,7 +694,7 @@ async fn hosted_toolbar_controls_the_mounted_page(
     cx.background_executor()
         .timer(Duration::from_millis(300))
         .await;
-    click(&chrome, 96., 68.);
+    click(&chrome, RELOAD.0, RELOAD.1);
     wait_for(cx, "Stop to end the agent's held load", |cx| {
         cx.read_entity(shell, |shell, _| {
             let tab = shell.frame().active()?;
@@ -719,7 +734,7 @@ async fn hosted_toolbar_controls_the_mounted_page(
         })
     })
     .await;
-    click(&chrome, 250., 24.);
+    click(&chrome, 70., tab_row(1));
     let seeded_page = wait_for(cx, "seeded page to mount", |cx| {
         mounted(cx, window).filter(|mounted| mounted != &page)
     })
@@ -748,7 +763,7 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     .await;
     let page = mounted(cx, window).unwrap();
     let original_width = page.frame().size.width;
-    let pick = || click(&chrome, chrome.bounds().size.width - 110., 68.);
+    let pick = || click(&chrome, chrome.bounds().size.width - 110., TOOLBAR_Y);
     let picking = |cx: &mut AsyncApp| {
         cx.read_entity(shell, |shell, _| {
             let frame = shell.frame();
@@ -841,6 +856,63 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     })
     .await;
     println!("ok native_picker_queues_a_note_and_draws_its_marker");
+}
+
+/// Save the window to `$CLAST_SHELL_CAPTURE_DIR/<name>.png` for PR evidence.
+fn capture(window: &NSWindow, name: &str) {
+    let Some(dir) = std::env::var_os("CLAST_SHELL_CAPTURE_DIR") else {
+        return;
+    };
+    let path = PathBuf::from(dir).join(format!("{name}.png"));
+    let status = std::process::Command::new("screencapture")
+        .args(["-x", "-o", "-l", &window.windowNumber().to_string()])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "screencapture {name}: {status}");
+}
+
+async fn sidebar_collapses_to_a_rail(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+) {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    let page = mounted(cx, window).unwrap();
+    let expanded = page.frame().size.width;
+    capture(&native, "sidebar-expanded");
+
+    click(&chrome, 224., TOOLBAR_Y);
+    // The rail frees 148 points; the open Notes panel takes part of them.
+    wait_for(cx, "the sidebar button collapses it to a rail", |_| {
+        (page.frame().size.width > expanded + 40.).then_some(())
+    })
+    .await;
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        // WebKit repaints the wider page a few frames after its frame changes.
+        cx.background_executor()
+            .timer(Duration::from_millis(500))
+            .await;
+    }
+    capture(&native, "sidebar-collapsed");
+
+    key(
+        &native,
+        "s",
+        1,
+        NSEventModifierFlags::Control | NSEventModifierFlags::Command,
+    );
+    // Check the shell's state, then the page width it settles to; the
+    // resize lands a few frames after the toggle.
+    wait_for(cx, "⌃⌘S expands the sidebar again", |cx| {
+        let collapsed = cx.update(|cx| shell.read(cx).sidebar_is_collapsed());
+        (!collapsed && (page.frame().size.width - expanded).abs() < 1.).then_some(())
+    })
+    .await;
+    println!("ok sidebar_collapses_from_its_button_and_shortcut");
 }
 
 async fn check_shell_page(
@@ -970,8 +1042,12 @@ async fn check_shell_page(
     // SAFETY: WebKit is still mounted in its AppKit parent on this thread.
     let parent = unsafe { page.superview() }.unwrap();
     assert_eq!(page.frame(), parent.bounds());
-    assert_eq!(parent.frame().size.width, 740.);
-    assert!(parent.frame().origin.y.abs() < 1. && parent.frame().size.height < 520.);
+    // The page card is inset from the sidebar and the window edges.
+    assert_eq!(
+        parent.frame().size.width,
+        740. - SIDEBAR_WIDTH - 2. * PAGE_INSET
+    );
+    assert!((parent.frame().origin.y - PAGE_INSET).abs() < 1. && parent.frame().size.height < 520.);
     let scale = native_window.backingScaleFactor();
     assert!(
         (page.convertRectToBacking(page.bounds()).size.width / page.bounds().size.width - scale)
@@ -1068,7 +1144,7 @@ async fn check_shell_page(
         view_menu_item("Allow Inspection").state(),
         NSControlStateValueOff
     );
-    click(&chrome, 70., 24.);
+    click(&chrome, 70., tab_row(0));
     wait_for(cx, "first tab to remount the original view", |cx| {
         (mounted(cx, window).as_ref() == Some(&page)).then_some(())
     })
@@ -1107,7 +1183,8 @@ async fn check_shell_page(
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
     );
     assert!(page_has_focus(&page));
-    click(&chrome, 172., 24.);
+    // The active row always shows its close button.
+    click(&chrome, 179., tab_row(0));
     wait_for(cx, "close to mount the neighboring tab", |cx| {
         (mounted(cx, window).as_ref() == Some(&second)).then_some(())
     })
@@ -1177,6 +1254,7 @@ async fn check_shell_page(
     println!("ok inspection_menu_items_need_a_tab");
     hosted_toolbar_controls_the_mounted_page(cx, window, &shell, &fixtures, socket, runtime).await;
     native_picker_queues_a_note_and_draws_its_marker(cx, window, &shell, &fixtures).await;
+    sidebar_collapses_to_a_rail(cx, window, &shell).await;
 }
 
 pub(crate) fn shell_mounts_the_default_workspace() {

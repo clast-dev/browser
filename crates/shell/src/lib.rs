@@ -10,10 +10,11 @@ pub use macos::{Shell, open_shell, open_shell_with_idle_timeout};
 mod sleep;
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use clast_browser_sdk::{
     Client, Endpoint, Error, ErrorCode, Event, LoadState, Notice, Result, Subscription, Tab,
-    TabSummary,
+    TabSummary, Usage,
 };
 
 mod notes;
@@ -85,6 +86,7 @@ pub struct Frame {
     browser_exit: Option<bool>,
     notes: NotesFrame,
     reloaded: Option<String>,
+    usage: Option<Usage>,
 }
 
 impl Frame {
@@ -94,6 +96,11 @@ impl Frame {
 
     pub fn tabs(&self) -> &[FrameTab] {
         &self.tabs
+    }
+
+    /// The workspace's loaded and unloaded tab counts, once the service reported them.
+    pub fn usage(&self) -> Option<&Usage> {
+        self.usage.as_ref()
     }
 
     pub fn active(&self) -> Option<&FrameTab> {
@@ -294,6 +301,7 @@ impl Session {
             result => result?,
         };
         frame.replace_tabs(tabs);
+        frame.usage = Some(requests.usage().await?);
         let mut session = Self {
             requests,
             events,
@@ -357,6 +365,14 @@ impl Session {
             Action::Stop(tab) => self.stop_load(&tab).await?,
             Action::Notes(action) => self.act_on_notes(action).await?,
         }
+        Ok(())
+    }
+
+    /// Re-read the loaded and unloaded tab counts after a tab opens, closes,
+    /// sleeps or wakes. The window calls it after publishing the change, so
+    /// the extra request never delays the chrome.
+    pub async fn refresh_usage(&mut self) -> Result<()> {
+        self.frame.usage = Some(self.requests.usage().await?);
         Ok(())
     }
 
@@ -528,6 +544,31 @@ async fn subscribe(endpoint: &Endpoint, token: &str) -> Result<Subscription> {
         .await
 }
 
+/// The sidebar footer's summary of [`Client::usage`].
+pub fn usage_label(usage: &Usage) -> String {
+    let tabs = usage.loaded_tabs + usage.unloaded_tabs;
+    let noun = if tabs == 1 { "tab" } else { "tabs" };
+    format!("{tabs} {noun} · {} loaded", usage.loaded_tabs)
+}
+
+const SIDEBAR_FILE: &str = "shell-sidebar";
+
+/// Whether the window's tab sidebar was last collapsed. The choice is kept
+/// in the service's state directory.
+pub fn sidebar_collapsed(state_dir: &Path) -> bool {
+    std::fs::read_to_string(state_dir.join(SIDEBAR_FILE))
+        .is_ok_and(|value| value.trim() == "collapsed")
+}
+
+pub fn save_sidebar_collapsed(state_dir: &Path, collapsed: bool) -> std::io::Result<()> {
+    let value = if collapsed {
+        "collapsed\n"
+    } else {
+        "expanded\n"
+    };
+    std::fs::write(state_dir.join(SIDEBAR_FILE), value)
+}
+
 pub fn navigation_url(address: &str) -> std::result::Result<String, ActionError> {
     let address = address.trim();
     // A scheme only counts at the start, so a bare host may carry a URL in its query.
@@ -552,7 +593,10 @@ pub fn navigation_url(address: &str) -> std::result::Result<String, ActionError>
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, Frame, HashMap, JoinSet, LoadState, Tab, finish_load, navigation_url};
+    use super::{
+        Event, Frame, HashMap, JoinSet, LoadState, Tab, Usage, finish_load, navigation_url,
+        save_sidebar_collapsed, sidebar_collapsed, usage_label,
+    };
 
     #[test]
     fn browser_loading_events_update_only_their_tab() {
@@ -702,5 +746,26 @@ mod tests {
         );
         assert!(navigation_url("file:///etc/passwd").is_err());
         assert_eq!(navigation_url("about:blank").unwrap(), "about:blank");
+    }
+
+    #[test]
+    fn usage_label_counts_loaded_and_unloaded_tabs() {
+        let usage = |loaded_tabs, unloaded_tabs| Usage {
+            loaded_tabs,
+            unloaded_tabs,
+            max_loaded_tabs: Some(4),
+        };
+        assert_eq!(usage_label(&usage(1, 0)), "1 tab · 1 loaded");
+        assert_eq!(usage_label(&usage(3, 2)), "5 tabs · 3 loaded");
+    }
+
+    #[test]
+    fn sidebar_choice_survives_a_relaunch() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!sidebar_collapsed(dir.path()), "expanded by default");
+        save_sidebar_collapsed(dir.path(), true).unwrap();
+        assert!(sidebar_collapsed(dir.path()));
+        save_sidebar_collapsed(dir.path(), false).unwrap();
+        assert!(!sidebar_collapsed(dir.path()));
     }
 }

@@ -2,6 +2,10 @@ mod idle;
 mod last_look;
 mod notes;
 mod page_slot;
+mod sidebar;
+mod theme;
+
+use std::path::PathBuf;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,11 +15,11 @@ use clast_browser_view::{AppKitHost, Error as ViewError, ViewEvent};
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, EntityInputHandler, FocusHandle, Focusable as _,
     KeyBinding, Menu, MenuItem, OsAction, Render, ScrollHandle, SharedString, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, prelude::*, px,
-    size,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*,
+    px, size,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Placement, Root, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Placement, Root, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Copy, Cut, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo},
 };
@@ -34,6 +38,7 @@ use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::sleep::IdleTabs;
 use crate::{
     Action, ActionError, Frame, FrameTab, PickerState, Session, SessionEvent, navigation_url,
+    sidebar_collapsed,
 };
 
 actions!(
@@ -46,9 +51,13 @@ actions!(
         CopyWorkspaceToken,
         InspectPage,
         ToggleInspection,
+        ToggleSidebar,
         Quit
     ]
 );
+
+/// The margin between the window's frame and the page's rounded card.
+const PAGE_INSET: f32 = 8.;
 
 const INSPECT_HINT: &str = "Inspection is on for this tab. In Safari, choose Develop → Inspect Apps and Devices, then this page. No Develop menu? Turn on Safari Settings → Advanced → Show features for web developers.";
 
@@ -103,6 +112,9 @@ async fn drive(
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut idle = IdleTabs::new(timeout);
         let mut sweep: Option<Sweep> = None;
+        // A view event reaches the shell before the service records it, so a
+        // usage read right after can miss it; the next idle tick reads again.
+        let mut usage_stale = false;
         loop {
             let frame = session.frame();
             let active = frame.active().map(|tab| tab.tab.clone());
@@ -143,15 +155,38 @@ async fn drive(
                             let picker = session.frame().notes().picker(&tab).cloned();
                             Update::PickerChanged(tab, picker)
                         }
+                        SessionEvent::Browser(Event::TabOpened { .. } | Event::TabClosed { .. }) => {
+                            if updates.send(Update::Changed(session.frame().clone())).await.is_err() {
+                                return Ok(());
+                            }
+                            session.refresh_usage().await?;
+                            Update::Changed(session.frame().clone())
+                        }
+                        // Both reconcile the tab list without per-tab events. A failed
+                        // count after a browser exit keeps the old footer, not the session.
+                        SessionEvent::Browser(Event::Lagged { .. } | Event::BrowserExited { .. }) => {
+                            if updates.send(Update::Changed(session.frame().clone())).await.is_err() {
+                                return Ok(());
+                            }
+                            let _ = session.refresh_usage().await;
+                            Update::Changed(session.frame().clone())
+                        }
                         _ => Update::Changed(session.frame().clone()),
                     }
                 }
                 event = view_events.recv() => match event {
-                    Ok(ViewEvent::Ready(tab)) => {
+                    Ok(ViewEvent::Ready(tab) | ViewEvent::Slept(tab)) => {
+                        // A woken tab restarts its idle clock; a sleeping one is
+                        // skipped by the sweep, so touching it is harmless.
                         idle.touched(&tab, Instant::now());
-                        Update::ViewChanged(Some(tab))
+                        if updates.send(Update::ViewChanged(Some(tab))).await.is_err() {
+                            return Ok(());
+                        }
+                        // Waking and sleeping change the loaded tab count.
+                        session.refresh_usage().await?;
+                        usage_stale = true;
+                        Update::Changed(session.frame().clone())
                     }
-                    Ok(ViewEvent::Slept(tab)) => Update::ViewChanged(Some(tab)),
                     Ok(ViewEvent::Attached) | Err(broadcast::error::RecvError::Lagged(_)) => Update::ViewChanged(None),
                     Err(broadcast::error::RecvError::Closed) => {
                         let _ = updates.send(Update::Disconnected("The workspace host disconnected.".into())).await;
@@ -168,6 +203,12 @@ async fn drive(
                         _ = timer.tick() => false,
                     }
                 }, if idle_check => {
+                    if std::mem::take(&mut usage_stale) {
+                        let _ = session.refresh_usage().await;
+                        if updates.send(Update::Changed(session.frame().clone())).await.is_err() {
+                            return Ok(());
+                        }
+                    }
                     let now = Instant::now();
                     let candidates = idle.candidates(session.frame().tabs(), now, pressure);
                     idle.attempted(&candidates, now);
@@ -208,6 +249,10 @@ pub struct Shell {
     notice: Option<&'static str>,
     menus_show_inspectable: bool,
     retry_workspace: Option<oneshot::Sender<()>>,
+    /// Where the sidebar setting is saved; `None` keeps it for this launch.
+    preferences: Option<PathBuf>,
+    sidebar_collapsed: bool,
+    drag_window: bool,
     _address_events: Subscription,
     _focus_monitor: Option<FocusMonitor>,
 }
@@ -218,6 +263,7 @@ impl Shell {
         cx: &mut Context<Self>,
         actions: mpsc::Sender<Action>,
         mut updates: mpsc::Receiver<Update>,
+        preferences: Option<PathBuf>,
     ) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Enter a URL"));
         let address_events = cx.subscribe_in(&address, window, |shell, _, event, window, cx| {
@@ -272,6 +318,9 @@ impl Shell {
             notice: None,
             menus_show_inspectable: false,
             retry_workspace: None,
+            sidebar_collapsed: preferences.as_deref().is_some_and(sidebar_collapsed),
+            preferences,
+            drag_window: false,
             _address_events: address_events,
             _focus_monitor: focus_monitor,
         }
@@ -303,6 +352,11 @@ impl Shell {
             .host
             .as_ref()
             .is_some_and(|host| host.last_look(tab).is_some())
+    }
+
+    /// Whether the tab sidebar is collapsed to its rail.
+    pub fn sidebar_is_collapsed(&self) -> bool {
+        self.sidebar_collapsed
     }
 
     /// Release a tab's native view while retaining its service state.
@@ -592,83 +646,6 @@ impl Shell {
         }
     }
 
-    fn tab(&self, tab: &FrameTab, cx: &mut Context<Self>) -> gpui::Div {
-        let theme = cx.theme();
-        let active = self
-            .frame
-            .active()
-            .is_some_and(|active| active.tab == tab.tab);
-        let title = tab.title.trim();
-        let label: SharedString = if !title.is_empty() && title != "about:blank" {
-            title.to_owned()
-        } else if tab.url == "about:blank" {
-            "New tab".into()
-        } else {
-            tab.url.clone()
-        }
-        .into();
-        let select = tab.tab.clone();
-        let close = tab.tab.clone();
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_1()
-            .h_8()
-            .w(px(176.))
-            .flex_shrink_0()
-            .rounded_md()
-            .border_1()
-            .border_color(if active {
-                theme.border
-            } else {
-                gpui::transparent_black()
-            })
-            .bg(if active {
-                theme.background
-            } else {
-                gpui::transparent_black()
-            })
-            .child(
-                Button::new(format!("select-{}", tab.tab.0))
-                    .ghost()
-                    .small()
-                    .flex_1()
-                    .min_w_0()
-                    .label(label.clone())
-                    .tooltip(label.clone())
-                    .when(self.tab_is_asleep(&tab.tab), |button| {
-                        let sleeping = format!("{label} (sleeping)");
-                        button
-                            .icon(IconName::Moon)
-                            .tooltip(sleeping.clone())
-                            .accessibility_label(sleeping)
-                    })
-                    .tooltip_placement(Placement::Top)
-                    .disabled(!self.can_act())
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.send(Action::Select(select.clone()), cx);
-                    })),
-            )
-            .child(
-                Button::new(format!("close-{}", tab.tab.0))
-                    .ghost()
-                    .small()
-                    .icon(IconName::Close)
-                    .tooltip("Close tab")
-                    .tooltip_placement(Placement::Top)
-                    .accessibility_label(format!("Close {label}"))
-                    .flex_shrink_0()
-                    .disabled(!self.can_act())
-                    .on_click(
-                        cx.listener(move |shell, click: &gpui::ClickEvent, window, cx| {
-                            shell.restore_page_after_click(click, window, cx);
-                            shell.send(Action::Close(close.clone()), cx);
-                        }),
-                    ),
-            )
-    }
-
     fn navigation_button(
         &self,
         label: &'static str,
@@ -681,8 +658,9 @@ impl Shell {
         Button::new(label)
             .ghost()
             .icon(icon)
+            .size(px(sidebar::TOOLBAR_BUTTON))
             .tooltip(label)
-            .tooltip_placement(Placement::Top)
+            .tooltip_placement(Placement::Bottom)
             .accessibility_label(label)
             .disabled(!available || !self.can_act())
             .on_click(
@@ -693,6 +671,45 @@ impl Shell {
                     }
                 }),
             )
+    }
+
+    /// The address with a lock for HTTPS pages and the tab's load state.
+    fn address_field(&self) -> Input {
+        let active = self.frame.active();
+        let page = active.filter(|tab| tab.url != "about:blank");
+        let secure = page.is_some_and(|tab| tab.url.starts_with("https://"));
+        let (state, color) = match active {
+            Some(tab) if tab.loading => ("Loading", theme::INFO),
+            Some(tab) if tab.navigation_error.is_some() => ("Failed", theme::NEGATIVE),
+            _ => ("Loaded", theme::POSITIVE),
+        };
+        Input::new(&self.address)
+            .bg(theme::SURFACE)
+            .border_color(theme::LINE)
+            .rounded(theme::RADIUS_SM)
+            .prefix(
+                Icon::new(if secure {
+                    IconName::Lock
+                } else {
+                    IconName::Globe
+                })
+                .xsmall()
+                .text_color(theme::FG_3),
+            )
+            .when(page.is_some(), |field| {
+                field.suffix(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(theme::TEXT_XS)
+                        .text_color(color)
+                        .whitespace_nowrap()
+                        .child(div().size(px(6.)).rounded_full().bg(color))
+                        .child(state),
+                )
+            })
+            .disabled(!self.connected || active.is_none())
     }
 
     fn restore_page_after_click(
@@ -820,6 +837,7 @@ fn install_menus(cx: &App, inspectable: bool) {
         Menu::new("View").items([
             MenuItem::action("Focus Address Bar", FocusAddress),
             MenuItem::action("Focus Page", FocusPage),
+            MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::separator(),
             MenuItem::action("Inspect Page", InspectPage),
             MenuItem::action("Allow Inspection", ToggleInspection).checked(inspectable),
@@ -867,9 +885,9 @@ impl Render for Shell {
         div()
             .size_full()
             .flex()
-            .flex_col()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .text_size(theme::TEXT_SM)
             .key_context("BrowserShell")
             .track_focus(&self.focus)
             .on_action(
@@ -911,157 +929,159 @@ impl Render for Shell {
                         }),
                     )
             })
+            .on_action(cx.listener(|shell, _: &ToggleSidebar, _, cx| shell.toggle_sidebar(cx)))
+            .child(self.sidebar(cx))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .bg(theme.muted)
-                    .border_b_1()
-                    .border_color(theme.border)
+                    .flex_col()
                     .child(
-                        div()
-                            .id("tabs")
+                        self.window_drag_area("toolbar", cx)
+                            .h(px(sidebar::TOOLBAR_HEIGHT))
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .track_scroll(&self.tab_scroll)
-                            .children(self.frame.tabs().iter().map(|tab| self.tab(tab, cx))),
+                            .gap(px(4.))
+                            .pl(px(10.
+                                + (sidebar::TRAFFIC_LIGHTS_END - self.sidebar_width())
+                                    .max(0.)))
+                            .pr(px(12.))
+                            .border_b_1()
+                            .border_color(theme::LINE)
+                            .child(self.sidebar_button(cx))
+                            .child(self.navigation_button(
+                                "Back",
+                                IconName::ArrowLeft,
+                                back,
+                                Action::Back,
+                                cx,
+                            ))
+                            .child(self.navigation_button(
+                                "Forward",
+                                IconName::ArrowRight,
+                                forward,
+                                Action::Forward,
+                                cx,
+                            ))
+                            .child(self.navigation_button(
+                                label,
+                                icon,
+                                active.is_some(),
+                                action,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .id("address")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .mx_1()
+                                    // Selecting text in the field must not move the window.
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(self.address_field()),
+                            )
+                            .child(self.picker_button(cx))
+                            .child(self.notes_button(cx)),
                     )
+                    .when_some(error, |frame, error| {
+                        frame.child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .text_sm()
+                                .text_color(theme.danger)
+                                .bg(theme.muted)
+                                .child(error)
+                                .when(self.retry_workspace.is_some(), |banner| {
+                                    banner.child(
+                                        Button::new("open-fresh-workspace")
+                                            .ml_3()
+                                            .label("Open Fresh Hosted Workspace")
+                                            .on_click(cx.listener(|shell, _, _, cx| {
+                                                shell.open_fresh_workspace(cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
+                    .when_some(self.notice, |frame, notice| {
+                        frame.child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .bg(theme.muted)
+                                .child(notice),
+                        )
+                    })
+                    .when_some(self.frame.browser_exit_message(), |frame, message| {
+                        frame.child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(message),
+                        )
+                    })
+                    .when(self.frame.active_reloaded(), |frame| {
+                        frame.child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("This tab reloaded after sleeping."),
+                        )
+                    })
+                    .when(!self.connected && self.error.is_none(), |frame| {
+                        frame.child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("Connecting to browser service…"),
+                        )
+                    })
                     .child(
-                        Button::new("new-tab")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Plus)
-                            .tooltip("New tab")
-                            .tooltip_placement(Placement::Top)
-                            .accessibility_label("New tab")
-                            .flex_shrink_0()
-                            .disabled(!self.can_act())
-                            .on_click(cx.listener(|shell, _, _, cx| {
-                                shell.send(Action::Open, cx);
-                            })),
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .p(px(PAGE_INSET))
+                            .gap(px(PAGE_INSET))
+                            .child(
+                                div()
+                                    .id("page-area")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .rounded(theme::RADIUS_MD)
+                                    .bg(theme::SURFACE)
+                                    .child(
+                                        canvas(
+                                            |_, _, _| (),
+                                            move |bounds, (), window, cx| {
+                                                window.defer(cx, move |window, cx| {
+                                                    let _ = shell.update(cx, |shell, cx| {
+                                                        shell.layout_page(window, bounds, cx);
+                                                    });
+                                                });
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
+                            )
+                            .when(self.notes.visible, |content| {
+                                content.child(self.notes_panel(cx))
+                            }),
                     ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(self.navigation_button(
-                        "Back",
-                        IconName::ArrowLeft,
-                        back,
-                        Action::Back,
-                        cx,
-                    ))
-                    .child(self.navigation_button(
-                        "Forward",
-                        IconName::ArrowRight,
-                        forward,
-                        Action::Forward,
-                        cx,
-                    ))
-                    .child(self.navigation_button(label, icon, active.is_some(), action, cx))
-                    .child(div().flex_1().min_w_0().ml_2().child(
-                        Input::new(&self.address).disabled(!self.connected || active.is_none()),
-                    ))
-                    .child(self.picker_button(cx))
-                    .child(self.notes_button(cx)),
-            )
-            .when_some(error, |frame, error| {
-                frame.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .text_sm()
-                        .text_color(theme.danger)
-                        .bg(theme.muted)
-                        .child(error)
-                        .when(self.retry_workspace.is_some(), |banner| {
-                            banner.child(
-                                Button::new("open-fresh-workspace")
-                                    .ml_3()
-                                    .label("Open Fresh Hosted Workspace")
-                                    .on_click(cx.listener(|shell, _, _, cx| {
-                                        shell.open_fresh_workspace(cx);
-                                    })),
-                            )
-                        }),
-                )
-            })
-            .when_some(self.notice, |frame, notice| {
-                frame.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .bg(theme.muted)
-                        .child(notice),
-                )
-            })
-            .when_some(self.frame.browser_exit_message(), |frame, message| {
-                frame.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(message),
-                )
-            })
-            .when(self.frame.active_reloaded(), |frame| {
-                frame.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("This tab reloaded after sleeping."),
-                )
-            })
-            .when(!self.connected && self.error.is_none(), |frame| {
-                frame.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("Connecting to browser service…"),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div().id("page-area").flex_1().min_h_0().min_w_0().child(
-                            canvas(
-                                |_, _, _| (),
-                                move |bounds, (), window, cx| {
-                                    window.defer(cx, move |window, cx| {
-                                        let _ = shell.update(cx, |shell, cx| {
-                                            shell.layout_page(window, bounds, cx);
-                                        });
-                                    });
-                                },
-                            )
-                            .size_full(),
-                        ),
-                    )
-                    .when(self.notes.visible, |content| {
-                        content.child(self.notes_panel(cx))
-                    }),
             )
     }
 }
@@ -1085,6 +1105,10 @@ pub fn open_shell_with_idle_timeout(
     let (actions, commands) = mpsc::channel(32);
     let (updates, changes) = mpsc::channel(32);
     let runtime = runtime.clone();
+    let preferences = endpoint
+        .as_ref()
+        .ok()
+        .and_then(|endpoint| endpoint.state_dir.clone());
     cx.spawn(
         async move |_| match connect_workspace(endpoint, &runtime, &updates).await {
             Ok(Some((endpoint, token, host))) => {
@@ -1099,11 +1123,14 @@ pub fn open_shell_with_idle_timeout(
     .detach();
 
     gpui_component::init(cx);
+    theme::install(cx);
     cx.bind_keys([
         KeyBinding::new("cmd-l", FocusAddress, Some("BrowserShell")),
         KeyBinding::new("cmd-shift-l", FocusPage, Some("BrowserShell")),
         KeyBinding::new("cmd-t", NewTab, Some("BrowserShell")),
         KeyBinding::new("cmd-w", CloseTab, Some("BrowserShell")),
+        // macOS's standard Show Sidebar shortcut; ⌘S stays free for saving.
+        KeyBinding::new("ctrl-cmd-s", ToggleSidebar, Some("BrowserShell")),
         // gpui-component binds ⌥⌘I to its own element inspector.
         KeyBinding::new("cmd-alt-i", gpui::NoAction, None),
         KeyBinding::new("cmd-alt-i", InspectPage, Some("BrowserShell")),
@@ -1121,12 +1148,17 @@ pub fn open_shell_with_idle_timeout(
             ))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Clast Browser".into()),
-                ..Default::default()
+                appears_transparent: true,
+                // Centered in the sidebar's top strip.
+                traffic_light_position: Some(point(px(14.), px(15.))),
             }),
+            // The chrome moves the window itself, so AppKit does not delay
+            // clicks on toolbar buttons that sit in the title bar area.
+            app_owns_titlebar_drag: true,
             ..Default::default()
         },
         |window, cx| {
-            let shell = cx.new(|cx| Shell::new(window, cx, actions, changes));
+            let shell = cx.new(|cx| Shell::new(window, cx, actions, changes, preferences));
             cx.new(|cx| Root::new(shell, window, cx))
         },
     )
@@ -1159,12 +1191,67 @@ mod tests {
     }
 
     #[gpui::test]
+    fn collapsed_sidebar_reopens_collapsed(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let open = |cx: &mut gpui::TestAppContext| {
+            let preferences = Some(dir.path().to_owned());
+            cx.add_window(move |window, cx| {
+                let (actions, _) = mpsc::channel(1);
+                let (_, updates) = mpsc::channel(1);
+                Shell::new(window, cx, actions, updates, preferences)
+            })
+        };
+        let first = open(cx);
+        first
+            .update(cx, |shell, _, cx| {
+                assert!(!shell.sidebar_collapsed);
+                shell.toggle_sidebar(cx);
+                assert!(shell.error.is_none());
+            })
+            .unwrap();
+        let relaunched = open(cx);
+        relaunched
+            .update(cx, |shell, _, cx| {
+                assert!(shell.sidebar_collapsed, "the choice survives a relaunch");
+                shell.toggle_sidebar(cx);
+            })
+            .unwrap();
+        open(cx)
+            .update(cx, |shell, _, _| assert!(!shell.sidebar_collapsed))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn shortcut_toggles_the_sidebar(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "ctrl-cmd-s",
+                ToggleSidebar,
+                Some("BrowserShell"),
+            )]);
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        cx.update(|window, cx| {
+            let focus = shell.read(cx).focus.clone();
+            focus.focus(window, cx);
+        });
+        cx.simulate_keystrokes("ctrl-cmd-s");
+        assert!(cx.read(|cx| shell.read(cx).sidebar_collapsed));
+    }
+
+    #[gpui::test]
     fn rejected_workspace_can_request_a_fresh_one(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let window = cx.add_window(|window, cx| {
             let (actions, _) = mpsc::channel(1);
             let (_, updates) = mpsc::channel(1);
-            Shell::new(window, cx, actions, updates)
+            Shell::new(window, cx, actions, updates, None)
         });
         let (retry, mut requested) = oneshot::channel();
         window
@@ -1185,7 +1272,7 @@ mod tests {
         let (actions, mut commands) = mpsc::channel(1);
         let window = cx.add_window(|window, cx| {
             let (_, updates) = mpsc::channel(1);
-            Shell::new(window, cx, actions, updates)
+            Shell::new(window, cx, actions, updates, None)
         });
         window
             .update(cx, |shell, _, cx| {
@@ -1206,7 +1293,7 @@ mod tests {
         let window = cx.add_window(|window, cx| {
             let (actions, _) = mpsc::channel(1);
             let (_, updates) = mpsc::channel(1);
-            Shell::new(window, cx, actions, updates)
+            Shell::new(window, cx, actions, updates, None)
         });
         window
             .update(cx, |_, window, cx| {

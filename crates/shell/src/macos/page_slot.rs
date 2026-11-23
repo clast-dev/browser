@@ -6,12 +6,13 @@ use block2::RcBlock;
 use clast_browser_sdk::Tab;
 use clast_browser_view::{AppKitHost, Bounds, Error as ViewError, ViewHost};
 use gpui::{App, AsyncApp, Pixels, Window};
-use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
+use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventType, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::last_look::LastLook;
+use super::theme;
 
 #[derive(Default)]
 pub(super) struct PageSlot {
@@ -60,6 +61,7 @@ impl PageSlot {
             let parent = NSView::initWithFrame(mtm.alloc(), frame);
             parent.setHidden(true);
             parent.setAutoresizingMask(FILL);
+            round_corners(&parent, f64::from(f32::from(theme::RADIUS_MD)));
             chrome.addSubview(&parent);
             parent
         });
@@ -232,6 +234,18 @@ pub(super) fn chrome_has_focus(window: &Window) -> bool {
             .as_deref()
             == Some(view)
     })
+}
+
+/// GPUI cannot clip a native child view, so the page's layer rounds itself.
+fn round_corners(view: &NSView, radius: f64) {
+    view.setWantsLayer(true);
+    // SAFETY: `wantsLayer` gives the view a CALayer; both setters are plain
+    // CALayer properties and messaging a nil layer is a no-op.
+    unsafe {
+        let layer: *mut AnyObject = msg_send![view, layer];
+        let _: () = msg_send![layer, setCornerRadius: radius];
+        let _: () = msg_send![layer, setMasksToBounds: true];
+    }
 }
 
 fn slot_frame(slot: gpui::Bounds<Pixels>, parent: NSRect, flipped: bool) -> NSRect {

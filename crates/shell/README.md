@@ -53,8 +53,14 @@ CLAST_BROWSER_STATE_DIR=/tmp/clast-shell.XXXXXX \
   cargo run --locked --bin clast-browser-shell
 ```
 
-Use **⌘T** or **+** for a new tab, **⌘L** to focus the address, and **⌘W** or the
-tab's close button to close a tab. Type an HTTP or HTTPS URL and press Return.
+The tabs are listed in the sidebar; the header holds the active tab's
+controls. Use **⌘T** or **+** for a new tab, **⌘L** to focus the address, and **⌘W** or the
+tab's close button to close a tab. The close button shows on the active row and
+on hover. Choose **View → Toggle Sidebar**, press **⌃⌘S** or click the sidebar
+button to collapse the sidebar to a rail of tab initials. The shell saves that
+choice as `shell-sidebar` in the state directory and restores it on the next
+launch. The sidebar's footer shows how many of the workspace's tabs are
+loaded. Type an HTTP or HTTPS URL and press Return.
 A hostname without a scheme uses HTTPS. Click the page or press **⌘⇧L** to
 return focus to the page. The window selects a neighboring tab when you
 close the active tab. Quit with **⌘Q**. Stop a service you started in a
@@ -146,6 +152,9 @@ The notes journey uses the picker button, cancels with Escape, and picks the
 plain-text **Count: 0** heading to open the composer. It verifies that the
 Notes panel narrows the WebKit view, queuing shows a badge, the page's
 counter button still works, and removing the heading shows **Element missing**.
+Last, **⌃⌘S** collapses the sidebar and its button expands it, which widens and
+narrows the page. Set `CLAST_SHELL_CAPTURE_DIR` to a directory to save
+`sidebar-expanded.png` and `sidebar-collapsed.png` of the window there.
 If a higher-density display is connected, the test moves the window there
 and verifies that the page keeps its logical dimensions.
 
