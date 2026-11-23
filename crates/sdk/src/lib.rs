@@ -27,8 +27,9 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 pub use clast_browser_protocol::{
     Area, Bounds, Condition, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Event,
     EvidenceHandle, EvidenceKind, FailedStep, Level, LoadState, LoadTimings, LongTask, NetworkLog,
-    NetworkRequest, Note, NoteAnswer, NoteImage, NoteStatus, Notice, Recording, ResponseBody, Role,
-    Snapshot, Step, Target, TraceSummary, Untrusted, Usage, WorkflowReport, WorkspaceEngine,
+    NetworkRequest, Note, NoteAnswer, NoteImage, NoteMarkers, NoteStatus, Notice, Recording,
+    ResponseBody, Role, Snapshot, Step, Target, TraceSummary, Untrusted, Usage, WorkflowReport,
+    WorkspaceEngine,
 };
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
@@ -499,9 +500,9 @@ impl Client {
     }
 
     /// Pins a draft note on the element behind `r`, a ref from the tab's
-    /// snapshot at `revision`. With `screenshot`, the service keeps a PNG
-    /// of the element ([`NoteImage::Pinned`]). Agents see the note only
-    /// after [`Client::send_notes`].
+    /// snapshot or picker at `revision`. With `screenshot`, the service
+    /// keeps a PNG of the element ([`NoteImage::Pinned`]). Agents see the
+    /// note only after [`Client::send_notes`].
     pub async fn create_note(
         &mut self,
         tab: &Tab,
@@ -528,6 +529,24 @@ impl Client {
     /// The workspace's notes, oldest first; drafts only with `drafts`.
     pub async fn list_notes(&mut self, drafts: bool) -> Result<Vec<Note>> {
         self.notes(Op::NoteList { drafts }).await
+    }
+
+    /// Shows this set of notes on the tab. Pass an empty slice to clear it.
+    pub async fn set_note_markers(
+        &mut self,
+        tab: &Tab,
+        note_ids: &[String],
+    ) -> Result<NoteMarkers> {
+        match self
+            .request(Op::SetNoteMarkers {
+                tab: tab.0.clone(),
+                note_ids: note_ids.to_vec(),
+            })
+            .await?
+        {
+            Reply::NoteMarkers(markers) => Ok(markers),
+            other => Err(unexpected(other)),
+        }
     }
 
     pub async fn acknowledge_note(&mut self, note: &str) -> Result<Note> {

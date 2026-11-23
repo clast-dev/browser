@@ -108,6 +108,20 @@ downloaded Chromium. Then notarize the zipped app with `xcrun notarytool submit
 Developer Program membership and its signing identity. Building a universal
 binary would also need the `x86_64-apple-darwin` target.
 
+## Pick an element and send a note
+
+1. Click **Pick element**, then click an element on the page. Press Escape or
+   click **Cancel pick** to exit the picker. If you switch tabs during a pick,
+   the composer appears on the tab where you started.
+2. Write a note and choose **Queue note** or press **⌘Return**. The Notes panel
+   shows the queued note and its ID matches the badge on the page.
+3. Choose **Send** when the notes are ready for an agent. Notes save in the
+   workspace and wait there while the agent is disconnected. Use the same
+   workspace token to see them after reopening the shell.
+4. Read the answer and capture in the panel. Choose **Resolve** to clear its
+   badge or **Reopen** to return it to the agent. **Element missing** means the
+   shell could not find the element on the tab's current page.
+
 ## Native page acceptance
 
 From `browser/` in a logged-in macOS desktop session, run the native shell
@@ -126,7 +140,12 @@ and stops a held response without showing an error. It also checks that a
 native link click and a page's `history.pushState` update the shell chrome.
 Other checks cover editing shortcuts, page focus after toolbar clicks,
 resizing in points, the display's backing scale, tab state across switches,
-per-tab Web Inspector access and its menu items, and focus restoration when an agent wakes a sleeping tab.
+per-tab Web Inspector access and its menu items, and focus restoration when
+an agent wakes a sleeping tab.
+The notes journey uses the picker button, cancels with Escape, and picks the
+plain-text **Count: 0** heading to open the composer. It verifies that the
+Notes panel narrows the WebKit view, queuing shows a badge, the page's
+counter button still works, and removing the heading shows **Element missing**.
 If a higher-density display is connected, the test moves the window there
 and verifies that the page keeps its logical dimensions.
 

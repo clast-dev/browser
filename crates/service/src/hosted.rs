@@ -8,8 +8,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use clast_browser_engine::{
-    Area, ConsoleMessage, Context, NetworkRequest, PageSnapshot, Recorded, Recording, ResponseBody,
-    Result, Screenshot, TabEvent, TabId, TabInfo, TraceSummary, Usage,
+    Area, ConsoleMessage, Context, MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot,
+    Recorded, Recording, ResponseBody, Result, Screenshot, TabEvent, TabId, TabInfo, TraceSummary,
+    Usage,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -56,6 +57,8 @@ impl<C: Context> Context for Ctx<C> {
         unload_idle(idle: Duration) -> Vec<TabId>;
         pick_start(tab: &TabId) -> ();
         pick_cancel(tab: &TabId) -> ();
+        has_picked_ref(tab: &TabId, reference: &str, revision: u64) -> bool;
+        set_markers(tab: &TabId, revision: Option<u64>, markers: &[MarkerTarget]) -> MarkerPlacement;
         usage() -> Usage;
         locate(tab: &TabId, selector: &str) -> Option<String>;
         is_visible(tab: &TabId, r: &str) -> bool;

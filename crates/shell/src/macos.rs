@@ -1,5 +1,6 @@
 mod idle;
 mod last_look;
+mod notes;
 mod page_slot;
 
 use std::sync::Arc;
@@ -26,11 +27,14 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use self::{
     idle::{MemoryPressure, Sweep},
+    notes::NotesUi,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::sleep::IdleTabs;
-use crate::{Action, ActionError, Frame, FrameTab, Session, SessionEvent, navigation_url};
+use crate::{
+    Action, ActionError, Frame, FrameTab, PickerState, Session, SessionEvent, navigation_url,
+};
 
 actions!(
     shell,
@@ -51,6 +55,7 @@ const INSPECT_HINT: &str = "Inspection is on for this tab. In Safari, choose Dev
 enum Update {
     Ready(Frame, Arc<AppKitHost>, String),
     Changed(Frame),
+    PickerChanged(Tab, Option<PickerState>),
     Selected(Frame),
     Finished(Frame, Option<String>),
     ViewChanged(Option<Tab>),
@@ -125,13 +130,21 @@ async fn drive(
                     }
                 }
                 event = session.recv() => {
-                    if let SessionEvent::Browser(event) = event? {
+                    let event = event?;
+                    if let SessionEvent::Browser(event) = &event {
                         if matches!(event, Event::NoteChanged { .. }) {
                             sweep = None;
                         }
-                        session.apply_event(&event).await?;
+                        session.apply_event(event).await?;
                     }
-                    Update::Changed(session.frame().clone())
+                    match event {
+                        SessionEvent::Browser(Event::Picked { tab, .. } | Event::PickCancelled { tab }) => {
+                            let tab = Tab(tab);
+                            let picker = session.frame().notes().picker(&tab).cloned();
+                            Update::PickerChanged(tab, picker)
+                        }
+                        _ => Update::Changed(session.frame().clone()),
+                    }
                 }
                 event = view_events.recv() => match event {
                     Ok(ViewEvent::Ready(tab)) => {
@@ -183,6 +196,7 @@ pub struct Shell {
     focus: FocusHandle,
     tab_scroll: ScrollHandle,
     page: PageSlot,
+    notes: NotesUi,
     wake_on_selection: bool,
     focus_page_on_mount: bool,
     page_should_have_focus: bool,
@@ -246,6 +260,7 @@ impl Shell {
             focus: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
             page: PageSlot::default(),
+            notes: NotesUi::default(),
             wake_on_selection: false,
             focus_page_on_mount: false,
             page_should_have_focus: false,
@@ -430,6 +445,11 @@ impl Shell {
                 frame
             }
             Update::Changed(frame) | Update::Selected(frame) => frame,
+            Update::PickerChanged(tab, state) => {
+                let mut frame = self.frame.clone();
+                frame.notes.set_picker(tab, state);
+                frame
+            }
             Update::Finished(frame, error) => {
                 if error.is_some() {
                     self.error = error;
@@ -458,6 +478,7 @@ impl Shell {
                 self.workspace_token = None;
                 self.page.unmount();
                 self.page.host = None;
+                self.notes = NotesUi::default();
                 self.error = Some(error);
                 cx.notify();
                 return;
@@ -476,6 +497,7 @@ impl Shell {
         {
             self.tab_scroll.scroll_to_item(index);
         }
+        let note_focus = self.notes.sync(&self.frame, &frame, window, cx);
         self.frame = frame;
         let tabs = self.frame.tabs();
         self.page
@@ -500,6 +522,12 @@ impl Shell {
                     self.focus.focus(window, cx);
                 }
             }
+        }
+        if let Some(focus) = note_focus {
+            self.page_should_have_focus = false;
+            self.focus_page_on_mount = false;
+            focus_chrome(window);
+            focus.focus(window, cx);
         }
         self.wake_selected_tab(cx);
         cx.notify();
@@ -945,7 +973,9 @@ impl Render for Shell {
                     .child(self.navigation_button(label, icon, active.is_some(), action, cx))
                     .child(div().flex_1().min_w_0().ml_2().child(
                         Input::new(&self.address).disabled(!self.connected || active.is_none()),
-                    )),
+                    ))
+                    .child(self.picker_button(cx))
+                    .child(self.notes_button(cx)),
             )
             .when_some(error, |frame, error| {
                 frame.child(
@@ -1010,19 +1040,28 @@ impl Render for Shell {
                 )
             })
             .child(
-                div().id("page-area").flex_1().min_h_0().child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, (), window, cx| {
-                            window.defer(cx, move |window, cx| {
-                                let _ = shell.update(cx, |shell, cx| {
-                                    shell.layout_page(window, bounds, cx);
-                                });
-                            });
-                        },
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div().id("page-area").flex_1().min_h_0().min_w_0().child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, (), window, cx| {
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = shell.update(cx, |shell, cx| {
+                                            shell.layout_page(window, bounds, cx);
+                                        });
+                                    });
+                                },
+                            )
+                            .size_full(),
+                        ),
                     )
-                    .size_full(),
-                ),
+                    .when(self.notes.visible, |content| {
+                        content.child(self.notes_panel(cx))
+                    }),
             )
     }
 }

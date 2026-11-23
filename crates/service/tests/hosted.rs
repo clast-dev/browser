@@ -86,7 +86,11 @@ async fn endpoint_mints_a_hosted_workspace_and_reuses_an_explicit_token() {
 struct FakeHost {
     ctx: Arc<FakeContext>,
     /// Every call the service forwarded, in order.
-    log: Arc<Mutex<Vec<(String, HostOp)>>>,
+    log: Arc<Mutex<Vec<HostCall>>>,
+    /// Commits a new document just before this many marker calls run.
+    race_markers: Arc<Mutex<usize>>,
+    /// Omits the anchor from snapshots while the native DOM still has it.
+    hide_anchor: Arc<AtomicBool>,
     /// Receives calls but never answers them.
     stall: Arc<AtomicBool>,
     /// Keeps the view's events from the service.
@@ -124,11 +128,14 @@ impl FakeHost {
             "input",
             "pick",
             "screenshot",
+            "markers",
         ];
         let (mut calls, sender) = Host::connect(socket, token, "fake", &caps).await?;
         let host = FakeHost {
             ctx: Arc::new(FakeContext::default()),
             log: Arc::default(),
+            race_markers: Arc::default(),
+            hide_anchor: Arc::default(),
             stall: Arc::default(),
             mute: Arc::default(),
             hold_open: Arc::new(AtomicBool::new(hold_open)),
@@ -147,6 +154,8 @@ impl FakeHost {
         let (ctx, log, stall) = (host.ctx.clone(), host.log.clone(), host.stall.clone());
         let (hold, reject) = (host.hold_open.clone(), host.reject_open.clone());
         let pause = host.pause.clone();
+        let race_markers = host.race_markers.clone();
+        let hide_anchor = host.hide_anchor.clone();
         let serve = tokio::spawn(async move {
             loop {
                 // Reads only while not paused: a paused host leaves calls in
@@ -164,9 +173,7 @@ impl FakeHost {
                 let Ok(Some(call)) = call else {
                     break;
                 };
-                log.lock()
-                    .unwrap()
-                    .push((call.tab.clone(), call.call.clone()));
+                log.lock().unwrap().push(call.clone());
                 // A host skips a call the service stopped waiting for.
                 if stall.load(Ordering::SeqCst) || call.expired() {
                     continue;
@@ -180,7 +187,14 @@ impl FakeHost {
                     let _ = sender.reply(call.id, 0, Err(no)).await;
                     continue;
                 }
-                let (revision, result) = run(&ctx, &ids, &sender, &call).await;
+                let race = matches!(call.call, HostOp::SetMarkers { .. }) && {
+                    let mut left = race_markers.lock().unwrap();
+                    let race = *left > 0;
+                    *left = left.saturating_sub(1);
+                    race
+                };
+                let hidden = hide_anchor.load(Ordering::SeqCst);
+                let (revision, result) = run(&ctx, &ids, &sender, &call, race, hidden).await;
                 let _ = sender.reply(call.id, revision, result).await;
             }
         });
@@ -216,7 +230,7 @@ impl FakeHost {
             .lock()
             .unwrap()
             .iter()
-            .map(|(_, c)| c.clone())
+            .map(|call| call.call.clone())
             .collect()
     }
 
@@ -253,6 +267,8 @@ async fn run(
     ids: &Ids,
     sender: &HostSender,
     call: &HostCall,
+    race: bool,
+    hidden: bool,
 ) -> (u64, Result<HostResult, ErrorBody>) {
     let fake = |service: &str| {
         let ids = ids.lock().unwrap();
@@ -276,6 +292,9 @@ async fn run(
         return (0, Err(error(ErrorCode::UnknownTab, &call.tab)));
     };
     let revision = || async { ctx.tab_info(&tab).await.map_or(0, |i| i.revision) };
+    if race {
+        ctx.reload(&tab).await.unwrap();
+    }
     if let Some(expected) = call.revision
         && expected != revision().await
     {
@@ -295,8 +314,12 @@ async fn run(
             .snapshot(&tab)
             .await
             .map(|s| HostResult::Snapshot {
+                content: if hidden || s.url.ends_with("/missing") {
+                    "- document".into()
+                } else {
+                    s.text
+                },
                 url: s.url,
-                content: s.text,
             })
             .map_err(failed),
         // The fake has no input: a click lands when its ref is current.
@@ -308,6 +331,24 @@ async fn run(
         HostOp::Type { .. } => Ok(HostResult::Done),
         HostOp::PickStart => done(ctx.pick_start(&tab).await),
         HostOp::PickCancel => done(ctx.pick_cancel(&tab).await),
+        HostOp::SetMarkers { markers } => {
+            let mut anchored = Vec::new();
+            for marker in markers {
+                if ctx
+                    .is_visible(&tab, &marker.r#ref)
+                    .await
+                    .is_ok_and(|visible| visible)
+                {
+                    anchored.push(marker.note.clone());
+                }
+            }
+            let (drawn, hidden) = if hidden {
+                (Vec::new(), anchored)
+            } else {
+                (anchored, Vec::new())
+            };
+            Ok(HostResult::Markers { drawn, hidden })
+        }
         HostOp::Wake => ctx
             .reload(&tab)
             .await
@@ -423,6 +464,220 @@ fn ref_of(content: &str) -> String {
 }
 
 #[tokio::test]
+async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let first = env.host(&token).await;
+    let mut client = env.client(&token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    let tab = client.open_tab(None).await.unwrap();
+    let old_ref = ref_of(&client.snapshot(&tab).await.unwrap().content.text);
+    first.quit().await;
+    eventually!("host loss", client.snapshot(&tab).await.is_err());
+    let host = env.host(&token).await;
+    // This host can pick a live element that its semantic snapshot omits.
+    host.hide_anchor.store(true, Ordering::SeqCst);
+    client.pick_start(&tab).await.unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = next_event(&mut events, |e| matches!(e, Event::Picked { .. })).await
+    else {
+        unreachable!()
+    };
+    let snap = client.snapshot(&tab).await.unwrap();
+    assert_eq!(snap.revision, revision);
+    assert!(
+        r#ref.contains('~'),
+        "a scoped ref from the replacement host"
+    );
+    assert!(!snap.content.text.contains("[ref="), "{snap:?}");
+    for invalid in [old_ref.as_str(), "e999999"] {
+        let err = client
+            .create_note(&tab, invalid, revision, "unknown", false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::UnknownRef));
+    }
+
+    let note = client
+        .create_note(&tab, &r#ref, revision, "Check this", false)
+        .await
+        .unwrap();
+    assert_eq!(note.r#ref, r#ref);
+    let ids = [note.note.clone()];
+    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+    assert_eq!(markers.hidden, ids);
+    assert!(markers.missing.is_empty());
+
+    // The fake host drops the original anchor without navigating.
+    host.ctx.forget_refs(&host.fake_tab(&tab.0)).await.unwrap();
+    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+    assert_eq!(markers.missing, ids);
+    assert_eq!(client.tab_info(&tab).await.unwrap().revision, revision);
+
+    client.send_notes().await.unwrap();
+    client
+        .navigate(&tab, "http://fixture.test/missing")
+        .await
+        .unwrap();
+    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+    assert_eq!(markers.missing, ids);
+    let answer = client.answer_note(&note.note, "Removed it").await.unwrap();
+    assert!(answer.answer.unwrap().element_missing);
+    host.quit().await;
+}
+
+#[tokio::test]
+async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut client = env.client(&token).await;
+    let tab = client.open_tab(None).await.unwrap();
+    let other_tab = client.open_tab(None).await.unwrap();
+    let snap = client.snapshot(&tab).await.unwrap();
+    let note = client
+        .create_note(
+            &tab,
+            &ref_of(&snap.content.text),
+            snap.revision,
+            "Check it",
+            false,
+        )
+        .await
+        .unwrap()
+        .note;
+    let other_snap = client.snapshot(&other_tab).await.unwrap();
+    let other = client
+        .create_note(
+            &other_tab,
+            &ref_of(&other_snap.content.text),
+            other_snap.revision,
+            "Other tab",
+            false,
+        )
+        .await
+        .unwrap()
+        .note;
+
+    let reply = client
+        .set_note_markers(
+            &tab,
+            &[note.clone(), other.clone(), "absent".into(), note.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.drawn, std::slice::from_ref(&note));
+    assert!(reply.hidden.is_empty());
+    assert_eq!(reply.missing, [other, "absent".into()]);
+    let call = host.log.lock().unwrap().last().unwrap().clone();
+    assert_eq!(call.revision, Some(host.revision(&tab.0).await));
+    let HostOp::SetMarkers { markers } = call.call else {
+        panic!("expected marker replacement");
+    };
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].note, note);
+    assert!(!markers[0].r#ref.contains('~'), "host gets its local ref");
+
+    host.hide_anchor.store(true, Ordering::SeqCst);
+    let reply = client
+        .set_note_markers(&tab, std::slice::from_ref(&note))
+        .await
+        .unwrap();
+    assert!(reply.drawn.is_empty());
+    assert_eq!(reply.hidden, std::slice::from_ref(&note));
+    assert!(reply.missing.is_empty());
+    host.hide_anchor.store(false, Ordering::SeqCst);
+
+    client
+        .navigate(&tab, "http://fixture.test/missing")
+        .await
+        .unwrap();
+    let reply = client
+        .set_note_markers(&tab, std::slice::from_ref(&note))
+        .await
+        .unwrap();
+    assert!(reply.drawn.is_empty());
+    assert!(reply.hidden.is_empty());
+    assert_eq!(reply.missing, [note]);
+    assert_eq!(
+        host.calls().pop().unwrap(),
+        HostOp::SetMarkers { markers: vec![] }
+    );
+
+    client.set_note_markers(&tab, &[]).await.unwrap();
+    assert_eq!(
+        host.calls().pop().unwrap(),
+        HostOp::SetMarkers { markers: vec![] }
+    );
+    host.quit().await;
+}
+
+#[tokio::test]
+async fn note_markers_resolve_again_after_a_stale_host_revision() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut client = env.client(&token).await;
+    let tab = client.open_tab(None).await.unwrap();
+    let snap = client.snapshot(&tab).await.unwrap();
+    let note = client
+        .create_note(
+            &tab,
+            &ref_of(&snap.content.text),
+            snap.revision,
+            "Check it",
+            false,
+        )
+        .await
+        .unwrap()
+        .note;
+    let before = host.revision(&tab.0).await;
+    *host.race_markers.lock().unwrap() = 1;
+    let reply = client
+        .set_note_markers(&tab, std::slice::from_ref(&note))
+        .await
+        .unwrap();
+    assert_eq!(reply.drawn, std::slice::from_ref(&note));
+    assert!(reply.missing.is_empty());
+    let calls = host.log.lock().unwrap().clone();
+    let tail = &calls[calls.len() - 4..];
+    assert_eq!(tail[0].call, HostOp::Snapshot);
+    assert_eq!(tail[2].call, HostOp::Snapshot);
+    let target = |call: &HostCall| match &call.call {
+        HostOp::SetMarkers { markers } => markers[0].r#ref.clone(),
+        other => panic!("expected marker replacement, got {other:?}"),
+    };
+    assert_eq!(tail[1].revision, Some(before));
+    assert_eq!(tail[3].revision, Some(before + 1));
+    assert_ne!(target(&tail[1]), target(&tail[3]));
+
+    *host.race_markers.lock().unwrap() = 2;
+    let error = client
+        .set_note_markers(&tab, std::slice::from_ref(&note))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::StaleRevision));
+    assert_eq!(host.log.lock().unwrap().len(), calls.len() + 4);
+    host.quit().await;
+}
+
+#[tokio::test]
+async fn note_markers_are_unsupported_without_the_host_capability() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let (_calls, _host) = Host::connect(&env.socket, &token, "old host", &["open"])
+        .await
+        .unwrap();
+    let mut client = env.client(&token).await;
+    let error = client
+        .set_note_markers(&Tab("t1".into()), &[])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Unsupported));
+}
+
+#[tokio::test]
 async fn an_agent_and_the_host_share_one_tab_id_and_revision() {
     let env = start().await;
     let token = env.hosted_workspace().await;
@@ -432,7 +687,7 @@ async fn an_agent_and_the_host_share_one_tab_id_and_revision() {
 
     let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
     // The service minted the id and the host opened its view under it.
-    assert_eq!(host.log.lock().unwrap()[0].0, tab.0);
+    assert_eq!(host.log.lock().unwrap()[0].tab, tab.0);
     assert_eq!(
         host.calls()[0],
         HostOp::OpenTab {
@@ -734,7 +989,7 @@ async fn a_reattached_host_reopens_tabs_by_url_and_replays_nothing() {
         ],
         "the new host got one open per tab and no replayed navigation"
     );
-    assert_eq!(second.log.lock().unwrap()[0].0, tab.0);
+    assert_eq!(second.log.lock().unwrap()[0].tab, tab.0);
     // The revision keeps growing from there, and the tab list agrees.
     agent.navigate(&tab, "http://fixture.test/c").await.unwrap();
     let list = agent.list_tabs().await.unwrap();

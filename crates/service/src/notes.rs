@@ -3,19 +3,19 @@
 //! the person resolves or reopens it. Notes are a workspace's, like its
 //! tabs, and expire with its browser context.
 //!
-//! A ref only names an element in one revision, so a note also keeps the
-//! element's path in the snapshot: its line without the ref (`- button
-//! "Save"`) under the lines of its ancestors, and which of the elements on
-//! that path it was. An answer finds the element again by that path in the
-//! tab's current snapshot. When no element is on it, or the number of
-//! elements on it changed so the note's one cannot be told apart, the
-//! answer is flagged `element_missing` instead of capturing a lookalike.
+//! A ref only names an element in one revision. When a snapshot names the
+//! element, the note keeps a path made from the element's line without the
+//! ref (`- button "Save"`), its ancestors, and its position among elements
+//! on that path. An answer finds the element by that path in the
+//! current snapshot. If the path is gone or its number of elements changed,
+//! the answer is flagged `element_missing`. Elements only the picker
+//! names use their pinned ref in the original revision.
 
 use clast_browser_protocol::{ErrorBody, ErrorCode, Note, NoteAnswer, NoteImage, NoteStatus};
 use sha2::{Digest, Sha256};
 
 /// Most notes a workspace keeps, and most bytes of PNG between them.
-const MAX_NOTES: usize = 256;
+pub(crate) const MAX_NOTES: usize = 256;
 const MAX_IMAGE_BYTES: usize = 64 << 20;
 /// Longest note or answer text, in bytes.
 pub(crate) const MAX_TEXT: usize = 4 << 10;
@@ -33,6 +33,29 @@ pub(crate) struct Element {
     count: usize,
 }
 
+pub(crate) struct Anchor {
+    /// The semantic path, when the snapshot named this element.
+    pub(crate) element: Option<Element>,
+    pinned_revision: u64,
+    pinned_ref: String,
+}
+
+impl Anchor {
+    fn pinned_at(&self, revision: u64) -> Option<String> {
+        (revision == self.pinned_revision).then(|| self.pinned_ref.clone())
+    }
+
+    pub(crate) fn answer_ref(
+        &self,
+        snapshot: &clast_browser_engine::PageSnapshot,
+    ) -> Option<String> {
+        match &self.element {
+            Some(element) => find(&snapshot.text, element),
+            None => self.pinned_at(snapshot.revision),
+        }
+    }
+}
+
 /// A PNG and the revision it shows.
 pub(crate) type Png = (Vec<u8>, u64);
 
@@ -40,7 +63,7 @@ struct Entry {
     note: Note,
     /// The engine's id of the note's tab.
     tab: String,
-    element: Element,
+    element: Option<Element>,
     pinned: Option<Png>,
     answer: Option<Png>,
     /// Bumped by every change, so an answer whose capture outlived one
@@ -49,6 +72,14 @@ struct Entry {
 }
 
 impl Entry {
+    fn anchor(&self) -> Anchor {
+        Anchor {
+            element: self.element.clone(),
+            pinned_revision: self.note.revision,
+            pinned_ref: self.note.r#ref.clone(),
+        }
+    }
+
     fn image_bytes(&self) -> usize {
         [&self.pinned, &self.answer]
             .into_iter()
@@ -70,7 +101,7 @@ pub(crate) struct Notes {
 /// What an answer needs to find the note's element again.
 pub(crate) struct Target {
     pub(crate) tab: String,
-    pub(crate) element: Element,
+    pub(crate) anchor: Anchor,
     version: u64,
 }
 
@@ -94,7 +125,7 @@ impl Notes {
         epoch: u32,
         mut note: Note,
         tab: String,
-        element: Element,
+        element: Option<Element>,
         pinned: Option<Png>,
     ) -> Result<Note, ErrorBody> {
         self.at(epoch);
@@ -185,9 +216,14 @@ impl Notes {
         check(&e.note, ANSWERABLE, NoteStatus::Answered)?;
         Ok(Target {
             tab: e.tab.clone(),
-            element: e.element.clone(),
+            anchor: e.anchor(),
             version: e.version,
         })
+    }
+
+    pub(crate) fn marker(&mut self, epoch: u32, id: &str, tab: &str) -> Option<Anchor> {
+        let entry = self.entry(epoch, id).ok()?;
+        (entry.tab == tab).then(|| entry.anchor())
     }
 
     /// Records an answer and its capture, unless the note changed since
@@ -366,15 +402,42 @@ pub(crate) fn locate(snapshot: &str, r: &str) -> Option<Element> {
 /// The ref the element has in `snapshot`: `None` when nothing is on its
 /// path, or a different number of elements is, so it cannot be told apart.
 pub(crate) fn find(snapshot: &str, element: &Element) -> Option<String> {
-    let on_path: Vec<&str> = elements(snapshot)
-        .into_iter()
+    find_in(&elements(snapshot), element)
+}
+
+fn find_in(snapshot: &[(&str, [u8; 32], &str)], element: &Element) -> Option<String> {
+    let on_path: Vec<&str> = snapshot
+        .iter()
         .filter(|(_, p, _)| *p == element.path)
-        .map(|(r, ..)| r)
+        .map(|(r, ..)| *r)
         .collect();
     if on_path.len() != element.count {
         return None;
     }
     on_path.get(element.nth).map(|r| (*r).to_owned())
+}
+
+pub(crate) fn markers(
+    snapshot: &clast_browser_engine::PageSnapshot,
+    targets: &[(String, Anchor)],
+) -> Vec<clast_browser_engine::MarkerTarget> {
+    let elements = elements(&snapshot.text);
+    targets
+        .iter()
+        .filter_map(|(note, anchor)| {
+            // A picked or hidden element can be absent from the snapshot
+            // while its pinned ref still names a connected element.
+            let r#ref = anchor
+                .element
+                .as_ref()
+                .and_then(|element| find_in(&elements, element))
+                .or_else(|| anchor.pinned_at(snapshot.revision))?;
+            Some(clast_browser_engine::MarkerTarget {
+                note: note.clone(),
+                r#ref,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -449,7 +512,7 @@ mod tests {
         };
         let element = locate(PAGE, "e2").unwrap();
         notes
-            .create(epoch, note, "t1".into(), element, None)
+            .create(epoch, note, "t1".into(), Some(element), None)
             .unwrap()
     }
 

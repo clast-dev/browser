@@ -16,6 +16,7 @@
 		const clear = () => {
 			state.ids = new WeakMap();
 			state.nodes.clear();
+			state.stopMarkers?.();
 		};
 		addEventListener(
 			'pagehide',
@@ -59,6 +60,122 @@
 		const [candidate, node] = argument;
 		pruneRefs();
 		return node?.isConnected ? register(node, candidate) : null;
+	}
+
+	if (operation === 'markers') {
+		state.stopMarkers?.();
+		const [generation, targets] = argument;
+		const anchors = new Map();
+		for (const [note, ref] of targets) {
+			const node = state.nodes.get(ref);
+			if (node?.isConnected) anchors.set(note, node);
+		}
+		const measure = () => {
+			const hidden = [];
+			const badges = [];
+			const viewport = visualViewport;
+			const width = viewport?.width ?? innerWidth;
+			const height = viewport?.height ?? innerHeight;
+			const offsetX = viewport?.offsetLeft ?? 0;
+			const offsetY = viewport?.offsetTop ?? 0;
+			const scale = viewport?.scale ?? 1;
+			for (const [note, node] of anchors) {
+				if (!node.isConnected) {
+					anchors.delete(note);
+					sizes.unobserve(node);
+					continue;
+				}
+				const box = node.getBoundingClientRect();
+				const left = Math.max(0, box.left - offsetX);
+				const top = Math.max(0, box.top - offsetY);
+				if (
+					left >= Math.min(width, box.right - offsetX) ||
+					top >= Math.min(height, box.bottom - offsetY) ||
+					getComputedStyle(node).visibility !== 'visible'
+				) {
+					hidden.push(note);
+				} else {
+					badges.push([note, left * scale, top * scale]);
+				}
+			}
+			return JSON.stringify({ generation, hidden, badges });
+		};
+		if (!anchors.size) return measure();
+
+		let frame;
+		let quiet = 0;
+		const sizes = new ResizeObserver(schedule);
+		const mutations = new MutationObserver(schedule);
+		const controller = new AbortController();
+		state.stopMarkers = () => {
+			controller.abort();
+			cancelAnimationFrame(frame);
+			sizes.disconnect();
+			mutations.disconnect();
+			delete state.stopMarkers;
+		};
+		let previous = measure();
+		function follow() {
+			frame = undefined;
+			const report = measure();
+			if (report !== previous) {
+				previous = report;
+				quiet = 0;
+				window.webkit.messageHandlers.clastMarkers.postMessage(report);
+			} else {
+				quiet++;
+			}
+			if (!anchors.size) state.stopMarkers();
+			// An anchor can move offscreen with an unchanged report, so keep
+			// following while a transition or animation moves one.
+			else if (quiet < 2 || anchorMoving()) schedule();
+			else quiet = 0;
+		}
+		// Asks the document rather than counting start and end events, so a
+		// transition already running when this set replaced the last one, or
+		// still in its delay, still counts.
+		function anchorMoving() {
+			return document.getAnimations().some((animation) => {
+				const target = animation.effect?.target;
+				return (
+					animation.playState === 'running' &&
+					target instanceof Node &&
+					[...anchors.values()].some((node) => target.contains(node))
+				);
+			});
+		}
+		function schedule() {
+			if (frame === undefined && !controller.signal.aborted) frame = requestAnimationFrame(follow);
+		}
+
+		const events = { capture: true, passive: true, signal: controller.signal };
+		addEventListener('scroll', schedule, events);
+		addEventListener('resize', schedule, events);
+		addEventListener('load', schedule, events);
+		// Transitions, animations and font swaps move anchors without a
+		// resize or mutation; these restart following once it has stopped.
+		for (const type of [
+			'transitionrun',
+			'transitionstart',
+			'transitionend',
+			'transitioncancel',
+			'animationstart',
+			'animationend',
+			'animationcancel'
+		]) {
+			addEventListener(type, schedule, events);
+		}
+		document.fonts?.addEventListener('loadingdone', schedule, { signal: controller.signal });
+		visualViewport?.addEventListener('scroll', schedule, events);
+		visualViewport?.addEventListener('resize', schedule, events);
+		for (const node of anchors.values()) sizes.observe(node, { box: 'border-box' });
+		mutations.observe(document, {
+			subtree: true,
+			attributes: true,
+			childList: true,
+			characterData: true
+		});
+		return previous;
 	}
 
 	if (operation === 'element') {

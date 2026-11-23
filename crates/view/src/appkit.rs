@@ -62,6 +62,7 @@ impl AppKitHost {
                     "input",
                     "screenshot",
                     "pick",
+                    "markers",
                 ],
             )
             .await?;

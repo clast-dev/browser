@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, ConsoleMessage, Context, Engine, EngineError, NetworkRequest,
-    PageSnapshot, Recorded, Recording, ResponseBody, Result, Screenshot, TabEvent, TabEventKind,
-    TabId, TabInfo, TraceSummary, Usage,
+    PageSnapshot, PickedRefs, Recorded, Recording, ResponseBody, Result, Screenshot, TabEvent,
+    TabEventKind, TabId, TabInfo, TraceSummary, Usage,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -512,14 +512,14 @@ struct Refs {
     revision: u64,
     by_ref: HashMap<u64, i64>,
     by_node: HashMap<i64, u64>,
+    picked: PickedRefs,
 }
 
 impl Refs {
     fn enter(&mut self, revision: u64) {
         if self.revision != revision {
             self.revision = revision;
-            self.by_ref.clear();
-            self.by_node.clear();
+            self.forget();
         }
     }
 
@@ -541,6 +541,7 @@ impl Refs {
     fn forget(&mut self) {
         self.by_ref.clear();
         self.by_node.clear();
+        self.picked.clear();
     }
 
     fn resolve(&self, r: &str) -> Result<i64> {
@@ -1844,6 +1845,12 @@ impl Context for ChromiumContext {
         let mut refs = tab.refs.lock().await;
         refs.enter(revision);
         Ok(Some(refs.assign(node)))
+    }
+
+    async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {
+        let tab = self.tab(tab).await?;
+        let refs = tab.refs.lock().await;
+        Ok(tab.revision.get() == revision && refs.picked.contains(revision, reference))
     }
 
     async fn forget_refs(&self, tab: &TabId) -> Result<()> {

@@ -15,6 +15,9 @@ use clast_browser_sdk::{
     Client, Endpoint, Error, ErrorCode, Event, LoadState, Notice, Result, Subscription, Tab,
     TabSummary,
 };
+
+mod notes;
+pub use notes::{NotesAction, NotesFrame, PickerState};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
 /// A user intent. Tab-specific actions keep the id the user acted on, even
@@ -30,6 +33,7 @@ pub enum Action {
     Forward(Tab),
     Reload(Tab),
     Stop(Tab),
+    Notes(NotesAction),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -74,15 +78,20 @@ impl From<TabSummary> for FrameTab {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
     tabs: Vec<FrameTab>,
     active: Option<Tab>,
     browser_exit: Option<bool>,
+    notes: NotesFrame,
     reloaded: Option<String>,
 }
 
 impl Frame {
+    pub fn notes(&self) -> &NotesFrame {
+        &self.notes
+    }
+
     pub fn tabs(&self) -> &[FrameTab] {
         &self.tabs
     }
@@ -254,6 +263,7 @@ fn finish_load(
 pub enum SessionEvent {
     Browser(Event),
     NavigationFinished,
+    NoteMarkersChanged,
 }
 
 /// The window's request connection, subscription and in-flight navigation.
@@ -266,6 +276,7 @@ pub struct Session {
     frame: Frame,
     loads: JoinSet<Result<()>>,
     load_handles: HashMap<String, AbortHandle>,
+    markers: notes::MarkerSync,
 }
 
 impl Session {
@@ -283,7 +294,7 @@ impl Session {
             result => result?,
         };
         frame.replace_tabs(tabs);
-        Ok(Self {
+        let mut session = Self {
             requests,
             events,
             endpoint: endpoint.clone(),
@@ -291,7 +302,10 @@ impl Session {
             frame,
             loads: JoinSet::new(),
             load_handles: HashMap::new(),
-        })
+            markers: notes::MarkerSync::new(),
+        };
+        session.refresh_notes().await;
+        Ok(session)
     }
 
     pub fn frame(&self) -> &Frame {
@@ -341,6 +355,7 @@ impl Session {
             Action::Forward(tab) => self.start_load(tab, Navigation::Forward).await?,
             Action::Reload(tab) => self.start_load(tab, Navigation::Reload).await?,
             Action::Stop(tab) => self.stop_load(&tab).await?,
+            Action::Notes(action) => self.act_on_notes(action).await?,
         }
         Ok(())
     }
@@ -412,16 +427,26 @@ impl Session {
         Ok(())
     }
 
-    /// Wait for a browser event or consume a finished navigation. Both
-    /// waits are cancellation safe when the window receives a user action.
+    /// Wait for a browser event or consume a finished background request.
+    /// The waits are cancellation safe when the window receives an action.
     pub async fn recv(&mut self) -> Result<SessionEvent> {
-        tokio::select! {
-            event = self.events.next() => event?
-                .map(SessionEvent::Browser)
-                .ok_or_else(|| Error::Protocol("The browser service disconnected.".into())),
-            completed = self.loads.join_next_with_id(), if !self.loads.is_empty() => {
-                finish_load(&mut self.frame, &mut self.load_handles, completed.expect("nonempty navigation set"));
-                Ok(SessionEvent::NavigationFinished)
+        loop {
+            tokio::select! {
+                event = self.events.next() => return event?
+                    .map(SessionEvent::Browser)
+                    .ok_or_else(|| Error::Protocol("The browser service disconnected.".into())),
+                completed = self.loads.join_next_with_id(), if !self.loads.is_empty() => {
+                    finish_load(&mut self.frame, &mut self.load_handles, completed.expect("nonempty navigation set"));
+                    return Ok(SessionEvent::NavigationFinished);
+                }
+                _ = self.markers.tick.tick(), if self.markers.jobs.is_empty() => {
+                    self.schedule_markers();
+                }
+                completed = self.markers.jobs.join_next(), if !self.markers.jobs.is_empty() => {
+                    if let Some(Ok(update)) = completed && self.finish_markers(update) {
+                        return Ok(SessionEvent::NoteMarkersChanged);
+                    }
+                }
             }
         }
     }
@@ -429,6 +454,7 @@ impl Session {
     /// Apply a received event. History flags are read in response to
     /// history-changing events since those events do not carry the flags.
     pub async fn apply_event(&mut self, event: &Event) -> Result<()> {
+        let cancel = self.frame.notes.apply_picker_event(event);
         self.frame.apply(event);
         match event {
             Event::Lagged { .. } => {
@@ -461,6 +487,25 @@ impl Session {
                     return Err(error);
                 }
             }
+            _ => {}
+        }
+        for tab in cancel {
+            let _ = self.requests.pick_cancel(&tab).await;
+        }
+        match event {
+            Event::NoteChanged {
+                note,
+                status: clast_browser_sdk::NoteStatus::Answered,
+            } => {
+                self.frame.notes.invalidate_capture(note);
+                self.refresh_notes().await;
+            }
+            Event::Lagged { .. } | Event::BrowserExited { .. } => {
+                self.markers.host_changed();
+                self.refresh_notes().await;
+            }
+            Event::NoteChanged { .. } => self.refresh_notes().await,
+            Event::TabClosed { tab } => self.frame.notes.closed(tab),
             _ => {}
         }
         Ok(())

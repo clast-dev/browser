@@ -66,7 +66,7 @@ pub enum ClientMessage {
     /// of using them. `token` is the workspace's; `engine` names what drives
     /// the views (informational) and `capabilities` the engine abilities
     /// the host implements (`open`, `navigate`, `history`, `snapshot`,
-    /// `input`, `screenshot`, `console`, `network`, `pick`; others are
+    /// `input`, `screenshot`, `console`, `network`, `pick`, `markers`; others are
     /// ignored). Answered by [`ServerMessage::Welcome`] or
     /// [`ServerMessage::Rejected`] (`host_taken` when the workspace has a
     /// live host).
@@ -174,6 +174,9 @@ pub enum HostOp {
     Network,
     PickStart,
     PickCancel,
+    SetMarkers {
+        markers: Vec<MarkerTarget>,
+    },
     Wake,
 }
 
@@ -208,6 +211,11 @@ pub enum HostOutcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostResult {
     Done,
+    Markers {
+        drawn: Vec<String>,
+        #[serde(default)]
+        hidden: Vec<String>,
+    },
     Snapshot {
         url: String,
         content: String,
@@ -359,9 +367,9 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         missed: Option<u64>,
     },
-    /// The pick ([`Op::PickStart`]) ended on an element: `ref` is accepted
-    /// by [`Op::Click`] and named in snapshots like any other, for the page
-    /// at `revision`. `bounds` is the element's box at the click.
+    /// The pick ([`Op::PickStart`]) ended on an element. [`Op::Click`] and
+    /// [`Op::NoteCreate`] accept its ref at `revision`, even if the
+    /// snapshot omits it. `bounds` is the element's box at the click.
     Picked {
         tab: String,
         r#ref: String,
@@ -607,9 +615,9 @@ pub enum Op {
     HandBack {
         tab: String,
     },
-    /// Pins a draft note on the element behind `ref`, which must belong to
-    /// the tab's current `revision`. With `screenshot`, keeps a PNG of the
-    /// element. Drafts stay with the person until [`Op::NoteSend`].
+    /// Pins a draft note on a ref from the tab's snapshot or picker at its
+    /// current `revision`. With `screenshot`, keeps a PNG of the element.
+    /// Drafts stay with the person until [`Op::NoteSend`].
     NoteCreate {
         tab: String,
         r#ref: String,
@@ -626,6 +634,12 @@ pub enum Op {
     NoteList {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         drafts: bool,
+    },
+    /// Replaces the markers on this tab with the requested notes. An empty
+    /// list clears them. The service resolves the notes against the live page.
+    SetNoteMarkers {
+        tab: String,
+        note_ids: Vec<String>,
     },
     /// An agent took the note on.
     NoteAck {
@@ -720,6 +734,23 @@ pub struct NoteAnswer {
     /// capture is the viewport.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub element_missing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MarkerTarget {
+    pub note: String,
+    pub r#ref: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteMarkers {
+    /// Notes with a badge in the viewport when the host applied the set.
+    pub drawn: Vec<String>,
+    /// Notes with connected anchors for which the host could not draw a badge.
+    #[serde(default)]
+    pub hidden: Vec<String>,
+    /// Notes without a live anchor in the requested tab.
+    pub missing: Vec<String>,
 }
 
 /// One step of a workflow, such as `{"step":"click","selector":"#go"}` or
@@ -958,6 +989,7 @@ pub enum Reply {
     Notes {
         notes: Vec<Note>,
     },
+    NoteMarkers(NoteMarkers),
 }
 
 /// The outcome of a workflow in one reply. Evidence comes as handles, so a
@@ -1618,6 +1650,42 @@ mod tests {
             serde_json::to_string(&Op::Subscribe).unwrap(),
             r#"{"op":"subscribe"}"#
         );
+    }
+
+    #[test]
+    fn note_marker_messages_round_trip() {
+        let op = Op::SetNoteMarkers {
+            tab: "t1".into(),
+            note_ids: vec!["n1".into(), "n2".into()],
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(
+            json,
+            r#"{"op":"set_note_markers","tab":"t1","note_ids":["n1","n2"]}"#
+        );
+        assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), op);
+        let call = HostOp::SetMarkers {
+            markers: vec![MarkerTarget {
+                note: "n1".into(),
+                r#ref: "e7".into(),
+            }],
+        };
+        assert!(!call.mutates(), "marker replacement is safe to retry");
+        let json = serde_json::to_string(&call).unwrap();
+        assert_eq!(serde_json::from_str::<HostOp>(&json).unwrap(), call);
+        let response = HostResult::Markers {
+            drawn: vec!["n1".into()],
+            hidden: vec!["n3".into()],
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        assert_eq!(serde_json::from_str::<HostResult>(&json).unwrap(), response);
+        let reply = Reply::NoteMarkers(NoteMarkers {
+            drawn: vec!["n1".into()],
+            missing: vec!["n2".into()],
+            hidden: vec!["n3".into()],
+        });
+        let json = serde_json::to_string(&reply).unwrap();
+        assert_eq!(serde_json::from_str::<Reply>(&json).unwrap(), reply);
     }
 
     /// #664: note ops and events on the wire; defaults stay off the line.

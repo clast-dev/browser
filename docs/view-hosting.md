@@ -83,11 +83,37 @@ every current client, agents included, are unchanged.
 
 `call` is one of `open_tab{url}`, `close_tab`, `navigate{url}`, `back`,
 `forward`, `reload`, `stop`, `snapshot`, `click{ref}`, `type{ref,text}`,
-`screenshot{area}`, `console`, `network`, `pick`, `wake`.
+`screenshot{area}`, `console`, `network`, `pick`, `set_markers{markers}`, `wake`.
 
 `revision` on a `HostCall` is the document the caller expects. The host checks
 it immediately before acting and answers `stale_ref` or `stale_revision`
 instead of acting on a newer page.
+
+`Client::set_note_markers(tab, note_ids)` replaces one tab's marker set.
+The service resolves the notes against the current snapshot and sends the
+host a revision with a non-empty set of anchors. It retries after a stale
+revision with a fresh snapshot. A second race returns `stale_revision`.
+An empty request clears the markers. Either form is safe to retry after a
+timeout.
+
+The reply reports the state when the host applies the set. `drawn` lists
+notes with a badge in the viewport. `hidden` lists connected anchors with
+no badge because they fall outside the viewport, have no visible box or
+have CSS visibility other than `visible`. `missing` lists notes with no
+resolved, connected anchor on the tab. When a hidden element drops out of
+the snapshot, its pinned ref still works in the original revision. Across
+revisions, resolution depends on a matching snapshot path.
+
+WebKit draws the badges in a click-through AppKit `NSView` above the
+`WKWebView`'s page content. Only the geometry comes from the isolated world.
+Badges sit above page modals and the picker label, ignore overflow clipping
+in inner scrollers and do not account for `pageZoom` or element fullscreen.
+The host clears them on document replacement, including back or forward
+restores. Geometry updates can show, move or hide a badge after the reply.
+
+Chromium and older hosts without the `markers` capability answer
+`unsupported`. A new SDK calling this op on an older service gets
+`bad_request`, as with other unknown ops. `PROTOCOL_VERSION` is unchanged.
 
 `event` is one of `committed{url, revision_hint}`, `title`, `load_state`,
 `view{mounted|asleep}`, `closed`. The service turns every `committed` (agent,
@@ -102,7 +128,7 @@ New error codes:
 
 | Code               | Meaning                                                                                                    |
 | ------------------ | ---------------------------------------------------------------------------------------------------------- |
-| `host_unavailable` | The call did not run. Retryable.                                                                           |
+| `host_unavailable` | The host was unavailable or failed to confirm a retry-safe call by its deadline.                           |
 | `host_taken`       | The workspace already has a live host.                                                                     |
 | `outcome_unknown`  | A mutation was sent but no reply came (host dropped or timed out). It may have run; never retried for you. |
 | `stale_revision`   | The page changed since the revision the caller named. The host did not act.                                |
@@ -135,8 +161,8 @@ service sends `open_tab{tab, url}` per tab and emits `Notice::Reloaded` and a
 new revision. Live document state is lost.
 
 **Hung shell.** Each `HostCall` carries a deadline, and the service times it
-out. A timed-out read (snapshot, screenshot, console, network) answers
-`host_unavailable`. A timed-out mutation (navigate, back, forward, reload,
+out. A timed-out read or marker replacement answers `host_unavailable`.
+A timed-out mutation (navigate, back, forward, reload,
 click, type, open or close a tab) answers `outcome_unknown`, because the host
 may still run it; retrying could submit a form twice. The host skips any call
 whose deadline has passed. After a grace period the service treats the host as
@@ -301,14 +327,14 @@ operation to exercise.
 - Revisions: the host sends its own revision (`HostReply.revision`,
   `committed.revision_hint`, `picked.revision`). The service reports it plus a
   per-tab base, which a reattaching host raises to the tab's last revision, so
-  a tab's revision only grows. `HostCall.revision` is sent on `click` and
-  `type` in the host's numbering.
+  a tab's revision only grows. `HostCall.revision` is sent on `click`, `type`
+  and `set_markers` with anchors in the host's numbering.
 - `engine-hosted` depends on `protocol` as well as `engine` (the host call and
   event types are its interface); it does no I/O. The service owns the host
   connection, and its per-workspace choice is an enum context wrapper.
 - The first version forwards `open_tab`, `close_tab`, `navigate`, `back`,
   `forward`, `reload`, `stop`, `snapshot`, `click`, `type`, `screenshot`,
-  `console`, `network`, `pick_start`, `pick_cancel` and `wake`. Takeover,
+  `console`, `network`, `pick_start`, `pick_cancel`, `set_markers` and `wake`. Takeover,
   `locate`, response bodies and the Chromium traces and recordings answer
   `unsupported` on a hosted workspace.
 - Refs are scoped to the host that issued them: the first host's are bare, a

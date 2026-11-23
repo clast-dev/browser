@@ -1,7 +1,8 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use clast_browser_engine::{
-    Bounds, EngineError, Result, TabEvent, TabEventKind, TabId, picker_expression,
+    Bounds, EngineError, MarkerPlacement, MarkerTarget, PickedRefs, Result, TabEvent, TabEventKind,
+    TabId, picker_expression,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
@@ -14,9 +15,10 @@ use objc2_web_kit::{
 use serde::Deserialize;
 use tokio::sync::{broadcast, oneshot};
 
-use crate::page;
+use crate::{markers::Markers, page};
 
 const BINDING: &str = "clastPick";
+const MARKERS_BINDING: &str = "clastMarkers";
 const BRIDGE: &str = include_str!("picker_bridge.js");
 
 #[derive(Clone, Copy)]
@@ -29,6 +31,8 @@ pub(super) struct PickerState {
     tab: TabId,
     events: broadcast::WeakSender<TabEvent>,
     active: Cell<Option<Active>>,
+    picked: RefCell<PickedRefs>,
+    markers: Markers,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +78,10 @@ define_class!(
             let (Some(body), Some(view)) = (body.downcast_ref::<NSString>(), view) else {
                 return;
             };
-            if let Ok(report) = serde_json::from_str(&body.to_string()) {
+            // SAFETY: the message name belongs to this main-thread callback.
+            if unsafe { message.name() }.to_string() == MARKERS_BINDING {
+                self.ivars().markers.update(&view, &body.to_string());
+            } else if let Ok(report) = serde_json::from_str(&body.to_string()) {
                 self.report(&view, report);
             }
         }
@@ -92,6 +99,8 @@ impl Picker {
             tab,
             events,
             active: Cell::new(None),
+            picked: RefCell::default(),
+            markers: Markers::default(),
         });
         let bridge = BRIDGE.trim_end().trim_end_matches(';');
         let project = page::DOM.trim_end().trim_end_matches(';');
@@ -117,6 +126,11 @@ impl Picker {
                 ProtocolObject::from_ref(&*picker),
                 &world,
                 &NSString::from_str(BINDING),
+            );
+            controller.addScriptMessageHandler_contentWorld_name(
+                ProtocolObject::from_ref(&*picker),
+                &world,
+                &NSString::from_str(MARKERS_BINDING),
             );
             picker
         }
@@ -170,13 +184,48 @@ impl Picker {
     }
 
     pub(super) fn invalidate(&self, view: &WKWebView) {
+        self.ivars().picked.borrow_mut().clear();
         if let Some(active) = self.ivars().active.get() {
             self.cancel_id(active.id);
             self.clear_overlay(view, active.id);
         }
     }
 
+    pub(super) fn has_picked_ref(&self, reference: &str, revision: u64) -> bool {
+        self.ivars().picked.borrow().contains(revision, reference)
+    }
+
+    pub(super) fn clear_markers(&self) {
+        self.ivars().markers.clear();
+    }
+
+    pub(super) fn set_markers(
+        &self,
+        view: &WKWebView,
+        markers: &[MarkerTarget],
+        reply: oneshot::Sender<Result<MarkerPlacement>>,
+    ) {
+        let picker = self.retain();
+        self.ivars()
+            .markers
+            .replace(view, markers, move |view, generation, result| {
+                let markers = &picker.ivars().markers;
+                let result = match result {
+                    Ok(report) => markers.apply(view, report),
+                    Err(error) => {
+                        // The page already stopped following the old set.
+                        if let Some(generation) = generation {
+                            markers.discard(generation);
+                        }
+                        Err(error)
+                    }
+                };
+                let _ = reply.send(result);
+            });
+    }
+
     pub(super) fn close(&self, view: &WKWebView) {
+        self.clear_markers();
         if let Some(active) = self.ivars().active.take() {
             self.clear_overlay(view, active.id);
         }
@@ -224,8 +273,13 @@ impl Picker {
                 if reference == active.id {
                     page::remember(view, reference..reference + 1);
                 }
+                let r#ref = format!("e{reference}");
+                self.ivars()
+                    .picked
+                    .borrow_mut()
+                    .record(active.revision, r#ref.clone());
                 TabEventKind::Picked {
-                    r#ref: format!("e{reference}"),
+                    r#ref,
                     bounds: Bounds {
                         x,
                         y,

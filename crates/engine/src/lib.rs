@@ -6,6 +6,7 @@
 //! it (own tabs, cookies, storage, lock). The engine knows nothing about
 //! workspaces or tokens: the service maps each workspace to one context.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
@@ -16,6 +17,35 @@ pub mod fake;
 /// Opaque tab id, unique within its context.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TabId(pub String);
+
+/// Refs already issued by a tab's picker. Some elements it can name are
+/// absent from the semantic snapshot.
+#[derive(Default)]
+pub struct PickedRefs {
+    revision: u64,
+    refs: HashSet<String>,
+}
+
+impl PickedRefs {
+    pub fn record(&mut self, revision: u64, reference: String) {
+        if revision < self.revision {
+            return;
+        }
+        if revision > self.revision {
+            self.refs.clear();
+            self.revision = revision;
+        }
+        self.refs.insert(reference);
+    }
+
+    pub fn contains(&self, revision: u64, reference: &str) -> bool {
+        self.revision == revision && self.refs.contains(reference)
+    }
+
+    pub fn clear(&mut self) {
+        self.refs.clear();
+    }
+}
 
 /// The portable abilities. An engine declares the ones it implements; the
 /// service refuses an operation whose capability is missing.
@@ -56,6 +86,20 @@ pub enum Capability {
     Takeover,
     /// Let a person pick an element on the page ([`Context::pick_start`]).
     Pick,
+    /// Non-interactive markers anchored to elements on a tab.
+    Markers,
+}
+
+#[derive(Debug, Clone)]
+pub struct MarkerTarget {
+    pub note: String,
+    pub r#ref: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MarkerPlacement {
+    pub drawn: Vec<String>,
+    pub hidden: Vec<String>,
 }
 
 /// The overlay every engine's picker runs ([`Context::pick_start`]): one
@@ -537,6 +581,31 @@ pub trait Context: Send + Sync + 'static {
     fn pick_cancel(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
         let _ = tab;
         async { Err(EngineError::Unsupported(Capability::Pick)) }
+    }
+
+    /// Whether the picker issued this exact ref for the tab's current
+    /// revision. Operations that use the ref check the element's current
+    /// connection and geometry as needed.
+    fn has_picked_ref(
+        &self,
+        tab: &TabId,
+        reference: &str,
+        revision: u64,
+    ) -> impl Future<Output = Result<bool>> + Send {
+        let _ = (tab, reference, revision);
+        async { Ok(false) }
+    }
+
+    /// Replaces the tab's markers and reports which live anchors got a badge.
+    /// The refs belong to `revision`. An empty set clears any document.
+    fn set_markers(
+        &self,
+        tab: &TabId,
+        revision: Option<u64>,
+        markers: &[MarkerTarget],
+    ) -> impl Future<Output = Result<MarkerPlacement>> + Send {
+        let _ = (tab, revision, markers);
+        async { Err(EngineError::Unsupported(Capability::Markers)) }
     }
 
     /// The context's loaded and unloaded tabs and its cap.

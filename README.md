@@ -333,9 +333,9 @@ capture, and the person resolves it. The SDK has every step; the MCP server
 gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
 
 1. `Client::create_note(tab, ref, revision, text, screenshot)` pins a draft on
-   the element behind a ref of the tab's current revision (`stale_ref`
-   otherwise), optionally with a PNG of the element. Drafts queue with the
-   person: agents do not list them and no event announces them.
+   an element from the snapshot or picker at the tab's current revision
+   (`stale_ref` if the revision differs), optionally with a PNG of the element.
+   Drafts stay private to the person until sent.
 2. `send_notes` sends every draft: each becomes `open` and sends
    `note_changed`.
 3. The agent lists the notes and acknowledges one (`acknowledged`).
@@ -347,9 +347,20 @@ gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
    nothing is on the path, or a different number of elements is so the note's
    one cannot be told apart, the answer is flagged `element_missing` and the
    capture is the viewport. A fix that hot reloads the page keeps its
-   revision; the capture still shows the page as it is now.
+   revision; the capture still shows the page as it is now. If the picker
+   found an element without a snapshot path, the service uses its pinned
+   ref in the original revision and reports it missing after navigation.
 5. The person resolves the note, or reopens it (`open` again, keeping the
    last answer).
+
+With the `markers` capability, `Client::set_note_markers(tab, note_ids)`
+replaces the tab's badges. Pass an empty list to clear them. The reply lists
+`drawn` for badges in view, `hidden` for connected anchors without a visible
+badge and `missing` for notes without a resolved live anchor. If the page
+changes during placement, the service resolves the anchors once more before
+returning `stale_revision` on a second race. Hosted WebKit draws the badges
+in a native view and clears them on navigation. See
+[view hosting](docs/view-hosting.md) for geometry limits and compatibility.
 
 Notes belong to their workspace: another workspace's note id answers
 `unknown_note`. They expire with the workspace's browser context, like

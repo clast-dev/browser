@@ -1,13 +1,14 @@
 use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::{
-    Capability, Context, EngineError, TabEvent, TabEventKind, TabId, TabInfo,
+    Capability, Context, EngineError, MarkerPlacement, TabEvent, TabEventKind, TabId, TabInfo,
 };
 use clast_browser_engine_webkit::{LoadPhase, LoadStatus, TabMetadata, WebKitContext};
 use clast_browser_sdk::host::{
-    HostCall, HostCalls, HostEvent, HostOp, HostResult, HostSender, ViewState,
+    HostCall, HostCalls, HostEvent, HostOp, HostResult, HostSender, MarkerTarget, ViewState,
 };
 use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, LoadState, Tab};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
@@ -92,6 +93,51 @@ impl HostedTab {
             sequence,
             ..self.clone()
         }
+    }
+
+    async fn set_markers<'a, F>(
+        &'a self,
+        call: &HostCall,
+        markers: &[MarkerTarget],
+        place: impl FnOnce(&'a TabId, Option<u64>, Vec<clast_browser_engine::MarkerTarget>) -> F,
+    ) -> clast_browser_engine::Result<HostResult>
+    where
+        F: Future<Output = clast_browser_engine::Result<MarkerPlacement>>,
+    {
+        let Some(page) = &self.page else {
+            return if markers.is_empty() {
+                Ok(HostResult::Markers {
+                    drawn: Vec::new(),
+                    hidden: Vec::new(),
+                })
+            } else {
+                Err(EngineError::HostUnavailable(
+                    "view went to sleep before the call ran".into(),
+                ))
+            };
+        };
+        if call.expired() {
+            return Err(EngineError::HostUnavailable(
+                "the call expired before it ran".into(),
+            ));
+        }
+        let revision = call
+            .revision
+            .map(|revision| {
+                revision
+                    .checked_sub(self.base)
+                    .ok_or_else(|| EngineError::StaleRevision("the page changed".into()))
+            })
+            .transpose()?;
+        let markers = markers
+            .iter()
+            .map(|marker| clast_browser_engine::MarkerTarget {
+                note: marker.note.clone(),
+                r#ref: marker.r#ref.clone(),
+            })
+            .collect();
+        let MarkerPlacement { drawn, hidden } = place(page, revision, markers).await?;
+        Ok(HostResult::Markers { drawn, hidden })
     }
 }
 
@@ -501,6 +547,22 @@ impl HostedViews {
             let url = awake.info.url.clone();
             return Ok(Answer::live(awake, HostResult::Reloaded { url }));
         }
+        if let HostOp::SetMarkers { markers } = &call.call {
+            let outcome = tab
+                .set_markers(call, markers, |page, revision, markers| async move {
+                    ctx.set_markers(page, revision, &markers).await
+                })
+                .await?;
+            return match &tab.page {
+                // The markers are already drawn; a failed metadata read must
+                // not report the placement as failed.
+                Some(page) => match ctx.tab_metadata(page).await {
+                    Err(_) => Ok(Answer::live(tab.clone(), outcome)),
+                    metadata => Answer::after_page_call(tab, outcome, None, metadata),
+                },
+                None => Ok(Answer::live(tab.clone(), outcome)),
+            };
+        }
         let page = tab.page.as_ref().ok_or_else(|| {
             EngineError::HostUnavailable("view went to sleep before the call ran".into())
         })?;
@@ -554,7 +616,11 @@ impl HostedViews {
             HostOp::Network => return Err(EngineError::Unsupported(Capability::Network)),
             HostOp::PickStart => ctx.pick_start(page).await.map(|()| HostResult::Done)?,
             HostOp::PickCancel => ctx.pick_cancel(page).await.map(|()| HostResult::Done)?,
-            HostOp::OpenTab { .. } | HostOp::CloseTab | HostOp::Wake | HostOp::Stop => {
+            HostOp::OpenTab { .. }
+            | HostOp::CloseTab
+            | HostOp::Wake
+            | HostOp::Stop
+            | HostOp::SetMarkers { .. } => {
                 unreachable!()
             }
         };
@@ -854,6 +920,61 @@ fn error_body(error: EngineError) -> ErrorBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn set_markers_clears_a_sleeping_tab_and_rebases_a_live_revision() {
+        let mut tab = hosted(None, 0, LoadPhase::Finished);
+        let mut call = HostCall {
+            id: 1,
+            tab: "t1".into(),
+            revision: None,
+            deadline_unix_ms: u64::MAX,
+            remaining_ms: 60_000,
+            received: std::time::Instant::now(),
+            deadline_mono_ms: None,
+            call: HostOp::SetMarkers {
+                markers: Vec::new(),
+            },
+        };
+        let empty = tab
+            .set_markers(&call, &[], |_, _, _| async {
+                panic!("clearing a sleeping tab must not call the engine")
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            empty,
+            HostResult::Markers {
+                drawn: vec![],
+                hidden: vec![]
+            }
+        );
+        tab.page = Some(TabId("view-1".into()));
+        call.revision = Some(7);
+        let markers = [MarkerTarget {
+            note: "n1".into(),
+            r#ref: "e7".into(),
+        }];
+        let outcome = tab
+            .set_markers(&call, &markers, |page, revision, targets| async move {
+                assert_eq!(page.0, "view-1");
+                assert_eq!(revision, Some(3));
+                assert_eq!(targets[0].r#ref, "e7");
+                Ok(MarkerPlacement {
+                    drawn: vec![targets[0].note.clone()],
+                    hidden: vec![],
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            HostResult::Markers {
+                drawn: vec!["n1".into()],
+                hidden: vec![]
+            }
+        );
+    }
 
     #[tokio::test]
     async fn stop_and_completed_load_keep_polling_while_publishing() {

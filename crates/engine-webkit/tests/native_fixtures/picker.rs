@@ -6,13 +6,17 @@ use std::task::{Context as TaskContext, Waker};
 use std::time::{Duration, Instant};
 
 use block2::{DynBlock, RcBlock};
-use clast_browser_engine::{Context, Engine, PageSnapshot, TabEvent, TabEventKind, TabId};
+use clast_browser_engine::{
+    Context, Engine, MarkerPlacement, MarkerTarget, PageSnapshot, TabEvent, TabEventKind, TabId,
+};
 use clast_browser_engine_webkit::{WebKitContext, WebKitEngine};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
+use objc2_app_kit::{
+    NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSView, NSWindow,
+};
 use objc2_foundation::{NSError, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 use objc2_web_kit::{WKContentWorld, WKFrameInfo, WKUIDelegate, WKWebView};
 use tokio::{
@@ -20,7 +24,7 @@ use tokio::{
     sync::{broadcast, oneshot},
 };
 
-use super::{fixture_url, pump, run_on_worker, test_window};
+use super::{fixture_url, pump, run_on_worker, test_window, wait_for_occlusion};
 
 #[path = "../../../../fixtures/picker_cases.rs"]
 mod picker_cases;
@@ -40,8 +44,11 @@ pub(super) fn exercise_picks(mtm: MainThreadMarker, runtime: &Runtime, run_loop:
     let window = test_window(mtm, frame);
     window.setContentView(Some(&view));
     window.center();
+    // Marker updates use animation frames, which WebKit can suspend while occluded.
+    window.setLevel(NSFloatingWindowLevel);
     window.orderFrontRegardless();
     view.setFrame(frame);
+    wait_for_occlusion(run_loop, &window, false);
 
     let mut fixture = PickerFixture {
         runtime,
@@ -73,6 +80,7 @@ pub(super) fn exercise_picks(mtm: MainThreadMarker, runtime: &Runtime, run_loop:
     fixture.enter_on_a_focused_button_picks_that_button();
     fixture.pagehide_removes_the_overlay_and_ends_the_pick();
     fixture.the_clicked_element_stays_picked_when_the_layout_shifts();
+    fixture.markers_follow_scroll_and_stay_outside_the_page();
     fixture.closes_tab();
     window.close();
 }
@@ -88,6 +96,149 @@ struct PickerFixture<'a> {
 }
 
 impl PickerFixture<'_> {
+    fn set_markers(&self, revision: u64, targets: Vec<MarkerTarget>) -> MarkerPlacement {
+        let (context, tab) = (self.context.clone(), self.tab.clone());
+        run_on_worker(self.runtime, self.run_loop, async move {
+            context
+                .set_markers(&tab, Some(revision), &targets)
+                .await
+                .unwrap()
+        })
+    }
+
+    fn marker_overlay(&self) -> Option<Retained<NSView>> {
+        let class = AnyClass::get(c"ClastNoteMarkerOverlay").unwrap();
+        self.view
+            .subviews()
+            .to_vec()
+            .into_iter()
+            .find(|view| view.isKindOfClass(class))
+    }
+
+    fn markers_follow_scroll_and_stay_outside_the_page(&self) {
+        self.navigate("counter.html");
+        self.eval("document.body.style.height = '1500px'; document.querySelector('button').style.marginTop = '130px'; 'ok'");
+        self.eval("document.body.insertAdjacentHTML('beforeend', '<button id=\"marker-hidden\">Hide me</button>'); 'ok'");
+        self.client_eval(
+            r#"
+            globalThis.markerReads = 0;
+            globalThis.markerReports = 0;
+            const rect = Element.prototype.getBoundingClientRect;
+            Element.prototype.getBoundingClientRect = function () {
+                markerReads++;
+                return rect.call(this);
+            };
+            const handler = window.webkit.messageHandlers.clastMarkers;
+            const post = handler.postMessage.bind(handler);
+            handler.postMessage = (report) => {
+                markerReports++;
+                post(report);
+            };
+            'ok'
+            "#,
+        );
+        let snapshot = self.snapshot();
+        self.eval("document.querySelector('#marker-hidden').style.visibility = 'hidden'; 'ok'");
+        let html = self.eval("document.documentElement.outerHTML");
+        let placement = self.set_markers(
+            snapshot.revision,
+            vec![
+                MarkerTarget {
+                    note: "n1".into(),
+                    r#ref: button_ref(&snapshot.text, "Add one").into(),
+                },
+                MarkerTarget {
+                    note: "n2".into(),
+                    r#ref: "e999999".into(),
+                },
+                MarkerTarget {
+                    note: "n3".into(),
+                    r#ref: button_ref(&snapshot.text, "Hide me").into(),
+                },
+            ],
+        );
+        assert_eq!(
+            placement.drawn,
+            ["n1"],
+            "only the visible anchor has a badge"
+        );
+        assert_eq!(placement.hidden, ["n3"], "a hidden anchor stays resolved");
+        let badge_view = self.marker_overlay().unwrap();
+        assert!(badge_view.hitTest(NSPoint::new(15.0, 15.0)).is_none());
+        let image = || {
+            let bounds = badge_view.bounds();
+            let bitmap = badge_view
+                .bitmapImageRepForCachingDisplayInRect(bounds)
+                .unwrap();
+            badge_view.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
+            bitmap.TIFFRepresentation().unwrap().to_vec()
+        };
+        let before = image();
+
+        assert_eq!(self.eval("document.documentElement.outerHTML"), html);
+        assert_eq!(self.eval("JSON.stringify([typeof __clastPage, typeof window.webkit?.messageHandlers?.clastMarkers])"), r#"["undefined","undefined"]"#);
+        self.eval("const spacer = document.createElement('div'); spacer.style.height = '52px'; document.body.prepend(spacer); 'ok'");
+        wait(self.run_loop, || (image() != before).then_some(()));
+        assert_eq!(self.eval("String(scrollY)"), "0");
+
+        let shifted = image();
+        self.eval("scrollTo(0, 90); 'ok'");
+        wait(self.run_loop, || (image() != shifted).then_some(()));
+        assert!(
+            self.client_eval("String(markerReports)")
+                .parse::<usize>()
+                .unwrap()
+                >= 2
+        );
+
+        let idle_counts = || self.client_eval("JSON.stringify([markerReads, markerReports])");
+        let settle_until = Instant::now() + Duration::from_millis(250);
+        wait(self.run_loop, || {
+            (Instant::now() >= settle_until).then_some(())
+        });
+        let idle_before = idle_counts();
+        let idle_until = Instant::now() + Duration::from_secs(1);
+        wait(self.run_loop, || {
+            (Instant::now() >= idle_until).then_some(())
+        });
+        assert_eq!(
+            idle_counts(),
+            idle_before,
+            "idle marker geometry reads and posts"
+        );
+
+        self.eval("document.querySelectorAll('button').forEach(button => button.remove()); 'ok'");
+        wait(self.run_loop, || {
+            self.marker_overlay().is_none().then_some(())
+        });
+        assert_eq!(
+            self.client_eval("typeof __clastPage.stopMarkers"),
+            "undefined"
+        );
+
+        self.eval("document.body.insertAdjacentHTML('afterbegin', '<button>Add one</button>'); scrollTo(0, 0); 'ok'");
+        let snapshot = self.snapshot();
+        assert_eq!(
+            self.set_markers(
+                snapshot.revision,
+                vec![MarkerTarget {
+                    note: "n1".into(),
+                    r#ref: button_ref(&snapshot.text, "Add one").into(),
+                }]
+            )
+            .drawn,
+            ["n1"],
+        );
+        self.navigate("other.html");
+        assert!(
+            self.marker_overlay().is_none(),
+            "a new document clears the native badges"
+        );
+        println!(
+            "WebKit markers follow scroll and layout, idle, distinguish hidden anchors and clear on navigation"
+        );
+    }
+
     fn start(&self) {
         run_on_worker(self.runtime, self.run_loop, self.start_operation());
     }
@@ -338,10 +489,21 @@ impl PickerFixture<'_> {
         "#,
         );
         let before = self.eval("document.documentElement.outerHTML");
-        let revision = self.snapshot().revision;
+        let snapshot = self.snapshot();
+        let revision = snapshot.revision;
+        let marker = MarkerTarget {
+            note: "n1".into(),
+            r#ref: button_ref(&snapshot.text, "Add one").into(),
+        };
+        assert_eq!(
+            self.set_markers(revision, vec![marker.clone()]).drawn,
+            ["n1"]
+        );
+        assert!(self.marker_overlay().is_some());
         self.start();
         self.navigate("other.html");
         self.cancelled();
+        assert!(self.marker_overlay().is_none());
         // Block this document's picker listener so only the native commit
         // invalidation can end the pick when going back.
         self.client_eval(
@@ -359,7 +521,21 @@ impl PickerFixture<'_> {
             self.eval("JSON.stringify(window.cachedPickerPage ?? null)"),
             "[true,true]"
         );
-        assert!(self.snapshot().revision > revision + 1);
+        let restored = self.snapshot();
+        assert!(restored.revision > revision + 1);
+        assert!(
+            self.marker_overlay().is_none(),
+            "cached page resurrected a badge"
+        );
+        assert_eq!(
+            self.client_eval("typeof __clastPage.stopMarkers"),
+            "undefined"
+        );
+        assert_eq!(
+            self.set_markers(restored.revision, vec![marker]),
+            MarkerPlacement::default(),
+            "the cached document must not resurrect the old ref",
+        );
         assert_eq!(self.eval("document.documentElement.outerHTML"), before);
         self.click("Add one");
         wait(self.run_loop, || {
@@ -570,6 +746,7 @@ fn eval_in_world(run_loop: &NSRunLoop, view: &WKWebView, script: &str, isolated:
     wait(run_loop, || receive.try_recv().ok()).unwrap()
 }
 
+#[track_caller]
 fn wait<T>(run_loop: &NSRunLoop, mut get: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

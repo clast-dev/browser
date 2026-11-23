@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     Area, Bounds, Capability, ConsoleMessage, Context, EVENT_BUFFER, Engine, EngineError, Level,
-    LoadState, NetworkRequest, PageSnapshot, Recorded, Result, Screenshot, TabEvent, TabEventKind,
-    TabId, TabInfo, Usage,
+    LoadState, NetworkRequest, PageSnapshot, PickedRefs, Recorded, Result, Screenshot, TabEvent,
+    TabEventKind, TabId, TabInfo, Usage,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -38,6 +38,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Network,
     Capability::Events,
     Capability::Pick,
+    Capability::Markers,
     Capability::Budget,
 ];
 
@@ -54,6 +55,7 @@ pub fn declared_capability(name: &str) -> Option<Capability> {
         "console" => Capability::Console,
         "network" => Capability::Network,
         "pick" => Capability::Pick,
+        "markers" => Capability::Markers,
         _ => return None,
     })
 }
@@ -279,6 +281,7 @@ struct Tab {
     /// needs the page reports it as reloaded.
     reload_owed: bool,
     picking: bool,
+    picked: PickedRefs,
 }
 
 impl Tab {
@@ -426,6 +429,7 @@ impl Shared {
             }
         }
         for (id, tab) in &mut st.tabs {
+            tab.picked.clear();
             if std::mem::take(&mut tab.picking) {
                 self.emit(id, TabEventKind::PickCancelled);
             }
@@ -595,6 +599,15 @@ impl HostedContext {
         let calls = host.calls.clone();
         // A ref names an element of the host that issued it.
         match &mut op {
+            wire::HostOp::SetMarkers { markers } => {
+                markers.retain_mut(|marker| {
+                    let Some(r) = unscope_ref(&marker.r#ref, epoch) else {
+                        return false;
+                    };
+                    marker.r#ref = r.to_owned();
+                    true
+                });
+            }
             wire::HostOp::Click { r#ref }
             | wire::HostOp::Type { r#ref, .. }
             | wire::HostOp::Screenshot {
@@ -607,9 +620,9 @@ impl HostedContext {
         }
         // The page the caller's refs belong to is the one the service last
         // saw; the host refuses to act on another.
-        let revision = (host_revision > 0
-            && matches!(op, wire::HostOp::Click { .. } | wire::HostOp::Type { .. }))
-        .then_some(host_revision);
+        let uses_refs = matches!(op, wire::HostOp::Click { .. } | wire::HostOp::Type { .. })
+            || matches!(&op, wire::HostOp::SetMarkers { markers } if !markers.is_empty());
+        let revision = (host_revision > 0 && uses_refs).then_some(host_revision);
         st.next_call += 1;
         let id = st.next_call;
         let claim = Claim::default();
@@ -1036,16 +1049,21 @@ impl HostSession {
                 r#ref,
                 bounds: b,
                 revision,
-            } => Some(TabEventKind::Picked {
-                r#ref: scope_ref(&r#ref, epoch),
-                bounds: Bounds {
-                    x: b.x,
-                    y: b.y,
-                    width: b.width,
-                    height: b.height,
-                },
-                revision: t.base + revision,
-            }),
+            } => {
+                let r#ref = scope_ref(&r#ref, epoch);
+                let revision = t.base + revision;
+                t.picked.record(revision, r#ref.clone());
+                Some(TabEventKind::Picked {
+                    r#ref,
+                    bounds: Bounds {
+                        x: b.x,
+                        y: b.y,
+                        width: b.width,
+                        height: b.height,
+                    },
+                    revision,
+                })
+            }
             H::PickCancelled => Some(TabEventKind::PickCancelled),
         };
         if early_pick_result
@@ -1098,6 +1116,7 @@ impl Context for HostedContext {
                 asleep: false,
                 reload_owed: false,
                 picking: false,
+                picked: PickedRefs::default(),
             };
             st.tabs.push((id.clone(), tab));
             let queued = match self.enqueue(&mut st, &id, open) {
@@ -1270,6 +1289,51 @@ impl Context for HostedContext {
 
     async fn pick_cancel(&self, tab: &TabId) -> Result<()> {
         self.done(tab, wire::HostOp::PickCancel).await
+    }
+
+    async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {
+        let mut st = self.shared.lock();
+        let tab = st.tab(tab)?;
+        Ok(tab.revision == revision && tab.picked.contains(revision, reference))
+    }
+
+    async fn set_markers(
+        &self,
+        tab: &TabId,
+        revision: Option<u64>,
+        markers: &[clast_browser_engine::MarkerTarget],
+    ) -> Result<clast_browser_engine::MarkerPlacement> {
+        let queued = {
+            let mut st = self.shared.lock();
+            let host = st
+                .host
+                .as_ref()
+                .ok_or_else(|| unavailable("no host is connected to this workspace"))?;
+            if !host.capabilities.contains(&Capability::Markers) {
+                return Err(EngineError::Unsupported(Capability::Markers));
+            }
+            let state = st.tab(tab)?;
+            if revision.is_some_and(|r| r != state.revision || state.asleep) {
+                return Err(EngineError::StaleRevision("the page changed".into()));
+            }
+            if state.asleep && markers.is_empty() {
+                return Ok(clast_browser_engine::MarkerPlacement::default());
+            }
+            let markers = markers
+                .iter()
+                .map(|target| wire::MarkerTarget {
+                    note: target.note.clone(),
+                    r#ref: target.r#ref.clone(),
+                })
+                .collect();
+            self.enqueue(&mut st, tab, wire::HostOp::SetMarkers { markers })?
+        };
+        match self.wait(queued, None).await?.result {
+            wire::HostResult::Markers { drawn, hidden } => {
+                Ok(clast_browser_engine::MarkerPlacement { drawn, hidden })
+            }
+            other => Err(unexpected(&other)),
+        }
     }
 
     /// Hosted tabs count here, but only the host can unload them: asleep

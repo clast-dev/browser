@@ -5,8 +5,10 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_sdk::{Client, Endpoint, ErrorCode, Event, Tab};
-use clast_browser_shell::{Action, ActionError, Frame, Session, SessionEvent};
+use clast_browser_sdk::{Client, Endpoint, ErrorCode, Event, NoteStatus, Tab};
+use clast_browser_shell::{
+    Action, ActionError, Frame, NotesAction, PickerState, Session, SessionEvent,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -52,7 +54,12 @@ async fn fixtures(slow: Arc<SlowPage>) -> String {
                     }
                     return;
                 }
-                let body = format!("<!doctype html><title>{title}</title>");
+                let button = if request.starts_with("GET /notes ") {
+                    "<button style='background:#d99a41'>Confirm purchase</button>"
+                } else {
+                    ""
+                };
+                let body = format!("<!doctype html><title>{title}</title>{button}");
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -84,6 +91,119 @@ async fn start_daemon() -> (Daemon, Endpoint) {
     let (daemon, mut endpoint) = daemon::start().await;
     endpoint.token = Some(endpoint.workspace_token().await.unwrap());
     (daemon, endpoint)
+}
+
+#[tokio::test]
+async fn notes_wait_without_an_agent_and_show_answer_captures_and_missing_elements() {
+    let (_daemon, endpoint) = start_daemon().await;
+    let base = fixtures(Arc::new(SlowPage::default())).await;
+    let token = endpoint.token.as_deref().unwrap();
+    let mut session = Session::connect(&endpoint).await.unwrap();
+    session.act(Action::Open).await.unwrap();
+    let tab = session.frame().active().unwrap().tab.clone();
+    let page = format!("{base}/notes");
+    session
+        .act(Action::Submit(tab.clone(), page.clone()))
+        .await
+        .unwrap();
+    until(&mut session, |frame, _| {
+        frame
+            .active()
+            .is_some_and(|tab| !tab.loading && tab.url == page)
+    })
+    .await;
+
+    // The driver's connection only supplies the trusted click for the picker.
+    let mut driver = Client::connect(&endpoint.socket, token).await.unwrap();
+    let snap = driver.snapshot(&tab).await.unwrap();
+    let reference = snap
+        .content
+        .text
+        .lines()
+        .find(|line| line.contains("Confirm purchase"))
+        .unwrap()
+        .split_once("[ref=")
+        .unwrap()
+        .1
+        .split(']')
+        .next()
+        .unwrap();
+    session
+        .act(Action::Notes(NotesAction::StartPick(tab.clone())))
+        .await
+        .unwrap();
+    driver.click(&tab, reference).await.unwrap();
+    drop(driver);
+    until(&mut session, |frame, _| {
+        matches!(frame.notes().picker(&tab), Some(PickerState::Picked { .. }))
+    })
+    .await;
+    session
+        .act(Action::Notes(NotesAction::Queue {
+            tab: tab.clone(),
+            text: "Check the confirmation".into(),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(session.frame().notes().items()[0].status, NoteStatus::Draft);
+    let id = session.frame().notes().items()[0].note.clone();
+    drop(session);
+
+    let mut session = Session::connect(&endpoint).await.unwrap();
+    assert_eq!(session.frame().notes().items()[0].note, id);
+    let mut agent = Client::connect(&endpoint.socket, token).await.unwrap();
+    assert!(agent.list_notes(false).await.unwrap().is_empty());
+    session.act(Action::Notes(NotesAction::Send)).await.unwrap();
+    assert_eq!(
+        agent.list_notes(false).await.unwrap()[0].status,
+        NoteStatus::Open
+    );
+    agent.answer_note(&id, "Confirmed").await.unwrap();
+    until(&mut session, |frame, _| {
+        frame.notes().capture(&id).is_some()
+    })
+    .await;
+    let notes = session.frame().notes();
+    assert_eq!(notes.items()[0].status, NoteStatus::Answered);
+    assert!(
+        notes
+            .capture(&id)
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n")
+    );
+    assert!(!notes.missing(&notes.items()[0]));
+
+    session
+        .act(Action::Notes(NotesAction::Resolve(id.clone())))
+        .await
+        .unwrap();
+    assert_eq!(
+        session.frame().notes().items()[0].status,
+        NoteStatus::Resolved
+    );
+    session
+        .act(Action::Notes(NotesAction::Reopen(id.clone())))
+        .await
+        .unwrap();
+    assert_eq!(session.frame().notes().items()[0].status, NoteStatus::Open);
+    assert!(session.frame().notes().capture(&id).is_some());
+    let page = format!("{base}/one");
+    session
+        .act(Action::Submit(tab.clone(), page.clone()))
+        .await
+        .unwrap();
+    until(&mut session, |frame, _| {
+        frame
+            .active()
+            .is_some_and(|tab| !tab.loading && tab.url == page)
+    })
+    .await;
+    agent.answer_note(&id, "Confirmation gone").await.unwrap();
+    until(&mut session, |frame, _| {
+        frame.notes().missing(&frame.notes().items()[0])
+    })
+    .await;
+    assert!(session.frame().notes().capture(&id).is_some());
 }
 
 #[tokio::test]

@@ -2476,6 +2476,58 @@ async fn a_picked_element_is_a_ref_snapshot_and_click_accept() {
     assert!(console.messages.is_empty(), "{console:?}");
 }
 
+#[tokio::test]
+async fn a_chromium_pick_of_a_plain_heading_can_pin_a_note() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/picked-heading.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    let heading = snap
+        .content
+        .text
+        .lines()
+        .find(|line| line.contains(r#"heading "Count: 0""#))
+        .expect("the snapshot shows the heading");
+    assert!(!heading.contains("[ref="), "{heading}");
+    let link = ref_of(&snap.content.text, r#"link "Pick target""#);
+    let remove = ref_of(&snap.content.text, r#"button "Remove heading""#);
+
+    // CDP input aimed at the link's center lands on its plain heading.
+    ws.pick_start(&tab).await.unwrap();
+    ws.click(&tab, &link).await.unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = pick_result(&mut events, &tab.0).await
+    else {
+        panic!("the click did not pick the heading");
+    };
+    assert_eq!(revision, snap.revision);
+    assert_ne!(r#ref, link);
+    assert_ne!(r#ref, remove);
+    let note = ws
+        .create_note(&tab, &r#ref, revision, "Check the heading", true)
+        .await
+        .unwrap();
+    assert_eq!(note.r#ref, r#ref);
+    assert!(note.screenshot);
+
+    ws.send_notes().await.unwrap();
+    let answer = ws.answer_note(&note.note, "Still here").await.unwrap();
+    assert!(!answer.answer.unwrap().element_missing);
+    ws.click(&tab, &remove).await.unwrap();
+    let answer = ws
+        .answer_note(&note.note, "Removed it")
+        .await
+        .unwrap()
+        .answer
+        .unwrap();
+    assert_eq!(answer.revision, revision, "removal did not navigate");
+    assert!(answer.element_missing);
+}
+
 /// A pick ends with its document: the page navigating cancels it.
 #[tokio::test]
 async fn a_navigation_cancels_the_pick() {

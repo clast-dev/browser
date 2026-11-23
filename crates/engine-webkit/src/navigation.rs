@@ -126,6 +126,7 @@ define_class!(
             }
             let revision = &self.ivars().revision;
             revision.set(revision.get() + 1);
+            self.picker().clear_markers();
             self.ivars().metadata.refresh(view, revision.get(), true);
             self.picker().invalidate(view);
         }
@@ -150,6 +151,7 @@ define_class!(
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn did_terminate(&self, view: &WKWebView) {
             self.abandon_load();
+            self.picker().clear_markers();
             self.picker().invalidate(view);
             if let Some(pending) = self.ivars().pending.borrow_mut().take() {
                 let _ = pending.reply.send(Err(EngineError::NavigationFailed(

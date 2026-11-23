@@ -304,7 +304,7 @@ pub(crate) fn input(
 }
 
 /// Runs the DOM script with `argument`, a JSON value.
-fn evaluate(
+pub(super) fn evaluate(
     view: &WKWebView,
     operation: &str,
     argument: String,

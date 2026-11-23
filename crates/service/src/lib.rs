@@ -25,7 +25,7 @@ use clast_browser_protocol::{
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
 use clast_browser_protocol::{Event, EvidenceHandle, EvidenceKind, WorkflowReport};
-use clast_browser_protocol::{Note, NoteAnswer, NoteStatus, NoteStatus as S};
+use clast_browser_protocol::{Note, NoteAnswer, NoteMarkers, NoteStatus, NoteStatus as S};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -1249,6 +1249,9 @@ impl<E: Engine> Service<E> {
             Op::NoteList { drafts } => Ok(Reply::Notes {
                 notes: lock(&entry.notes).list(epoch, drafts),
             }),
+            Op::SetNoteMarkers { tab, note_ids } => {
+                set_note_markers(ws.as_ref(), &entry.notes, epoch, TabId(tab), note_ids).await
+            }
             Op::NoteAck { note } => note_step(entry, epoch, &note, &[S::Open], S::Acknowledged),
             Op::NoteResolve { note } => {
                 let from = &[S::Open, S::Acknowledged, S::Answered];
@@ -1315,17 +1318,22 @@ impl<E: Engine> Service<E> {
         revision: u64,
         text: String,
         screenshot: bool,
-    ) -> Result<(Note, notes::Element, Option<notes::Png>), ErrorBody> {
+    ) -> Result<(Note, Option<notes::Element>, Option<notes::Png>), ErrorBody> {
         check_text(&text)?;
         let id = TabId(tab.clone());
         let snap = ws.snapshot(&id).await.map_err(error)?;
         if snap.revision != revision {
             return Err(stale_note_ref(&r, revision, snap.revision));
         }
-        let element = notes::locate(&snap.text, &r).ok_or_else(|| ErrorBody {
-            code: ErrorCode::UnknownRef,
-            message: format!("ref {r} is not in the tab's snapshot at revision {revision}"),
-        })?;
+        let element = notes::locate(&snap.text, &r);
+        if element.is_none() && !ws.has_picked_ref(&id, &r, revision).await.map_err(error)? {
+            return Err(ErrorBody {
+                code: ErrorCode::UnknownRef,
+                message: format!(
+                    "neither the snapshot nor the picker names ref {r} at revision {revision}"
+                ),
+            });
+        }
         let pinned = if screenshot {
             let area = clast_browser_engine::Area::Element(r.clone());
             let shot = ws.screenshot(&id, &area).await.map_err(error)?;
@@ -1339,7 +1347,12 @@ impl<E: Engine> Service<E> {
         let note = Note {
             note: String::new(),
             tab: client_tab(tab, epoch),
-            element: self.untrusted(&snap.url, element.line.clone()),
+            element: self.untrusted(
+                &snap.url,
+                element
+                    .as_ref()
+                    .map_or_else(|| "Picked element".into(), |e| e.line.clone()),
+            ),
             url: snap.url,
             revision,
             r#ref: r,
@@ -1721,6 +1734,58 @@ fn note_changed(note: &Note) -> Event {
     }
 }
 
+async fn set_note_markers<C: Context>(
+    ws: &C,
+    notes: &std::sync::Mutex<notes::Notes>,
+    epoch: u32,
+    tab: TabId,
+    mut ids: Vec<String>,
+) -> Result<Reply, ErrorBody> {
+    if ids.len() > notes::MAX_NOTES {
+        return Err(ErrorBody {
+            code: ErrorCode::NoteLimit,
+            message: "too many note IDs for one tab".into(),
+        });
+    }
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
+    let targets: Vec<_> = {
+        let mut notes = lock(notes);
+        ids.iter()
+            .filter_map(|id| Some((id.clone(), notes.marker(epoch, id, &tab.0)?)))
+            .collect()
+    };
+    let replace = || async {
+        let (revision, markers) = if targets.is_empty() {
+            (None, Vec::new())
+        } else {
+            let snapshot = ws.snapshot(&tab).await?;
+            (Some(snapshot.revision), notes::markers(&snapshot, &targets))
+        };
+        ws.set_markers(&tab, revision, &markers).await
+    };
+    let placement = match replace().await {
+        Err(EngineError::StaleRevision(_)) => replace().await,
+        result => result,
+    }
+    .map_err(error)?;
+    let mut markers = NoteMarkers {
+        drawn: Vec::new(),
+        hidden: Vec::new(),
+        missing: Vec::new(),
+    };
+    for id in ids {
+        if placement.drawn.contains(&id) {
+            markers.drawn.push(id);
+        } else if placement.hidden.contains(&id) {
+            markers.hidden.push(id);
+        } else {
+            markers.missing.push(id);
+        }
+    }
+    Ok(Reply::NoteMarkers(markers))
+}
+
 /// The answer's capture: the note's element in the tab's current revision,
 /// or the viewport when the element is gone.
 async fn note_capture<C: Context>(
@@ -1730,12 +1795,24 @@ async fn note_capture<C: Context>(
 ) -> Result<(NoteAnswer, Vec<u8>), ErrorBody> {
     let tab = TabId(target.tab.clone());
     let snap = ws.snapshot(&tab).await.map_err(error)?;
-    let found = notes::find(&snap.text, &target.element);
-    let area = match &found {
-        Some(r) => clast_browser_engine::Area::Element(r.clone()),
-        None => clast_browser_engine::Area::Viewport,
+    use clast_browser_engine::Area;
+    let shot = match target.anchor.answer_ref(&snap) {
+        Some(r) => match ws.screenshot(&tab, &Area::Element(r)).await {
+            Ok(shot) => Some(shot),
+            Err(
+                EngineError::UnknownRef(_)
+                | EngineError::StaleRef(_)
+                | EngineError::NotInteractable(..),
+            ) if target.anchor.element.is_none() => None,
+            Err(e) => return Err(error(e)),
+        },
+        None => None,
     };
-    let shot = ws.screenshot(&tab, &area).await.map_err(error)?;
+    let element_missing = shot.is_none();
+    let shot = match shot {
+        Some(shot) => shot,
+        None => ws.screenshot(&tab, &Area::Viewport).await.map_err(error)?,
+    };
     if shot.revision != snap.revision {
         return Err(ErrorBody {
             code: ErrorCode::Engine,
@@ -1746,7 +1823,7 @@ async fn note_capture<C: Context>(
         text,
         url: snap.url,
         revision: snap.revision,
-        element_missing: found.is_none(),
+        element_missing,
     };
     Ok((answer, shot.png))
 }
@@ -1918,7 +1995,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Workflow { tab, .. }
         | Op::Takeover { tab }
         | Op::HandBack { tab }
-        | Op::NoteCreate { tab, .. } => Some(tab),
+        | Op::NoteCreate { tab, .. }
+        | Op::SetNoteMarkers { tab, .. } => Some(tab),
         Op::CreateWorkspace { .. }
         | Op::OpenTab { .. }
         | Op::ListTabs
@@ -1952,7 +2030,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ChromiumRecordStart { tab }
         | Op::ChromiumRecordStop { tab }
         | Op::Workflow { tab, .. }
-        | Op::NoteCreate { tab, .. } => Some(tab),
+        | Op::NoteCreate { tab, .. }
+        | Op::SetNoteMarkers { tab, .. } => Some(tab),
         // A note's answer reloads the note's tab; `run` names it.
         Op::NoteAnswer { .. }
         | Op::NoteSend
@@ -1996,6 +2075,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::NoteImage { .. } => return None,
         Op::NoteCreate { .. } => Capability::Snapshot,
         Op::NoteAnswer { .. } => Capability::Screenshot,
+        Op::SetNoteMarkers { .. } => Capability::Markers,
         Op::OpenTab { .. } | Op::TabInfo { .. } | Op::ListTabs | Op::CloseTab { .. } => {
             Capability::Open
         }

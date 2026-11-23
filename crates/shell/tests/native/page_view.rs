@@ -4,14 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use block2::RcBlock;
-use clast_browser_sdk::Client;
-use clast_browser_shell::{Shell, open_shell};
+use clast_browser_sdk::{Client, NoteStatus};
+use clast_browser_shell::{PickerState, Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, Window, WindowHandle};
 use gpui_component::Root;
 use objc2::{
     MainThreadMarker,
     rc::Retained,
-    runtime::{AnyObject, ProtocolObject},
+    runtime::{AnyClass, AnyObject, NSObjectProtocol as _, ProtocolObject},
 };
 use objc2_app_kit::{
     NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
@@ -727,6 +727,122 @@ async fn hosted_toolbar_controls_the_mounted_page(
     hosted_page_navigation_updates_shell_chrome(cx, shell, &seeded_page, &chrome, fixtures).await;
 }
 
+async fn native_picker_queues_a_note_and_draws_its_marker(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    fixtures: &Fixtures,
+) {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    let url = fixtures.url("counter");
+    enter_address(&native, &url);
+    wait_for(cx, "counter page for picking", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let tab = shell.frame().active()?;
+            (tab.url == url && !tab.loading && tab.title == "Counter").then_some(())
+        })
+    })
+    .await;
+    let page = mounted(cx, window).unwrap();
+    let original_width = page.frame().size.width;
+    let pick = || click(&chrome, chrome.bounds().size.width - 110., 68.);
+    let picking = |cx: &mut AsyncApp| {
+        cx.read_entity(shell, |shell, _| {
+            let frame = shell.frame();
+            frame.notes().picker(&frame.active()?.tab).cloned()
+        })
+    };
+
+    pick();
+    wait_for(cx, "picker button starts the pick", |cx| {
+        (picking(cx) == Some(PickerState::Picking)).then_some(())
+    })
+    .await;
+    key(&native, "\u{1b}", 53, NSEventModifierFlags::empty());
+    wait_for(cx, "Escape cancels the pick", |cx| {
+        picking(cx).is_none().then_some(())
+    })
+    .await;
+
+    pick();
+    wait_for(cx, "picker restarts", |cx| {
+        (picking(cx) == Some(PickerState::Picking)).then_some(())
+    })
+    .await;
+    let center = javascript(&page, "(() => { const r = document.querySelector('h1').getBoundingClientRect(); return [r.x + 20, r.y + r.height / 2].join(','); })()").await;
+    let (x, y) = center.split_once(',').unwrap();
+    click(&page, x.parse().unwrap(), y.parse().unwrap());
+    wait_for(
+        cx,
+        "picked element opens the composer and narrows the page slot",
+        |cx| {
+            (matches!(picking(cx), Some(PickerState::Picked { .. }))
+                && page.frame().size.width < original_width)
+                .then_some(())
+        },
+    )
+    .await;
+
+    {
+        let mut clipboard = Clipboard::save();
+        clipboard.write("Check the counter heading");
+        key(&native, "v", 9, NSEventModifierFlags::Command);
+    }
+    key(&native, "\r", 36, NSEventModifierFlags::Command);
+    wait_for(cx, "the note is queued in the panel", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let note = shell.frame().notes().items().first()?;
+            (note.status == NoteStatus::Draft && note.text == "Check the counter heading")
+                .then_some(())
+        })
+    })
+    .await;
+    wait_for(cx, "the page shows the native note marker", |_| {
+        let overlay = AnyClass::get(c"ClastNoteMarkerOverlay")?;
+        page.subviews()
+            .to_vec()
+            .iter()
+            .any(|view| view.isKindOfClass(overlay))
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        javascript(&page, "document.querySelector('h1').textContent").await,
+        "Count: 0"
+    );
+
+    let button = javascript(&page, "(() => { const r = document.querySelector('button').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2].join(','); })()").await;
+    let (x, y) = button.split_once(',').unwrap();
+    click(&page, x.parse().unwrap(), y.parse().unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let count = javascript(&page, "document.querySelector('h1').textContent").await;
+        if count == "Count: 1" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the page button should still work with a queued note, saw {count:?}"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+
+    javascript(&page, "document.querySelector('h1').remove(); 'ok'").await;
+    wait_for(cx, "the queued note shows Element missing", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let notes = shell.frame().notes();
+            notes.missing(notes.items().first()?).then_some(())
+        })
+    })
+    .await;
+    println!("ok native_picker_queues_a_note_and_draws_its_marker");
+}
+
 async fn check_shell_page(
     cx: &mut AsyncApp,
     window: ShellWindow,
@@ -1060,6 +1176,7 @@ async fn check_shell_page(
     .await;
     println!("ok inspection_menu_items_need_a_tab");
     hosted_toolbar_controls_the_mounted_page(cx, window, &shell, &fixtures, socket, runtime).await;
+    native_picker_queues_a_note_and_draws_its_marker(cx, window, &shell, &fixtures).await;
 }
 
 pub(crate) fn shell_mounts_the_default_workspace() {

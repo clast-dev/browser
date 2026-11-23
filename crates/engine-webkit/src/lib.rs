@@ -4,13 +4,15 @@
 #![cfg(target_os = "macos")]
 
 mod lifecycle;
+mod markers;
 mod metadata;
 mod navigation;
 mod page;
 mod picker;
 
 use clast_browser_engine::{
-    Area, Capability, Context, Engine, PageSnapshot, Result, Screenshot, TabEvent, TabId, TabInfo,
+    Area, Capability, Context, Engine, EngineError, MarkerPlacement, MarkerTarget, PageSnapshot,
+    Result, Screenshot, TabEvent, TabId, TabInfo,
 };
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
@@ -58,6 +60,7 @@ impl Engine for WebKitEngine {
             Capability::Input,
             Capability::Screenshot,
             Capability::Pick,
+            Capability::Markers,
         ]
     }
 
@@ -212,6 +215,38 @@ impl Context for WebKitContext {
     async fn pick_cancel(&self, tab: &TabId) -> Result<()> {
         lifecycle::with_tab(self.id, tab, "cancel pick", |view, delegate, reply| {
             delegate.picker().cancel(view, reply);
+        })
+        .await
+    }
+
+    async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {
+        let reference = reference.to_owned();
+        lifecycle::with_tab(
+            self.id,
+            tab,
+            "check picked ref",
+            move |_, delegate, reply| {
+                let issued = delegate.revision() == revision
+                    && delegate.picker().has_picked_ref(&reference, revision);
+                let _ = reply.send(Ok(issued));
+            },
+        )
+        .await
+    }
+
+    async fn set_markers(
+        &self,
+        tab: &TabId,
+        revision: Option<u64>,
+        markers: &[MarkerTarget],
+    ) -> Result<MarkerPlacement> {
+        let markers = markers.to_vec();
+        lifecycle::with_tab(self.id, tab, "set markers", move |view, delegate, reply| {
+            if revision.is_some_and(|r| r != delegate.revision()) {
+                let _ = reply.send(Err(EngineError::StaleRevision("the page changed".into())));
+                return;
+            }
+            delegate.picker().set_markers(view, &markers, reply);
         })
         .await
     }

@@ -386,8 +386,10 @@ async fn picked(
         return None;
     }
     refs.enter(revision);
+    let r#ref = refs.assign(node?);
+    refs.picked.record(revision, r#ref.clone());
     Some(TabEventKind::Picked {
-        r#ref: refs.assign(node?),
+        r#ref,
         bounds,
         revision,
     })
