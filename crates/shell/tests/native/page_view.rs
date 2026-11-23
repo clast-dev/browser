@@ -14,8 +14,9 @@ use objc2::{
     runtime::{AnyObject, ProtocolObject},
 };
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSPasteboard, NSPasteboardItem,
-    NSPasteboardTypeString, NSPasteboardWriting, NSScreen, NSView, NSWindow,
+    NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
+    NSEventType, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString,
+    NSPasteboardWriting, NSScreen, NSView, NSWindow,
 };
 use objc2_foundation::{NSArray, NSError, NSPoint, NSSize, NSString};
 use objc2_web_kit::WKWebView;
@@ -109,6 +110,36 @@ fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
     )
     .unwrap();
     app.sendEvent(&event);
+}
+
+fn view_menu() -> Retained<NSMenu> {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let view = app
+        .mainMenu()
+        .and_then(|menu| menu.itemWithTitle(&NSString::from_str("View")))
+        .and_then(|item| item.submenu())
+        .expect("shell View menu");
+    // Validation runs GPUI's action availability check, as opening it does.
+    view.update();
+    view
+}
+
+fn view_menu_item(title: &str) -> Retained<NSMenuItem> {
+    view_menu()
+        .itemWithTitle(&NSString::from_str(title))
+        .expect(title)
+}
+
+fn choose_view_menu_item(title: &str) {
+    let menu = view_menu();
+    let item = menu.itemWithTitle(&NSString::from_str(title)).expect(title);
+    assert!(item.isEnabled(), "{title} is enabled");
+    menu.performActionForItemAtIndex(menu.indexOfItem(&item));
+}
+
+fn inspectable(page: &WKWebView) -> bool {
+    // SAFETY: the fixture runs macOS 13.3+ on the AppKit thread.
+    unsafe { page.isInspectable() }
 }
 
 fn click(view: &NSView, x: f64, y: f64) {
@@ -887,6 +918,22 @@ async fn check_shell_page(
     let chrome = window
         .update(cx, |_, window, _| Retained::from(chrome(window)))
         .unwrap();
+    assert!(!inspectable(&page));
+    assert_eq!(
+        view_menu_item("Allow Inspection").state(),
+        NSControlStateValueOff
+    );
+    key(
+        &native_window,
+        "i",
+        34,
+        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+    );
+    assert!(inspectable(&page), "⌥⌘I makes the active tab inspectable");
+    assert_eq!(
+        view_menu_item("Allow Inspection").state(),
+        NSControlStateValueOn
+    );
     key(&native_window, "t", 17, NSEventModifierFlags::Command);
     let second = wait_for(cx, "second tab to replace the mounted view", |cx| {
         mounted(cx, window).filter(|mounted| mounted != &page)
@@ -894,11 +941,29 @@ async fn check_shell_page(
     .await;
     // SAFETY: Both retained views belong to this AppKit thread.
     assert!(unsafe { page.superview() }.is_none());
+    assert!(!inspectable(&page), "an unmounted view is not inspectable");
+    assert!(!inspectable(&second), "the setting is per tab");
+    assert_eq!(
+        view_menu_item("Allow Inspection").state(),
+        NSControlStateValueOff
+    );
     click(&chrome, 70., 24.);
     wait_for(cx, "first tab to remount the original view", |cx| {
         (mounted(cx, window).as_ref() == Some(&page)).then_some(())
     })
     .await;
+    assert!(inspectable(&page), "the tab's setting survives a switch");
+    assert_eq!(
+        view_menu_item("Allow Inspection").state(),
+        NSControlStateValueOn
+    );
+    choose_view_menu_item("Allow Inspection");
+    assert!(!inspectable(&page), "Allow Inspection turns it off");
+    assert_eq!(
+        view_menu_item("Allow Inspection").state(),
+        NSControlStateValueOff
+    );
+    println!("ok inspection_is_per_tab_and_can_be_turned_off");
     assert!(
         !page_has_focus(&page),
         "selecting a tab in the strip keeps focus in chrome"
@@ -940,9 +1005,17 @@ async fn check_shell_page(
     println!("ok closing_a_tab_detaches_its_view");
 
     let tab = tabs[0].tab.clone();
+    choose_view_menu_item("Inspect Page");
+    assert!(inspectable(&second));
     let sleep = cx.update(|cx| runtime.spawn(shell.read(cx).sleep_tab(&tab).unwrap()));
     sleep.await.unwrap().unwrap();
     assert!(unsafe { second.superview() }.is_none());
+    // The sleeping tab has no view to apply this to, which must not drop it.
+    choose_view_menu_item("Inspect Page");
+    assert_eq!(
+        view_menu_item("Allow Inspection").state(),
+        NSControlStateValueOn
+    );
     runtime
         .spawn(async move { agent.snapshot(&tab).await.unwrap() })
         .await
@@ -955,6 +1028,7 @@ async fn check_shell_page(
         page_has_focus(&rebuilt).then_some(())
     })
     .await;
+    assert!(inspectable(&rebuilt), "a woken tab keeps its inspection");
     println!("ok ready_event_remounts_a_woken_tab");
 
     key(&native_window, "l", 37, NSEventModifierFlags::Command);
@@ -972,6 +1046,10 @@ async fn check_shell_page(
     .await;
     assert!(unsafe { rebuilt.superview() }.is_none());
     println!("ok closing_the_last_tab_detaches_its_view");
+    for title in ["Inspect Page", "Allow Inspection"] {
+        assert!(!view_menu_item(title).isEnabled(), "{title} needs a tab");
+    }
+    println!("ok inspection_menu_items_need_a_tab");
     hosted_toolbar_controls_the_mounted_page(cx, window, &shell, &fixtures, socket, runtime).await;
 }
 

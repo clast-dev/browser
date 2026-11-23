@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use block2::RcBlock;
 use clast_browser_sdk::Tab;
-use clast_browser_view::{AppKitHost, Bounds, ViewHost};
+use clast_browser_view::{AppKitHost, Bounds, Error as ViewError, ViewHost};
 use gpui::{App, AsyncApp, Pixels, Window};
 use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventType, NSView};
@@ -15,23 +15,27 @@ pub(super) struct PageSlot {
     parent: Option<Retained<NSView>>,
     pub(super) host: Option<AppKitHost>,
     mounted: Option<Tab>,
+    /// Tabs the person allowed Safari's Web Inspector to attach to.
+    inspectable: Vec<Tab>,
 }
 
 const FILL: NSAutoresizingMaskOptions =
     NSAutoresizingMaskOptions::ViewWidthSizable.union(NSAutoresizingMaskOptions::ViewHeightSizable);
 
 impl PageSlot {
+    /// Mount the active tab. Fails only when the tab's saved inspection
+    /// setting cannot be applied; the setting is then dropped.
     pub(super) fn layout(
         &mut self,
         window: &Window,
         slot: gpui::Bounds<Pixels>,
         active: Option<&Tab>,
-    ) {
+    ) -> clast_browser_view::Result<()> {
         let Some((host, tab)) = self.host.as_ref().zip(active) else {
-            return;
+            return Ok(());
         };
         let Some(chrome) = chrome_view(window) else {
-            return;
+            return Ok(());
         };
         let frame = slot_frame(slot, chrome.bounds(), chrome.isFlipped());
         let parent = self.parent.get_or_insert_with(|| {
@@ -57,8 +61,50 @@ impl PageSlot {
         if shown && let Some(page) = parent.subviews().firstObject() {
             page.setAutoresizingMask(FILL);
         }
+        // Unmounting revokes inspection, and a woken tab has a new view.
+        let inspection = if shown && self.inspectable.contains(tab) {
+            host.devtools(tab, true)
+        } else {
+            Ok(())
+        };
         parent.setHidden(!shown);
         self.mounted = shown.then(|| tab.clone());
+        if inspection.is_err() {
+            self.inspectable.retain(|known| known != tab);
+        }
+        inspection
+    }
+
+    pub(super) fn is_inspectable(&self, tab: &Tab) -> bool {
+        self.inspectable.contains(tab)
+    }
+
+    /// Allow or revoke inspection for a tab, now if it is mounted and
+    /// otherwise when it next mounts.
+    pub(super) fn set_inspectable(
+        &mut self,
+        tab: &Tab,
+        enabled: bool,
+    ) -> clast_browser_view::Result<()> {
+        if let Some(host) = &self.host
+            && self.mounted.as_ref() == Some(tab)
+        {
+            match host.devtools(tab, enabled) {
+                // A sleeping tab has no view; its next mount applies the setting.
+                Ok(()) | Err(ViewError::NoView(_) | ViewError::NotMounted(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.inspectable.retain(|known| known != tab);
+        if enabled {
+            self.inspectable.push(tab.clone());
+        }
+        Ok(())
+    }
+
+    /// Forget the setting of tabs the service no longer has.
+    pub(super) fn retain_inspectable(&mut self, live: impl Fn(&Tab) -> bool) {
+        self.inspectable.retain(live);
     }
 
     pub(super) fn unmount(&mut self) {

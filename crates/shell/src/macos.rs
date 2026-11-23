@@ -31,9 +31,13 @@ actions!(
         NewTab,
         CloseTab,
         CopyWorkspaceToken,
+        InspectPage,
+        ToggleInspection,
         Quit
     ]
 );
+
+const INSPECT_HINT: &str = "Inspection is on for this tab. In Safari, choose Develop → Inspect Apps and Devices, then this page. No Develop menu? Turn on Safari Settings → Advanced → Show features for web developers.";
 
 enum Update {
     Ready(Frame, AppKitHost, String),
@@ -130,6 +134,8 @@ pub struct Shell {
     actions: mpsc::Sender<Action>,
     connected: bool,
     error: Option<String>,
+    notice: Option<&'static str>,
+    menus_show_inspectable: bool,
     retry_workspace: Option<oneshot::Sender<()>>,
     _address_events: Subscription,
     _focus_monitor: Option<FocusMonitor>,
@@ -190,6 +196,8 @@ impl Shell {
             actions,
             connected: false,
             error: None,
+            notice: None,
+            menus_show_inspectable: false,
             retry_workspace: None,
             _address_events: address_events,
             _focus_monitor: focus_monitor,
@@ -297,6 +305,52 @@ impl Shell {
         }
     }
 
+    /// Let Safari's Web Inspector attach to the active tab.
+    fn inspect_page(&mut self, cx: &mut Context<Self>) {
+        self.set_inspection(true, cx);
+    }
+
+    fn toggle_inspection(&mut self, cx: &mut Context<Self>) {
+        let enabled = self
+            .frame
+            .active()
+            .is_some_and(|tab| self.page.is_inspectable(&tab.tab));
+        self.set_inspection(!enabled, cx);
+    }
+
+    fn set_inspection(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.frame.active().map(|tab| tab.tab.clone()) else {
+            return;
+        };
+        match self.page.set_inspectable(&tab, enabled) {
+            Ok(()) => self.notice = enabled.then_some(INSPECT_HINT),
+            Err(error) => self.inspection_failed(&error),
+        }
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn inspection_failed(&mut self, error: &ViewError) {
+        self.notice = None;
+        self.error = Some(match error {
+            ViewError::InspectorUnavailable => "This version of macOS cannot inspect pages.".into(),
+            error => error.to_string(),
+        });
+    }
+
+    /// AppKit menus hold their checked state, so rebuild them when the
+    /// active tab's inspection setting changes.
+    fn sync_menus(&mut self, cx: &App) {
+        let inspectable = self
+            .frame
+            .active()
+            .is_some_and(|tab| self.page.is_inspectable(&tab.tab));
+        if inspectable != self.menus_show_inspectable {
+            self.menus_show_inspectable = inspectable;
+            install_menus(cx, inspectable);
+        }
+    }
+
     fn update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         let selected_from_chrome = matches!(&update, Update::Selected(_));
         let frame = match update {
@@ -353,7 +407,12 @@ impl Shell {
             self.tab_scroll.scroll_to_item(index);
         }
         self.frame = frame;
+        let tabs = self.frame.tabs();
+        self.page
+            .retain_inspectable(|tab| tabs.iter().any(|live| live.tab == *tab));
+        self.sync_menus(cx);
         if selected {
+            self.notice = None;
             self.page.unmount();
             match self.frame.active() {
                 Some(_) if self.page_should_have_focus => self.focus_page(window, cx),
@@ -600,6 +659,36 @@ fn copy_token(board: &NSPasteboard, token: &str) {
     board.writeObjects(&NSArray::from_slice(&[ProtocolObject::from_ref(&*item)]));
 }
 
+fn install_menus(cx: &App, inspectable: bool) {
+    // AppKit needs menu equivalents when WebKit owns the first responder.
+    cx.set_menus([
+        Menu::new("Clast Browser").items([MenuItem::action("Quit Clast Browser", Quit)]),
+        Menu::new("File").items([
+            MenuItem::action("New Tab", NewTab),
+            MenuItem::action("Close Tab", CloseTab),
+            MenuItem::separator(),
+            MenuItem::action("Copy Workspace Token", CopyWorkspaceToken),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Focus Address Bar", FocusAddress),
+            MenuItem::action("Focus Page", FocusPage),
+            MenuItem::separator(),
+            MenuItem::action("Inspect Page", InspectPage),
+            MenuItem::action("Allow Inspection", ToggleInspection).checked(inspectable),
+        ]),
+    ]);
+    connect_undo_menu();
+}
+
 fn connect_undo_menu() {
     let mtm = MainThreadMarker::new().expect("AppKit menus run on the main thread");
     let edit = NSApplication::sharedApplication(mtm)
@@ -673,6 +762,16 @@ impl Render for Shell {
                     shell.send(Action::Close(tab.tab.clone()), cx);
                 }
             }))
+            // Without a handler, AppKit shows the inspection menu items disabled.
+            .when(self.connected && active.is_some(), |frame| {
+                frame
+                    .on_action(cx.listener(|shell, _: &InspectPage, _, cx| shell.inspect_page(cx)))
+                    .on_action(
+                        cx.listener(|shell, _: &ToggleInspection, _, cx| {
+                            shell.toggle_inspection(cx)
+                        }),
+                    )
+            })
             .child(
                 div()
                     .flex()
@@ -758,6 +857,17 @@ impl Render for Shell {
                         }),
                 )
             })
+            .when_some(self.notice, |frame, notice| {
+                frame.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .bg(theme.muted)
+                        .child(notice),
+                )
+            })
             .when_some(self.frame.browser_exit_message(), |frame, message| {
                 frame.child(
                     div()
@@ -784,9 +894,13 @@ impl Render for Shell {
                         |_, _, _| (),
                         move |bounds, (), window, cx| {
                             window.defer(cx, move |window, cx| {
-                                let _ = shell.update(cx, |shell, _| {
+                                let _ = shell.update(cx, |shell, cx| {
                                     let active = shell.frame.active().map(|tab| &tab.tab);
-                                    shell.page.layout(window, bounds, active);
+                                    if let Err(error) = shell.page.layout(window, bounds, active) {
+                                        shell.inspection_failed(&error);
+                                        shell.sync_menus(cx);
+                                        cx.notify();
+                                    }
                                     if shell.focus_page_on_mount
                                         && (shell.page.has_focus(window) || shell.page.focus())
                                     {
@@ -830,32 +944,12 @@ pub fn open_shell(
         KeyBinding::new("cmd-shift-l", FocusPage, Some("BrowserShell")),
         KeyBinding::new("cmd-t", NewTab, Some("BrowserShell")),
         KeyBinding::new("cmd-w", CloseTab, Some("BrowserShell")),
+        // gpui-component binds ⌥⌘I to its own element inspector.
+        KeyBinding::new("cmd-alt-i", gpui::NoAction, None),
+        KeyBinding::new("cmd-alt-i", InspectPage, Some("BrowserShell")),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
-    // AppKit needs menu equivalents when WebKit owns the first responder.
-    cx.set_menus([
-        Menu::new("Clast Browser").items([MenuItem::action("Quit Clast Browser", Quit)]),
-        Menu::new("File").items([
-            MenuItem::action("New Tab", NewTab),
-            MenuItem::action("Close Tab", CloseTab),
-            MenuItem::separator(),
-            MenuItem::action("Copy Workspace Token", CopyWorkspaceToken),
-        ]),
-        Menu::new("Edit").items([
-            MenuItem::os_action("Undo", Undo, OsAction::Undo),
-            MenuItem::os_action("Redo", Redo, OsAction::Redo),
-            MenuItem::separator(),
-            MenuItem::os_action("Cut", Cut, OsAction::Cut),
-            MenuItem::os_action("Copy", Copy, OsAction::Copy),
-            MenuItem::os_action("Paste", Paste, OsAction::Paste),
-            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
-        ]),
-        Menu::new("View").items([
-            MenuItem::action("Focus Address Bar", FocusAddress),
-            MenuItem::action("Focus Page", FocusPage),
-        ]),
-    ]);
-    connect_undo_menu();
+    install_menus(cx, false);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_window_closed(|cx, _| cx.quit()).detach();
     cx.open_window(
