@@ -21,8 +21,23 @@ the previous view and keeps its document alive.
 
 ## Run on macOS
 
-From `browser/`, start the service in one terminal and copy the state directory
-it prints.
+From `browser/`, build the service and open the shell.
+
+```sh
+cargo build --locked --bin clast-browserd && cargo run --locked --bin clast-browser-shell
+```
+
+When no service answers on its socket, the shell starts `clast-browserd`
+itself, on the same default socket and state directory the CLI and MCP server
+use. It looks for the daemon next to its own executable, then on `PATH`. The
+first start downloads Chromium, so the window shows "Connecting" for a while.
+The daemon logs to `browserd.log` in the state directory. It is a separate
+process: it keeps serving agents after you quit the shell and stops Chromium
+after its idle timeout. If a service is already running, the shell attaches
+to it instead.
+
+To use a custom socket or state directory, start the service in one terminal
+and copy the state directory it prints.
 
 ```sh
 shell_state=$(mktemp -d /tmp/clast-shell.XXXXXX)
@@ -42,8 +57,9 @@ Use **⌘T** or **+** for a new tab, **⌘L** to focus the address, and **⌘W**
 tab's close button to close a tab. Type an HTTP or HTTPS URL and press Return.
 A hostname without a scheme uses HTTPS. Click the page or press **⌘⇧L** to
 return focus to the page. The window selects a neighboring tab when you
-close the active tab. Quit with **⌘Q** and stop the service with **Ctrl+C**
-when done.
+close the active tab. Quit with **⌘Q**. Stop a service you started in a
+terminal with **Ctrl+C**; stop one the shell started with
+`pkill -x clast-browserd`.
 
 To let an agent join the visible workspace, choose **File → Copy Workspace
 Token** and pass that value as `CLAST_BROWSER_TOKEN` to the agent's CLI or MCP

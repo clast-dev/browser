@@ -1,6 +1,7 @@
 //! Browser chrome state and its SDK session.
 #![cfg(unix)]
 
+pub mod launch;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

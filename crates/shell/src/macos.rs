@@ -20,6 +20,7 @@ use objc2_foundation::{NSArray, NSData, NSString};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use self::page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome};
+use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::{Action, ActionError, Frame, FrameTab, Session, SessionEvent, navigation_url};
 
 actions!(
@@ -538,6 +539,12 @@ async fn connect_workspace(
     updates: &mpsc::Sender<Update>,
 ) -> Result<Option<(Endpoint, String, AppKitHost)>, String> {
     let mut endpoint = endpoint.map_err(|error| error.to_string())?;
+    let probe = endpoint.clone();
+    runtime
+        .spawn(async move { ensure_service(&probe, daemon_next_to_shell).await })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
     loop {
         let resolve = endpoint.clone();
         let token = runtime

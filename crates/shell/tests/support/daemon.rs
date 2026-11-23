@@ -22,7 +22,7 @@ impl Drop for Daemon {
     }
 }
 
-fn build_daemon() -> PathBuf {
+pub fn build_daemon() -> PathBuf {
     // Cargo does not expose CARGO_BIN_EXE for a sibling package. Build the
     // real binary from this checkout, even for `cargo test -p clast-browser-shell`.
     let output = Command::new(env!("CARGO"))
