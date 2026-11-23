@@ -5,12 +5,15 @@ pub mod launch;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{Shell, open_shell};
+pub use macos::{Shell, open_shell, open_shell_with_idle_timeout};
+#[cfg(any(target_os = "macos", test))]
+mod sleep;
 
 use std::collections::HashMap;
 
 use clast_browser_sdk::{
-    Client, Endpoint, Error, ErrorCode, Event, LoadState, Result, Subscription, Tab, TabSummary,
+    Client, Endpoint, Error, ErrorCode, Event, LoadState, Notice, Result, Subscription, Tab,
+    TabSummary,
 };
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
@@ -20,6 +23,7 @@ use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 pub enum Action {
     Open,
     Select(Tab),
+    Wake(Tab),
     Close(Tab),
     Submit(Tab, String),
     Back(Tab),
@@ -75,6 +79,7 @@ pub struct Frame {
     tabs: Vec<FrameTab>,
     active: Option<Tab>,
     browser_exit: Option<bool>,
+    reloaded: Option<String>,
 }
 
 impl Frame {
@@ -86,6 +91,13 @@ impl Frame {
         self.tabs
             .iter()
             .find(|tab| Some(&tab.tab) == self.active.as_ref())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn active_reloaded(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|tab| Some(&tab.0) == self.reloaded.as_ref())
     }
 
     pub fn browser_exit_message(&self) -> Option<&'static str> {
@@ -159,6 +171,9 @@ impl Frame {
             Event::TabOpened { tab } => self.opened(Tab(tab.clone())),
             Event::TabClosed { tab } => self.closed(tab),
             Event::NavigationStarted { tab, .. } => {
+                if self.reloaded.as_ref() == Some(tab) {
+                    self.reloaded = None;
+                }
                 if let Some(tab) = self.tab_mut(tab) {
                     tab.set_browser_loading(true);
                 }
@@ -194,12 +209,18 @@ impl Frame {
                 self.active = None;
                 self.browser_exit = Some(*crashed);
             }
+            Event::Notice {
+                notice: Notice::Reloaded { tab, .. },
+            } if self.active.as_ref().is_some_and(|active| active.0 == *tab) => {
+                self.reloaded = Some(tab.clone());
+            }
             _ => {}
         }
     }
 }
 
 enum Navigation {
+    Wake,
     Submit(String),
     Back,
     Forward,
@@ -295,7 +316,18 @@ impl Session {
                 // Selection is local to the window. Confirm the tab still
                 // exists on the service; metadata continues to come from events.
                 self.refresh_history(&tab).await?;
+                self.frame.reloaded = None;
                 self.frame.active = Some(tab);
+            }
+            Action::Wake(tab) => {
+                // `loading` clears on load events while the load task still
+                // runs, so the handle map decides whether a load is in flight.
+                if self.frame.active.as_ref() == Some(&tab)
+                    && self.frame.active().is_some_and(|tab| !tab.loading)
+                    && !self.load_handles.contains_key(&tab.0)
+                {
+                    self.start_load(tab, Navigation::Wake).await?;
+                }
             }
             Action::Close(tab) => {
                 self.requests.close_tab(&tab).await?;
@@ -316,9 +348,11 @@ impl Session {
     async fn start_load(&mut self, tab: Tab, navigation: Navigation) -> Result<()> {
         // Some hosted engines support Navigate without the History capability
         // required by Stop. Let their navigation request decide what can run.
-        match self.stop_load(&tab).await {
-            Err(error) if error.code() == Some(ErrorCode::Unsupported) => {}
-            result => result?,
+        if !matches!(navigation, Navigation::Wake) {
+            match self.stop_load(&tab).await {
+                Err(error) if error.code() == Some(ErrorCode::Unsupported) => {}
+                result => result?,
+            }
         }
         let Some(frame_tab) = self.frame.tab_mut(&tab.0) else {
             return Ok(());
@@ -333,6 +367,9 @@ impl Session {
             // request connection free for tab controls and event handling.
             let mut client = Client::connect(&socket, &token).await?;
             match navigation {
+                // A read goes through the hosted engine's wake path without
+                // issuing an additional navigation against the rebuilt page.
+                Navigation::Wake => client.snapshot(&tab).await.map(|_| ()),
                 Navigation::Submit(url) => client.navigate(&tab, &url).await,
                 Navigation::Back => client.back(&tab).await,
                 Navigation::Forward => client.forward(&tab).await,

@@ -17,8 +17,11 @@ use crate::{Error, Result, ViewEvent, engine_error};
 
 pub(super) struct SleepRequest {
     pub(super) tab: String,
-    pub(super) reply: oneshot::Sender<Result<Vec<u8>>>,
+    pub(super) eligible: Option<SleepGuard>,
+    pub(super) reply: oneshot::Sender<Result<Option<Arc<[u8]>>>>,
 }
+
+pub(super) type SleepGuard = Box<dyn FnOnce(&str) -> bool + Send>;
 
 enum ViewWork {
     Call(HostCall),
@@ -66,6 +69,7 @@ struct Delivery {
 #[derive(Clone)]
 struct HostedTab {
     page: Option<TabId>,
+    still: Option<Arc<[u8]>>,
     info: TabInfo,
     load: LoadStatus,
     sequence: u64,
@@ -148,6 +152,10 @@ impl HostedViews {
         self.tab(tab)
             .and_then(|tab| tab.page)
             .ok_or_else(|| Error::NoView(tab.to_owned()))
+    }
+
+    pub(super) fn last_look(&self, tab: &str) -> Option<Arc<[u8]>> {
+        self.tabs.lock().unwrap().get(tab)?.still.clone()
     }
 
     fn tab(&self, id: &str) -> Option<HostedTab> {
@@ -569,6 +577,7 @@ impl HostedViews {
         info.revision += base;
         Ok(HostedTab {
             page: Some(page),
+            still: None,
             base,
             info,
             load,
@@ -597,34 +606,51 @@ impl HostedViews {
                 .screenshot(page, &clast_browser_engine::Area::Viewport)
                 .await
                 .map_err(engine_error)?;
-            let metadata = self
-                .context
-                .tab_metadata(page)
-                .await
-                .map_err(engine_error)?;
-            if metadata.info.revision != still.revision {
-                return Err(engine_error(EngineError::StaleRevision(
-                    "page changed while capturing the still".into(),
-                )));
+            if request.reply.is_closed() {
+                return Ok(None);
             }
-            self.context
-                .close_tab_for_sleep(page)
-                .await
-                .map_err(engine_error)?;
+            let metadata = if let Some(eligible) = request.eligible {
+                let Some(metadata) = self
+                    .context
+                    .close_idle_tab(page, still.revision, eligible)
+                    .await
+                    .map_err(engine_error)?
+                else {
+                    return Ok(None);
+                };
+                metadata
+            } else {
+                let metadata = self
+                    .context
+                    .tab_metadata(page)
+                    .await
+                    .map_err(engine_error)?;
+                if metadata.info.revision != still.revision {
+                    return Err(engine_error(EngineError::StaleRevision(
+                        "page changed while capturing the still".into(),
+                    )));
+                }
+                self.context
+                    .close_tab_for_sleep(page)
+                    .await
+                    .map_err(engine_error)?;
+                metadata
+            };
+            let png = Arc::<[u8]>::from(still.png);
             let mut asleep = HostedTab {
                 page: None,
+                still: Some(png.clone()),
                 ..previous.with(metadata)
             };
-            // Closing the view fails the load it was running. That update
-            // is not delivered once the page is unmapped.
+            // Once the view is unmapped, its final load update cannot be delivered.
             if asleep.load.phase == LoadPhase::Running {
                 asleep.load.phase = LoadPhase::Failed;
             }
-            Ok((asleep, still.png))
+            Ok(Some((asleep, png)))
         }
         .await;
         match result {
-            Ok((asleep, png)) => {
+            Ok(Some((asleep, png))) => {
                 let mut delivery = self.delivery.lock().await;
                 self.drain_updates(&mut delivery.updates, sender).await?;
                 // Deliver cancellation while the closed native page still
@@ -642,10 +668,10 @@ impl HostedViews {
                     )
                     .await?;
                 let _ = self.events.send(ViewEvent::Slept(Tab(request.tab)));
-                let _ = request.reply.send(Ok(png));
+                let _ = request.reply.send(Ok(Some(png)));
             }
-            Err(error) => {
-                let _ = request.reply.send(Err(error));
+            skipped => {
+                let _ = request.reply.send(skipped.map(|_| None));
             }
         }
         Ok(())
@@ -856,6 +882,7 @@ mod tests {
     fn hosted(page: Option<&str>, id: u64, phase: LoadPhase) -> HostedTab {
         HostedTab {
             page: page.map(|page| TabId(page.into())),
+            still: None,
             info: TabInfo {
                 url: "about:blank".into(),
                 title: "Before navigation".into(),

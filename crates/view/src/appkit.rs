@@ -13,7 +13,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_web_kit::WKWebView;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::hosted::{HostedViews, SleepRequest};
+use crate::hosted::{HostedViews, SleepGuard, SleepRequest};
 use crate::{Bounds, Error, Result, ViewHost, engine_error};
 
 /// Notifications for an app presenting service tabs.
@@ -93,12 +93,48 @@ impl AppKitHost {
     /// A concurrent page call can return `host_unavailable` if it reaches the
     /// host after sleep. It did not run and is safe to retry.
     pub fn sleep(&self, tab: &Tab) -> impl Future<Output = Result<Vec<u8>>> + Send + 'static {
+        let sleep = self.request_sleep(tab, None);
+        async move {
+            Ok(sleep
+                .await?
+                .expect("explicit sleep always captures a PNG")
+                .to_vec())
+        }
+    }
+
+    /// Put an idle view to sleep if it is still detached, stable and quiet,
+    /// and the app still considers its committed URL eligible.
+    pub async fn sleep_if_idle(
+        &self,
+        tab: &Tab,
+        eligible: impl FnOnce(&str) -> bool + Send + 'static,
+    ) -> Result<bool> {
+        Ok(self
+            .request_sleep(tab, Some(Box::new(eligible)))
+            .await?
+            .is_some())
+    }
+
+    /// The compressed viewport PNG retained for a sleeping tab.
+    pub fn last_look(&self, tab: &Tab) -> Option<Arc<[u8]>> {
+        self.views.upgrade()?.last_look(&tab.0)
+    }
+
+    fn request_sleep(
+        &self,
+        tab: &Tab,
+        eligible: Option<SleepGuard>,
+    ) -> impl Future<Output = Result<Option<Arc<[u8]>>>> + Send + 'static {
         let tab = tab.0.clone();
         let requests = self.sleep.clone();
         async move {
             let (reply, result) = oneshot::channel();
             requests
-                .send(SleepRequest { tab, reply })
+                .send(SleepRequest {
+                    tab,
+                    eligible,
+                    reply,
+                })
                 .await
                 .map_err(|_| Error::Disconnected)?;
             result.await.map_err(|_| Error::Disconnected)?

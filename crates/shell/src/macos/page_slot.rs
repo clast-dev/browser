@@ -1,5 +1,6 @@
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use block2::RcBlock;
 use clast_browser_sdk::Tab;
@@ -10,21 +11,37 @@ use objc2_app_kit::{NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventType
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use super::last_look::LastLook;
+
 #[derive(Default)]
 pub(super) struct PageSlot {
     parent: Option<Retained<NSView>>,
-    pub(super) host: Option<AppKitHost>,
+    pub(super) host: Option<Arc<AppKitHost>>,
     mounted: Option<Tab>,
     /// Tabs the person allowed Safari's Web Inspector to attach to.
     inspectable: Vec<Tab>,
+    last_look: LastLook,
 }
 
-const FILL: NSAutoresizingMaskOptions =
+pub(super) const FILL: NSAutoresizingMaskOptions =
     NSAutoresizingMaskOptions::ViewWidthSizable.union(NSAutoresizingMaskOptions::ViewHeightSizable);
 
 impl PageSlot {
-    /// Mount the active tab. Fails only when the tab's saved inspection
-    /// setting cannot be applied; the setting is then dropped.
+    pub(super) fn is_mounted(&self) -> bool {
+        self.mounted.is_some()
+    }
+
+    pub(super) fn present_still(&mut self, tab: &Tab) {
+        if let Some(parent) = &self.parent
+            && let Some(png) = self.host.as_ref().and_then(|host| host.last_look(tab))
+            && self.last_look.show(parent, png)
+        {
+            parent.setHidden(false);
+        }
+    }
+
+    /// Mount the active tab, or show its still while it sleeps. Fails only
+    /// when the saved inspection setting cannot be applied.
     pub(super) fn layout(
         &mut self,
         window: &Window,
@@ -58,6 +75,13 @@ impl PageSlot {
         // Mount is idempotent and also sets the frame. Ready can replace the
         // native view while the service tab id and the layout stay the same.
         let shown = host.mount(tab, parent, bounds).is_ok();
+        let still = !shown
+            && host
+                .last_look(tab)
+                .is_some_and(|png| self.last_look.show(parent, png));
+        if !still {
+            self.last_look.clear();
+        }
         if shown && let Some(page) = parent.subviews().firstObject() {
             page.setAutoresizingMask(FILL);
         }
@@ -67,7 +91,7 @@ impl PageSlot {
         } else {
             Ok(())
         };
-        parent.setHidden(!shown);
+        parent.setHidden(!shown && !still);
         self.mounted = shown.then(|| tab.clone());
         if inspection.is_err() {
             self.inspectable.retain(|known| known != tab);
@@ -108,6 +132,7 @@ impl PageSlot {
     }
 
     pub(super) fn unmount(&mut self) {
+        self.last_look.clear();
         if let Some((host, tab)) = self.host.as_ref().zip(self.mounted.take()) {
             // The host may already have detached the view on close or sleep.
             let _ = host.unmount(&tab);

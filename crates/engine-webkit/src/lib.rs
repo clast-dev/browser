@@ -97,6 +97,18 @@ impl WebKitContext {
         lifecycle::close_tab(self.id, tab, true).await
     }
 
+    /// Close an idle view only if it still shows the captured revision,
+    /// is detached and has no playing media. The predicate runs on AppKit
+    /// immediately before closing, with the latest committed URL.
+    pub async fn close_idle_tab(
+        &self,
+        tab: &TabId,
+        revision: u64,
+        eligible: impl FnOnce(&str) -> bool + Send + 'static,
+    ) -> Result<Option<TabMetadata>> {
+        lifecycle::close_idle_tab(self.id, tab, revision, eligible).await
+    }
+
     /// Gets an open tab's view on the AppKit thread so the host can size it,
     /// attach it to its own view hierarchy, or detach it again.
     ///

@@ -145,6 +145,51 @@ dropped.
 **Memory budget.** Hosted tabs count in `usage`, but the service cannot unload
 them. Sleep is host-driven (#671).
 
+### Shell idle sleep
+
+The macOS shell sleeps background tabs after 11 minutes. Set
+`CLAST_BROWSER_TAB_IDLE_SECS` before launching the shell to change the timeout
+in seconds. Set it to `0` to disable both timed and memory-pressure sleep.
+macOS warning and critical memory-pressure events advance the sweep, in order
+from the least recently active tab. The selected tab, loading views, loopback
+and `*.localhost` pages, and tabs with unresolved notes (including drafts)
+stay awake. Before teardown, WebKit reports the view's media playback state.
+The shell keeps playing views awake and skips sleep if playback state is
+unavailable.
+
+Sleeping tabs show a moon icon in the tab strip. Selecting one shows its
+saved viewport, scaled to fit. The shell requests the page through the SDK,
+so the service reloads the saved URL,
+increments the revision and reports `Reloaded` as it does for an agent.
+The still stays visible until the replacement view is ready. Sleep discards
+live page state such as unsaved form input.
+
+The AppKit fixture exercises the held reload, the saved viewport, title and URL
+preservation, and the localhost, note and media exemptions. Run it on a
+logged-in Mac from `browser/`:
+
+```sh
+lockf -t 2400 "$HOME/.cache/clast-native-window.lock" env BROWSER_GATE_WAIT_SECONDS=2400 \
+  browser-gate run -- cargo test --locked -p clast-browser-shell --test tab_sleep
+```
+
+### Measuring 20 tabs
+
+In a logged-in macOS desktop session, run from `browser/`:
+
+```sh
+python3 -B scripts/measure-tab-sleep.py
+```
+
+The harness takes the shared desktop lock and opens 20 fixture pages in a
+fresh shell process for each of three trials. It verifies the tab counts
+and waits 10 seconds before each sample.
+Each JSON record includes the physical footprint of the shell and its
+attributed WebKit WebContent, GPU and Networking processes. The fixture
+daemon and the rest of the machine are outside the total. Keep other WebKit
+launches quiet during the run so attribution by responsible PID and process
+age stays specific to the fixture.
+
 ## What this means for the tickets
 
 - **#654: rewrite as a

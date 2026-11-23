@@ -25,7 +25,8 @@ gpui-kit-assets = "=0.10.0"
 gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit", "runtime_shaders"] }
 objc2.workspace = true
 block2.workspace = true
-objc2-app-kit = { workspace = true, features = ["block2", "NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSView", "NSWindow"] }
+dispatch2 = { workspace = true, features = ["block2"] }
+objc2-app-kit = { workspace = true, features = ["block2", "NSApplication", "NSCell", "NSEvent", "NSImage", "NSImageView", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSView", "NSWindow"] }
 objc2-foundation = { workspace = true, features = ["NSArray", "NSData", "NSGeometry", "NSString"] }
 raw-window-handle = "=0.6.2"
 
@@ -36,6 +37,10 @@ objc2-web-kit = { workspace = true, features = ["block2", "objc2-app-kit", "WKWe
 
 [[test]]
 name = "page_view"
+harness = false
+
+[[test]]
+name = "tab_sleep"
 harness = false
 
 [lints]

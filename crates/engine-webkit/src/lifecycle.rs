@@ -5,13 +5,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use block2::RcBlock;
 use clast_browser_engine::{EVENT_BUFFER, EngineError, Result, TabEvent, TabId, TabInfo};
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::ProtocolObject;
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
-use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
+use objc2_web_kit::{
+    WKMediaCaptureState, WKMediaPlaybackState, WKWebView, WKWebViewConfiguration,
+    WKWebsiteDataStore,
+};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::{
@@ -290,6 +294,78 @@ pub(super) async fn close_tab(id: u64, tab: &TabId, cancel_pick: bool) -> Result
             context.remove_tab(&tab)
         });
         let _ = reply.send(result);
+    })
+    .await
+}
+
+pub(super) async fn close_idle_tab(
+    id: u64,
+    tab: &TabId,
+    revision: u64,
+    eligible: impl FnOnce(&str) -> bool + Send + 'static,
+) -> Result<Option<TabMetadata>> {
+    let tab = tab.clone();
+    request("check media before sleeping", move |mtm, reply| {
+        let native = context(id, mtm).and_then(|context| context.tab(&tab, false));
+        let native = match native {
+            Ok(native) => native,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let view = &native.view;
+        if !view.respondsToSelector(sel!(requestMediaPlaybackStateWithCompletionHandler:)) {
+            let _ = reply.send(Ok(None));
+            return;
+        }
+        let completion = Cell::new(Some((reply, eligible)));
+        let callback = RcBlock::new(move |state| {
+            let Some((reply, eligible)) = completion.take() else {
+                return;
+            };
+            let idle = matches!(
+                state,
+                WKMediaPlaybackState::None
+                    | WKMediaPlaybackState::Paused
+                    | WKMediaPlaybackState::Suspended
+            );
+            let result = if idle && !reply.is_closed() {
+                let mtm = MainThreadMarker::new().expect("WebKit media completion runs on AppKit");
+                context(id, mtm).and_then(|context| {
+                    let native = context.tab(&tab, false)?;
+                    let view = &native.view;
+                    let metadata = native.delegate.metadata(view);
+                    // A page can capture camera or microphone input with no
+                    // playing media element; closing it would end the call.
+                    // SAFETY: WebKit delivers this completion on the main thread,
+                    // and both capture states exist wherever the playback
+                    // request above does (macOS 12).
+                    let capturing = unsafe {
+                        view.cameraCaptureState() != WKMediaCaptureState::None
+                            || view.microphoneCaptureState() != WKMediaCaptureState::None
+                    };
+                    // SAFETY: WebKit delivers this completion on the main thread.
+                    if capturing
+                        || view.window().is_some()
+                        || unsafe { view.isLoading() }
+                        || revision != metadata.info.revision
+                        || !eligible(&metadata.info.url)
+                    {
+                        return Ok(None);
+                    }
+                    native.delegate.picker().invalidate(view);
+                    context.remove_tab(&tab)?;
+                    Ok(Some(metadata))
+                })
+            } else {
+                Ok(None)
+            };
+            let _ = reply.send(result);
+        });
+        // SAFETY: AppKit owns the view, which supports the selector checked
+        // above. The block captures ids and a reply and runs on AppKit.
+        unsafe { view.requestMediaPlaybackStateWithCompletionHandler(&callback) };
     })
     .await
 }

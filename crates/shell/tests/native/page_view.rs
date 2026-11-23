@@ -130,10 +130,15 @@ fn view_menu_item(title: &str) -> Retained<NSMenuItem> {
         .expect(title)
 }
 
-fn choose_view_menu_item(title: &str) {
-    let menu = view_menu();
-    let item = menu.itemWithTitle(&NSString::from_str(title)).expect(title);
-    assert!(item.isEnabled(), "{title} is enabled");
+async fn choose_view_menu_item(cx: &mut AsyncApp, title: &str) {
+    // GPUI validates actions against its rendered dispatch tree. Mounting
+    // or detaching the NSView alone does not establish menu readiness.
+    let (menu, item) = wait_for(cx, &format!("{title} to enable"), |_| {
+        let menu = view_menu();
+        let item = menu.itemWithTitle(&NSString::from_str(title)).expect(title);
+        item.isEnabled().then_some((menu, item))
+    })
+    .await;
     menu.performActionForItemAtIndex(menu.indexOfItem(&item));
 }
 
@@ -957,7 +962,7 @@ async fn check_shell_page(
         view_menu_item("Allow Inspection").state(),
         NSControlStateValueOn
     );
-    choose_view_menu_item("Allow Inspection");
+    choose_view_menu_item(cx, "Allow Inspection").await;
     assert!(!inspectable(&page), "Allow Inspection turns it off");
     assert_eq!(
         view_menu_item("Allow Inspection").state(),
@@ -1005,13 +1010,13 @@ async fn check_shell_page(
     println!("ok closing_a_tab_detaches_its_view");
 
     let tab = tabs[0].tab.clone();
-    choose_view_menu_item("Inspect Page");
+    choose_view_menu_item(cx, "Inspect Page").await;
     assert!(inspectable(&second));
     let sleep = cx.update(|cx| runtime.spawn(shell.read(cx).sleep_tab(&tab).unwrap()));
     sleep.await.unwrap().unwrap();
     assert!(unsafe { second.superview() }.is_none());
     // The sleeping tab has no view to apply this to, which must not drop it.
-    choose_view_menu_item("Inspect Page");
+    choose_view_menu_item(cx, "Inspect Page").await;
     assert_eq!(
         view_menu_item("Allow Inspection").state(),
         NSControlStateValueOn
@@ -1046,9 +1051,13 @@ async fn check_shell_page(
     .await;
     assert!(unsafe { rebuilt.superview() }.is_none());
     println!("ok closing_the_last_tab_detaches_its_view");
-    for title in ["Inspect Page", "Allow Inspection"] {
-        assert!(!view_menu_item(title).isEnabled(), "{title} needs a tab");
-    }
+    wait_for(cx, "inspection commands to disable without tabs", |_| {
+        ["Inspect Page", "Allow Inspection"]
+            .into_iter()
+            .all(|title| !view_menu_item(title).isEnabled())
+            .then_some(())
+    })
+    .await;
     println!("ok inspection_menu_items_need_a_tab");
     hosted_toolbar_controls_the_mounted_page(cx, window, &shell, &fixtures, socket, runtime).await;
 }

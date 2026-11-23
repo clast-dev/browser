@@ -1,6 +1,11 @@
+mod idle;
+mod last_look;
 mod page_slot;
 
-use clast_browser_sdk::{Endpoint, Error, ErrorCode, Tab};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clast_browser_sdk::{Endpoint, Error, ErrorCode, Event, Tab};
 use clast_browser_view::{AppKitHost, Error as ViewError, ViewEvent};
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, EntityInputHandler, FocusHandle, Focusable as _,
@@ -17,10 +22,14 @@ use gpui_kit_assets::IconName;
 use objc2::{MainThreadMarker, runtime::ProtocolObject, sel};
 use objc2_app_kit::{NSApplication, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString};
 use objc2_foundation::{NSArray, NSData, NSString};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
-use self::page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome};
+use self::{
+    idle::{MemoryPressure, Sweep},
+    page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
+};
 use crate::launch::{daemon_next_to_shell, ensure_service};
+use crate::sleep::IdleTabs;
 use crate::{Action, ActionError, Frame, FrameTab, Session, SessionEvent, navigation_url};
 
 actions!(
@@ -40,7 +49,7 @@ actions!(
 const INSPECT_HINT: &str = "Inspection is on for this tab. In Safari, choose Develop → Inspect Apps and Devices, then this page. No Develop menu? Turn on Safari Settings → Advanced → Show features for web developers.";
 
 enum Update {
-    Ready(Frame, AppKitHost, String),
+    Ready(Frame, Arc<AppKitHost>, String),
     Changed(Frame),
     Selected(Frame),
     Finished(Frame, Option<String>),
@@ -55,6 +64,7 @@ async fn drive(
     host: AppKitHost,
     mut actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
+    timeout: Duration,
 ) {
     async fn run(
         endpoint: Endpoint,
@@ -62,24 +72,44 @@ async fn drive(
         mut host: AppKitHost,
         actions: &mut mpsc::Receiver<Action>,
         updates: &mpsc::Sender<Update>,
+        timeout: Duration,
     ) -> Result<(), ActionError> {
         let mut view_events = host.take_view_events().expect("new host receiver");
         let mut session = Session::connect(&endpoint).await?;
         if session.frame().active().is_none() && session.frame().browser_exit_message().is_none() {
             session.act(Action::Open).await?;
         }
+        let host = Arc::new(host);
         if updates
-            .send(Update::Ready(session.frame().clone(), host, token))
+            .send(Update::Ready(
+                session.frame().clone(),
+                host.clone(),
+                token.clone(),
+            ))
             .await
             .is_err()
         {
             return Ok(());
         }
+        let pressure = Arc::new(Notify::new());
+        let _pressure = (!timeout.is_zero()).then(|| MemoryPressure::new(pressure.clone()));
+        let interval = (timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(5));
+        let mut timer = tokio::time::interval(interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut idle = IdleTabs::new(timeout);
+        let mut sweep: Option<Sweep> = None;
         loop {
+            let frame = session.frame();
+            let active = frame.active().map(|tab| tab.tab.clone());
+            idle.observe(frame.tabs(), active.as_ref(), Instant::now());
+            let idle_check = !timeout.is_zero() && sweep.is_none();
             let update = tokio::select! {
                 action = actions.recv() => {
                     let Some(action) = action else { return Ok(()) };
                     let selected_from_chrome = matches!(action, Action::Select(_));
+                    if matches!(action, Action::Select(_) | Action::Open | Action::Close(_)) {
+                        sweep = None;
+                    }
                     let error = match session.act(action).await {
                         Ok(()) => None,
                         Err(error @ (ActionError::InvalidAddress | ActionError::Sdk(Error::Service(_)))) => {
@@ -96,25 +126,51 @@ async fn drive(
                 }
                 event = session.recv() => {
                     if let SessionEvent::Browser(event) = event? {
+                        if matches!(event, Event::NoteChanged { .. }) {
+                            sweep = None;
+                        }
                         session.apply_event(&event).await?;
                     }
                     Update::Changed(session.frame().clone())
                 }
                 event = view_events.recv() => match event {
-                    Ok(ViewEvent::Ready(tab) | ViewEvent::Slept(tab)) => Update::ViewChanged(Some(tab)),
+                    Ok(ViewEvent::Ready(tab)) => {
+                        idle.touched(&tab, Instant::now());
+                        Update::ViewChanged(Some(tab))
+                    }
+                    Ok(ViewEvent::Slept(tab)) => Update::ViewChanged(Some(tab)),
                     Ok(ViewEvent::Attached) | Err(broadcast::error::RecvError::Lagged(_)) => Update::ViewChanged(None),
                     Err(broadcast::error::RecvError::Closed) => {
                         let _ = updates.send(Update::Disconnected("The workspace host disconnected.".into())).await;
                         return Ok(());
                     }
                 },
+                () = Sweep::wait(sweep.as_mut()), if sweep.is_some() => {
+                    sweep = None;
+                    continue;
+                },
+                pressure = async {
+                    tokio::select! {
+                        _ = pressure.notified() => true,
+                        _ = timer.tick() => false,
+                    }
+                }, if idle_check => {
+                    let now = Instant::now();
+                    let candidates = idle.candidates(session.frame().tabs(), now, pressure);
+                    idle.attempted(&candidates, now);
+                    sweep = Sweep::start(&endpoint, &token, &host, candidates);
+                    continue;
+                },
             };
+            if active.as_ref() != session.frame().active().map(|tab| &tab.tab) {
+                sweep = None;
+            }
             if updates.send(update).await.is_err() {
                 return Ok(());
             }
         }
     }
-    if let Err(error) = run(endpoint, token, host, &mut actions, &updates).await {
+    if let Err(error) = run(endpoint, token, host, &mut actions, &updates, timeout).await {
         let _ = updates.send(Update::Disconnected(error.to_string())).await;
     }
 }
@@ -127,6 +183,7 @@ pub struct Shell {
     focus: FocusHandle,
     tab_scroll: ScrollHandle,
     page: PageSlot,
+    wake_on_selection: bool,
     focus_page_on_mount: bool,
     page_should_have_focus: bool,
     page_had_focus_on_mouse_down: bool,
@@ -189,6 +246,7 @@ impl Shell {
             focus: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
             page: PageSlot::default(),
+            wake_on_selection: false,
             focus_page_on_mount: false,
             page_should_have_focus: false,
             page_had_focus_on_mouse_down: false,
@@ -222,6 +280,14 @@ impl Shell {
     /// Whether the address field currently has keyboard focus in the shell.
     pub fn address_has_focus(&self, window: &Window, cx: &App) -> bool {
         self.address.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// Whether this tab has a saved still in place of a live view.
+    pub fn tab_is_asleep(&self, tab: &Tab) -> bool {
+        self.page
+            .host
+            .as_ref()
+            .is_some_and(|host| host.last_look(tab).is_some())
     }
 
     /// Release a tab's native view while retaining its service state.
@@ -353,6 +419,9 @@ impl Shell {
 
     fn update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         let selected_from_chrome = matches!(&update, Update::Selected(_));
+        if selected_from_chrome {
+            self.wake_on_selection = true;
+        }
         let frame = match update {
             Update::Ready(frame, host, token) => {
                 self.connected = true;
@@ -373,8 +442,9 @@ impl Shell {
                     .is_none_or(|tab| self.frame.active().is_some_and(|active| active.tab == *tab))
                 {
                     self.focus_page_on_mount |= self.page_should_have_focus;
-                    cx.notify();
+                    self.wake_selected_tab(cx);
                 }
+                cx.notify();
                 return;
             }
             Update::WorkspaceRejected(message, retry) => {
@@ -413,6 +483,7 @@ impl Shell {
         self.sync_menus(cx);
         if selected {
             self.notice = None;
+            self.wake_on_selection = self.frame.active().is_some();
             self.page.unmount();
             match self.frame.active() {
                 Some(_) if self.page_should_have_focus => self.focus_page(window, cx),
@@ -430,7 +501,40 @@ impl Shell {
                 }
             }
         }
+        self.wake_selected_tab(cx);
         cx.notify();
+    }
+
+    fn wake_selected_tab(&mut self, cx: &mut Context<Self>) {
+        if self.wake_on_selection
+            && let Some(tab) = self.frame.active().map(|tab| tab.tab.clone())
+            && self.tab_is_asleep(&tab)
+        {
+            self.page.present_still(&tab);
+            if self.send(Action::Wake(tab), cx) {
+                self.wake_on_selection = false;
+            }
+        }
+    }
+
+    fn layout_page(
+        &mut self,
+        window: &mut Window,
+        bounds: Bounds<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.frame.active().map(|tab| &tab.tab);
+        if let Err(error) = self.page.layout(window, bounds, active) {
+            self.inspection_failed(&error);
+            self.sync_menus(cx);
+            cx.notify();
+        }
+        if self.page.is_mounted() {
+            self.wake_on_selection = false;
+            if self.focus_page_on_mount && (self.page.has_focus(window) || self.page.focus()) {
+                self.focus_page_on_mount = false;
+            }
+        }
     }
 
     fn sync_address(
@@ -505,6 +609,13 @@ impl Shell {
                     .min_w_0()
                     .label(label.clone())
                     .tooltip(label.clone())
+                    .when(self.tab_is_asleep(&tab.tab), |button| {
+                        let sleeping = format!("{label} (sleeping)");
+                        button
+                            .icon(IconName::Moon)
+                            .tooltip(sleeping.clone())
+                            .accessibility_label(sleeping)
+                    })
                     .tooltip_placement(Placement::Top)
                     .disabled(!self.can_act())
                     .on_click(cx.listener(move |shell, _, _, cx| {
@@ -878,6 +989,16 @@ impl Render for Shell {
                         .child(message),
                 )
             })
+            .when(self.frame.active_reloaded(), |frame| {
+                frame.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("This tab reloaded after sleeping."),
+                )
+            })
             .when(!self.connected && self.error.is_none(), |frame| {
                 frame.child(
                     div()
@@ -895,17 +1016,7 @@ impl Render for Shell {
                         move |bounds, (), window, cx| {
                             window.defer(cx, move |window, cx| {
                                 let _ = shell.update(cx, |shell, cx| {
-                                    let active = shell.frame.active().map(|tab| &tab.tab);
-                                    if let Err(error) = shell.page.layout(window, bounds, active) {
-                                        shell.inspection_failed(&error);
-                                        shell.sync_menus(cx);
-                                        cx.notify();
-                                    }
-                                    if shell.focus_page_on_mount
-                                        && (shell.page.has_focus(window) || shell.page.focus())
-                                    {
-                                        shell.focus_page_on_mount = false;
-                                    }
+                                    shell.layout_page(window, bounds, cx);
                                 });
                             });
                         },
@@ -922,13 +1033,23 @@ pub fn open_shell(
     runtime: &tokio::runtime::Handle,
     endpoint: Result<Endpoint, Error>,
 ) -> gpui::WindowHandle<Root> {
+    open_shell_with_idle_timeout(cx, runtime, endpoint, idle::timeout())
+}
+
+/// Open the native shell with a specific background tab idle timeout.
+pub fn open_shell_with_idle_timeout(
+    cx: &mut gpui::App,
+    runtime: &tokio::runtime::Handle,
+    endpoint: Result<Endpoint, Error>,
+    timeout: Duration,
+) -> gpui::WindowHandle<Root> {
     let (actions, commands) = mpsc::channel(32);
     let (updates, changes) = mpsc::channel(32);
     let runtime = runtime.clone();
     cx.spawn(
         async move |_| match connect_workspace(endpoint, &runtime, &updates).await {
             Ok(Some((endpoint, token, host))) => {
-                runtime.spawn(drive(endpoint, token, host, commands, updates));
+                runtime.spawn(drive(endpoint, token, host, commands, updates, timeout));
             }
             Ok(None) => {}
             Err(error) => {
