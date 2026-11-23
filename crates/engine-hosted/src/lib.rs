@@ -25,8 +25,7 @@ use clast_browser_engine::{
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
-/// What a hosted context can forward. `Events` and `Budget` the context
-/// provides itself; the rest a host declares in its hello.
+/// Hosted capabilities. The context owns events, budgets and takeover.
 pub const CAPABILITIES: &[Capability] = &[
     Capability::Open,
     Capability::Navigate,
@@ -40,6 +39,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Pick,
     Capability::Markers,
     Capability::Budget,
+    Capability::Takeover,
 ];
 
 /// The capability a host names in its hello, if it is one a host can
@@ -201,16 +201,15 @@ impl Claim {
 
 /// The host's answer as the caller needs it: the tab's service revision it
 /// reports (translated with the base of the host that answered), the ref
-/// epoch of that host, and the result.
+/// epoch when the call was queued, and the result.
 struct Answer {
     revision: u64,
     epoch: u64,
     result: wire::HostResult,
 }
 
-/// Refs are scoped to the host that issued them: a ref from a later host
-/// carries `~epoch`, so one from before a reattach is stale even when the new
-/// host numbers a different element the same way. The first host's are bare.
+/// Refs carry `~epoch` after a host reattaches or a tab is handed back.
+/// Epoch zero uses the host's bare refs.
 fn scope_ref(r: &str, epoch: u64) -> String {
     if epoch == 0 {
         r.to_owned()
@@ -272,6 +271,7 @@ struct Tab {
     revision: u64,
     base: u64,
     host_revision: u64,
+    ref_epoch: u64,
     can_go_back: bool,
     can_go_forward: bool,
     /// The host tore the view down; the next call that needs the page
@@ -312,6 +312,7 @@ enum Waiter {
 
 struct Pending {
     generation: u64,
+    ref_epoch: u64,
     tab: TabId,
     waiter: Waiter,
     claim: Claim,
@@ -329,6 +330,7 @@ struct Pending {
 
 struct Host {
     generation: u64,
+    ref_epoch: u64,
     /// Woken when the host is dropped, so its connection can end.
     gone: Arc<Notify>,
     /// Ids of calls waiting in `pending`, in order.
@@ -345,6 +347,7 @@ struct State {
     next_tab: u64,
     next_call: u64,
     next_generation: u64,
+    next_ref_epoch: u64,
     host: Option<Host>,
     pending: HashMap<u64, Pending>,
 }
@@ -473,18 +476,21 @@ impl HostedContext {
         }
         st.next_generation += 1;
         let generation = st.next_generation;
+        let ref_epoch = st.next_ref_epoch;
+        st.next_ref_epoch += 1;
         let (calls, queue) = mpsc::unbounded_channel();
         let mut capabilities: Vec<Capability> = declared
             .iter()
             .filter_map(|n| declared_capability(n))
             .collect();
-        capabilities.extend([Capability::Events, Capability::Budget]);
+        capabilities.extend([Capability::Events, Capability::Budget, Capability::Takeover]);
         capabilities.dedup();
         let expires = Instant::now() + self.shared.timing.deadline;
         let mut reopen = Vec::new();
         for (id, tab) in &mut st.tabs {
             tab.base = tab.revision;
             tab.host_revision = 0;
+            tab.ref_epoch = ref_epoch;
             tab.asleep = false;
             tab.can_go_back = false;
             tab.can_go_forward = false;
@@ -514,6 +520,7 @@ impl HostedContext {
                 id,
                 Pending {
                     generation,
+                    ref_epoch,
                     tab,
                     waiter: Waiter::Reopen,
                     claim,
@@ -528,6 +535,7 @@ impl HostedContext {
         let gone = Arc::new(Notify::new());
         st.host = Some(Host {
             generation,
+            ref_epoch,
             gone: gone.clone(),
             calls,
             capabilities,
@@ -591,11 +599,12 @@ impl HostedContext {
             } => r.clone(),
             _ => tab.0.clone(),
         };
-        let host_revision = st.tab(tab)?.host_revision;
+        let state = st.tab(tab)?;
+        let (host_revision, epoch) = (state.host_revision, state.ref_epoch);
         let Some(host) = &st.host else {
             return Err(unavailable("no host is connected to this workspace"));
         };
-        let (generation, epoch) = (host.generation, host.generation - 1);
+        let generation = host.generation;
         let calls = host.calls.clone();
         // A ref names an element of the host that issued it.
         match &mut op {
@@ -644,6 +653,7 @@ impl HostedContext {
             id,
             Pending {
                 generation,
+                ref_epoch: epoch,
                 tab: tab.clone(),
                 waiter: Waiter::Caller(tx),
                 claim: claim.clone(),
@@ -941,7 +951,6 @@ impl HostSession {
             return;
         };
         h.heard = Instant::now();
-        let epoch = self.generation - 1;
         let Some(p) = st
             .pending
             .get(&id)
@@ -985,7 +994,7 @@ impl HostSession {
         }
         drop(st);
         if let Waiter::Caller(tx) = p.waiter {
-            let _ = tx.send((mapped, epoch, outcome));
+            let _ = tx.send((mapped, p.ref_epoch, outcome));
         }
     }
 
@@ -999,7 +1008,6 @@ impl HostSession {
             return;
         };
         h.heard = Instant::now();
-        let epoch = self.generation - 1;
         let Ok(t) = st.tab(&id) else { return };
         let completes_pick = matches!(&event, H::Picked { .. } | H::PickCancelled);
         let early_pick_result = completes_pick && !std::mem::take(&mut t.picking);
@@ -1050,7 +1058,7 @@ impl HostSession {
                 bounds: b,
                 revision,
             } => {
-                let r#ref = scope_ref(&r#ref, epoch);
+                let r#ref = scope_ref(&r#ref, t.ref_epoch);
                 let revision = t.base + revision;
                 t.picked.record(revision, r#ref.clone());
                 Some(TabEventKind::Picked {
@@ -1100,9 +1108,9 @@ impl Context for HostedContext {
         // between and open the tab a second time.
         let (id, queued) = {
             let mut st = self.shared.lock();
-            if st.host.is_none() {
+            let Some(ref_epoch) = st.host.as_ref().map(|host| host.ref_epoch) else {
                 return Err(unavailable("no host is connected to this workspace"));
-            }
+            };
             st.next_tab += 1;
             let id = TabId(format!("t{}", st.next_tab));
             let tab = Tab {
@@ -1111,6 +1119,7 @@ impl Context for HostedContext {
                 revision: 0,
                 base: 0,
                 host_revision: 0,
+                ref_epoch,
                 can_go_back: false,
                 can_go_forward: false,
                 asleep: false,
@@ -1176,6 +1185,16 @@ impl Context for HostedContext {
 
     async fn stop(&self, tab: &TabId) -> Result<()> {
         self.done(tab, wire::HostOp::Stop).await
+    }
+
+    async fn forget_refs(&self, tab: &TabId) -> Result<()> {
+        let mut st = self.shared.lock();
+        let epoch = st.next_ref_epoch;
+        let tab = st.tab(tab)?;
+        tab.ref_epoch = epoch;
+        tab.picked.clear();
+        st.next_ref_epoch += 1;
+        Ok(())
     }
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {

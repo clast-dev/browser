@@ -81,6 +81,12 @@ shell, or pass the daemon's socket as `CLAST_BROWSER_SOCKET`. The agent's
 `tabs` command lists the shell's tabs, and its navigation and clicks run in
 those same views.
 
+Choose **Take control** in the toolbar or a tab's context menu to pause
+agent actions on that tab. A person icon marks tabs you hold in the sidebar.
+Agents can still read those tabs. Choose **Hand back** to let agents act
+again. They need a fresh snapshot before using element refs. Closing the
+shell also releases the tabs you hold.
+
 ## Mac app
 
 From `browser/`, build `target/release/Clast Browser.app`:

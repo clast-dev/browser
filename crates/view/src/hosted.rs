@@ -14,7 +14,7 @@ use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, LoadState, Tab};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
-use crate::{Error, Result, ViewEvent, engine_error};
+use crate::{Error, Result, ViewEvent, ViewNavigation, engine_error};
 
 pub(super) struct SleepRequest {
     pub(super) tab: String,
@@ -24,9 +24,26 @@ pub(super) struct SleepRequest {
 
 pub(super) type SleepGuard = Box<dyn FnOnce(&str) -> bool + Send>;
 
-enum ViewWork {
+pub(super) struct NavigateRequest {
+    pub(super) tab: String,
+    pub(super) action: ViewNavigation,
+    pub(super) reply: oneshot::Sender<Result<()>>,
+}
+
+pub(super) enum ViewWork {
     Call(HostCall),
     Sleep(SleepRequest),
+    Navigate(NavigateRequest),
+}
+
+impl ViewWork {
+    fn tab(&self) -> &str {
+        match self {
+            Self::Call(call) => &call.tab,
+            Self::Sleep(request) => &request.tab,
+            Self::Navigate(request) => &request.tab,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -212,11 +229,11 @@ impl HostedViews {
         self: Arc<Self>,
         mut calls: HostCalls,
         sender: HostSender,
-        mut sleep: mpsc::Receiver<SleepRequest>,
+        mut local: mpsc::Receiver<ViewWork>,
     ) -> clast_browser_sdk::Result<()> {
         let mut running = JoinSet::new();
-        // A queue exists only while its tab has a job in flight. Sleep and
-        // forwarded calls both change the same view, so they share its queue.
+        // A queue exists only while its tab has work in flight. Local
+        // navigation, sleep and forwarded calls share the same view.
         let mut queues = HashMap::<String, TabQueue>::new();
         // These subscriptions only wake the loop. The shared cursors let
         // calls drain updates and pick results before changing a tab.
@@ -226,14 +243,14 @@ impl HostedViews {
         };
         self.flush_events(&sender).await?;
         loop {
-            let (tab, work) = tokio::select! {
+            let work = tokio::select! {
                 call = calls.next_call() => {
                     let Some(call) = call? else { return Ok(()) };
-                    (call.tab.clone(), ViewWork::Call(call))
+                    ViewWork::Call(call)
                 }
-                request = sleep.recv() => {
+                request = local.recv() => {
                     let Some(request) = request else { return Ok(()) };
-                    (request.tab.clone(), ViewWork::Sleep(request))
+                    request
                 }
                 ready = pick_ready.recv() => {
                     if matches!(ready, Err(broadcast::error::RecvError::Closed)) {
@@ -262,6 +279,7 @@ impl HostedViews {
                     continue;
                 }
             };
+            let tab = work.tab().to_owned();
             match queues.entry(tab.clone()) {
                 Entry::Occupied(mut queue) => queue.get_mut().push(work),
                 Entry::Vacant(queue) => {
@@ -281,45 +299,69 @@ impl HostedViews {
         tab: String,
         work: ViewWork,
     ) -> Option<mpsc::UnboundedSender<HostCall>> {
-        let (stops, requests) = match &work {
-            ViewWork::Call(call) if is_load(&call.call) => {
-                let (stops, requests) = mpsc::unbounded_channel();
-                (Some(stops), Some(requests))
-            }
-            _ => (None, None),
+        let can_stop = match &work {
+            ViewWork::Call(call) => is_load(&call.call),
+            ViewWork::Navigate(_) => true,
+            ViewWork::Sleep(_) => false,
+        };
+        let (stops, requests) = if can_stop {
+            let (stops, requests) = mpsc::unbounded_channel();
+            (Some(stops), Some(requests))
+        } else {
+            (None, None)
         };
         let views = self.clone();
         let sender = sender.clone();
         running.spawn(async move {
-            let result = match work {
-                ViewWork::Call(call) => views.answer_work(call, &sender, requests).await,
-                ViewWork::Sleep(request) => views.sleep(request, &sender).await,
+            let run = async {
+                match work {
+                    ViewWork::Call(call) if call.expired() => Ok(()),
+                    ViewWork::Call(call) if matches!(call.call, HostOp::Stop) => {
+                        views.answer_stop(call, &sender).await
+                    }
+                    ViewWork::Call(call) => views.answer(call, &sender).await,
+                    ViewWork::Sleep(request) => views.sleep(request, &sender).await,
+                    ViewWork::Navigate(request) => {
+                        views.navigate(request).await;
+                        Ok(())
+                    }
+                }
+            };
+            let result = match requests {
+                Some(stops) => {
+                    finish_load(run, stops, |stop| views.answer_stop(stop, &sender)).await
+                }
+                None => run.await,
             };
             (tab, result)
         });
         stops
     }
 
-    async fn answer_work(
+    async fn navigate(
         &self,
-        call: HostCall,
-        sender: &HostSender,
-        stops: Option<mpsc::UnboundedReceiver<HostCall>>,
-    ) -> clast_browser_sdk::Result<()> {
-        let answer = async {
-            if call.expired() {
-                return Ok(());
+        NavigateRequest {
+            tab,
+            action,
+            mut reply,
+        }: NavigateRequest,
+    ) {
+        let navigate = async {
+            let page = self.page(&tab)?;
+            match action {
+                ViewNavigation::Address(url) => self.context.navigate(&page, &url).await,
+                ViewNavigation::Back => self.context.back(&page).await,
+                ViewNavigation::Forward => self.context.forward(&page).await,
+                ViewNavigation::Reload => self.context.reload(&page).await,
             }
-            if matches!(call.call, HostOp::Stop) {
-                self.answer_stop(call, sender).await
-            } else {
-                self.answer(call, sender).await
-            }
+            .map_err(engine_error)
         };
-        let Some(stops) = stops else {
-            return answer.await;
+        let result = tokio::select! {
+            biased;
+            _ = reply.closed() => return,
+            result = navigate => result,
         };
-        finish_load(answer, stops, |stop| self.answer_stop(stop, sender)).await
+        let _ = reply.send(result);
     }
 
     async fn answer_stop(

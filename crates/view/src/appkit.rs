@@ -13,7 +13,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_web_kit::WKWebView;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::hosted::{HostedViews, SleepGuard, SleepRequest};
+use crate::hosted::{HostedViews, NavigateRequest, SleepGuard, SleepRequest, ViewWork};
 use crate::{Bounds, Error, Result, ViewHost, engine_error};
 
 /// Notifications for an app presenting service tabs.
@@ -27,11 +27,19 @@ pub enum ViewEvent {
     Slept(Tab),
 }
 
+/// Navigation initiated by the person using a live native view.
+pub enum ViewNavigation {
+    Address(String),
+    Back,
+    Forward,
+    Reload,
+}
+
 /// Hosts one service workspace using views in this app's AppKit run loop.
 /// Dropping the host disconnects it and disposes of its native views.
 pub struct AppKitHost {
     views: Weak<HostedViews>,
-    sleep: mpsc::Sender<SleepRequest>,
+    requests: mpsc::Sender<ViewWork>,
     events: Option<broadcast::Receiver<ViewEvent>>,
     task: tokio::task::JoinHandle<clast_browser_sdk::Result<()>>,
 }
@@ -69,11 +77,11 @@ impl AppKitHost {
             let (events, receiver) = broadcast::channel(64);
             let _ = events.send(ViewEvent::Attached);
             let views = Arc::new(HostedViews::new(context, events));
-            let (sleep, requests) = mpsc::channel(8);
-            let task = tokio::spawn(views.clone().serve(calls, sender, requests));
+            let (requests, local) = mpsc::channel(8);
+            let task = tokio::spawn(views.clone().serve(calls, sender, local));
             Ok(Self {
                 views: Arc::downgrade(&views),
-                sleep,
+                requests,
                 events: Some(receiver),
                 task,
             })
@@ -121,21 +129,36 @@ impl AppKitHost {
         self.views.upgrade()?.last_look(&tab.0)
     }
 
+    /// Drive the local page while the shell's SDK connection holds its lease.
+    /// WebKit publishes the same navigation events as for a native link click.
+    pub async fn navigate_view(&self, tab: &Tab, action: ViewNavigation) -> Result<()> {
+        let (reply, result) = oneshot::channel();
+        self.requests
+            .send(ViewWork::Navigate(NavigateRequest {
+                tab: tab.0.clone(),
+                action,
+                reply,
+            }))
+            .await
+            .map_err(|_| Error::Disconnected)?;
+        result.await.map_err(|_| Error::Disconnected)?
+    }
+
     fn request_sleep(
         &self,
         tab: &Tab,
         eligible: Option<SleepGuard>,
     ) -> impl Future<Output = Result<Option<Arc<[u8]>>>> + Send + 'static {
         let tab = tab.0.clone();
-        let requests = self.sleep.clone();
+        let requests = self.requests.clone();
         async move {
             let (reply, result) = oneshot::channel();
             requests
-                .send(SleepRequest {
+                .send(ViewWork::Sleep(SleepRequest {
                     tab,
                     eligible,
                     reply,
-                })
+                }))
                 .await
                 .map_err(|_| Error::Disconnected)?;
             result.await.map_err(|_| Error::Disconnected)?

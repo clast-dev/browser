@@ -247,6 +247,7 @@ mod tests {
             can_go_back: false,
             can_go_forward: false,
             loading: false,
+            held_by_you: false,
             browser_loading: false,
             navigation_error: None,
         }

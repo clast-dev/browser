@@ -317,6 +317,46 @@ async fn shell_stops_a_held_load_without_a_navigation_error() {
 }
 
 #[tokio::test]
+async fn shell_without_a_host_explains_why_it_cannot_navigate_a_controlled_tab() {
+    let (_daemon, endpoint) = start_daemon().await;
+    let mut session = Session::connect(&endpoint).await.unwrap();
+    session.act(Action::Open).await.unwrap();
+    let tab = session.frame().active().unwrap().tab.clone();
+    session.act(Action::TakeControl(tab.clone())).await.unwrap();
+
+    let base = fixtures(Arc::new(SlowPage::default())).await;
+    let url = format!("{base}/one");
+    session
+        .act(Action::Submit(tab.clone(), url.clone()))
+        .await
+        .unwrap();
+    let active = session.frame().active().unwrap();
+    assert_eq!(
+        active.navigation_error.as_deref(),
+        Some("Hand back control to navigate this tab without a native view.")
+    );
+    assert!(!active.loading);
+    assert!(active.held_by_you);
+
+    let mut peer = Client::connect(&endpoint.socket, endpoint.token.as_ref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(peer.tab_info(&tab).await.unwrap().url, "about:blank");
+    assert_eq!(
+        peer.navigate(&tab, &url).await.unwrap_err().code(),
+        Some(ErrorCode::UnderHumanControl)
+    );
+
+    session.act(Action::HandBack(tab.clone())).await.unwrap();
+    session
+        .act(Action::Submit(tab.clone(), url.clone()))
+        .await
+        .unwrap();
+    page(&mut session, &tab, &url, "One", true, false).await;
+    assert!(session.frame().active().unwrap().navigation_error.is_none());
+}
+
+#[tokio::test]
 async fn shell_shows_and_stops_a_peers_held_navigation() {
     let (_daemon, endpoint) = start_daemon().await;
     let mut peer = Client::connect(&endpoint.socket, endpoint.token.as_ref().unwrap())

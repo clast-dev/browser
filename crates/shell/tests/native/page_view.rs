@@ -4,9 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use block2::RcBlock;
-use clast_browser_sdk::{Client, NoteStatus};
+use clast_browser_sdk::{Client, ErrorCode, Event, NoteStatus, Snapshot, Tab};
 use clast_browser_shell::{PickerState, Shell, open_shell};
-use gpui::{AppContext as _, AsyncApp, Entity, Window, WindowHandle};
+use gpui::{
+    AppContext as _, AsyncApp, Entity, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
+    Window, WindowHandle, point, px,
+};
 use gpui_component::Root;
 use objc2::{
     MainThreadMarker,
@@ -915,6 +918,248 @@ async fn sidebar_collapses_to_a_rail(
     println!("ok sidebar_collapses_from_its_button_and_shortcut");
 }
 
+fn tab_control(chrome: &NSView) {
+    click(chrome, chrome.bounds().size.width - 190., TOOLBAR_Y);
+}
+
+async fn wait_for_lease(cx: &mut AsyncApp, shell: &Entity<Shell>, tab: &Tab, held: bool) {
+    let action = if held { "take control of" } else { "hand back" };
+    wait_for(cx, &format!("the shell to {action} {}", tab.0), |cx| {
+        cx.read_entity(shell, |shell, _| {
+            shell
+                .frame()
+                .tabs()
+                .iter()
+                .any(|row| row.tab == *tab && row.held_by_you == held)
+                .then_some(())
+        })
+    })
+    .await;
+}
+
+fn snapshot_ref<'a>(snapshot: &'a Snapshot, node: &str) -> &'a str {
+    snapshot
+        .content
+        .text
+        .lines()
+        .filter(|line| line.contains(node))
+        .find_map(|line| line.split_once("[ref=")?.1.split_once(']').map(|(r, _)| r))
+        .unwrap_or_else(|| panic!("missing ref for {node} in {:?}", snapshot.content.text))
+}
+
+async fn takeover_and_hand_back(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    (mut agent, tab): (Client, Tab),
+    fixtures: &Fixtures,
+    runtime: &tokio::runtime::Runtime,
+) -> Client {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    tab_control(&chrome);
+    wait_for_lease(cx, shell, &tab, true).await;
+
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+        capture(&native, "sidebar-held-expanded");
+        click(&chrome, 224., TOOLBAR_Y);
+        wait_for(cx, "the held tab to move to the rail", |cx| {
+            cx.read_entity(shell, |shell, _| shell.sidebar_is_collapsed().then_some(()))
+        })
+        .await;
+        cx.background_executor()
+            .timer(Duration::from_millis(500))
+            .await;
+        capture(&native, "sidebar-held-collapsed");
+        click(&chrome, 100., TOOLBAR_Y);
+        wait_for(cx, "the sidebar to expand", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                (!shell.sidebar_is_collapsed()).then_some(())
+            })
+        })
+        .await;
+    }
+
+    // The shell can still use its address bar and stop a load while it holds the tab.
+    let held = fixtures.held.clone();
+    enter_address(&native, &fixtures.url("held"));
+    runtime
+        .spawn(async move {
+            tokio::time::timeout(Duration::from_secs(10), held.notified())
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the held tab to show Stop", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            shell.frame().active().unwrap().loading.then_some(())
+        })
+    })
+    .await;
+    click(&chrome, RELOAD.0, RELOAD.1);
+    wait_for(cx, "the held load to stop", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let tab = shell.frame().active().unwrap();
+            (!tab.loading && tab.held_by_you && tab.navigation_error.is_none()).then_some(())
+        })
+    })
+    .await;
+    let url = fixtures.url("counter-after-stop.html");
+    enter_address(&native, &url);
+    wait_for(cx, "the held tab's new document to load", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let tab = shell.frame().active()?;
+            (tab.url == url && !tab.loading).then_some(())
+        })
+    })
+    .await;
+
+    let (mut agent, tab, old_ref) = runtime
+        .spawn(async move {
+            let snapshot = agent.snapshot(&tab).await.unwrap();
+            assert_eq!(snapshot.url, url);
+            assert!(!agent.screenshot(&tab).await.unwrap().png.is_empty());
+            let button = snapshot_ref(&snapshot, "button \"Add one\"");
+            let field = snapshot_ref(&snapshot, "textbox \"Draft\"");
+            for result in [
+                agent.click(&tab, button).await,
+                agent.type_text(&tab, field, "blocked").await,
+                agent.navigate(&tab, "about:blank").await,
+            ] {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    Some(ErrorCode::UnderHumanControl)
+                );
+            }
+            (agent, tab, button.to_owned())
+        })
+        .await
+        .unwrap();
+    tab_control(&chrome);
+    wait_for_lease(cx, shell, &tab, false).await;
+    runtime
+        .spawn(async move {
+            assert_eq!(
+                agent.click(&tab, &old_ref).await.unwrap_err().code(),
+                Some(ErrorCode::StaleRef)
+            );
+            let snapshot = agent.snapshot(&tab).await.unwrap();
+            let button = snapshot_ref(&snapshot, "button \"Add one\"");
+            agent.click(&tab, button).await.unwrap();
+            println!("ok shell_takeover_blocks_agent_mutations_until_hand_back");
+            agent
+        })
+        .await
+        .unwrap()
+}
+
+async fn closing_window_releases_leases(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: Entity<Shell>,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    let (token, active, other) = cx.read_entity(&shell, |shell, _| {
+        let frame = shell.frame();
+        let active = frame.active().unwrap().tab.clone();
+        (
+            shell.workspace_token().unwrap().to_owned(),
+            active.clone(),
+            frame
+                .tabs()
+                .iter()
+                .find(|tab| tab.tab != active)
+                .unwrap()
+                .tab
+                .clone(),
+        )
+    });
+    let mut events = runtime
+        .spawn(async move {
+            Client::connect(socket, &token)
+                .await
+                .unwrap()
+                .subscribe()
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+    tab_control(&chrome);
+    wait_for_lease(cx, &shell, &active, true).await;
+    // A synthetic AppKit right mouse event still reports button number zero.
+    window
+        .update(cx, |_, window, cx| {
+            let position = point(px(25.), px(tab_row(0) as f32));
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Right,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Right,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(100))
+        .await;
+    // The popup opens at the pointer, with its first item just below it.
+    click(&chrome, 55., tab_row(0) + 15.);
+    wait_for_lease(cx, &shell, &other, true).await;
+
+    drop(shell);
+    native.performClose(None);
+    runtime
+        .spawn(async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut held = [active.0, other.0]
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>();
+                while let Some(event) = events.next().await.unwrap() {
+                    if let Event::HandedBack {
+                        tab,
+                        disconnected: true,
+                    } = event
+                    {
+                        held.remove(&tab);
+                        if held.is_empty() {
+                            return;
+                        }
+                    }
+                }
+                panic!("the event stream ended before the shell released {held:?}");
+            })
+            .await
+            .expect("closing the window releases both shell leases");
+        })
+        .await
+        .unwrap();
+    println!("ok closing_the_shell_releases_its_leases");
+}
+
 async fn check_shell_page(
     cx: &mut AsyncApp,
     window: ShellWindow,
@@ -983,22 +1228,15 @@ async fn check_shell_page(
         javascript(&page, "document.querySelector('h1').textContent").await,
         "Count: 0"
     );
-    let tab = original.clone();
-    agent = runtime
-        .spawn(async move {
-            let snapshot = agent.snapshot(&tab).await.unwrap();
-            let button = snapshot
-                .content
-                .text
-                .lines()
-                .find(|line| line.contains("button \"Add one\""))
-                .unwrap();
-            let reference = button.split_once("[ref=").unwrap().1.trim_end_matches(']');
-            agent.click(&tab, reference).await.unwrap();
-            agent
-        })
-        .await
-        .unwrap();
+    agent = takeover_and_hand_back(
+        cx,
+        window,
+        &shell,
+        (agent, original.clone()),
+        &fixtures,
+        runtime,
+    )
+    .await;
     assert_eq!(
         javascript(&page, "document.querySelector('h1').textContent").await,
         "Count: 1"
@@ -1252,9 +1490,18 @@ async fn check_shell_page(
     })
     .await;
     println!("ok inspection_menu_items_need_a_tab");
-    hosted_toolbar_controls_the_mounted_page(cx, window, &shell, &fixtures, socket, runtime).await;
+    hosted_toolbar_controls_the_mounted_page(
+        cx,
+        window,
+        &shell,
+        &fixtures,
+        socket.clone(),
+        runtime,
+    )
+    .await;
     native_picker_queues_a_note_and_draws_its_marker(cx, window, &shell, &fixtures).await;
     sidebar_collapses_to_a_rail(cx, window, &shell).await;
+    closing_window_releases_leases(cx, window, shell, socket, runtime).await;
 }
 
 pub(crate) fn shell_mounts_the_default_workspace() {

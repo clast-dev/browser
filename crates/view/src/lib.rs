@@ -7,7 +7,7 @@ mod appkit;
 mod hosted;
 
 #[cfg(target_os = "macos")]
-pub use appkit::{AppKitHost, ViewEvent};
+pub use appkit::{AppKitHost, ViewEvent, ViewNavigation};
 use clast_browser_sdk::Tab;
 
 /// A rectangle in the native parent's local units and coordinate space.

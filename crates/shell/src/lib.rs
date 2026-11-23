@@ -34,6 +34,8 @@ pub enum Action {
     Forward(Tab),
     Reload(Tab),
     Stop(Tab),
+    TakeControl(Tab),
+    HandBack(Tab),
     Notes(NotesAction),
 }
 
@@ -53,6 +55,7 @@ pub struct FrameTab {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub loading: bool,
+    pub held_by_you: bool,
     browser_loading: bool,
     pub navigation_error: Option<String>,
 }
@@ -73,6 +76,7 @@ impl From<TabSummary> for FrameTab {
             can_go_back: tab.can_go_back,
             can_go_forward: tab.can_go_forward,
             loading: false,
+            held_by_you: false,
             browser_loading: false,
             navigation_error: None,
         }
@@ -140,6 +144,7 @@ impl Frame {
                 can_go_back: false,
                 can_go_forward: false,
                 loading: false,
+                held_by_you: false,
                 browser_loading: false,
                 navigation_error: None,
             });
@@ -171,6 +176,7 @@ impl Frame {
                 let mut tab = FrameTab::from(summary);
                 if let Some(old) = previous.iter().find(|old| old.tab == tab.tab) {
                     tab.loading = old.loading;
+                    tab.held_by_you = old.held_by_you;
                     tab.browser_loading = old.browser_loading;
                     tab.navigation_error.clone_from(&old.navigation_error);
                 }
@@ -243,7 +249,21 @@ enum Navigation {
     Reload,
 }
 
-type LoadCompletion = std::result::Result<(Id, Result<()>), JoinError>;
+impl Navigation {
+    async fn run(self, client: &mut Client, tab: &Tab) -> Result<()> {
+        match self {
+            // A read wakes the page without issuing another navigation.
+            Self::Wake => client.snapshot(tab).await.map(|_| ()),
+            Self::Submit(url) => client.navigate(tab, &url).await,
+            Self::Back => client.back(tab).await,
+            Self::Forward => client.forward(tab).await,
+            Self::Reload => client.reload(tab).await,
+        }
+    }
+}
+
+type LoadResult = std::result::Result<(), String>;
+type LoadCompletion = std::result::Result<(Id, LoadResult), JoinError>;
 
 fn finish_load(
     frame: &mut Frame,
@@ -251,7 +271,7 @@ fn finish_load(
     result: LoadCompletion,
 ) {
     let (id, error) = match result {
-        Ok((id, result)) => (id, result.err().map(|error| error.to_string())),
+        Ok((id, result)) => (id, result.err()),
         Err(error) if error.is_cancelled() => return,
         Err(error) => (error.id(), Some(format!("Navigation task failed: {error}"))),
     };
@@ -281,9 +301,11 @@ pub struct Session {
     endpoint: Endpoint,
     token: String,
     frame: Frame,
-    loads: JoinSet<Result<()>>,
+    loads: JoinSet<LoadResult>,
     load_handles: HashMap<String, AbortHandle>,
     markers: notes::MarkerSync,
+    #[cfg(target_os = "macos")]
+    host: Option<std::sync::Arc<clast_browser_view::AppKitHost>>,
 }
 
 impl Session {
@@ -311,6 +333,8 @@ impl Session {
             loads: JoinSet::new(),
             load_handles: HashMap::new(),
             markers: notes::MarkerSync::new(),
+            #[cfg(target_os = "macos")]
+            host: None,
         };
         session.refresh_notes().await;
         Ok(session)
@@ -352,6 +376,16 @@ impl Session {
                 }
             }
             Action::Close(tab) => {
+                #[cfg(target_os = "macos")]
+                if self.host.is_some()
+                    && self
+                        .frame
+                        .tab_mut(&tab.0)
+                        .is_some_and(|tab| tab.held_by_you)
+                {
+                    // The host queues Close behind local navigation.
+                    self.cancel_load(&tab.0);
+                }
                 self.requests.close_tab(&tab).await?;
                 self.cancel_load(&tab.0);
             }
@@ -363,6 +397,21 @@ impl Session {
             Action::Forward(tab) => self.start_load(tab, Navigation::Forward).await?,
             Action::Reload(tab) => self.start_load(tab, Navigation::Reload).await?,
             Action::Stop(tab) => self.stop_load(&tab).await?,
+            Action::TakeControl(tab) => {
+                self.requests.take_over(&tab).await?;
+                if let Some(tab) = self.frame.tab_mut(&tab.0) {
+                    tab.held_by_you = true;
+                }
+            }
+            Action::HandBack(tab) => {
+                if self.load_handles.contains_key(&tab.0) {
+                    self.stop_load(&tab).await?;
+                }
+                self.requests.hand_back(&tab).await?;
+                if let Some(tab) = self.frame.tab_mut(&tab.0) {
+                    tab.held_by_you = false;
+                }
+            }
             Action::Notes(action) => self.act_on_notes(action).await?,
         }
         Ok(())
@@ -377,6 +426,23 @@ impl Session {
     }
 
     async fn start_load(&mut self, tab: Tab, navigation: Navigation) -> Result<()> {
+        let Some(frame_tab) = self.frame.tab_mut(&tab.0) else {
+            return Ok(());
+        };
+        let held = frame_tab.held_by_you && !matches!(navigation, Navigation::Wake);
+        #[cfg(target_os = "macos")]
+        let local = self.host.clone().filter(|_| held);
+        #[cfg(target_os = "macos")]
+        let can_navigate_locally = local.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let can_navigate_locally = false;
+        if held && !can_navigate_locally {
+            // Only this connection may mutate the leased tab, and it can
+            // serve Stop only after an SDK navigation returns.
+            frame_tab.navigation_error =
+                Some("Hand back control to navigate this tab without a native view.".into());
+            return Ok(());
+        }
         // Some hosted engines support Navigate without the History capability
         // required by Stop. Let their navigation request decide what can run.
         if !matches!(navigation, Navigation::Wake) {
@@ -394,18 +460,38 @@ impl Session {
         let token = self.token.clone();
         let id = tab.0.clone();
         let handle = self.loads.spawn(async move {
+            #[cfg(target_os = "macos")]
+            if let Some(host) = local {
+                use clast_browser_view::ViewNavigation;
+
+                let action = match navigation {
+                    Navigation::Submit(url) => ViewNavigation::Address(url),
+                    Navigation::Back => ViewNavigation::Back,
+                    Navigation::Forward => ViewNavigation::Forward,
+                    Navigation::Reload => ViewNavigation::Reload,
+                    Navigation::Wake => unreachable!(),
+                };
+                // Keep the lease connection available for Stop while WebKit loads.
+                if host.last_look(&tab).is_some() {
+                    let mut client = Client::connect(&socket, &token)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    client.snapshot(&tab).await.map_err(|e| e.to_string())?;
+                }
+                return host
+                    .navigate_view(&tab, action)
+                    .await
+                    .map_err(|e| e.to_string());
+            }
             // A Client serves one request at a time. Keep the frame's
             // request connection free for tab controls and event handling.
-            let mut client = Client::connect(&socket, &token).await?;
-            match navigation {
-                // A read goes through the hosted engine's wake path without
-                // issuing an additional navigation against the rebuilt page.
-                Navigation::Wake => client.snapshot(&tab).await.map(|_| ()),
-                Navigation::Submit(url) => client.navigate(&tab, &url).await,
-                Navigation::Back => client.back(&tab).await,
-                Navigation::Forward => client.forward(&tab).await,
-                Navigation::Reload => client.reload(&tab).await,
-            }
+            let mut client = Client::connect(&socket, &token)
+                .await
+                .map_err(|e| e.to_string())?;
+            navigation
+                .run(&mut client, &tab)
+                .await
+                .map_err(|e| e.to_string())
         });
         self.load_handles.insert(id, handle);
         Ok(())

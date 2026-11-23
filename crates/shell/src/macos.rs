@@ -94,6 +94,7 @@ async fn drive(
             session.act(Action::Open).await?;
         }
         let host = Arc::new(host);
+        session.host = Some(host.clone());
         if updates
             .send(Update::Ready(
                 session.frame().clone(),
@@ -533,6 +534,9 @@ impl Shell {
                 self.page.unmount();
                 self.page.host = None;
                 self.notes = NotesUi::default();
+                for tab in &mut self.frame.tabs {
+                    tab.held_by_you = false;
+                }
                 self.error = Some(error);
                 cx.notify();
                 return;
@@ -984,6 +988,7 @@ impl Render for Shell {
                                     })
                                     .child(self.address_field()),
                             )
+                            .child(self.control_button(cx))
                             .child(self.picker_button(cx))
                             .child(self.notes_button(cx)),
                     )
@@ -1138,7 +1143,6 @@ pub fn open_shell_with_idle_timeout(
     ]);
     install_menus(cx, false);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_window_closed(|cx, _| cx.quit()).detach();
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

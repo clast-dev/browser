@@ -2,12 +2,14 @@ use gpui::{Context, MouseButton, SharedString, div, prelude::*, px, relative};
 use gpui_component::{
     Disableable as _, Icon, Placement, Sizable as _,
     button::{Button, ButtonVariants as _},
+    menu::{ContextMenuExt as _, PopupMenuItem},
     tooltip::Tooltip,
 };
 use gpui_kit_assets::IconName;
 
 use super::{Shell, theme};
 use crate::{Action, FrameTab, save_sidebar_collapsed, usage_label};
+use clast_browser_sdk::Tab;
 
 pub(super) const SIDEBAR_WIDTH: f32 = 200.;
 pub(super) const RAIL_WIDTH: f32 = 52.;
@@ -59,6 +61,29 @@ impl Shell {
                 shell.restore_page_after_click(click, window, cx);
                 shell.toggle_sidebar(cx);
             }))
+    }
+
+    pub(super) fn control_button(&self, cx: &mut Context<Self>) -> Button {
+        let tab = self.frame.active();
+        let held = tab.is_some_and(|tab| tab.held_by_you);
+        let (label, action) = control_action(held);
+        let tab = tab.map(|tab| tab.tab.clone());
+        Button::new("tab-control")
+            .ghost()
+            .small()
+            .w(px(94.))
+            .flex_shrink_0()
+            .label(label)
+            .accessibility_label(label)
+            .disabled(tab.is_none() || !self.can_act())
+            .on_click(
+                cx.listener(move |shell, click: &gpui::ClickEvent, window, cx| {
+                    shell.restore_page_after_click(click, window, cx);
+                    if let Some(tab) = &tab {
+                        shell.send(action(tab.clone()), cx);
+                    }
+                }),
+            )
     }
 
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -133,11 +158,14 @@ impl Shell {
         let label = tab_label(tab);
         let select = tab.tab.clone();
         let close = tab.tab.clone();
+        let target = tab.tab.clone();
         let asleep = self.tab_is_asleep(&tab.tab);
-        let tooltip: SharedString = if asleep {
-            format!("{label} (sleeping)").into()
-        } else {
-            label.clone()
+        let held = tab.held_by_you;
+        let tooltip: SharedString = match (asleep, held) {
+            (true, true) => format!("{label} (sleeping, held by you)").into(),
+            (true, false) => format!("{label} (sleeping)").into(),
+            (false, true) => format!("{label} (held by you)").into(),
+            (false, false) => label.clone(),
         };
         let row = div()
             .id(SharedString::from(format!("tab-{}", tab.tab.0)))
@@ -160,48 +188,77 @@ impl Shell {
                 shell.send(Action::Select(select.clone()), cx);
             }))
             .child(favicon(tab, &label));
-        if self.sidebar_collapsed {
-            return row.justify_center().when(tab.loading, |row| {
-                row.child(activity_dot().absolute().top(px(5.)).right(px(7.)))
-            });
-        }
-        row.pl(px(8.))
-            .pr(px(3.))
-            .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-            .when(asleep, |row| {
-                row.child(
-                    Icon::new(IconName::Moon)
-                        .size(px(12.))
-                        .text_color(theme::FG_3),
+        let row = if self.sidebar_collapsed {
+            row.justify_center()
+                .when(tab.loading, |row| {
+                    row.child(activity_dot().absolute().top(px(5.)).right(px(7.)))
+                })
+                .when(held, |row| {
+                    row.child(held_marker().absolute().bottom(px(2.)).right(px(3.)))
+                })
+        } else {
+            row.pl(px(8.))
+                .pr(px(3.))
+                .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                .when(asleep, |row| {
+                    row.child(
+                        Icon::new(IconName::Moon)
+                            .size(px(12.))
+                            .text_color(theme::FG_3),
+                    )
+                })
+                .when(tab.loading, |row| row.child(activity_dot()))
+                .when(held, |row| row.child(held_marker()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        // The active row keeps its close button; others show it on hover.
+                        .when(!active, |slot| {
+                            slot.invisible()
+                                .group_hover("tab-row", |slot| slot.visible())
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!("close-{}", tab.tab.0)))
+                                .ghost()
+                                .small()
+                                .size(px(22.))
+                                .icon(IconName::Close)
+                                .tooltip("Close tab (⌘W)")
+                                .tooltip_placement(Placement::Right)
+                                .accessibility_label(format!("Close {label}"))
+                                .disabled(!self.can_act())
+                                .on_click(cx.listener(
+                                    move |shell, click: &gpui::ClickEvent, window, cx| {
+                                        shell.restore_page_after_click(click, window, cx);
+                                        shell.send(Action::Close(close.clone()), cx);
+                                    },
+                                )),
+                        ),
                 )
-            })
-            .when(tab.loading, |row| row.child(activity_dot()))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    // The active row keeps its close button; others show it on hover.
-                    .when(!active, |slot| {
-                        slot.invisible()
-                            .group_hover("tab-row", |slot| slot.visible())
-                    })
-                    .child(
-                        Button::new(SharedString::from(format!("close-{}", tab.tab.0)))
-                            .ghost()
-                            .small()
-                            .size(px(22.))
-                            .icon(IconName::Close)
-                            .tooltip("Close tab (⌘W)")
-                            .tooltip_placement(Placement::Right)
-                            .accessibility_label(format!("Close {label}"))
-                            .disabled(!self.can_act())
-                            .on_click(cx.listener(
-                                move |shell, click: &gpui::ClickEvent, window, cx| {
-                                    shell.restore_page_after_click(click, window, cx);
-                                    shell.send(Action::Close(close.clone()), cx);
-                                },
-                            )),
-                    ),
+        };
+        let shell = cx.entity().downgrade();
+        row.context_menu(move |menu, _, cx| {
+            let Ok((held, enabled)) = shell.read_with(cx, |shell, _| {
+                let tab = shell.frame.tabs().iter().find(|tab| tab.tab == target);
+                (
+                    tab.is_some_and(|tab| tab.held_by_you),
+                    tab.is_some() && shell.can_act(),
+                )
+            }) else {
+                return menu;
+            };
+            let (label, action) = control_action(held);
+            let shell = shell.clone();
+            let target = target.clone();
+            menu.item(
+                PopupMenuItem::new(label)
+                    .disabled(!enabled)
+                    .on_click(move |_, _, cx| {
+                        let _ =
+                            shell.update(cx, |shell, cx| shell.send(action(target.clone()), cx));
+                    }),
             )
+        })
     }
 
     fn usage_footer(&self) -> impl IntoElement {
@@ -325,4 +382,28 @@ fn activity_dot() -> gpui::Div {
         .flex_shrink_0()
         .rounded_full()
         .bg(theme::INFO)
+}
+
+fn control_action(held: bool) -> (&'static str, fn(Tab) -> Action) {
+    if held {
+        ("Hand back", Action::HandBack)
+    } else {
+        ("Take control", Action::TakeControl)
+    }
+}
+
+fn held_marker() -> gpui::Div {
+    div()
+        .size(px(16.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::RADIUS_XS)
+        .bg(theme::SURFACE_3)
+        .child(
+            Icon::new(IconName::CircleUser)
+                .size(px(12.))
+                .text_color(theme::POSITIVE),
+        )
 }

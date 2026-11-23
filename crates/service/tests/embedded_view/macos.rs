@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use clast_browser_sdk::{Client, ErrorCode, Event, LoadState, Notice, Subscription, Tab};
-use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost};
+use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
@@ -149,8 +149,51 @@ pub(super) fn run() {
         &mut clients,
     );
     sdk_pick_settles_when_hosted_view_sleeps(&runtime, &daemon, &token, &host, &input_window);
+    sleep_captures_the_page_after_a_held_tab_navigates(&runtime, &host, &parent, &mut clients);
     input_window.close();
     window.close();
+}
+
+fn sleep_captures_the_page_after_a_held_tab_navigates(
+    runtime: &tokio::runtime::Runtime,
+    host: &AppKitHost,
+    parent: &NSView,
+    clients: &mut Clients,
+) {
+    let tab = drive(runtime, async {
+        let tab = clients.app.open_tab(Some(FIRST)).await.unwrap();
+        clients.app.take_over(&tab).await.unwrap();
+        tab
+    });
+    host.mount(&tab, parent, FRAME).unwrap();
+
+    drive(runtime, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        let (navigation, still) = tokio::join!(
+            host.navigate_view(&tab, ViewNavigation::Address(url.clone())),
+            async {
+                let mut stream = accept_held_request(listener).await;
+                let sleep = host.sleep(&tab);
+                tokio::pin!(sleep);
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), &mut sleep)
+                        .await
+                        .is_err(),
+                    "sleep finished while the held tab was still navigating"
+                );
+                stream.get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4\r\nConnection: close\r\n\r\nSlow")
+                    .await.unwrap();
+                sleep.await
+            }
+        );
+        navigation.unwrap();
+        assert!(still.unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(clients.agent.tab_info(&tab).await.unwrap().url, url);
+        clients.app.close_tab(&tab).await.unwrap();
+    });
+    println!("sleep_captures_the_page_after_a_held_tab_navigates passed");
 }
 
 async fn sdk_pick_settles_across_reattach(clients: &mut Clients, events: &mut Subscription) {
