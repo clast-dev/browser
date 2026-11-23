@@ -68,6 +68,39 @@ shell, or pass the daemon's socket as `CLAST_BROWSER_SOCKET`. The agent's
 `tabs` command lists the shell's tabs, and its navigation and clicks run in
 those same views.
 
+## Mac app
+
+From `browser/`, build `target/release/Clast Browser.app`:
+
+```sh
+scripts/mac-app.sh
+```
+
+The script builds release binaries and renders the third-party notices with
+`scripts/licenses.sh notices`. It puts the shell and `clast-browserd` in
+`Contents/MacOS` and the notices in `Contents/Resources/THIRD-PARTY-NOTICES.md`,
+then ad-hoc signs the bundle. Double-click the app to open a window. It needs
+no terminal and no environment variables. It uses the default state directory
+(`~/.local/state/clast-browser`), so `clast-browser` and `clast-browser-mcp`
+reach its service with no variables set. Pass the token from **File → Copy
+Workspace Token** to see the app's tabs. Quitting the app leaves the service
+running, as above.
+
+The script runs on Apple silicon Macs and builds an arm64 app for macOS 13 or
+later, the minimum for the daemon's pinned Chromium. Raise `min_macos` in the
+script when a Chromium update raises it. It always builds `aarch64-apple-darwin` into `browser/target`, whatever
+`CARGO_TARGET_DIR` or a Cargo `build.target` says. The app allows plain-HTTP pages in its web views
+(`NSAllowsArbitraryLoadsInWebContent`). It has no icon yet and no login item.
+
+Ad-hoc signing is for local use: Gatekeeper blocks the app on other Macs. To
+distribute it, sign both executables with a Developer ID Application
+certificate and the hardened runtime (`codesign --options runtime
+--timestamp`), then check that the hardened daemon still launches its
+downloaded Chromium. Then notarize the zipped app with `xcrun notarytool submit
+--wait` and staple the ticket with `xcrun stapler staple`. That needs an Apple
+Developer Program membership and its signing identity. Building a universal
+binary would also need the `x86_64-apple-darwin` target.
+
 ## Native page acceptance
 
 From `browser/` in a logged-in macOS desktop session, run the native shell
