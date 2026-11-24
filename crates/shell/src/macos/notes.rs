@@ -13,7 +13,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use super::{Shell, sidebar};
+use super::{Shell, sidebar, theme};
 use crate::{Action, Frame, NotesAction, PickerState};
 
 #[derive(Default)]
@@ -21,6 +21,8 @@ pub(super) struct NotesUi {
     pub(super) visible: bool,
     editors: HashMap<String, Composer>,
     images: HashMap<String, AnswerImage>,
+    /// Pinned captures, shown when an open note's element is missing.
+    pinned: HashMap<String, AnswerImage>,
 }
 
 struct Composer {
@@ -31,6 +33,15 @@ struct Composer {
 struct AnswerImage {
     png: Arc<Vec<u8>>,
     image: Arc<Image>,
+}
+
+impl AnswerImage {
+    fn new(png: &Arc<Vec<u8>>) -> Self {
+        Self {
+            png: png.clone(),
+            image: Arc::new(Image::from_bytes(ImageFormat::Png, png.as_ref().clone())),
+        }
+    }
 }
 
 impl NotesUi {
@@ -52,14 +63,23 @@ impl NotesUi {
                 .capture(id)
                 .is_some_and(|current| Arc::ptr_eq(&image.png, current))
         });
+        self.pinned.retain(|id, image| {
+            next.notes()
+                .pinned_capture(id)
+                .is_some_and(|current| Arc::ptr_eq(&image.png, current))
+        });
+        for note in next.notes().items() {
+            if let Some(png) = next.notes().pinned_capture(&note.note) {
+                self.pinned
+                    .entry(note.note.clone())
+                    .or_insert_with(|| AnswerImage::new(png));
+            }
+        }
         for note in next.notes().items() {
             if let Some(png) = next.notes().capture(&note.note) {
                 self.images
                     .entry(note.note.clone())
-                    .or_insert_with(|| AnswerImage {
-                        png: png.clone(),
-                        image: Arc::new(Image::from_bytes(ImageFormat::Png, png.as_ref().clone())),
-                    });
+                    .or_insert_with(|| AnswerImage::new(png));
             }
         }
         for entry in next.tabs() {
@@ -331,6 +351,10 @@ impl Shell {
         let theme = cx.theme().clone();
         let id = note.note.clone();
         let resolved = note.status == NoteStatus::Resolved;
+        let opened = self.frame.notes().opened() == Some(id.as_str());
+        let missing = self.frame.notes().missing(note);
+        let open = (!opened).then(|| id.clone());
+        let tab = Tab(note.tab.clone());
         div()
             .id(SharedString::from(format!("note-{id}")))
             .flex()
@@ -338,8 +362,21 @@ impl Shell {
             .gap_2()
             .p_3()
             .border_1()
-            .border_color(theme.border)
+            .border_color(if opened {
+                theme::INFO.into()
+            } else {
+                theme.border
+            })
             .rounded_md()
+            .cursor_pointer()
+            .when(!opened, |card| card.hover(|card| card.bg(theme::SURFACE)))
+            // Opening a note shows its element; opening it again closes it.
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                if open.is_some() && shell.frame.active().is_none_or(|active| active.tab != tab) {
+                    shell.send(Action::Select(tab.clone()), cx);
+                }
+                shell.send(Action::Notes(NotesAction::Open(open.clone())), cx);
+            }))
             .child(
                 div()
                     .flex()
@@ -354,11 +391,39 @@ impl Shell {
                             .child(id.clone()),
                     )
                     .child(status)
-                    .when(self.frame.notes().missing(note), |row| {
+                    .when(missing, |row| {
                         row.child(div().text_color(theme.danger).child("Element missing"))
                     }),
             )
             .child(div().text_sm().whitespace_normal().child(note.text.clone()))
+            .when_some(
+                self.notes
+                    .pinned
+                    .get(&id)
+                    .filter(|_| opened && missing)
+                    .map(|pinned| pinned.image.clone()),
+                |card, image| {
+                    card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("The element when the note was written:"),
+                            )
+                            .child(
+                                img(image)
+                                    .w_full()
+                                    .max_h(px(180.))
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded_sm(),
+                            ),
+                    )
+                },
+            )
             .when_some(note.answer.as_ref(), |card, answer| {
                 card.child(
                     div()
@@ -409,6 +474,8 @@ impl Shell {
                             .label(if resolved { "Reopen" } else { "Resolve" })
                             .disabled(!self.can_act())
                             .on_click(cx.listener(move |shell, _, _, cx| {
+                                // The card around it opens the note on click.
+                                cx.stop_propagation();
                                 let action = if resolved {
                                     NotesAction::Reopen(id.clone())
                                 } else {

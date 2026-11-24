@@ -43,6 +43,9 @@ const RELOAD: (f64, f64) = (320., TOOLBAR_Y);
 // padding: control, picker, notes.
 const PICK_FROM_RIGHT: f64 = 58.;
 const CONTROL_FROM_RIGHT: f64 = 90.;
+// Inside the Notes panel's first card, from the window's trailing edge and
+// top: below the panel header, clear of the card's buttons.
+const NOTE_CARD: (f64, f64) = (80., 120.);
 
 /// The vertical center of the sidebar's tab row `index`.
 fn tab_row(index: u32) -> f64 {
@@ -854,6 +857,14 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         },
     )
     .await;
+    // No note exists yet, so the overlay can only be the picked outline.
+    wait_for(
+        cx,
+        "the picked element stays outlined while composing",
+        |_| has_marker_overlay(&page).then_some(()),
+    )
+    .await;
+    capture(&native, "note-composing");
 
     {
         let mut clipboard = Clipboard::save();
@@ -870,12 +881,7 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     })
     .await;
     wait_for(cx, "the page shows the native note marker", |_| {
-        let overlay = AnyClass::get(c"ClastNoteMarkerOverlay")?;
-        page.subviews()
-            .to_vec()
-            .iter()
-            .any(|view| view.isKindOfClass(overlay))
-            .then_some(())
+        has_marker_overlay(&page).then_some(())
     })
     .await;
     assert_eq!(
@@ -901,15 +907,69 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
             .await;
     }
 
-    javascript(&page, "document.querySelector('h1').remove(); 'ok'").await;
-    wait_for(cx, "the queued note shows Element missing", |cx| {
+    // Opening the note scrolls back to its element and outlines it.
+    javascript(&page, "document.body.insertAdjacentHTML('beforeend', '<div style=\"height: 3000px\"></div>'); scrollTo(0, 2000); String(scrollY)").await;
+    click(
+        &chrome,
+        chrome.bounds().size.width - NOTE_CARD.0,
+        NOTE_CARD.1,
+    );
+    wait_for(cx, "the opened note is marked open", |cx| {
         cx.read_entity(shell, |shell, _| {
             let notes = shell.frame().notes();
-            notes.missing(notes.items().first()?).then_some(())
+            (notes.opened() == Some(notes.items().first()?.note.as_str())).then_some(())
         })
     })
     .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while javascript(&page, "String(scrollY)").await != "0" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "opening the note scrolls to its element"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    assert!(has_marker_overlay(&page));
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        // WebKit repaints the scrolled page a few frames after the scroll.
+        cx.background_executor()
+            .timer(Duration::from_millis(500))
+            .await;
+    }
+    capture(&native, "note-opened");
+
+    javascript(&page, "document.querySelector('h1').remove(); 'ok'").await;
+    wait_for(
+        cx,
+        "the open note shows Element missing and its capture",
+        |cx| {
+            cx.read_entity(shell, |shell, _| {
+                let notes = shell.frame().notes();
+                let note = notes.items().first()?;
+                (notes.missing(note) && notes.pinned_capture(&note.note).is_some()).then_some(())
+            })
+        },
+    )
+    .await;
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        cx.background_executor()
+            .timer(Duration::from_millis(300))
+            .await;
+    }
+    capture(&native, "note-missing");
     println!("ok native_picker_queues_a_note_and_draws_its_marker");
+    println!("ok opening_a_note_reveals_and_outlines_its_element");
+}
+
+fn has_marker_overlay(page: &WKWebView) -> bool {
+    AnyClass::get(c"ClastNoteMarkerOverlay").is_some_and(|overlay| {
+        page.subviews()
+            .to_vec()
+            .iter()
+            .any(|view| view.isKindOfClass(overlay))
+    })
 }
 
 /// Save the window to `$CLAST_SHELL_CAPTURE_DIR/<name>.png` for PR evidence.

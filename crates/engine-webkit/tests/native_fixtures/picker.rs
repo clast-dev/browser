@@ -195,14 +195,17 @@ impl PickerFixture<'_> {
                 MarkerTarget {
                     note: "n1".into(),
                     r#ref: button_ref(&snapshot.text, "Add one").into(),
+                    ..MarkerTarget::default()
                 },
                 MarkerTarget {
                     note: "n2".into(),
                     r#ref: "e999999".into(),
+                    ..MarkerTarget::default()
                 },
                 MarkerTarget {
                     note: "n3".into(),
                     r#ref: button_ref(&snapshot.text, "Hide me").into(),
+                    ..MarkerTarget::default()
                 },
             ],
         );
@@ -280,6 +283,7 @@ impl PickerFixture<'_> {
                 vec![MarkerTarget {
                     note: "n1".into(),
                     r#ref: button_ref(&snapshot.text, "Add one").into(),
+                    ..MarkerTarget::default()
                 }]
             )
             .drawn,
@@ -292,6 +296,7 @@ impl PickerFixture<'_> {
             vec![MarkerTarget {
                 note: "n4".into(),
                 r#ref: button_ref(&snapshot.text, "In panel").into(),
+                ..MarkerTarget::default()
             }]
         };
         let placement = self.set_markers(snapshot.revision, in_panel());
@@ -306,6 +311,36 @@ impl PickerFixture<'_> {
             ["n4"],
             "the anchor scrolled into its panel has a badge"
         );
+
+        // Smooth scrolling must not delay the revealed element's outline.
+        self.eval("document.querySelector('#marker-panel').remove(); document.body.insertAdjacentHTML('beforeend', '<div style=\"height: 3000px\"></div><button>Far away</button>'); scrollTo(0, 0); document.documentElement.style.scrollBehavior = 'smooth'; 'ok'");
+        let snapshot = self.snapshot();
+        let far = |reveal| {
+            vec![MarkerTarget {
+                r#ref: button_ref(&snapshot.text, "Far away").into(),
+                outline: true,
+                reveal,
+                ..MarkerTarget::default()
+            }]
+        };
+        let placement = self.set_markers(snapshot.revision, far(false));
+        assert_eq!(
+            (placement.drawn.len(), placement.hidden.len()),
+            (0, 0),
+            "an outline without a note has no badge"
+        );
+        assert_eq!(self.eval("String(scrollY)"), "0");
+        assert!(
+            self.marker_overlay().is_none(),
+            "an offscreen outline draws nothing"
+        );
+        self.set_markers(snapshot.revision, far(true));
+        // Checked before any later report could draw it.
+        assert!(
+            self.marker_overlay().is_some(),
+            "the revealed element is outlined at once"
+        );
+        assert_ne!(self.eval("String(scrollY)"), "0", "reveal scrolls to it");
         self.navigate("other.html");
         assert!(
             self.marker_overlay().is_none(),
@@ -571,6 +606,7 @@ impl PickerFixture<'_> {
         let marker = MarkerTarget {
             note: "n1".into(),
             r#ref: button_ref(&snapshot.text, "Add one").into(),
+            ..MarkerTarget::default()
         };
         assert_eq!(
             self.set_markers(revision, vec![marker.clone()]).drawn,

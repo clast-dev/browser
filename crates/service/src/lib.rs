@@ -25,7 +25,9 @@ use clast_browser_protocol::{
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
 use clast_browser_protocol::{Event, EvidenceHandle, EvidenceKind, Target, WorkflowReport};
-use clast_browser_protocol::{Note, NoteAnswer, NoteMarkers, NoteStatus, NoteStatus as S};
+use clast_browser_protocol::{
+    MarkerOutline, Note, NoteAnswer, NoteMarkers, NoteStatus, NoteStatus as S,
+};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -1473,8 +1475,20 @@ impl<E: Engine> Service<E> {
             Op::NoteList { drafts } => Ok(Reply::Notes {
                 notes: lock(&entry.notes).list(epoch, drafts),
             }),
-            Op::SetNoteMarkers { tab, note_ids } => {
-                set_note_markers(ws.as_ref(), &entry.notes, epoch, TabId(tab), note_ids).await
+            Op::SetNoteMarkers {
+                tab,
+                note_ids,
+                outline,
+            } => {
+                set_note_markers(
+                    ws.as_ref(),
+                    &entry.notes,
+                    epoch,
+                    TabId(tab),
+                    note_ids,
+                    outline,
+                )
+                .await
             }
             Op::NoteAck { note } => note_step(entry, epoch, &note, &[S::Open], S::Acknowledged),
             Op::NoteResolve { note } => {
@@ -2042,7 +2056,13 @@ async fn set_note_markers<C: Context>(
     epoch: u32,
     tab: TabId,
     mut ids: Vec<String>,
+    outline: Option<MarkerOutline>,
 ) -> Result<Reply, ErrorBody> {
+    if let Some(MarkerOutline::Note { note, .. }) = &outline
+        && !ids.contains(note)
+    {
+        ids.push(note.clone());
+    }
     if ids.len() > notes::MAX_NOTES {
         return Err(ErrorBody {
             code: ErrorCode::NoteLimit,
@@ -2057,8 +2077,12 @@ async fn set_note_markers<C: Context>(
             .filter_map(|id| Some((id.clone(), notes.marker(epoch, id, &tab.0)?)))
             .collect()
     };
+    let picked = match &outline {
+        Some(MarkerOutline::Picked { r#ref, revision }) => Some((r#ref.clone(), *revision)),
+        _ => None,
+    };
     let replace = || async {
-        let (revision, markers) = if targets.is_empty() {
+        let (revision, mut markers) = if targets.is_empty() && picked.is_none() {
             (None, Vec::new())
         } else {
             let snapshot = ws.snapshot(&tab).await?;
@@ -2066,11 +2090,32 @@ async fn set_note_markers<C: Context>(
             for (note, dom) in by_dom {
                 if let Some(r#ref) = find_anchor(ws, &tab, dom).await? {
                     let note = note.to_owned();
-                    markers.push(clast_browser_engine::MarkerTarget { note, r#ref });
+                    markers.push(clast_browser_engine::MarkerTarget {
+                        note,
+                        r#ref,
+                        ..Default::default()
+                    });
                 }
+            }
+            // A pick from an earlier page outlines nothing.
+            if let Some((r#ref, revision)) = &picked
+                && *revision == snapshot.revision
+                && ws.has_picked_ref(&tab, r#ref, *revision).await?
+            {
+                markers.push(clast_browser_engine::MarkerTarget {
+                    r#ref: r#ref.clone(),
+                    outline: true,
+                    ..Default::default()
+                });
             }
             (Some(snapshot.revision), markers)
         };
+        if let Some(MarkerOutline::Note { note, reveal }) = &outline
+            && let Some(marker) = markers.iter_mut().find(|marker| &marker.note == note)
+        {
+            marker.outline = true;
+            marker.reveal = *reveal;
+        }
         ws.set_markers(&tab, revision, &markers).await
     };
     let placement = match replace().await {

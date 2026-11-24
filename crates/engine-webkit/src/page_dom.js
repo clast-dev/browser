@@ -153,13 +153,20 @@
 		state.stopMarkers?.();
 		const [generation, targets] = argument;
 		const anchors = new Map();
-		for (const [note, ref] of targets) {
+		// The one target drawn with a box; an empty note has no badge.
+		let outlined;
+		for (const [note, ref, outline, reveal] of targets) {
 			const node = state.nodes.get(ref);
-			if (node?.isConnected) anchors.set(note, node);
+			if (!node?.isConnected) continue;
+			anchors.set(note, node);
+			if (outline) outlined = note;
+			// Instant, like instantScroll, so measure() below sees the new position.
+			if (reveal) node.scrollIntoView({ ...instantScroll, block: 'center' });
 		}
 		const measure = () => {
 			const hidden = [];
 			const badges = [];
+			let outline = null;
 			const viewport = visualViewport;
 			const width = viewport?.width ?? innerWidth;
 			const height = viewport?.height ?? innerHeight;
@@ -173,13 +180,23 @@
 					continue;
 				}
 				const area = visibleArea(node, [offsetX, offsetY, offsetX + width, offsetY + height]);
-				if (!area || getComputedStyle(node).visibility !== 'visible') {
+				const shown = area && getComputedStyle(node).visibility === 'visible';
+				if (shown && note === outlined) {
+					outline = [
+						(area[0] - offsetX) * scale,
+						(area[1] - offsetY) * scale,
+						(area[2] - area[0]) * scale,
+						(area[3] - area[1]) * scale
+					];
+				}
+				if (note === '') continue;
+				if (!shown) {
 					hidden.push(note);
 				} else {
 					badges.push([note, (area[0] - offsetX) * scale, (area[1] - offsetY) * scale]);
 				}
 			}
-			return JSON.stringify({ generation, hidden, badges });
+			return JSON.stringify({ generation, hidden, badges, outline });
 		};
 		if (!anchors.size) return measure();
 

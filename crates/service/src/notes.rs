@@ -474,6 +474,7 @@ pub(crate) fn markers<'a>(
             Some(clast_browser_engine::MarkerTarget {
                 note: note.clone(),
                 r#ref,
+                ..Default::default()
             })
         })
         .collect();

@@ -1478,6 +1478,8 @@ impl Context for HostedContext {
                 .map(|target| wire::MarkerTarget {
                     note: target.note.clone(),
                     r#ref: target.r#ref.clone(),
+                    outline: target.outline,
+                    reveal: target.reveal,
                 })
                 .collect();
             self.enqueue(&mut st, tab, wire::HostOp::SetMarkers { markers })?

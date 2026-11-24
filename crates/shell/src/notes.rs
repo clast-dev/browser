@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, Note, NoteAnswer, NoteImage, NoteMarkers, NoteStatus, Result,
-    Screenshot, Tab,
+    Client, ErrorCode, Event, MarkerOutline, Note, NoteAnswer, NoteImage, NoteMarkers, NoteStatus,
+    Result, Screenshot, Tab,
 };
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -16,10 +16,16 @@ pub enum NotesAction {
     StartPick(Tab),
     CancelPick(Tab),
     Discard(Tab),
-    Queue { tab: Tab, text: String },
+    Queue {
+        tab: Tab,
+        text: String,
+    },
     Send,
     Resolve(String),
     Reopen(String),
+    /// Show a note's element: scroll to it and outline it while the note
+    /// stays open. `None` closes the open note.
+    Open(Option<String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +52,11 @@ pub(super) struct MarkerSync {
     /// Tabs showing a last look; a marker snapshot would wake them.
     asleep: HashSet<String>,
     unsupported: bool,
+    /// The open note whose element still needs scrolling into view; kept
+    /// until a sync that asked for it succeeds.
+    reveal: Option<String>,
+    /// Tabs whose last sync drew an outline, so their next one must clear it.
+    outlined: HashSet<String>,
 }
 
 impl MarkerSync {
@@ -58,6 +69,8 @@ impl MarkerSync {
             retry_at: None,
             asleep: HashSet::new(),
             unsupported: false,
+            reveal: None,
+            outlined: HashSet::new(),
         }
     }
 
@@ -68,6 +81,20 @@ impl MarkerSync {
 
     fn changed(&mut self) {
         self.dirty = true;
+    }
+
+    /// A sync with an outline marks the tab at once; only a successful sync
+    /// without one clears the mark, so a failed clear is retried.
+    fn outline_sent(&mut self, tab: &str, outlined: bool) {
+        if outlined {
+            self.outlined.insert(tab.to_owned());
+        }
+    }
+
+    fn outline_applied(&mut self, tab: &str, outlined: bool, ok: bool) {
+        if ok && !outlined {
+            self.outlined.remove(tab);
+        }
     }
 
     /// Whether a sync may start now. A pending retry waits out its backoff,
@@ -108,6 +135,10 @@ impl MarkerSync {
 pub(super) struct MarkerUpdate {
     tab: Tab,
     ids: Vec<String>,
+    /// The note this sync scrolled into view, if it asked to.
+    revealed: Option<String>,
+    /// Whether this sync drew an outline.
+    outlined: bool,
     client: Option<Client>,
     reply: Result<NoteMarkers>,
 }
@@ -185,6 +216,10 @@ pub struct NotesFrame {
     capture_epochs: HashMap<String, u64>,
     unavailable: Option<String>,
     images_unavailable: Option<String>,
+    /// The note whose element is shown and outlined ([`NotesAction::Open`]).
+    opened: Option<String>,
+    /// The PNG kept when each opened note was pinned.
+    pinned: HashMap<String, Arc<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for NotesFrame {
@@ -196,6 +231,7 @@ impl std::fmt::Debug for NotesFrame {
             .field("captures", &self.captures.keys())
             .field("unavailable", &self.unavailable)
             .field("images_unavailable", &self.images_unavailable)
+            .field("opened", &self.opened)
             .finish()
     }
 }
@@ -219,6 +255,45 @@ impl NotesFrame {
 
     pub fn capture(&self, id: &str) -> Option<&Arc<Vec<u8>>> {
         self.captures.get(id).map(|capture| &capture.png)
+    }
+
+    /// The note whose element the tab shows outlined.
+    pub fn opened(&self) -> Option<&str> {
+        self.opened.as_deref()
+    }
+
+    /// The element's PNG from when the note was pinned, once it was opened.
+    pub fn pinned_capture(&self, id: &str) -> Option<&Arc<Vec<u8>>> {
+        self.pinned.get(id)
+    }
+
+    /// What the tab's markers outline: the picked element while its note
+    /// is written, otherwise the open note's element.
+    fn outline(&self, tab: &Tab, reveal: Option<&str>) -> Option<MarkerOutline> {
+        if let Some(PickerState::Picked {
+            reference,
+            revision,
+        }) = self.picker(tab)
+        {
+            return Some(MarkerOutline::Picked {
+                r#ref: reference.clone(),
+                revision: *revision,
+            });
+        }
+        let opened = &self.opened_on(tab)?.note;
+        Some(MarkerOutline::Note {
+            note: opened.clone(),
+            reveal: reveal == Some(opened.as_str()),
+        })
+    }
+
+    /// The open note on this tab, even when it is resolved and so has no
+    /// marker of its own otherwise.
+    fn opened_on(&self, tab: &Tab) -> Option<&Note> {
+        let opened = self.opened.as_ref()?;
+        self.notes
+            .iter()
+            .find(|note| &note.note == opened && note.tab == tab.0)
     }
 
     pub fn missing(&self, note: &Note) -> bool {
@@ -266,10 +341,15 @@ impl NotesFrame {
         }
     }
 
+    /// Unresolved notes, plus the open note, so its missing state is kept.
     fn marker_ids(&self, tab: &Tab) -> Vec<String> {
+        let opened = self.opened_on(tab).map(|note| &note.note);
         self.notes
             .iter()
-            .filter(|note| note.tab == tab.0 && note.status != NoteStatus::Resolved)
+            .filter(|note| {
+                note.tab == tab.0
+                    && (note.status != NoteStatus::Resolved || Some(&note.note) == opened)
+            })
             .map(|note| note.note.clone())
             .collect()
     }
@@ -375,7 +455,12 @@ impl Session {
                     Some(PickerState::Picked { .. })
                 ) {
                     self.frame.notes.picker.remove(&tab.0);
+                    self.schedule_markers();
                 }
+                return Ok(());
+            }
+            NotesAction::Open(id) => {
+                self.open_note(id).await;
                 return Ok(());
             }
             NotesAction::Queue { tab, text } => {
@@ -425,6 +510,29 @@ impl Session {
         Ok(())
     }
 
+    async fn open_note(&mut self, id: Option<String>) {
+        let notes = &mut self.frame.notes;
+        let pinned = id.as_ref().and_then(|id| {
+            notes
+                .notes
+                .iter()
+                .find(|note| &note.note == id && note.screenshot)
+                .filter(|_| !notes.pinned.contains_key(id))
+                .map(|note| note.note.clone())
+        });
+        self.markers.reveal.clone_from(&id);
+        notes.opened = id;
+        self.schedule_markers();
+        // Shown in place of the element when it is gone; a failed fetch
+        // leaves the note without it, as a note pinned without one.
+        if let Some(id) = pinned
+            && let Ok(Screenshot { png, .. }) =
+                self.requests.note_image(&id, NoteImage::Pinned).await
+        {
+            self.frame.notes.pinned.insert(id, Arc::new(png));
+        }
+    }
+
     /// Re-read the note list. Answer images and markers follow in the
     /// background, so the request connection is free again right away.
     pub(super) async fn refresh_notes(&mut self) {
@@ -446,6 +554,11 @@ impl Session {
                 .iter()
                 .any(|note| note.note == *id && note.answer.as_ref() == Some(&capture.answer))
         });
+        let listed = |id: &String| notes.notes.iter().any(|note| &note.note == id);
+        notes.pinned.retain(|id, _| listed(id));
+        if !notes.opened.as_ref().is_some_and(listed) {
+            notes.opened = None;
+        }
         Ok(())
     }
 
@@ -542,9 +655,24 @@ impl Session {
         };
         self.markers.dirty = false;
         let ids = self.frame.notes.marker_ids(&tab);
-        if ids.is_empty() && !self.frame.notes.missing.contains_key(&tab.0) {
+        let outline = self
+            .frame
+            .notes
+            .outline(&tab, self.markers.reveal.as_deref());
+        if ids.is_empty()
+            && outline.is_none()
+            && !self.markers.outlined.contains(&tab.0)
+            && !self.frame.notes.missing.contains_key(&tab.0)
+        {
             return;
         }
+        let outlined = outline.is_some();
+        self.markers.outline_sent(&tab.0, outlined);
+        // Scroll only once: a successful sync that asked for it ends it.
+        let revealed = match &outline {
+            Some(MarkerOutline::Note { note, reveal: true }) => Some(note.clone()),
+            _ => None,
+        };
         let socket = self.endpoint.socket.clone();
         let token = self.token.clone();
         let client = self.markers.client.take();
@@ -559,13 +687,15 @@ impl Session {
                         return MarkerUpdate {
                             tab,
                             ids,
+                            revealed,
+                            outlined,
                             client: None,
                             reply: Err(error),
                         };
                     }
                 },
             };
-            let reply = client.set_note_markers(&tab, &ids).await;
+            let reply = client.set_note_markers_outlined(&tab, &ids, outline).await;
             // A service error leaves the connection usable.
             let client = match &reply {
                 Ok(_) | Err(clast_browser_sdk::Error::Service(_)) => Some(client),
@@ -574,6 +704,8 @@ impl Session {
             MarkerUpdate {
                 tab,
                 ids,
+                revealed,
+                outlined,
                 client,
                 reply,
             }
@@ -584,6 +716,8 @@ impl Session {
         let Some(MarkerUpdate {
             tab,
             ids,
+            revealed,
+            outlined,
             client,
             reply,
         }) = update
@@ -593,9 +727,15 @@ impl Session {
             return false;
         };
         self.markers.client = client;
+        self.markers
+            .outline_applied(&tab.0, outlined, reply.is_ok());
+        if reply.is_ok() && revealed.is_some() && self.markers.reveal == revealed {
+            self.markers.reveal = None;
+        }
         let notes = &mut self.frame.notes;
         if !self.frame.tabs.iter().any(|open| open.tab == tab) {
             // The closed tab's sync says nothing about the next one.
+            self.markers.outlined.remove(&tab.0);
             self.markers.succeeded();
             return false;
         }
@@ -675,6 +815,100 @@ mod tests {
         sync.succeeded();
         sync.failed(now);
         assert_eq!(sync.retry_at(), Some(now + RETRY_FIRST));
+    }
+
+    #[test]
+    fn a_failed_outline_clear_is_retried() {
+        let mut sync = MarkerSync::new();
+        sync.outline_sent("t1", true);
+        sync.outline_applied("t1", true, true);
+        assert!(sync.outlined.contains("t1"), "the outline is drawn");
+        // The pick is discarded: the clearing sync fails.
+        sync.outline_sent("t1", false);
+        sync.outline_applied("t1", false, false);
+        assert!(
+            sync.outlined.contains("t1"),
+            "a note-free tab still syncs to clear it"
+        );
+        sync.outline_sent("t1", false);
+        sync.outline_applied("t1", false, true);
+        assert!(!sync.outlined.contains("t1"));
+    }
+
+    #[test]
+    fn the_picked_element_is_outlined_before_the_open_note() {
+        let note = Note {
+            note: "n1".into(),
+            tab: "t1".into(),
+            url: "https://example.com/".into(),
+            revision: 3,
+            r#ref: "e1".into(),
+            element: clast_browser_sdk::Untrusted {
+                origin: "https://example.com".into(),
+                nonce: "n".into(),
+                text: "- button \"Confirm\"".into(),
+            },
+            text: "Check it".into(),
+            status: NoteStatus::Resolved,
+            screenshot: true,
+            answer: None,
+        };
+        let mut frame = NotesFrame {
+            notes: vec![note],
+            ..NotesFrame::default()
+        };
+        let (t1, t2) = (Tab("t1".into()), Tab("t2".into()));
+        assert_eq!(frame.outline(&t1, Some("n1")), None, "nothing is open");
+        assert!(
+            frame.marker_ids(&t1).is_empty(),
+            "a resolved note has no marker"
+        );
+        frame.opened = Some("n1".into());
+        assert_eq!(
+            frame.outline(&t1, Some("n1")),
+            Some(MarkerOutline::Note {
+                note: "n1".into(),
+                reveal: true
+            }),
+            "a resolved note can still be opened"
+        );
+        assert_eq!(
+            frame.marker_ids(&t1),
+            ["n1"],
+            "the open note is tracked, so its missing state is kept"
+        );
+        assert_eq!(
+            frame.outline(&t1, Some("n2")),
+            Some(MarkerOutline::Note {
+                note: "n1".into(),
+                reveal: false
+            }),
+            "only the note that asked for it scrolls"
+        );
+        assert_eq!(
+            frame.outline(&t2, Some("n1")),
+            None,
+            "it belongs to another tab"
+        );
+        frame.picker.insert(
+            "t1".into(),
+            PickerState::Picked {
+                reference: "e4".into(),
+                revision: 3,
+            },
+        );
+        assert_eq!(
+            frame.outline(&t1, Some("n1")),
+            Some(MarkerOutline::Picked {
+                r#ref: "e4".into(),
+                revision: 3
+            })
+        );
+        frame.picker.insert("t1".into(), PickerState::Picking);
+        assert!(matches!(
+            frame.outline(&t1, None),
+            Some(MarkerOutline::Note { .. })
+        ));
     }
 
     #[test]

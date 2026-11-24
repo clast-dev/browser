@@ -643,10 +643,11 @@ impl Session {
             }
             Event::TabOpened { .. } => self.schedule_markers(),
             // Markers follow the active page's document, and an element
-            // they point at leaving it.
+            // they point at leaving it. A pick outlines its element.
             Event::NavigationCommitted { tab, .. }
             | Event::UrlChanged { tab, .. }
             | Event::NoteAnchorLost { tab }
+            | Event::Picked { tab, .. }
             | Event::LoadState {
                 tab,
                 state: LoadState::Complete,

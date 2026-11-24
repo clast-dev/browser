@@ -8,7 +8,8 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::NSObjectProtocol;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSColor, NSRectFill, NSStringDrawing, NSView, NSWindowOrderingMode,
+    NSAutoresizingMaskOptions, NSColor, NSCompositingOperation, NSFrameRectWithWidth, NSRectFill,
+    NSRectFillUsingOperation, NSStringDrawing, NSView, NSWindowOrderingMode,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::WKWebView;
@@ -17,12 +18,22 @@ use serde::Deserialize;
 use crate::page;
 
 type Badge = (String, f64, f64);
+/// The visible part of the outlined element: x, y, width, height.
+type Outline = [f64; 4];
 
 #[derive(Deserialize)]
 pub(super) struct Report {
     generation: u64,
     hidden: Vec<String>,
     badges: Vec<Badge>,
+    #[serde(default)]
+    outline: Option<Outline>,
+}
+
+#[derive(Default)]
+struct Drawing {
+    badges: Vec<Badge>,
+    outline: Option<Outline>,
 }
 
 #[derive(Default)]
@@ -38,7 +49,7 @@ define_class!(
     #[unsafe(super(NSView))]
     #[name = "ClastNoteMarkerOverlay"]
     #[thread_kind = MainThreadOnly]
-    #[ivars = RefCell<Vec<Badge>>]
+    #[ivars = RefCell<Drawing>]
     struct MarkerOverlay;
 
     unsafe impl NSObjectProtocol for MarkerOverlay {}
@@ -57,7 +68,17 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw(&self, _: NSRect) {
             let bounds = self.bounds();
-            for (note, x, y) in self.ivars().borrow().iter() {
+            let drawing = self.ivars().borrow();
+            if let Some([x, y, width, height]) = drawing.outline {
+                // The picker's highlight colors (picker.js), drawn as chrome.
+                let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+                let blue = NSColor::colorWithSRGBRed_green_blue_alpha(0.102, 0.451, 0.910, 1.0);
+                blue.colorWithAlphaComponent(0.18).setFill();
+                NSRectFillUsingOperation(rect, NSCompositingOperation::SourceOver);
+                blue.setFill();
+                NSFrameRectWithWidth(rect, 2.0);
+            }
+            for (note, x, y) in &drawing.badges {
                 let text = NSString::from_str(note);
                 // SAFETY: Measures with the same default attributes the draw uses.
                 let text_width = unsafe { text.sizeWithAttributes(None) }.width;
@@ -106,7 +127,7 @@ impl Markers {
             .iter()
             .filter_map(|marker| {
                 let reference = marker.r#ref.strip_prefix('e')?.parse::<u64>().ok()?;
-                Some((&marker.note, reference))
+                Some((&marker.note, reference, marker.outline, marker.reveal))
             })
             .collect();
         let argument = serde_json::json!([generation, targets]).to_string();
@@ -146,7 +167,7 @@ impl Markers {
             .map(|(note, ..)| note.clone())
             .collect();
         let mut overlay = self.overlay.borrow_mut();
-        if report.badges.is_empty() {
+        if report.badges.is_empty() && report.outline.is_none() {
             if let Some(overlay) = overlay.take() {
                 overlay.removeFromSuperview();
             }
@@ -163,7 +184,10 @@ impl Markers {
                 view.addSubview_positioned_relativeTo(&overlay, NSWindowOrderingMode::Above, None);
                 overlay
             });
-            *overlay.ivars().borrow_mut() = report.badges;
+            *overlay.ivars().borrow_mut() = Drawing {
+                badges: report.badges,
+                outline: report.outline,
+            };
             overlay.setNeedsDisplay(true);
         }
         Ok(MarkerPlacement {

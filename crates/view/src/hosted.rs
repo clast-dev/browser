@@ -151,6 +151,8 @@ impl HostedTab {
             .map(|marker| clast_browser_engine::MarkerTarget {
                 note: marker.note.clone(),
                 r#ref: marker.r#ref.clone(),
+                outline: marker.outline,
+                reveal: marker.reveal,
             })
             .collect();
         let MarkerPlacement { drawn, hidden } = place(page, revision, markers).await?;
@@ -1013,6 +1015,7 @@ mod tests {
         let markers = [MarkerTarget {
             note: "n1".into(),
             r#ref: "e7".into(),
+            ..MarkerTarget::default()
         }];
         let outcome = tab
             .set_markers(&call, &markers, |page, revision, targets| async move {

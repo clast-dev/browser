@@ -14,8 +14,8 @@ use clast_browser_sdk::host::{
     Host, HostCall, HostEvent, HostOp, HostResult, HostSender, ViewState,
 };
 use clast_browser_sdk::{
-    Client, Endpoint, ErrorBody, ErrorCode, Event, LoadState, Notice, SnapshotScope, Subscription,
-    Tab, Target,
+    Client, Endpoint, ErrorBody, ErrorCode, Event, LoadState, MarkerOutline, Notice, SnapshotScope,
+    Subscription, Tab, Target,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -656,6 +656,88 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
         host.calls().pop().unwrap(),
         HostOp::SetMarkers { markers: vec![] }
     );
+    host.quit().await;
+}
+
+#[tokio::test]
+async fn note_markers_outline_an_opened_note_or_the_picked_element() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut client = env.client(&token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    let tab = client.open_tab(None).await.unwrap();
+    let snap = client.snapshot(&tab).await.unwrap();
+    let note = client
+        .create_note(
+            &tab,
+            &ref_of(&snap.content.text),
+            snap.revision,
+            "Check it",
+            false,
+        )
+        .await
+        .unwrap()
+        .note;
+    let last_markers = || match host.calls().pop() {
+        Some(HostOp::SetMarkers { markers }) => markers,
+        other => panic!("expected marker replacement, got {other:?}"),
+    };
+
+    // Opening a note outlines it even when the caller left it out.
+    let reply = client
+        .set_note_markers_outlined(
+            &tab,
+            &[],
+            Some(MarkerOutline::Note {
+                note: note.clone(),
+                reveal: true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.drawn, std::slice::from_ref(&note));
+    let markers = last_markers();
+    assert_eq!(markers.len(), 1);
+    assert!(markers[0].outline && markers[0].reveal, "{markers:?}");
+
+    // While a note is written, the picked element is outlined without a badge.
+    client.pick_start(&tab).await.unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = next_event(&mut events, |e| matches!(e, Event::Picked { .. })).await
+    else {
+        unreachable!()
+    };
+    client
+        .set_note_markers_outlined(
+            &tab,
+            std::slice::from_ref(&note),
+            Some(MarkerOutline::Picked {
+                r#ref: r#ref.clone(),
+                revision,
+            }),
+        )
+        .await
+        .unwrap();
+    let markers = last_markers();
+    assert_eq!(markers.len(), 2, "{markers:?}");
+    assert!(!markers[0].outline, "the note keeps a plain badge");
+    assert_eq!((markers[1].note.as_str(), markers[1].outline), ("", true));
+    assert!(!markers[1].r#ref.contains('~'), "host gets its local ref");
+
+    // A ref the picker never issued, or one from an older page, outlines nothing.
+    for (r#ref, revision) in [("e999999".to_owned(), revision), (r#ref, revision + 1)] {
+        client
+            .set_note_markers_outlined(
+                &tab,
+                std::slice::from_ref(&note),
+                Some(MarkerOutline::Picked { r#ref, revision }),
+            )
+            .await
+            .unwrap();
+        assert!(last_markers().iter().all(|marker| !marker.outline));
+    }
     host.quit().await;
 }
 

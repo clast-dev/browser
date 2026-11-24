@@ -26,10 +26,10 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub use clast_browser_protocol::{
     Area, Bounds, Condition, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Event,
-    EvidenceHandle, EvidenceKind, FailedStep, Level, LoadState, LoadTimings, LongTask, NetworkLog,
-    NetworkRequest, Note, NoteAnswer, NoteImage, NoteMarkers, NoteStatus, Notice, Recording,
-    ResponseBody, Role, Snapshot, SnapshotScope, Step, Target, TraceSummary, Untrusted, Usage,
-    WorkflowReport, WorkspaceEngine,
+    EvidenceHandle, EvidenceKind, FailedStep, Level, LoadState, LoadTimings, LongTask,
+    MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer, NoteImage, NoteMarkers,
+    NoteStatus, Notice, Recording, ResponseBody, Role, Snapshot, SnapshotScope, Step, Target,
+    TraceSummary, Untrusted, Usage, WorkflowReport, WorkspaceEngine,
 };
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
@@ -574,10 +574,22 @@ impl Client {
         tab: &Tab,
         note_ids: &[String],
     ) -> Result<NoteMarkers> {
+        self.set_note_markers_outlined(tab, note_ids, None).await
+    }
+
+    /// Like [`Client::set_note_markers`], and also outlines one element: a
+    /// note's, or the one a pick returned while its note is written.
+    pub async fn set_note_markers_outlined(
+        &mut self,
+        tab: &Tab,
+        note_ids: &[String],
+        outline: Option<MarkerOutline>,
+    ) -> Result<NoteMarkers> {
         match self
             .request(Op::SetNoteMarkers {
                 tab: tab.0.clone(),
                 note_ids: note_ids.to_vec(),
+                outline,
             })
             .await?
         {

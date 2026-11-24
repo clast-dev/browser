@@ -111,10 +111,15 @@ pub enum Capability {
     Anchor,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MarkerTarget {
+    /// The badge's text; empty for an outline without a badge.
     pub note: String,
     pub r#ref: String,
+    /// Draw a box around the element as well as its badge.
+    pub outline: bool,
+    /// Scroll the element into view before measuring it.
+    pub reveal: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

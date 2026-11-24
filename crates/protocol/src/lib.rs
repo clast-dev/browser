@@ -711,6 +711,9 @@ pub enum Op {
     SetNoteMarkers {
         tab: String,
         note_ids: Vec<String>,
+        /// One element to outline, a requested note or the picked element.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outline: Option<MarkerOutline>,
     },
     /// An agent took the note on.
     NoteAck {
@@ -828,10 +831,32 @@ pub struct NoteAnswer {
     pub element_missing: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MarkerTarget {
+    /// The badge's text; empty for an outline without a badge.
     pub note: String,
     pub r#ref: String,
+    /// Draw a box around the element as well as its badge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outline: bool,
+    /// Scroll the element into view before measuring it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reveal: bool,
+}
+
+/// The one element a marker set outlines ([`Op::SetNoteMarkers`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MarkerOutline {
+    /// The note's element, also badged; with `reveal`, scrolled into view.
+    Note {
+        note: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reveal: bool,
+    },
+    /// The element a pick returned ([`Event::Picked`]) while a note on it is
+    /// written. Ignored once the tab has left `revision`.
+    Picked { r#ref: String, revision: u64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1854,6 +1879,7 @@ mod tests {
         let op = Op::SetNoteMarkers {
             tab: "t1".into(),
             note_ids: vec!["n1".into(), "n2".into()],
+            outline: None,
         };
         let json = serde_json::to_string(&op).unwrap();
         assert_eq!(
@@ -1861,14 +1887,41 @@ mod tests {
             r#"{"op":"set_note_markers","tab":"t1","note_ids":["n1","n2"]}"#
         );
         assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), op);
+        let op = Op::SetNoteMarkers {
+            tab: "t1".into(),
+            note_ids: vec!["n1".into()],
+            outline: Some(MarkerOutline::Note {
+                note: "n1".into(),
+                reveal: true,
+            }),
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(
+            json,
+            r#"{"op":"set_note_markers","tab":"t1","note_ids":["n1"],"outline":{"kind":"note","note":"n1","reveal":true}}"#
+        );
+        assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), op);
+        let picked = MarkerOutline::Picked {
+            r#ref: "e4".into(),
+            revision: 2,
+        };
+        assert_eq!(
+            serde_json::to_string(&picked).unwrap(),
+            r#"{"kind":"picked","ref":"e4","revision":2}"#
+        );
         let call = HostOp::SetMarkers {
             markers: vec![MarkerTarget {
                 note: "n1".into(),
                 r#ref: "e7".into(),
+                ..MarkerTarget::default()
             }],
         };
         assert!(!call.mutates(), "marker replacement is safe to retry");
         let json = serde_json::to_string(&call).unwrap();
+        assert_eq!(
+            json, r#"{"kind":"set_markers","markers":[{"note":"n1","ref":"e7"}]}"#,
+            "without an outline the line is unchanged for older hosts"
+        );
         assert_eq!(serde_json::from_str::<HostOp>(&json).unwrap(), call);
         let response = HostResult::Markers {
             drawn: vec!["n1".into()],
