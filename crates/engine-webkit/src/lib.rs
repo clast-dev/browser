@@ -62,6 +62,7 @@ impl Engine for WebKitEngine {
             Capability::Screenshot,
             Capability::Pick,
             Capability::Markers,
+            Capability::Anchor,
         ]
     }
 
@@ -232,6 +233,35 @@ impl Context for WebKitContext {
                 let _ = reply.send(Ok(issued));
             },
         )
+        .await
+    }
+
+    async fn picked_anchor(
+        &self,
+        tab: &TabId,
+        reference: &str,
+        revision: u64,
+    ) -> Result<Option<String>> {
+        let reference = reference.to_owned();
+        lifecycle::with_tab(
+            self.id,
+            tab,
+            "read picked anchor",
+            move |_, delegate, reply| {
+                let anchor = (delegate.revision() == revision)
+                    .then(|| delegate.picker().picked_anchor(&reference, revision))
+                    .flatten();
+                let _ = reply.send(Ok(anchor));
+            },
+        )
+        .await
+    }
+
+    async fn find_anchor(&self, tab: &TabId, anchor: &str) -> Result<Option<String>> {
+        let anchor = anchor.to_owned();
+        lifecycle::with_tab(self.id, tab, "find anchor", move |view, delegate, reply| {
+            page::find_anchor(view, delegate.clone(), &anchor, reply);
+        })
         .await
     }
 

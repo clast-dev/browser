@@ -386,9 +386,29 @@ impl Session {
                 else {
                     return Ok(());
                 };
-                self.requests
-                    .create_note(&tab, reference, *revision, &text, false)
-                    .await?;
+                // Pinned with a screenshot of the element (#822), so the
+                // agent sees what was picked. Only an element the engine
+                // cannot capture (hidden, zero-sized, or no screenshots at
+                // all) is pinned without one; every other error surfaces.
+                let pinned = self
+                    .requests
+                    .create_note(&tab, reference, *revision, &text, true)
+                    .await;
+                match pinned {
+                    Err(e)
+                        if matches!(
+                            e.code(),
+                            Some(ErrorCode::NotInteractable | ErrorCode::Unsupported)
+                        ) =>
+                    {
+                        self.requests
+                            .create_note(&tab, reference, *revision, &text, false)
+                            .await?;
+                    }
+                    pinned => {
+                        pinned?;
+                    }
+                }
                 self.frame.notes.picker.remove(&tab.0);
             }
             NotesAction::Send => {

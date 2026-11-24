@@ -102,7 +102,14 @@ no badge because they fall outside the viewport, have no visible box or
 have CSS visibility other than `visible`. `missing` lists notes with no
 resolved, connected anchor on the tab. When a hidden element drops out of
 the snapshot, its pinned ref still works in the original revision. Across
-revisions, resolution depends on a matching snapshot path.
+revisions, resolution depends on a matching snapshot path. An element only
+the picker named is found by the DOM anchor the pick recorded (#821): a
+host that declares `anchor` answers `find_anchor` with the one element whose
+path from the nearest uniquely-id'd ancestor still leads to an element with
+the same tag, text and heading or label context, while the number of such
+lookalikes is unchanged. Off its path, only an element that had no lookalike
+is found. A removed element never hands its note to a lookalike, and the
+service uses the anchor only on the note's own origin.
 
 WebKit draws the badges in a click-through AppKit `NSView` above the
 `WKWebView`'s page content. Only the geometry comes from the isolated world.

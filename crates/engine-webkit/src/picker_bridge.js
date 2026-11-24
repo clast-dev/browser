@@ -1,6 +1,6 @@
 // Installed by WKUserScript in the same isolated world as the ref map.
 // eslint-disable-next-line @typescript-eslint/no-unused-expressions
-(makePicker, project) => {
+(makePicker, project, anchor) => {
 	let active;
 	globalThis.__clastPicker = {
 		start(id) {
@@ -10,10 +10,11 @@
 			pick.controller = makePicker((json) => {
 				active = undefined;
 				const result = JSON.parse(json);
-				const reference =
-					result.kind === 'pick' ? project('pick', [id, pick.controller.take()]) : null;
+				const node = result.kind === 'pick' ? pick.controller.take() : null;
+				const reference = node ? project('pick', [id, node]) : null;
+				const described = reference ? anchor('describe', node) : null;
 				window.webkit.messageHandlers.clastPick.postMessage(
-					JSON.stringify({ id, result, reference })
+					JSON.stringify({ id, result, reference, anchor: described })
 				);
 			});
 			return 'ok';

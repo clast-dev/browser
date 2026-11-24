@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use block2::{DynBlock, RcBlock};
 use clast_browser_engine::{
-    Context, Engine, MarkerPlacement, MarkerTarget, PageSnapshot, TabEvent, TabEventKind, TabId,
+    Area, Context, Engine, MarkerPlacement, MarkerTarget, PageSnapshot, TabEvent, TabEventKind,
+    TabId,
 };
 use clast_browser_engine_webkit::{WebKitContext, WebKitEngine};
 use dispatch2::DispatchQueue;
@@ -80,6 +81,7 @@ pub(super) fn exercise_picks(mtm: MainThreadMarker, runtime: &Runtime, run_loop:
     fixture.enter_on_a_focused_button_picks_that_button();
     fixture.pagehide_removes_the_overlay_and_ends_the_pick();
     fixture.the_clicked_element_stays_picked_when_the_layout_shifts();
+    fixture.a_picked_div_resolves_after_reload();
     fixture.markers_follow_scroll_and_stay_outside_the_page();
     fixture.closes_tab();
     window.close();
@@ -96,6 +98,53 @@ struct PickerFixture<'a> {
 }
 
 impl PickerFixture<'_> {
+    fn a_picked_div_resolves_after_reload(&mut self) {
+        self.navigate("picked-div.html");
+        let snapshot = self.snapshot();
+        self.start();
+        let point = self.eval(
+            "(() => { const r = document.querySelector('a div').getBoundingClientRect(); \
+             return JSON.stringify([r.x + r.width / 2, r.y + r.height / 2]); })()",
+        );
+        click_at(self.view, self.window, &point);
+        let (reference, revision, anchor) = picked(self.run_loop, self.tab, &mut self.events);
+        assert!(!snapshot.text.contains(&format!("[ref={reference}]")));
+        assert_eq!(revision, snapshot.revision);
+        let anchor = anchor.expect("the picked div carries a DOM anchor");
+        let scale = self.window.backingScaleFactor();
+        let (context, tab, recorded) = (self.context.clone(), self.tab.clone(), anchor.clone());
+        run_on_worker(self.runtime, self.run_loop, async move {
+            assert_eq!(
+                context
+                    .picked_anchor(&tab, &reference, revision)
+                    .await
+                    .unwrap(),
+                Some(recorded.clone())
+            );
+            context.reload(&tab).await.unwrap();
+            let found = context.find_anchor(&tab, &recorded).await.unwrap().unwrap();
+            assert_ne!(found, reference);
+            let screenshot = context
+                .screenshot(&tab, &Area::Element(found))
+                .await
+                .unwrap();
+            assert!(screenshot.revision > revision);
+            let decoder = png::Decoder::new(std::io::Cursor::new(screenshot.png));
+            let reader = decoder.read_info().unwrap();
+            let (width, height) = reader.info().size();
+            assert_eq!(
+                (f64::from(width), f64::from(height)),
+                (200.0 * scale, 50.0 * scale)
+            );
+        });
+        self.eval("document.querySelector('a div').remove(); 'ok'");
+        let (context, tab) = (self.context.clone(), self.tab.clone());
+        run_on_worker(self.runtime, self.run_loop, async move {
+            assert_eq!(context.find_anchor(&tab, &anchor).await.unwrap(), None);
+        });
+        println!("picked plain div resolves after reload and is missing after removal");
+    }
+
     fn set_markers(&self, revision: u64, targets: Vec<MarkerTarget>) -> MarkerPlacement {
         let (context, tab) = (self.context.clone(), self.tab.clone());
         run_on_worker(self.runtime, self.run_loop, async move {
@@ -306,7 +355,7 @@ impl PickerFixture<'_> {
     }
 
     fn picked_button(&mut self, snapshot: &PageSnapshot, name: &str) {
-        let (reference, revision) = picked(self.run_loop, self.tab, &mut self.events);
+        let (reference, revision, _) = picked(self.run_loop, self.tab, &mut self.events);
         assert_eq!(reference, button_ref(&snapshot.text, name));
         assert_eq!(revision, snapshot.revision);
     }
@@ -703,7 +752,11 @@ fn click_button(run_loop: &NSRunLoop, view: &WKWebView, window: &NSWindow, name:
     "#
         ),
     );
-    let [x, y]: [f64; 2] = serde_json::from_str(&point).unwrap();
+    click_at(view, window, &point);
+}
+
+fn click_at(view: &WKWebView, window: &NSWindow, point: &str) {
+    let [x, y]: [f64; 2] = serde_json::from_str(point).unwrap();
     let local_y = if view.isFlipped() {
         y
     } else {
@@ -722,19 +775,20 @@ fn picked(
     run_loop: &NSRunLoop,
     tab: &TabId,
     events: &mut broadcast::Receiver<TabEvent>,
-) -> (String, u64) {
+) -> (String, u64, Option<String>) {
     let event = wait(run_loop, || events.try_recv().ok());
     assert_eq!(&event.tab, tab);
     let TabEventKind::Picked {
         r#ref,
         bounds,
         revision,
+        anchor,
     } = event.kind
     else {
         panic!("native input did not pick: {event:?}");
     };
     assert!(bounds.width > 0.0 && bounds.height > 0.0);
-    (r#ref, revision)
+    (r#ref, revision, anchor)
 }
 
 fn eval(run_loop: &NSRunLoop, view: &WKWebView, script: &str) -> String {

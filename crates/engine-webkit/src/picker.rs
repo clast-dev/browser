@@ -1,8 +1,8 @@
 use std::cell::{Cell, RefCell};
 
 use clast_browser_engine::{
-    Bounds, EngineError, MarkerPlacement, MarkerTarget, PickedRefs, Result, TabEvent, TabEventKind,
-    TabId, picker_expression,
+    Bounds, EngineError, MAX_ANCHOR, MarkerPlacement, MarkerTarget, PickedRefs, Result, TabEvent,
+    TabEventKind, TabId, anchor_expression, picker_expression,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
@@ -40,6 +40,8 @@ struct Report {
     id: u64,
     result: Outcome,
     reference: Option<u64>,
+    #[serde(default)]
+    anchor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -107,8 +109,9 @@ impl Picker {
         let bridge = BRIDGE.trim_end().trim_end_matches(';');
         let project = page::DOM.trim_end().trim_end_matches(';');
         let source = NSString::from_str(&format!(
-            "({bridge})(({}), ({project}))",
+            "({bridge})(({}), ({project}), ({}))",
             picker_expression(),
+            anchor_expression(),
         ));
         // SAFETY: the configuration is being built on the AppKit thread.
         // Register only in the client world, and inject only in the main frame.
@@ -197,6 +200,10 @@ impl Picker {
         self.ivars().picked.borrow().contains(revision, reference)
     }
 
+    pub(super) fn picked_anchor(&self, reference: &str, revision: u64) -> Option<String> {
+        self.ivars().picked.borrow().anchor(revision, reference)
+    }
+
     pub(super) fn clear_markers(&self) {
         self.ivars().markers.clear();
     }
@@ -276,10 +283,12 @@ impl Picker {
                     page::remember(view, reference..reference + 1);
                 }
                 let r#ref = format!("e{reference}");
-                self.ivars()
-                    .picked
-                    .borrow_mut()
-                    .record(active.revision, r#ref.clone());
+                let anchor = report.anchor.filter(|a| a.len() <= MAX_ANCHOR);
+                self.ivars().picked.borrow_mut().record(
+                    active.revision,
+                    r#ref.clone(),
+                    anchor.clone(),
+                );
                 TabEventKind::Picked {
                     r#ref,
                     bounds: Bounds {
@@ -289,6 +298,7 @@ impl Picker {
                         height,
                     },
                     revision: active.revision,
+                    anchor,
                 }
             }
             _ => TabEventKind::PickCancelled,

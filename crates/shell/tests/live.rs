@@ -153,6 +153,12 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_missing_elemen
     assert_eq!(session.frame().notes().items()[0].note, id);
     let mut agent = Client::connect(&endpoint.socket, token).await.unwrap();
     assert!(agent.list_notes(false).await.unwrap().is_empty());
+    // #822: the shell pins every note with the element's screenshot.
+    let pinned = agent
+        .note_image(&id, clast_browser_sdk::NoteImage::Pinned)
+        .await
+        .unwrap();
+    assert!(pinned.png.starts_with(b"\x89PNG\r\n\x1a\n"));
     session.act(Action::Notes(NotesAction::Send)).await.unwrap();
     assert_eq!(
         agent.list_notes(false).await.unwrap()[0].status,

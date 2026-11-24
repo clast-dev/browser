@@ -437,6 +437,7 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         Screenshot,
         Capability::Pick,
         Capability::Markers,
+        Capability::Anchor,
     ];
     let advertised = engine.capabilities();
     assert!(

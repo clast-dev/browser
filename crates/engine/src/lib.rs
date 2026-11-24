@@ -6,7 +6,7 @@
 //! it (own tabs, cookies, storage, lock). The engine knows nothing about
 //! workspaces or tokens: the service maps each workspace to one context.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
@@ -18,16 +18,17 @@ pub mod fake;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TabId(pub String);
 
-/// Refs already issued by a tab's picker. Some elements it can name are
-/// absent from the semantic snapshot.
+/// Refs already issued by a tab's picker, with each picked element's DOM
+/// anchor ([`anchor_expression`]) when it has one. Some elements it can
+/// name are absent from the semantic snapshot.
 #[derive(Default)]
 pub struct PickedRefs {
     revision: u64,
-    refs: HashSet<String>,
+    refs: HashMap<String, Option<String>>,
 }
 
 impl PickedRefs {
-    pub fn record(&mut self, revision: u64, reference: String) {
+    pub fn record(&mut self, revision: u64, reference: String, anchor: Option<String>) {
         if revision < self.revision {
             return;
         }
@@ -35,11 +36,19 @@ impl PickedRefs {
             self.refs.clear();
             self.revision = revision;
         }
-        self.refs.insert(reference);
+        self.refs.insert(reference, anchor);
     }
 
     pub fn contains(&self, revision: u64, reference: &str) -> bool {
-        self.revision == revision && self.refs.contains(reference)
+        self.revision == revision && self.refs.contains_key(reference)
+    }
+
+    /// The DOM anchor the picker recorded for `reference` at `revision`.
+    pub fn anchor(&self, revision: u64, reference: &str) -> Option<String> {
+        if self.revision != revision {
+            return None;
+        }
+        self.refs.get(reference).cloned().flatten()
     }
 
     pub fn clear(&mut self) {
@@ -88,6 +97,9 @@ pub enum Capability {
     Pick,
     /// Non-interactive markers anchored to elements on a tab.
     Markers,
+    /// Find a picked element again by its DOM anchor
+    /// ([`Context::find_anchor`]).
+    Anchor,
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +127,22 @@ const PICKER_JS: &str = include_str!("picker.js");
 pub fn picker_expression() -> &'static str {
     PICKER_JS.trim_end().trim_end_matches(';')
 }
+
+/// How a picked element is found again in a later document (#821): one
+/// engine-neutral JavaScript function expression, `(operation, argument)`.
+/// `describe` takes an element and returns its anchor (a JSON string, or
+/// null); `find` takes an anchor and returns the one element it names, or
+/// null. See the script's header for what an anchor holds.
+const ANCHOR_JS: &str = include_str!("anchor.js");
+
+/// [`ANCHOR_JS`] as one expression to evaluate.
+pub fn anchor_expression() -> &'static str {
+    ANCHOR_JS.trim_end().trim_end_matches(';')
+}
+
+/// Longest anchor an engine keeps; a longer one (a page with a very deep
+/// tree) is dropped, and its note falls back to its pinned ref.
+pub const MAX_ANCHOR: usize = 4 << 10;
 
 /// An element's border box in viewport CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -169,12 +197,13 @@ pub enum TabEventKind {
     /// this tab's events; read its state again.
     Missed,
     /// The pick ([`Context::pick_start`]) ended on an element: its ref (in
-    /// the series snapshots use), its box when picked, and the revision the
-    /// ref belongs to.
+    /// the series snapshots use), its box when picked, the revision the
+    /// ref belongs to, and its DOM anchor when it has one.
     Picked {
         r#ref: String,
         bounds: Bounds,
         revision: u64,
+        anchor: Option<String>,
     },
     /// The pick ended without an element: cancelled, the page navigated, or
     /// the element could not be named.
@@ -597,6 +626,30 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool>> + Send {
         let _ = (tab, reference, revision);
         async { Ok(false) }
+    }
+
+    /// The DOM anchor the picker recorded for this ref at the tab's current
+    /// revision ([`anchor_expression`]); `None` when it has none.
+    fn picked_anchor(
+        &self,
+        tab: &TabId,
+        reference: &str,
+        revision: u64,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
+        let _ = (tab, reference, revision);
+        async { Ok(None) }
+    }
+
+    /// The element `anchor` names in the tab's current document, as a ref
+    /// in the same series as snapshot refs; `None` when nothing matches or
+    /// several elements do.
+    fn find_anchor(
+        &self,
+        tab: &TabId,
+        anchor: &str,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
+        let _ = (tab, anchor);
+        async { Err(EngineError::Unsupported(Capability::Anchor)) }
     }
 
     /// Replaces the tab's markers and reports which live anchors got a badge.

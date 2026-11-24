@@ -177,6 +177,11 @@ pub enum HostOp {
     SetMarkers {
         markers: Vec<MarkerTarget>,
     },
+    /// The element a picked element's DOM anchor names in the current
+    /// document; answers [`HostResult::Found`]. Hosts that declare `anchor`.
+    FindAnchor {
+        anchor: String,
+    },
     Wake,
 }
 
@@ -237,6 +242,12 @@ pub enum HostResult {
     Reloaded {
         url: String,
     },
+    /// Answers [`HostOp::FindAnchor`]: the element's ref, or none when
+    /// nothing or several elements match.
+    Found {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        r#ref: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -292,11 +303,14 @@ pub enum HostEvent {
     },
     /// The view closed (the person closed the tab).
     Closed,
-    /// The pick ended on an element; `revision` is the host's.
+    /// The pick ended on an element; `revision` is the host's. `anchor`
+    /// finds the element again in a later document ([`HostOp::FindAnchor`]).
     Picked {
         r#ref: String,
         bounds: Bounds,
         revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<String>,
     },
     PickCancelled,
     /// An element the note markers point at left the document.

@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use clast_browser_engine::{
-    Bounds, EngineError, Result, TabEvent, TabEventKind, TabId, picker_expression, report_reload,
-    reporting_reload,
+    Bounds, EngineError, MAX_ANCHOR, Result, TabEvent, TabEventKind, TabId, anchor_expression,
+    picker_expression, report_reload, reporting_reload,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -372,6 +372,10 @@ async fn picked(
     }
     // No element from the overlay's own document: it is gone.
     let node = node_id.map(|n| hit.unwrap_or(n));
+    let anchor = match node {
+        Some(node) => describe(cdp, session, context, node).await,
+        None => None,
+    };
     let _ = cdp
         .call(
             Some(session),
@@ -387,12 +391,46 @@ async fn picked(
     }
     refs.enter(revision);
     let r#ref = refs.assign(node?);
-    refs.picked.record(revision, r#ref.clone());
+    refs.picked.record(revision, r#ref.clone(), anchor.clone());
     Some(TabEventKind::Picked {
         r#ref,
         bounds,
         revision,
+        anchor,
     })
+}
+
+/// Node `node`'s DOM anchor ([`anchor_expression`]), when it has one.
+async fn describe(cdp: &Cdp, session: &str, context: i64, node: i64) -> Option<String> {
+    let resolved = cdp
+        .call(
+            Some(session),
+            "DOM.resolveNode",
+            json!({ "backendNodeId": node, "executionContextId": context, "objectGroup": GROUP }),
+        )
+        .await
+        .ok()?;
+    let object = resolved.pointer("/object/objectId")?.as_str()?;
+    let described = cdp
+        .call(
+            Some(session),
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object,
+                "functionDeclaration": format!(
+                    "function () {{ return ({})('describe', this); }}",
+                    anchor_expression()
+                ),
+                "returnByValue": true,
+            }),
+        )
+        .await
+        .ok()?;
+    described
+        .pointer("/result/value")?
+        .as_str()
+        .filter(|a| a.len() <= MAX_ANCHOR)
+        .map(str::to_owned)
 }
 
 /// Whether node `hit` is `object` or below it, shadow roots included.

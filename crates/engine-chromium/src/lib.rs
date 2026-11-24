@@ -22,7 +22,7 @@ use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, ConsoleMessage, Context, Engine, EngineError, NetworkRequest,
     PageSnapshot, PickedRefs, Recorded, Recording, ResponseBody, Result, Screenshot, TabEvent,
-    TabEventKind, TabId, TabInfo, TraceSummary, Usage,
+    TabEventKind, TabId, TabInfo, TraceSummary, Usage, anchor_expression,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -180,6 +180,7 @@ impl Engine for Chromium {
             Capability::Budget,
             Capability::Events,
             Capability::Pick,
+            Capability::Anchor,
             Capability::Takeover,
         ]
     }
@@ -1274,6 +1275,74 @@ impl Shared {
         *tab.world.lock().await = None;
     }
 
+    /// The element `expression` evaluates to in the isolated world, as a
+    /// ref; `None` when it evaluates to no element. A thrown expression
+    /// fails with `thrown()`.
+    async fn locate_by(
+        self: &Arc<Self>,
+        tab: &TabId,
+        expression: &str,
+        thrown: impl FnOnce() -> EngineError,
+    ) -> Result<Option<String>> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.busy.lock().await;
+        let revision = tab.revision.get();
+        let group = "clast-locate";
+        let node = async {
+            let context = self.isolated_world(&tab).await?;
+            let found = self
+                .call(
+                    &tab,
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expression,
+                        "contextId": context,
+                        "objectGroup": group,
+                    }),
+                )
+                .await;
+            if found.is_err() {
+                self.forget_world(&tab).await;
+            }
+            let found = found?;
+            if found.get("exceptionDetails").is_some() {
+                return Err(thrown());
+            }
+            let Some(object) = found.pointer("/result/objectId").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let node = self
+                .call(&tab, "DOM.describeNode", json!({ "objectId": object }))
+                .await?;
+            node.pointer("/node/backendNodeId")
+                .and_then(Value::as_i64)
+                .map(Some)
+                .ok_or_else(|| EngineError::Engine("node without a backend id".into()))
+        }
+        .await;
+        let _ = self
+            .call(
+                &tab,
+                "Runtime.releaseObjectGroup",
+                json!({ "objectGroup": group }),
+            )
+            .await;
+        // As for a snapshot: a navigation meanwhile would pair the ref with
+        // the wrong document, and a commit can destroy the isolated world or
+        // the found object mid-call, failing it.
+        if tab.revision.get() != revision && !matches!(node, Err(EngineError::InvalidSelector(_))) {
+            return Err(EngineError::StaleRevision(
+                "page navigated while locating; retry".into(),
+            ));
+        }
+        let Some(node) = node? else {
+            return Ok(None);
+        };
+        let mut refs = tab.refs.lock().await;
+        refs.enter(revision);
+        Ok(Some(refs.assign(node)))
+    }
+
     /// The element as an object in the isolated world of the main frame.
     async fn isolated_element(&self, tab: &Tab, r: &str, node: i64, group: &str) -> Result<String> {
         let context = self.isolated_world(tab).await?;
@@ -1788,63 +1857,36 @@ impl Context for ChromiumContext {
     }
 
     async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<String>> {
+        let expression = format!("document.querySelector({})", json!(selector));
+        let found = self.locate_by(tab, &expression, || {
+            EngineError::InvalidSelector(selector.to_owned())
+        });
+        match found.await {
+            Err(EngineError::StaleRevision(message)) => Err(EngineError::Engine(message)),
+            found => found,
+        }
+    }
+
+    async fn picked_anchor(
+        &self,
+        tab: &TabId,
+        reference: &str,
+        revision: u64,
+    ) -> Result<Option<String>> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
-        let revision = tab.revision.get();
-        let group = "clast-locate";
-        let node = async {
-            let context = self.isolated_world(&tab).await?;
-            let found = self
-                .call(
-                    &tab,
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": format!("document.querySelector({})", json!(selector)),
-                        "contextId": context,
-                        "objectGroup": group,
-                    }),
-                )
-                .await;
-            if found.is_err() {
-                self.forget_world(&tab).await;
-            }
-            let found = found?;
-            if found.get("exceptionDetails").is_some() {
-                return Err(EngineError::InvalidSelector(selector.to_owned()));
-            }
-            let Some(object) = found.pointer("/result/objectId").and_then(Value::as_str) else {
-                return Ok(None);
-            };
-            let node = self
-                .call(&tab, "DOM.describeNode", json!({ "objectId": object }))
-                .await?;
-            node.pointer("/node/backendNodeId")
-                .and_then(Value::as_i64)
-                .map(Some)
-                .ok_or_else(|| EngineError::Engine("node without a backend id".into()))
-        }
-        .await;
-        let _ = self
-            .call(
-                &tab,
-                "Runtime.releaseObjectGroup",
-                json!({ "objectGroup": group }),
-            )
-            .await;
-        // As for a snapshot: a navigation meanwhile would pair the ref with
-        // the wrong document, and a commit can destroy the isolated world or
-        // the found object mid-call, failing it.
-        if tab.revision.get() != revision && !matches!(node, Err(EngineError::InvalidSelector(_))) {
-            return Err(EngineError::Engine(
-                "page navigated while locating; retry".into(),
-            ));
-        }
-        let Some(node) = node? else {
+        let refs = tab.refs.lock().await;
+        if tab.revision.get() != revision {
             return Ok(None);
-        };
-        let mut refs = tab.refs.lock().await;
-        refs.enter(revision);
-        Ok(Some(refs.assign(node)))
+        }
+        Ok(refs.picked.anchor(revision, reference))
+    }
+
+    async fn find_anchor(&self, tab: &TabId, anchor: &str) -> Result<Option<String>> {
+        let expression = format!("({})('find', {})", anchor_expression(), json!(anchor));
+        self.locate_by(tab, &expression, || {
+            EngineError::Engine("the anchor script failed".into())
+        })
+        .await
     }
 
     async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {

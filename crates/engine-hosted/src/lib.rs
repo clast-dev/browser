@@ -38,6 +38,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Events,
     Capability::Pick,
     Capability::Markers,
+    Capability::Anchor,
     Capability::Budget,
     Capability::Takeover,
 ];
@@ -56,6 +57,7 @@ pub fn declared_capability(name: &str) -> Option<Capability> {
         "network" => Capability::Network,
         "pick" => Capability::Pick,
         "markers" => Capability::Markers,
+        "anchor" => Capability::Anchor,
         _ => return None,
     })
 }
@@ -604,6 +606,13 @@ impl HostedContext {
         let Some(host) = &st.host else {
             return Err(unavailable("no host is connected to this workspace"));
         };
+        // Checked again against the host the call goes to: the one checked
+        // before a wake may have been replaced meanwhile.
+        if matches!(op, wire::HostOp::FindAnchor { .. })
+            && !host.capabilities.contains(&Capability::Anchor)
+        {
+            return Err(EngineError::Unsupported(Capability::Anchor));
+        }
         let generation = host.generation;
         let calls = host.calls.clone();
         // A ref names an element of the host that issued it.
@@ -1057,10 +1066,12 @@ impl HostSession {
                 r#ref,
                 bounds: b,
                 revision,
+                anchor,
             } => {
                 let r#ref = scope_ref(&r#ref, t.ref_epoch);
                 let revision = t.base + revision;
-                t.picked.record(revision, r#ref.clone());
+                let anchor = anchor.filter(|a| a.len() <= clast_browser_engine::MAX_ANCHOR);
+                t.picked.record(revision, r#ref.clone(), anchor.clone());
                 Some(TabEventKind::Picked {
                     r#ref,
                     bounds: Bounds {
@@ -1070,6 +1081,7 @@ impl HostSession {
                         height: b.height,
                     },
                     revision,
+                    anchor,
                 })
             }
             H::PickCancelled => Some(TabEventKind::PickCancelled),
@@ -1315,6 +1327,40 @@ impl Context for HostedContext {
         let mut st = self.shared.lock();
         let tab = st.tab(tab)?;
         Ok(tab.revision == revision && tab.picked.contains(revision, reference))
+    }
+
+    async fn picked_anchor(
+        &self,
+        tab: &TabId,
+        reference: &str,
+        revision: u64,
+    ) -> Result<Option<String>> {
+        let mut st = self.shared.lock();
+        let tab = st.tab(tab)?;
+        if tab.revision != revision {
+            return Ok(None);
+        }
+        Ok(tab.picked.anchor(revision, reference))
+    }
+
+    async fn find_anchor(&self, tab: &TabId, anchor: &str) -> Result<Option<String>> {
+        let declared = self
+            .shared
+            .lock()
+            .host
+            .as_ref()
+            .map(|h| h.capabilities.clone());
+        if !declared.is_some_and(|c| c.contains(&Capability::Anchor)) {
+            return Err(EngineError::Unsupported(Capability::Anchor));
+        }
+        let op = wire::HostOp::FindAnchor {
+            anchor: anchor.to_owned(),
+        };
+        let answer = self.page_call(tab, op).await?;
+        match answer.result {
+            wire::HostResult::Found { r#ref } => Ok(r#ref.map(|r| scope_ref(&r, answer.epoch))),
+            other => Err(unexpected(&other)),
+        }
     }
 
     async fn set_markers(

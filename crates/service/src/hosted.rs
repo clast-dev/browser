@@ -58,6 +58,8 @@ impl<C: Context> Context for Ctx<C> {
         pick_start(tab: &TabId) -> ();
         pick_cancel(tab: &TabId) -> ();
         has_picked_ref(tab: &TabId, reference: &str, revision: u64) -> bool;
+        picked_anchor(tab: &TabId, reference: &str, revision: u64) -> Option<String>;
+        find_anchor(tab: &TabId, anchor: &str) -> Option<String>;
         set_markers(tab: &TabId, revision: Option<u64>, markers: &[MarkerTarget]) -> MarkerPlacement;
         usage() -> Usage;
         locate(tab: &TabId, selector: &str) -> Option<String>;

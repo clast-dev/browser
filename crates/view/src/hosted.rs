@@ -402,6 +402,7 @@ impl HostedViews {
                 r#ref,
                 bounds,
                 revision,
+                anchor,
             } => HostEvent::Picked {
                 r#ref,
                 bounds: Bounds {
@@ -411,6 +412,7 @@ impl HostedViews {
                     height: bounds.height,
                 },
                 revision: revision + base,
+                anchor,
             },
             TabEventKind::PickCancelled => HostEvent::PickCancelled,
             TabEventKind::NoteAnchorLost => HostEvent::NoteAnchorLost,
@@ -659,6 +661,9 @@ impl HostedViews {
             HostOp::Network => return Err(EngineError::Unsupported(Capability::Network)),
             HostOp::PickStart => ctx.pick_start(page).await.map(|()| HostResult::Done)?,
             HostOp::PickCancel => ctx.pick_cancel(page).await.map(|()| HostResult::Done)?,
+            HostOp::FindAnchor { anchor } => HostResult::Found {
+                r#ref: ctx.find_anchor(page, anchor).await?,
+            },
             HostOp::OpenTab { .. }
             | HostOp::CloseTab
             | HostOp::Wake

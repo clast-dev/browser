@@ -19,6 +19,9 @@ use clast_browser_sdk::{
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
 
+/// The DOM anchor the fake host reports with every pick.
+const FAKE_ANCHOR: &str = r#"{"root":null,"path":[["div",0]],"tag":"div","text":"Project settings","context":{"kind":"heading","text":"Projects"}}"#;
+
 struct Env {
     socket: std::path::PathBuf,
     service: Arc<Service<FakeEngine>>,
@@ -129,6 +132,7 @@ impl FakeHost {
             "pick",
             "screenshot",
             "markers",
+            "anchor",
         ];
         let (mut calls, sender) = Host::connect(socket, token, "fake", &caps).await?;
         let host = FakeHost {
@@ -349,6 +353,19 @@ async fn run(
             };
             Ok(HostResult::Markers { drawn, hidden })
         }
+        // The anchor names the page's one element until it is gone.
+        HostOp::FindAnchor { anchor } => {
+            assert_eq!(anchor, FAKE_ANCHOR);
+            let page = ctx.tab_info(&tab).await.map(|i| i.url).unwrap_or_default();
+            let found = if page.ends_with("/missing") {
+                Ok(None)
+            } else {
+                ctx.locate(&tab, "button").await
+            };
+            found
+                .map(|r#ref| HostResult::Found { r#ref })
+                .map_err(failed)
+        }
         HostOp::Wake => ctx
             .reload(&tab)
             .await
@@ -410,6 +427,7 @@ async fn relay(ctx: Arc<FakeContext>, ids: Ids, sender: HostSender, mute: Arc<At
                 r#ref,
                 bounds: b,
                 revision,
+                ..
             } => HostEvent::Picked {
                 r#ref,
                 bounds: clast_browser_sdk::Bounds {
@@ -419,6 +437,7 @@ async fn relay(ctx: Arc<FakeContext>, ids: Ids, sender: HostSender, mute: Arc<At
                     height: b.height,
                 },
                 revision,
+                anchor: Some(FAKE_ANCHOR.into()),
             },
             TabEventKind::PickCancelled => HostEvent::PickCancelled,
             TabEventKind::Closed => HostEvent::Closed,
@@ -470,7 +489,10 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
     let first = env.host(&token).await;
     let mut client = env.client(&token).await;
     let mut events = env.client(&token).await.subscribe().await.unwrap();
-    let tab = client.open_tab(None).await.unwrap();
+    let tab = client
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .unwrap();
     let old_ref = ref_of(&client.snapshot(&tab).await.unwrap().content.text);
     first.quit().await;
     eventually!("host loss", client.snapshot(&tab).await.is_err());
@@ -504,6 +526,11 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
         .await
         .unwrap();
     assert_eq!(note.r#ref, r#ref);
+    // #822: labelled from the picked element's DOM, not "Picked element".
+    assert_eq!(
+        note.element.text,
+        r#"div "Project settings" under heading "Projects""#
+    );
     let ids = [note.note.clone()];
     let markers = client.set_note_markers(&tab, &ids).await.unwrap();
     assert_eq!(markers.hidden, ids);
@@ -516,6 +543,22 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
     assert_eq!(client.tab_info(&tab).await.unwrap().revision, revision);
 
     client.send_notes().await.unwrap();
+    // #821: in a new document the DOM anchor finds the element again.
+    client
+        .navigate(&tab, "http://fixture.test/again")
+        .await
+        .unwrap();
+    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+    assert_eq!(markers.hidden, ids);
+    let answer = client.answer_note(&note.note, "Still here").await.unwrap();
+    assert!(!answer.answer.unwrap().element_missing);
+    // Another site's lookalike is not the element.
+    client
+        .navigate(&tab, "http://other.test/again")
+        .await
+        .unwrap();
+    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+    assert_eq!(markers.missing, ids);
     client
         .navigate(&tab, "http://fixture.test/missing")
         .await

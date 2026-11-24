@@ -9,7 +9,10 @@
 //! on that path. An answer finds the element by that path in the
 //! current snapshot. If the path is gone or its number of elements changed,
 //! the answer is flagged `element_missing`. Elements only the picker
-//! names use their pinned ref in the original revision.
+//! names use their pinned ref in the original revision and, after it, the
+//! DOM anchor the picker recorded (#821): the engine finds the element by
+//! it, and the answer is flagged `element_missing` when nothing or several
+//! elements match.
 
 use clast_browser_protocol::{ErrorBody, ErrorCode, Note, NoteAnswer, NoteImage, NoteStatus};
 use sha2::{Digest, Sha256};
@@ -36,11 +39,29 @@ pub(crate) struct Element {
 pub(crate) struct Anchor {
     /// The semantic path, when the snapshot named this element.
     pub(crate) element: Option<Element>,
+    /// The picker's DOM anchor, for an element the snapshot did not name.
+    dom: Option<String>,
+    /// The origin of the page the note was pinned on.
+    origin: String,
     pinned_revision: u64,
     pinned_ref: String,
 }
 
 impl Anchor {
+    /// The DOM anchor to find the element by in `snapshot`'s page, when
+    /// neither its semantic path nor its pinned ref can name it there. Only
+    /// on the note's own origin: another site's lookalike is not it.
+    pub(crate) fn dom_at(&self, snapshot: &clast_browser_engine::PageSnapshot) -> Option<&str> {
+        if self.element.is_some()
+            || snapshot.revision == self.pinned_revision
+            || self.origin == "unknown"
+            || crate::origin(&snapshot.url) != self.origin
+        {
+            return None;
+        }
+        self.dom.as_deref()
+    }
+
     fn pinned_at(&self, revision: u64) -> Option<String> {
         (revision == self.pinned_revision).then(|| self.pinned_ref.clone())
     }
@@ -64,6 +85,7 @@ struct Entry {
     /// The engine's id of the note's tab.
     tab: String,
     element: Option<Element>,
+    dom: Option<String>,
     pinned: Option<Png>,
     answer: Option<Png>,
     /// Bumped by every change, so an answer whose capture outlived one
@@ -75,6 +97,8 @@ impl Entry {
     fn anchor(&self) -> Anchor {
         Anchor {
             element: self.element.clone(),
+            dom: self.dom.clone(),
+            origin: crate::origin(&self.note.url),
             pinned_revision: self.note.revision,
             pinned_ref: self.note.r#ref.clone(),
         }
@@ -125,7 +149,7 @@ impl Notes {
         epoch: u32,
         mut note: Note,
         tab: String,
-        element: Option<Element>,
+        (element, dom): (Option<Element>, Option<String>),
         pinned: Option<Png>,
     ) -> Result<Note, ErrorBody> {
         self.at(epoch);
@@ -142,6 +166,7 @@ impl Notes {
             note: note.clone(),
             tab,
             element,
+            dom,
             pinned,
             answer: None,
             version: 0,
@@ -377,12 +402,8 @@ fn elements(snapshot: &str) -> Vec<(&str, [u8; 32], &str)> {
     out
 }
 
-/// Where the element behind `r` is in `snapshot`.
-pub(crate) fn locate(snapshot: &str, r: &str) -> Option<Element> {
-    let all = elements(snapshot);
-    let (at, &(_, path, key)) = all.iter().enumerate().find(|(_, (got, ..))| *got == r)?;
-    let same = |(_, p, _): &&(&str, [u8; 32], &str)| *p == path;
-    let mut line = key.to_owned();
+/// `line` cut to [`MAX_LINE`] for display.
+fn shown(mut line: String) -> String {
     if line.len() > MAX_LINE {
         let mut cut = MAX_LINE;
         while !line.is_char_boundary(cut) {
@@ -391,8 +412,16 @@ pub(crate) fn locate(snapshot: &str, r: &str) -> Option<Element> {
         line.truncate(cut);
         line.push_str(" …");
     }
+    line
+}
+
+/// Where the element behind `r` is in `snapshot`.
+pub(crate) fn locate(snapshot: &str, r: &str) -> Option<Element> {
+    let all = elements(snapshot);
+    let (at, &(_, path, key)) = all.iter().enumerate().find(|(_, (got, ..))| *got == r)?;
+    let same = |(_, p, _): &&(&str, [u8; 32], &str)| *p == path;
     Some(Element {
-        line,
+        line: shown(key.to_owned()),
         path,
         nth: all[..at].iter().filter(same).count(),
         count: all.iter().filter(same).count(),
@@ -417,14 +446,24 @@ fn find_in(snapshot: &[(&str, [u8; 32], &str)], element: &Element) -> Option<Str
     on_path.get(element.nth).map(|r| (*r).to_owned())
 }
 
-pub(crate) fn markers(
+/// The markers `snapshot` names, and the notes whose element only a DOM
+/// anchor can find there, with that anchor.
+pub(crate) fn markers<'a>(
     snapshot: &clast_browser_engine::PageSnapshot,
-    targets: &[(String, Anchor)],
-) -> Vec<clast_browser_engine::MarkerTarget> {
+    targets: &'a [(String, Anchor)],
+) -> (
+    Vec<clast_browser_engine::MarkerTarget>,
+    Vec<(&'a str, &'a str)>,
+) {
     let elements = elements(&snapshot.text);
-    targets
+    let mut by_dom = Vec::new();
+    let markers = targets
         .iter()
         .filter_map(|(note, anchor)| {
+            if let Some(dom) = anchor.dom_at(snapshot) {
+                by_dom.push((note.as_str(), dom));
+                return None;
+            }
             // A picked or hidden element can be absent from the snapshot
             // while its pinned ref still names a connected element.
             let r#ref = anchor
@@ -437,7 +476,30 @@ pub(crate) fn markers(
                 r#ref,
             })
         })
-        .collect()
+        .collect();
+    (markers, by_dom)
+}
+
+/// A note's label for an element only the picker named, from its DOM
+/// anchor (#822): its tag, a slice of its text and the heading or labelled
+/// ancestor it is under, as `div "Project settings" under heading
+/// "Projects"`. Names are JSON-quoted, as in snapshot lines.
+pub(crate) fn dom_label(anchor: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(anchor).ok()?;
+    let text = |v: &serde_json::Value| {
+        v.as_str()
+            .filter(|t| !t.is_empty())
+            .map(|t| serde_json::Value::from(t).to_string())
+    };
+    let mut label = v.get("tag")?.as_str()?.to_owned();
+    if let Some(name) = text(&v["text"]) {
+        label = format!("{label} {name}");
+    }
+    let context = &v["context"];
+    if let (Some(kind), Some(name)) = (context["kind"].as_str(), text(&context["text"])) {
+        label = format!("{label} under {kind} {name}");
+    }
+    Some(shown(label))
 }
 
 #[cfg(test)]
@@ -484,6 +546,59 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_element_is_labelled_from_its_dom() {
+        let label = |anchor: &str| dom_label(anchor).unwrap();
+        assert_eq!(
+            label(
+                r#"{"tag":"div","text":"Project settings","context":{"kind":"heading","text":"Projects"}}"#
+            ),
+            r#"div "Project settings" under heading "Projects""#
+        );
+        assert_eq!(
+            label(r#"{"tag":"span","text":"","context":{"kind":"nav","text":"Main \"menu\""}}"#),
+            r#"span under nav "Main \"menu\"""#
+        );
+        assert_eq!(
+            label(r#"{"tag":"canvas","text":"","context":null}"#),
+            "canvas"
+        );
+        assert_eq!(dom_label("not json"), None);
+    }
+
+    #[test]
+    fn a_dom_anchor_is_used_only_after_the_pinned_revision_on_its_origin() {
+        let at = |url: &str, revision| clast_browser_engine::PageSnapshot {
+            url: url.into(),
+            text: String::new(),
+            revision,
+        };
+        let anchor = Anchor {
+            element: None,
+            dom: Some("{}".into()),
+            origin: "http://a".into(),
+            pinned_revision: 2,
+            pinned_ref: "e4".into(),
+        };
+        let page = |revision| at("http://a/x", revision);
+        assert_eq!(
+            anchor.dom_at(&page(2)),
+            None,
+            "the pinned ref still names it"
+        );
+        assert_eq!(anchor.dom_at(&page(3)), Some("{}"));
+        assert_eq!(anchor.dom_at(&at("http://b/x", 3)), None, "another site");
+        let semantic = Anchor {
+            element: locate(PAGE, "e2"),
+            ..anchor
+        };
+        assert_eq!(
+            semantic.dom_at(&page(3)),
+            None,
+            "the snapshot path comes first"
+        );
+    }
+
+    #[test]
     fn a_long_name_is_cut_for_display_but_still_matches() {
         let name = "x".repeat(MAX_LINE * 4);
         let page = format!("- document\n  - button \"{name}\" [ref=e1]\n");
@@ -512,7 +627,7 @@ mod tests {
         };
         let element = locate(PAGE, "e2").unwrap();
         notes
-            .create(epoch, note, "t1".into(), Some(element), None)
+            .create(epoch, note, "t1".into(), (Some(element), None), None)
             .unwrap()
     }
 

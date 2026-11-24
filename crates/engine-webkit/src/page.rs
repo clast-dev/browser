@@ -403,6 +403,52 @@ fn encode_png(image: &NSImage) -> Result<Vec<u8>> {
     Ok(png.to_vec())
 }
 
+/// The element a picked element's DOM anchor names in the current
+/// document, as a ref; `None` when nothing or several elements match. A
+/// commit during the lookup fails it as stale, as for a snapshot.
+pub(crate) fn find_anchor(
+    view: &WKWebView,
+    delegate: Retained<NavigationDelegate>,
+    anchor: &str,
+    reply: Sender<Result<Option<String>>>,
+) {
+    let revision = delegate.revision();
+    let candidate = match reserve_refs(1) {
+        Ok(candidate) => candidate,
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            return;
+        }
+    };
+    let dom = DOM.trim_end().trim_end_matches(';');
+    let anchor = serde_json::Value::from(anchor);
+    let script = format!(
+        "((dom, anchor) => {{ const node = anchor('find', {anchor}); \
+         return JSON.stringify(node ? dom('pick', [{candidate}, node]) : null); }})\
+         (({dom}), ({}))",
+        clast_browser_engine::anchor_expression(),
+    );
+    let weak_view = Weak::new(view);
+    evaluate_script(view, &script, move |result| {
+        let result = result.and_then(|json| {
+            if delegate.revision() != revision {
+                return Err(EngineError::StaleRevision(
+                    "page changed while finding the anchor".into(),
+                ));
+            }
+            let Some(number) = parse::<Option<u64>>(&json)? else {
+                return Ok(None);
+            };
+            if number == candidate {
+                let view = weak_view.load().ok_or_else(|| engine("web view closed"))?;
+                remember(&view, candidate..candidate + 1);
+            }
+            Ok(Some(format!("e{number}")))
+        });
+        let _ = reply.send(result);
+    });
+}
+
 fn parse<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T> {
     serde_json::from_str(json)
         .map_err(|error| engine(format!("invalid WebKit page script result: {error}")))

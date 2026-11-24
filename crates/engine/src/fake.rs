@@ -316,6 +316,7 @@ impl Context for FakeContext {
                 r#ref,
                 bounds,
                 revision,
+                anchor: None,
             };
             self.emit(tab, picked);
         }

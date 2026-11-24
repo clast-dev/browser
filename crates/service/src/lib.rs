@@ -1231,10 +1231,10 @@ impl<E: Engine> Service<E> {
                     return Err(error(EngineError::Unsupported(Capability::Screenshot)));
                 }
                 let pin = (tab.clone(), r#ref);
-                let (note, element, pinned) = self
+                let (note, place, pinned) = self
                     .note_create(ws.as_ref(), epoch, pin, revision, text, screenshot)
                     .await?;
-                let note = lock(&entry.notes).create(epoch, note, tab, element, pinned)?;
+                let note = lock(&entry.notes).create(epoch, note, tab, place, pinned)?;
                 Ok(Reply::Note(Box::new(note)))
             }
             Op::NoteSend => {
@@ -1308,8 +1308,8 @@ impl<E: Engine> Service<E> {
         }
     }
 
-    /// The note to pin on `r` in `tab`, its element and its PNG, checked
-    /// against the tab's current revision.
+    /// The note to pin on `r` in `tab`, its element's semantic path or DOM
+    /// anchor, and its PNG, checked against the tab's current revision.
     async fn note_create(
         &self,
         ws: &Ctx<E::Context>,
@@ -1318,7 +1318,14 @@ impl<E: Engine> Service<E> {
         revision: u64,
         text: String,
         screenshot: bool,
-    ) -> Result<(Note, Option<notes::Element>, Option<notes::Png>), ErrorBody> {
+    ) -> Result<
+        (
+            Note,
+            (Option<notes::Element>, Option<String>),
+            Option<notes::Png>,
+        ),
+        ErrorBody,
+    > {
         check_text(&text)?;
         let id = TabId(tab.clone());
         let snap = ws.snapshot(&id).await.map_err(error)?;
@@ -1334,6 +1341,10 @@ impl<E: Engine> Service<E> {
                 ),
             });
         }
+        let dom = match element {
+            Some(_) => None,
+            None => ws.picked_anchor(&id, &r, revision).await.map_err(error)?,
+        };
         let pinned = if screenshot {
             let area = clast_browser_engine::Area::Element(r.clone());
             let shot = ws.screenshot(&id, &area).await.map_err(error)?;
@@ -1349,9 +1360,11 @@ impl<E: Engine> Service<E> {
             tab: client_tab(tab, epoch),
             element: self.untrusted(
                 &snap.url,
-                element
-                    .as_ref()
-                    .map_or_else(|| "Picked element".into(), |e| e.line.clone()),
+                match (&element, dom.as_deref().and_then(notes::dom_label)) {
+                    (Some(e), _) => e.line.clone(),
+                    (None, Some(label)) => label,
+                    (None, None) => "Picked element".into(),
+                },
             ),
             url: snap.url,
             revision,
@@ -1361,7 +1374,7 @@ impl<E: Engine> Service<E> {
             screenshot,
             answer: None,
         };
-        Ok((note, element, pinned))
+        Ok((note, (element, dom), pinned))
     }
 
     /// The tab's snapshot and viewport screenshot, kept as the workspace's
@@ -1760,7 +1773,14 @@ async fn set_note_markers<C: Context>(
             (None, Vec::new())
         } else {
             let snapshot = ws.snapshot(&tab).await?;
-            (Some(snapshot.revision), notes::markers(&snapshot, &targets))
+            let (mut markers, by_dom) = notes::markers(&snapshot, &targets);
+            for (note, dom) in by_dom {
+                if let Some(r#ref) = find_anchor(ws, &tab, dom).await? {
+                    let note = note.to_owned();
+                    markers.push(clast_browser_engine::MarkerTarget { note, r#ref });
+                }
+            }
+            (Some(snapshot.revision), markers)
         };
         ws.set_markers(&tab, revision, &markers).await
     };
@@ -1786,6 +1806,19 @@ async fn set_note_markers<C: Context>(
     Ok(Reply::NoteMarkers(markers))
 }
 
+/// The element a picked note's DOM anchor names in the tab's current
+/// document; `None` also when the engine cannot look.
+async fn find_anchor<C: Context>(
+    ws: &C,
+    tab: &TabId,
+    dom: &str,
+) -> std::result::Result<Option<String>, EngineError> {
+    match ws.find_anchor(tab, dom).await {
+        Err(EngineError::Unsupported(_)) => Ok(None),
+        found => found,
+    }
+}
+
 /// The answer's capture: the note's element in the tab's current revision,
 /// or the viewport when the element is gone.
 async fn note_capture<C: Context>(
@@ -1796,7 +1829,11 @@ async fn note_capture<C: Context>(
     let tab = TabId(target.tab.clone());
     let snap = ws.snapshot(&tab).await.map_err(error)?;
     use clast_browser_engine::Area;
-    let shot = match target.anchor.answer_ref(&snap) {
+    let found = match target.anchor.dom_at(&snap) {
+        Some(dom) => find_anchor(ws, &tab, dom).await.map_err(error)?,
+        None => target.anchor.answer_ref(&snap),
+    };
+    let shot = match found {
         Some(r) => match ws.screenshot(&tab, &Area::Element(r)).await {
             Ok(shot) => Some(shot),
             Err(
@@ -1946,6 +1983,7 @@ fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> E
             r#ref,
             bounds: b,
             revision,
+            ..
         } => Event::Picked {
             tab,
             r#ref,
@@ -2177,7 +2215,7 @@ fn level(l: clast_browser_engine::Level) -> Level {
 /// `scheme://host[:port]` of a URL, or the URL itself when it has no host
 /// (`about:blank`, `data:`). It goes into the marker line, so anything but
 /// plain URL characters (a script's free-text `sourceURL`) is `unknown`.
-fn origin(url: &str) -> String {
+pub(crate) fn origin(url: &str) -> String {
     let origin = match url.split_once("://") {
         Some((scheme, rest)) => {
             let host = rest.split(['/', '?', '#']).next().unwrap_or("");

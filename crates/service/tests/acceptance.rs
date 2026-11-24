@@ -2528,6 +2528,120 @@ async fn a_chromium_pick_of_a_plain_heading_can_pin_a_note() {
     assert!(answer.element_missing);
 }
 
+/// #821, #822: a note on a plain `div` the snapshot never names finds the
+/// `div` again after a reload and after navigating away and back, by the
+/// DOM anchor the pick recorded, and is labelled from that DOM.
+#[tokio::test]
+async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
+    use clast_browser_sdk::NoteImage;
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let page = format!("{base}/picked-div.html");
+    let tab = ws.open_tab(Some(&page)).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    let link = ref_of(&snap.content.text, r#"link "Project settings""#);
+
+    ws.pick_start(&tab).await.unwrap();
+    ws.click(&tab, &link).await.unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = pick_result(&mut events, &tab.0).await
+    else {
+        panic!("the click did not pick the div");
+    };
+    assert_ne!(r#ref, link);
+    let note = ws
+        .create_note(&tab, &r#ref, revision, "Rename this", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        note.element.text,
+        r#"div "Project settings" under heading "Projects""#
+    );
+    ws.send_notes().await.unwrap();
+
+    // The capture is the 200x50 div, not the viewport.
+    let answer_is_the_div = async |ws: &mut Client, text: &str| {
+        let answer = ws
+            .answer_note(&note.note, text)
+            .await
+            .unwrap()
+            .answer
+            .unwrap();
+        assert!(answer.revision > revision, "{answer:?}");
+        assert!(!answer.element_missing, "{text}: {answer:?}");
+        let shot = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
+        let (w, h, _) = decode(&shot.png);
+        assert_eq!((w, h), (200, 50), "{text}");
+    };
+    ws.reload(&tab).await.unwrap();
+    answer_is_the_div(&mut ws, "after a reload").await;
+
+    ws.navigate(&tab, &format!("{base}/other.html"))
+        .await
+        .unwrap();
+    ws.back(&tab).await.unwrap();
+    answer_is_the_div(&mut ws, "after a round trip").await;
+
+    let snap = ws.snapshot(&tab).await.unwrap();
+    ws.click(&tab, &ref_of(&snap.content.text, r#"button "Remove it""#))
+        .await
+        .unwrap();
+    let answer = ws
+        .answer_note(&note.note, "removed")
+        .await
+        .unwrap()
+        .answer
+        .unwrap();
+    assert!(answer.element_missing, "{answer:?}");
+}
+
+/// #821: of two identical `div`s under one heading, the picked one is
+/// found again by its place after a reload; once it is removed, the other
+/// moves into that place but never inherits the note.
+#[tokio::test]
+async fn a_removed_pick_never_hands_its_note_to_a_lookalike() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/picked-twins.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    ws.pick_start(&tab).await.unwrap();
+    ws.click(&tab, &ref_of(&snap.content.text, r#"link "Edit""#))
+        .await
+        .unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = pick_result(&mut events, &tab.0).await
+    else {
+        panic!("the click did not pick the div");
+    };
+    let note = ws
+        .create_note(&tab, &r#ref, revision, "This one", false)
+        .await
+        .unwrap();
+    ws.send_notes().await.unwrap();
+
+    ws.reload(&tab).await.unwrap();
+    let answer = ws.answer_note(&note.note, "reloaded").await.unwrap();
+    assert!(!answer.answer.unwrap().element_missing);
+
+    let snap = ws.snapshot(&tab).await.unwrap();
+    ws.click(
+        &tab,
+        &ref_of(&snap.content.text, r#"button "Remove the first""#),
+    )
+    .await
+    .unwrap();
+    let answer = ws.answer_note(&note.note, "removed").await.unwrap();
+    assert!(
+        answer.answer.unwrap().element_missing,
+        "a lookalike inherited the note"
+    );
+}
+
 /// A pick ends with its document: the page navigating cancels it.
 #[tokio::test]
 async fn a_navigation_cancels_the_pick() {
