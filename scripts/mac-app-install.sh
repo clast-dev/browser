@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Copy a built `Clast Browser.app` into /Applications.
+#
+#   scripts/mac-app-install.sh [--yes] <app> [dir]
+#
+# Asks before installing, and before replacing an existing copy, unless --yes
+# is given. Refuses while the installed app is open. `dir` defaults to
+# /Applications.
+set -euo pipefail
+
+yes=0
+if [ "${1:-}" = --yes ]; then
+  yes=1
+  shift
+fi
+app=${1:?usage: mac-app-install.sh [--yes] <app> [dir]}
+dir=${2:-/Applications}
+dest="$dir/Clast Browser.app"
+[ -d "$app" ] || { echo "mac-app-install.sh: no app at $app" >&2; exit 1; }
+
+if [ "$yes" = 0 ]; then
+  if [ -e "$dest" ]; then
+    prompt="Replace $dest with this build? [y/N] "
+  else
+    prompt="Install to $dest? [y/N] "
+  fi
+  read -r -p "$prompt" answer || answer=
+  case "$answer" in
+    [yY] | [yY][eE][sS]) ;;
+    *)
+      echo "Not installed. Copy $app wherever you like."
+      exit 0
+      ;;
+  esac
+fi
+
+if pgrep -f "$dest/Contents/MacOS/clast-browser-shell" >/dev/null; then
+  echo "mac-app-install.sh: quit Clast Browser first, then run make browser-mac install=1" >&2
+  exit 1
+fi
+[ -w "$dir" ] || { echo "mac-app-install.sh: cannot write to $dir" >&2; exit 1; }
+
+# Copy beside the old app first, so a failed copy leaves it in place.
+staging="$dir/.Clast Browser.app.installing"
+rm -rf "$staging"
+ditto "$app" "$staging"
+rm -rf "$dest"
+mv "$staging" "$dest"
+echo "installed $dest"
+
+# Quitting the app leaves its service running, now on the replaced binary.
+if pgrep -f "$dest/Contents/MacOS/clast-browserd" >/dev/null; then
+  echo "The previous build's service is still running. To use this build's, stop it"
+  echo "(its tabs close) and open the app again: pkill -f '$dest/Contents/MacOS/clast-browserd'"
+fi

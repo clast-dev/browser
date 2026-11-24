@@ -1,14 +1,26 @@
 #!/usr/bin/env bash
 # Build `Clast Browser.app` from this checkout (#751).
 #
-#   scripts/mac-app.sh            writes target/release/Clast Browser.app
+#   scripts/mac-app.sh               writes target/release/Clast Browser.app,
+#                                    then asks whether to install it
+#   scripts/mac-app.sh --install     installs or replaces it without asking
+#   scripts/mac-app.sh --no-install  only builds
 #
+# `make browser-mac [install=1|0]` from the repository root runs this.
 # The bundle holds the shell as its executable and clast-browserd beside it in
 # Contents/MacOS, where the shell's auto-start finds the daemon. The
 # third-party notices go to Contents/Resources. The app is ad-hoc signed for
 # local use only; see the shell README for what distribution would need.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+install=ask
+case "${1:-}" in
+  '') ;;
+  --install) install=yes ;;
+  --no-install) install=no ;;
+  *) echo "usage: scripts/mac-app.sh [--install|--no-install]" >&2; exit 2 ;;
+esac
 
 # licenses.sh pins cargo-about for Apple silicon only.
 if [ "$(uname -s)-$(uname -m)" != Darwin-arm64 ]; then
@@ -82,4 +94,15 @@ plutil -lint "$app/Contents/Info.plist" >/dev/null
 codesign --force --sign - "$app/Contents/MacOS/clast-browserd"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
-echo "wrote $app"
+echo "wrote $PWD/$app"
+
+case "$install" in
+  yes) scripts/mac-app-install.sh --yes "$PWD/$app" ;;
+  ask)
+    if [ -t 0 ]; then
+      scripts/mac-app-install.sh "$PWD/$app"
+    else
+      echo "Not installed: no terminal to ask in. Pass --install to install it."
+    fi
+    ;;
+esac

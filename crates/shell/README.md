@@ -89,11 +89,19 @@ shell also releases the tabs you hold.
 
 ## Mac app
 
-From `browser/`, build `target/release/Clast Browser.app`:
+From the repository root, build `browser/target/release/Clast Browser.app`:
 
 ```sh
-scripts/mac-app.sh
+make browser-mac
 ```
+
+When the build finishes, it asks whether to install the app in
+`/Applications`, or to replace the copy already there. Say no to keep the
+built app where it is and copy it yourself. `make browser-mac install=1`
+installs without asking, and `install=0` only builds. Quit the app before
+replacing it. A service still running from the previous build keeps serving
+until you stop it; the script prints the command. From `browser/`,
+`scripts/mac-app.sh [--install|--no-install]` does the same.
 
 The script builds release binaries and renders the third-party notices with
 `scripts/licenses.sh notices`. It puts the shell and `clast-browserd` in
