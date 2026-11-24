@@ -229,6 +229,27 @@ impl PickerFixture<'_> {
             .drawn,
             ["n1"],
         );
+
+        self.eval("document.body.insertAdjacentHTML('beforeend', '<div id=\"marker-panel\" style=\"position: fixed; top: 0; left: 0; width: 200px; height: 60px; overflow: auto\"><div style=\"height: 200px\"></div><button>In panel</button></div>'); 'ok'");
+        let snapshot = self.snapshot();
+        let in_panel = || {
+            vec![MarkerTarget {
+                note: "n4".into(),
+                r#ref: button_ref(&snapshot.text, "In panel").into(),
+            }]
+        };
+        let placement = self.set_markers(snapshot.revision, in_panel());
+        assert!(
+            placement.drawn.is_empty(),
+            "an anchor scrolled out of its overflow panel has no badge"
+        );
+        assert_eq!(placement.hidden, ["n4"]);
+        self.eval("document.querySelector('#marker-panel').scrollTop = 200; 'ok'");
+        assert_eq!(
+            self.set_markers(snapshot.revision, in_panel()).drawn,
+            ["n4"],
+            "the anchor scrolled into its panel has a badge"
+        );
         self.navigate("other.html");
         assert!(
             self.marker_overlay().is_none(),

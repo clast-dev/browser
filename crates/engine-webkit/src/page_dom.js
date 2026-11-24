@@ -47,6 +47,93 @@
 		}
 	}
 
+	// The flat-tree parent: a slotted node's slot, a shadow root's host.
+	function parentOf(node) {
+		if (node.assignedSlot) return node.assignedSlot;
+		const parent = node.parentNode;
+		return parent instanceof ShadowRoot ? parent.host : node.parentElement;
+	}
+
+	// An ancestor's overflow clips a node only when that ancestor lies on the
+	// node's containing-block chain: static ancestors do not clip an
+	// absolutely positioned node, and no ancestor clips a fixed one unless it
+	// creates a containing block for it.
+	function containsFixed(style) {
+		return (
+			style.transform !== 'none' ||
+			style.perspective !== 'none' ||
+			style.filter !== 'none' ||
+			/paint|layout|strict|content/.test(style.contain)
+		);
+	}
+
+	// Top-layer elements render outside every ancestor's overflow.
+	const topLayer = [':modal', ':popover-open', ':fullscreen'].filter((selector) => {
+		try {
+			document.documentElement.matches(selector);
+			return true;
+		} catch {
+			return false;
+		}
+	});
+	const inTopLayer = (element) => topLayer.some((selector) => element.matches(selector));
+
+	// Overflow does not apply to ordinary inline boxes, whose client size is 0.
+	function clipsOverflow(element, style) {
+		if (style.display === 'inline') return null;
+		if (style.overflowX === 'visible' && style.overflowY === 'visible') return null;
+		// client* are untransformed CSS pixels; a scaled clipper's box is not.
+		// A rotated one is approximated by its bounding box.
+		const box = element.getBoundingClientRect();
+		const scaleX = element.offsetWidth ? box.width / element.offsetWidth : 1;
+		const scaleY = element.offsetHeight ? box.height / element.offsetHeight : 1;
+		const left = box.left + element.clientLeft * scaleX;
+		const top = box.top + element.clientTop * scaleY;
+		return [
+			style.overflowX === 'visible' ? -Infinity : left,
+			style.overflowY === 'visible' ? -Infinity : top,
+			style.overflowX === 'visible' ? Infinity : left + element.clientWidth * scaleX,
+			style.overflowY === 'visible' ? Infinity : top + element.clientHeight * scaleY
+		];
+	}
+
+	// The part of `node`'s border box inside `area` and every clipping
+	// ancestor, as [left, top, right, bottom] in client coordinates, or null
+	// when nothing of it shows. The root and body overflow apply to the
+	// viewport, which `area` already is.
+	function visibleArea(node, area) {
+		const box = node.getBoundingClientRect();
+		let [left, top, right, bottom] = [
+			Math.max(area[0], box.left),
+			Math.max(area[1], box.top),
+			Math.min(area[2], box.right),
+			Math.min(area[3], box.bottom)
+		];
+		let position = getComputedStyle(node).position;
+		for (
+			let element = inTopLayer(node) ? null : parentOf(node);
+			element && element !== document.body && element !== document.documentElement;
+			element = inTopLayer(element) ? null : parentOf(element)
+		) {
+			if (left >= right || top >= bottom) return null;
+			const style = getComputedStyle(element);
+			if (style.display === 'contents') continue;
+			const contains =
+				containsFixed(style) ||
+				(position !== 'fixed' && (position !== 'absolute' || style.position !== 'static'));
+			if (!contains) continue;
+			const clip = clipsOverflow(element, style);
+			if (clip) {
+				left = Math.max(left, clip[0]);
+				top = Math.max(top, clip[1]);
+				right = Math.min(right, clip[2]);
+				bottom = Math.min(bottom, clip[3]);
+			}
+			position = style.position;
+		}
+		return left < right && top < bottom ? [left, top, right, bottom] : null;
+	}
+
 	function register(node, candidate) {
 		const existing = state.ids.get(node);
 		if (existing) return existing;
@@ -85,17 +172,11 @@
 					sizes.unobserve(node);
 					continue;
 				}
-				const box = node.getBoundingClientRect();
-				const left = Math.max(0, box.left - offsetX);
-				const top = Math.max(0, box.top - offsetY);
-				if (
-					left >= Math.min(width, box.right - offsetX) ||
-					top >= Math.min(height, box.bottom - offsetY) ||
-					getComputedStyle(node).visibility !== 'visible'
-				) {
+				const area = visibleArea(node, [offsetX, offsetY, offsetX + width, offsetY + height]);
+				if (!area || getComputedStyle(node).visibility !== 'visible') {
 					hidden.push(note);
 				} else {
-					badges.push([note, left * scale, top * scale]);
+					badges.push([note, (area[0] - offsetX) * scale, (area[1] - offsetY) * scale]);
 				}
 			}
 			return JSON.stringify({ generation, hidden, badges });
