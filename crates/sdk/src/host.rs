@@ -239,7 +239,7 @@ mod tests {
             remaining_ms,
             received,
             deadline_mono_ms: None,
-            call: HostOp::Snapshot,
+            call: HostOp::Snapshot { root: None },
         }
     }
 

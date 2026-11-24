@@ -69,15 +69,28 @@ struct Projection {
     url: String,
     text: String,
     issued: u64,
+    /// The root element is gone.
+    #[serde(default)]
+    stale: bool,
 }
 
+/// The page, or with `root` only that element's subtree.
 pub(crate) fn snapshot(
     view: &WKWebView,
     delegate: Retained<NavigationDelegate>,
     url: String,
+    root: Option<String>,
     reply: Sender<Result<PageSnapshot>>,
 ) {
     let revision = delegate.revision();
+    let root = match root.map(|r| (ref_number(&r), r)) {
+        None => None,
+        Some((Some(number), r)) => Some((number, was_issued(view, number), r)),
+        Some((None, r)) => {
+            let _ = reply.send(Err(EngineError::UnknownRef(r)));
+            return;
+        }
+    };
     let first = match reserve_refs(REF_BATCH) {
         Ok(first) => first,
         Err(error) => {
@@ -85,13 +98,24 @@ pub(crate) fn snapshot(
             return;
         }
     };
+    let argument = match &root {
+        Some((number, ..)) => serde_json::json!([first, number]).to_string(),
+        None => first.to_string(),
+    };
 
     let weak_view = Weak::new(view);
-    evaluate(view, "snapshot", first.to_string(), move |result| {
+    evaluate(view, "snapshot", argument, move |result| {
         let result = result.and_then(|json| {
             let projection: Projection = parse(&json)?;
             if projection.url != url || delegate.revision() != revision {
                 return Err(engine("page changed during snapshot; retry"));
+            }
+            if projection.stale {
+                return Err(match root {
+                    Some((_, true, r)) => EngineError::StaleRef(r),
+                    Some((_, false, r)) => EngineError::UnknownRef(r),
+                    None => engine("invalid snapshot result"),
+                });
             }
             if projection.issued > REF_BATCH {
                 return Err(engine("invalid snapshot reference count"));

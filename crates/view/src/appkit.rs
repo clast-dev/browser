@@ -67,6 +67,7 @@ impl AppKitHost {
                     "navigate",
                     "history",
                     "snapshot",
+                    "snapshot_root",
                     "input",
                     "screenshot",
                     "pick",

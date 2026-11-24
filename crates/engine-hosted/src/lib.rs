@@ -31,6 +31,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Navigate,
     Capability::History,
     Capability::Snapshot,
+    Capability::SnapshotRoot,
     Capability::Input,
     Capability::Screenshot,
     Capability::Console,
@@ -51,6 +52,7 @@ pub fn declared_capability(name: &str) -> Option<Capability> {
         "navigate" => Capability::Navigate,
         "history" => Capability::History,
         "snapshot" => Capability::Snapshot,
+        "snapshot_root" => Capability::SnapshotRoot,
         "input" => Capability::Input,
         "screenshot" => Capability::Screenshot,
         "console" => Capability::Console,
@@ -595,7 +597,9 @@ impl HostedContext {
     fn enqueue(&self, st: &mut State, tab: &TabId, mut op: wire::HostOp) -> Result<Queued> {
         let mutates = op.mutates();
         let subject = match &op {
-            wire::HostOp::Click { r#ref } | wire::HostOp::Type { r#ref, .. } => r#ref.clone(),
+            wire::HostOp::Click { r#ref }
+            | wire::HostOp::Type { r#ref, .. }
+            | wire::HostOp::Snapshot { root: Some(r#ref) } => r#ref.clone(),
             wire::HostOp::Screenshot {
                 area: wire::Area::Element(r),
             } => r.clone(),
@@ -613,6 +617,12 @@ impl HostedContext {
         {
             return Err(EngineError::Unsupported(Capability::Anchor));
         }
+        // A host without roots would ignore one and send the whole page.
+        if matches!(op, wire::HostOp::Snapshot { root: Some(_) })
+            && !host.capabilities.contains(&Capability::SnapshotRoot)
+        {
+            return Err(EngineError::Unsupported(Capability::SnapshotRoot));
+        }
         let generation = host.generation;
         let calls = host.calls.clone();
         // A ref names an element of the host that issued it.
@@ -628,6 +638,7 @@ impl HostedContext {
             }
             wire::HostOp::Click { r#ref }
             | wire::HostOp::Type { r#ref, .. }
+            | wire::HostOp::Snapshot { root: Some(r#ref) }
             | wire::HostOp::Screenshot {
                 area: wire::Area::Element(r#ref),
             } => match unscope_ref(r#ref, epoch) {
@@ -638,8 +649,12 @@ impl HostedContext {
         }
         // The page the caller's refs belong to is the one the service last
         // saw; the host refuses to act on another.
-        let uses_refs = matches!(op, wire::HostOp::Click { .. } | wire::HostOp::Type { .. })
-            || matches!(&op, wire::HostOp::SetMarkers { markers } if !markers.is_empty());
+        let uses_refs = matches!(
+            op,
+            wire::HostOp::Click { .. }
+                | wire::HostOp::Type { .. }
+                | wire::HostOp::Snapshot { root: Some(_) }
+        ) || matches!(&op, wire::HostOp::SetMarkers { markers } if !markers.is_empty());
         let revision = (host_revision > 0 && uses_refs).then_some(host_revision);
         st.next_call += 1;
         let id = st.next_call;
@@ -759,6 +774,29 @@ impl HostedContext {
     /// period counts as gone: its connection is closed.
     fn drop_if_silent(&self, generation: u64) {
         tokio::spawn(silent_host(self.shared.clone(), generation));
+    }
+
+    async fn snapshot_of(&self, tab: &TabId, root: Option<String>) -> Result<PageSnapshot> {
+        // Checked again in `enqueue` against the host the call goes to.
+        if root.is_some()
+            && !self
+                .shared
+                .lock()
+                .host
+                .as_ref()
+                .is_some_and(|host| host.capabilities.contains(&Capability::SnapshotRoot))
+        {
+            return Err(EngineError::Unsupported(Capability::SnapshotRoot));
+        }
+        let answer = self.page_call(tab, wire::HostOp::Snapshot { root }).await?;
+        match answer.result {
+            wire::HostResult::Snapshot { url, content } => Ok(PageSnapshot {
+                url,
+                text: scope_snapshot(&content, answer.epoch),
+                revision: answer.revision,
+            }),
+            other => Err(unexpected(&other)),
+        }
     }
 
     /// For a call that needs the page: wakes a sleeping view, and reports a
@@ -1211,15 +1249,11 @@ impl Context for HostedContext {
     }
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
-        let answer = self.page_call(tab, wire::HostOp::Snapshot).await?;
-        match answer.result {
-            wire::HostResult::Snapshot { url, content } => Ok(PageSnapshot {
-                url,
-                text: scope_snapshot(&content, answer.epoch),
-                revision: answer.revision,
-            }),
-            other => Err(unexpected(&other)),
-        }
+        self.snapshot_of(tab, None).await
+    }
+
+    async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
+        self.snapshot_of(tab, Some(r.to_owned())).await
     }
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
@@ -1579,7 +1613,11 @@ mod tests {
         );
         for _ in 0..2 {
             let call = session.next_call().await.unwrap();
-            assert_eq!(call.call, wire::HostOp::Snapshot, "woken twice");
+            assert_eq!(
+                call.call,
+                wire::HostOp::Snapshot { root: None },
+                "woken twice"
+            );
             let content = wire::HostResult::Snapshot {
                 url: url.clone(),
                 content: String::new(),

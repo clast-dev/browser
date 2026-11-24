@@ -205,7 +205,10 @@ mod tests {
             r#ref: r(),
             text: "x".into()
         }));
-        assert!(!mutates(&Op::Snapshot { tab: tab() }));
+        assert!(!mutates(&Op::Snapshot {
+            tab: tab(),
+            scope: Default::default()
+        }));
     }
 
     #[test]

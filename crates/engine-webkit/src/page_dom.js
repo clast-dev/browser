@@ -507,6 +507,8 @@
 		);
 	}
 
+	// The first new ref number, or [that, root ref] for one element's subtree.
+	const [firstRef, rootRef] = Array.isArray(argument) ? argument : [argument, null];
 	let issued = 0;
 	let visited = 0;
 	let truncated = false;
@@ -562,7 +564,7 @@
 				node.checked === true || /^(true|mixed)$/.test(node.getAttribute('aria-checked') ?? '');
 			let suffix = (checked ? ' [checked]' : '') + (disabled ? ' [disabled]' : '');
 			if (interactive.has(role) && !disabled) {
-				const candidate = issued < maxNewRefs ? argument + issued : null;
+				const candidate = issued < maxNewRefs ? firstRef + issued : null;
 				const ref = register(node, candidate);
 				if (ref === candidate && ref !== null) issued++;
 				if (ref) suffix += ` [ref=e${ref}]`;
@@ -588,8 +590,33 @@
 	}
 
 	pruneRefs();
-	line(0, 'document', normalize(document.title));
-	if (document.body) walk(document.body, 1, '', 0, true);
+	if (rootRef === null) {
+		line(0, 'document', normalize(document.title));
+		if (document.body) walk(document.body, 1, '', 0, true);
+	} else {
+		const root = state.nodes.get(rootRef);
+		if (!root?.isConnected) {
+			return JSON.stringify({ url: location.href, text: '', issued: 0, stale: true });
+		}
+		// The full walk never enters an excluded subtree; neither does a root
+		// inside one, so a scope never shows what the whole snapshot hides.
+		if (!excludedByAncestor(root)) walk(root, 0, '', 0, true);
+	}
+
+	function excludedByAncestor(node) {
+		for (let up = parentOf(node); up && up !== document.documentElement; up = parentOf(up)) {
+			if (
+				skipTags.has(up.localName) ||
+				up.getAttribute('aria-hidden') === 'true' ||
+				up.hasAttribute('inert')
+			) {
+				return true;
+			}
+			const style = getComputedStyle(up);
+			if (style.display === 'none' || style.contentVisibility === 'hidden') return true;
+		}
+		return false;
+	}
 	if (truncated) lines.push('  - note "Snapshot truncated"\n');
 	return JSON.stringify({ url: location.href, text: lines.join(''), issued });
 });

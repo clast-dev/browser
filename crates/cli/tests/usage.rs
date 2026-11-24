@@ -19,7 +19,16 @@ fn run(args: &[&str]) -> (i32, String) {
 
 #[test]
 fn bad_commands_print_usage_without_touching_the_service() {
-    for args in [&[][..], &["navigate", "t1"], &["bogus"], &["tabs", "extra"]] {
+    for args in [
+        &[][..],
+        &["navigate", "t1"],
+        &["bogus"],
+        &["tabs", "extra"],
+        &["snapshot", "t1", "--depth"],
+        &["snapshot", "t1", "--depth", "x"],
+        &["snapshot", "t1", "--ref", "e1", "--selector", "form"],
+        &["snapshot", "t1", "--bogus"],
+    ] {
         let (code, stderr) = run(args);
         assert_eq!(code, 2, "{args:?}: {stderr}");
         assert!(
@@ -31,9 +40,27 @@ fn bad_commands_print_usage_without_touching_the_service() {
 
 #[test]
 fn a_valid_command_without_a_token_says_how_to_get_one() {
-    let (code, stderr) = run(&["tabs"]);
-    assert_eq!(code, 1, "{stderr}");
-    assert!(stderr.contains("clast-browser workspace"), "{stderr}");
+    for args in [
+        &["tabs"][..],
+        &[
+            "snapshot",
+            "t1",
+            "--selector",
+            "form",
+            "--depth",
+            "2",
+            "--interactive",
+            "--max",
+            "5",
+        ],
+    ] {
+        let (code, stderr) = run(args);
+        assert_eq!(code, 1, "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("clast-browser workspace"),
+            "{args:?}: {stderr}"
+        );
+    }
 }
 
 /// A non-UTF-8 screenshot path is accepted as a path (it fails on the

@@ -344,6 +344,41 @@ async fn fill_corrects_a_field_and_press_submits_it() {
 }
 
 #[tokio::test]
+async fn a_scoped_snapshot_names_what_it_left_out() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({ "url": format!("{base}/scoped.html") }))
+        .await;
+
+    let form = mcp
+        .ok("snapshot", json!({ "tab": "t1", "selector": "form" }))
+        .await;
+    assert!(form.contains(r#"- form "Order""#), "{form}");
+    assert!(!form.contains("Job 1"), "{form}");
+    assert!(!form.contains("omitted:"), "{form}");
+
+    let controls = mcp
+        .ok(
+            "snapshot",
+            json!({ "tab": "t1", "interactive": true, "max_items": 2 }),
+        )
+        .await;
+    assert!(controls.contains("\nomitted: "), "{controls}");
+    assert!(
+        !controls.contains("Generate"),
+        "the third control: {controls}"
+    );
+
+    let both = mcp
+        .err(
+            "snapshot",
+            json!({ "tab": "t1", "ref": "e1", "selector": "form" }),
+        )
+        .await;
+    assert!(both.starts_with("bad_request: "), "{both}");
+}
+
+#[tokio::test]
 async fn type_navigate_and_screenshot() {
     let (browser, base) = (browser().await, fixtures().await);
     let mut mcp = Mcp::start(browser.state.path()).await;

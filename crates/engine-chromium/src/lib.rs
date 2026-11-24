@@ -70,6 +70,12 @@ const VISIBLE_CHECK: &str = "function () {
     return shown ? 'visible' : 'hidden';
 }";
 
+/// Run on an element in an isolated world: whether it is still in its
+/// document.
+const CONNECTED_CHECK: &str = "function () {
+    return this.isConnected ? 'connected' : 'detached';
+}";
+
 /// Run on a focused element in an isolated world: selects all of its text
 /// so that the next insert replaces it. `ok`, or why it takes no text.
 const FILL_SELECT: &str = "function () {
@@ -203,6 +209,7 @@ impl Engine for Chromium {
             Capability::Navigate,
             Capability::History,
             Capability::Snapshot,
+            Capability::SnapshotRoot,
             Capability::Input,
             Capability::Press,
             Capability::Fill,
@@ -1491,6 +1498,74 @@ impl Shared {
         Ok(())
     }
 
+    /// The accessibility tree of the tab's page, or of the subtree of the
+    /// element behind `root`.
+    async fn snapshot_at(
+        self: &Arc<Self>,
+        tab: &TabId,
+        root: Option<&str>,
+    ) -> Result<PageSnapshot> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.busy.lock().await;
+        let revision = tab.revision.get();
+        let root = match root {
+            Some(r) => Some((r, self.element(&tab, r).await?)),
+            None => None,
+        };
+        let url = str_field(&self.main_frame(&tab).await?, "url")?;
+        let tree = self
+            .call(&tab, "Accessibility.getFullAXTree", json!({}))
+            .await?;
+        // A navigation between the two calls would pair refs with the wrong
+        // document; refuse rather than hand out refs that point nowhere.
+        if tab.revision.get() != revision {
+            return Err(EngineError::Engine(
+                "page navigated during snapshot; retry".into(),
+            ));
+        }
+        let nodes = tree
+            .get("nodes")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let rendered = {
+            let mut refs = tab.refs.lock().await;
+            refs.enter(revision);
+            snapshot::render_from(nodes, root.map(|(_, b)| b), |backend| refs.assign(backend))
+        };
+        let text = match (rendered, root) {
+            (Some(text), _) => text,
+            (None, None) => String::new(),
+            // No node in the tree: a removed element is stale, as in WebKit;
+            // a live one that is hidden (or in another frame) shows nothing.
+            (None, Some((r, node))) => {
+                let group = "clast-root";
+                let state = async {
+                    let object = self.isolated_element(&tab, r, node, group).await?;
+                    self.on_isolated(&tab, &object, CONNECTED_CHECK, json!([]))
+                        .await
+                }
+                .await;
+                let _ = self
+                    .call(
+                        &tab,
+                        "Runtime.releaseObjectGroup",
+                        json!({ "objectGroup": group }),
+                    )
+                    .await;
+                if state? != "connected" || tab.revision.get() != revision {
+                    return Err(EngineError::StaleRef(r.to_owned()));
+                }
+                String::new()
+            }
+        };
+        Ok(PageSnapshot {
+            url,
+            text,
+            revision,
+        })
+    }
+
     /// Backend node id for `r`, checked against the tab's current revision.
     async fn element(&self, tab: &Tab, r: &str) -> Result<i64> {
         let mut refs = tab.refs.lock().await;
@@ -1846,33 +1921,11 @@ impl Context for ChromiumContext {
     }
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
-        let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
-        let revision = tab.revision.get();
-        let url = str_field(&self.main_frame(&tab).await?, "url")?;
-        let tree = self
-            .call(&tab, "Accessibility.getFullAXTree", json!({}))
-            .await?;
-        // A navigation between the two calls would pair refs with the wrong
-        // document; refuse rather than hand out refs that point nowhere.
-        if tab.revision.get() != revision {
-            return Err(EngineError::Engine(
-                "page navigated during snapshot; retry".into(),
-            ));
-        }
-        let nodes = tree
-            .get("nodes")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let mut refs = tab.refs.lock().await;
-        refs.enter(revision);
-        let text = snapshot::render(nodes, |backend| refs.assign(backend));
-        Ok(PageSnapshot {
-            url,
-            text,
-            revision,
-        })
+        self.snapshot_at(tab, None).await
+    }
+
+    async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
+        self.snapshot_at(tab, Some(r)).await
     }
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {

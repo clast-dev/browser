@@ -32,6 +32,7 @@ impl Engine for FakeEngine {
             Capability::Navigate,
             Capability::History,
             Capability::Snapshot,
+            Capability::SnapshotRoot,
             Capability::Locate,
             Capability::Events,
             Capability::Pick,
@@ -271,6 +272,16 @@ impl Context for FakeContext {
         self.with_page(tab, |page| PageSnapshot {
             url: page.history[page.index].0.clone(),
             text: FAKE_SNAPSHOT.replace("e1", &page.button_ref()),
+            revision: page.revision,
+        })
+    }
+
+    /// The button is the only element with a subtree of its own.
+    async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
+        self.is_visible(tab, r).await?;
+        self.with_page(tab, |page| PageSnapshot {
+            url: page.history[page.index].0.clone(),
+            text: format!("- button \"Fake button\" [ref={r}]\n"),
             revision: page.revision,
         })
     }

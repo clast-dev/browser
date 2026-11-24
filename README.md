@@ -146,6 +146,23 @@ wraps it in boundary lines carrying a per-process nonce.
 
 Iframe contents are not in snapshots yet.
 
+A snapshot can be scoped (`Client::snapshot_scoped`, MCP `snapshot`'s
+options, `clast-browser snapshot TAB --ref|--selector|--depth|--interactive|--max`):
+
+- `root`: only one element and what it contains, its line at depth 0. A ref
+  may name any element the tab's refs cover, also one from a pick or a
+  workflow selector; a CSS selector names the first match (Chromium only for
+  now: hosted WebKit answers `unsupported`). Engines and hosts declare it as
+  the `snapshot_root` capability.
+- `depth`: only lines that many levels below the top one. A kept line whose
+  children were cut ends in `[+N]`; snapshot it as a root to see them.
+- `interactive`: only elements with a ref, indented under the nearest such
+  element that contains them.
+- `max_items`: at most that many lines, after the other limits.
+
+The reply's `omitted` counts the lines the scope left out of the root's
+subtree.
+
 The Rust SDK exposes `back`, `forward`, `reload` and `stop`. Use a second
 connection to stop an in-flight load. `tab_info` reports whether back and
 forward are available. Tab info, snapshots and screenshots carry a tab-local

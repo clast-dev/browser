@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
     Area, Client, ErrorCode, Event, Evidence, EvidenceKind, Level, LoadState, NetworkFilter,
-    Notice, Role, Step, Subscription, Tab, Usage,
+    Notice, Role, SnapshotScope, Step, Subscription, Tab, Target, Usage,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2521,6 +2521,127 @@ async fn a_leased_tab_that_closes_itself_frees_its_lease() {
             }
         }
     }
+}
+
+// #815: scoped snapshots
+
+#[tokio::test]
+async fn a_scoped_snapshot_returns_part_of_the_page_and_counts_the_rest() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/scoped.html")))
+        .await
+        .unwrap();
+    let full = ws.snapshot(&tab).await.unwrap();
+    assert_eq!(full.omitted, 0);
+    let total = full.content.text.lines().count() as u64;
+    assert!(
+        full.content.text.contains("\"Job 100\""),
+        "{}",
+        full.content.text
+    );
+
+    let form = ws
+        .snapshot_scoped(
+            &tab,
+            SnapshotScope {
+                root: Some(Target::Selector("form".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let text = &form.content.text;
+    assert!(text.starts_with("- form \"Order\"\n"), "{text}");
+    assert!(text.contains("textbox \"Prompt\""), "{text}");
+    assert!(text.contains("button \"Generate\""), "{text}");
+    assert!(!text.contains("Job"), "{text}");
+    assert_eq!(form.omitted, 0, "a root cuts nothing within its subtree");
+    assert_eq!(form.revision, full.revision);
+
+    let controls = ws
+        .snapshot_scoped(
+            &tab,
+            SnapshotScope {
+                interactive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let text = &controls.content.text;
+    assert!(
+        text.lines().all(|l| l.contains("[ref=")),
+        "only controls:\n{text}"
+    );
+    for control in [
+        "textbox \"Prompt\"",
+        "combobox \"Size\"",
+        "button \"Generate\"",
+    ] {
+        assert!(text.contains(control), "{control} in\n{text}");
+    }
+    assert_eq!(
+        controls.omitted,
+        total - text.lines().count() as u64,
+        "the omitted count is what the full snapshot had beyond these"
+    );
+
+    // A ref from the scoped snapshot acts like any other.
+    ws.click(&tab, &ref_of(text, "button \"Generate\""))
+        .await
+        .unwrap();
+
+    let shallow = ws
+        .snapshot_scoped(
+            &tab,
+            SnapshotScope {
+                depth: Some(1),
+                max_items: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(shallow.content.text.lines().count(), 3);
+    assert!(
+        shallow.content.text.contains("list [+"),
+        "{}",
+        shallow.content.text
+    );
+    assert_eq!(shallow.omitted, total - 3);
+}
+
+#[tokio::test]
+async fn a_removed_root_is_stale_and_a_hidden_one_is_empty() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/scoped.html")))
+        .await
+        .unwrap();
+    let text = ws.snapshot(&tab).await.unwrap().content.text;
+    let (prompt, size) = (
+        ref_of(&text, "textbox \"Prompt\""),
+        ref_of(&text, "combobox \"Size\""),
+    );
+    let root = |r: &str| SnapshotScope {
+        root: Some(Target::Ref(r.into())),
+        ..Default::default()
+    };
+
+    ws.click(&tab, &ref_of(&text, "button \"Hide size\""))
+        .await
+        .unwrap();
+    let hidden = ws.snapshot_scoped(&tab, root(&size)).await.unwrap();
+    assert_eq!(hidden.content.text, "", "hidden like in the full snapshot");
+
+    ws.click(&tab, &ref_of(&text, "button \"Remove prompt\""))
+        .await
+        .unwrap();
+    let err = ws.snapshot_scoped(&tab, root(&prompt)).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
 }
 
 // #666: element picker

@@ -16,8 +16,8 @@ use std::sync::Arc;
 use base64::Engine as _;
 use clast_browser_sdk::{
     Area, Client, ConsoleLog, Endpoint, Error, Evidence, EvidenceKind, Level, NetworkFilter,
-    NetworkLog, Note, NoteImage, Notice, ResponseBody, Step, Tab, TraceSummary, WorkflowReport,
-    describe_notice,
+    NetworkLog, Note, NoteImage, Notice, ResponseBody, SnapshotScope, Step, Tab, Target,
+    TraceSummary, WorkflowReport, describe_notice,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -286,8 +286,15 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
     Some(match tool {
         "open" => &[("url", Kind::Str, false)],
         "navigate" => &[TAB, ("url", Kind::Str, true)],
-        "snapshot"
-        | "close"
+        "snapshot" => &[
+            TAB,
+            ("ref", Kind::Str, false),
+            ("selector", Kind::Str, false),
+            ("depth", Kind::Count, false),
+            ("interactive", Kind::Bool, false),
+            ("max_items", Kind::Count, false),
+        ],
+        "close"
         | "chromium_trace_start"
         | "chromium_trace_stop"
         | "chromium_record_start"
@@ -354,6 +361,9 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
     }
     if args.get("ref").is_some() && args.get("full_page") == Some(&Value::Bool(true)) {
         return Err("ref and full_page exclude each other".into());
+    }
+    if args.get("ref").is_some() && args.get("selector").is_some() {
+        return Err("ref and selector exclude each other".into());
     }
     match spec
         .iter()
@@ -461,11 +471,33 @@ impl Session {
                 ))]
             }
             "snapshot" => {
-                let snap = c.snapshot(&tab).await;
+                let root = match (args.get("ref"), args.get("selector")) {
+                    (Some(_), _) => Some(Target::Ref(arg("ref").to_owned())),
+                    (_, Some(_)) => Some(Target::Selector(arg("selector").to_owned())),
+                    _ => None,
+                };
+                let count = |key| {
+                    let n = args.get(key).and_then(Value::as_u64)?;
+                    Some(u32::try_from(n).unwrap_or(u32::MAX))
+                };
+                let scope = SnapshotScope {
+                    root,
+                    depth: count("depth"),
+                    interactive: args.get("interactive") == Some(&Value::Bool(true)),
+                    max_items: count("max_items"),
+                };
+                let snap = c.snapshot_scoped(&tab, scope).await;
                 *notice = c.take_notice();
                 let snap = snap?;
+                let omitted = match snap.omitted {
+                    0 => String::new(),
+                    n => format!(
+                        "omitted: {n} lines; to see them, raise depth or max_items, drop \
+                         interactive, or pass the ref of a line marked [+N] (children cut by depth)\n"
+                    ),
+                };
                 vec![text_item(format!(
-                    "url: {}\n{}",
+                    "url: {}\n{omitted}{}",
                     snap.url,
                     snap.content.marked()
                 ))]
@@ -983,7 +1015,14 @@ fn tools() -> Value {
         {
             "name": "snapshot",
             "description": format!("The tab's accessibility tree; elements you can act on carry [ref=eN] (a hosted workspace may add a suffix, [ref=eN~n]: use the ref as written). {UNTRUSTED_NOTE}"),
-            "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
+            "inputSchema": schema(json!({
+                "tab": tab,
+                "ref": { "type": "string", "description": "Only this element and what it contains: a ref from a snapshot or pick of this tab." },
+                "selector": { "type": "string", "description": "Only the first element matching this CSS selector and what it contains. Not with ref." },
+                "depth": { "type": "integer", "minimum": 0, "description": "Only lines this many levels below the top one." },
+                "interactive": { "type": "boolean", "description": "Only elements you can act on (the ones with a ref)." },
+                "max_items": { "type": "integer", "minimum": 0, "description": "At most this many lines." },
+            }), &["tab"]),
         },
         {
             "name": "click",

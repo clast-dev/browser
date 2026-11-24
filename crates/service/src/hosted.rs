@@ -49,6 +49,7 @@ impl<C: Context> Context for Ctx<C> {
         reload(tab: &TabId) -> ();
         stop(tab: &TabId) -> ();
         snapshot(tab: &TabId) -> PageSnapshot;
+        snapshot_root(tab: &TabId, r: &str) -> PageSnapshot;
         click(tab: &TabId, r: &str) -> ();
         type_text(tab: &TabId, r: &str, text: &str) -> ();
         press(tab: &TabId, r: Option<&str>, key: &Chord) -> ();

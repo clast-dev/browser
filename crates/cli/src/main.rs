@@ -4,7 +4,7 @@
 //! eval "$(clast-browser workspace)"      # export CLAST_BROWSER_TOKEN=...
 //! clast-browser open [URL]               # prints the tab id
 //! clast-browser navigate TAB URL
-//! clast-browser snapshot TAB
+//! clast-browser snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N]
 //! clast-browser click TAB REF
 //! clast-browser type TAB REF TEXT
 //! clast-browser press TAB [REF] KEY      # Enter, Mod+A, Shift+Tab
@@ -22,9 +22,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clast_browser_sdk::{Client, Endpoint, Error, Tab, describe_notice};
+use clast_browser_sdk::{Client, Endpoint, Error, SnapshotScope, Tab, Target, describe_notice};
 
-const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | screenshot TAB FILE | tabs | close TAB";
+const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | screenshot TAB FILE | tabs | close TAB";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -80,7 +80,6 @@ fn valid(args: &[&str]) -> bool {
             | ["open"]
             | ["open", _]
             | ["navigate", _, _]
-            | ["snapshot", _]
             | ["click", _, _]
             | ["type", _, _, _]
             | ["press", _, _]
@@ -89,7 +88,26 @@ fn valid(args: &[&str]) -> bool {
             | ["screenshot", _, _]
             | ["tabs"]
             | ["close", _]
-    )
+    ) || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
+}
+
+/// `snapshot`'s options: `--ref REF` or `--selector CSS`, `--depth N`,
+/// `--interactive`, `--max N`.
+fn scope(options: &[&str]) -> Option<SnapshotScope> {
+    let mut scope = SnapshotScope::default();
+    let mut rest = options.iter();
+    while let Some(option) = rest.next() {
+        match *option {
+            "--interactive" => scope.interactive = true,
+            "--ref" | "--selector" if scope.root.is_some() => return None,
+            "--ref" => scope.root = Some(Target::Ref((*rest.next()?).to_owned())),
+            "--selector" => scope.root = Some(Target::Selector((*rest.next()?).to_owned())),
+            "--depth" => scope.depth = Some(rest.next()?.parse().ok()?),
+            "--max" => scope.max_items = Some(rest.next()?.parse().ok()?),
+            _ => return None,
+        }
+    }
+    Some(scope)
 }
 
 async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
@@ -119,9 +137,14 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
         match args {
             ["open"] | ["open", _] => println!("{}", c.open_tab(args.get(1).copied()).await?.0),
             ["navigate", t, url] => c.navigate(&tab(t), url).await?,
-            ["snapshot", t] => {
-                let snap = c.snapshot(&tab(t)).await?;
-                println!("url: {}\n{}", snap.url, snap.content.marked());
+            ["snapshot", t, options @ ..] => {
+                let scope = scope(options).expect("checked by valid()");
+                let snap = c.snapshot_scoped(&tab(t), scope).await?;
+                println!("url: {}", snap.url);
+                if snap.omitted > 0 {
+                    println!("omitted: {} lines", snap.omitted);
+                }
+                println!("{}", snap.content.marked());
             }
             ["click", t, r] => c.click(&tab(t), r).await?,
             ["type", t, r, text] => c.type_text(&tab(t), r, text).await?,

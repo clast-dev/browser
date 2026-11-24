@@ -14,7 +14,8 @@ use clast_browser_sdk::host::{
     Host, HostCall, HostEvent, HostOp, HostResult, HostSender, ViewState,
 };
 use clast_browser_sdk::{
-    Client, Endpoint, ErrorBody, ErrorCode, Event, LoadState, Notice, Subscription, Tab,
+    Client, Endpoint, ErrorBody, ErrorCode, Event, LoadState, Notice, SnapshotScope, Subscription,
+    Tab, Target,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -128,6 +129,7 @@ impl FakeHost {
             "navigate",
             "history",
             "snapshot",
+            "snapshot_root",
             "input",
             "pick",
             "screenshot",
@@ -314,18 +316,19 @@ async fn run(
         HostOp::Forward => done(ctx.forward(&tab).await),
         HostOp::Reload => done(ctx.reload(&tab).await),
         HostOp::Stop => done(ctx.stop(&tab).await),
-        HostOp::Snapshot => ctx
-            .snapshot(&tab)
-            .await
-            .map(|s| HostResult::Snapshot {
-                content: if hidden || s.url.ends_with("/missing") {
-                    "- document".into()
-                } else {
-                    s.text
-                },
-                url: s.url,
-            })
-            .map_err(failed),
+        HostOp::Snapshot { root } => match root {
+            Some(r) => ctx.snapshot_root(&tab, r).await,
+            None => ctx.snapshot(&tab).await,
+        }
+        .map(|s| HostResult::Snapshot {
+            content: if hidden || s.url.ends_with("/missing") {
+                "- document".into()
+            } else {
+                s.text
+            },
+            url: s.url,
+        })
+        .map_err(failed),
         // The fake has no input: a click lands when its ref is current.
         HostOp::Click { r#ref } => done(ctx.is_visible(&tab, r#ref).await.map(|_| ())),
         // A capture bigger than a client's request limit.
@@ -685,8 +688,8 @@ async fn note_markers_resolve_again_after_a_stale_host_revision() {
     assert!(reply.missing.is_empty());
     let calls = host.log.lock().unwrap().clone();
     let tail = &calls[calls.len() - 4..];
-    assert_eq!(tail[0].call, HostOp::Snapshot);
-    assert_eq!(tail[2].call, HostOp::Snapshot);
+    assert_eq!(tail[0].call, HostOp::Snapshot { root: None });
+    assert_eq!(tail[2].call, HostOp::Snapshot { root: None });
     let target = |call: &HostCall| match &call.call {
         HostOp::SetMarkers { markers } => markers[0].r#ref.clone(),
         other => panic!("expected marker replacement, got {other:?}"),
@@ -703,6 +706,96 @@ async fn note_markers_resolve_again_after_a_stale_host_revision() {
     assert_eq!(error.code(), Some(ErrorCode::StaleRevision));
     assert_eq!(host.log.lock().unwrap().len(), calls.len() + 4);
     host.quit().await;
+}
+
+// #815: a scoped snapshot asks the host for the root's subtree by the
+// host's own ref, and applies the other limits itself.
+#[tokio::test]
+async fn a_hosted_snapshot_scopes_to_a_root_after_a_host_change() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let first = env.host(&token).await;
+    let mut client = env.client(&token).await;
+    let tab = client.open_tab(None).await.unwrap();
+    client.snapshot(&tab).await.unwrap();
+    first.quit().await;
+    eventually!("host loss", client.snapshot(&tab).await.is_err());
+    let host = env.host(&token).await;
+    let full = client.snapshot(&tab).await.unwrap();
+    let button = ref_of(&full.content.text);
+    assert!(button.contains('~'), "a later host's ref: {button}");
+
+    let root = |r: &str| SnapshotScope {
+        root: Some(Target::Ref(r.into())),
+        ..Default::default()
+    };
+    let scoped = client.snapshot_scoped(&tab, root(&button)).await.unwrap();
+    assert_eq!(
+        scoped.content.text,
+        format!("- button \"Fake button\" [ref={button}]\n")
+    );
+    assert_eq!(scoped.revision, full.revision);
+    let (own, _) = button.split_once('~').unwrap();
+    assert_eq!(
+        host.log.lock().unwrap().last().unwrap().call,
+        HostOp::Snapshot {
+            root: Some(own.into())
+        },
+        "the host gets its own ref"
+    );
+
+    let controls = client
+        .snapshot_scoped(
+            &tab,
+            SnapshotScope {
+                interactive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        controls.content.text,
+        format!("- button \"Fake button\" [ref={button}]\n")
+    );
+    assert_eq!(controls.omitted, 1);
+
+    let err = client.snapshot_scoped(&tab, root(own)).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "the old host's ref");
+    let err = client
+        .snapshot_scoped(
+            &tab,
+            SnapshotScope {
+                root: Some(Target::Selector("button".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(ErrorCode::Unsupported),
+        "no hosted selectors"
+    );
+}
+
+#[tokio::test]
+async fn a_hosted_root_is_unsupported_without_the_host_capability() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let (_calls, _host) = Host::connect(&env.socket, &token, "old host", &["open", "snapshot"])
+        .await
+        .unwrap();
+    let mut client = env.client(&token).await;
+    let scope = SnapshotScope {
+        root: Some(Target::Ref("e1".into())),
+        ..Default::default()
+    };
+    let error = client
+        .snapshot_scoped(&Tab("t1".into()), scope)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Unsupported));
 }
 
 #[tokio::test]
@@ -1046,7 +1139,7 @@ async fn a_reattached_host_reopens_tabs_by_url_and_replays_nothing() {
             HostOp::OpenTab {
                 url: Some("http://fixture.test/b".into())
             },
-            HostOp::Snapshot
+            HostOp::Snapshot { root: None }
         ],
         "the new host got one open per tab and no replayed navigation"
     );
@@ -1086,7 +1179,10 @@ async fn a_sleeping_view_is_woken_before_the_next_call() {
 
     let after = agent.snapshot(&tab).await.unwrap();
     let calls = host.calls();
-    assert_eq!(&calls[calls.len() - 2..], [HostOp::Wake, HostOp::Snapshot]);
+    assert_eq!(
+        &calls[calls.len() - 2..],
+        [HostOp::Wake, HostOp::Snapshot { root: None }]
+    );
     assert!(after.revision > before.revision);
     assert_eq!(
         agent.take_notice(),

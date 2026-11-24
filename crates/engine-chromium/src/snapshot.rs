@@ -48,14 +48,21 @@ struct Node<'a> {
 
 /// Renders `nodes` (the `nodes` array of `getFullAXTree`), calling `assign`
 /// with the backend DOM node id of every actionable element to get its ref.
-pub fn render(nodes: &[Value], mut assign: impl FnMut(i64) -> String) -> String {
+/// With `root`, from the node of that DOM element down instead of the
+/// document. `None` when no node of the tree belongs to the element, or the
+/// tree is empty.
+pub fn render_from(
+    nodes: &[Value],
+    root: Option<i64>,
+    mut assign: impl FnMut(i64) -> String,
+) -> Option<String> {
     let mut by_id: HashMap<&str, Node> = HashMap::new();
-    let mut root = None;
+    let mut first = None;
     for n in nodes {
         let Some(id) = n.get("nodeId").and_then(Value::as_str) else {
             continue;
         };
-        root.get_or_insert(id);
+        first.get_or_insert(id);
         by_id.insert(
             id,
             Node {
@@ -87,11 +94,17 @@ pub fn render(nodes: &[Value], mut assign: impl FnMut(i64) -> String) -> String 
             },
         );
     }
+    let start = match root {
+        None => first?,
+        // The first in tree order, should two nodes share the element.
+        Some(backend) => nodes.iter().find_map(|n| {
+            let id = n.get("nodeId")?.as_str()?;
+            (by_id.get(id)?.backend == Some(backend)).then_some(id)
+        })?,
+    };
     let mut out = String::new();
-    if let Some(root) = root {
-        walk(&by_id, root, 0, "", &mut assign, &mut out);
-    }
-    out
+    walk(&by_id, start, 0, "", &mut assign, &mut out);
+    Some(out)
 }
 
 fn walk(
@@ -178,6 +191,25 @@ fn str_at<'a>(v: &'a Value, path: &[&str]) -> &'a str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn render(nodes: &[Value], assign: impl FnMut(i64) -> String) -> String {
+        render_from(nodes, None, assign).unwrap()
+    }
+
+    #[test]
+    fn a_root_renders_its_subtree_at_depth_zero() {
+        let nodes = vec![
+            json!({"nodeId":"1","role":{"value":"RootWebArea"},"name":{"value":"Page"},"childIds":["2","4"]}),
+            json!({"nodeId":"2","role":{"value":"form"},"name":{"value":"Order"},"childIds":["3"],"backendDOMNodeId":20}),
+            json!({"nodeId":"3","role":{"value":"button"},"name":{"value":"Send"},"backendDOMNodeId":30}),
+            json!({"nodeId":"4","role":{"value":"link"},"name":{"value":"Away"},"backendDOMNodeId":40}),
+        ];
+        assert_eq!(
+            render_from(&nodes, Some(20), |b| format!("e{b}")).unwrap(),
+            "- form \"Order\"\n  - button \"Send\" [ref=e30]\n"
+        );
+        assert_eq!(render_from(&nodes, Some(99), |b| format!("e{b}")), None);
+    }
 
     #[test]
     fn renders_roles_names_and_refs_for_actionable_elements() {

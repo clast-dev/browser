@@ -627,8 +627,11 @@ impl HostedViews {
             HostOp::Back => ctx.back(page).await.map(|()| HostResult::Done)?,
             HostOp::Forward => ctx.forward(page).await.map(|()| HostResult::Done)?,
             HostOp::Reload => ctx.reload(page).await.map(|()| HostResult::Done)?,
-            HostOp::Snapshot => {
-                let snapshot = ctx.snapshot(page).await?;
+            HostOp::Snapshot { root } => {
+                let snapshot = match root {
+                    Some(r) => ctx.snapshot_root(page, r).await?,
+                    None => ctx.snapshot(page).await?,
+                };
                 captured = Some(snapshot.revision);
                 HostResult::Snapshot {
                     url: snapshot.url,

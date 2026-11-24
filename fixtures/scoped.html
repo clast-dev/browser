@@ -1,0 +1,23 @@
+<!doctype html>
+<title>Scoped</title>
+<h1>Queue</h1>
+<ul id="queue"></ul>
+<form id="order" aria-label="Order">
+	<input aria-label="Prompt" />
+	<select aria-label="Size">
+		<option>Small</option>
+		<option>Large</option>
+	</select>
+	<button type="button">Generate</button>
+</form>
+<button type="button" onclick="order.querySelector('input').remove()">Remove prompt</button>
+<button type="button" onclick="order.querySelector('select').style.display = 'none'">
+	Hide size
+</button>
+<script>
+	for (let i = 1; i <= 100; i++) {
+		const item = document.createElement('li');
+		item.textContent = 'Job ' + i;
+		queue.append(item);
+	}
+</script>

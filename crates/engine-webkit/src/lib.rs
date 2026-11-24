@@ -58,6 +58,7 @@ impl Engine for WebKitEngine {
             Capability::Navigate,
             Capability::History,
             Capability::Snapshot,
+            Capability::SnapshotRoot,
             Capability::Input,
             Capability::Screenshot,
             Capability::Pick,
@@ -174,7 +175,16 @@ impl Context for WebKitContext {
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
         lifecycle::with_tab(self.id, tab, "snapshot", |view, delegate, reply| {
             let url = delegate.metadata(view).info.url;
-            page::snapshot(view, delegate.clone(), url, reply);
+            page::snapshot(view, delegate.clone(), url, None, reply);
+        })
+        .await
+    }
+
+    async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
+        let r = r.to_owned();
+        lifecycle::with_tab(self.id, tab, "snapshot", move |view, delegate, reply| {
+            let url = delegate.metadata(view).info.url;
+            page::snapshot(view, delegate.clone(), url, Some(r), reply);
         })
         .await
     }

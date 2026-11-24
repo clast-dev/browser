@@ -24,7 +24,7 @@ use clast_browser_protocol::{
     ServerMessage, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine, monotonic_now_ms,
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
-use clast_browser_protocol::{Event, EvidenceHandle, EvidenceKind, WorkflowReport};
+use clast_browser_protocol::{Event, EvidenceHandle, EvidenceKind, Target, WorkflowReport};
 use clast_browser_protocol::{Note, NoteAnswer, NoteMarkers, NoteStatus, NoteStatus as S};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -34,6 +34,7 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 mod hosted;
 mod lease;
 mod notes;
+mod scope;
 mod workflow;
 
 use clast_browser_engine_hosted::{HostedContext, HostedEngine, Timing};
@@ -1020,12 +1021,33 @@ impl<E: Engine> Service<E> {
                 ws.stop(&TabId(tab)).await.map_err(error)?;
                 Ok(Reply::Done)
             }
-            Op::Snapshot { tab } => {
-                let snap = ws.snapshot(&TabId(tab)).await.map_err(error)?;
+            Op::Snapshot { tab, scope } => {
+                let tab = TabId(tab);
+                let root = match &scope.root {
+                    None => None,
+                    Some(Target::Ref(r)) => Some(r.clone()),
+                    Some(Target::Selector(s)) => {
+                        if !self.caps(entry).contains(&Capability::Locate) {
+                            return Err(error(EngineError::Unsupported(Capability::Locate)));
+                        }
+                        let found = ws.locate(&tab, s).await.map_err(error)?;
+                        Some(found.ok_or_else(|| ErrorBody {
+                            code: ErrorCode::NoMatch,
+                            message: format!("no element matches the selector {s}"),
+                        })?)
+                    }
+                };
+                let snap = match &root {
+                    Some(r) => ws.snapshot_root(&tab, r).await,
+                    None => ws.snapshot(&tab).await,
+                }
+                .map_err(error)?;
+                let (text, omitted) = scope::apply(&snap.text, &scope);
                 Ok(Reply::Snapshot(Snapshot {
-                    content: self.untrusted(&snap.url, snap.text),
+                    content: self.untrusted(&snap.url, text),
                     url: snap.url,
                     revision: snap.revision,
+                    omitted,
                 }))
             }
             Op::Click { tab, r#ref } => {
@@ -1414,6 +1436,7 @@ impl<E: Engine> Service<E> {
                 content: self.untrusted(&snap.url, snap.text),
                 url: snap.url,
                 revision: snap.revision,
+                omitted: 0,
             });
             captured.push((EvidenceKind::Snapshot, reply));
         }
@@ -2045,7 +2068,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Stop { tab }
         | Op::PickStart { tab }
         | Op::PickCancel { tab }
-        | Op::Snapshot { tab }
+        | Op::Snapshot { tab, .. }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
@@ -2087,7 +2110,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         Op::Navigate { tab, .. }
         | Op::Reload { tab }
         | Op::PickStart { tab }
-        | Op::Snapshot { tab }
+        | Op::Snapshot { tab, .. }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
@@ -2155,6 +2178,7 @@ fn capability(op: &Op) -> Option<Capability> {
             Capability::History
         }
         Op::PickStart { .. } | Op::PickCancel { .. } => Capability::Pick,
+        Op::Snapshot { scope, .. } if scope.root.is_some() => Capability::SnapshotRoot,
         Op::Snapshot { .. } => Capability::Snapshot,
         Op::Click { .. } | Op::Type { .. } => Capability::Input,
         Op::Press { .. } => Capability::Press,

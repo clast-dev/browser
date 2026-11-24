@@ -1,0 +1,196 @@
+//! Cuts a snapshot's lines down to a [`SnapshotScope`]'s `depth`,
+//! `interactive` and `max_items`, the same way for every engine. The text
+//! is the engines' common format: one `- role "name" [attrs]: "value"` line
+//! per element, indented two spaces per level, names and values JSON-quoted.
+
+use clast_browser_protocol::SnapshotScope;
+
+/// The scoped text and how many lines it left out.
+pub(crate) fn apply(text: &str, scope: &SnapshotScope) -> (String, u64) {
+    let lines: Vec<Line> = text.lines().map(Line::parse).collect();
+    let total = lines.len();
+    let mut kept = match scope.depth {
+        Some(depth) => cut_depth(lines, depth as usize),
+        None => lines,
+    };
+    if scope.interactive {
+        kept = controls_only(kept);
+    }
+    if let Some(max) = scope.max_items {
+        kept.truncate(max as usize);
+    }
+    let mut out = String::new();
+    for line in &kept {
+        for _ in 0..line.level {
+            out.push_str("  ");
+        }
+        out.push_str(line.body);
+        if line.cut > 0 {
+            out.push_str(&format!(" [+{}]", line.cut));
+        }
+        out.push('\n');
+    }
+    (out, (total - kept.len()) as u64)
+}
+
+struct Line<'a> {
+    level: usize,
+    /// The line without its indentation.
+    body: &'a str,
+    /// Descendant lines a depth limit removed.
+    cut: usize,
+}
+
+impl<'a> Line<'a> {
+    fn parse(raw: &'a str) -> Self {
+        let body = raw.trim_start_matches(' ');
+        Line {
+            level: (raw.len() - body.len()) / 2,
+            body,
+            cut: 0,
+        }
+    }
+
+    /// Whether the element carries a ref. Only the attributes count: a
+    /// name or value is quoted page text and may contain anything.
+    fn has_ref(&self) -> bool {
+        let rest = self.body.strip_prefix("- ").unwrap_or(self.body);
+        let rest = rest.split_once(' ').map_or("", |(_, r)| r);
+        let attrs = match rest.strip_prefix('"') {
+            Some(quoted) => after_quote(quoted),
+            None => rest,
+        };
+        let attrs = attrs.split(": \"").next().unwrap_or("");
+        attrs.contains("[ref=")
+    }
+}
+
+/// What follows the closing quote of a JSON string whose opening quote was
+/// already consumed.
+fn after_quote(s: &str) -> &str {
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => return &s[i + 1..],
+            _ => {}
+        }
+    }
+    ""
+}
+
+fn cut_depth(lines: Vec<Line<'_>>, depth: usize) -> Vec<Line<'_>> {
+    let mut kept: Vec<Line> = Vec::with_capacity(lines.len());
+    for line in lines {
+        if line.level <= depth {
+            kept.push(line);
+        } else if let Some(parent) = kept.last_mut() {
+            // Levels grow one at a time, so the last kept line is the
+            // ancestor at `depth`.
+            parent.cut += 1;
+        }
+    }
+    kept
+}
+
+fn controls_only(lines: Vec<Line<'_>>) -> Vec<Line<'_>> {
+    // Original levels of the kept controls that contain the current line.
+    let mut open: Vec<usize> = Vec::new();
+    let mut kept = Vec::new();
+    for mut line in lines {
+        while open.last().is_some_and(|&l| l >= line.level) {
+            open.pop();
+        }
+        if line.has_ref() {
+            let level = line.level;
+            // A depth cut under a kept control still shows on it.
+            line.level = open.len();
+            open.push(level);
+            kept.push(line);
+        }
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clast_browser_protocol::SnapshotScope;
+
+    const PAGE: &str = "- document \"Shop\"
+  - heading \"Items\" [level=1]
+  - list
+    - listitem
+      - text \"[ref=e99]\"
+    - listitem
+      - link \"Two\" [ref=e2]
+  - form \"Order\"
+    - textbox \"Name\" [ref=e3]: \"[ref=e98]\"
+    - listbox \"Size\" [ref=e4]
+      - option \"S\" [ref=e5]
+    - button \"Send\" [ref=e6]
+";
+
+    fn scoped(scope: SnapshotScope) -> (String, u64) {
+        apply(PAGE, &scope)
+    }
+
+    #[test]
+    fn the_default_scope_keeps_everything() {
+        assert_eq!(scoped(SnapshotScope::default()), (PAGE.to_owned(), 0));
+    }
+
+    #[test]
+    fn depth_cuts_deeper_lines_and_counts_them_on_their_parent() {
+        let (text, omitted) = scoped(SnapshotScope {
+            depth: Some(1),
+            ..Default::default()
+        });
+        assert_eq!(
+            text,
+            "- document \"Shop\"\n  - heading \"Items\" [level=1]\n  - list [+4]\n  - form \"Order\" [+4]\n"
+        );
+        assert_eq!(omitted, 8);
+    }
+
+    #[test]
+    fn interactive_keeps_refs_only_and_ignores_refs_in_page_text() {
+        let (text, omitted) = scoped(SnapshotScope {
+            interactive: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            text,
+            "- link \"Two\" [ref=e2]\n- textbox \"Name\" [ref=e3]: \"[ref=e98]\"\n- listbox \"Size\" [ref=e4]\n  - option \"S\" [ref=e5]\n- button \"Send\" [ref=e6]\n"
+        );
+        assert_eq!(omitted, 7);
+    }
+
+    #[test]
+    fn a_control_keeps_its_depth_cut_marker_when_interactive() {
+        let (text, omitted) = scoped(SnapshotScope {
+            depth: Some(2),
+            interactive: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            text,
+            "- textbox \"Name\" [ref=e3]: \"[ref=e98]\"\n- listbox \"Size\" [ref=e4] [+1]\n- button \"Send\" [ref=e6]\n"
+        );
+        assert_eq!(omitted, 9);
+    }
+
+    #[test]
+    fn max_items_keeps_the_first_lines() {
+        let (text, omitted) = scoped(SnapshotScope {
+            max_items: Some(2),
+            ..Default::default()
+        });
+        assert_eq!(
+            text,
+            "- document \"Shop\"\n  - heading \"Items\" [level=1]\n"
+        );
+        assert_eq!(omitted, 10);
+    }
+}

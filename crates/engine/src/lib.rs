@@ -69,6 +69,8 @@ pub enum Capability {
     /// Traverse history, reload the page and stop a load.
     History,
     Snapshot,
+    /// Snapshot only the subtree of one element ([`Context::snapshot_root`]).
+    SnapshotRoot,
     /// Click and type by ref.
     Input,
     /// Press a key or chord ([`Context::press`]).
@@ -532,6 +534,22 @@ pub trait Context: Send + Sync + 'static {
     }
 
     fn snapshot(&self, tab: &TabId) -> impl Future<Output = Result<PageSnapshot>> + Send;
+
+    /// Like [`Context::snapshot`], but only the element behind `r` and what
+    /// lies inside it, with that element's line at depth 0 (its children's,
+    /// when it has no role of its own). Any ref of the tab works as the
+    /// root, also one [`Context::locate`] or a pick issued for an element
+    /// the snapshot does not name. A root the full snapshot hides gives an
+    /// empty text. A ref from an older revision fails with
+    /// [`EngineError::StaleRef`].
+    fn snapshot_root(
+        &self,
+        tab: &TabId,
+        r: &str,
+    ) -> impl Future<Output = Result<PageSnapshot>> + Send {
+        let _ = (tab, r);
+        async { Err(EngineError::Unsupported(Capability::SnapshotRoot)) }
+    }
 
     /// Clicks the element behind `r`. A ref from an older revision fails
     /// with [`EngineError::StaleRef`]; it is never re-resolved by role or name.

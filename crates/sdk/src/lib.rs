@@ -28,8 +28,8 @@ pub use clast_browser_protocol::{
     Area, Bounds, Condition, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Event,
     EvidenceHandle, EvidenceKind, FailedStep, Level, LoadState, LoadTimings, LongTask, NetworkLog,
     NetworkRequest, Note, NoteAnswer, NoteImage, NoteMarkers, NoteStatus, Notice, Recording,
-    ResponseBody, Role, Snapshot, Step, Target, TraceSummary, Untrusted, Usage, WorkflowReport,
-    WorkspaceEngine,
+    ResponseBody, Role, Snapshot, SnapshotScope, Step, Target, TraceSummary, Untrusted, Usage,
+    WorkflowReport, WorkspaceEngine,
 };
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
@@ -314,7 +314,17 @@ impl Client {
     }
 
     pub async fn snapshot(&mut self, tab: &Tab) -> Result<Snapshot> {
-        match self.request(Op::Snapshot { tab: tab.0.clone() }).await? {
+        self.snapshot_scoped(tab, SnapshotScope::default()).await
+    }
+
+    /// Part of the tab's snapshot: a subtree, a depth, only controls, or
+    /// at most so many lines. [`Snapshot::omitted`] counts what was left out.
+    pub async fn snapshot_scoped(&mut self, tab: &Tab, scope: SnapshotScope) -> Result<Snapshot> {
+        let op = Op::Snapshot {
+            tab: tab.0.clone(),
+            scope,
+        };
+        match self.request(op).await? {
             Reply::Snapshot(s) => Ok(s),
             other => Err(unexpected(other)),
         }

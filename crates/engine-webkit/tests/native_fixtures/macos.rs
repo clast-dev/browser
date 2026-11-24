@@ -433,6 +433,7 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         Navigate,
         History,
         Snapshot,
+        Capability::SnapshotRoot,
         Input,
         Screenshot,
         Capability::Pick,
@@ -500,6 +501,20 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         .find(|line| line.contains("Add one"))
         .unwrap_or_else(|| panic!("counter snapshot has no Add one button: {}", snapshot.text));
     let reference = ref_of(button);
+    let subtree = context
+        .snapshot_root(&counter, reference)
+        .await
+        .expect("snapshot the button's subtree");
+    assert_eq!(subtree.revision, info.revision);
+    assert!(
+        subtree.text.starts_with("- button \"Add one\"") && !subtree.text.contains("Count"),
+        "{}",
+        subtree.text
+    );
+    assert!(matches!(
+        context.snapshot_root(&counter, "e999999").await,
+        Err(EngineError::UnknownRef(_))
+    ));
     let screenshot = context
         .screenshot(&counter, &Area::Viewport)
         .await
