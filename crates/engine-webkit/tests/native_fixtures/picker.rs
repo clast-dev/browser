@@ -314,6 +314,10 @@ impl PickerFixture<'_> {
 
         // Smooth scrolling must not delay the revealed element's outline.
         self.eval("document.querySelector('#marker-panel').remove(); document.body.insertAdjacentHTML('beforeend', '<div style=\"height: 3000px\"></div><button>Far away</button>'); scrollTo(0, 0); document.documentElement.style.scrollBehavior = 'smooth'; 'ok'");
+        // Removing the panel drops n4's anchor. Wait for that report, or it
+        // can arrive after the next set only when frames run late.
+        let lost = wait(self.run_loop, || self.events.try_recv().ok());
+        assert_eq!(lost.kind, TabEventKind::NoteAnchorLost);
         let snapshot = self.snapshot();
         let far = |reveal| {
             vec![MarkerTarget {
@@ -697,10 +701,11 @@ impl PickerFixture<'_> {
         // A host can still retain the detached view. The script round trip
         // checks teardown and gives any late script report time to arrive.
         assert_eq!(self.eval(html), before);
-        assert!(matches!(
-            self.events.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
-        ));
+        let stray = self.events.try_recv();
+        assert!(
+            matches!(stray, Err(broadcast::error::TryRecvError::Empty)),
+            "event after close: {stray:?}"
+        );
         println!("closes_tab passed (overlay removed and no picker event)");
     }
 }

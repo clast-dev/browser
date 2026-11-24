@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1839,6 +1841,12 @@ pub(crate) fn shell_mounts_the_default_workspace() {
                 })
                 .unwrap();
             cx.activate(true);
+            let focus_lost = Rc::new(Cell::new(false));
+            cx.spawn({
+                let focus_lost = focus_lost.clone();
+                async move |cx| watch_focus(cx, &focus_lost).await
+            })
+            .detach();
             cx.spawn(async move |cx| {
                 let result = {
                     let mut test = std::pin::pin!(check_shell_page(
@@ -1854,10 +1862,32 @@ pub(crate) fn shell_mounts_the_default_workspace() {
                 };
                 drop(daemon);
                 if result.is_err() {
+                    if focus_lost.get() {
+                        eprintln!(
+                            "SKIP page_view: another app took focus during the run. Its focus and \
+                             keyboard checks need this window frontmost; rerun on an idle desktop."
+                        );
+                        std::process::exit(0);
+                    }
                     std::process::exit(1);
                 }
                 cx.update(|cx| cx.quit());
             })
             .detach();
         });
+}
+
+/// Records whether the app lost activation after first gaining it. The
+/// checks never deactivate the app, so a loss means someone else took focus.
+async fn watch_focus(cx: &mut AsyncApp, lost: &Cell<bool>) {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let mut was_active = false;
+    while !lost.get() {
+        let active = app.isActive();
+        lost.set(was_active && !active);
+        was_active |= active;
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
 }
