@@ -182,8 +182,20 @@ arrows, `Home`, `End`, `PageUp`, `PageDown`). An unknown name is a
 person's clipboard) and `Shift` with a digit (its symbol depends on the
 keyboard layout; `type` the symbol instead). `fill` focuses a text field, selects all of it, replaces it and
 returns the value the field then holds; an element that takes no text is
-`not_interactable`. Chromium sends both as browser input events, which pages
-see as trusted. Hosted WebKit tabs answer `unsupported` for now (#813).
+`not_interactable`. Both arrive as trusted input. Chromium sends browser
+input events. Hosted WebKit sends native key events and text input
+straight to the tab's view, never through the window server, so the
+person's frontmost app, key window and cursor stay as they are, and the
+app is not activated. A key the page doesn't handle never reaches the
+host app's menus or key window: WebKit hands such keys back to the app,
+and the host drops them, so an agent's `Mod+W` or `Mod+Q` can't close a
+tab or quit. `Mod+A` would otherwise select nothing, so the host selects
+all itself unless the page cancels the keydown; other menu shortcuts, such
+as `Mod+Z`, reach the page as keys only. Key codes follow the US layout
+with no input method: `Alt` chords send the plain letter, not the
+character the person's layout would type. Hosted WebKit acts in the main
+frame only, like its snapshots. A host declares `press` and `fill`; one
+that doesn't answers `unsupported`.
 
 ## Workflows
 

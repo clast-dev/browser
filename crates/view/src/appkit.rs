@@ -69,6 +69,8 @@ impl AppKitHost {
                     "snapshot",
                     "snapshot_root",
                     "input",
+                    "press",
+                    "fill",
                     "screenshot",
                     "pick",
                     "markers",

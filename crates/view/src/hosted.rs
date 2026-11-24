@@ -646,6 +646,14 @@ impl HostedViews {
                 ctx.type_text(page, r#ref, text).await?;
                 HostResult::Done
             }
+            HostOp::Press { r#ref, key } => {
+                let key = key.parse().map_err(EngineError::Engine)?;
+                ctx.press(page, r#ref.as_deref(), &key).await?;
+                HostResult::Done
+            }
+            HostOp::Fill { r#ref, text } => HostResult::Filled {
+                value: ctx.fill(page, r#ref, text).await?,
+            },
             HostOp::Screenshot { area } => {
                 let area = match area {
                     Area::Viewport => clast_browser_engine::Area::Viewport,

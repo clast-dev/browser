@@ -791,7 +791,7 @@ fn picked(
     (r#ref, revision, anchor)
 }
 
-fn eval(run_loop: &NSRunLoop, view: &WKWebView, script: &str) -> String {
+pub(super) fn eval(run_loop: &NSRunLoop, view: &WKWebView, script: &str) -> String {
     eval_in_world(run_loop, view, script, false)
 }
 

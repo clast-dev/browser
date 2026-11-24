@@ -1,0 +1,20 @@
+<!doctype html>
+<title>Shortcut</title>
+<input id="field" aria-label="Field" value="abcd" />
+<script>
+	// Stops ⌘A before any later listener can see it; with `?stop` it leaves
+	// the shortcut's default action alone.
+	const stopOnly = location.search === '?stop';
+	addEventListener(
+		'keydown',
+		(e) => {
+			if (e.metaKey) {
+				if (!stopOnly) e.preventDefault();
+				e.stopImmediatePropagation();
+			}
+		},
+		true
+	);
+	field.focus();
+	field.setSelectionRange(2, 2);
+</script>

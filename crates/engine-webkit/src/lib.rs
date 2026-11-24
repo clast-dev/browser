@@ -4,6 +4,7 @@
 #![cfg(target_os = "macos")]
 
 pub mod inspector;
+mod keys;
 mod lifecycle;
 mod markers;
 mod metadata;
@@ -12,15 +13,16 @@ mod page;
 mod picker;
 
 use clast_browser_engine::{
-    Area, Capability, Context, Engine, EngineError, MarkerPlacement, MarkerTarget, PageSnapshot,
-    Result, Screenshot, TabEvent, TabId, TabInfo,
+    Area, Capability, Chord, Context, Engine, EngineError, MarkerPlacement, MarkerTarget,
+    PageSnapshot, Result, Screenshot, TabEvent, TabId, TabInfo,
 };
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
+use objc2::{MainThreadMarker, Message as _};
 use objc2_web_kit::WKWebView;
 use tokio::sync::broadcast;
 
 use navigation::Navigation;
+use page::Action;
 
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 
@@ -60,6 +62,8 @@ impl Engine for WebKitEngine {
             Capability::Snapshot,
             Capability::SnapshotRoot,
             Capability::Input,
+            Capability::Press,
+            Capability::Fill,
             Capability::Screenshot,
             Capability::Pick,
             Capability::Markers,
@@ -200,7 +204,9 @@ impl Context for WebKitContext {
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
         let r = r.to_owned();
         lifecycle::with_tab(self.id, tab, "click", move |view, _, reply| {
-            page::input(view, r, None, reply);
+            page::input(view, r, Action::Click, move |r| {
+                let _ = reply.send(r);
+            });
         })
         .await
     }
@@ -208,7 +214,71 @@ impl Context for WebKitContext {
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
         let (r, text) = (r.to_owned(), text.to_owned());
         lifecycle::with_tab(self.id, tab, "type text", move |view, _, reply| {
-            page::input(view, r, Some(text), reply);
+            page::input(view, r, Action::Type(text), move |r| {
+                let _ = reply.send(r);
+            });
+        })
+        .await
+    }
+
+    async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
+        let (r, key) = (r.map(str::to_owned), key.clone());
+        lifecycle::with_tab(self.id, tab, "press", move |view, _, reply| {
+            let view = view.retain();
+            let finish = move |r| {
+                let _ = reply.send(r);
+            };
+            match r {
+                None => keys::press(view, key, finish),
+                Some(r) => page::input(
+                    &view.clone(),
+                    r,
+                    Action::Focus,
+                    move |focused| match focused {
+                        Ok(()) => keys::press(view, key, finish),
+                        Err(e) => finish(Err(e)),
+                    },
+                ),
+            }
+        })
+        .await
+    }
+
+    /// Selects the field's text and replaces it with native text input, so
+    /// the page sees trusted `beforeinput` and `input` events.
+    async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
+        let (r, text) = (r.to_owned(), text.to_owned());
+        lifecycle::with_tab(self.id, tab, "fill", move |view, delegate, reply| {
+            let (view, delegate) = (view.retain(), delegate.clone());
+            let revision = delegate.revision();
+            page::input(&view.clone(), r.clone(), Action::Select, move |selected| {
+                if let Err(e) = selected {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                let read_back = move |view: Retained<WKWebView>, edited: Result<()>| {
+                    if let Err(e) = edited {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                    page::field_value(&view, r.clone(), move |value| {
+                        let value = match value {
+                            Ok(_) if delegate.revision() != revision => {
+                                Err(EngineError::StaleRef(r))
+                            }
+                            other => other,
+                        };
+                        let _ = reply.send(value);
+                    });
+                };
+                if text.is_empty() {
+                    // Inserting nothing leaves the selection; deleting it is
+                    // the browser's own edit, with its input events.
+                    keys::delete_selection(view.clone(), move |r| read_back(view, r));
+                } else {
+                    keys::insert_text(view.clone(), &text, move |r| read_back(view, r));
+                }
+            });
         })
         .await
     }

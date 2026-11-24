@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area, Bounds, Capability, ConsoleMessage, Context, EVENT_BUFFER, Engine, EngineError, Level,
-    LoadState, NetworkRequest, PageSnapshot, PickedRefs, Recorded, Result, Screenshot, TabEvent,
-    TabEventKind, TabId, TabInfo, Usage,
+    Area, Bounds, Capability, Chord, ConsoleMessage, Context, EVENT_BUFFER, Engine, EngineError,
+    Level, LoadState, NetworkRequest, PageSnapshot, PickedRefs, Recorded, Result, Screenshot,
+    TabEvent, TabEventKind, TabId, TabInfo, Usage,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -33,6 +33,8 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Snapshot,
     Capability::SnapshotRoot,
     Capability::Input,
+    Capability::Press,
+    Capability::Fill,
     Capability::Screenshot,
     Capability::Console,
     Capability::Network,
@@ -54,6 +56,8 @@ pub fn declared_capability(name: &str) -> Option<Capability> {
         "snapshot" => Capability::Snapshot,
         "snapshot_root" => Capability::SnapshotRoot,
         "input" => Capability::Input,
+        "press" => Capability::Press,
+        "fill" => Capability::Fill,
         "screenshot" => Capability::Screenshot,
         "console" => Capability::Console,
         "network" => Capability::Network,
@@ -599,6 +603,10 @@ impl HostedContext {
         let subject = match &op {
             wire::HostOp::Click { r#ref }
             | wire::HostOp::Type { r#ref, .. }
+            | wire::HostOp::Fill { r#ref, .. }
+            | wire::HostOp::Press {
+                r#ref: Some(r#ref), ..
+            }
             | wire::HostOp::Snapshot { root: Some(r#ref) } => r#ref.clone(),
             wire::HostOp::Screenshot {
                 area: wire::Area::Element(r),
@@ -612,10 +620,16 @@ impl HostedContext {
         };
         // Checked again against the host the call goes to: the one checked
         // before a wake may have been replaced meanwhile.
-        if matches!(op, wire::HostOp::FindAnchor { .. })
-            && !host.capabilities.contains(&Capability::Anchor)
+        let declared = match op {
+            wire::HostOp::FindAnchor { .. } => Some(Capability::Anchor),
+            wire::HostOp::Press { .. } => Some(Capability::Press),
+            wire::HostOp::Fill { .. } => Some(Capability::Fill),
+            _ => None,
+        };
+        if let Some(capability) = declared
+            && !host.capabilities.contains(&capability)
         {
-            return Err(EngineError::Unsupported(Capability::Anchor));
+            return Err(EngineError::Unsupported(capability));
         }
         // A host without roots would ignore one and send the whole page.
         if matches!(op, wire::HostOp::Snapshot { root: Some(_) })
@@ -638,6 +652,10 @@ impl HostedContext {
             }
             wire::HostOp::Click { r#ref }
             | wire::HostOp::Type { r#ref, .. }
+            | wire::HostOp::Fill { r#ref, .. }
+            | wire::HostOp::Press {
+                r#ref: Some(r#ref), ..
+            }
             | wire::HostOp::Snapshot { root: Some(r#ref) }
             | wire::HostOp::Screenshot {
                 area: wire::Area::Element(r#ref),
@@ -653,6 +671,8 @@ impl HostedContext {
             op,
             wire::HostOp::Click { .. }
                 | wire::HostOp::Type { .. }
+                | wire::HostOp::Fill { .. }
+                | wire::HostOp::Press { r#ref: Some(_), .. }
                 | wire::HostOp::Snapshot { root: Some(_) }
         ) || matches!(&op, wire::HostOp::SetMarkers { markers } if !markers.is_empty());
         let revision = (host_revision > 0 && uses_refs).then_some(host_revision);
@@ -825,6 +845,19 @@ impl HostedContext {
             clast_browser_engine::report_reload(url);
         }
         self.call(tab, op).await
+    }
+
+    /// Fails with `unsupported` when the live host did not declare
+    /// `capability`, before a sleeping view is woken for nothing. Without a
+    /// host the call goes on, to answer `host_unavailable`.
+    fn lacks(&self, capability: Capability) -> Result<()> {
+        let st = self.shared.lock();
+        match &st.host {
+            Some(host) if !host.capabilities.contains(&capability) => {
+                Err(EngineError::Unsupported(capability))
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn done(&self, tab: &TabId, op: wire::HostOp) -> Result<()> {
@@ -1269,6 +1302,27 @@ impl Context for HostedContext {
             text: text.to_owned(),
         };
         self.page_call(tab, op).await.map(|_| ())
+    }
+
+    async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
+        self.lacks(Capability::Press)?;
+        let op = wire::HostOp::Press {
+            r#ref: r.map(str::to_owned),
+            key: key.to_string(),
+        };
+        self.page_call(tab, op).await.map(|_| ())
+    }
+
+    async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
+        self.lacks(Capability::Fill)?;
+        let op = wire::HostOp::Fill {
+            r#ref: r.to_owned(),
+            text: text.to_owned(),
+        };
+        match self.page_call(tab, op).await?.result {
+            wire::HostResult::Filled { value } => Ok(value),
+            other => Err(unexpected(&other)),
+        }
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {

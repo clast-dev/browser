@@ -171,6 +171,19 @@ pub enum HostOp {
         r#ref: String,
         text: String,
     },
+    /// Presses `key`, a chord as [`Op::Press`] writes it, after focusing
+    /// `ref` when given. Hosts that declare `press`.
+    Press {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        r#ref: Option<String>,
+        key: String,
+    },
+    /// Replaces the field's value; answers [`HostResult::Filled`]. Hosts
+    /// that declare `fill`.
+    Fill {
+        r#ref: String,
+        text: String,
+    },
     Screenshot {
         #[serde(default, skip_serializing_if = "Area::is_viewport")]
         area: Area,
@@ -204,6 +217,8 @@ impl HostOp {
                 | HostOp::Reload
                 | HostOp::Click { .. }
                 | HostOp::Type { .. }
+                | HostOp::Press { .. }
+                | HostOp::Fill { .. }
         )
     }
 }
@@ -252,6 +267,10 @@ pub enum HostResult {
     Found {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         r#ref: Option<String>,
+    },
+    /// Answers [`HostOp::Fill`]: the value the field then holds.
+    Filled {
+        value: String,
     },
 }
 
@@ -1661,6 +1680,22 @@ mod tests {
         assert!(mutates(HostOp::Navigate { url: "u".into() }));
         assert!(mutates(HostOp::Click { r#ref: "e1".into() }));
         assert!(mutates(HostOp::OpenTab { url: None }));
+        assert!(mutates(HostOp::Press {
+            r#ref: None,
+            key: "Enter".into()
+        }));
+        assert!(mutates(HostOp::Fill {
+            r#ref: "e1".into(),
+            text: String::new()
+        }));
+        let press = r#"{"kind":"press","key":"Mod+A"}"#;
+        assert_eq!(
+            serde_json::from_str::<HostOp>(press).unwrap(),
+            HostOp::Press {
+                r#ref: None,
+                key: "Mod+A".into()
+            }
+        );
         assert!(!mutates(HostOp::Snapshot { root: None }));
         assert!(!mutates(HostOp::Screenshot {
             area: Area::Viewport

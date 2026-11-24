@@ -55,6 +55,7 @@ impl Tab {
         let (view, delegate) = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
             config.setWebsiteDataStore(&context.store);
+            crate::keys::install(&config);
             let picker = Picker::install(&config, id.clone(), context.events.downgrade());
             let metadata = Metadata::new(id.clone(), context.metadata.downgrade());
             let delegate = NavigationDelegate::new(mtm, picker, metadata);

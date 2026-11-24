@@ -21,6 +21,14 @@ use tokio::sync::broadcast::error::RecvError;
 const FIRST: &str = "data:text/html,%3Ctitle%3EFirst%3C/title%3E%3Ch1%3EFirst%20document%3C/h1%3E";
 const SECOND: &str =
     "data:text/html,%3Ctitle%3ESecond%3C/title%3E%3Ch1%3ESecond%20document%3C/h1%3E";
+/// An upper-casing field, and the last keydown the page saw.
+const KEYS_PAGE: &str = concat!(
+    "data:text/html,%3Ctitle%3EKeys%3C%2Ftitle%3E%3Cinput%20aria-label%3D%22Name%22%20",
+    "value%3D%22old%22%20oninput%3D%22this.value%20%3D%20this.value.toUpperCase%28%29%22%3E",
+    "%3Cp%20id%3D%22k%22%3E%3C%2Fp%3E%3Cscript%3EaddEventListener%28%22keydown%22%2C%20",
+    "%28e%29%20%3D%3E%20%7B%20k.textContent%20%3D%20e.isTrusted%20%2B%20%22%20%22%20%2B%20",
+    "e.key%3B%20%7D%29%3B%3C%2Fscript%3E",
+);
 const PICK_PAGE: &str = concat!(
     "data:text/html,%3Cbutton%20style%3D%22position%3Aabsolute%3Btop%3A20px%3B",
     "left%3A20px%3Bwidth%3A100px%3Bheight%3A50px%22%3EPick%20me%3C%2Fbutton%3E",
@@ -119,6 +127,11 @@ pub(super) fn run() {
         &runtime,
         embedded_tab_history_works_through_the_sdk(&mut clients),
     );
+    drive(
+        &runtime,
+        sdk_press_and_fill_reach_the_hosted_view(&mut clients),
+    );
+    println!("sdk_press_and_fill_reach_the_hosted_view passed");
     drive(
         &runtime,
         slow_navigation_does_not_block_another_tab(&daemon, &token, &mut clients),
@@ -235,6 +248,35 @@ fn sdk_pick_settles_when_hosted_view_sleeps(
         client.close_tab(&tab).await.unwrap();
     });
     println!("sdk_pick_settles_when_hosted_view_sleeps passed");
+}
+
+/// The real host declares `press` and `fill` and runs them on its view.
+async fn sdk_press_and_fill_reach_the_hosted_view(clients: &mut Clients) {
+    let tab = clients.app.open_tab(Some(KEYS_PAGE)).await.unwrap();
+    let snapshot = clients.agent.snapshot(&tab).await.unwrap();
+    let field = snapshot
+        .content
+        .text
+        .lines()
+        .find(|line| line.contains("textbox \"Name\""))
+        .and_then(|line| line.split_once("[ref="))
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap_or_else(|| panic!("no Name field: {}", snapshot.content.text));
+    let value = clients.agent.fill(&tab, &field, "abc").await.unwrap();
+    assert_eq!(value.text, "ABC", "the page's value, read back");
+    clients
+        .agent
+        .press(&tab, Some(&field), "Enter")
+        .await
+        .unwrap();
+    let after = clients.agent.snapshot(&tab).await.unwrap();
+    assert!(
+        after.content.text.contains("true Enter"),
+        "{}",
+        after.content.text
+    );
+    clients.app.close_tab(&tab).await.unwrap();
 }
 
 async fn embedded_tab_history_works_through_the_sdk(clients: &mut Clients) {

@@ -293,22 +293,35 @@ enum InputResult {
     Rejected { reason: String },
 }
 
-/// Clicks, or with `text` focuses and inserts text into, the element behind
-/// `reference` by dispatching DOM events from the isolated client world.
+/// What [`input`] does to the element.
+pub(crate) enum Action {
+    Click,
+    /// Focus it and insert text at the caret.
+    Type(String),
+    /// Focus it, for native keys sent next.
+    Focus,
+    /// Focus it and select all of its text, for native text sent next.
+    Select,
+}
+
+/// Runs `action` on the element behind `reference` by dispatching DOM
+/// events from the isolated client world.
 pub(crate) fn input(
     view: &WKWebView,
     reference: String,
-    text: Option<String>,
-    reply: Sender<Result<()>>,
+    action: Action,
+    reply: impl FnOnce(Result<()>) + 'static,
 ) {
     let Some(number) = ref_number(&reference) else {
-        let _ = reply.send(Err(EngineError::UnknownRef(reference)));
+        reply(Err(EngineError::UnknownRef(reference)));
         return;
     };
     let previously_issued = was_issued(view, number);
-    let (operation, argument) = match &text {
-        Some(text) => ("type", serde_json::json!([number, text])),
-        None => ("click", serde_json::json!([number])),
+    let (operation, argument) = match &action {
+        Action::Type(text) => ("type", serde_json::json!([number, text])),
+        Action::Click => ("click", serde_json::json!([number])),
+        Action::Focus => ("focus", serde_json::json!([number])),
+        Action::Select => ("fill", serde_json::json!([number])),
     };
     evaluate(view, operation, argument.to_string(), move |result| {
         let result = result.and_then(|json| match parse(&json)? {
@@ -323,7 +336,32 @@ pub(crate) fn input(
                 Err(EngineError::NotInteractable(reference, reason))
             }
         });
-        let _ = reply.send(result);
+        reply(result);
+    });
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum ValueResult {
+    Ok { value: String },
+    Stale,
+}
+
+/// The text the field behind `reference` holds.
+pub(crate) fn field_value(
+    view: &WKWebView,
+    reference: String,
+    finish: impl FnOnce(Result<String>) + 'static,
+) {
+    let Some(number) = ref_number(&reference) else {
+        finish(Err(EngineError::UnknownRef(reference)));
+        return;
+    };
+    evaluate(view, "value", number.to_string(), move |result| {
+        finish(result.and_then(|json| match parse(&json)? {
+            ValueResult::Ok { value } => Ok(value),
+            ValueResult::Stale => Err(EngineError::StaleRef(reference)),
+        }));
     });
 }
 
@@ -482,6 +520,6 @@ fn unsupported() -> EngineError {
     EngineError::Unsupported(Capability::Screenshot)
 }
 
-fn engine(message: impl Into<String>) -> EngineError {
+pub(super) fn engine(message: impl Into<String>) -> EngineError {
     EngineError::Engine(message.into())
 }

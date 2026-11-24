@@ -813,9 +813,9 @@ async fn note_markers_are_unsupported_without_the_host_capability() {
     assert_eq!(error.code(), Some(ErrorCode::Unsupported));
 }
 
-/// #813: hosted WebKit has no key input yet; nothing reaches the host.
+/// #813: a host that does not declare `press` and `fill` never gets them.
 #[tokio::test]
-async fn press_and_fill_are_unsupported_on_a_hosted_tab() {
+async fn press_and_fill_are_unsupported_on_a_host_without_them() {
     let env = start().await;
     let token = env.hosted_workspace().await;
     let host = env.host(&token).await;
@@ -829,6 +829,86 @@ async fn press_and_fill_are_unsupported_on_a_hosted_tab() {
     assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
     assert_eq!(host.log.lock().unwrap().len(), calls);
     host.quit().await;
+}
+
+#[tokio::test]
+async fn press_and_fill_reach_a_host_that_declares_them() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "press", "fill"];
+    let (mut calls, sender) = Host::connect(&env.socket, &token, "keys", &caps)
+        .await
+        .unwrap();
+    // Each call's page revision and op.
+    type Log = Arc<Mutex<Vec<(Option<u64>, HostOp)>>>;
+    let log: Log = Arc::default();
+    let seen = log.clone();
+    let serve = tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            seen.lock()
+                .unwrap()
+                .push((call.revision, call.call.clone()));
+            let result = match &call.call {
+                HostOp::Snapshot { .. } => HostResult::Snapshot {
+                    url: "http://fixture.test/a".into(),
+                    content: "- textbox \"Name\" [ref=e1]".into(),
+                },
+                HostOp::Fill { text, .. } => HostResult::Filled {
+                    value: text.to_uppercase(),
+                },
+                _ => HostResult::Done,
+            };
+            sender.reply(call.id, 1, Ok(result)).await.unwrap();
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let snapshot = agent.snapshot(&tab).await.unwrap();
+    let field = snapshot
+        .content
+        .text
+        .split_once("[ref=")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap();
+
+    agent.press(&tab, Some(&field), "Mod+A").await.unwrap();
+    agent.press(&tab, None, "Enter").await.unwrap();
+    let value = agent.fill(&tab, &field, "abc").await.unwrap();
+    assert_eq!(value.text, "ABC", "the host's read-back, not the text sent");
+    let error = agent.press(&tab, None, "Hyper+A").await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::BadRequest), "{error}");
+
+    let calls = log.lock().unwrap().split_off(2);
+    // The host gets its own ref and the chord as written, and a call that
+    // uses a ref names the page it belongs to.
+    assert_eq!(
+        calls,
+        [
+            (
+                Some(1),
+                HostOp::Press {
+                    r#ref: Some("e1".into()),
+                    key: "Mod+A".into()
+                }
+            ),
+            (
+                None,
+                HostOp::Press {
+                    r#ref: None,
+                    key: "Enter".into()
+                }
+            ),
+            (
+                Some(1),
+                HostOp::Fill {
+                    r#ref: "e1".into(),
+                    text: "abc".into()
+                }
+            ),
+        ]
+    );
+    serve.abort();
 }
 
 #[tokio::test]

@@ -271,9 +271,25 @@
 		}
 		return JSON.stringify({ status: 'ok', rect: [box.x, box.y, box.width, box.height] });
 	}
-	if (operation === 'click' || operation === 'type') {
+	if (operation === 'value') {
+		// An emptied editable element keeps one placeholder <br>, which is no
+		// text; a newline held as text, or several line breaks, are.
+		const node = state.nodes.get(argument);
+		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
+		if (!node.isContentEditable) return JSON.stringify({ status: 'ok', value: String(node.value) });
+		const placeholder = node.textContent === '' && node.querySelectorAll('br').length <= 1;
+		const text = placeholder ? '' : node.innerText;
+		return JSON.stringify({ status: 'ok', value: text });
+	}
+	if (
+		operation === 'click' ||
+		operation === 'type' ||
+		operation === 'focus' ||
+		operation === 'fill'
+	) {
 		// Synthetic DOM events from the isolated world: page listeners run,
-		// but `event.isTrusted` is false.
+		// but `event.isTrusted` is false. `focus` and `fill` only prepare
+		// the element for the native key and text input page.rs sends next.
 		const [ref, text] = argument;
 		const node = state.nodes.get(ref);
 		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
@@ -313,6 +329,23 @@
 		}
 		if (document.activeElement !== node) {
 			return JSON.stringify({ status: 'rejected', reason: 'element cannot take focus' });
+		}
+		if (operation === 'focus') return JSON.stringify({ status: 'ok' });
+		if (operation === 'fill') {
+			const textual = ['text', 'search', 'url', 'tel', 'email', 'password', 'number'];
+			if (
+				node instanceof HTMLTextAreaElement ||
+				(node instanceof HTMLInputElement && textual.includes(node.type))
+			) {
+				if (node.readOnly)
+					return JSON.stringify({ status: 'rejected', reason: 'element is read-only' });
+				node.select();
+				return JSON.stringify({ status: 'ok' });
+			}
+			if (!node.isContentEditable)
+				return JSON.stringify({ status: 'rejected', reason: 'not a text field' });
+			getSelection().selectAllChildren(node);
+			return JSON.stringify({ status: 'ok' });
 		}
 		// insertText edits at the selection and fires the page's input events.
 		if (node.readOnly)

@@ -17,6 +17,8 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop, NSSize, NSURL};
 use tokio::runtime::Runtime;
 
+#[path = "keys.rs"]
+mod keys;
 #[path = "picker.rs"]
 mod picker;
 
@@ -60,6 +62,7 @@ pub(super) fn run() {
             picker_cancels_once(WebKitEngine::new(mtm)),
         );
         picker::exercise_picks(mtm, &runtime, &run_loop);
+        keys::exercise_keys(mtm, &runtime, &run_loop);
         exercise_host(mtm, &runtime, &run_loop);
         run_on_worker(
             &runtime,
@@ -435,6 +438,8 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         Snapshot,
         Capability::SnapshotRoot,
         Input,
+        Capability::Press,
+        Capability::Fill,
         Screenshot,
         Capability::Pick,
         Capability::Markers,
