@@ -17,7 +17,7 @@ use std::path::Path;
 
 mod endpoint;
 pub mod host;
-pub use endpoint::Endpoint;
+pub use endpoint::{Endpoint, HostedTokens};
 
 use base64::Engine as _;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -26,10 +26,10 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub use clast_browser_protocol::{
     Area, Bounds, Condition, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Event,
-    EvidenceHandle, EvidenceKind, FailedStep, Level, LoadState, LoadTimings, LongTask,
-    MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer, NoteImage, NoteMarkers,
-    NoteStatus, Notice, Recording, ResponseBody, Role, Snapshot, SnapshotScope, Step, Target,
-    TraceSummary, Untrusted, Usage, WorkflowReport, WorkspaceEngine,
+    EvidenceHandle, EvidenceKind, FailedStep, GrantEntry, JoinEnd, Joinable, Level, LoadState,
+    LoadTimings, LongTask, MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer, NoteImage,
+    NoteMarkers, NoteStatus, Notice, Recording, ResponseBody, Role, Snapshot, SnapshotScope, Step,
+    Target, TraceSummary, Untrusted, Usage, WorkflowReport, WorkspaceEngine,
 };
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
@@ -58,11 +58,48 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A workspace created by an owner connection; hand `token` to its client.
-#[derive(Debug, Clone)]
+/// A workspace created by an owner connection; hand `token` to its agents.
+/// `host_token` is the person's: it alone attaches as host, takes tabs
+/// over and admits agents.
+#[derive(Clone)]
 pub struct WorkspaceGrant {
     pub workspace: String,
     pub token: String,
+    pub host_token: String,
+}
+
+/// Leaves the tokens out: they are credentials.
+impl std::fmt::Debug for WorkspaceGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceGrant")
+            .field("workspace", &self.workspace)
+            .finish_non_exhaustive()
+    }
+}
+
+/// From [`Client::list_joinable`].
+#[derive(Debug, Clone)]
+pub struct JoinableList {
+    /// Whether any host app is connected to the service.
+    pub host_connected: bool,
+    pub workspaces: Vec<Joinable>,
+}
+
+/// An approved join from [`Client::request_join`]: connect with `token`.
+#[derive(Clone)]
+pub struct JoinGrant {
+    pub workspace: String,
+    pub grant: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for JoinGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinGrant")
+            .field("workspace", &self.workspace)
+            .field("grant", &self.grant)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +176,24 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(socket: impl AsRef<Path>, token: &str) -> Result<Self> {
+        let hello = ClientMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            token: token.to_owned(),
+        };
+        Self::open(socket, hello).await
+    }
+
+    /// A connection with no token that may only list joinable workspaces
+    /// ([`Client::list_joinable`]) and ask to join one
+    /// ([`Client::request_join`]).
+    pub async fn pair(socket: impl AsRef<Path>) -> Result<Self> {
+        let hello = ClientMessage::Pair {
+            protocol: PROTOCOL_VERSION,
+        };
+        Self::open(socket, hello).await
+    }
+
+    async fn open(socket: impl AsRef<Path>, hello: ClientMessage) -> Result<Self> {
         let (read, writer) = UnixStream::connect(socket).await?.into_split();
         let mut client = Self {
             reader: BufReader::new(read),
@@ -148,12 +203,7 @@ impl Client {
             in_flight: false,
             notice: None,
         };
-        client
-            .send(&ClientMessage::Hello {
-                protocol: PROTOCOL_VERSION,
-                token: token.to_owned(),
-            })
-            .await?;
+        client.send(&hello).await?;
         match client.recv().await? {
             ServerMessage::Welcome { role } => client.role = role,
             ServerMessage::Rejected { error } => return Err(Error::Rejected(error)),
@@ -179,17 +229,92 @@ impl Client {
     }
 
     /// Owner only: a new workspace whose tabs live in an app that connects
-    /// as its host ([`host::Host::connect`]) with the grant's token. Calls
-    /// answer [`ErrorCode::HostUnavailable`] until one does.
+    /// as its host ([`host::Host::connect`]) with the grant's host token.
+    /// Calls answer [`ErrorCode::HostUnavailable`] until one does.
     pub async fn create_hosted_workspace(&mut self) -> Result<WorkspaceGrant> {
         self.new_workspace(Some(WorkspaceEngine::Hosted)).await
     }
 
     async fn new_workspace(&mut self, engine: Option<WorkspaceEngine>) -> Result<WorkspaceGrant> {
         match self.request(Op::CreateWorkspace { engine }).await? {
-            Reply::Workspace { workspace, token } => Ok(WorkspaceGrant { workspace, token }),
+            Reply::Workspace {
+                workspace,
+                token,
+                host_token,
+            } => Ok(WorkspaceGrant {
+                workspace,
+                token,
+                host_token,
+            }),
             other => Err(unexpected(other)),
         }
+    }
+
+    /// Pairing only: workspaces open to join requests, most recently
+    /// focused first.
+    pub async fn list_joinable(&mut self) -> Result<JoinableList> {
+        match self.request(Op::ListJoinable).await? {
+            Reply::Joinable {
+                host_connected,
+                workspaces,
+            } => Ok(JoinableList {
+                host_connected,
+                workspaces,
+            }),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Pairing only: asks the person to let `name` join `workspace`, and
+    /// waits for the answer (at most about 60 s).
+    pub async fn request_join(&mut self, workspace: &str, name: &str) -> Result<JoinGrant> {
+        let op = Op::RequestJoin {
+            workspace: workspace.to_owned(),
+            name: name.to_owned(),
+        };
+        match self.request(op).await? {
+            Reply::Joined {
+                workspace,
+                grant,
+                token,
+            } => Ok(JoinGrant {
+                workspace,
+                grant,
+                token,
+            }),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Host only: lets agents ask to join under `title`, or stops that
+    /// with `None`, for as long as this connection lasts.
+    pub async fn set_joinable(&mut self, title: Option<&str>) -> Result<()> {
+        let title = title.map(str::to_owned);
+        self.done(Op::SetJoinable { title }).await
+    }
+
+    /// Host only: the person focused the workspace's window.
+    pub async fn focused(&mut self) -> Result<()> {
+        self.done(Op::Focused).await
+    }
+
+    /// Host only: approves or denies an [`Event::JoinRequested`].
+    pub async fn answer_join(&mut self, request: u64, allow: bool) -> Result<()> {
+        self.done(Op::AnswerJoin { request, allow }).await
+    }
+
+    /// Host only: approved grants that still work.
+    pub async fn list_grants(&mut self) -> Result<Vec<GrantEntry>> {
+        match self.request(Op::ListGrants).await? {
+            Reply::Grants { grants } => Ok(grants),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Host only: ends a grant and closes its connections.
+    pub async fn revoke_grant(&mut self, grant: &str) -> Result<()> {
+        let grant = grant.to_owned();
+        self.done(Op::RevokeGrant { grant }).await
     }
 
     pub async fn open_tab(&mut self, url: Option<&str>) -> Result<Tab> {

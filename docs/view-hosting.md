@@ -37,9 +37,10 @@ The shell process hosts the page view. The service stays the one authority.
    embedding app can host a view too.
 4. **The host scope is the workspace, not the tab.** A session uses one engine,
    so a hosted workspace has exactly one host at a time. The person browses in
-   a hosted workspace. An agent joins it with a workspace token the person
-   hands over (for example `CLAST_BROWSER_TOKEN`). Both see the same service
-   tab ids.
+   a hosted workspace. The app holds the workspace's host token; an agent
+   joins with the workspace token the person hands over (for example
+   `CLAST_BROWSER_TOKEN`) or by asking and being approved (#814). Both see
+   the same service tab ids.
 5. **The picker is an engine call.** `pick{tab}` returns
    `{ref, revision, rect, label}` from the same per-document ref map as
    snapshots. The shell's UI calls it on its ordinary SDK connection, the
@@ -72,14 +73,14 @@ All additions are new variants or new fields. The `ClientMessage` enum in
 `browser/crates/protocol/src/lib.rs` gains `HostHello`. Existing `Hello` and
 every current client, agents included, are unchanged.
 
-| Message                 | Direction        | Key fields                                    | Purpose                                                                              |
-| ----------------------- | ---------------- | --------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `HostHello`             | client to server | `protocol`, `token`, `engine`, `capabilities` | Opens a host connection. Answered with `Welcome{role}` or `Rejected{error}`.         |
-| `create_workspace` (op) | client to server | `engine?: "hosted"`                           | Makes a hosted workspace. Default is the service's own engine. Owner token as today. |
-| `pick` (op)             | client to server | `tab`                                         | Starts the picker. Needs the engine capability `pick`.                               |
-| `HostCall`              | server to host   | `id`, `tab`, `revision?`, `deadline`, `call`  | Forwards one engine call. See below.                                                 |
-| `HostReply`             | host to server   | `id`, `revision`, `result` or `error`         | Answers one `HostCall`.                                                              |
-| `HostEvent`             | host to server   | `tab`, `event`                                | Reports what happened in the view. See below.                                        |
+| Message                 | Direction        | Key fields                                    | Purpose                                                                                          |
+| ----------------------- | ---------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `HostHello`             | client to server | `protocol`, `token`, `engine`, `capabilities` | Opens a host connection with the host token. Answered with `Welcome{role}` or `Rejected{error}`. |
+| `create_workspace` (op) | client to server | `engine?: "hosted"`                           | Makes a hosted workspace. Default is the service's own engine. Owner token as today.             |
+| `pick` (op)             | client to server | `tab`                                         | Starts the picker. Needs the engine capability `pick`.                                           |
+| `HostCall`              | server to host   | `id`, `tab`, `revision?`, `deadline`, `call`  | Forwards one engine call. See below.                                                             |
+| `HostReply`             | host to server   | `id`, `revision`, `result` or `error`         | Answers one `HostCall`.                                                                          |
+| `HostEvent`             | host to server   | `tab`, `event`                                | Reports what happened in the view. See below.                                                    |
 
 `call` is one of `open_tab{url}`, `close_tab`, `navigate{url}`, `back`,
 `forward`, `reload`, `stop`, `snapshot`, `click{ref}`, `type{ref,text}`,
@@ -381,7 +382,7 @@ parent. The y-axis increases upward and downward, respectively. It uses
 service tab IDs to the in-process WebKit views.
 
 - Connect on a Tokio runtime while the main thread pumps AppKit. Use an
-  ordinary SDK client with the same workspace token to open, navigate, read
+  ordinary SDK client with the same host token to open, navigate, read
   or close the tab.
 - On the main thread, call `mount`, `set_bounds` and `focus` with the SDK
   `Tab`. Call `unmount` to detach it with its document still live. Calling

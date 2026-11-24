@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clast_browser_sdk::Endpoint;
-use clast_browser_shell::Session;
 use clast_browser_shell::launch::{LaunchError, Service, ensure_service};
+use clast_browser_shell::{Action, Session};
 
 #[path = "support/daemon.rs"]
 mod daemon;
@@ -29,6 +29,7 @@ fn endpoint(state: &Path) -> Endpoint {
         socket: state.join("browser.sock"),
         state_dir: Some(state.into()),
         token: None,
+        host_token: None,
     }
 }
 
@@ -97,7 +98,12 @@ async fn a_running_service_is_attached_not_started_again() {
         ensure_service(&endpoint, unused).await.unwrap(),
         Service::Running
     );
-    Session::connect(&endpoint).await.unwrap();
+    // A session that provisions its own workspace acts for the person, so
+    // it may take a tab over.
+    let mut session = Session::connect(&endpoint).await.unwrap();
+    session.act(Action::Open).await.unwrap();
+    let tab = session.frame().active().unwrap().tab.clone();
+    session.act(Action::TakeControl(tab)).await.unwrap();
 }
 
 #[tokio::test]

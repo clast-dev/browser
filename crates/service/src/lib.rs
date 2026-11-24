@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{BodyContent, Capability, Chord, Context, Engine, EngineError, TabId};
 use clast_browser_protocol::{
-    Area, Bounds, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level,
+    Area, Bounds, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Joinable, Level,
     NetworkLog, NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role,
     ServerMessage, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine, monotonic_now_ms,
 };
@@ -37,6 +37,7 @@ mod claims;
 mod hosted;
 mod lease;
 mod notes;
+mod pairing;
 mod scope;
 mod workflow;
 
@@ -147,6 +148,9 @@ pub struct Service<E: Engine> {
     max_loaded_tabs: Option<usize>,
     /// How long a host gets to answer a call, for each new hosted workspace.
     host_timing: std::sync::Mutex<Timing>,
+    join_timeout: std::sync::Mutex<Duration>,
+    /// Names each approved join's grant.
+    next_grant: std::sync::atomic::AtomicU64,
 }
 
 /// What a token grants in a service on engine `E`.
@@ -154,16 +158,42 @@ type Granted<E> = Grant<Ctx<<E as Engine>::Context>>;
 
 enum Grant<W> {
     Owner,
-    Workspace(Arc<WorkspaceEntry<W>>),
+    Workspace(Arc<WorkspaceEntry<W>>, Access),
+    /// A connection with no token that may only ask to join ([`pairing`]).
+    /// Never in the token map.
+    Pairing,
+}
+
+/// How a token reaches its workspace. Every workspace has exactly one
+/// agent and one host token, and any number of approved grants.
+#[derive(Clone, PartialEq)]
+enum Access {
+    Agent,
+    /// The person's app: attaches as host, takes tabs over, admits agents.
+    Host,
+    /// An agent the person approved, by grant id.
+    Paired(String),
 }
 
 impl<W> Clone for Grant<W> {
     fn clone(&self) -> Self {
         match self {
             Grant::Owner => Grant::Owner,
-            Grant::Workspace(w) => Grant::Workspace(w.clone()),
+            Grant::Workspace(w, a) => Grant::Workspace(w.clone(), a.clone()),
+            Grant::Pairing => Grant::Pairing,
         }
     }
+}
+
+/// Each workspace once: by its agent token, of which it has exactly one.
+fn workspaces<W>(grants: &HashMap<[u8; 32], Grant<W>>) -> Vec<Arc<WorkspaceEntry<W>>> {
+    grants
+        .values()
+        .filter_map(|g| match g {
+            Grant::Workspace(w, Access::Agent) => Some(w.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The running browser, if any, and the generation of the last one started.
@@ -215,6 +245,8 @@ struct WorkspaceEntry<C> {
     /// Set for a workspace whose tabs live in a host app (#676): it has no
     /// context in the browser, and its tabs outlive any one host.
     hosted: Option<Arc<HostedContext>>,
+    /// Who may ask to join, who is asking, and the grants approved.
+    pairing: pairing::Pairing,
 }
 
 /// An event as a workspace's stream records it. A browser's exit carries
@@ -423,6 +455,8 @@ impl<E: Engine> Service<E> {
             files_dir: config.files_dir,
             max_loaded_tabs: config.max_loaded_tabs,
             host_timing: std::sync::Mutex::new(Timing::default()),
+            join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
+            next_grant: std::sync::atomic::AtomicU64::new(1),
         };
         (Arc::new(service), owner)
     }
@@ -511,11 +545,9 @@ impl<E: Engine> Service<E> {
     /// Ends every workspace's tab events of browser `generation` with
     /// `event`: that browser ended.
     async fn announce(&self, generation: u64, event: Event) {
-        for grant in self.grants.read().await.values() {
+        for w in workspaces(&*self.grants.read().await) {
             // A hosted workspace has no browser to lose.
-            if let Grant::Workspace(w) = grant
-                && w.hosted.is_none()
-            {
+            if w.hosted.is_none() {
                 w.events.end_feed(generation, event.clone());
             }
         }
@@ -626,9 +658,11 @@ impl<E: Engine> Service<E> {
     /// Serves an [`Op::Subscribe`] connection: the workspace's events from
     /// `events`, until the client sends anything or hangs up. A client that
     /// reads slowly only blocks this connection; the stream drops what it
-    /// cannot keep and says how much.
+    /// cannot keep and says how much. Join requests reach `host`
+    /// subscribers only.
     async fn stream_events(
         mut events: broadcast::Receiver<Recorded>,
+        host: bool,
         reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
         ahead: &mut Vec<u8>,
         write: &mut tokio::net::unix::OwnedWriteHalf,
@@ -640,6 +674,10 @@ impl<E: Engine> Service<E> {
             tokio::select! {
                 event = events.recv() => {
                     let event = match event {
+                        Ok(Recorded {
+                            event: Event::JoinRequested { .. } | Event::JoinEnded { .. },
+                            ..
+                        }) if !host => continue,
                         Ok(e) => e.event,
                         Err(broadcast::error::RecvError::Lagged(n)) => Event::Lagged { missed: Some(n) },
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -849,6 +887,15 @@ impl<E: Engine> Service<E> {
                     }
                 }
             }
+            Some(Ok(ClientMessage::Pair { protocol })) => {
+                if protocol != PROTOCOL_VERSION {
+                    let e = format!(
+                        "protocol {protocol} unsupported, service speaks {PROTOCOL_VERSION}"
+                    );
+                    return reject(&mut write, ErrorCode::BadRequest, e).await;
+                }
+                Grant::Pairing
+            }
             Some(Ok(ClientMessage::HostHello {
                 protocol,
                 token,
@@ -871,10 +918,22 @@ impl<E: Engine> Service<E> {
             Some(Err(e)) => return reject(&mut write, ErrorCode::BadRequest, e).await,
             None => return Ok(()),
         };
+        // A grant revoked between the lookup and here has no watch left.
+        let revoked = match &grant {
+            Grant::Workspace(w, Access::Paired(id)) => match w.pairing.watch(id) {
+                Some(revoked) => Some(revoked),
+                None => return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await,
+            },
+            _ => None,
+        };
         drop(handshake);
         let role = match &grant {
             Grant::Owner => Role::Owner,
-            Grant::Workspace(w) => Role::Workspace {
+            Grant::Pairing => Role::Pairing,
+            Grant::Workspace(w, Access::Host) => Role::Host {
+                workspace: w.id.clone(),
+            },
+            Grant::Workspace(w, _) => Role::Workspace {
                 workspace: w.id.clone(),
             },
         };
@@ -882,9 +941,19 @@ impl<E: Engine> Service<E> {
         let conn = self
             .next_connection
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let served = self.requests(&grant, conn, reader, ahead, write).await;
-        if let Grant::Workspace(w) = &grant {
+        let requests = self.requests(&grant, conn, reader, ahead, write);
+        // Revoking a grant closes its connections: dropping the requests
+        // drops the socket.
+        let served = match revoked {
+            Some(mut revoked) => tokio::select! {
+                served = requests => served,
+                _ = revoked.wait_for(|r| *r) => Ok(()),
+            },
+            None => requests.await,
+        };
+        if let Grant::Workspace(w, _) = &grant {
             w.events.claims.release_all(conn);
+            w.pairing.closed(conn, &|e| w.events.send(e));
             self.release_leases(w, conn).await;
         }
         served
@@ -912,25 +981,31 @@ impl<E: Engine> Service<E> {
         }
         let grant = self.grants.read().await.get(&digest(token)).cloned();
         let (workspace, hosted) = match grant {
-            Some(Grant::Workspace(w)) => match &w.hosted {
+            Some(Grant::Workspace(w, Access::Host)) => match &w.hosted {
                 Some(h) => (w.id.clone(), h.clone()),
                 None => {
                     let e = "this workspace is not hosted";
                     return reject(&mut write, ErrorCode::Forbidden, e).await;
                 }
             },
+            Some(Grant::Workspace(..)) => {
+                let e = "only the workspace's host token can host it";
+                return reject(&mut write, ErrorCode::Forbidden, e).await;
+            }
             Some(Grant::Owner) => {
                 let e = "an owner token cannot host a workspace";
                 return reject(&mut write, ErrorCode::Forbidden, e).await;
             }
-            None => return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await,
+            Some(Grant::Pairing) | None => {
+                return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await;
+            }
         };
         let Ok(mut session) = hosted.attach(declared) else {
             let e = "this workspace already has a live host";
             return reject(&mut write, ErrorCode::HostTaken, e).await;
         };
         drop(handshake);
-        let role = Role::Workspace { workspace };
+        let role = Role::Host { workspace };
         send(&mut write, &ServerMessage::Welcome { role }).await?;
         let gone = session.gone();
         let mut calls = session.take_calls();
@@ -1039,7 +1114,11 @@ impl<E: Engine> Service<E> {
         while let Some(msg) = read_message(&mut reader, &mut ahead, MAX_LINE).await? {
             let (id, op) = match msg {
                 Ok(ClientMessage::Request { id, op }) => (id, op),
-                Ok(ClientMessage::Hello { .. } | ClientMessage::HostHello { .. }) => {
+                Ok(
+                    ClientMessage::Hello { .. }
+                    | ClientMessage::HostHello { .. }
+                    | ClientMessage::Pair { .. },
+                ) => {
                     return reject(&mut write, ErrorCode::BadRequest, "already authenticated")
                         .await;
                 }
@@ -1049,11 +1128,14 @@ impl<E: Engine> Service<E> {
                 }
                 Err(e) => return reject(&mut write, ErrorCode::BadRequest, e).await,
             };
-            if let (Op::Subscribe, Grant::Workspace(w)) = (&op, grant)
+            if let (Op::Subscribe, Grant::Workspace(w, access)) = (&op, grant)
                 && self.caps(w).contains(&Capability::Events)
             {
                 // Subscribed before the reply, so no event after it is lost.
                 let events = w.events.sender.subscribe();
+                let host = *access == Access::Host;
+                let announce = |e| w.events.send(e);
+                let _listening = host.then(|| w.pairing.host_subscribed(&announce));
                 let result = Outcome::Ok(Reply::Done);
                 let done = ServerMessage::Response {
                     id,
@@ -1061,9 +1143,10 @@ impl<E: Engine> Service<E> {
                     notice: None,
                 };
                 send(&mut write, &done).await?;
-                return Self::stream_events(events, &mut reader, &mut ahead, &mut write).await;
+                return Self::stream_events(events, host, &mut reader, &mut ahead, &mut write)
+                    .await;
             }
-            if let (Op::NoteClaims { holder }, Grant::Workspace(w)) = (&op, grant)
+            if let (Op::NoteClaims { holder }, Grant::Workspace(w, _)) = (&op, grant)
                 && self.caps(w).contains(&Capability::Events)
             {
                 let result = if holder.trim().is_empty() || holder.len() > claims::MAX_HOLDER {
@@ -1115,7 +1198,7 @@ impl<E: Engine> Service<E> {
                 Ok(reply) => Outcome::Ok(reply),
                 Err(body) => Outcome::Err(body),
             };
-            if let (Some(notice), Grant::Workspace(w)) = (&notice, grant) {
+            if let (Some(notice), Grant::Workspace(w, _)) = (&notice, grant) {
                 let notice = streamed_notice(notice);
                 w.events.send(Event::Notice { notice });
             }
@@ -1131,17 +1214,38 @@ impl<E: Engine> Service<E> {
         conn: u64,
         op: Op,
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
-        let (ws, mut op) = match (grant, op) {
+        let (ws, access, mut op) = match (grant, op) {
+            (Grant::Pairing, op) => return (self.pair(op).await, None),
+            (_, Op::ListJoinable | Op::RequestJoin { .. }) => {
+                let denied = forbidden("only a connection that sent pair asks to join");
+                return (Err(denied), None);
+            }
             (Grant::Owner, Op::CreateWorkspace { engine }) => {
                 return (self.create_workspace(engine).await, None);
             }
             (Grant::Owner, _) => return (Err(forbidden("an owner token cannot use pages")), None),
-            (Grant::Workspace(_), Op::CreateWorkspace { .. }) => {
+            (Grant::Workspace(..), Op::CreateWorkspace { .. }) => {
                 let denied = forbidden("a workspace token cannot create workspaces");
                 return (Err(denied), None);
             }
-            (Grant::Workspace(w), op) => (w, op),
+            (Grant::Workspace(w, access), op) => (w, access, op),
         };
+        let host_only = matches!(
+            op,
+            Op::Takeover { .. }
+                | Op::SetJoinable { .. }
+                | Op::Focused
+                | Op::AnswerJoin { .. }
+                | Op::ListGrants
+                | Op::RevokeGrant { .. }
+        );
+        if host_only && *access != Access::Host {
+            let denied = forbidden("only the workspace's host token may do this");
+            return (Err(denied), None);
+        }
+        if let Some(admitted) = self.admit(ws, conn, &op).await {
+            return (admitted, None);
+        }
         let caps = self.caps(ws);
         if let Some(needed) = capability(&op)
             && !caps.contains(&needed)
@@ -1228,7 +1332,14 @@ impl<E: Engine> Service<E> {
     ) -> Result<Reply, ErrorBody> {
         let workspace = entry.id.as_str();
         match op {
-            Op::CreateWorkspace { .. } => unreachable!("handled above"),
+            Op::CreateWorkspace { .. }
+            | Op::ListJoinable
+            | Op::RequestJoin { .. }
+            | Op::SetJoinable { .. }
+            | Op::Focused
+            | Op::AnswerJoin { .. }
+            | Op::ListGrants
+            | Op::RevokeGrant { .. } => unreachable!("handled in run"),
             Op::OpenTab { url } => {
                 let tab = ws.open_tab(url.as_deref()).await.map_err(error)?;
                 Ok(Reply::Tab { tab: tab.0 })
@@ -1827,16 +1938,7 @@ impl<E: Engine> Service<E> {
         let Some(generation) = self.current_generation().await else {
             return;
         };
-        let workspaces: Vec<_> = self
-            .grants
-            .read()
-            .await
-            .values()
-            .filter_map(|g| match g {
-                Grant::Workspace(w) => Some(w.clone()),
-                Grant::Owner => None,
-            })
-            .collect();
+        let workspaces = workspaces(&*self.grants.read().await);
         for w in workspaces {
             let context = match &w.binding.lock().await.context {
                 Some((g, c)) if *g == generation => c.clone(),
@@ -1911,23 +2013,179 @@ impl<E: Engine> Service<E> {
             .next_workspace
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = format!("w{n}");
-        let token = random_hex();
-        self.grants.write().await.insert(
+        let entry = Arc::new(WorkspaceEntry {
+            id: id.clone(),
+            binding: tokio::sync::Mutex::new(binding),
+            evidence: std::sync::Mutex::default(),
+            notes: std::sync::Mutex::default(),
+            events,
+            leases: lease::Leases::default(),
+            hosted,
+            pairing: pairing::Pairing::default(),
+        });
+        let (token, host_token) = (random_hex(), random_hex());
+        let mut grants = self.grants.write().await;
+        grants.insert(
             digest(&token),
-            Grant::Workspace(Arc::new(WorkspaceEntry {
-                id: id.clone(),
-                binding: tokio::sync::Mutex::new(binding),
-                evidence: std::sync::Mutex::default(),
-                notes: std::sync::Mutex::default(),
-                events,
-                leases: lease::Leases::default(),
-                hosted,
-            })),
+            Grant::Workspace(entry.clone(), Access::Agent),
         );
+        grants.insert(digest(&host_token), Grant::Workspace(entry, Access::Host));
         Ok(Reply::Workspace {
             workspace: id,
             token,
+            host_token,
         })
+    }
+
+    /// How long a join request waits for the person (60 s unless set).
+    pub fn set_join_timeout(&self, timeout: Duration) {
+        *lock(&self.join_timeout) = timeout;
+    }
+
+    /// Serves a pairing connection's request.
+    async fn pair(&self, op: Op) -> Result<Reply, ErrorBody> {
+        let all = workspaces(&*self.grants.read().await);
+        match op {
+            Op::ListJoinable => {
+                let host_connected = all.iter().any(|w| {
+                    w.hosted
+                        .as_ref()
+                        .is_some_and(|h| h.capabilities().is_some())
+                });
+                let mut workspaces: Vec<Joinable> = all
+                    .iter()
+                    .filter_map(|w| {
+                        let (title, focused_unix_ms) = w.pairing.advert()?;
+                        Some(Joinable {
+                            workspace: w.id.clone(),
+                            title,
+                            focused_unix_ms,
+                        })
+                    })
+                    .collect();
+                workspaces.sort_by(|a, b| {
+                    let recent = b.focused_unix_ms.cmp(&a.focused_unix_ms);
+                    recent.then_with(|| a.workspace.cmp(&b.workspace))
+                });
+                Ok(Reply::Joinable {
+                    host_connected,
+                    workspaces,
+                })
+            }
+            Op::RequestJoin { workspace, name } => {
+                let w = all.into_iter().find(|w| w.id == workspace);
+                let w = w.ok_or_else(pairing::not_joinable)?;
+                let announce = |e| w.events.send(e);
+                let mut waiting = w.pairing.ask(name, &announce)?;
+                let timeout = *lock(&self.join_timeout);
+                let answer = match tokio::time::timeout(timeout, &mut waiting.answer).await {
+                    Ok(Ok(answer)) => answer,
+                    Ok(Err(_)) => pairing::Answer::HostGone,
+                    Err(_) if w.pairing.expire(waiting.request, &announce) => {
+                        let e = "nobody answered the join request in time";
+                        return Err(err(ErrorCode::JoinTimeout, e));
+                    }
+                    // Answered just as time ran out: that answer stands.
+                    Err(_) => waiting
+                        .answer
+                        .try_recv()
+                        .unwrap_or(pairing::Answer::HostGone),
+                };
+                match answer {
+                    pairing::Answer::Allow { grant, token } => Ok(Reply::Joined {
+                        workspace,
+                        grant,
+                        token,
+                    }),
+                    pairing::Answer::Deny => {
+                        Err(err(ErrorCode::JoinDenied, "the person denied the request"))
+                    }
+                    pairing::Answer::HostGone => {
+                        let e = "the browser window that would answer is gone";
+                        Err(err(ErrorCode::HostGone, e))
+                    }
+                }
+            }
+            _ => Err(forbidden(
+                "a pairing connection may only list joinable workspaces and ask to join",
+            )),
+        }
+    }
+
+    /// Serves the host-only operations that admit agents; `None` for any
+    /// other operation.
+    async fn admit(
+        &self,
+        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        conn: u64,
+        op: &Op,
+    ) -> Option<Result<Reply, ErrorBody>> {
+        let announce = |e| ws.events.send(e);
+        let reply = match op {
+            Op::SetJoinable { title } => {
+                if let Some(title) = title
+                    && let Err(e) = pairing::check_label("a window title", title)
+                {
+                    return Some(Err(e));
+                }
+                ws.pairing.set_advert(conn, title.clone(), &announce);
+                Ok(Reply::Done)
+            }
+            Op::Focused => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                ws.pairing.focus(now);
+                Ok(Reply::Done)
+            }
+            Op::AnswerJoin {
+                request,
+                allow: false,
+            } => ws
+                .pairing
+                .answer(*request, None, &announce)
+                .map(|_| Reply::Done),
+            Op::AnswerJoin {
+                request,
+                allow: true,
+            } => {
+                let n = self
+                    .next_grant
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let grant = format!("g{n}");
+                let token = random_hex();
+                let d = digest(&token);
+                // The grant is recorded and its token works before anyone
+                // hears of the approval: the requester cannot connect with
+                // the token until this lock is released.
+                let mut grants = self.grants.write().await;
+                let approval = pairing::Approval {
+                    grant: grant.clone(),
+                    token,
+                    digest: d,
+                };
+                match ws.pairing.answer(*request, Some(approval), &announce) {
+                    Ok(true) => {
+                        grants.insert(d, Grant::Workspace(ws.clone(), Access::Paired(grant)));
+                        Ok(Reply::Done)
+                    }
+                    Ok(false) => Ok(Reply::Done),
+                    Err(e) => Err(e),
+                }
+            }
+            Op::ListGrants => Ok(Reply::Grants {
+                grants: ws.pairing.grants(),
+            }),
+            Op::RevokeGrant { grant } => match ws.pairing.revoke(grant) {
+                Ok(d) => {
+                    self.grants.write().await.remove(&d);
+                    Ok(Reply::Done)
+                }
+                Err(e) => Err(e),
+            },
+            _ => return None,
+        };
+        Some(reply)
     }
 }
 
@@ -2051,8 +2309,12 @@ async fn hand_back<C: Context>(
 }
 
 fn forbidden(message: &str) -> ErrorBody {
+    err(ErrorCode::Forbidden, message)
+}
+
+fn err(code: ErrorCode, message: &str) -> ErrorBody {
     ErrorBody {
-        code: ErrorCode::Forbidden,
+        code,
         message: message.into(),
     }
 }
@@ -2471,7 +2733,14 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::NoteAnswer { .. }
         | Op::NoteResolve { .. }
         | Op::NoteReopen { .. }
-        | Op::NoteImage { .. } => None,
+        | Op::NoteImage { .. }
+        | Op::ListJoinable
+        | Op::RequestJoin { .. }
+        | Op::SetJoinable { .. }
+        | Op::Focused
+        | Op::AnswerJoin { .. }
+        | Op::ListGrants
+        | Op::RevokeGrant { .. } => None,
     }
 }
 
@@ -2523,7 +2792,14 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Takeover { .. }
         | Op::HandBack { .. }
         | Op::NoteClaim { .. }
-        | Op::NoteRelease { .. } => None,
+        | Op::NoteRelease { .. }
+        | Op::ListJoinable
+        | Op::RequestJoin { .. }
+        | Op::SetJoinable { .. }
+        | Op::Focused
+        | Op::AnswerJoin { .. }
+        | Op::ListGrants
+        | Op::RevokeGrant { .. } => None,
     }
 }
 
@@ -2531,6 +2807,13 @@ fn needs_page(op: &Op) -> Option<&str> {
 /// check their own.
 fn capability(op: &Op) -> Option<Capability> {
     Some(match op {
+        Op::ListJoinable
+        | Op::RequestJoin { .. }
+        | Op::SetJoinable { .. }
+        | Op::Focused
+        | Op::AnswerJoin { .. }
+        | Op::ListGrants
+        | Op::RevokeGrant { .. } => return None,
         Op::CreateWorkspace { .. }
         | Op::Workflow { .. }
         | Op::Evidence { .. }

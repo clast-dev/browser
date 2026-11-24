@@ -43,6 +43,7 @@ async fn connect_retries_the_crash_receipt_without_an_exit_event() {
         socket,
         state_dir: None,
         token: Some("test".into()),
+        host_token: None,
     };
     let service = tokio::spawn(async move {
         let mut events = accept(&listener).await;

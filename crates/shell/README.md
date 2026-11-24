@@ -3,16 +3,17 @@
 The macOS shell opens a standalone browser window with tabs, an address bar,
 history controls and a native WebKit page view. With a running
 `clast-browserd`, it creates a hosted workspace by default. Set
-`CLAST_BROWSER_TOKEN` to reopen an existing hosted workspace. The shell
-attaches the host before it starts its SDK session, using the same token on
+`CLAST_BROWSER_HOST_TOKEN` (and `CLAST_BROWSER_TOKEN`, the agents' token, for
+**Copy Workspace Token**) to reopen an existing hosted workspace. The shell
+attaches the host before it starts its SDK session, using the host token on
 both connections. Only one host can attach to a workspace at a time.
-If the token belongs to a non-hosted workspace or a workspace with a live
-host, the shell explains the refusal. Choose **Open Fresh Hosted Workspace**
+If the token is not a hosted workspace's host token, or the workspace has a
+live host, the shell explains the refusal. Choose **Open Fresh Hosted Workspace**
 to start over in the same window when the service's state directory is
 available. Creating that workspace requires its owner token.
 
 If the host disconnects, the shell does not reattach in place. To reopen a
-workspace, relaunch with its hosted workspace token once the old host has
+workspace, relaunch with its host token once the old host has
 disconnected. A relaunch without a token creates a fresh workspace.
 
 The shell uses the public SDK for all service calls and the app-side

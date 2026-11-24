@@ -311,8 +311,9 @@ pub struct Session {
 }
 
 impl Session {
+    /// Connects as the person ([`Endpoint::person_token`]).
     pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
-        let token = endpoint.workspace_token().await?;
+        let token = endpoint.person_token().await?;
         let events = subscribe(endpoint, &token).await?;
         let mut requests = Client::connect(&endpoint.socket, &token).await?;
         let mut frame = Frame::default();

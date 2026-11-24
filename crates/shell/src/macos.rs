@@ -86,7 +86,8 @@ const PAGE_INSET: f32 = 8.;
 const INSPECT_HINT: &str = "Inspection is on for this tab. In Safari, choose Develop → Inspect Apps and Devices, then this page. No Develop menu? Turn on Safari Settings → Advanced → Show features for web developers.";
 
 enum Update {
-    Ready(Frame, Arc<AppKitHost>, String),
+    /// The agents' workspace token, when known, for Copy Workspace Token.
+    Ready(Frame, Arc<AppKitHost>, Option<String>),
     Changed(Frame),
     PickerChanged(Tab, Option<PickerState>),
     Selected(Frame),
@@ -98,7 +99,7 @@ enum Update {
 
 async fn drive(
     endpoint: Endpoint,
-    token: String,
+    token: Option<String>,
     host: AppKitHost,
     mut actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
@@ -106,7 +107,7 @@ async fn drive(
 ) {
     async fn run(
         endpoint: Endpoint,
-        token: String,
+        token: Option<String>,
         mut host: AppKitHost,
         actions: &mut mpsc::Receiver<Action>,
         updates: &mpsc::Sender<Update>,
@@ -243,7 +244,8 @@ async fn drive(
                     let now = Instant::now();
                     let candidates = idle.candidates(session.frame().tabs(), now, pressure);
                     idle.attempted(&candidates, now);
-                    sweep = Sweep::start(&endpoint, &token, &host, candidates);
+                    let person = endpoint.host_token.as_deref().unwrap_or_default();
+                    sweep = Sweep::start(&endpoint, person, &host, candidates);
                     continue;
                 },
             };
@@ -546,7 +548,7 @@ impl Shell {
             Update::Ready(frame, host, token) => {
                 self.connected = true;
                 self.page.host = Some(host);
-                self.workspace_token = Some(token);
+                self.workspace_token = token;
                 frame
             }
             Update::Changed(frame) | Update::Selected(frame) => frame,
@@ -808,7 +810,7 @@ async fn connect_workspace(
     endpoint: Result<Endpoint, Error>,
     runtime: &tokio::runtime::Handle,
     updates: &mpsc::Sender<Update>,
-) -> Result<Option<(Endpoint, String, AppKitHost)>, String> {
+) -> Result<Option<(Endpoint, Option<String>, AppKitHost)>, String> {
     let mut endpoint = endpoint.map_err(|error| error.to_string())?;
     let probe = endpoint.clone();
     runtime
@@ -818,20 +820,25 @@ async fn connect_workspace(
         .map_err(|error| error.to_string())?;
     loop {
         let resolve = endpoint.clone();
-        let token = runtime
-            .spawn(async move { resolve.hosted_workspace_token().await })
+        let tokens = runtime
+            .spawn(async move { resolve.hosted_workspace().await })
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
         let mtm = MainThreadMarker::new().expect("AppKit startup runs on the main thread");
         let result = runtime
-            .spawn(AppKitHost::connect(mtm, &endpoint.socket, &token))
+            .spawn(AppKitHost::connect(
+                mtm,
+                &endpoint.socket,
+                &tokens.host_token,
+            ))
             .await
             .map_err(|error| error.to_string())?;
         let message = match result {
             Ok(host) => {
-                endpoint.token = Some(token.clone());
-                return Ok(Some((endpoint, token, host)));
+                endpoint.host_token = Some(tokens.host_token);
+                endpoint.token.clone_from(&tokens.token);
+                return Ok(Some((endpoint, tokens.token, host)));
             }
             Err(ViewError::Service(Error::Service(error)))
                 if error.code == ErrorCode::HostTaken =>
@@ -841,7 +848,7 @@ async fn connect_workspace(
             Err(ViewError::Service(Error::Service(error)))
                 if error.code == ErrorCode::Forbidden =>
             {
-                "This token is not for a hosted workspace."
+                "This token is not a hosted workspace's host token."
             }
             Err(error) => return Err(error.to_string()),
         };
@@ -852,6 +859,7 @@ async fn connect_workspace(
             return Ok(None);
         }
         endpoint.token = None;
+        endpoint.host_token = None;
     }
 }
 

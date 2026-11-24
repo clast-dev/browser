@@ -2492,7 +2492,7 @@ async fn a_leased_tab_that_closes_itself_frees_its_lease() {
         .create_workspace()
         .await
         .unwrap();
-    let mut person = Client::connect(&service.socket, &grant.token)
+    let mut person = Client::connect(&service.socket, &grant.host_token)
         .await
         .unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)

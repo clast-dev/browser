@@ -35,7 +35,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         owner
             .create_hosted_workspace()
             .await
-            .map(|grant| grant.token)
+            .map(|grant| grant.host_token)
     })?;
     let mtm = MainThreadMarker::new().expect("sample runs on the AppKit thread");
     let app = NSApplication::sharedApplication(mtm);

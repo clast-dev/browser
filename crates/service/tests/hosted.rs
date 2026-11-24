@@ -27,6 +27,8 @@ struct Env {
     socket: std::path::PathBuf,
     service: Arc<Service<FakeEngine>>,
     owner: String,
+    /// Each hosted workspace's host token, by its agent token.
+    host_tokens: Mutex<std::collections::HashMap<String, String>>,
     _dir: tempfile::TempDir,
 }
 
@@ -40,23 +42,36 @@ async fn start() -> Env {
         socket,
         service,
         owner,
+        host_tokens: Mutex::default(),
         _dir: dir,
     }
 }
 
 impl Env {
+    /// A new hosted workspace's agent token; [`Env::host`] attaches with
+    /// its host token.
     async fn hosted_workspace(&self) -> String {
         let mut owner = Client::connect(&self.socket, &self.owner).await.unwrap();
-        owner.create_hosted_workspace().await.unwrap().token
+        let grant = owner.create_hosted_workspace().await.unwrap();
+        let mut hosts = self.host_tokens.lock().unwrap();
+        hosts.insert(grant.token.clone(), grant.host_token);
+        grant.token
+    }
+
+    fn host_token(&self, token: &str) -> String {
+        self.host_tokens.lock().unwrap()[token].clone()
     }
 
     async fn client(&self, token: &str) -> Client {
         Client::connect(&self.socket, token).await.unwrap()
     }
 
-    /// A host app whose views are a fresh fake context.
+    /// A host app whose views are a fresh fake context, for the workspace
+    /// whose agent token is `token`.
     async fn host(&self, token: &str) -> FakeHost {
-        FakeHost::connect(&self.socket, token).await.unwrap()
+        FakeHost::connect(&self.socket, &self.host_token(token))
+            .await
+            .unwrap()
     }
 }
 
@@ -71,9 +86,13 @@ async fn endpoint_mints_a_hosted_workspace_and_reuses_an_explicit_token() {
         socket: env.socket.clone(),
         state_dir: Some(state_dir),
         token: None,
+        host_token: None,
     };
-    let token = endpoint.hosted_workspace_token().await.unwrap();
-    let _host = env.host(&token).await;
+    let tokens = endpoint.hosted_workspace().await.unwrap();
+    let token = tokens.token.clone().unwrap();
+    let _host = FakeHost::connect(&env.socket, &tokens.host_token)
+        .await
+        .unwrap();
     let mut agent = env.client(&token).await;
     let tab = agent.open_tab(None).await.unwrap();
     assert_eq!(agent.list_tabs().await.unwrap()[0].tab, tab);
@@ -82,8 +101,26 @@ async fn endpoint_mints_a_hosted_workspace_and_reuses_an_explicit_token() {
         socket: env.socket.with_extension("missing"),
         state_dir: None,
         token: Some(token.clone()),
+        host_token: Some(tokens.host_token.clone()),
     };
-    assert_eq!(explicit.hosted_workspace_token().await.unwrap(), token);
+    let again = explicit.hosted_workspace().await.unwrap();
+    assert_eq!(again.host_token, tokens.host_token);
+    assert_eq!(again.token, Some(token.clone()));
+
+    // The agents' token alone names a workspace the app cannot host: it is
+    // refused, never replaced with a new workspace.
+    let agent_only = Endpoint {
+        host_token: None,
+        ..endpoint.clone()
+    };
+    let agent_only = Endpoint {
+        token: Some(token),
+        ..agent_only
+    };
+    assert!(agent_only.hosted_workspace().await.is_err());
+    // Only the first mint above made a workspace (w1).
+    let mut owner = env.client(&env.owner).await;
+    assert_eq!(owner.create_workspace().await.unwrap().workspace, "w2");
 }
 
 /// The app side: a fake context behind a host connection.
@@ -865,9 +902,11 @@ async fn a_hosted_snapshot_scopes_to_a_root_after_a_host_change() {
 async fn a_hosted_root_is_unsupported_without_the_host_capability() {
     let env = start().await;
     let token = env.hosted_workspace().await;
-    let (_calls, _host) = Host::connect(&env.socket, &token, "old host", &["open", "snapshot"])
-        .await
-        .unwrap();
+    let host_token = env.host_token(&token);
+    let (_calls, _host) =
+        Host::connect(&env.socket, &host_token, "old host", &["open", "snapshot"])
+            .await
+            .unwrap();
     let mut client = env.client(&token).await;
     let scope = SnapshotScope {
         root: Some(Target::Ref("e1".into())),
@@ -884,7 +923,8 @@ async fn a_hosted_root_is_unsupported_without_the_host_capability() {
 async fn note_markers_are_unsupported_without_the_host_capability() {
     let env = start().await;
     let token = env.hosted_workspace().await;
-    let (_calls, _host) = Host::connect(&env.socket, &token, "old host", &["open"])
+    let host_token = env.host_token(&token);
+    let (_calls, _host) = Host::connect(&env.socket, &host_token, "old host", &["open"])
         .await
         .unwrap();
     let mut client = env.client(&token).await;
@@ -918,7 +958,7 @@ async fn press_and_fill_reach_a_host_that_declares_them() {
     let env = start().await;
     let token = env.hosted_workspace().await;
     let caps = ["open", "snapshot", "press", "fill"];
-    let (mut calls, sender) = Host::connect(&env.socket, &token, "keys", &caps)
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "keys", &caps)
         .await
         .unwrap();
     // Each call's page revision and op.
@@ -1097,7 +1137,10 @@ async fn a_second_host_gets_host_taken_and_only_hosted_workspaces_take_hosts() {
     let token = env.hosted_workspace().await;
     let first = env.host(&token).await;
 
-    let err = FakeHost::connect(&env.socket, &token).await.err().unwrap();
+    let err = FakeHost::connect(&env.socket, &env.host_token(&token))
+        .await
+        .err()
+        .unwrap();
     assert_eq!(err.code(), Some(ErrorCode::HostTaken), "{err}");
     // The first host is unharmed.
     let mut agent = env.client(&token).await;
@@ -1107,7 +1150,7 @@ async fn a_second_host_gets_host_taken_and_only_hosted_workspaces_take_hosts() {
     first.quit().await;
     let mut retry = 0;
     let second = loop {
-        match FakeHost::connect(&env.socket, &token).await {
+        match FakeHost::connect(&env.socket, &env.host_token(&token)).await {
             Ok(h) => break h,
             Err(e) if e.code() == Some(ErrorCode::HostTaken) && retry < 100 => {
                 retry += 1;
@@ -1117,6 +1160,10 @@ async fn a_second_host_gets_host_taken_and_only_hosted_workspaces_take_hosts() {
         }
     };
     second.quit().await;
+
+    // Only the host token hosts: never the agents' token (#814).
+    let err = FakeHost::connect(&env.socket, &token).await.err().unwrap();
+    assert_eq!(err.code(), Some(ErrorCode::Forbidden), "{err}");
 
     // A default workspace has no host role, nor does the owner.
     let mut owner = env.client(&env.owner).await;
@@ -1400,7 +1447,7 @@ async fn a_call_queued_behind_the_reopen_reports_the_reload() {
     eventually!("host loss", agent.snapshot(&tab).await.is_err());
 
     // The host holds its answer to the reopen while a snapshot queues up.
-    let second = FakeHost::connect_with(&env.socket, &token, true)
+    let second = FakeHost::connect_with(&env.socket, &env.host_token(&token), true)
         .await
         .unwrap();
     let snapshot = tokio::spawn(async move {
@@ -1444,7 +1491,7 @@ async fn a_reopen_the_host_rejects_closes_the_tab() {
     eventually!("host loss", agent.snapshot(&tab).await.is_err());
 
     // The second host refuses; wait for it to be asked, then for the verdict.
-    let second = FakeHost::connect_rejecting(&env.socket, &token).await;
+    let second = FakeHost::connect_rejecting(&env.socket, &env.host_token(&token)).await;
     next_event(
         &mut events,
         |e| matches!(e, Event::TabClosed { tab: t } if *t == tab.0),
@@ -1468,7 +1515,7 @@ async fn a_host_that_never_answers_its_reopens_is_dropped_whatever_else_it_says(
     let (agent, tab) = with_tab(&env, &token).await;
     first.quit().await;
 
-    let second = FakeHost::connect_with(&env.socket, &token, true)
+    let second = FakeHost::connect_with(&env.socket, &env.host_token(&token), true)
         .await
         .unwrap();
     let chatter = {
@@ -1487,7 +1534,7 @@ async fn a_host_that_never_answers_its_reopens_is_dropped_whatever_else_it_says(
     // Another host can take over once the silent one is dropped.
     within("the silent host to be dropped", async {
         loop {
-            match FakeHost::connect(&env.socket, &token).await {
+            match FakeHost::connect(&env.socket, &env.host_token(&token)).await {
                 Ok(h) => break h.quit().await,
                 Err(e) if e.code() == Some(ErrorCode::HostTaken) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1601,7 +1648,7 @@ async fn a_host_that_sends_but_never_reads_is_dropped() {
     assert_eq!(err.code(), Some(ErrorCode::OutcomeUnknown), "{err}");
     within("the stalled host to be dropped", async {
         loop {
-            match FakeHost::connect(&env.socket, &token).await {
+            match FakeHost::connect(&env.socket, &env.host_token(&token)).await {
                 Ok(h) => break h.quit().await,
                 Err(e) if e.code() == Some(ErrorCode::HostTaken) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;

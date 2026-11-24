@@ -32,7 +32,9 @@ The first start downloads the pinned Chromium ([docs/chromium.md](docs/chromium.
 into the user cache directory. Override the location with `--cache-dir` or
 `CLAST_BROWSER_CACHE`; `--chrome PATH` uses another build.
 The owner token is in `<state-dir>/owner-token`. An owner connection can only
-create workspaces; each returned token opens one workspace. Set
+create workspaces. Each workspace comes with two tokens: `token` for agents and
+`host_token` for the person's app, which alone attaches as host, takes tabs
+over and admits agents ([Joining by approval](#joining-by-approval)). Set
 `CLAST_BROWSER_NO_SANDBOX=1` where the kernel blocks Chromium's sandbox, such as
 Ubuntu 24.04 CI runners.
 
@@ -356,9 +358,10 @@ expose the picker.
 ## Takeover
 
 A person takes a tab from the agents with `takeover` (SDK: `Client::take_over`)
-and gives it back with `hand_back`. The lease belongs to the connection that
-took it, so the shell and the agents share one workspace token on separate
-connections. While it lasts:
+and gives it back with `hand_back`. Only a connection with the workspace's
+host token may take a tab; an agent token or grant gets `forbidden`, so an
+agent never marks a tab as under human control. The lease belongs to the
+connection that took it. While it lasts:
 
 - Other connections' `navigate`, `back`, `forward`, `reload`, `stop`, `click`,
   `type` and `close_tab` on the tab answer `under_human_control`. A workflow
@@ -442,13 +445,37 @@ An owner can create a workspace with `create_workspace{engine: "hosted"}` (SDK:
 `Client::create_hosted_workspace`). Its tabs live in an app that shows the page
 views, not in the service's browser; the service stays the one authority for
 tab ids, titles, URLs and page revisions. The app connects with the
-workspace token as its host (`sdk::host::Host::connect`, a second connection
+workspace's host token as its host (`sdk::host::Host::connect`, a second connection
 on the same socket, `host_hello`), receives each engine call as a `host_call`
 (`open_tab`, `navigate`, `click`, `snapshot`, `pick_start`, ...), answers with
 `host_reply` and reports the view with `host_event` (`committed`, `title`,
-`view`, `picked`, ...). Agents and the app's own client use the same token on
-ordinary connections. One host per workspace: a second gets `host_taken`.
-`docs/view-hosting.md` has the design.
+`view`, `picked`, ...). The app's own client uses the host token too; agents
+use the workspace token or a grant. One host per workspace: a second gets
+`host_taken`. `docs/view-hosting.md` has the design.
+
+### Joining by approval
+
+An agent with no token asks to join the window a person is looking at (#814).
+It connects with `pair` instead of `hello` (SDK: `Client::pair`), which allows
+two calls only:
+
+- `list_joinable`: the workspaces open to join requests (id, window title,
+  last focus time), most recently focused first, and whether any host app is
+  connected. A connected host that lists nothing means the person has not
+  allowed joining.
+- `request_join{workspace, name}`: waits for the person's answer. Approval
+  returns a grant token on that connection only; otherwise `join_denied`,
+  `join_timeout` (60 s), `host_gone` or `not_joinable`.
+
+The person's app holds the host token. It makes the workspace joinable with
+`set_joinable{title}` for as long as that connection lasts, reports focus with
+`focused`, sees `join_requested` and `join_ended` events on its subscription
+(agents' subscriptions never do), and answers with `answer_join`. A request
+ends `host_gone` when no host subscription is left or the advertising
+connection closes, and ends when its asker hangs up. `list_grants` and
+`revoke_grant` manage approved agents; revoking closes the grant's connections
+and its token stops working. A grant reaches the workspace like the workspace
+token and survives reconnects until revoked.
 
 - No host, or a call that never reached it: `host_unavailable` (retry later).
 - A change (navigate, back, forward, reload, click, type, open or close a

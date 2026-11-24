@@ -3,7 +3,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use block2::RcBlock;
-use clast_browser_sdk::{Client, ErrorCode, Event, LoadState, Notice, Subscription, Tab};
+use clast_browser_sdk::{
+    Client, ErrorCode, Event, LoadState, Notice, Subscription, Tab, WorkspaceGrant,
+};
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
@@ -46,11 +48,13 @@ pub(super) fn run() {
     application.finishLaunching();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let daemon = runtime.block_on(Daemon::start());
-    let token = runtime.block_on(daemon.workspace());
+    let grant = runtime.block_on(daemon.workspace());
+    // The app's own connections use the host token.
+    let token = grant.host_token.clone();
     let mut host = drive(&runtime, AppKitHost::connect(mtm, daemon.socket(), &token)).unwrap();
     let mut events = host.take_view_events().unwrap();
     assert_eq!(events.try_recv(), Ok(ViewEvent::Attached));
-    let mut clients = drive(&runtime, Clients::connect(daemon.socket(), &token));
+    let mut clients = drive(&runtime, Clients::connect(daemon.socket(), &grant));
     assert_eq!(events.try_recv(), Ok(ViewEvent::Ready(clients.tab.clone())));
     let window = test_window(mtm, NSWindowStyleMask::Titled);
     let parent = window.contentView().unwrap();
@@ -840,9 +844,11 @@ struct Clients {
 }
 
 impl Clients {
-    async fn connect(socket: &std::path::Path, token: &str) -> Self {
-        let mut app = Client::connect(socket, token).await.unwrap();
-        let agent = Client::connect(socket, token).await.unwrap();
+    /// The app acts for the person with the host token; the agent has the
+    /// agents' token.
+    async fn connect(socket: &std::path::Path, grant: &WorkspaceGrant) -> Self {
+        let mut app = Client::connect(socket, &grant.host_token).await.unwrap();
+        let agent = Client::connect(socket, &grant.token).await.unwrap();
         let tab = app.open_tab(Some(FIRST)).await.unwrap();
         Self { app, agent, tab }
     }
@@ -1068,7 +1074,7 @@ impl Daemon {
         &self.socket
     }
 
-    async fn workspace(&self) -> String {
+    async fn workspace(&self) -> WorkspaceGrant {
         let owner = std::fs::read_to_string(self.state.path().join("owner-token")).unwrap();
         Client::connect(self.socket(), &owner)
             .await
@@ -1076,7 +1082,6 @@ impl Daemon {
             .create_hosted_workspace()
             .await
             .unwrap()
-            .token
     }
 }
 

@@ -61,9 +61,17 @@ pub enum ClientMessage {
         id: u64,
         op: Op,
     },
+    /// Opens a pairing connection: a client with no token asks to join a
+    /// workspace the person shows (#814). It may only send
+    /// [`Op::ListJoinable`] and [`Op::RequestJoin`]; the service answers
+    /// [`ServerMessage::Welcome`] with [`Role::Pairing`].
+    Pair {
+        protocol: u32,
+    },
     /// Opens a host connection (see `docs/view-hosting.md`): the first
     /// message of a connection that hosts a hosted workspace's tabs instead
-    /// of using them. `token` is the workspace's; `engine` names what drives
+    /// of using them. `token` is the workspace's host token
+    /// ([`Reply::Workspace`]'s `host_token`); `engine` names what drives
     /// the views (informational) and `capabilities` the engine abilities
     /// the host implements (`open`, `navigate`, `history`, `snapshot`,
     /// `snapshot_root`, `input`, `screenshot`, `console`, `network`, `pick`,
@@ -454,6 +462,17 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tab: Option<String>,
     },
+    /// Host subscribers only: an agent asks to join under `name`, which it
+    /// chose itself. Answer with [`Op::AnswerJoin`].
+    JoinRequested {
+        request: u64,
+        name: String,
+    },
+    /// Host subscribers only: a join request ended.
+    JoinEnded {
+        request: u64,
+        reason: JoinEnd,
+    },
     /// An event this client does not know yet, from a newer service.
     #[serde(other)]
     Unknown,
@@ -495,12 +514,22 @@ pub enum Notice {
 }
 
 /// What a token grants. An owner token only creates workspaces; it cannot
-/// open pages. A workspace token reaches exactly one workspace.
+/// open pages. A workspace token, or a grant a person approved, reaches
+/// exactly one workspace as an agent. A host token reaches the same
+/// workspace for the person: only it can attach as the workspace's host,
+/// take a tab over, and admit or revoke agents.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Role {
     Owner,
-    Workspace { workspace: String },
+    Workspace {
+        workspace: String,
+    },
+    Host {
+        workspace: String,
+    },
+    /// A connection that sent [`ClientMessage::Pair`].
+    Pairing,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -763,6 +792,72 @@ pub enum Op {
     NoteRelease {
         tab: String,
     },
+    /// Pairing only: the workspaces a person lets agents ask to join, most
+    /// recently focused first, and whether any host app is connected.
+    ListJoinable,
+    /// Pairing only: asks the person to let `name` join `workspace`. The
+    /// reply waits for the answer: [`Reply::Joined`] with a grant token on
+    /// approval, else [`ErrorCode::JoinDenied`], [`ErrorCode::JoinTimeout`]
+    /// (60 s), [`ErrorCode::HostGone`] or [`ErrorCode::NotJoinable`].
+    RequestJoin {
+        workspace: String,
+        name: String,
+    },
+    /// Host only: lets agents ask to join this workspace under `title` (the
+    /// shell window's), or stops that when absent. It lasts as long as this
+    /// connection; while it is closed, pending requests end `host_gone`.
+    SetJoinable {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Host only: the person focused this workspace's window now.
+    Focused,
+    /// Host only: answers a [`Event::JoinRequested`].
+    AnswerJoin {
+        request: u64,
+        allow: bool,
+    },
+    /// Host only: the grants the person approved that are still valid.
+    ListGrants,
+    /// Host only: ends a grant. Its connections close and its token stops
+    /// working.
+    RevokeGrant {
+        grant: String,
+    },
+}
+
+/// A workspace agents may ask to join ([`Op::ListJoinable`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Joinable {
+    pub workspace: String,
+    /// The window's title, as the host app set it.
+    pub title: String,
+    /// When the person last focused it, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_unix_ms: Option<u64>,
+}
+
+/// An approved join that can still connect ([`Op::ListGrants`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GrantEntry {
+    pub grant: String,
+    /// The name the agent asked under; client-chosen, so untrusted.
+    pub name: String,
+}
+
+/// Why a join request ended ([`Event::JoinEnded`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinEnd {
+    Allowed,
+    Denied,
+    Timeout,
+    /// The asking client hung up.
+    RequesterGone,
+    /// The connection that made the workspace joinable closed.
+    HostGone,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1102,9 +1197,26 @@ pub enum Outcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
     Done,
+    /// `token` is for agents; `host_token` is the person's app's
+    /// ([`Role::Host`]). Keep the host token out of agents' reach.
     Workspace {
         workspace: String,
         token: String,
+        host_token: String,
+    },
+    Joinable {
+        host_connected: bool,
+        workspaces: Vec<Joinable>,
+    },
+    /// The person approved: connect with `token`, which works until the
+    /// grant is revoked or the workspace ends.
+    Joined {
+        workspace: String,
+        grant: String,
+        token: String,
+    },
+    Grants {
+        grants: Vec<GrantEntry>,
     },
     Tab {
         tab: String,
@@ -1475,6 +1587,17 @@ pub enum ErrorCode {
     /// Another connection's agent claimed the tab's notes
     /// ([`Op::NoteClaim`]); the message names it.
     Claimed,
+    /// The person denied the join request.
+    JoinDenied,
+    /// Nobody answered the join request within 60 seconds.
+    JoinTimeout,
+    /// The host app that would answer the join request is gone.
+    HostGone,
+    /// The workspace is not open to join requests: the person must allow
+    /// joining in the browser window.
+    NotJoinable,
+    /// No pending join request, or no grant, has that id.
+    UnknownJoin,
     Engine,
     /// A code this client does not know yet, from a newer service. New
     /// codes are added without a protocol version change; the message
@@ -1714,6 +1837,53 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn pairing_messages_on_the_wire() {
+        let pair = ClientMessage::Pair { protocol: 3 };
+        let line = serde_json::to_string(&pair).unwrap();
+        assert_eq!(line, r#"{"type":"pair","protocol":3}"#);
+        let welcome = ServerMessage::Welcome {
+            role: Role::Pairing,
+        };
+        let line = serde_json::to_string(&welcome).unwrap();
+        assert_eq!(line, r#"{"type":"welcome","role":{"kind":"pairing"}}"#);
+        let join = Op::RequestJoin {
+            workspace: "w1".into(),
+            name: "agent".into(),
+        };
+        let line = serde_json::to_string(&join).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"request_join","workspace":"w1","name":"agent"}"#
+        );
+        let ended = Event::JoinEnded {
+            request: 2,
+            reason: JoinEnd::RequesterGone,
+        };
+        let line = serde_json::to_string(&ended).unwrap();
+        assert_eq!(
+            line,
+            r#"{"kind":"join_ended","request":2,"reason":"requester_gone"}"#
+        );
+        // A reason from a newer service still decodes.
+        let newer = r#"{"kind":"join_ended","request":2,"reason":"later"}"#;
+        let decoded: Event = serde_json::from_str(newer).unwrap();
+        let unknown = Event::JoinEnded {
+            request: 2,
+            reason: JoinEnd::Unknown,
+        };
+        assert_eq!(decoded, unknown);
+        for (code, wire) in [
+            (ErrorCode::JoinDenied, "join_denied"),
+            (ErrorCode::JoinTimeout, "join_timeout"),
+            (ErrorCode::HostGone, "host_gone"),
+            (ErrorCode::NotJoinable, "not_joinable"),
+            (ErrorCode::UnknownJoin, "unknown_join"),
+        ] {
+            assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{wire}\""));
+        }
     }
 
     #[test]

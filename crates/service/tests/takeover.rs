@@ -1,6 +1,6 @@
 //! #663: a person takes a tab from the agents and hands it back, over the
-//! socket with the fake engine. The person and the agent share one
-//! workspace token on separate connections.
+//! socket with the fake engine. The person holds the workspace's host
+//! token and the agent its workspace token, on separate connections.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,7 +44,8 @@ async fn shared() -> Shared {
     let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
     Shared {
         service,
-        person: connect().await.unwrap(),
+        // Only the host token takes tabs over (#814).
+        person: Client::connect(&socket, &grant.host_token).await.unwrap(),
         agent,
         events,
         tab,
@@ -96,7 +97,8 @@ async fn a_takeover_blocks_other_clients_mutations_but_not_reads() {
     under_control(agent.reload(&tab).await);
     under_control(agent.stop(&tab).await);
     under_control(agent.close_tab(&tab).await);
-    under_control(agent.take_over(&tab).await);
+    let refused = agent.take_over(&tab).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Forbidden), "{refused}");
     under_control(agent.hand_back(&tab).await);
 
     // The fake engine has no input, so clicks and types are checked as

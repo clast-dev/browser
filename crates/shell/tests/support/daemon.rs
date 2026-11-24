@@ -69,8 +69,11 @@ pub async fn start() -> (Daemon, Endpoint) {
             .unwrap(),
         state,
     );
+    // The socket file appears at bind, before the daemon listens: wait
+    // until a connection is accepted and the owner token is written.
+    let owner = daemon.1.path().join("owner-token");
     timeout(Duration::from_secs(120), async {
-        while !socket.exists() {
+        while !owner.exists() || tokio::net::UnixStream::connect(&socket).await.is_err() {
             assert!(daemon.0.try_wait().unwrap().is_none(), "daemon exited");
             sleep(Duration::from_millis(25)).await;
         }
@@ -81,6 +84,7 @@ pub async fn start() -> (Daemon, Endpoint) {
         socket,
         state_dir: Some(daemon.1.path().into()),
         token: None,
+        host_token: None,
     };
     (daemon, endpoint)
 }

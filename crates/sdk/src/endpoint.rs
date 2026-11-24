@@ -6,6 +6,7 @@
 //! | state dir      | `CLAST_BROWSER_STATE_DIR` | `$XDG_STATE_HOME/clast-browser`, else `~/.local/state/clast-browser` |
 //! | socket         | `CLAST_BROWSER_SOCKET`    | `<state dir>/browser.sock`               |
 //! | workspace token| `CLAST_BROWSER_TOKEN`     | none: mint one with `<state dir>/owner-token` |
+//! | host token     | `CLAST_BROWSER_HOST_TOKEN`| none: an app that shows a workspace mints one |
 //!
 //! Start the daemon with the same paths:
 //! `clast-browserd --socket <state dir>/browser.sock --state-dir <state dir>`.
@@ -23,17 +24,32 @@ pub struct Endpoint {
     /// A workspace token. Without one, [`Endpoint::workspace_token`] creates
     /// a new workspace with the owner token from the state dir.
     pub token: Option<String>,
+    /// A hosted workspace's host token, for the app that shows it. Without
+    /// one, [`Endpoint::hosted_workspace`] creates a new hosted workspace.
+    pub host_token: Option<String>,
 }
 
-/// Leaves the token out: it is a credential.
+/// Leaves the tokens out: they are credentials.
 impl std::fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |t: &Option<String>| t.as_ref().map(|_| "<redacted>");
         f.debug_struct("Endpoint")
             .field("socket", &self.socket)
             .field("state_dir", &self.state_dir)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("token", &redacted(&self.token))
+            .field("host_token", &redacted(&self.host_token))
             .finish()
     }
+}
+
+/// The tokens an app that shows a hosted workspace needs.
+#[derive(Clone)]
+pub struct HostedTokens {
+    /// Attaches as host and acts for the person.
+    pub host_token: String,
+    /// The agents' token, for the person to hand out; unknown when the
+    /// host token was configured without it.
+    pub token: Option<String>,
 }
 
 impl Endpoint {
@@ -49,9 +65,11 @@ impl Endpoint {
             (None, Some(dir)) => dir.join("browser.sock"),
             (None, None) => return Err(no_state_dir()),
         };
+        let token = |name| var(name).map(|t| t.to_string_lossy().into_owned());
         Ok(Self {
             socket,
-            token: var("CLAST_BROWSER_TOKEN").map(|t| t.to_string_lossy().into_owned()),
+            token: token("CLAST_BROWSER_TOKEN"),
+            host_token: token("CLAST_BROWSER_HOST_TOKEN"),
             state_dir,
         })
     }
@@ -60,29 +78,52 @@ impl Endpoint {
     /// the owner token. Each call without a configured token makes a new
     /// workspace, so callers keep the result for reconnects.
     pub async fn workspace_token(&self) -> Result<String> {
-        self.resolve_workspace_token(false).await
-    }
-
-    /// The configured workspace token, or a new hosted workspace's token.
-    /// An app should resolve this once and use it for both its host and its
-    /// ordinary SDK connections. The host handshake checks the workspace kind.
-    pub async fn hosted_workspace_token(&self) -> Result<String> {
-        self.resolve_workspace_token(true).await
-    }
-
-    async fn resolve_workspace_token(&self, hosted: bool) -> Result<String> {
         if let Some(token) = &self.token {
             return Ok(token.clone());
         }
+        Ok(self.owner().await?.create_workspace().await?.token)
+    }
+
+    /// The token an app acting for the person uses: the configured host
+    /// token, else the configured workspace token, else a new workspace's
+    /// host token (which alone may take tabs over).
+    pub async fn person_token(&self) -> Result<String> {
+        if let Some(token) = self.host_token.as_ref().or(self.token.as_ref()) {
+            return Ok(token.clone());
+        }
+        Ok(self.owner().await?.create_workspace().await?.host_token)
+    }
+
+    /// The configured host token, or a new hosted workspace's tokens. An
+    /// app resolves this once and uses the host token for both its host and
+    /// its ordinary SDK connections; the host handshake checks the
+    /// workspace kind.
+    pub async fn hosted_workspace(&self) -> Result<HostedTokens> {
+        if let Some(host_token) = &self.host_token {
+            return Ok(HostedTokens {
+                host_token: host_token.clone(),
+                token: self.token.clone(),
+            });
+        }
+        // A configured agents' token names a workspace this app cannot
+        // host; never swap it for a new one behind the person's back.
+        if self.token.is_some() {
+            return Err(Error::Protocol(
+                "CLAST_BROWSER_TOKEN alone cannot host a workspace; set CLAST_BROWSER_HOST_TOKEN to reopen it, or unset both for a new one"
+                    .into(),
+            ));
+        }
+        let grant = self.owner().await?.create_hosted_workspace().await?;
+        Ok(HostedTokens {
+            host_token: grant.host_token,
+            token: Some(grant.token),
+        })
+    }
+
+    async fn owner(&self) -> Result<Client> {
         let state_dir = self.state_dir.as_deref().ok_or_else(no_state_dir)?;
         let owner = owner_token(state_dir).await?;
-        let mut owner = Client::connect(&self.socket, &owner).await?;
-        let grant = if hosted {
-            owner.create_hosted_workspace().await?
-        } else {
-            owner.create_workspace().await?
-        };
-        Ok(grant.token)
+        Client::connect(&self.socket, &owner).await
     }
 }
 

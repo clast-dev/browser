@@ -89,7 +89,15 @@ async fn until(session: &mut Session, mut ready: impl FnMut(&Frame, &SessionEven
 
 async fn start_daemon() -> (Daemon, Endpoint) {
     let (daemon, mut endpoint) = daemon::start().await;
-    endpoint.token = Some(endpoint.workspace_token().await.unwrap());
+    let state_dir = endpoint.state_dir.as_ref().unwrap();
+    let owner = std::fs::read_to_string(state_dir.join("owner-token")).unwrap();
+    let mut owner = Client::connect(&endpoint.socket, owner.trim())
+        .await
+        .unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    // The session acts for the person; peers use the agents' token.
+    endpoint.token = Some(grant.token);
+    endpoint.host_token = Some(grant.host_token);
     (daemon, endpoint)
 }
 
