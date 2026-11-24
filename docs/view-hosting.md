@@ -335,20 +335,21 @@ operation to exercise.
 - Revisions: the host sends its own revision (`HostReply.revision`,
   `committed.revision_hint`, `picked.revision`). The service reports it plus a
   per-tab base, which a reattaching host raises to the tab's last revision, so
-  a tab's revision only grows. `HostCall.revision` is sent on `click`, `type`
-  and `set_markers` with anchors in the host's numbering.
+  a tab's revision only grows. `HostCall.revision` uses the host's numbering.
+  The service sends it with `click`, `type`, `fill`, `press` with a ref,
+  rooted snapshots, element screenshots and `set_markers` with anchors.
 - `engine-hosted` depends on `protocol` as well as `engine` (the host call and
   event types are its interface); it does no I/O. The service owns the host
   connection, and its per-workspace choice is an enum context wrapper.
 - The first version forwards `open_tab`, `close_tab`, `navigate`, `back`,
-  `forward`, `reload`, `stop`, `snapshot`, `click`, `type`, `screenshot`,
-  `console`, `network`, `pick_start`, `pick_cancel`, `set_markers` and `wake`. Takeover,
-  `locate`, response bodies and the Chromium traces and recordings answer
-  `unsupported` on a hosted workspace.
-- Refs are scoped to the host that issued them: the first host's are bare, a
-  later host's carry `~n` (`e1~1`). A ref from before a reattach answers
-  `stale_ref` and never reaches the new host, which may number another element
-  the same way.
+  `forward`, `reload`, `stop`, `snapshot`, `click`, `type`, `press`, `fill`,
+  `screenshot`, `console`, `network`, `pick_start`, `pick_cancel`, `find_anchor`,
+  `set_markers` and `wake`. Takeover, `locate`, response bodies and the
+  Chromium traces and recordings answer `unsupported` on a hosted workspace.
+- Hosted refs include a scope and document revision (`e1~0.2`). A ref from
+  before a document change, hand-back or reattach answers `stale_ref`.
+  If the document changes between dispatch and the host's revision check,
+  the service also reports `stale_ref` for ref-based calls.
 - A call counts as sent once the connection begins writing it, not when it is
   queued. A caller that gives up first takes it back, and a call whose time is
   out is never written, so `host_unavailable` always means it did not run. A

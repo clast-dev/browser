@@ -21,6 +21,38 @@ pub use keys::{ALT, CONTROL, Chord, Key, META, SHIFT};
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TabId(pub String);
 
+#[derive(Clone, Copy)]
+pub enum CloseReason {
+    Client,
+    Page,
+    Person,
+    Unknown,
+}
+
+pub enum TabLifecycleEvent {
+    Opened,
+    Closed(CloseReason),
+}
+
+pub type TabObserver = Box<dyn Fn(&TabId, TabLifecycleEvent) + Send + Sync>;
+
+/// Reports lifecycle changes synchronously with the registry update. The
+/// subscriber stream can lag without losing the service's close reasons.
+#[derive(Default)]
+pub struct TabLifecycle(std::sync::Mutex<Option<TabObserver>>);
+
+impl TabLifecycle {
+    pub fn observe(&self, observer: TabObserver) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(observer);
+    }
+
+    pub fn emit(&self, tab: &TabId, event: TabLifecycleEvent) {
+        if let Some(observer) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            observer(tab, event);
+        }
+    }
+}
+
 /// Refs already issued by a tab's picker, with each picked element's DOM
 /// anchor ([`anchor_expression`]) when it has one. Some elements it can
 /// name are absent from the semantic snapshot.
@@ -474,6 +506,10 @@ pub fn report_reload(url: String) {
 pub trait Engine: Send + Sync + 'static {
     type Context: Context;
 
+    fn name(&self) -> &'static str {
+        "unknown"
+    }
+
     fn capabilities(&self) -> &'static [Capability];
 
     /// A new isolated context in the running browser. Never starts another
@@ -492,6 +528,8 @@ pub trait Engine: Send + Sync + 'static {
 /// restores from cache and restoring an unloaded tab. Same-document URL
 /// changes keep the revision. Revisions are never reused within a tab.
 pub trait Context: Send + Sync + 'static {
+    fn observe_tabs(&self, _observer: TabObserver) {}
+
     /// Opens a tab, navigated to `url` when given (`about:blank` otherwise).
     fn open_tab(&self, url: Option<&str>) -> impl Future<Output = Result<TabId>> + Send;
 

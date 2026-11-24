@@ -31,6 +31,7 @@ pub use clast_browser_protocol::{
     NoteMarkers, NoteStatus, Notice, Recording, ResponseBody, Role, Snapshot, SnapshotScope, Step,
     Target, TraceSummary, Untrusted, Usage, WorkflowReport, WorkspaceEngine,
 };
+pub use clast_browser_protocol::{BrowserMode, CloseReason, ReplyIdentity};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 
 #[derive(Debug, thiserror::Error)]
@@ -134,6 +135,7 @@ impl Screenshot {
 #[derive(Debug, Clone)]
 pub struct TabSummary {
     pub tab: Tab,
+    pub incarnation: Option<String>,
     pub url: String,
     pub title: Untrusted,
     pub revision: u64,
@@ -172,6 +174,8 @@ pub struct Client {
     in_flight: bool,
     /// The notice that came with the last response, if any.
     notice: Option<Notice>,
+    identity: Option<ReplyIdentity>,
+    close_reason: Option<CloseReason>,
 }
 
 impl Client {
@@ -202,6 +206,8 @@ impl Client {
             role: Role::Owner,
             in_flight: false,
             notice: None,
+            identity: None,
+            close_reason: None,
         };
         client.send(&hello).await?;
         match client.recv().await? {
@@ -221,6 +227,18 @@ impl Client {
     /// lost its page state. Cleared by every request and by this call.
     pub fn take_notice(&mut self) -> Option<Notice> {
         self.notice.take()
+    }
+
+    /// Identity from the last response, including a service error. Cleared
+    /// when a new request starts. Older services may omit it.
+    pub fn last_identity(&self) -> Option<&ReplyIdentity> {
+        self.identity.as_ref()
+    }
+
+    /// The reason carried by the last response when its code is
+    /// [`ErrorCode::TabClosed`].
+    pub fn last_close_reason(&self) -> Option<CloseReason> {
+        self.close_reason
     }
 
     /// Owner only: a new isolated workspace in the shared browser.
@@ -357,6 +375,7 @@ impl Client {
                 .into_iter()
                 .map(|t| TabSummary {
                     tab: Tab(t.tab),
+                    incarnation: t.incarnation,
                     url: t.url,
                     title: t.title,
                     revision: t.revision,
@@ -735,6 +754,8 @@ impl Client {
             next_id: self.next_id,
             events: std::collections::VecDeque::new(),
             in_flight: false,
+            identity: None,
+            close_reason: None,
         })
     }
 
@@ -794,6 +815,8 @@ impl Client {
     }
 
     async fn request(&mut self, op: Op) -> Result<Reply> {
+        self.identity = None;
+        self.close_reason = None;
         if self.in_flight {
             return Err(Error::Protocol(
                 "an earlier request on this connection was cancelled before its reply; connect again"
@@ -816,8 +839,12 @@ impl Client {
                 id: got,
                 result,
                 notice,
+                identity,
+                close_reason,
             } if got == id => {
                 self.notice = notice;
+                self.identity = identity;
+                self.close_reason = close_reason;
                 match result {
                     Outcome::Ok(reply) => Ok(reply),
                     Outcome::Err(body) => Err(Error::Service(body)),
@@ -890,6 +917,9 @@ pub struct NoteClaims {
     /// Set while a claim or release waits; still set means one was dropped
     /// mid-flight and replies can no longer be paired.
     in_flight: bool,
+    /// The last reply's identity and close reason, as on [`Client`].
+    identity: Option<ReplyIdentity>,
+    close_reason: Option<CloseReason>,
 }
 
 impl NoteClaims {
@@ -902,6 +932,17 @@ impl NoteClaims {
 
     pub async fn release(&mut self, tab: &Tab) -> Result<()> {
         self.exchange(Op::NoteRelease { tab: tab.0.clone() }).await
+    }
+
+    /// Identity from the last claim or release reply, including an error.
+    pub fn last_identity(&self) -> Option<&ReplyIdentity> {
+        self.identity.as_ref()
+    }
+
+    /// The reason the last reply carried when its code is
+    /// [`ErrorCode::TabClosed`].
+    pub fn last_close_reason(&self) -> Option<CloseReason> {
+        self.close_reason
     }
 
     /// The next event: [`Event::NoteChanged`] on a claimed tab,
@@ -926,6 +967,8 @@ impl NoteClaims {
             ));
         }
         self.in_flight = true;
+        self.identity = None;
+        self.close_reason = None;
         let id = self.next_id;
         self.next_id += 1;
         let mut line = serde_json::to_vec(&ClientMessage::Request { id, op })
@@ -937,9 +980,15 @@ impl NoteClaims {
                 None => return Err(Error::Protocol("service closed the connection".into())),
                 Some(ServerMessage::Event { event }) => self.events.push_back(event),
                 Some(ServerMessage::Response {
-                    id: got, result, ..
+                    id: got,
+                    result,
+                    identity,
+                    close_reason,
+                    ..
                 }) if got == id => {
                     self.in_flight = false;
+                    self.identity = identity;
+                    self.close_reason = close_reason;
                     return match result {
                         Outcome::Ok(_) => Ok(()),
                         Outcome::Err(body) => Err(Error::Service(body)),
@@ -977,7 +1026,7 @@ pub fn describe_notice(notice: &Notice) -> String {
         Notice::Reloaded { tab, url } => format!(
             "notice: tab {tab} had been unloaded while idle and was loaded again at {url}. Its form input, scroll position, script state and history are gone, and refs from earlier snapshots are stale."
         ),
-        Notice::Restarted => "notice: the browser had exited while every workspace was idle and was started again for this call. All earlier tabs, cookies and storage are gone; old tab ids answer unknown_tab.".to_owned(),
+        Notice::Restarted => "notice: the browser had exited while every workspace was idle and was started again for this call. All earlier tabs, cookies and storage are gone.".to_owned(),
         Notice::Unknown => "notice: the service sent a notice this version does not understand; take a snapshot or list tabs to check the state.".to_owned(),
     }
 }

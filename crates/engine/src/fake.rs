@@ -10,8 +10,9 @@ use std::sync::Mutex;
 use tokio::sync::broadcast;
 
 use crate::{
-    Area, Bounds, Capability, Context, EVENT_BUFFER, Engine, EngineError, LoadState, PageSnapshot,
-    Result, Screenshot, TabEvent, TabEventKind, TabId, TabInfo,
+    Area, Bounds, Capability, CloseReason, Context, EVENT_BUFFER, Engine, EngineError, LoadState,
+    PageSnapshot, Result, Screenshot, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -25,6 +26,10 @@ pub struct FakeEngine;
 
 impl Engine for FakeEngine {
     type Context = FakeContext;
+
+    fn name(&self) -> &'static str {
+        "fake"
+    }
 
     fn capabilities(&self) -> &'static [Capability] {
         &[
@@ -50,6 +55,7 @@ impl Engine for FakeEngine {
 pub struct FakeContext {
     tabs: Mutex<(u64, Vec<(String, Page)>)>,
     events: broadcast::Sender<TabEvent>,
+    lifecycle: TabLifecycle,
 }
 
 impl Default for FakeContext {
@@ -57,6 +63,7 @@ impl Default for FakeContext {
         Self {
             tabs: Mutex::default(),
             events: broadcast::channel(EVENT_BUFFER).0,
+            lifecycle: TabLifecycle::default(),
         }
     }
 }
@@ -168,6 +175,10 @@ impl FakeContext {
 }
 
 impl Context for FakeContext {
+    fn observe_tabs(&self, observer: TabObserver) {
+        self.lifecycle.observe(observer);
+    }
+
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
         let id = {
             let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
@@ -184,6 +195,7 @@ impl Context for FakeContext {
                     picking: false,
                 },
             ));
+            self.lifecycle.emit(&id, TabLifecycleEvent::Opened);
             id
         };
         self.emit(&id, TabEventKind::Opened);
@@ -209,6 +221,8 @@ impl Context for FakeContext {
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
         self.with_tab(tab, |tabs, i| {
             tabs.remove(i);
+            self.lifecycle
+                .emit(tab, TabLifecycleEvent::Closed(CloseReason::Client));
         })?;
         self.emit(tab, TabEventKind::Closed);
         Ok(())

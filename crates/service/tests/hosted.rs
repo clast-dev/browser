@@ -14,8 +14,8 @@ use clast_browser_sdk::host::{
     Host, HostCall, HostEvent, HostOp, HostResult, HostSender, ViewState,
 };
 use clast_browser_sdk::{
-    Client, Endpoint, ErrorBody, ErrorCode, Event, LoadState, MarkerOutline, Notice, SnapshotScope,
-    Subscription, Tab, Target,
+    Area, BrowserMode, Client, CloseReason, Endpoint, ErrorBody, ErrorCode, Event, LoadState,
+    MarkerOutline, Notice, SnapshotScope, Subscription, Tab, Target,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -173,7 +173,7 @@ impl FakeHost {
             "markers",
             "anchor",
         ];
-        let (mut calls, sender) = Host::connect(socket, token, "fake", &caps).await?;
+        let (mut calls, sender) = Host::connect(socket, token, "webkit", &caps).await?;
         let host = FakeHost {
             ctx: Arc::new(FakeContext::default()),
             log: Arc::default(),
@@ -480,7 +480,6 @@ async fn relay(ctx: Arc<FakeContext>, ids: Ids, sender: HostSender, mute: Arc<At
                 anchor: Some(FAKE_ANCHOR.into()),
             },
             TabEventKind::PickCancelled => HostEvent::PickCancelled,
-            TabEventKind::Closed => HostEvent::Closed,
             _ => continue,
         };
         let _ = sender.event(&tab, host_event).await;
@@ -553,12 +552,15 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
         "a scoped ref from the replacement host"
     );
     assert!(!snap.content.text.contains("[ref="), "{snap:?}");
-    for invalid in [old_ref.as_str(), "e999999"] {
+    for (invalid, expected) in [
+        (&*old_ref, ErrorCode::StaleRef),
+        ("e999999", ErrorCode::UnknownRef),
+    ] {
         let err = client
             .create_note(&tab, invalid, revision, "unknown", false)
             .await
             .unwrap_err();
-        assert_eq!(err.code(), Some(ErrorCode::UnknownRef));
+        assert_eq!(err.code(), Some(expected));
     }
 
     let note = client
@@ -836,7 +838,8 @@ async fn a_hosted_snapshot_scopes_to_a_root_after_a_host_change() {
     let first = env.host(&token).await;
     let mut client = env.client(&token).await;
     let tab = client.open_tab(None).await.unwrap();
-    client.snapshot(&tab).await.unwrap();
+    let old = ref_of(&client.snapshot(&tab).await.unwrap().content.text);
+    let identity = client.last_identity().unwrap().clone();
     first.quit().await;
     eventually!("host loss", client.snapshot(&tab).await.is_err());
     let host = env.host(&token).await;
@@ -849,6 +852,7 @@ async fn a_hosted_snapshot_scopes_to_a_root_after_a_host_change() {
         ..Default::default()
     };
     let scoped = client.snapshot_scoped(&tab, root(&button)).await.unwrap();
+    assert_eq!(client.last_identity(), Some(&identity));
     assert_eq!(
         scoped.content.text,
         format!("- button \"Fake button\" [ref={button}]\n")
@@ -879,8 +883,20 @@ async fn a_hosted_snapshot_scopes_to_a_root_after_a_host_change() {
     );
     assert_eq!(controls.omitted, 1);
 
-    let err = client.snapshot_scoped(&tab, root(own)).await.unwrap_err();
+    let err = client.snapshot_scoped(&tab, root(&old)).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::StaleRef), "the old host's ref");
+    assert_eq!(client.last_identity(), Some(&identity));
+
+    // A new document on the same host also invalidates a root.
+    client.reload(&tab).await.unwrap();
+    let calls = host.calls().len();
+    let err = client
+        .snapshot_scoped(&tab, root(&button))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef));
+    assert_eq!(client.last_identity(), Some(&identity));
+    assert_eq!(host.calls().len(), calls);
     let err = client
         .snapshot_scoped(
             &tab,
@@ -896,6 +912,15 @@ async fn a_hosted_snapshot_scopes_to_a_root_after_a_host_change() {
         Some(ErrorCode::Unsupported),
         "no hosted selectors"
     );
+
+    client.close_tab(&tab).await.unwrap();
+    let err = client
+        .snapshot_scoped(&tab, root(&button))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed));
+    assert_eq!(client.last_identity(), Some(&identity));
+    assert_eq!(client.last_close_reason(), Some(CloseReason::Client));
 }
 
 #[tokio::test]
@@ -958,13 +983,14 @@ async fn press_and_fill_reach_a_host_that_declares_them() {
     let env = start().await;
     let token = env.hosted_workspace().await;
     let caps = ["open", "snapshot", "press", "fill"];
-    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "keys", &caps)
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
         .await
         .unwrap();
     // Each call's page revision and op.
     type Log = Arc<Mutex<Vec<(Option<u64>, HostOp)>>>;
     let log: Log = Arc::default();
     let seen = log.clone();
+    let host_sender = sender.clone();
     let serve = tokio::spawn(async move {
         while let Ok(Some(call)) = calls.next_call().await {
             seen.lock()
@@ -980,11 +1006,15 @@ async fn press_and_fill_reach_a_host_that_declares_them() {
                 },
                 _ => HostResult::Done,
             };
-            sender.reply(call.id, 1, Ok(result)).await.unwrap();
+            host_sender.reply(call.id, 1, Ok(result)).await.unwrap();
         }
     });
     let mut agent = env.client(&token).await;
     let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let identity = agent.last_identity().unwrap().clone();
+    assert_eq!(identity.mode, BrowserMode::Visible);
+    assert_eq!(identity.engine.as_deref(), Some("webkit"));
+    assert!(identity.incarnation.is_some());
     let snapshot = agent.snapshot(&tab).await.unwrap();
     let field = snapshot
         .content
@@ -995,8 +1025,11 @@ async fn press_and_fill_reach_a_host_that_declares_them() {
         .unwrap();
 
     agent.press(&tab, Some(&field), "Mod+A").await.unwrap();
+    assert_eq!(agent.last_identity(), Some(&identity));
     agent.press(&tab, None, "Enter").await.unwrap();
+    assert_eq!(agent.last_identity(), Some(&identity));
     let value = agent.fill(&tab, &field, "abc").await.unwrap();
+    assert_eq!(agent.last_identity(), Some(&identity));
     assert_eq!(value.text, "ABC", "the host's read-back, not the text sent");
     let error = agent.press(&tab, None, "Hyper+A").await.unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::BadRequest), "{error}");
@@ -1030,6 +1063,42 @@ async fn press_and_fill_reach_a_host_that_declares_them() {
             ),
         ]
     );
+
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    sender
+        .event(
+            &tab.0,
+            HostEvent::Committed {
+                url: "http://fixture.test/b".into(),
+                revision_hint: 2,
+                can_go_back: true,
+                can_go_forward: false,
+            },
+        )
+        .await
+        .unwrap();
+    next_event(&mut events, |event| {
+        matches!(event, Event::NavigationCommitted { .. })
+    })
+    .await;
+    let calls = log.lock().unwrap().len();
+    let err = agent.press(&tab, Some(&field), "Enter").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef));
+    assert_eq!(agent.last_identity(), Some(&identity));
+    let err = agent.fill(&tab, &field, "abc").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef));
+    assert_eq!(agent.last_identity(), Some(&identity));
+    assert_eq!(log.lock().unwrap().len(), calls);
+
+    agent.close_tab(&tab).await.unwrap();
+    let err = agent.press(&tab, None, "Enter").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed));
+    assert_eq!(agent.last_identity(), Some(&identity));
+    assert_eq!(agent.last_close_reason(), Some(CloseReason::Client));
+    let err = agent.fill(&tab, &field, "abc").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed));
+    assert_eq!(agent.last_identity(), Some(&identity));
+    assert_eq!(agent.last_close_reason(), Some(CloseReason::Client));
     serve.abort();
 }
 
@@ -1081,7 +1150,10 @@ async fn an_agent_and_the_host_share_one_tab_id_and_revision() {
     assert_eq!(snap.url, "http://fixture.test/c");
     let r = ref_of(&snap.content.text);
     agent.click(&tab, &r).await.unwrap();
-    assert!(host.calls().contains(&HostOp::Click { r#ref: r.clone() }));
+    let local = host.ctx.snapshot(&fake).await.unwrap();
+    assert!(host.calls().contains(&HostOp::Click {
+        r#ref: ref_of(&local.text)
+    }));
     agent.navigate(&tab, "http://fixture.test/d").await.unwrap();
     let err = agent.click(&tab, &r).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
@@ -1127,7 +1199,75 @@ async fn a_call_names_the_revision_it_expects() {
         .await
         .unwrap();
     let err = agent.click(&tab, &r).await.unwrap_err();
-    assert_eq!(err.code(), Some(ErrorCode::StaleRevision), "{err}");
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    host.quit().await;
+}
+
+#[tokio::test]
+async fn visible_replies_keep_the_incarnation_through_reload_and_close() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let (mut agent, tab) = with_tab(&env, &token).await;
+    let identity = agent.last_identity().unwrap().clone();
+    assert_eq!(identity.mode, BrowserMode::Visible);
+    assert_eq!(identity.engine.as_deref(), Some("webkit"));
+    assert!(identity.incarnation.is_some());
+
+    let before = agent.snapshot(&tab).await.unwrap();
+    let old = ref_of(&before.content.text);
+    agent.reload(&tab).await.unwrap();
+    assert_eq!(agent.last_identity(), Some(&identity));
+    let calls_after_reload = host.calls();
+    for err in [
+        agent.click(&tab, &old).await.unwrap_err(),
+        agent.type_text(&tab, &old, "text").await.unwrap_err(),
+        agent
+            .screenshot_of(&tab, Area::Element(old))
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    }
+    assert_eq!(agent.last_identity(), Some(&identity));
+    assert_eq!(
+        host.calls(),
+        calls_after_reload,
+        "no stale call reached the host"
+    );
+    let after = agent.snapshot(&tab).await.unwrap();
+    assert!(after.revision > before.revision);
+    agent
+        .click(&tab, &ref_of(&after.content.text))
+        .await
+        .unwrap();
+
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    host.sender.event(&tab.0, HostEvent::Closed).await.unwrap();
+    next_event(&mut events, |e| matches!(e, Event::TabClosed { .. })).await;
+    let err = agent.tab_info(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed));
+    assert_eq!(agent.last_close_reason(), Some(CloseReason::Person));
+    assert_eq!(agent.last_identity(), Some(&identity));
+
+    let fresh = agent.open_tab(None).await.unwrap();
+    assert_ne!(fresh, tab);
+    assert_ne!(
+        agent.last_identity().unwrap().incarnation,
+        identity.incarnation
+    );
+    agent.close_tab(&fresh).await.unwrap();
+    let err = agent.tab_info(&fresh).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed));
+    assert_eq!(agent.last_close_reason(), Some(CloseReason::Client));
+
+    // The shell closes a person's tab with the host token.
+    let shown = agent.open_tab(None).await.unwrap();
+    let mut shell = env.client(&env.host_token(&token)).await;
+    shell.close_tab(&shown).await.unwrap();
+    let err = agent.tab_info(&shown).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed));
+    assert_eq!(agent.last_close_reason(), Some(CloseReason::Person));
     host.quit().await;
 }
 
@@ -1368,6 +1508,7 @@ async fn a_sleeping_view_is_woken_before_the_next_call() {
     let host = env.host(&token).await;
     let (mut agent, tab) = with_tab(&env, &token).await;
     let before = agent.snapshot(&tab).await.unwrap();
+    let identity = agent.last_identity().unwrap().clone();
 
     host.sender
         .event(
@@ -1393,6 +1534,7 @@ async fn a_sleeping_view_is_woken_before_the_next_call() {
         [HostOp::Wake, HostOp::Snapshot { root: None }]
     );
     assert!(after.revision > before.revision);
+    assert_eq!(agent.last_identity(), Some(&identity));
     assert_eq!(
         agent.take_notice(),
         Some(Notice::Reloaded {
@@ -1401,6 +1543,11 @@ async fn a_sleeping_view_is_woken_before_the_next_call() {
         })
     );
     assert_eq!(agent.usage().await.unwrap().unloaded_tabs, 0);
+    let err = agent
+        .click(&tab, &ref_of(&before.content.text))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
     host.quit().await;
 }
 
@@ -1411,6 +1558,7 @@ async fn a_ref_from_before_a_reattach_is_stale_in_the_new_host() {
     let first = env.host(&token).await;
     let (mut old, tab) = with_tab(&env, &token).await;
     let old_ref = ref_of(&old.snapshot(&tab).await.unwrap().content.text);
+    let identity = old.last_identity().unwrap().clone();
 
     first.quit().await;
     eventually!("host loss", old.snapshot(&tab).await.is_err());
@@ -1420,6 +1568,7 @@ async fn a_ref_from_before_a_reattach_is_stale_in_the_new_host() {
     // sees its ref, scoped to the new host.
     let mut other = env.client(&token).await;
     let new_ref = ref_of(&other.snapshot(&tab).await.unwrap().content.text);
+    assert_eq!(other.last_identity(), Some(&identity));
     assert_ne!(new_ref, old_ref, "{new_ref}");
     other.click(&tab, &new_ref).await.unwrap();
 
@@ -1478,8 +1627,7 @@ async fn a_large_capture_reply_does_not_disconnect_the_host() {
     host.quit().await;
 }
 
-/// A tab the host refuses to reopen closes, instead of staying listed to
-/// answer `unknown_tab`.
+/// A tab the host refuses to reopen closes with an unknown reason.
 #[tokio::test]
 async fn a_reopen_the_host_rejects_closes_the_tab() {
     let env = start().await;
@@ -1499,7 +1647,8 @@ async fn a_reopen_the_host_rejects_closes_the_tab() {
     .await;
     assert!(agent.list_tabs().await.unwrap().is_empty());
     let err = agent.snapshot(&tab).await.unwrap_err();
-    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
+    assert_eq!(agent.last_close_reason(), Some(CloseReason::Unknown));
     second.quit().await;
 }
 

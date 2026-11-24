@@ -15,9 +15,10 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use clast_browser_sdk::{
-    Area, Client, ConsoleLog, Endpoint, Error, ErrorBody, ErrorCode, Event, Evidence, EvidenceKind,
-    Level, NetworkFilter, NetworkLog, Note, NoteClaims, NoteImage, Notice, ResponseBody,
-    SnapshotScope, Step, Tab, Target, TraceSummary, WorkflowReport, describe_notice,
+    Area, Client, CloseReason, ConsoleLog, Endpoint, Error, ErrorBody, ErrorCode, Event, Evidence,
+    EvidenceKind, Level, NetworkFilter, NetworkLog, Note, NoteClaims, NoteImage, Notice,
+    ReplyIdentity, ResponseBody, SnapshotScope, Step, Tab, Target, TraceSummary, WorkflowReport,
+    describe_notice,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -42,6 +43,21 @@ type Running = Pin<Box<dyn Future<Output = (Session, Value)> + Send>>;
 /// the token is stored, so a later call waits for a mint in progress (even
 /// one whose call was cancelled) instead of minting a second workspace.
 type Token = Arc<tokio::sync::Mutex<Option<String>>>;
+
+#[derive(Default)]
+struct MainReply {
+    notice: Option<Notice>,
+    identity: Option<ReplyIdentity>,
+    close_reason: Option<CloseReason>,
+}
+
+impl MainReply {
+    fn capture(&mut self, client: &mut Client) {
+        self.notice = client.take_notice();
+        self.identity = client.last_identity().cloned();
+        self.close_reason = client.last_close_reason();
+    }
+}
 
 /// One line from stdin, or a line that was too long and was skipped.
 enum Line {
@@ -528,10 +544,14 @@ impl Outbox {
     }
 }
 
+/// A claim or release's outcome (the canonical tab) with its reply's
+/// identity and close reason.
+type ClaimReply = (Result<String, Error>, MainReply);
+
 /// What the claims task does for a tool call.
 enum Command {
-    Claim(String, tokio::sync::oneshot::Sender<Result<String, Error>>),
-    Release(String, tokio::sync::oneshot::Sender<Result<String, Error>>),
+    Claim(String, tokio::sync::oneshot::Sender<ClaimReply>),
+    Release(String, tokio::sync::oneshot::Sender<ClaimReply>),
 }
 
 /// This server's note claims (#823): one task owns a `note_claims`
@@ -552,8 +572,9 @@ impl Claimed {
         &self,
         endpoint: &Endpoint,
         token: &str,
-        command: impl FnOnce(tokio::sync::oneshot::Sender<Result<String, Error>>) -> Command,
-    ) -> Result<String, Error> {
+        command: impl FnOnce(tokio::sync::oneshot::Sender<ClaimReply>) -> Command,
+    ) -> ClaimReply {
+        let ended = || Error::Protocol("the claims connection ended; claim again".into());
         let (reply, answer) = tokio::sync::oneshot::channel();
         let command = command(reply);
         {
@@ -562,35 +583,34 @@ impl Claimed {
             let tx = match live {
                 Some(tx) => tx.clone(),
                 None => {
-                    let stream = Client::connect(&endpoint.socket, token)
-                        .await?
-                        .note_claims(&holder())
-                        .await?;
+                    let stream = match Client::connect(&endpoint.socket, token).await {
+                        Ok(client) => client.note_claims(&holder()).await,
+                        Err(e) => Err(e),
+                    };
+                    let stream = match stream {
+                        Ok(stream) => stream,
+                        Err(e) => return (Err(e), MainReply::default()),
+                    };
                     let (tx, rx) = tokio::sync::mpsc::channel(8);
                     tokio::spawn(run_claims(stream, rx, Arc::clone(&self.outbox)));
                     *task = Some(tx.clone());
                     tx
                 }
             };
-            tx.send(command)
-                .await
-                .map_err(|_| Error::Protocol("the claims connection ended; claim again".into()))?;
+            if tx.send(command).await.is_err() {
+                return (Err(ended()), MainReply::default());
+            }
         }
         answer
             .await
-            .map_err(|_| Error::Protocol("the claims connection ended; claim again".into()))?
+            .unwrap_or_else(|_| (Err(ended()), MainReply::default()))
     }
 
-    async fn claim(&self, endpoint: &Endpoint, token: &str, tab: String) -> Result<String, Error> {
+    async fn claim(&self, endpoint: &Endpoint, token: &str, tab: String) -> ClaimReply {
         self.send(endpoint, token, |r| Command::Claim(tab, r)).await
     }
 
-    async fn release(
-        &self,
-        endpoint: &Endpoint,
-        token: &str,
-        tab: String,
-    ) -> Result<String, Error> {
+    async fn release(&self, endpoint: &Endpoint, token: &str, tab: String) -> ClaimReply {
         self.send(endpoint, token, |r| Command::Release(tab, r))
             .await
     }
@@ -629,7 +649,12 @@ async fn run_claims(
                     }
                 };
                 let broken = matches!(&done, Err(e) if e.code().is_none());
-                let _ = reply.send(done);
+                let meta = MainReply {
+                    notice: None,
+                    identity: stream.last_identity().cloned(),
+                    close_reason: stream.last_close_reason(),
+                };
+                let _ = reply.send((done, meta));
                 !broken
             }
             event = stream.next() => match event {
@@ -699,15 +724,16 @@ impl Session {
     }
 
     async fn call(&mut self, name: &str, args: &Value) -> Value {
-        let mut notice = None;
-        let result = self.run(name, args, &mut notice).await;
+        let mut main = MainReply::default();
+        let result = self.run(name, args, &mut main).await;
         // A reload notice comes first: the agent's page state is gone, which
         // matters as much as the result itself.
-        let mut content: Vec<Value> = notice
+        let mut content: Vec<Value> = main
+            .notice
             .iter()
             .map(|n| text_item(describe_notice(n)))
             .collect();
-        match result {
+        let mut reply = match result {
             Ok(items) => {
                 content.extend(items);
                 json!({ "content": content })
@@ -718,10 +744,22 @@ impl Session {
                 if e.code().is_none() {
                     self.client = None;
                 }
-                content.push(text_item(describe(&e)));
+                let mut detail = describe(&e);
+                if let Some(reason) = main.close_reason {
+                    detail.push_str(&format!(" ({reason})"));
+                }
+                content.push(text_item(detail));
                 json!({ "content": content, "isError": true })
             }
+        };
+        if let Some(identity) = main.identity {
+            let mut data = json!({ "identity": identity });
+            if let Some(reason) = main.close_reason {
+                data["close_reason"] = json!(reason);
+            }
+            reply["structuredContent"] = data;
         }
+        reply
     }
 
     async fn client(&mut self) -> Result<&mut Client, Error> {
@@ -785,13 +823,12 @@ impl Session {
     }
 
     /// Runs a tool whose name and arguments [`parse_call`] already checked.
-    /// `notice` gets the notice of the tool's main SDK call, taken before the
-    /// follow-up state lookup can clear it.
+    /// Capture the main reply before a follow-up state lookup.
     async fn run(
         &mut self,
         name: &str,
         args: &Value,
-        notice: &mut Option<Notice>,
+        main: &mut MainReply,
     ) -> Result<Vec<Value>, Error> {
         let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
         let tab = Tab(arg("tab").to_owned());
@@ -808,14 +845,14 @@ impl Session {
             "open" => {
                 let url = args.get("url").and_then(Value::as_str);
                 let opened = c.open_tab(url).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 let tab = opened?;
                 let state = state(c, &tab, &mut broken).await;
                 vec![text_item(format!("opened tab {}\n{state}", tab.0))]
             }
             "navigate" => {
                 let done = c.navigate(&tab, arg("url")).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 done?;
                 vec![text_item(format!(
                     "navigated\n{}",
@@ -839,7 +876,7 @@ impl Session {
                     max_items: count("max_items"),
                 };
                 let snap = c.snapshot_scoped(&tab, scope).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 let snap = snap?;
                 let omitted = match snap.omitted {
                     0 => String::new(),
@@ -856,7 +893,7 @@ impl Session {
             }
             "click" => {
                 let done = c.click(&tab, arg("ref")).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 done?;
                 vec![text_item(format!(
                     "clicked; take a snapshot to see how the page reacted\n{}",
@@ -865,7 +902,7 @@ impl Session {
             }
             "type" => {
                 let done = c.type_text(&tab, arg("ref"), arg("text")).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 done?;
                 vec![text_item(format!(
                     "typed\n{}",
@@ -875,7 +912,7 @@ impl Session {
             "press" => {
                 let r = args.get("ref").and_then(Value::as_str);
                 let done = c.press(&tab, r, arg("key")).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 done?;
                 vec![text_item(format!(
                     "pressed {}; take a snapshot to see how the page reacted\n{}",
@@ -885,7 +922,7 @@ impl Session {
             }
             "fill" => {
                 let value = c.fill(&tab, arg("ref"), arg("text")).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 let value = value?;
                 vec![text_item(format!(
                     "filled; the field now holds\n{}\n{}",
@@ -900,7 +937,7 @@ impl Session {
                     None => Area::Viewport,
                 };
                 let shot = c.screenshot_of(&tab, area).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 let shot = shot?;
                 vec![json!({
                     "type": "image",
@@ -910,14 +947,23 @@ impl Session {
             }
             "tabs" => {
                 let tabs = c.list_tabs().await;
-                *notice = c.take_notice();
+                main.capture(c);
                 let tabs = tabs?;
                 let text = if tabs.is_empty() {
                     "no open tabs".to_owned()
                 } else {
                     tabs.iter()
                         .map(|t| {
-                            format!("tab {} at {}\ntitle: {}", t.tab.0, t.url, t.title.marked())
+                            let mut state = format!(
+                                "tab {} at {}\ntitle: {}",
+                                t.tab.0,
+                                t.url,
+                                t.title.marked()
+                            );
+                            if let Some(incarnation) = &t.incarnation {
+                                state.push_str(&format!("\nincarnation: {incarnation}"));
+                            }
+                            state
                         })
                         .collect::<Vec<_>>()
                         .join("\n")
@@ -926,7 +972,7 @@ impl Session {
             }
             "close" => {
                 let done = c.close_tab(&tab).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 done?;
                 vec![text_item(format!("closed tab {}", tab.0))]
             }
@@ -935,7 +981,7 @@ impl Session {
                     .get("min_level")
                     .and_then(|l| serde_json::from_value::<Level>(l.clone()).ok());
                 let log = c.console(&tab, min_level).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 vec![text_item(console_text(&log?))]
             }
             "network" => {
@@ -944,13 +990,13 @@ impl Session {
                     failed_only: args.get("failed_only") == Some(&Value::Bool(true)),
                 };
                 let log = c.network(&tab, filter).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 vec![text_item(network_text(&log?))]
             }
             "response_body" => {
                 let max = args.get("max_bytes").and_then(Value::as_u64);
                 let body = c.response_body(&tab, arg("request"), max).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 vec![text_item(body_text(&body?))]
             }
             "chromium_trace_start" | "chromium_record_start" => {
@@ -959,7 +1005,7 @@ impl Session {
                 } else {
                     c.chromium_record_start(&tab).await
                 };
-                *notice = c.take_notice();
+                main.capture(c);
                 done?;
                 let stop = name.replace("_start", "_stop");
                 vec![text_item(format!(
@@ -969,12 +1015,12 @@ impl Session {
             }
             "chromium_trace_stop" => {
                 let summary = c.chromium_trace_stop(&tab).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 vec![text_item(trace_text(&summary?))]
             }
             "chromium_record_stop" => {
                 let rec = c.chromium_record_stop(&tab).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 let rec = rec?;
                 let cut = if rec.truncated {
                     "\nthe video reached its size limit and ends early"
@@ -991,12 +1037,12 @@ impl Session {
                     .expect("parse_call checked the steps");
                 let total = steps.len();
                 let report = c.workflow(&tab, steps).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 vec![text_item(workflow_text(&tab, total, &report?))]
             }
             "evidence" => {
                 let evidence = c.evidence(arg("handle")).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 match evidence? {
                     Evidence::Snapshot(snap) => vec![text_item(format!(
                         "url: {}\n{}",
@@ -1012,7 +1058,7 @@ impl Session {
             }
             "notes" => {
                 let notes = c.list_notes(false).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 let notes = notes?;
                 let text = if notes.is_empty() {
                     "no notes".to_owned()
@@ -1027,7 +1073,7 @@ impl Session {
                 } else {
                     c.answer_note(arg("note"), arg("text")).await
                 };
-                *notice = c.take_notice();
+                main.capture(c);
                 vec![text_item(note_text(&note?))]
             }
             "note_image" => {
@@ -1036,7 +1082,7 @@ impl Session {
                     _ => NoteImage::Answer,
                 };
                 let shot = c.note_image(arg("note"), image).await;
-                *notice = c.take_notice();
+                main.capture(c);
                 vec![json!({
                     "type": "image",
                     "mimeType": "image/png",
@@ -1045,14 +1091,18 @@ impl Session {
             }
             "claim" => {
                 let token = token.lock().await.clone().expect("connected with a token");
-                let tab = claimed.claim(&endpoint, &token, tab.0).await?;
+                let (done, reply) = claimed.claim(&endpoint, &token, tab.0).await;
+                *main = reply;
+                let tab = done?;
                 vec![text_item(format!(
                     "claimed the notes of tab {tab}: each note the person sends or changes there arrives as a {NOTE_CHANGED} notification with its id, tab and status. A {NOTES_MISSED} notification means some were missed (claims_lost: the claim ended too); read notes then."
                 ))]
             }
             "release" => {
                 let token = token.lock().await.clone().expect("connected with a token");
-                let tab = claimed.release(&endpoint, &token, tab.0).await?;
+                let (done, reply) = claimed.release(&endpoint, &token, tab.0).await;
+                *main = reply;
+                let tab = done?;
                 vec![text_item(format!("released the notes of tab {tab}"))]
             }
             other => unreachable!("parse_call admits only known tools, not {other}"),

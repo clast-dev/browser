@@ -247,7 +247,7 @@ async fn a_holder_closing_its_tab_ends_the_lease() {
         .navigate(&tab, "http://fixture.test/b")
         .await
         .unwrap_err();
-    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
 }
 
 /// OCR on #697: a takeover that began and ended while a step ran still
@@ -290,7 +290,7 @@ async fn a_takeover_that_ended_during_a_step_still_stops_the_workflow() {
 }
 
 /// OCR on #697: a leased tab of a browser that has exited answers
-/// unknown_tab, not under_human_control.
+/// tab_closed.
 #[tokio::test]
 async fn a_lease_ends_with_its_browser() {
     let Shared {
@@ -307,9 +307,9 @@ async fn a_lease_ends_with_its_browser() {
         .navigate(&tab, "http://fixture.test/b")
         .await
         .unwrap_err();
-    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
     let err = person.hand_back(&tab).await.unwrap_err();
-    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
 }
 
 /// Codex on #697: another spelling of the tab id is the same tab.

@@ -539,7 +539,11 @@ impl Session {
         // A peer may be navigating even if its start event hasn't arrived.
         match self.requests.stop(tab).await {
             // A peer may have closed the tab before its TabClosed event arrived.
-            Err(error) if error.code() == Some(ErrorCode::UnknownTab) => {}
+            Err(error)
+                if matches!(
+                    error.code(),
+                    Some(ErrorCode::UnknownTab | ErrorCode::TabClosed)
+                ) => {}
             result => result?,
         }
         if let Some(tab) = self.frame.tab_mut(&tab.0) {

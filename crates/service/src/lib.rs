@@ -19,9 +19,10 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{BodyContent, Capability, Chord, Context, Engine, EngineError, TabId};
 use clast_browser_protocol::{
-    Area, Bounds, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Joinable, Level,
-    NetworkLog, NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role,
-    ServerMessage, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine, monotonic_now_ms,
+    Area, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode,
+    Joinable, Level, NetworkLog, NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply,
+    ReplyIdentity, ResponseBody, Role, ServerMessage, Snapshot, TabEntry, Untrusted, Usage,
+    WorkspaceEngine, monotonic_now_ms,
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
 use clast_browser_protocol::{Event, EvidenceHandle, EvidenceKind, Target, WorkflowReport};
@@ -39,6 +40,7 @@ mod lease;
 mod notes;
 mod pairing;
 mod scope;
+mod tab_lifecycle;
 mod workflow;
 
 use clast_browser_engine_hosted::{HostedContext, HostedEngine, Timing};
@@ -130,6 +132,7 @@ pub struct Service<E: Engine> {
     browser: tokio::sync::Mutex<Slot<E>>,
     relaunch: Option<Relaunch<E>>,
     capabilities: &'static [Capability],
+    engine_name: &'static str,
     /// Generations of browsers that crashed, rather than exiting while idle.
     crashed: std::sync::Mutex<HashSet<u64>>,
     activity: Arc<std::sync::Mutex<Activity>>,
@@ -240,6 +243,7 @@ struct WorkspaceEntry<C> {
     notes: std::sync::Mutex<notes::Notes>,
     /// Its event stream, across browsers.
     events: Arc<Stream>,
+    tabs: Arc<std::sync::Mutex<tab_lifecycle::Tabs>>,
     /// Tabs a person took over, and the connection holding each.
     leases: lease::Leases,
     /// Set for a workspace whose tabs live in a host app (#676): it has no
@@ -434,6 +438,7 @@ impl<E: Engine> Service<E> {
         let owner = random_hex();
         let service = Self {
             capabilities: engine.capabilities(),
+            engine_name: engine.name(),
             browser: tokio::sync::Mutex::new(Slot {
                 running: Some(Arc::new(Running {
                     engine,
@@ -548,6 +553,7 @@ impl<E: Engine> Service<E> {
         for w in workspaces(&*self.grants.read().await) {
             // A hosted workspace has no browser to lose.
             if w.hosted.is_none() {
+                lock(&w.tabs).end(generation);
                 w.events.end_feed(generation, event.clone());
             }
         }
@@ -588,6 +594,7 @@ impl<E: Engine> Service<E> {
         // the next call.
         let context = Arc::new(self.new_context(&browser.engine).await?);
         let feed = (browser.generation, b.epoch);
+        tab_lifecycle::Tabs::observe(&ws.tabs, context.as_ref(), browser.generation, b.epoch);
         b.forwarder = self.forward(&context, &ws.events, feed);
         b.context = Some((browser.generation, context.clone()));
         let notice = std::mem::take(&mut b.restart_owed).then_some(Notice::Restarted);
@@ -738,7 +745,11 @@ impl<E: Engine> Service<E> {
                     }
                     Err(e) => return reject(write, ErrorCode::BadRequest, e).await,
                 };
-                let result = match op {
+                let tab = match &op {
+                    Op::NoteClaim { tab } | Op::NoteRelease { tab } => Some(canonical_tab(tab)),
+                    _ => None,
+                };
+                let mut result = match op {
                     Op::NoteClaim { .. } | Op::NoteRelease { .. } => {
                         // A client that hangs up gives up on the reply: its
                         // claims end now, not when a slow check finishes.
@@ -764,6 +775,7 @@ impl<E: Engine> Service<E> {
                             .into(),
                     }),
                 };
+                let (identity, close_reason) = self.reply_identity(w, tab, &mut result);
                 let result = match result {
                     Ok(reply) => Outcome::Ok(reply),
                     Err(body) => Outcome::Err(body),
@@ -772,6 +784,8 @@ impl<E: Engine> Service<E> {
                     id,
                     result,
                     notice: None,
+                    identity: Some(identity),
+                    close_reason,
                 };
                 if !send_watching(write, reader, ahead, &response).await? {
                     return Ok(());
@@ -899,12 +913,12 @@ impl<E: Engine> Service<E> {
             Some(Ok(ClientMessage::HostHello {
                 protocol,
                 token,
+                engine,
                 capabilities,
-                ..
             })) => {
                 let peer = (reader, ahead, write);
                 return self
-                    .host_connection(protocol, &token, &capabilities, handshake, peer)
+                    .host_connection(protocol, &token, &engine, &capabilities, handshake, peer)
                     .await;
             }
             Some(Ok(_)) => {
@@ -967,6 +981,7 @@ impl<E: Engine> Service<E> {
         &self,
         protocol: u32,
         token: &str,
+        engine: &str,
         declared: &[String],
         handshake: OwnedSemaphorePermit,
         (mut reader, mut ahead, mut write): (
@@ -1000,7 +1015,7 @@ impl<E: Engine> Service<E> {
                 return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await;
             }
         };
-        let Ok(mut session) = hosted.attach(declared) else {
+        let Ok(mut session) = hosted.attach(engine, declared) else {
             let e = "this workspace already has a live host";
             return reject(&mut write, ErrorCode::HostTaken, e).await;
         };
@@ -1112,7 +1127,7 @@ impl<E: Engine> Service<E> {
         mut write: tokio::net::unix::OwnedWriteHalf,
     ) -> std::io::Result<()> {
         while let Some(msg) = read_message(&mut reader, &mut ahead, MAX_LINE).await? {
-            let (id, op) = match msg {
+            let (id, mut op) = match msg {
                 Ok(ClientMessage::Request { id, op }) => (id, op),
                 Ok(
                     ClientMessage::Hello { .. }
@@ -1141,6 +1156,8 @@ impl<E: Engine> Service<E> {
                     id,
                     result,
                     notice: None,
+                    identity: Some(self.workspace_identity(w)),
+                    close_reason: None,
                 };
                 send(&mut write, &done).await?;
                 return Self::stream_events(events, host, &mut reader, &mut ahead, &mut write)
@@ -1167,6 +1184,8 @@ impl<E: Engine> Service<E> {
                     id,
                     result,
                     notice: None,
+                    identity: Some(self.workspace_identity(w)),
+                    close_reason: None,
                 };
                 send(&mut write, &done).await?;
                 if refused {
@@ -1179,9 +1198,14 @@ impl<E: Engine> Service<E> {
             // request, which releases its tab locks, instead of running it
             // to completion or timeout. Bytes it sends meanwhile are kept
             // for the next message, so the watch never stops.
+            let tab = tab_of(&mut op).map(|t| canonical_tab(t));
+            let creating = match &op {
+                Op::CreateWorkspace { engine } => Some(self.initial_identity(engine.is_some())),
+                _ => None,
+            };
             let run = self.run(grant, conn, op);
             tokio::pin!(run);
-            let (result, notice) = loop {
+            let (mut result, notice) = loop {
                 tokio::select! {
                     done = &mut run => break done,
                     read = reader.read_buf(&mut ahead) => match read {
@@ -1194,6 +1218,14 @@ impl<E: Engine> Service<E> {
                     },
                 }
             };
+            let (identity, close_reason) = match grant {
+                Grant::Workspace(w, _) => {
+                    let (identity, reason) = self.reply_identity(w, tab, &mut result);
+                    (Some(identity), reason)
+                }
+                Grant::Owner => (creating, None),
+                Grant::Pairing => (None, None),
+            };
             let result = match result {
                 Ok(reply) => Outcome::Ok(reply),
                 Err(body) => Outcome::Err(body),
@@ -1202,10 +1234,70 @@ impl<E: Engine> Service<E> {
                 let notice = streamed_notice(notice);
                 w.events.send(Event::Notice { notice });
             }
-            let response = ServerMessage::Response { id, result, notice };
+            let response = ServerMessage::Response {
+                id,
+                result,
+                notice,
+                identity,
+                close_reason,
+            };
             send(&mut write, &response).await?;
         }
         Ok(())
+    }
+
+    fn initial_identity(&self, hosted: bool) -> ReplyIdentity {
+        let (engine, mode) = if hosted {
+            (None, BrowserMode::Visible)
+        } else {
+            (Some(self.engine_name.to_owned()), BrowserMode::Headless)
+        };
+        ReplyIdentity {
+            engine,
+            mode,
+            incarnation: None,
+        }
+    }
+
+    /// A reply's identity in `w`, for a call on `tab` (or the tab the reply
+    /// names). A call on a recently closed tab becomes `tab_closed` with
+    /// its reason.
+    fn reply_identity(
+        &self,
+        w: &WorkspaceEntry<Ctx<E::Context>>,
+        tab: Option<String>,
+        result: &mut Result<Reply, ErrorBody>,
+    ) -> (ReplyIdentity, Option<clast_browser_protocol::CloseReason>) {
+        let mut identity = self.workspace_identity(w);
+        let mut close_reason = None;
+        let tabs = lock(&w.tabs);
+        let address = match &*result {
+            Ok(Reply::Tab { tab }) => Some(tab.clone()),
+            Ok(Reply::Note(note)) => Some(note.tab.clone()),
+            _ => tab,
+        };
+        if let Some(tab) = address.as_deref() {
+            if tabs.contains(tab) || matches!(result, Ok(Reply::Tab { .. })) {
+                identity.incarnation = Some(incarnation(&w.id, tab));
+            }
+            if let Err(e) = result
+                && matches!(e.code, ErrorCode::UnknownTab | ErrorCode::Unsupported)
+                && let Some(reason) = tabs.reason(tab)
+            {
+                close_reason = Some(reason);
+                e.code = ErrorCode::TabClosed;
+                e.message = format!("tab {tab} is closed");
+            }
+        }
+        (identity, close_reason)
+    }
+
+    fn workspace_identity(&self, workspace: &WorkspaceEntry<Ctx<E::Context>>) -> ReplyIdentity {
+        let mut identity = self.initial_identity(workspace.hosted.is_some());
+        if let Some(hosted) = &workspace.hosted {
+            identity.engine = hosted.engine();
+        }
+        identity
     }
 
     async fn run(
@@ -1253,6 +1345,9 @@ impl<E: Engine> Service<E> {
             return (Err(error(EngineError::Unsupported(needed))), None);
         }
         let _active = Active::enter(&self.activity);
+        let closed = tab_of(&mut op)
+            .map(|tab| canonical_tab(tab))
+            .filter(|tab| lock(&ws.tabs).reason(tab).is_some());
         // A hosted workspace lives outside the browser: no browser starts
         // for it, and tab ids never change epoch.
         let (context, epoch, restarted, generation) = if let Some(h) = &ws.hosted {
@@ -1260,20 +1355,39 @@ impl<E: Engine> Service<E> {
         } else {
             let browser = match self.browser().await {
                 Ok(b) => b,
-                Err(e) => return (Err(e), None),
+                Err(e) => {
+                    let e = closed.map_or(e, |tab| error(EngineError::UnknownTab(tab)));
+                    return (Err(e), None);
+                }
             };
             match self.context(ws, &browser).await {
                 Ok((c, epoch, restarted)) => (c, epoch, restarted, Some(browser.generation)),
                 Err(e) => return (Err(e), None),
             }
         };
+        if let Some(tab) = closed {
+            ws.leases.remove(&tab);
+            return (Err(error(EngineError::UnknownTab(tab))), restarted);
+        }
         let mutates = lease::mutates(&op);
+        let closes = matches!(op, Op::CloseTab { .. });
+        let mut person_closes = None;
         if let Some(tab) = tab_of(&mut op) {
             match engine_tab(tab, epoch) {
                 Some(id) => {
                     // Leases are keyed by the canonical id: `t1@0` names
                     // `t1` too.
                     let client = client_tab(id.clone(), epoch);
+                    // Chromium can acknowledge a close racing a page's own
+                    // close. Once the service evicts its reason, that address
+                    // must still answer unknown_tab.
+                    let probe = closes && !lock(&ws.tabs).contains(&client);
+                    if probe
+                        && let Err(EngineError::UnknownTab(_)) =
+                            context.tab_info(&TabId(id.clone())).await
+                    {
+                        return (Err(error(EngineError::UnknownTab(client))), restarted);
+                    }
                     if mutates && let Err(e) = ws.leases.check(conn, &client) {
                         // A tab that closed by itself, or while it was
                         // being taken, leaves its lease behind.
@@ -1285,6 +1399,9 @@ impl<E: Engine> Service<E> {
                             return (Err(e), restarted);
                         }
                         ws.leases.remove(&client);
+                    }
+                    if closes && *access == Access::Host {
+                        person_closes = Some(client);
                     }
                     *tab = id;
                 }
@@ -1315,7 +1432,10 @@ impl<E: Engine> Service<E> {
             self.crash_reported(ws, generation).await;
             self.mark_crashed(generation).await;
         }
-        let result = result.map(|reply| client_tabs(reply, epoch));
+        if let (Ok(_), Some(tab)) = (&result, person_closes) {
+            lock(&ws.tabs).closed_by_person(&tab);
+        }
+        let result = result.map(|reply| client_tabs(reply, epoch, &ws.id));
         let reloaded = page
             .zip(reload)
             .map(|(tab, url)| Notice::Reloaded { tab, url });
@@ -1360,6 +1480,7 @@ impl<E: Engine> Service<E> {
                     .into_iter()
                     .map(|(tab, info)| TabEntry {
                         tab: tab.0,
+                        incarnation: None,
                         title: self.untrusted(&info.url, info.title),
                         url: info.url,
                         revision: info.revision,
@@ -1980,10 +2101,12 @@ impl<E: Engine> Service<E> {
     async fn create_workspace(&self, engine: Option<WorkspaceEngine>) -> Result<Reply, ErrorBody> {
         let _active = Active::enter(&self.activity);
         let events = Stream::new();
+        let tabs = Arc::new(std::sync::Mutex::new(tab_lifecycle::Tabs::default()));
         let (binding, hosted) = match engine {
             None => {
                 let browser = self.browser().await?;
                 let context = Arc::new(self.new_context(&browser.engine).await?);
+                tab_lifecycle::Tabs::observe(&tabs, context.as_ref(), browser.generation, 0);
                 let forwarder = self.forward(&context, &events, (browser.generation, 0));
                 let binding = Binding {
                     context: Some((browser.generation, context)),
@@ -1997,6 +2120,7 @@ impl<E: Engine> Service<E> {
                 let timing = *lock(&self.host_timing);
                 let context = HostedEngine(timing).create_context().await.map_err(error)?;
                 let context = Arc::new(context);
+                tab_lifecycle::Tabs::observe(&tabs, context.as_ref(), 0, 0);
                 // Generation 0 is no browser's: only this context feeds it.
                 let ctx = Arc::new(Ctx::Hosted(context.clone()));
                 let forwarder = self.pipe(&ctx, &events, (0, 0));
@@ -2019,6 +2143,7 @@ impl<E: Engine> Service<E> {
             evidence: std::sync::Mutex::default(),
             notes: std::sync::Mutex::default(),
             events,
+            tabs,
             leases: lease::Leases::default(),
             hosted,
             pairing: pairing::Pairing::default(),
@@ -2579,15 +2704,29 @@ fn client_tab(id: String, epoch: u32) -> String {
 /// The engine's id for a client's tab id, or `None` when the tab belongs
 /// to an earlier browser of the workspace.
 fn engine_tab(tab: &str, epoch: u32) -> Option<String> {
-    let (id, from) = match tab.rsplit_once('@') {
-        Some((id, n)) => (id, n.parse().ok()?),
-        None => (tab, 0),
-    };
+    let (id, from) = split_tab(tab)?;
     (from == epoch).then(|| id.to_owned())
 }
 
+fn canonical_tab(tab: &str) -> String {
+    split_tab(tab)
+        .map(|(id, epoch)| client_tab(id.to_owned(), epoch))
+        .unwrap_or_else(|| tab.to_owned())
+}
+
+fn split_tab(tab: &str) -> Option<(&str, u32)> {
+    match tab.rsplit_once('@') {
+        Some((id, n)) => Some((id, n.parse().ok()?)),
+        None => Some((tab, 0)),
+    }
+}
+
+fn incarnation(workspace: &str, tab: &str) -> String {
+    format!("{workspace}/{tab}")
+}
+
 /// Tab ids in a reply, as the client sees them.
-fn client_tabs(reply: Reply, epoch: u32) -> Reply {
+fn client_tabs(reply: Reply, epoch: u32, workspace: &str) -> Reply {
     match reply {
         Reply::Tab { tab } => Reply::Tab {
             tab: client_tab(tab, epoch),
@@ -2595,9 +2734,10 @@ fn client_tabs(reply: Reply, epoch: u32) -> Reply {
         Reply::Tabs { tabs } => Reply::Tabs {
             tabs: tabs
                 .into_iter()
-                .map(|t| TabEntry {
-                    tab: client_tab(t.tab, epoch),
-                    ..t
+                .map(|mut t| {
+                    t.tab = client_tab(t.tab, epoch);
+                    t.incarnation = Some(incarnation(workspace, &t.tab));
+                    t
                 })
                 .collect(),
         },

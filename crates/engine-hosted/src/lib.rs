@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area, Bounds, Capability, Chord, ConsoleMessage, Context, EVENT_BUFFER, Engine, EngineError,
-    Level, LoadState, NetworkRequest, PageSnapshot, PickedRefs, Recorded, Result, Screenshot,
-    TabEvent, TabEventKind, TabId, TabInfo, Usage,
+    Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, EVENT_BUFFER, Engine,
+    EngineError, Level, LoadState, NetworkRequest, PageSnapshot, PickedRefs, Recorded, Result,
+    Screenshot, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver, Usage,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -216,31 +217,28 @@ struct Answer {
     result: wire::HostResult,
 }
 
-/// Refs carry `~epoch` after a host reattaches or a tab is handed back.
-/// Epoch zero uses the host's bare refs.
-fn scope_ref(r: &str, epoch: u64) -> String {
-    if epoch == 0 {
-        r.to_owned()
-    } else {
-        format!("{r}~{epoch}")
-    }
+/// Scope even a host's reused ref numbers to the document that issued them.
+fn ref_suffix(epoch: u64, revision: u64) -> String {
+    format!("~{epoch}.{revision}")
 }
 
-/// The host's own ref for a client's `r`, or `None` when it belongs to
-/// another host.
-fn unscope_ref(r: &str, epoch: u64) -> Option<&str> {
-    match r.rsplit_once('~') {
-        None => (epoch == 0).then_some(r),
-        Some((host, n)) => (n.parse() == Ok(epoch)).then_some(host),
+fn resolve_ref(r: &str, suffix: &str) -> Result<String> {
+    if let Some(own) = r.strip_suffix(suffix) {
+        return Ok(own.to_owned());
     }
+    if let Some((_, scope)) = r.rsplit_once('~')
+        && let Some((epoch, revision)) = scope.split_once('.')
+        && epoch.parse::<u64>().is_ok()
+        && revision.parse::<u64>().is_ok()
+    {
+        return Err(EngineError::StaleRef(r.to_owned()));
+    }
+    Err(EngineError::UnknownRef(r.to_owned()))
 }
 
 /// `text`, a snapshot, with each `[ref=..]` attribute scoped. Quoted page text
 /// is left alone, as the snapshot's own readers do.
-fn scope_snapshot(text: &str, epoch: u64) -> String {
-    if epoch == 0 {
-        return text.to_owned();
-    }
+fn scope_snapshot(text: &str, suffix: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let (mut quoted, mut escaped, mut last) = (false, false, 0);
@@ -260,7 +258,7 @@ fn scope_snapshot(text: &str, epoch: u64) -> String {
                 '[' if line[..i].ends_with(' ') && line[i..].starts_with("[ref=") => {
                     if let Some(end) = line[i..].find(']') {
                         out.push_str(&line[last..i + end]);
-                        out.push_str(&format!("~{epoch}"));
+                        out.push_str(suffix);
                         last = i + end;
                     }
                 }
@@ -356,6 +354,7 @@ struct State {
     next_call: u64,
     next_generation: u64,
     next_ref_epoch: u64,
+    engine: Option<String>,
     host: Option<Host>,
     pending: HashMap<u64, Pending>,
 }
@@ -373,6 +372,7 @@ impl State {
 struct Shared {
     state: Mutex<State>,
     events: broadcast::Sender<TabEvent>,
+    lifecycle: TabLifecycle,
     timing: Timing,
 }
 
@@ -390,7 +390,7 @@ impl Shared {
 
     /// Forgets a tab the host does not have, and says it closed. Whether it
     /// was there.
-    fn remove_tab(&self, st: &mut State, tab: &TabId) -> bool {
+    fn remove_tab(&self, st: &mut State, tab: &TabId, reason: CloseReason) -> bool {
         let before = st.tabs.len();
         st.tabs.retain(|(t, _)| t != tab);
         let removed = st.tabs.len() != before;
@@ -404,6 +404,7 @@ impl Shared {
             }
             st.pending
                 .retain(|_, p| !(p.tab == *tab && matches!(p.waiter, Waiter::Reopen)));
+            self.lifecycle.emit(tab, TabLifecycleEvent::Closed(reason));
             self.emit(tab, TabEventKind::Closed);
         }
         removed
@@ -436,7 +437,7 @@ impl Shared {
             // cancelled it or its caller already had.
             p.claim.cancel();
             if p.opens && !p.claim.written() {
-                self.remove_tab(st, &p.tab);
+                self.remove_tab(st, &p.tab, CloseReason::Unknown);
             }
         }
         for (id, tab) in &mut st.tabs {
@@ -461,6 +462,7 @@ impl HostedContext {
             shared: Arc::new(Shared {
                 state: Mutex::default(),
                 events: broadcast::channel(EVENT_BUFFER).0,
+                lifecycle: TabLifecycle::default(),
                 timing,
             }),
             waking: tokio::sync::Mutex::default(),
@@ -474,14 +476,23 @@ impl HostedContext {
         st.host.as_ref().map(|h| h.capabilities.clone())
     }
 
+    pub fn engine(&self) -> Option<String> {
+        self.shared.lock().engine.clone()
+    }
+
     /// Makes the caller the workspace's host. Every tab is opened again in
     /// the new host by its URL; nothing a client asked before is replayed.
     /// Fails while another host is live.
-    pub fn attach(&self, declared: &[String]) -> std::result::Result<HostSession, HostTaken> {
+    pub fn attach(
+        &self,
+        engine: &str,
+        declared: &[String],
+    ) -> std::result::Result<HostSession, HostTaken> {
         let mut st = self.shared.lock();
         if st.host.is_some() {
             return Err(HostTaken);
         }
+        st.engine = Some(engine.to_owned());
         st.next_generation += 1;
         let generation = st.next_generation;
         let ref_epoch = st.next_ref_epoch;
@@ -600,21 +611,9 @@ impl HostedContext {
     /// (a reattach, say) comes between what the caller decided and the call.
     fn enqueue(&self, st: &mut State, tab: &TabId, mut op: wire::HostOp) -> Result<Queued> {
         let mutates = op.mutates();
-        let subject = match &op {
-            wire::HostOp::Click { r#ref }
-            | wire::HostOp::Type { r#ref, .. }
-            | wire::HostOp::Fill { r#ref, .. }
-            | wire::HostOp::Press {
-                r#ref: Some(r#ref), ..
-            }
-            | wire::HostOp::Snapshot { root: Some(r#ref) } => r#ref.clone(),
-            wire::HostOp::Screenshot {
-                area: wire::Area::Element(r),
-            } => r.clone(),
-            _ => tab.0.clone(),
-        };
         let state = st.tab(tab)?;
         let (host_revision, epoch) = (state.host_revision, state.ref_epoch);
+        let suffix = ref_suffix(epoch, state.revision);
         let Some(host) = &st.host else {
             return Err(unavailable("no host is connected to this workspace"));
         };
@@ -640,15 +639,16 @@ impl HostedContext {
         let generation = host.generation;
         let calls = host.calls.clone();
         // A ref names an element of the host that issued it.
-        match &mut op {
+        let reference = match &mut op {
             wire::HostOp::SetMarkers { markers } => {
                 markers.retain_mut(|marker| {
-                    let Some(r) = unscope_ref(&marker.r#ref, epoch) else {
+                    let Ok(r) = resolve_ref(&marker.r#ref, &suffix) else {
                         return false;
                     };
-                    marker.r#ref = r.to_owned();
+                    marker.r#ref = r;
                     true
                 });
+                None
             }
             wire::HostOp::Click { r#ref }
             | wire::HostOp::Type { r#ref, .. }
@@ -659,22 +659,16 @@ impl HostedContext {
             | wire::HostOp::Snapshot { root: Some(r#ref) }
             | wire::HostOp::Screenshot {
                 area: wire::Area::Element(r#ref),
-            } => match unscope_ref(r#ref, epoch) {
-                Some(own) => *r#ref = own.to_owned(),
-                None => return Err(EngineError::StaleRef(subject)),
-            },
-            _ => {}
-        }
+            } => {
+                let own = resolve_ref(r#ref, &suffix)?;
+                Some(std::mem::replace(r#ref, own))
+            }
+            _ => None,
+        };
         // The page the caller's refs belong to is the one the service last
         // saw; the host refuses to act on another.
-        let uses_refs = matches!(
-            op,
-            wire::HostOp::Click { .. }
-                | wire::HostOp::Type { .. }
-                | wire::HostOp::Fill { .. }
-                | wire::HostOp::Press { r#ref: Some(_), .. }
-                | wire::HostOp::Snapshot { root: Some(_) }
-        ) || matches!(&op, wire::HostOp::SetMarkers { markers } if !markers.is_empty());
+        let uses_refs = reference.is_some()
+            || matches!(&op, wire::HostOp::SetMarkers { markers } if !markers.is_empty());
         let revision = (host_revision > 0 && uses_refs).then_some(host_revision);
         st.next_call += 1;
         let id = st.next_call;
@@ -717,7 +711,8 @@ impl HostedContext {
             id,
             claim,
             mutates,
-            subject,
+            tab: tab.clone(),
+            reference,
         })
     }
 
@@ -732,7 +727,8 @@ impl HostedContext {
             id,
             claim,
             mutates,
-            subject,
+            tab,
+            reference,
         } = queued;
         // A caller that gives up leaves nothing behind, and its call is not
         // sent late.
@@ -767,7 +763,7 @@ impl HostedContext {
             // A host that says the outcome is unknown may have opened the view.
             Ok(Ok((_, _, wire::HostOutcome::Error(e)))) => (
                 e.code == wire::ErrorCode::OutcomeUnknown,
-                Err(host_error(e, &subject)),
+                Err(host_error(e, &tab.0, reference.as_deref())),
             ),
             Ok(Err(_)) => {
                 let (keep, e) = lost("the host disconnected");
@@ -812,7 +808,7 @@ impl HostedContext {
         match answer.result {
             wire::HostResult::Snapshot { url, content } => Ok(PageSnapshot {
                 url,
-                text: scope_snapshot(&content, answer.epoch),
+                text: scope_snapshot(&content, &ref_suffix(answer.epoch, answer.revision)),
                 revision: answer.revision,
             }),
             other => Err(unexpected(&other)),
@@ -872,7 +868,8 @@ struct Queued {
     id: u64,
     claim: Claim,
     mutates: bool,
-    subject: String,
+    tab: TabId,
+    reference: Option<String>,
 }
 
 /// A waiting call's bookkeeping, settled in one critical section when its
@@ -901,7 +898,7 @@ impl Drop for Forget<'_> {
         if let Some(tab) = &self.opens
             && !self.keep.unwrap_or(self.claim.written())
         {
-            self.shared.remove_tab(&mut st, tab);
+            self.shared.remove_tab(&mut st, tab, CloseReason::Unknown);
         }
     }
 }
@@ -927,11 +924,11 @@ fn unavailable(why: &str) -> EngineError {
 
 /// A host's failure as the engine error the service maps back to the same
 /// code. `subject` is the ref or tab the call named.
-fn host_error(e: wire::ErrorBody, subject: &str) -> EngineError {
+fn host_error(e: wire::ErrorBody, tab: &str, reference: Option<&str>) -> EngineError {
     use wire::ErrorCode as C;
-    let subject = subject.to_owned();
+    let subject = reference.unwrap_or(tab).to_owned();
     match e.code {
-        C::UnknownTab => EngineError::UnknownTab(subject),
+        C::UnknownTab => EngineError::UnknownTab(tab.to_owned()),
         C::StaleRef => EngineError::StaleRef(subject),
         C::UnknownRef => EngineError::UnknownRef(subject),
         C::NotInteractable => EngineError::NotInteractable(subject, e.message),
@@ -939,6 +936,7 @@ fn host_error(e: wire::ErrorBody, subject: &str) -> EngineError {
         C::Timeout => EngineError::Timeout(e.message),
         C::Busy => EngineError::Busy(e.message),
         C::UnknownRequest => EngineError::UnknownRequest(e.message),
+        C::StaleRevision if reference.is_some() => EngineError::StaleRef(subject),
         C::StaleRevision => EngineError::StaleRevision(e.message),
         C::HostUnavailable => EngineError::HostUnavailable(e.message),
         C::OutcomeUnknown => EngineError::OutcomeUnknown(e.message),
@@ -1070,7 +1068,12 @@ impl HostSession {
             (_, wire::HostOutcome::Error(e)) => e.code == wire::ErrorCode::UnknownTab,
         };
         if missing {
-            self.shared.remove_tab(&mut st, &tab);
+            let reason = if p.closes && matches!(outcome, wire::HostOutcome::Result(_)) {
+                CloseReason::Client
+            } else {
+                CloseReason::Unknown
+            };
+            self.shared.remove_tab(&mut st, &tab, reason);
         }
         drop(st);
         if let Waiter::Caller(tx) = p.waiter {
@@ -1130,7 +1133,7 @@ impl HostSession {
                 None
             }
             H::Closed => {
-                self.shared.remove_tab(&mut st, &id);
+                self.shared.remove_tab(&mut st, &id, CloseReason::Person);
                 None
             }
             H::Picked {
@@ -1139,8 +1142,8 @@ impl HostSession {
                 revision,
                 anchor,
             } => {
-                let r#ref = scope_ref(&r#ref, t.ref_epoch);
                 let revision = t.base + revision;
+                let r#ref = format!("{ref}{}", ref_suffix(t.ref_epoch, revision));
                 let anchor = anchor.filter(|a| a.len() <= clast_browser_engine::MAX_ANCHOR);
                 t.picked.record(revision, r#ref.clone(), anchor.clone());
                 Some(TabEventKind::Picked {
@@ -1184,6 +1187,10 @@ impl Drop for HostSession {
 }
 
 impl Context for HostedContext {
+    fn observe_tabs(&self, observer: TabObserver) {
+        self.shared.lifecycle.observe(observer);
+    }
+
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
         let open = wire::HostOp::OpenTab {
             url: url.map(str::to_owned),
@@ -1220,6 +1227,7 @@ impl Context for HostedContext {
                 }
             };
             // Known before the host can say anything about it.
+            self.shared.lifecycle.emit(&id, TabLifecycleEvent::Opened);
             self.shared.emit(&id, TabEventKind::Opened);
             (id, queued)
         };
@@ -1414,6 +1422,11 @@ impl Context for HostedContext {
     async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {
         let mut st = self.shared.lock();
         let tab = st.tab(tab)?;
+        if let Err(e @ EngineError::StaleRef(_)) =
+            resolve_ref(reference, &ref_suffix(tab.ref_epoch, tab.revision))
+        {
+            return Err(e);
+        }
         Ok(tab.revision == revision && tab.picked.contains(revision, reference))
     }
 
@@ -1446,7 +1459,9 @@ impl Context for HostedContext {
         };
         let answer = self.page_call(tab, op).await?;
         match answer.result {
-            wire::HostResult::Found { r#ref } => Ok(r#ref.map(|r| scope_ref(&r, answer.epoch))),
+            wire::HostResult::Found { r#ref } => {
+                Ok(r#ref.map(|r| format!("{r}{}", ref_suffix(answer.epoch, answer.revision))))
+            }
             other => Err(unexpected(&other)),
         }
     }
@@ -1527,7 +1542,7 @@ mod tests {
     /// A context with host `session` attached and one open tab.
     async fn with_tab(timing: Timing) -> (Arc<HostedContext>, HostSession, TabId) {
         let ctx = Arc::new(HostedContext::new(timing));
-        let mut session = ctx.attach(&["open".into()]).unwrap();
+        let mut session = ctx.attach("webkit", &["open".into()]).unwrap();
         let opening = tokio::spawn({
             let ctx = ctx.clone();
             async move { ctx.open_tab(Some("http://a/")).await }
@@ -1689,7 +1704,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_open_is_not_reopened_by_the_next_host() {
         let ctx = Arc::new(HostedContext::new(Timing::default()));
-        let mut first = ctx.attach(&["open".into()]).unwrap();
+        let mut first = ctx.attach("webkit", &["open".into()]).unwrap();
         let opening = tokio::spawn({
             let ctx = ctx.clone();
             async move { ctx.open_tab(Some("http://a/")).await }
@@ -1704,7 +1719,7 @@ mod tests {
         // runtime is single-threaded, so `opening` is not polled in between.
         first.reply(call.id, 0, wire::HostOutcome::Error(refused));
         drop(first);
-        let mut second = ctx.attach(&["open".into()]).unwrap();
+        let mut second = ctx.attach("webkit", &["open".into()]).unwrap();
         let orphan = tokio::time::timeout(Duration::from_millis(100), second.next_call()).await;
         assert!(orphan.is_err(), "the new host was told to open: {orphan:?}");
         assert!(opening.await.unwrap().is_err());
@@ -1717,7 +1732,7 @@ mod tests {
     async fn a_reopen_the_host_calls_unknown_keeps_its_tab() {
         let (ctx, first, _tab) = with_tab(Timing::default()).await;
         drop(first);
-        let mut second = ctx.attach(&["open".into()]).unwrap();
+        let mut second = ctx.attach("webkit", &["open".into()]).unwrap();
         let reopen = second.next_call().await.unwrap();
         assert!(matches!(reopen.call, wire::HostOp::OpenTab { .. }));
         let unknown = wire::ErrorBody {
@@ -1743,7 +1758,7 @@ mod tests {
         assert!(call.begin().is_some());
         first.reply(call.id, 0, done());
         drop(first);
-        let mut second = ctx.attach(&["open".into()]).unwrap();
+        let mut second = ctx.attach("webkit", &["open".into()]).unwrap();
         let orphan = tokio::time::timeout(Duration::from_millis(100), second.next_call()).await;
         assert!(orphan.is_err(), "the new host was told to open: {orphan:?}");
         closing.await.unwrap().unwrap();
@@ -1755,7 +1770,7 @@ mod tests {
     #[tokio::test]
     async fn an_open_the_host_calls_unknown_keeps_its_tab() {
         let ctx = Arc::new(HostedContext::new(Timing::default()));
-        let mut session = ctx.attach(&["open".into()]).unwrap();
+        let mut session = ctx.attach("webkit", &["open".into()]).unwrap();
         let opening = tokio::spawn({
             let ctx = ctx.clone();
             async move { ctx.open_tab(Some("http://a/")).await }
@@ -1801,10 +1816,10 @@ mod tests {
         session.reply(call.id, 3, wire::HostOutcome::Result(content));
         // Before the caller wakes, the host is replaced.
         drop(session);
-        let _next = ctx.attach(&["open".into()]).unwrap();
+        let _next = ctx.attach("webkit", &["open".into()]).unwrap();
         let snap = snapshot.await.unwrap().unwrap();
         assert_eq!(snap.revision, 3, "{snap:?}");
-        assert!(snap.text.contains("[ref=e1]"), "{}", snap.text);
+        assert!(snap.text.contains("[ref=e1~0.3]"), "{}", snap.text);
     }
 
     /// A host that never answers its reopens is dropped like one that misses
@@ -1813,7 +1828,7 @@ mod tests {
     async fn a_host_silent_on_its_reopens_is_dropped() {
         let (ctx, session, _tab) = with_tab(timing(40, 40)).await;
         drop(session);
-        let second = ctx.attach(&["open".into()]).unwrap();
+        let second = ctx.attach("webkit", &["open".into()]).unwrap();
         let gone = second.gone();
         let dropped = tokio::time::timeout(Duration::from_secs(2), gone.notified()).await;
         assert!(dropped.is_ok(), "the silent host was never dropped");
@@ -1824,7 +1839,7 @@ mod tests {
     #[tokio::test]
     async fn an_open_that_never_left_is_not_reopened_by_the_next_host() {
         let ctx = Arc::new(HostedContext::new(Timing::default()));
-        let first = ctx.attach(&["open".into()]).unwrap();
+        let first = ctx.attach("webkit", &["open".into()]).unwrap();
         let opening = tokio::spawn({
             let ctx = ctx.clone();
             async move { ctx.open_tab(Some("http://a/")).await }
@@ -1832,7 +1847,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
         drop(first);
-        let mut second = ctx.attach(&["open".into()]).unwrap();
+        let mut second = ctx.attach("webkit", &["open".into()]).unwrap();
         let err = opening.await.unwrap().unwrap_err();
         assert!(matches!(err, EngineError::HostUnavailable(_)), "{err}");
         assert!(ctx.list_tabs().await.unwrap().is_empty());
@@ -1845,7 +1860,7 @@ mod tests {
     #[tokio::test]
     async fn an_open_with_an_unknown_outcome_is_reopened_by_the_next_host() {
         let ctx = Arc::new(HostedContext::new(Timing::default()));
-        let mut first = ctx.attach(&["open".into()]).unwrap();
+        let mut first = ctx.attach("webkit", &["open".into()]).unwrap();
         let opening = tokio::spawn({
             let ctx = ctx.clone();
             async move { ctx.open_tab(Some("http://a/")).await }
@@ -1856,7 +1871,7 @@ mod tests {
         let err = opening.await.unwrap().unwrap_err();
         assert!(matches!(err, EngineError::OutcomeUnknown(_)), "{err}");
         assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
-        let mut second = ctx.attach(&["open".into()]).unwrap();
+        let mut second = ctx.attach("webkit", &["open".into()]).unwrap();
         let reopen = second.next_call().await.unwrap();
         assert_eq!(
             reopen.call,
@@ -1897,7 +1912,7 @@ mod tests {
     async fn removing_a_tab_retracts_its_queued_reopen() {
         let (ctx, session, tab) = with_tab(Timing::default()).await;
         drop(session);
-        let mut second = ctx.attach(&["open".into()]).unwrap();
+        let mut second = ctx.attach("webkit", &["open".into()]).unwrap();
         // The reopen is queued; the tab closes before the host reads it.
         second.event(&tab.0, wire::HostEvent::Closed);
         assert!(ctx.list_tabs().await.unwrap().is_empty());
@@ -1910,7 +1925,7 @@ mod tests {
     #[tokio::test]
     async fn an_abandoned_open_leaves_neither_call_nor_tab() {
         let ctx = Arc::new(HostedContext::new(Timing::default()));
-        let _first = ctx.attach(&["open".into()]).unwrap();
+        let _first = ctx.attach("webkit", &["open".into()]).unwrap();
         let opening = tokio::spawn({
             let ctx = ctx.clone();
             async move { ctx.open_tab(Some("http://a/")).await }
@@ -1929,7 +1944,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_open_is_unsent_when_the_host_drops_first() {
         let ctx = Arc::new(HostedContext::new(Timing::default()));
-        let first = ctx.attach(&["open".into()]).unwrap();
+        let first = ctx.attach("webkit", &["open".into()]).unwrap();
         let opening = tokio::spawn({
             let ctx = ctx.clone();
             async move { ctx.open_tab(Some("http://a/")).await }
@@ -1941,7 +1956,7 @@ mod tests {
         }
         drop(first);
         assert!(ctx.list_tabs().await.unwrap().is_empty());
-        let mut second = ctx.attach(&["open".into()]).unwrap();
+        let mut second = ctx.attach("webkit", &["open".into()]).unwrap();
         let orphan = tokio::time::timeout(Duration::from_millis(100), second.next_call()).await;
         assert!(orphan.is_err(), "the new host was told to open: {orphan:?}");
         let _ = opening.await;
@@ -1953,24 +1968,30 @@ mod tests {
     async fn a_given_up_call_frees_its_payload() {
         let (ctx, _session, tab) = with_tab(timing(40, 10_000)).await;
         let paste = "z".repeat(1 << 20);
-        let err = ctx.type_text(&tab, "e1", &paste).await.unwrap_err();
+        let err = ctx.type_text(&tab, "e1~0.1", &paste).await.unwrap_err();
         assert!(matches!(err, EngineError::HostUnavailable(_)), "{err}");
         assert!(ctx.shared.lock().pending.is_empty());
     }
 
     #[test]
-    fn scoped_refs_name_the_host_that_issued_them() {
+    fn scoped_refs_name_the_document_that_issued_them() {
         let snap = "- button \"a [ref=e9]\" [ref=e1]\n  - textbox \"T\" [ref=e2]: \"x [ref=e7]\"\n";
-        assert_eq!(scope_snapshot(snap, 0), snap);
         assert_eq!(
-            scope_snapshot(snap, 2),
-            "- button \"a [ref=e9]\" [ref=e1~2]\n  - textbox \"T\" [ref=e2~2]: \"x [ref=e7]\"\n"
+            scope_snapshot(snap, "~2.3"),
+            "- button \"a [ref=e9]\" [ref=e1~2.3]\n  - textbox \"T\" [ref=e2~2.3]: \"x [ref=e7]\"\n"
         );
-        assert_eq!(scope_ref("e1", 0), "e1");
-        assert_eq!(unscope_ref("e1", 0), Some("e1"));
-        assert_eq!(unscope_ref("e1~2", 2), Some("e1"));
-        assert_eq!(unscope_ref("e1", 2), None);
-        assert_eq!(unscope_ref("e1~1", 2), None);
-        assert_eq!(unscope_ref("e1~2", 0), None);
+        assert_eq!(resolve_ref("e1~2.3", "~2.3").unwrap(), "e1");
+        assert!(matches!(
+            resolve_ref("e1", "~2.3"),
+            Err(EngineError::UnknownRef(_))
+        ));
+        assert!(matches!(
+            resolve_ref("e1~1.3", "~2.3"),
+            Err(EngineError::StaleRef(_))
+        ));
+        assert!(matches!(
+            resolve_ref("e1~2.2", "~2.3"),
+            Err(EngineError::StaleRef(_))
+        ));
     }
 }

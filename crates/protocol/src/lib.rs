@@ -111,6 +111,11 @@ pub enum ServerMessage {
     Response {
         id: u64,
         result: Outcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<ReplyIdentity>,
+        /// Present when the result's error code is `tab_closed`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        close_reason: Option<CloseReason>,
         /// Something the client should know about this call besides its
         /// result. Absent on most responses.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,6 +151,67 @@ pub enum ServerMessage {
         deadline_mono_ms: Option<u64>,
         call: HostOp,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplyIdentity {
+    /// A hosted workspace learns its engine from its first host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    pub mode: BrowserMode,
+    /// Identifies one tab record in this service. Absent for workspace-wide
+    /// operations and unrecognized tab addresses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
+}
+
+impl std::fmt::Display for ReplyIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mode = match self.mode {
+            BrowserMode::Headless => "headless",
+            BrowserMode::Visible => "visible",
+        };
+        write!(
+            f,
+            "{} {mode}",
+            self.engine.as_deref().unwrap_or("unknown engine")
+        )?;
+        if let Some(incarnation) = &self.incarnation {
+            write!(f, " tab {incarnation}")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserMode {
+    Headless,
+    Visible,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseReason {
+    Client,
+    Page,
+    Person,
+    BrowserExit,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl std::fmt::Display for CloseReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Client => "client",
+            Self::Page => "page",
+            Self::Person => "person",
+            Self::BrowserExit => "browser_exit",
+            Self::Unknown => "unknown",
+        })
+    }
 }
 
 /// What a host runs, one per [`ServerMessage::HostCall`]. `open_tab` names
@@ -505,8 +571,7 @@ pub enum Notice {
     Reloaded { tab: String, url: String },
     /// The browser had exited after every workspace was idle, and this
     /// call started a new one. The workspace's tabs, cookies and storage
-    /// are gone; old tab ids answer `unknown_tab` and new ones never reuse
-    /// them.
+    /// are gone. New tabs never reuse old addresses.
     Restarted,
     /// A notice this client does not know yet, from a newer service.
     #[serde(other)]
@@ -1434,6 +1499,8 @@ pub struct ResponseBody {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TabEntry {
     pub tab: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
     pub url: String,
     pub title: Untrusted,
     pub revision: u64,
@@ -1448,8 +1515,8 @@ pub struct Snapshot {
     /// Tab-local page revision that owns the refs in this snapshot.
     pub revision: u64,
     /// The accessibility tree as indented lines; elements an agent can act on
-    /// carry `[ref=eN]`; in a hosted workspace a later host's refs have a
-    /// suffix (`[ref=eN~n]`): use a ref as written. All of it is
+    /// carry `[ref=eN]`; hosted refs include a scope and revision suffix.
+    /// Use a ref as written. All of it is
     /// page-controlled text.
     pub content: Untrusted,
     /// Lines the scope left out ([`SnapshotScope`]). A line whose children
@@ -1529,6 +1596,8 @@ pub enum ErrorCode {
     /// Unsupported protocol version or a malformed message.
     BadRequest,
     UnknownTab,
+    /// This address belonged to a tab that closed recently.
+    TabClosed,
     /// The ref was issued for a document that is gone (navigation). It is
     /// never re-resolved against the new page.
     StaleRef,
@@ -1558,7 +1627,7 @@ pub enum ErrorCode {
     Busy,
     /// The browser crashed. Every workspace hears this once, from a call in
     /// flight or else its next call, which does not run; its tabs are gone
-    /// and their ids answer `unknown_tab`. The call after it runs in a new
+    /// and their recent ids answer `tab_closed`. The call after it runs in a new
     /// browser.
     BrowserCrashed,
     /// Another connection, a person's, controls the tab ([`Op::Takeover`]).
@@ -1611,6 +1680,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closed_tab_response_round_trips_identity_and_reason() {
+        let json = serde_json::json!({
+            "type": "response",
+            "id": 7,
+            "identity": { "engine": "webkit", "mode": "visible", "incarnation": "w1/t1" },
+            "close_reason": "person",
+            "result": { "err": { "code": "tab_closed", "message": "tab t1 is closed" } }
+        });
+        let response: ServerMessage = serde_json::from_value(json.clone()).unwrap();
+        assert!(matches!(
+            &response,
+            ServerMessage::Response {
+                identity: Some(ReplyIdentity {
+                    mode: BrowserMode::Visible,
+                    ..
+                }),
+                close_reason: Some(CloseReason::Person),
+                result: Outcome::Err(ErrorBody {
+                    code: ErrorCode::TabClosed,
+                    ..
+                }),
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(response).unwrap(), json);
+    }
+
+    #[test]
     fn messages_round_trip_as_tagged_json() {
         let msg = ClientMessage::Request {
             id: 7,
@@ -1627,6 +1724,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<ClientMessage>(&line).unwrap(), msg);
 
         let reply = ServerMessage::Response {
+            identity: None,
+            close_reason: None,
             id: 7,
             result: Outcome::Err(ErrorBody {
                 code: ErrorCode::StaleRef,
@@ -1643,6 +1742,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<ServerMessage>(&line).unwrap(), reply);
 
         let reloaded = ServerMessage::Response {
+            identity: None,
+            close_reason: None,
             id: 8,
             result: Outcome::Ok(Reply::Done),
             notice: Some(Notice::Reloaded {

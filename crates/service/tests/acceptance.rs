@@ -8,8 +8,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    Area, Client, ErrorCode, Event, Evidence, EvidenceKind, Level, LoadState, NetworkFilter,
-    Notice, Role, SnapshotScope, Step, Subscription, Tab, Target, Usage,
+    Area, BrowserMode, Client, CloseReason, ErrorCode, Event, Evidence, EvidenceKind, Level,
+    LoadState, NetworkFilter, Notice, Role, SnapshotScope, Step, Subscription, Tab, Target, Usage,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -455,7 +455,8 @@ async fn tabs_are_listed_with_titles_and_closed_by_id() {
         .collect();
     assert_eq!(left, std::slice::from_ref(&other));
     let err = ws.snapshot(&counter).await.unwrap_err();
-    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
+    assert_eq!(ws.last_close_reason(), Some(CloseReason::Client));
     ws.snapshot(&other).await.unwrap();
 }
 
@@ -717,6 +718,10 @@ async fn back_forward_and_reload_move_through_the_tabs_history() {
     let mut ws = service.workspace().await;
     let (counter, other) = (format!("{base}/counter.html"), format!("{base}/other.html"));
     let tab = ws.open_tab(Some(&counter)).await.unwrap();
+    let identity = ws.last_identity().unwrap().clone();
+    assert_eq!(identity.engine.as_deref(), Some("chromium"));
+    assert_eq!(identity.mode, BrowserMode::Headless);
+    assert!(identity.incarnation.is_some());
     let first = ws.tab_info(&tab).await.unwrap();
     // The blank page a new tab starts on is not reachable.
     assert!(!first.can_go_back && !first.can_go_forward, "{first:?}");
@@ -761,6 +766,14 @@ async fn back_forward_and_reload_move_through_the_tabs_history() {
         reloaded.content.text.contains(r#"heading "Count: 0""#),
         "{reloaded:?}"
     );
+    assert_eq!(ws.last_identity(), Some(&identity));
+    assert_eq!(
+        identity.incarnation,
+        ws.list_tabs().await.unwrap()[0].incarnation
+    );
+    let err = ws.click(&tab, &button).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    assert_eq!(ws.last_identity(), Some(&identity));
 }
 
 /// An iframe's own history entry commits nothing in the main frame; going
@@ -1862,7 +1875,8 @@ async fn an_idle_tab_unloads_and_its_next_call_reloads_it() {
     ws.close_tab(&tab).await.unwrap();
     assert!(ws.list_tabs().await.unwrap().is_empty());
     let err = ws.snapshot(&Tab(tab.0.clone())).await.unwrap_err();
-    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
+    assert_eq!(ws.last_close_reason(), Some(CloseReason::Client));
 }
 
 fn usage(loaded: u64, unloaded: u64, max: Option<u64>) -> Usage {
@@ -2008,7 +2022,8 @@ async fn a_crash_reaches_every_workspace_once_and_the_next_call_runs_in_a_new_br
     for (ws, tab) in [(&mut a, &tab_a), (&mut b, &tab_b)] {
         assert!(ws.list_tabs().await.unwrap().is_empty());
         let err = ws.snapshot(tab).await.unwrap_err();
-        assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+        assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
+        assert_eq!(ws.last_close_reason(), Some(CloseReason::BrowserExit));
         let fresh = ws.open_tab(Some(&url)).await.unwrap();
         assert_ne!(&fresh, tab);
         let text = ws.snapshot(&fresh).await.unwrap().content.text;
@@ -2080,7 +2095,8 @@ async fn an_idle_browser_exits_and_the_next_call_starts_a_new_one() {
     assert_eq!(ws.take_notice(), Some(Notice::Restarted));
     assert_eq!(service.browsers().len(), 1);
     let err = ws.tab_info(&tab).await.unwrap_err();
-    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
+    assert_eq!(ws.last_close_reason(), Some(CloseReason::BrowserExit));
     let fresh = ws.open_tab(Some(&url)).await.unwrap();
     assert_ne!(fresh, tab);
     assert_eq!(ws.tab_info(&fresh).await.unwrap().url, url);
@@ -2481,8 +2497,7 @@ async fn an_answer_flags_an_element_that_is_gone() {
     assert!(reopened.answer.is_some_and(|a| a.element_missing));
 }
 
-/// Codex on #697: a leased tab that closes itself answers unknown_tab to
-/// other connections, not under_human_control until its holder leaves.
+/// The death of a leased tab takes precedence over the lease.
 #[tokio::test]
 async fn a_leased_tab_that_closes_itself_frees_its_lease() {
     let (service, base) = (Service::start().await, fixtures().await);
@@ -2513,7 +2528,10 @@ async fn a_leased_tab_that_closes_itself_frees_its_lease() {
     loop {
         let err = agent.navigate(&tab, &format!("{base}/other.html")).await;
         match err.expect_err("the tab closed itself").code() {
-            Some(ErrorCode::UnknownTab) => break,
+            Some(ErrorCode::TabClosed) => {
+                assert_eq!(agent.last_close_reason(), Some(CloseReason::Page));
+                break;
+            }
             code => {
                 assert_eq!(code, Some(ErrorCode::UnderHumanControl));
                 assert!(Instant::now() < deadline, "the lease outlived its tab");

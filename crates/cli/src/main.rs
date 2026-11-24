@@ -158,7 +158,9 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
             }
             ["tabs"] => {
                 for t in c.list_tabs().await? {
-                    println!("{}\t{}\t{}", t.tab.0, t.url, t.title.marked());
+                    let incarnation = t.incarnation.unwrap_or_default();
+                    let (tab, url, title) = (t.tab.0, t.url, t.title.marked());
+                    println!("{tab}\t{incarnation}\t{url}\t{title}");
                 }
             }
             ["close", t] => c.close_tab(&tab(t)).await?,
@@ -169,6 +171,12 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
     .await;
     if let Some(notice) = c.take_notice() {
         eprintln!("clast-browser: {}", describe_notice(&notice));
+    }
+    if let Some(identity) = c.last_identity() {
+        eprintln!("clast-browser: {identity}");
+    }
+    if let Some(reason) = c.last_close_reason() {
+        eprintln!("clast-browser: close reason {reason}");
     }
     result?;
     Ok(())

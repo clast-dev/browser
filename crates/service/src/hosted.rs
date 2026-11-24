@@ -10,7 +10,7 @@ use std::time::Duration;
 use clast_browser_engine::{
     Area, Chord, ConsoleMessage, Context, MarkerPlacement, MarkerTarget, NetworkRequest,
     PageSnapshot, Recorded, Recording, ResponseBody, Result, Screenshot, TabEvent, TabId, TabInfo,
-    TraceSummary, Usage,
+    TabObserver, TraceSummary, Usage,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -38,6 +38,13 @@ macro_rules! forward {
 }
 
 impl<C: Context> Context for Ctx<C> {
+    fn observe_tabs(&self, observer: TabObserver) {
+        match self {
+            Ctx::Local(c) => c.observe_tabs(observer),
+            Ctx::Hosted(c) => c.observe_tabs(observer),
+        }
+    }
+
     forward! {
         open_tab(url: Option<&str>) -> TabId;
         tab_info(tab: &TabId) -> TabInfo;

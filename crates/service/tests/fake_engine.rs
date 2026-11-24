@@ -9,8 +9,8 @@ use std::time::Duration;
 use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
 use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{
-    Bounds, Client, ErrorCode, Event, Evidence, EvidenceKind, LoadState, NoteStatus, Notice, Role,
-    Step, Subscription, Tab, Untrusted,
+    Bounds, BrowserMode, Client, CloseReason, ErrorCode, Event, Evidence, EvidenceKind, LoadState,
+    NoteStatus, Notice, Role, Step, Subscription, Tab, Untrusted,
 };
 use clast_browser_service::Service;
 use serde_json::json;
@@ -470,10 +470,40 @@ async fn tabs_are_listed_in_opening_order_and_closed_for_good() {
         ws.snapshot(&a).await.unwrap_err(),
         ws.close_tab(&a).await.unwrap_err(),
     ] {
-        assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+        assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
     }
+    assert_eq!(ws.last_close_reason(), Some(CloseReason::Client));
     // A new tab never takes the closed tab's id.
     assert_ne!(ws.open_tab(None).await.unwrap(), a);
+}
+
+#[tokio::test]
+async fn only_the_newest_64_closures_are_retained_in_close_order() {
+    let service = start().await;
+    let mut ws = service.workspace().await;
+    let mut open = Vec::new();
+    for _ in 0..65 {
+        let tab = ws.open_tab(None).await.unwrap();
+        let identity = ws.last_identity().unwrap().clone();
+        assert_eq!(identity.mode, BrowserMode::Headless);
+        open.push((tab, identity));
+    }
+    for (tab, identity) in open.iter().rev() {
+        ws.close_tab(tab).await.unwrap();
+        assert_eq!(ws.last_identity(), Some(identity));
+    }
+
+    let oldest = &open.last().unwrap().0;
+    let err = ws.tab_info(oldest).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab));
+    assert_eq!(ws.last_close_reason(), None);
+    assert_eq!(ws.last_identity().unwrap().incarnation, None);
+    for (tab, identity) in &open[..64] {
+        let err = ws.tab_info(tab).await.unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::TabClosed));
+        assert_eq!(ws.last_close_reason(), Some(CloseReason::Client));
+        assert_eq!(ws.last_identity(), Some(identity));
+    }
 }
 
 #[tokio::test]
@@ -523,7 +553,8 @@ async fn after_an_idle_exit_old_tab_ids_stay_retired() {
     assert_eq!(ws.take_notice(), Some(clast_browser_sdk::Notice::Restarted));
     assert_ne!(new, old, "the new browser's first tab has a new id");
     let err = ws.snapshot(&old).await.unwrap_err();
-    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
+    assert_eq!(ws.last_close_reason(), Some(CloseReason::BrowserExit));
     assert_eq!(
         ws.snapshot(&new).await.unwrap().url,
         "http://fixture.test/b"
@@ -532,7 +563,8 @@ async fn after_an_idle_exit_old_tab_ids_stay_retired() {
     // A second exit retires the second browser's ids too.
     assert!(service.exit_if_idle(Duration::ZERO).await);
     let err = ws.snapshot(&new).await.unwrap_err();
-    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
+    assert_eq!(ws.last_close_reason(), Some(CloseReason::BrowserExit));
     assert_eq!(ws.take_notice(), Some(clast_browser_sdk::Notice::Restarted));
 }
 

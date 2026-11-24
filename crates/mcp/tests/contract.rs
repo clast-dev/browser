@@ -27,6 +27,10 @@ struct Shared(Arc<Chromium>);
 impl Engine for Shared {
     type Context = <Chromium as Engine>::Context;
 
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
     fn capabilities(&self) -> &'static [Capability] {
         self.0.capabilities()
     }
@@ -582,17 +586,40 @@ async fn fill_corrects_a_field_and_press_submits_it() {
     let mut mcp = Mcp::start(browser.state.path()).await;
     mcp.ok("open", json!({ "url": format!("{base}/editing.html") }))
         .await;
-    let snap = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
-    let name = ref_of(&snap, r#"textbox "Name""#);
+    let snapshot = mcp
+        .rpc(
+            "tools/call",
+            json!({ "name": "snapshot", "arguments": { "tab": "t1", "depth": 4 } }),
+        )
+        .await;
+    let identity = &snapshot["result"]["structuredContent"]["identity"];
+    assert_eq!(identity["engine"], "chromium");
+    assert_eq!(identity["mode"], "headless");
+    assert!(identity["incarnation"].as_str().is_some());
+    let snap = snapshot["result"]["content"][0]["text"].as_str().unwrap();
+    let name = ref_of(snap, r#"textbox "Name""#);
 
     let filled = mcp
-        .ok("fill", json!({ "tab": "t1", "ref": name, "text": "Ada" }))
+        .rpc(
+            "tools/call",
+            json!({ "name": "fill", "arguments": { "tab": "t1", "ref": name, "text": "Ada" } }),
+        )
         .await;
+    assert_eq!(&filled["result"]["structuredContent"]["identity"], identity);
+    let filled = filled["result"]["content"][0]["text"].as_str().unwrap();
     assert!(filled.contains("<<<untrusted-page-content"), "{filled}");
     assert!(filled.contains("\nAda\n"), "{filled}");
     let pressed = mcp
-        .ok("press", json!({ "tab": "t1", "ref": name, "key": "Enter" }))
+        .rpc(
+            "tools/call",
+            json!({ "name": "press", "arguments": { "tab": "t1", "ref": name, "key": "Enter" } }),
+        )
         .await;
+    assert_eq!(
+        &pressed["result"]["structuredContent"]["identity"],
+        identity
+    );
+    let pressed = pressed["result"]["content"][0]["text"].as_str().unwrap();
     assert!(pressed.starts_with("pressed Enter"), "{pressed}");
     let snap = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
     assert!(snap.contains("Submitted Ada"), "{snap}");
@@ -699,8 +726,30 @@ async fn tabs_lists_and_close_removes() {
         !tabs.contains("tab t1") && tabs.contains("tab t2"),
         "{tabs}"
     );
-    let gone = mcp.err("snapshot", json!({ "tab": "t1" })).await;
-    assert!(gone.starts_with("unknown_tab: "), "{gone}");
+    for (name, args) in [
+        ("snapshot", json!({ "tab": "t1", "depth": 1 })),
+        ("press", json!({ "tab": "t1", "key": "Enter" })),
+        ("fill", json!({ "tab": "t1", "ref": "e1", "text": "Ada" })),
+        // These run on the separate note-claims connection.
+        ("claim", json!({ "tab": "t1" })),
+        ("release", json!({ "tab": "t1" })),
+    ] {
+        let reply = mcp
+            .rpc("tools/call", json!({ "name": name, "arguments": args }))
+            .await;
+        let result = &reply["result"];
+        assert_eq!(result["isError"], true, "{reply}");
+        let gone = result["content"][0]["text"].as_str().unwrap();
+        assert!(
+            gone.starts_with("tab_closed: ") && gone.ends_with("(client)"),
+            "{gone}"
+        );
+        let metadata = &result["structuredContent"];
+        assert_eq!(metadata["identity"]["engine"], "chromium");
+        assert_eq!(metadata["identity"]["mode"], "headless");
+        assert!(metadata["identity"]["incarnation"].as_str().is_some());
+        assert_eq!(metadata["close_reason"], "client");
+    }
 }
 
 #[tokio::test]

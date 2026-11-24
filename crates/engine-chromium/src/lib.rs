@@ -15,15 +15,16 @@ mod trace;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area, BodyContent, Capability, Chord, ConsoleMessage, Context, Engine, EngineError,
-    NetworkRequest, PageSnapshot, PickedRefs, Recorded, Recording, ResponseBody, Result,
-    Screenshot, TabEvent, TabEventKind, TabId, TabInfo, TraceSummary, Usage, anchor_expression,
+    Area, BodyContent, Capability, Chord, CloseReason, ConsoleMessage, Context, Engine,
+    EngineError, NetworkRequest, PageSnapshot, PickedRefs, Recorded, Recording, ResponseBody,
+    Result, Screenshot, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver, TraceSummary, Usage, anchor_expression,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -203,6 +204,10 @@ impl Chromium {
 impl Engine for Chromium {
     type Context = ChromiumContext;
 
+    fn name(&self) -> &'static str {
+        "chromium"
+    }
+
     fn capabilities(&self) -> &'static [Capability] {
         &[
             Capability::Open,
@@ -258,6 +263,7 @@ impl Engine for Chromium {
             next_tab: AtomicU64::new(1),
             budget: std::sync::Mutex::default(),
             events: tokio::sync::broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
+            lifecycle: TabLifecycle::default(),
         })))
     }
 
@@ -301,6 +307,7 @@ mod shared {
         pub(crate) budget: std::sync::Mutex<Budget>,
         /// Tab events for [`Context::events`], from each tab's watcher.
         pub(crate) events: tokio::sync::broadcast::Sender<TabEvent>,
+        pub(crate) lifecycle: TabLifecycle,
     }
 }
 use shared::Shared;
@@ -483,6 +490,7 @@ struct Tab {
     watcher: tokio::task::AbortHandle,
     /// False once closed; the watcher sends only under this lock while true.
     open: Arc<std::sync::Mutex<bool>>,
+    closing: AtomicBool,
     /// When a call last needed the page; idle unloading reads it.
     last_used: std::sync::Mutex<Instant>,
     /// A trace runs in this tab's session; unloading would lose it.
@@ -493,6 +501,15 @@ struct Tab {
     picking: std::sync::Mutex<Option<pick::Picking>>,
     /// Starts and cancels of a pick take turns ([`pick`]).
     pick_gate: Mutex<()>,
+}
+
+/// Sets a flag back to false when dropped.
+struct ClearOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 /// A running recording: `stop` ends it, `done` finishes its file.
@@ -615,17 +632,23 @@ impl Shared {
         if !matches!(registry.get(id), Some(Slot::Live(t)) if t.target == target) {
             return false;
         }
-        if let Some(Slot::Live(tab)) = registry.remove(id) {
-            tab.watcher.abort();
-            *tab.open.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        }
-        self.closed_by_browser(id);
+        let Some(Slot::Live(tab)) = registry.remove(id) else {
+            unreachable!("checked under the registry lock")
+        };
+        tab.watcher.abort();
+        *tab.open.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        let reason = if tab.closing.load(Ordering::Relaxed) {
+            CloseReason::Client
+        } else {
+            CloseReason::Page
+        };
+        self.closed_by_browser(id, reason);
         true
     }
 
     /// Records tab `id`, already unregistered, as closed by the browser and
     /// sends its `Closed`. Called with the `tabs` lock held.
-    fn closed_by_browser(&self, id: &str) {
+    fn closed_by_browser(&self, id: &str, reason: CloseReason) {
         let mut gone = self.gone.lock().unwrap_or_else(|e| e.into_inner());
         // A client that saw the `Closed` never closes the tab itself: keep
         // only the latest, far more than closes racing the browser's.
@@ -634,7 +657,12 @@ impl Shared {
         }
         gone.push_back(id.to_owned());
         drop(gone);
-        self.emit(&TabId(id.to_owned()), TabEventKind::Closed);
+        self.tab_closed(&TabId(id.to_owned()), reason);
+    }
+
+    fn tab_closed(&self, tab: &TabId, reason: CloseReason) {
+        self.lifecycle.emit(tab, TabLifecycleEvent::Closed(reason));
+        self.emit(tab, TabEventKind::Closed);
     }
 
     /// Whether tab `id` was closed by the browser; forgets it, so only the
@@ -908,7 +936,7 @@ impl Shared {
                 // The page went away on its own before it could be read:
                 // nothing to reload, like a page that closed itself.
                 registry.remove(id);
-                self.closed_by_browser(id);
+                self.closed_by_browser(id, CloseReason::Page);
                 false
             }
             (true, false, _) => {
@@ -1142,6 +1170,7 @@ impl Shared {
         let tab = Tab {
             target: target.to_owned(),
             open,
+            closing: AtomicBool::default(),
             watcher,
             session,
             revision,
@@ -1680,6 +1709,7 @@ impl Context for ChromiumContext {
         // Announced under the registry lock: no close can come first.
         let mut registry = self.tabs.lock().await;
         registry.insert(id.0.clone(), Slot::Live(tab.clone()));
+        self.lifecycle.emit(&id, TabLifecycleEvent::Opened);
         self.emit(&id, TabEventKind::Opened);
         // Inside the registry lock, so no admission counts the tab twice.
         drop(admission);
@@ -1716,6 +1746,10 @@ impl Context for ChromiumContext {
                 Err(e)
             }
         }
+    }
+
+    fn observe_tabs(&self, observer: TabObserver) {
+        self.lifecycle.observe(observer);
     }
 
     fn events(&self) -> Result<tokio::sync::broadcast::Receiver<TabEvent>> {
@@ -1840,14 +1874,20 @@ impl Context for ChromiumContext {
                     Some(Slot::Unloaded(_)) => {
                         // No page behind it.
                         registry.remove(&tab.0);
-                        self.emit(tab, TabEventKind::Closed);
+                        self.tab_closed(tab, CloseReason::Client);
                         return Ok(());
                     }
-                    Some(Slot::Live(t)) => break t.clone(),
+                    Some(Slot::Live(t)) => {
+                        t.closing.store(true, Ordering::Relaxed);
+                        break t.clone();
+                    }
                 }
             };
             drop(unloading.lock().await);
         };
+        // Cleared however this ends (an error, a cancelled call), so a page
+        // that later closes itself is not taken for this client's close.
+        let _closing = ClearOnDrop(&entry.closing);
         let closed = self
             .cdp
             .call(
@@ -1869,7 +1909,7 @@ impl Context for ChromiumContext {
             entry.watcher.abort();
             let mut open = entry.open.lock().unwrap_or_else(|e| e.into_inner());
             *open = false;
-            self.emit(tab, TabEventKind::Closed);
+            self.tab_closed(tab, CloseReason::Client);
         } else {
             // Its detach was seen first and already sent the one `Closed`.
             self.take_gone(&tab.0);

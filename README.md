@@ -66,13 +66,30 @@ Limits:
 - Chromium exits once no workspace has made a call for 30 minutes
   (`--exit-idle-after 10m`, or `off`). The next call starts it again and
   carries a `restarted` notice: each workspace keeps its token but gets a
-  fresh context, so its tabs, cookies and storage are gone. Old tab ids
-  answer `unknown_tab`; tabs in the new browser get ids like `t1@1`, which
-  never repeat an old one.
+  fresh context, so its tabs, cookies and storage are gone. Tabs in the
+  new browser get ids like `t1@1`, which never repeat an old one.
 - If Chromium crashes, each workspace hears of it once as `browser_crashed`:
   from a call in flight at the crash, or else from its next call, which does
   not run. The call after that runs in a new browser, with the same fresh
   context and tab ids as after an idle exit.
+
+## Reply identity
+
+Workspace replies and errors include `identity` with the engine and the
+mode (`headless` for the service's Chromium, `visible` for hosted views).
+A hosted workspace learns its engine when the host attaches. Replies about
+a known tab include its `incarnation`, and tab lists carry it on each entry.
+The incarnation stays stable through navigation, reload, sleep and host
+reconnect. Opening a new tab creates a new address and incarnation.
+
+The SDK exposes response metadata through `Client::last_identity` and
+`Client::last_close_reason`. MCP includes it in `structuredContent`;
+the CLI prints it on stderr, and `tabs` lists each tab's incarnation as
+its second column. The last 64 closed tabs in a workspace
+answer `tab_closed` with a `close_reason` of `client`, `page`, `person`,
+`browser_exit` or `unknown`. The service keeps reasons in closure order
+for the life of the workspace, including across Chromium restarts. Older
+addresses answer `unknown_tab`.
 
 ## Use it from an agent
 
@@ -492,7 +509,8 @@ token and survives reconnects until revoked.
   call's deadline: `outcome_unknown`. It may have run; it is never retried.
   A read that gets no answer is `host_unavailable`. A host that stays silent
   past the grace period after a missed deadline is dropped.
-- The page changed since the revision a click or type expected: `stale_revision`.
+- An earlier document supplied the ref, or the document changed before
+  the host could use it: `stale_ref`.
 - Tabs keep their id, URL, title and revision while no host is connected. A
   host that attaches again gets one `open_tab` per tab; the next call on a
   tab reports `reloaded` and its revision is new. Nothing is replayed.

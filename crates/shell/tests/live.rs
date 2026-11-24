@@ -568,7 +568,7 @@ async fn shell_browses_using_sdk_requests_and_events() {
     peer.close_tab(&third).await.unwrap();
     assert!(matches!(
         session.act(Action::Select(third)).await,
-        Err(ActionError::Sdk(error)) if error.code() == Some(ErrorCode::UnknownTab)
+        Err(ActionError::Sdk(error)) if error.code() == Some(ErrorCode::TabClosed)
     ));
     assert_eq!(session.frame().active().unwrap().tab, second);
     until(&mut session, |frame, _| frame.tabs().len() == 1).await;
