@@ -27,8 +27,6 @@ struct Inner {
     ended: HashMap<u64, Vec<Ended>>,
     /// Browser exits recorded so far, numbering them.
     exits: u64,
-    /// Per connection, the exits it has told its agent of.
-    told: HashMap<u64, u64>,
 }
 
 struct Ended {
@@ -45,10 +43,7 @@ impl Claims {
     /// Makes `conn` a claims connection under `holder`, subscribed to the
     /// workspace's events from now on.
     pub(crate) fn register(&self, conn: u64, holder: String) {
-        let mut inner = self.inner();
-        let exits = inner.exits;
-        inner.told.insert(conn, exits);
-        inner.holders.insert(conn, holder);
+        self.inner().holders.insert(conn, holder);
     }
 
     /// Gives `tab` to `conn`; whether it is a new claim (claiming again is
@@ -95,22 +90,31 @@ impl Claims {
                 .is_some_and(|e| e.iter().any(|x| x.tab == tab))
     }
 
-    /// The tab closed: ends its claim until [`Claims::take_closed`].
-    pub(crate) fn close_tab(&self, tab: &str) {
+    /// The claimed tabs.
+    pub(crate) fn tabs(&self) -> Vec<String> {
+        self.inner().tabs.keys().cloned().collect()
+    }
+
+    /// The tab closed: ends its claim until [`Claims::take_closed`];
+    /// whether it was claimed.
+    pub(crate) fn close_tab(&self, tab: &str) -> bool {
         let mut inner = self.inner();
-        if let Some(conn) = inner.tabs.remove(tab) {
-            let tab = tab.to_owned();
-            inner
-                .ended
-                .entry(conn)
-                .or_default()
-                .push(Ended { tab, exit: None });
-        }
+        let Some(conn) = inner.tabs.remove(tab) else {
+            return false;
+        };
+        let tab = tab.to_owned();
+        inner
+            .ended
+            .entry(conn)
+            .or_default()
+            .push(Ended { tab, exit: None });
+        true
     }
 
     /// The workspace's browser ended, and every tab with it: ends every
-    /// claim until [`Claims::take_exit`] for this exit.
-    pub(crate) fn end_browser(&self) {
+    /// claim until [`Claims::take_exit`] for this exit, whose number it
+    /// returns.
+    pub(crate) fn end_browser(&self) -> u64 {
         let mut inner = self.inner();
         inner.exits += 1;
         let exit = Some(inner.exits);
@@ -121,6 +125,7 @@ impl Claims {
                 .or_default()
                 .push(Ended { tab, exit });
         }
+        inner.exits
     }
 
     /// Whether `tab`'s close ended `conn`'s claim and its agent has not
@@ -135,28 +140,16 @@ impl Claims {
         before != ended.len()
     }
 
-    /// The claims of `conn` the next browser exit it reads ended. An exit
-    /// already told, read after a lag caught the count up, takes nothing
-    /// and leaves the count, so later exits still line up.
-    pub(crate) fn take_exit(&self, conn: u64) -> Vec<String> {
-        let mut inner = self.inner();
-        let exits = inner.exits;
-        let told = inner.told.entry(conn).or_default();
-        if *told >= exits {
-            return Vec::new();
-        }
-        *told += 1;
-        let exit = Some(*told);
-        take(&mut inner, conn, |x| x.exit == exit)
+    /// The claims of `conn` that browser exit number `exit` ended and its
+    /// agent has not heard of: none when a lag told them already.
+    pub(crate) fn take_exit(&self, conn: u64, exit: u64) -> Vec<String> {
+        take(&mut self.inner(), conn, |x| x.exit == Some(exit))
     }
 
     /// Every claim of `conn` that ended unheard, after a lag that may have
     /// lost the events telling of them.
     pub(crate) fn take_all(&self, conn: u64) -> Vec<String> {
-        let mut inner = self.inner();
-        let exits = inner.exits;
-        inner.told.insert(conn, exits);
-        take(&mut inner, conn, |_| true)
+        take(&mut self.inner(), conn, |_| true)
     }
 
     /// Undoes `conn`'s new claim on `tab`, ended or not, as if it was
@@ -175,7 +168,6 @@ impl Claims {
         inner.tabs.retain(|_, c| *c != conn);
         inner.holders.remove(&conn);
         inner.ended.remove(&conn);
-        inner.told.remove(&conn);
     }
 }
 
@@ -246,12 +238,12 @@ mod tests {
 
         // A first exit, then a claim in the next browser that a second
         // exit ends, all before the connection reads the first exit.
-        claims.end_browser();
+        let first = claims.end_browser();
         claims.claim(1, "t1@1").unwrap();
-        claims.end_browser();
-        assert_eq!(claims.take_exit(1), ["t2"]);
-        assert_eq!(claims.take_exit(1), ["t1@1"]);
-        assert_eq!(claims.take_exit(1), Vec::<String>::new());
+        let second = claims.end_browser();
+        assert_eq!(claims.take_exit(1, first), ["t2"]);
+        assert_eq!(claims.take_exit(1, first), Vec::<String>::new());
+        assert_eq!(claims.take_exit(1, second), ["t1@1"]);
     }
 
     #[test]
@@ -261,31 +253,26 @@ mod tests {
         claims.register(2, "b".into());
         claims.claim(1, "t1").unwrap();
         claims.claim(1, "t2").unwrap();
-        claims.close_tab("t1");
-        claims.end_browser();
+        assert!(claims.close_tab("t1"));
+        assert!(!claims.close_tab("t1"), "ended already");
+        let exit = claims.end_browser();
         let mut all = claims.take_all(1);
         all.sort();
         assert_eq!(all, ["t1", "t2"]);
-        claims.end_browser();
-        assert_eq!(
-            claims.take_exit(1),
-            Vec::<String>::new(),
-            "counted from the lag"
-        );
+        assert_eq!(claims.take_exit(1, exit), Vec::<String>::new());
 
-        // A lag catches the count up while that exit's event is still in
-        // the buffer; read late, it takes nothing, and the next exit still
-        // tells the claim made after it (Codex on #828).
-        claims.end_browser();
+        // #836: a lag catches the connection up while exit 2's event is
+        // still in its buffer, it claims a tab in the next browser, and
+        // exit 3 is recorded before it reads exit 2. Exit 2 takes nothing;
+        // the claim stays its own until exit 3 is read.
+        let retained = claims.end_browser();
         assert_eq!(claims.take_all(1), Vec::<String>::new());
-        assert_eq!(
-            claims.take_exit(1),
-            Vec::<String>::new(),
-            "the retained exit"
-        );
-        claims.claim(1, "t5@4").unwrap();
-        claims.end_browser();
-        assert_eq!(claims.take_exit(1), ["t5@4"]);
+        claims.claim(1, "t5@2").unwrap();
+        let next = claims.end_browser();
+        assert_eq!(claims.take_exit(1, retained), Vec::<String>::new());
+        assert!(claims.holds(1, "t5@2"), "changes before exit 3 reach it");
+        assert_eq!(claims.take_exit(1, next), ["t5@2"]);
+        assert!(!claims.holds(1, "t5@2"));
 
         claims.claim(1, "t3").unwrap();
         claims.release_all(1);

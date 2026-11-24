@@ -217,9 +217,27 @@ struct WorkspaceEntry<C> {
     hosted: Option<Arc<HostedContext>>,
 }
 
+/// An event as a workspace's stream records it. A browser's exit carries
+/// its number, so a claims connection that reads it late takes only the
+/// claims that exit ended (#836).
+#[derive(Clone)]
+struct Recorded {
+    event: Event,
+    exit: Option<u64>,
+}
+
+impl Recorded {
+    fn lagged(missed: u64) -> Self {
+        let event = Event::Lagged {
+            missed: Some(missed),
+        };
+        Self { event, exit: None }
+    }
+}
+
 /// A workspace's event stream: each subscriber holds a receiver.
 struct Stream {
-    sender: broadcast::Sender<Event>,
+    sender: broadcast::Sender<Recorded>,
     /// The browser generation whose engine events may still reach the
     /// stream; `None` once it ended. Checked and changed under this lock,
     /// so no tab event of a browser comes after that browser's exit, and
@@ -240,7 +258,7 @@ impl Stream {
     }
 
     fn send(&self, event: Event) {
-        let _ = self.sender.send(event);
+        let _ = self.sender.send(Recorded { event, exit: None });
     }
 
     /// Lets the engine events of browser `generation` in.
@@ -271,14 +289,78 @@ impl Stream {
         *feeding = None;
         // Only this browser's tabs exist to be claimed: a newer browser
         // would feed the stream already.
-        self.claims.end_browser();
-        self.send(last);
+        let exit = Some(self.claims.end_browser());
+        let _ = self.sender.send(Recorded { event: last, exit });
+    }
+
+    /// After the engine events of `generation` lagged: ends the claims on
+    /// `claimed` tabs missing from `open`, whose close the lag may have
+    /// lost, each with a close where the stream stands now (#836).
+    fn reconcile(&self, generation: u64, claimed: Vec<String>, open: &HashSet<String>) {
+        let feeding = lock(&self.feeding);
+        if *feeding != Some(generation) {
+            return;
+        }
+        for tab in claimed {
+            if !open.contains(&tab) && self.claims.close_tab(&tab) {
+                self.send(Event::TabClosed { tab });
+            }
+        }
     }
 }
 
 /// Copies a context's tab events into its workspace's stream until the
 /// context ends or this is dropped.
 struct Forwarder(tokio::task::AbortHandle);
+
+/// What a [`Forwarder`] copies from and to.
+struct Pipe<C> {
+    context: std::sync::Weak<C>,
+    to: Arc<Stream>,
+    /// The browser generation it feeds and the epoch of its tab ids.
+    feed: (u64, u32),
+    nonce: String,
+}
+
+impl<C: Context> Pipe<C> {
+    async fn run(self, mut from: broadcast::Receiver<clast_browser_engine::TabEvent>) {
+        let (generation, epoch) = self.feed;
+        loop {
+            let event = match from.recv().await {
+                Ok(e) => client_event(e, epoch, &self.nonce),
+                Err(broadcast::error::RecvError::Lagged(n)) => Event::Lagged { missed: Some(n) },
+                Err(broadcast::error::RecvError::Closed) => return,
+            };
+            let lagged = matches!(event, Event::Lagged { .. });
+            self.to.feed(generation, event);
+            if lagged {
+                self.reconcile().await;
+            }
+        }
+    }
+
+    /// The lag may have lost a claimed tab's close: ends the claims on
+    /// tabs that are no longer open. Tabs claimed while the list is read
+    /// are left alone, since they are not in it yet.
+    async fn reconcile(&self) {
+        let claimed = self.to.claims.tabs();
+        if claimed.is_empty() {
+            return;
+        }
+        let Some(context) = self.context.upgrade() else {
+            return;
+        };
+        let Ok(tabs) = context.list_tabs().await else {
+            return;
+        };
+        let (generation, epoch) = self.feed;
+        let open = tabs
+            .into_iter()
+            .map(|(t, _)| client_tab(t.0, epoch))
+            .collect();
+        self.to.reconcile(generation, claimed, &open);
+    }
+}
 
 impl Drop for Forwarder {
     fn drop(&mut self) {
@@ -474,7 +556,7 @@ impl<E: Engine> Service<E> {
         // the next call.
         let context = Arc::new(self.new_context(&browser.engine).await?);
         let feed = (browser.generation, b.epoch);
-        b.forwarder = self.forward(context.as_ref(), &ws.events, feed);
+        b.forwarder = self.forward(&context, &ws.events, feed);
         b.context = Some((browser.generation, context.clone()));
         let notice = std::mem::take(&mut b.restart_owed).then_some(Notice::Restarted);
         Ok((context, b.epoch, notice))
@@ -506,37 +588,37 @@ impl<E: Engine> Service<E> {
     /// `epoch`. `None` when the engine pushes no events.
     fn forward(
         &self,
-        context: &Ctx<E::Context>,
+        context: &Arc<Ctx<E::Context>>,
         events: &Arc<Stream>,
-        (generation, epoch): (u64, u32),
+        feed: (u64, u32),
     ) -> Option<Forwarder> {
         if !self.capabilities.contains(&Capability::Events) {
             return None;
         }
-        self.pipe(context, events, (generation, epoch))
+        self.pipe(context, events, feed)
     }
 
     /// [`Service::forward`] for an engine already known to push events.
     fn pipe(
         &self,
-        context: &Ctx<E::Context>,
+        context: &Arc<Ctx<E::Context>>,
         events: &Arc<Stream>,
-        (generation, epoch): (u64, u32),
+        feed: (u64, u32),
     ) -> Option<Forwarder> {
-        let mut from = context.events().ok()?;
-        events.start_feed(generation);
-        let (to, nonce) = (events.clone(), self.nonce.clone());
+        let from = context.events().ok()?;
+        events.start_feed(feed.0);
+        // A browser's context ends with its binding; a hosted one lives as
+        // long as its workspace, which aborts this task when it goes.
+        let hold = matches!(**context, Ctx::Hosted(_)).then(|| context.clone());
+        let pipe = Pipe {
+            context: Arc::downgrade(context),
+            to: events.clone(),
+            feed,
+            nonce: self.nonce.clone(),
+        };
         let task = tokio::spawn(async move {
-            loop {
-                let event = match from.recv().await {
-                    Ok(e) => client_event(e, epoch, &nonce),
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        Event::Lagged { missed: Some(n) }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return,
-                };
-                to.feed(generation, event);
-            }
+            let _hold = hold;
+            pipe.run(from).await;
         });
         Some(Forwarder(task.abort_handle()))
     }
@@ -546,7 +628,7 @@ impl<E: Engine> Service<E> {
     /// reads slowly only blocks this connection; the stream drops what it
     /// cannot keep and says how much.
     async fn stream_events(
-        mut events: broadcast::Receiver<Event>,
+        mut events: broadcast::Receiver<Recorded>,
         reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
         ahead: &mut Vec<u8>,
         write: &mut tokio::net::unix::OwnedWriteHalf,
@@ -558,7 +640,7 @@ impl<E: Engine> Service<E> {
             tokio::select! {
                 event = events.recv() => {
                     let event = match event {
-                        Ok(e) => e,
+                        Ok(e) => e.event,
                         Err(broadcast::error::RecvError::Lagged(n)) => Event::Lagged { missed: Some(n) },
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     };
@@ -586,14 +668,14 @@ impl<E: Engine> Service<E> {
         w: &WorkspaceEntry<Ctx<E::Context>>,
         conn: u64,
         (mut events, reader, ahead, write): (
-            broadcast::Receiver<Event>,
+            broadcast::Receiver<Recorded>,
             &mut BufReader<tokio::net::unix::OwnedReadHalf>,
             &mut Vec<u8>,
             &mut tokio::net::unix::OwnedWriteHalf,
         ),
     ) -> std::io::Result<()> {
         // The event the last turn waited for, not handled yet.
-        let mut received: Option<Event> = None;
+        let mut received: Option<Recorded> = None;
         loop {
             // Whole requests already read run first, each before any event
             // that comes after it; at most a batch per turn, so a client
@@ -667,14 +749,13 @@ impl<E: Engine> Service<E> {
             // the changes before it.
             let mut more = false;
             for _ in 0..CLAIM_BATCH {
-                let event = match received.take().map_or_else(|| events.try_recv(), Ok) {
-                    Ok(e) => e,
-                    Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                        Event::Lagged { missed: Some(n) }
-                    }
-                    Err(broadcast::error::TryRecvError::Empty) => break,
-                    Err(broadcast::error::TryRecvError::Closed) => return Ok(()),
-                };
+                let Recorded { event, exit } =
+                    match received.take().map_or_else(|| events.try_recv(), Ok) {
+                        Ok(e) => e,
+                        Err(broadcast::error::TryRecvError::Lagged(n)) => Recorded::lagged(n),
+                        Err(broadcast::error::TryRecvError::Empty) => break,
+                        Err(broadcast::error::TryRecvError::Closed) => return Ok(()),
+                    };
                 let claims = &w.events.claims;
                 let closed =
                     |tabs: Vec<String>| tabs.into_iter().map(|tab| Event::TabClosed { tab });
@@ -685,7 +766,9 @@ impl<E: Engine> Service<E> {
                         vec![event]
                     }
                     Event::TabClosed { ref tab } if claims.take_closed(conn, tab) => vec![event],
-                    Event::BrowserExited { .. } => closed(claims.take_exit(conn)).collect(),
+                    Event::BrowserExited { .. } => {
+                        closed(exit.map_or_else(Vec::new, |n| claims.take_exit(conn, n))).collect()
+                    }
                     // The ends whose events the lag lost are told now.
                     Event::Lagged { .. } => std::iter::once(event)
                         .chain(closed(claims.take_all(conn)))
@@ -705,7 +788,7 @@ impl<E: Engine> Service<E> {
                 // Handled at the top of the next turn, in order.
                 event = events.recv() => match event {
                     Ok(e) => received = Some(e),
-                    Err(broadcast::error::RecvError::Lagged(n)) => received = Some(Event::Lagged { missed: Some(n) }),
+                    Err(broadcast::error::RecvError::Lagged(n)) => received = Some(Recorded::lagged(n)),
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 },
                 read = reader.read_buf(ahead), if !ahead.contains(&b'\n') => {
@@ -1798,10 +1881,10 @@ impl<E: Engine> Service<E> {
         let (binding, hosted) = match engine {
             None => {
                 let browser = self.browser().await?;
-                let context = self.new_context(&browser.engine).await?;
+                let context = Arc::new(self.new_context(&browser.engine).await?);
                 let forwarder = self.forward(&context, &events, (browser.generation, 0));
                 let binding = Binding {
-                    context: Some((browser.generation, Arc::new(context))),
+                    context: Some((browser.generation, context)),
                     epoch: 0,
                     restart_owed: false,
                     forwarder,
@@ -1813,7 +1896,8 @@ impl<E: Engine> Service<E> {
                 let context = HostedEngine(timing).create_context().await.map_err(error)?;
                 let context = Arc::new(context);
                 // Generation 0 is no browser's: only this context feeds it.
-                let forwarder = self.pipe(&Ctx::Hosted(context.clone()), &events, (0, 0));
+                let ctx = Arc::new(Ctx::Hosted(context.clone()));
+                let forwarder = self.pipe(&ctx, &events, (0, 0));
                 let binding = Binding {
                     context: None,
                     epoch: 0,
@@ -2598,8 +2682,8 @@ fn digest(token: &str) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::{
-        Activity, Arc, Duration, ErrorBody, Event, Instant, Kind, MAX_EVENT_URL, Notice, Stream,
-        client_tab, engine_tab, finish, lock, origin, prune, streamed_notice, take_line,
+        Activity, Arc, Duration, ErrorBody, Event, Instant, Kind, MAX_EVENT_URL, Notice, Pipe,
+        Stream, client_tab, engine_tab, finish, lock, origin, prune, streamed_notice, take_line,
     };
 
     #[test]
@@ -2630,8 +2714,9 @@ mod tests {
         stream.feed(1, opened("t1"));
         stream.end_feed(1, exited.clone());
         stream.feed(1, opened("t2"));
-        assert_eq!(events.try_recv().unwrap(), opened("t1"));
-        assert_eq!(events.try_recv().unwrap(), exited);
+        assert_eq!(events.try_recv().unwrap().event, opened("t1"));
+        let exit = events.try_recv().unwrap();
+        assert_eq!((exit.event, exit.exit), (exited.clone(), Some(1)));
         assert!(
             events.try_recv().is_err(),
             "nothing of browser 1 after its exit"
@@ -2640,8 +2725,64 @@ mod tests {
         stream.start_feed(3);
         stream.end_feed(2, exited.clone());
         stream.feed(3, opened("t1@2"));
-        assert_eq!(events.try_recv().unwrap(), opened("t1@2"));
+        assert_eq!(events.try_recv().unwrap().event, opened("t1@2"));
         assert!(events.try_recv().is_err(), "the late exit sent nothing");
+    }
+
+    /// #836: a tab's close that a lag behind the engine dropped still ends
+    /// its claim, and the claimant hears it.
+    #[tokio::test]
+    async fn a_close_lost_to_an_engine_lag_still_ends_its_claim() {
+        use clast_browser_engine::{Context as _, EVENT_BUFFER, fake::FakeContext};
+        let context = Arc::new(FakeContext::default());
+        let from = context.events().unwrap();
+        let stream = Stream::new();
+        stream.start_feed(1);
+        let mut events = stream.sender.subscribe();
+        let kept = context.open_tab(None).await.unwrap();
+        let gone = context.open_tab(None).await.unwrap();
+        stream.claims.register(1, "agent".into());
+        stream.claims.claim(1, &kept.0).unwrap();
+        stream.claims.claim(1, &gone.0).unwrap();
+        // The close, then enough loads to push it out of the engine's
+        // buffer, all before the forwarder reads anything.
+        context.close_tab(&gone).await.unwrap();
+        for i in 0..EVENT_BUFFER {
+            context
+                .navigate(&kept, &format!("http://a/{i}"))
+                .await
+                .unwrap();
+        }
+
+        let pipe = Pipe {
+            context: Arc::downgrade(&context),
+            to: stream.clone(),
+            feed: (1, 0),
+            nonce: String::new(),
+        };
+        let task = tokio::spawn(pipe.run(from));
+        let closed = Event::TabClosed {
+            tab: gone.0.clone(),
+        };
+        let heard = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(r) = events.recv().await
+                    && r.event == closed
+                {
+                    return;
+                }
+            }
+        });
+        heard.await.expect("the lost close is recorded");
+        task.abort();
+        assert!(
+            stream.claims.take_closed(1, &gone.0),
+            "its claimant hears it"
+        );
+        assert!(
+            stream.claims.holds(1, &kept.0),
+            "the open tab stays claimed"
+        );
     }
 
     #[test]
