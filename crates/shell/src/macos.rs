@@ -38,7 +38,7 @@ use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::sleep::IdleTabs;
 use crate::{
     Action, ActionError, Frame, FrameTab, PickerState, Session, SessionEvent, navigation_url,
-    sidebar_collapsed,
+    sidebar_collapsed, sidebar_width,
 };
 
 actions!(
@@ -55,6 +55,30 @@ actions!(
         Quit
     ]
 );
+
+// The default asset source embeds only the component library's own icons.
+gpui_kit_assets::icon_assets!(HeaderIcons, [Hand, Lock, SquareMousePointer, StickyNote]);
+
+/// The component icons plus the ones the shell's header adds. Register it
+/// with the application instead of `gpui_kit_assets::Assets`.
+pub struct ShellAssets;
+
+impl gpui::AssetSource for ShellAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = HeaderIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit_assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit_assets::Assets.list(path)?;
+        paths.extend(HeaderIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
 
 /// The margin between the window's frame and the page's rounded card.
 const PAGE_INSET: f32 = 8.;
@@ -259,6 +283,10 @@ pub struct Shell {
     /// Where the sidebar setting is saved; `None` keeps it for this launch.
     preferences: Option<PathBuf>,
     sidebar_collapsed: bool,
+    /// The expanded sidebar's width in points.
+    sidebar_width: f32,
+    /// The pointer's x and the width when a sidebar resize started.
+    sidebar_resize: Option<(gpui::Pixels, f32)>,
     drag_window: bool,
     _address_events: Subscription,
     _focus_monitor: Option<FocusMonitor>,
@@ -326,6 +354,13 @@ impl Shell {
             menus_show_inspectable: false,
             retry_workspace: None,
             sidebar_collapsed: preferences.as_deref().is_some_and(sidebar_collapsed),
+            sidebar_width: sidebar::clamp_width(
+                preferences
+                    .as_deref()
+                    .and_then(sidebar_width)
+                    .unwrap_or(sidebar::SIDEBAR_WIDTH),
+            ),
+            sidebar_resize: None,
             preferences,
             drag_window: false,
             _address_events: address_events,
@@ -951,6 +986,14 @@ impl Render for Shell {
                     )
             })
             .on_action(cx.listener(|shell, _: &ToggleSidebar, _, cx| shell.toggle_sidebar(cx)))
+            // A resize keeps the pointer's events while it crosses the page.
+            .on_mouse_move(cx.listener(|shell, event: &gpui::MouseMoveEvent, _, cx| {
+                shell.resize_sidebar(event, cx);
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|shell, _, _, cx| shell.finish_sidebar_resize(cx)),
+            )
             .child(self.sidebar(cx))
             .child(
                 div()
@@ -1241,6 +1284,77 @@ mod tests {
         open(cx)
             .update(cx, |shell, _, _| assert!(!shell.sidebar_collapsed))
             .unwrap();
+    }
+
+    #[test]
+    fn every_shell_icon_is_embedded() {
+        use gpui::AssetSource as _;
+        // An icon missing from the asset source renders as nothing.
+        for icon in [
+            IconName::ArrowLeft,
+            IconName::ArrowRight,
+            IconName::CircleUser,
+            IconName::Close,
+            IconName::Globe,
+            IconName::Hand,
+            IconName::Lock,
+            IconName::Moon,
+            IconName::PanelLeftClose,
+            IconName::PanelLeftOpen,
+            IconName::Plus,
+            IconName::RefreshCw,
+            IconName::Square,
+            IconName::SquareMousePointer,
+            IconName::StickyNote,
+        ] {
+            assert!(
+                matches!(ShellAssets.load(&icon.path()), Ok(Some(_))),
+                "{icon:?} is not embedded"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn dragged_sidebar_width_survives_a_relaunch(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        fn open<'a>(
+            cx: &'a mut gpui::TestAppContext,
+            dir: &std::path::Path,
+        ) -> (Entity<Shell>, &'a mut gpui::VisualTestContext) {
+            let preferences = Some(dir.to_owned());
+            cx.add_window_view(move |window, cx| {
+                let (actions, _) = mpsc::channel(1);
+                let (_, updates) = mpsc::channel(1);
+                Shell::new(window, cx, actions, updates, preferences)
+            })
+        }
+        let (shell, window) = open(cx, dir.path());
+        window.run_until_parked();
+        let edge = point(px(sidebar::SIDEBAR_WIDTH), px(300.));
+        let left = Some(gpui::MouseButton::Left);
+        window.simulate_mouse_down(edge, gpui::MouseButton::Left, gpui::Modifiers::none());
+        window.simulate_mouse_move(edge + point(px(60.), px(0.)), left, gpui::Modifiers::none());
+        assert_eq!(window.read(|cx| shell.read(cx).sidebar_width()), 260.);
+        // Far past the limit, then released over the page.
+        let page = edge + point(px(600.), px(0.));
+        window.simulate_mouse_move(page, left, gpui::Modifiers::none());
+        window.simulate_mouse_up(page, gpui::MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(window.read(|cx| shell.read(cx).sidebar_width()), 420.);
+        window.read(|cx| assert!(shell.read(cx).error.is_none()));
+
+        let (relaunched, window) = open(cx, dir.path());
+        assert_eq!(
+            window.read(|cx| relaunched.read(cx).sidebar_width()),
+            420.,
+            "the width survives a relaunch"
+        );
+        window.update(|_, cx| relaunched.update(cx, |shell, cx| shell.toggle_sidebar(cx)));
+        assert_eq!(
+            window.read(|cx| relaunched.read(cx).sidebar_width()),
+            sidebar::RAIL_WIDTH,
+            "a collapsed sidebar is a rail whatever its width"
+        );
     }
 
     #[gpui::test]

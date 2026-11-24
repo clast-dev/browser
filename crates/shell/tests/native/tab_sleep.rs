@@ -551,7 +551,7 @@ pub(crate) fn run() {
     let (port, hold) = runtime.block_on(fixtures());
     let socket = endpoint.socket.clone();
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(clast_browser_shell::ShellAssets)
         .run(move |cx| {
             let timeout = if benchmark {
                 Duration::from_secs(30)

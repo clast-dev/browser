@@ -1,6 +1,6 @@
 use gpui::{Context, MouseButton, SharedString, div, prelude::*, px, relative};
 use gpui_component::{
-    Disableable as _, Icon, Placement, Sizable as _,
+    Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     menu::{ContextMenuExt as _, PopupMenuItem},
     tooltip::Tooltip,
@@ -8,10 +8,14 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use super::{Shell, theme};
-use crate::{Action, FrameTab, save_sidebar_collapsed, usage_label};
+use crate::{Action, FrameTab, save_sidebar_collapsed, save_sidebar_width, usage_label};
 use clast_browser_sdk::Tab;
 
 pub(super) const SIDEBAR_WIDTH: f32 = 200.;
+const MIN_WIDTH: f32 = 160.;
+const MAX_WIDTH: f32 = 420.;
+/// The band at the sidebar's edge that resizes it.
+const RESIZE_HANDLE: f32 = 6.;
 pub(super) const RAIL_WIDTH: f32 = 52.;
 /// The header's height, which also holds the traffic lights in the sidebar.
 pub(super) const TOOLBAR_HEIGHT: f32 = 44.;
@@ -26,8 +30,60 @@ impl Shell {
         if self.sidebar_collapsed {
             RAIL_WIDTH
         } else {
-            SIDEBAR_WIDTH
+            self.sidebar_width
         }
+    }
+
+    pub(super) fn resize_sidebar(&mut self, event: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((start, width)) = self.sidebar_resize else {
+            return;
+        };
+        // A release outside the window never reaches the shell.
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_sidebar_resize(cx);
+            return;
+        }
+        let width = clamp_width(width + f32::from(event.position.x - start));
+        if width != self.sidebar_width {
+            self.sidebar_width = width;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn finish_sidebar_resize(&mut self, cx: &mut Context<Self>) {
+        let Some((_, before)) = self.sidebar_resize.take() else {
+            return;
+        };
+        if before != self.sidebar_width
+            && let Some(dir) = &self.preferences
+            && let Err(error) = save_sidebar_width(dir, self.sidebar_width)
+        {
+            self.error = Some(format!("Could not save the sidebar width: {error}"));
+        }
+        cx.notify();
+    }
+
+    /// Dragging this band resizes the expanded sidebar.
+    fn resize_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("sidebar-resize")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(px(-RESIZE_HANDLE / 2.))
+            .w(px(RESIZE_HANDLE))
+            .cursor_col_resize()
+            .when(self.sidebar_resize.is_some(), |handle| {
+                handle.bg(theme::LINE)
+            })
+            .hover(|handle| handle.bg(theme::LINE))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    shell.sidebar_resize = Some((event.position.x, shell.sidebar_width));
+                }),
+            )
     }
 
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -41,10 +97,10 @@ impl Shell {
     }
 
     pub(super) fn sidebar_button(&self, cx: &mut Context<Self>) -> Button {
-        let label = if self.sidebar_collapsed {
-            "Show sidebar"
+        let (label, tooltip) = if self.sidebar_collapsed {
+            ("Show sidebar", "Show sidebar (⌃⌘S)")
         } else {
-            "Hide sidebar"
+            ("Hide sidebar", "Hide sidebar (⌃⌘S)")
         };
         Button::new("toggle-sidebar")
             .ghost()
@@ -54,7 +110,7 @@ impl Shell {
             } else {
                 IconName::PanelLeftClose
             })
-            .tooltip(label)
+            .tooltip(tooltip)
             .tooltip_placement(Placement::Bottom)
             .accessibility_label(label)
             .on_click(cx.listener(|shell, click: &gpui::ClickEvent, window, cx| {
@@ -70,10 +126,12 @@ impl Shell {
         let tab = tab.map(|tab| tab.tab.clone());
         Button::new("tab-control")
             .ghost()
-            .small()
-            .w(px(94.))
+            .size(px(TOOLBAR_BUTTON))
             .flex_shrink_0()
-            .label(label)
+            .icon(IconName::Hand)
+            .selected(held)
+            .tooltip(label)
+            .tooltip_placement(Placement::Bottom)
             .accessibility_label(label)
             .disabled(tab.is_none() || !self.can_act())
             .on_click(
@@ -90,6 +148,7 @@ impl Shell {
         let collapsed = self.sidebar_collapsed;
         div()
             .id("sidebar")
+            .relative()
             .w(px(self.sidebar_width()))
             .h_full()
             .flex_shrink_0()
@@ -148,6 +207,7 @@ impl Shell {
                     .children(self.frame.tabs().iter().map(|tab| self.tab_row(tab, cx))),
             )
             .child(self.usage_footer())
+            .when(!collapsed, |sidebar| sidebar.child(self.resize_handle(cx)))
     }
 
     fn tab_row(&self, tab: &FrameTab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -333,6 +393,10 @@ impl Shell {
                 }),
             )
     }
+}
+
+pub(super) fn clamp_width(width: f32) -> f32 {
+    width.clamp(MIN_WIDTH, MAX_WIDTH)
 }
 
 fn tab_label(tab: &FrameTab) -> SharedString {

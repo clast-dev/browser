@@ -59,8 +59,11 @@ tab's close button to close a tab. The close button shows on the active row and
 on hover. Choose **View → Toggle Sidebar**, press **⌃⌘S** or click the sidebar
 button to collapse the sidebar to a rail of tab initials. The shell saves that
 choice as `shell-sidebar` in the state directory and restores it on the next
-launch. The sidebar's footer shows how many of the workspace's tabs are
-loaded. Type an HTTP or HTTPS URL and press Return.
+launch. Drag the expanded sidebar's right edge to resize it, between 160 and
+420 points; the shell saves the width as `shell-sidebar-width` and restores
+it on the next launch. The sidebar's footer shows how many of the workspace's tabs are
+loaded. The header's actions are icons; hover one for its name and shortcut.
+Type an HTTP or HTTPS URL and press Return.
 A hostname without a scheme uses HTTPS. Click the page or press **⌘⇧L** to
 return focus to the page. The window selects a neighboring tab when you
 close the active tab. Quit with **⌘Q**. Stop a service you started in a
@@ -90,7 +93,7 @@ shell, or pass the daemon's socket as `CLAST_BROWSER_SOCKET`. The agent's
 `tabs` command lists the shell's tabs, and its navigation and clicks run in
 those same views.
 
-Choose **Take control** in the toolbar or a tab's context menu to pause
+Choose **Take control** (the hand in the toolbar) or a tab's context menu to pause
 agent actions on that tab. A person icon marks tabs you hold in the sidebar.
 Agents can still read those tabs. Choose **Hand back** to let agents act
 again. They need a fresh snapshot before using element refs. Closing the
@@ -139,7 +142,7 @@ binary would also need the `x86_64-apple-darwin` target.
 
 ## Pick an element and send a note
 
-1. Click **Pick element**, then click an element on the page. Press Escape or
+1. Click **Pick element** (the pointer icon), then click an element on the page. Press Escape or
    click **Cancel pick** to exit the picker. If you switch tabs during a pick,
    the composer appears on the tab where you started.
 2. Write a note and choose **Queue note** or press **⌘Return**. The Notes panel
@@ -176,8 +179,9 @@ plain-text **Count: 0** heading to open the composer. It verifies that the
 Notes panel narrows the WebKit view, queuing shows a badge, the page's
 counter button still works, and removing the heading shows **Element missing**.
 Last, **⌃⌘S** collapses the sidebar and its button expands it, which widens and
-narrows the page. Set `CLAST_SHELL_CAPTURE_DIR` to a directory to save
-`sidebar-expanded.png` and `sidebar-collapsed.png` of the window there.
+narrows the page, and dragging the sidebar's edge narrows the page and back.
+Set `CLAST_SHELL_CAPTURE_DIR` to a directory to save `sidebar-expanded.png`,
+`sidebar-collapsed.png` and `sidebar-resized.png` of the window there.
 If a higher-density display is connected, the test moves the window there
 and verifies that the page keeps its logical dimensions.
 

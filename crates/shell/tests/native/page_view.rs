@@ -39,6 +39,10 @@ const TOOLBAR_Y: f64 = 22.;
 const BACK: (f64, f64) = (256., TOOLBAR_Y);
 const FORWARD: (f64, f64) = (288., TOOLBAR_Y);
 const RELOAD: (f64, f64) = (320., TOOLBAR_Y);
+// The icon actions at the header's trailing edge, before its 12-point
+// padding: control, picker, notes.
+const PICK_FROM_RIGHT: f64 = 58.;
+const CONTROL_FROM_RIGHT: f64 = 90.;
 
 /// The vertical center of the sidebar's tab row `index`.
 fn tab_row(index: u32) -> f64 {
@@ -807,7 +811,13 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     .await;
     let page = mounted(cx, window).unwrap();
     let original_width = page.frame().size.width;
-    let pick = || click(&chrome, chrome.bounds().size.width - 110., TOOLBAR_Y);
+    let pick = || {
+        click(
+            &chrome,
+            chrome.bounds().size.width - PICK_FROM_RIGHT,
+            TOOLBAR_Y,
+        )
+    };
     let picking = |cx: &mut AsyncApp| {
         cx.read_entity(shell, |shell, _| {
             let frame = shell.frame();
@@ -957,10 +967,62 @@ async fn sidebar_collapses_to_a_rail(
     })
     .await;
     println!("ok sidebar_collapses_from_its_button_and_shortcut");
+
+    drag(&chrome, (SIDEBAR_WIDTH, 200.), (SIDEBAR_WIDTH + 60., 200.));
+    wait_for(cx, "dragging the sidebar edge narrows the page", |_| {
+        (page.frame().size.width < expanded - 30.).then_some(())
+    })
+    .await;
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        cx.background_executor()
+            .timer(Duration::from_millis(500))
+            .await;
+    }
+    capture(&native, "sidebar-resized");
+    drag(&chrome, (SIDEBAR_WIDTH + 60., 200.), (SIDEBAR_WIDTH, 200.));
+    wait_for(cx, "dragging it back restores the page", |_| {
+        ((page.frame().size.width - expanded).abs() < 1.).then_some(())
+    })
+    .await;
+    println!("ok sidebar_edge_drag_resizes_it");
+}
+
+/// A left-button drag in `view`'s points, as AppKit delivers one.
+fn drag(view: &NSView, from: (f64, f64), to: (f64, f64)) {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let window = view.window().unwrap();
+    let at = |(x, y): (f64, f64)| {
+        let y = if view.isFlipped() {
+            y
+        } else {
+            view.bounds().size.height - y
+        };
+        view.convertPoint_toView(NSPoint::new(x, y), None)
+    };
+    let steps = [
+        (NSEventType::LeftMouseDown, from),
+        (
+            NSEventType::LeftMouseDragged,
+            ((from.0 + to.0) / 2., (from.1 + to.1) / 2.),
+        ),
+        (NSEventType::LeftMouseDragged, to),
+        (NSEventType::LeftMouseUp, to),
+    ];
+    for (kind, point) in steps {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, at(point), NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 1, 1, 1.,
+        )
+        .unwrap();
+        app.sendEvent(&event);
+    }
 }
 
 fn tab_control(chrome: &NSView) {
-    click(chrome, chrome.bounds().size.width - 190., TOOLBAR_Y);
+    click(
+        chrome,
+        chrome.bounds().size.width - CONTROL_FROM_RIGHT,
+        TOOLBAR_Y,
+    );
 }
 
 async fn wait_for_lease(cx: &mut AsyncApp, shell: &Entity<Shell>, tab: &Tab, held: bool) {
@@ -1645,7 +1707,7 @@ pub(crate) fn shell_mounts_the_default_workspace() {
     let socket = endpoint.socket.clone();
 
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(clast_browser_shell::ShellAssets)
         .run(move |cx| {
             let window = open_shell(cx, runtime.handle(), Ok(endpoint));
             let shell = window

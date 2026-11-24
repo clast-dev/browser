@@ -5,7 +5,7 @@ pub mod launch;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{Shell, open_shell, open_shell_with_idle_timeout};
+pub use macos::{Shell, ShellAssets, open_shell, open_shell_with_idle_timeout};
 #[cfg(any(target_os = "macos", test))]
 mod sleep;
 
@@ -706,6 +706,26 @@ pub fn save_sidebar_collapsed(state_dir: &Path, collapsed: bool) -> std::io::Res
     std::fs::write(state_dir.join(SIDEBAR_FILE), value)
 }
 
+const SIDEBAR_WIDTH_FILE: &str = "shell-sidebar-width";
+
+/// The expanded sidebar's width in points, as the person last dragged it.
+/// `None` when it was never resized or the saved value is unreadable.
+pub fn sidebar_width(state_dir: &Path) -> Option<f32> {
+    std::fs::read_to_string(state_dir.join(SIDEBAR_WIDTH_FILE))
+        .ok()?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|width| width.is_finite() && *width > 0.)
+}
+
+pub fn save_sidebar_width(state_dir: &Path, width: f32) -> std::io::Result<()> {
+    std::fs::write(
+        state_dir.join(SIDEBAR_WIDTH_FILE),
+        format!("{}\n", width.round()),
+    )
+}
+
 pub fn navigation_url(address: &str) -> std::result::Result<String, ActionError> {
     let address = address.trim();
     // A scheme only counts at the start, so a bare host may carry a URL in its query.
@@ -732,7 +752,7 @@ pub fn navigation_url(address: &str) -> std::result::Result<String, ActionError>
 mod tests {
     use super::{
         Event, Frame, HashMap, JoinSet, LoadState, Tab, Usage, finish_load, navigation_url,
-        save_sidebar_collapsed, sidebar_collapsed, usage_label,
+        save_sidebar_collapsed, save_sidebar_width, sidebar_collapsed, sidebar_width, usage_label,
     };
 
     #[test]
@@ -904,5 +924,19 @@ mod tests {
         assert!(sidebar_collapsed(dir.path()));
         save_sidebar_collapsed(dir.path(), false).unwrap();
         assert!(!sidebar_collapsed(dir.path()));
+    }
+
+    #[test]
+    fn sidebar_width_survives_a_relaunch() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(sidebar_width(dir.path()), None, "never resized");
+        save_sidebar_width(dir.path(), 263.4).unwrap();
+        assert_eq!(sidebar_width(dir.path()), Some(263.));
+        std::fs::write(dir.path().join("shell-sidebar-width"), "wide\n").unwrap();
+        assert_eq!(
+            sidebar_width(dir.path()),
+            None,
+            "unreadable values fall back"
+        );
     }
 }

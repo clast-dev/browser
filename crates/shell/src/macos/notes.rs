@@ -7,12 +7,13 @@ use gpui::{
     SharedString, StyledImage as _, Subscription, Window, div, img, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Placement, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::{InputEvent, Textarea, TextareaState},
 };
+use gpui_kit_assets::IconName;
 
-use super::Shell;
+use super::{Shell, sidebar};
 use crate::{Action, Frame, NotesAction, PickerState};
 
 #[derive(Default)]
@@ -108,14 +109,20 @@ impl Shell {
         let picker = active
             .as_ref()
             .and_then(|tab| self.frame.notes().picker(tab));
-        let picker_label = match picker {
-            Some(PickerState::Picking | PickerState::Cancelling) => "Cancel pick",
-            _ => "Pick element",
+        let picking = matches!(picker, Some(PickerState::Picking | PickerState::Cancelling));
+        let (picker_label, tooltip) = if picking {
+            ("Cancel pick", "Cancel pick (Escape)")
+        } else {
+            ("Pick element", "Pick element")
         };
         Button::new("pick-element")
             .ghost()
-            .small()
-            .label(picker_label)
+            .size(px(sidebar::TOOLBAR_BUTTON))
+            .icon(IconName::SquareMousePointer)
+            .selected(picking)
+            .tooltip(tooltip)
+            .tooltip_placement(Placement::Bottom)
+            .accessibility_label(picker_label)
             .flex_shrink_0()
             .disabled(
                 !self.can_act()
@@ -144,14 +151,19 @@ impl Shell {
     }
 
     pub(super) fn notes_button(&self, cx: &mut Context<Self>) -> Button {
+        let label = if self.notes.visible {
+            "Hide notes"
+        } else {
+            "Show notes"
+        };
         Button::new("toggle-notes")
             .ghost()
-            .small()
-            .label(if self.notes.visible {
-                "Hide notes"
-            } else {
-                "Notes"
-            })
+            .size(px(sidebar::TOOLBAR_BUTTON))
+            .icon(IconName::StickyNote)
+            .selected(self.notes.visible)
+            .tooltip(label)
+            .tooltip_placement(Placement::Bottom)
+            .accessibility_label(label)
             .flex_shrink_0()
             .on_click(cx.listener(|shell, _, _, cx| {
                 shell.notes.visible = !shell.notes.visible;

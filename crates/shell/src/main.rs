@@ -7,7 +7,7 @@ fn main() {
     let handle = runtime.handle().clone();
     gpui_platform::application()
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(clast_browser_shell::ShellAssets)
         .run(move |cx| {
             clast_browser_shell::open_shell(cx, &handle, clast_browser_sdk::Endpoint::from_env());
             cx.activate(true);
