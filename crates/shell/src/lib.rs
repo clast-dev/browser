@@ -626,6 +626,7 @@ impl Session {
             Event::NoteChanged {
                 note,
                 status: clast_browser_sdk::NoteStatus::Answered,
+                ..
             } => {
                 self.frame.notes.invalidate_capture(note);
                 self.refresh_notes().await;

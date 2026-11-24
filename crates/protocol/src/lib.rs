@@ -450,6 +450,9 @@ pub enum Event {
     NoteChanged {
         note: String,
         status: NoteStatus,
+        /// The note's tab; absent from services before #823.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
     },
     /// An event this client does not know yet, from a newer service.
     #[serde(other)]
@@ -735,6 +738,27 @@ pub enum Op {
     NoteImage {
         note: String,
         image: NoteImage,
+    },
+    /// Turns this connection into one agent's note claims (#823); `holder`
+    /// names the agent to the person. After the reply, the connection takes
+    /// only [`Op::NoteClaim`] and [`Op::NoteRelease`], and the service
+    /// pushes, in order with their replies: [`Event::NoteChanged`] for the
+    /// tabs it claims, [`Event::TabClosed`] when one closes, also with its
+    /// browser (ending its claim), and [`Event::Lagged`]. Its claims end
+    /// with the connection. Needs the `events` capability.
+    NoteClaims {
+        holder: String,
+    },
+    /// Takes the tab's notes, on a [`Op::NoteClaims`] connection. Claiming
+    /// again does nothing; another connection's claim answers
+    /// [`ErrorCode::Claimed`] naming its holder.
+    NoteClaim {
+        tab: String,
+    },
+    /// Ends this connection's claim on the tab. Releasing an unclaimed tab
+    /// does nothing; another connection's claim answers [`ErrorCode::Claimed`].
+    NoteRelease {
+        tab: String,
     },
 }
 
@@ -1423,6 +1447,9 @@ pub enum ErrorCode {
     OutcomeUnknown,
     /// The page changed since the revision the caller named; nothing ran.
     StaleRevision,
+    /// Another connection's agent claimed the tab's notes
+    /// ([`Op::NoteClaim`]); the message names it.
+    Claimed,
     Engine,
     /// A code this client does not know yet, from a newer service. New
     /// codes are added without a protocol version change; the message
@@ -1889,13 +1916,17 @@ mod tests {
         let changed = Event::NoteChanged {
             note: "n1".into(),
             status: NoteStatus::Acknowledged,
+            tab: Some("t1".into()),
         };
         let line = serde_json::to_string(&changed).unwrap();
         assert_eq!(
             line,
-            r#"{"kind":"note_changed","note":"n1","status":"acknowledged"}"#
+            r#"{"kind":"note_changed","note":"n1","status":"acknowledged","tab":"t1"}"#
         );
         assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), changed);
+        let older: Event =
+            serde_json::from_str(r#"{"kind":"note_changed","note":"n1","status":"open"}"#).unwrap();
+        assert!(matches!(older, Event::NoteChanged { tab: None, .. }));
         let newer: NoteStatus = serde_json::from_str(r#""archived""#).unwrap();
         assert_eq!(newer, NoteStatus::Unknown);
     }

@@ -99,7 +99,8 @@ browser without seeing each other's tabs. Its tools are `open`, `navigate`,
 or one element), `tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
 ref. `workflow` runs several steps in one call and `evidence` fetches what it
 captured (see [Workflows](#workflows)). `notes`, `note_ack`, `note_answer`
-and `note_image` work the person's notes (see [Notes](#notes)). The evidence
+and `note_image` work the person's notes, and `claim` and `release` take a
+tab's notes so they arrive without polling (see [Notes](#notes)). The evidence
 tools are `console`,
 `network` and `response_body`, plus
 `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start` and
@@ -309,8 +310,8 @@ requests. Events come in order, from the subscribe on:
   a call that was already running may still come. An idle exit is
   announced when it happens. A crash is announced once, as soon as a call
   in flight at the crash, the next call or the idle check notices it.
-- `note_changed`: a note was sent or changed status (see [Notes](#notes)).
-  Creating a draft sends nothing.
+- `note_changed`: a note was sent or changed status (see [Notes](#notes)),
+  with its `tab`. Creating a draft sends nothing.
 
 Events never cross workspaces. Tab ids are the ones the client uses (`t1@1`
 after a restart), and the stream outlasts restarts and crashes.
@@ -409,6 +410,25 @@ changes during placement, the service resolves the anchors once more before
 returning `stale_revision` on a second race. Hosted WebKit draws the badges
 in a native view and clears them on navigation. See
 [view hosting](docs/view-hosting.md) for geometry limits and compatibility.
+
+An agent can claim a tab's notes. `Client::note_claims(holder)` turns a
+connection into that agent's claims (`holder` names it to the person) and
+returns `NoteClaims`: `claim(tab)`, `release(tab)` and `next()`. One
+connection holds a tab at a time; another's claim or release answers `claimed`
+with the holder's name. On the same connection, in order with the replies,
+come `note_changed` for its tabs only, `tab_closed` when one closes, also with
+its browser (its claim ends), and `lagged`. Claims also end with `release` and
+with the connection. It needs the `events` capability.
+
+The MCP server's `claim` and `release` use one such connection, named by the
+client and process (`claude-code (pid 4242)`), so a cancelled tool call never
+ends a claim. Each `note_changed` becomes a `notifications/clast/note_changed`
+notification with the note id, tab and status. When the agent may have missed
+some, it sends `notifications/clast/notes_missed` with the tabs and
+`claims_lost`: after a lag (it claims its tabs again first, to tell which it
+still holds), when more than 256 notifications wait unread, or when a closed
+tab or the connection ended its claims. The agent then reads `notes`, and
+claims again after a loss.
 
 Notes belong to their workspace: another workspace's note id answers
 `unknown_note`. They expire with the workspace's browser context, like

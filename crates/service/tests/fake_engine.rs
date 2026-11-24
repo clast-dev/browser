@@ -975,7 +975,7 @@ async fn notices_reach_the_stream_too() {
 /// The next note event, skipping the tabs' own events.
 async fn next_note(events: &mut Subscription) -> (String, NoteStatus) {
     loop {
-        if let Event::NoteChanged { note, status } = next(events).await {
+        if let Event::NoteChanged { note, status, .. } = next(events).await {
             return (note, status);
         }
     }
@@ -1077,4 +1077,188 @@ async fn notes_stay_in_their_workspace_and_expire_with_its_context() {
     assert_eq!(ws.take_notice(), Some(Notice::Restarted));
     let err = ws.acknowledge_note(&note.note).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownNote), "{err}");
+}
+
+// #823: an agent claims a tab's notes.
+
+#[tokio::test]
+async fn one_connection_claims_a_tabs_notes_until_it_lets_go() {
+    let running = start().await;
+    let grant = Client::connect(&running.socket, &running.owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let connect = || Client::connect(&running.socket, &grant.token);
+    let claims = async |holder: &str| connect().await.unwrap().note_claims(holder).await;
+    let mut person = connect().await.unwrap();
+    let (tab, other, kept) = (
+        person
+            .open_tab(Some("http://fixture.test/a"))
+            .await
+            .unwrap(),
+        person
+            .open_tab(Some("http://fixture.test/b"))
+            .await
+            .unwrap(),
+        person
+            .open_tab(Some("http://fixture.test/c"))
+            .await
+            .unwrap(),
+    );
+
+    let code = |e: clast_browser_sdk::Error| e.code();
+    assert_eq!(
+        code(claims(" ").await.err().unwrap()),
+        Some(ErrorCode::BadRequest)
+    );
+    let (mut first, mut second) = (
+        claims("agent one").await.unwrap(),
+        claims("agent two").await.unwrap(),
+    );
+    let missing = first.claim(&Tab("t99".into())).await.unwrap_err();
+    assert_eq!(code(missing), Some(ErrorCode::UnknownTab));
+
+    first.claim(&tab).await.unwrap();
+    first.claim(&kept).await.unwrap();
+    let taken = second.claim(&tab).await.unwrap_err();
+    assert!(taken.to_string().contains("agent one"), "{taken}");
+    assert_eq!(code(taken), Some(ErrorCode::Claimed));
+    assert_eq!(
+        code(second.release(&tab).await.unwrap_err()),
+        Some(ErrorCode::Claimed)
+    );
+
+    // Only the claimed tab's change reaches the claimant, with its tab.
+    let mut pin = async |t: &Tab| {
+        let revision = person.tab_info(t).await.unwrap().revision;
+        person
+            .create_note(t, "e1", revision, "make it blue", false)
+            .await
+            .unwrap()
+    };
+    pin(&other).await;
+    let note = pin(&tab).await;
+    person.send_notes().await.unwrap();
+    let heard = tokio::time::timeout(Duration::from_secs(5), first.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&heard, Some(Event::NoteChanged { note: n, tab: Some(t), .. }) if *n == note.note && *t == tab.0),
+        "{heard:?}"
+    );
+
+    // Closing a claimed tab ends its claim, and the claimant hears it next.
+    person.close_tab(&tab).await.unwrap();
+    let heard = tokio::time::timeout(Duration::from_secs(5), first.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(heard, Some(Event::TabClosed { tab: tab.0.clone() }));
+
+    // The other claims end with their connection.
+    drop(first);
+    let mut claimed = false;
+    for _ in 0..50 {
+        if second.claim(&kept).await.is_ok() {
+            claimed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(claimed, "the closed connection's claim ended");
+    second.release(&kept).await.unwrap();
+    second.release(&kept).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_browser_exit_closes_each_claimed_tab_for_its_claimant() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let config = clast_browser_service::Config {
+        files_dir: dir.path().join("files"),
+        max_loaded_tabs: None,
+        relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+    };
+    let (service, owner) = Service::with_config(FakeEngine, config);
+    tokio::spawn(service.clone().serve(listener));
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut person = Client::connect(&socket, &grant.token).await.unwrap();
+    let tab = person.open_tab(None).await.unwrap();
+    let mut claims = Client::connect(&socket, &grant.token)
+        .await
+        .unwrap()
+        .note_claims("agent")
+        .await
+        .unwrap();
+    claims.claim(&tab).await.unwrap();
+
+    assert!(service.exit_if_idle(Duration::ZERO).await);
+    let heard = tokio::time::timeout(Duration::from_secs(5), claims.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(heard, Some(Event::TabClosed { tab: tab.0.clone() }));
+
+    // The next browser's tab is claimable, and nothing old ends its claim.
+    let fresh = person.open_tab(None).await.unwrap();
+    claims.claim(&fresh).await.unwrap();
+    let quiet = tokio::time::timeout(Duration::from_millis(200), claims.next()).await;
+    assert!(quiet.is_err(), "{quiet:?}");
+}
+
+#[tokio::test]
+async fn a_change_before_a_close_reaches_the_claimant_before_the_close() {
+    let running = start().await;
+    let grant = Client::connect(&running.socket, &running.owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut person = Client::connect(&running.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = person
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .unwrap();
+    let mut claims = Client::connect(&running.socket, &grant.token)
+        .await
+        .unwrap()
+        .note_claims("agent")
+        .await
+        .unwrap();
+    claims.claim(&tab).await.unwrap();
+
+    // Neither is read until both happened.
+    let revision = person.tab_info(&tab).await.unwrap().revision;
+    let note = person
+        .create_note(&tab, "e1", revision, "make it blue", false)
+        .await
+        .unwrap();
+    person.send_notes().await.unwrap();
+    person.close_tab(&tab).await.unwrap();
+
+    let mut heard = Vec::new();
+    for _ in 0..2 {
+        let event = tokio::time::timeout(Duration::from_secs(5), claims.next())
+            .await
+            .unwrap()
+            .unwrap();
+        heard.push(event);
+    }
+    assert!(
+        matches!(&heard[0], Some(Event::NoteChanged { note: n, .. }) if *n == note.note),
+        "{heard:?}"
+    );
+    assert_eq!(heard[1], Some(Event::TabClosed { tab: tab.0.clone() }));
 }

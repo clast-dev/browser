@@ -284,6 +284,8 @@ async fn lists_the_tools() {
             "workflow",
             "evidence",
             "notes",
+            "claim",
+            "release",
             "note_ack",
             "note_answer",
             "note_image",
@@ -1115,7 +1117,10 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
             .unwrap()
             .unwrap()
             .unwrap();
-        if let Event::NoteChanged { note: n, status } = event {
+        if let Event::NoteChanged {
+            note: n, status, ..
+        } = event
+        {
             assert_eq!(n, note.note);
             statuses.push(status);
         }
@@ -1131,4 +1136,121 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
     );
     let err = agent.err("note_ack", json!({ "note": "n99" })).await;
     assert!(err.starts_with("unknown_note: "), "{err}");
+}
+
+// #823: a claimed tab's notes reach the agent without polling.
+#[tokio::test]
+async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
+    use clast_browser_sdk::Client;
+    let (browser, base) = (browser().await, fixtures().await);
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let socket = browser.state.path().join("browser.sock");
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut person = Client::connect(&socket, &grant.token).await.unwrap();
+    let start = || {
+        Mcp::start_with(|cmd| {
+            cmd.env_clear()
+                .env("CLAST_BROWSER_SOCKET", &socket)
+                .env("CLAST_BROWSER_TOKEN", &grant.token);
+        })
+    };
+    let (mut agent, mut other) = (start().await, start().await);
+
+    let url = format!("{base}/counter.html");
+    let (claimed, unclaimed) = (
+        person.open_tab(Some(&url)).await.unwrap(),
+        person.open_tab(Some(&url)).await.unwrap(),
+    );
+    // The service's alias for the tab claims the tab events name.
+    let said = agent
+        .ok("claim", json!({ "tab": format!("{}@0", claimed.0) }))
+        .await;
+    assert!(
+        said.starts_with(&format!("claimed the notes of tab {}:", claimed.0)),
+        "{said}"
+    );
+    let refused = other.err("claim", json!({ "tab": claimed.0 })).await;
+    assert!(refused.starts_with("claimed: "), "{refused}");
+    assert!(
+        refused.contains("test (pid "),
+        "names the holder: {refused}"
+    );
+
+    // A cancelled call replaces the agent's request connection; the claim
+    // lives on its own and stays.
+    let slow = agent
+        .request(
+            "tools/call",
+            json!({ "name": "navigate", "arguments": { "tab": unclaimed.0, "url": format!("{base}/slow") } }),
+        )
+        .await;
+    agent
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": slow },
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let refused = other.err("claim", json!({ "tab": claimed.0 })).await;
+    assert!(refused.starts_with("claimed: "), "{refused}");
+
+    // A note on each tab; only the claimed one reaches the agent.
+    let mut pin = async |tab| {
+        let snap = person.snapshot(tab).await.unwrap();
+        let button = ref_of(&snap.content.text, r#"button "Add one""#);
+        person
+            .create_note(tab, &button, snap.revision, "bigger", false)
+            .await
+            .unwrap()
+    };
+    let mine = pin(&claimed).await;
+    pin(&unclaimed).await;
+    person.send_notes().await.unwrap();
+    let line = tokio::time::timeout(Duration::from_secs(1), agent.lines.next_line())
+        .await
+        .expect("a notification within 1 s")
+        .unwrap()
+        .unwrap();
+    let message: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        message,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/clast/note_changed",
+            "params": { "note": mine.note, "tab": claimed.0, "status": "open" },
+        })
+    );
+    let more = tokio::time::timeout(Duration::from_millis(500), agent.lines.next_line()).await;
+    assert!(
+        more.is_err(),
+        "the unclaimed tab's note stays quiet: {more:?}"
+    );
+
+    // After release, the other agent may claim it.
+    agent.ok("release", json!({ "tab": claimed.0 })).await;
+    other.ok("claim", json!({ "tab": claimed.0 })).await;
+    let refused = agent.err("claim", json!({ "tab": claimed.0 })).await;
+    assert!(refused.starts_with("claimed: "), "{refused}");
+
+    // Closing the tab ends the claim, and the claimant hears it.
+    person.close_tab(&claimed).await.unwrap();
+    let line = tokio::time::timeout(Duration::from_secs(1), other.lines.next_line())
+        .await
+        .expect("a notification within 1 s")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/clast/notes_missed",
+            "params": { "tabs": [claimed.0], "claims_lost": true },
+        })
+    );
 }

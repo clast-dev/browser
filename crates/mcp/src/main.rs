@@ -15,9 +15,9 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use clast_browser_sdk::{
-    Area, Client, ConsoleLog, Endpoint, Error, Evidence, EvidenceKind, Level, NetworkFilter,
-    NetworkLog, Note, NoteImage, Notice, ResponseBody, SnapshotScope, Step, Tab, Target,
-    TraceSummary, WorkflowReport, describe_notice,
+    Area, Client, ConsoleLog, Endpoint, Error, ErrorCode, Event, Evidence, EvidenceKind, Level,
+    NetworkFilter, NetworkLog, Note, NoteClaims, NoteImage, Notice, ResponseBody, SnapshotScope,
+    Step, Tab, Target, TraceSummary, WorkflowReport, describe_notice,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -65,7 +65,15 @@ async fn main() -> std::process::ExitCode {
     tokio::spawn(read_lines(tx));
     let mut stdout = tokio::io::stdout();
     let token: Token = Arc::new(tokio::sync::Mutex::new(endpoint.token.clone()));
-    let mut idle = Some(Session::new(&endpoint, &token));
+    let (notify, mut notifications) = tokio::sync::mpsc::channel(MAX_NOTIFICATIONS);
+    let claimed = Arc::new(Claimed {
+        outbox: Arc::new(Outbox {
+            notify,
+            missed: std::sync::Mutex::default(),
+        }),
+        task: tokio::sync::Mutex::default(),
+    });
+    let mut idle = Some(Session::new(&endpoint, &token, &claimed));
     let mut running: Option<(Value, Running)> = None;
     let mut queued: VecDeque<(Value, String, Value)> = VecDeque::new();
     // After stdin closes, accepted calls still run and get their replies.
@@ -112,7 +120,7 @@ async fn main() -> std::process::ExitCode {
                     Incoming::Cancel(id) => {
                         if running.as_ref().is_some_and(|(r, _)| *r == id) {
                             running = None;
-                            idle = Some(Session::new(&endpoint, &token));
+                            idle = Some(Session::new(&endpoint, &token, &claimed));
                         }
                         queued.retain(|(q, _, _)| *q != id);
                         None
@@ -124,6 +132,11 @@ async fn main() -> std::process::ExitCode {
                 let (id, _) = running.take().expect("guarded");
                 idle = Some(session);
                 Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            }
+            Some(note) = notifications.recv() => {
+                // Its slot is free: a `notes_missed` owed can take it.
+                claimed.outbox.flush();
+                Some(note)
             }
         };
         let Some(reply) = reply else { continue };
@@ -325,6 +338,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         "note_ack" => &[NOTE],
         "note_answer" => &[NOTE, ("text", Kind::Str, true)],
         "note_image" => &[NOTE, ("image", Kind::OneOf(&["pinned", "answer"]), true)],
+        "claim" | "release" => &[TAB],
         _ => return None,
     })
 }
@@ -374,17 +388,286 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
     }
 }
 
+/// MCP notification method of a note change on a claimed tab.
+const NOTE_CHANGED: &str = "notifications/clast/note_changed";
+/// MCP notification method saying changes on claimed tabs may have been
+/// missed, so the agent reads `notes` again.
+const NOTES_MISSED: &str = "notifications/clast/notes_missed";
+
+/// The MCP client's name from `initialize`, for the claims it makes.
+static CLIENT_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The name a claim shows the person: the MCP client and this server's
+/// process, so two sessions of one client stay apart.
+fn holder() -> String {
+    let client = CLIENT_NAME.get().map_or("MCP client", String::as_str);
+    format!("{client} (pid {})", std::process::id())
+}
+
+/// The id note events use for a tab: the service also accepts `t1@0` for
+/// `t1`, and events name only the second.
+fn canonical_tab(tab: &str) -> String {
+    match tab.rsplit_once('@') {
+        Some((id, epoch)) => match epoch.parse::<u32>() {
+            Ok(0) => id.to_owned(),
+            Ok(n) => format!("{id}@{n}"),
+            Err(_) => tab.to_owned(),
+        },
+        None => tab.to_owned(),
+    }
+}
+
+#[test]
+fn tab_aliases_become_the_ids_events_use() {
+    assert_eq!(canonical_tab("t1"), "t1");
+    assert_eq!(canonical_tab("t1@0"), "t1");
+    assert_eq!(canonical_tab("t1@01"), "t1@1");
+    assert_eq!(canonical_tab("t1@x"), "t1@x");
+}
+
+/// Notifications waiting for stdout; past this, changes are dropped and
+/// reported as missed.
+const MAX_NOTIFICATIONS: usize = 256;
+
+fn notification(method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "method": method, "params": params })
+}
+
+/// Notifications for the main loop to write, bounded: a change that does
+/// not fit is owed as a `notes_missed` until one fits.
+struct Outbox {
+    notify: tokio::sync::mpsc::Sender<Value>,
+    missed: std::sync::Mutex<Option<Missed>>,
+}
+
+#[derive(Default)]
+struct Missed {
+    tabs: std::collections::BTreeSet<String>,
+    claims_lost: bool,
+}
+
+impl Outbox {
+    fn missed(&self) -> std::sync::MutexGuard<'_, Option<Missed>> {
+        self.missed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queues the `notes_missed` owed, if any and if there is room. False
+    /// once the main loop is gone.
+    fn flush_into(&self, owed: &mut Option<Missed>) -> bool {
+        use tokio::sync::mpsc::error::TrySendError;
+        let Some(missed) = owed.take() else {
+            return true;
+        };
+        let params = json!({ "tabs": missed.tabs, "claims_lost": missed.claims_lost });
+        match self.notify.try_send(notification(NOTES_MISSED, params)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                *owed = Some(missed);
+                true
+            }
+            Err(TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// The main loop wrote a notification: room for a `notes_missed` owed.
+    fn flush(&self) -> bool {
+        self.flush_into(&mut self.missed())
+    }
+
+    /// Records that the agent missed changes on `affected` (and lost its
+    /// claims on them when `lost`), and says so when there is room.
+    fn miss(&self, affected: Vec<String>, lost: bool) -> bool {
+        let mut owed = self.missed();
+        let missed = owed.get_or_insert_default();
+        missed.tabs.extend(affected);
+        missed.claims_lost |= lost;
+        self.flush_into(&mut owed)
+    }
+
+    /// Queues a change on `tab` after any `notes_missed` owed; while that
+    /// cannot go out, the change joins it. False once the main loop is gone.
+    fn push(&self, tab: &str, message: Value) -> bool {
+        use tokio::sync::mpsc::error::TrySendError;
+        let mut owed = self.missed();
+        if !self.flush_into(&mut owed) {
+            return false;
+        }
+        if owed.is_none() {
+            match self.notify.try_send(message) {
+                Ok(()) => return true,
+                Err(TrySendError::Closed(_)) => return false,
+                Err(TrySendError::Full(_)) => {}
+            }
+        }
+        drop(owed);
+        self.miss(vec![tab.to_owned()], false)
+    }
+}
+
+/// What the claims task does for a tool call.
+enum Command {
+    Claim(String, tokio::sync::oneshot::Sender<Result<String, Error>>),
+    Release(String, tokio::sync::oneshot::Sender<Result<String, Error>>),
+}
+
+/// This server's note claims (#823): one task owns a `note_claims`
+/// connection, so claims, releases and the changes on claimed tabs come
+/// in one order, and a cancelled tool call never ends a claim.
+struct Claimed {
+    outbox: Arc<Outbox>,
+    /// The running claims task; it ends when its connection does, and the
+    /// next claim starts another.
+    task: tokio::sync::Mutex<Option<tokio::sync::mpsc::Sender<Command>>>,
+}
+
+impl Claimed {
+    /// Hands `command` to the claims task, starting it first if none runs.
+    /// The task, not the tool call, runs it, so a cancelled call cannot
+    /// leave the connection mid-request.
+    async fn send(
+        &self,
+        endpoint: &Endpoint,
+        token: &str,
+        command: impl FnOnce(tokio::sync::oneshot::Sender<Result<String, Error>>) -> Command,
+    ) -> Result<String, Error> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let command = command(reply);
+        {
+            let mut task = self.task.lock().await;
+            let live = task.as_ref().filter(|t| !t.is_closed());
+            let tx = match live {
+                Some(tx) => tx.clone(),
+                None => {
+                    let stream = Client::connect(&endpoint.socket, token)
+                        .await?
+                        .note_claims(&holder())
+                        .await?;
+                    let (tx, rx) = tokio::sync::mpsc::channel(8);
+                    tokio::spawn(run_claims(stream, rx, Arc::clone(&self.outbox)));
+                    *task = Some(tx.clone());
+                    tx
+                }
+            };
+            tx.send(command)
+                .await
+                .map_err(|_| Error::Protocol("the claims connection ended; claim again".into()))?;
+        }
+        answer
+            .await
+            .map_err(|_| Error::Protocol("the claims connection ended; claim again".into()))?
+    }
+
+    async fn claim(&self, endpoint: &Endpoint, token: &str, tab: String) -> Result<String, Error> {
+        self.send(endpoint, token, |r| Command::Claim(tab, r)).await
+    }
+
+    async fn release(
+        &self,
+        endpoint: &Endpoint,
+        token: &str,
+        tab: String,
+    ) -> Result<String, Error> {
+        self.send(endpoint, token, |r| Command::Release(tab, r))
+            .await
+    }
+}
+
+/// Owns the `note_claims` connection: runs claims and releases, and turns
+/// what the service says about claimed tabs into notifications. When the
+/// connection ends, every claim did too, which it says before stopping.
+async fn run_claims(
+    mut stream: NoteClaims,
+    mut commands: tokio::sync::mpsc::Receiver<Command>,
+    outbox: Arc<Outbox>,
+) {
+    // The tabs held, to name them when claims are lost.
+    let mut held = std::collections::BTreeSet::new();
+    loop {
+        let open = tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else { return };
+                let (done, reply) = match command {
+                    Command::Claim(tab, reply) => {
+                        let tab = canonical_tab(&tab);
+                        let done = stream.claim(&Tab(tab.clone())).await.map(|()| {
+                            held.insert(tab.clone());
+                            tab
+                        });
+                        (done, reply)
+                    }
+                    Command::Release(tab, reply) => {
+                        let tab = canonical_tab(&tab);
+                        let done = stream.release(&Tab(tab.clone())).await.map(|()| {
+                            held.remove(&tab);
+                            tab
+                        });
+                        (done, reply)
+                    }
+                };
+                let broken = matches!(&done, Err(e) if e.code().is_none());
+                let _ = reply.send(done);
+                !broken
+            }
+            event = stream.next() => match event {
+                // A change read before a release's reply, but handed out
+                // after it, is for a tab no longer held.
+                Ok(Some(Event::NoteChanged { note, status, tab: Some(tab) })) => {
+                    let params = json!({ "note": note, "tab": tab, "status": status });
+                    !held.contains(&tab) || outbox.push(&tab, notification(NOTE_CHANGED, params))
+                }
+                Ok(Some(Event::TabClosed { tab })) => {
+                    !held.remove(&tab) || outbox.miss(vec![tab], true)
+                }
+                Ok(Some(Event::Lagged { .. })) => {
+                    // The lost events may have ended claims: claiming again
+                    // is a no-op for a claim still held and fails for one
+                    // that ended.
+                    let (mut kept, mut lost, mut broken) = (Vec::new(), Vec::new(), false);
+                    for tab in std::mem::take(&mut held) {
+                        // Only another's claim or a gone tab means it
+                        // ended; another error leaves it as it was.
+                        match stream.claim(&Tab(tab.clone())).await {
+                            Err(e) if matches!(e.code(), Some(ErrorCode::Claimed | ErrorCode::UnknownTab)) => {
+                                lost.push(tab);
+                            }
+                            Err(e) if e.code().is_none() => {
+                                broken = true;
+                                lost.push(tab);
+                            }
+                            Ok(()) | Err(_) => kept.push(tab),
+                        }
+                    }
+                    held.extend(kept.iter().cloned());
+                    let told = (kept.is_empty() || outbox.miss(kept, false))
+                        && (lost.is_empty() || outbox.miss(lost, true));
+                    told && !broken
+                }
+                Ok(Some(_)) => true,
+                Ok(None) | Err(_) => false,
+            },
+        };
+        if !open {
+            if !held.is_empty() {
+                outbox.miss(held.into_iter().collect(), true);
+            }
+            return;
+        }
+    }
+}
+
 struct Session {
     endpoint: Endpoint,
     token: Token,
+    claimed: Arc<Claimed>,
     client: Option<Client>,
 }
 
 impl Session {
-    fn new(endpoint: &Endpoint, token: &Token) -> Self {
+    fn new(endpoint: &Endpoint, token: &Token, claimed: &Arc<Claimed>) -> Self {
         Self {
             endpoint: endpoint.clone(),
             token: Arc::clone(token),
+            claimed: Arc::clone(claimed),
             client: None,
         }
     }
@@ -448,6 +731,11 @@ impl Session {
     ) -> Result<Vec<Value>, Error> {
         let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
         let tab = Tab(arg("tab").to_owned());
+        let (claimed, endpoint, token) = (
+            Arc::clone(&self.claimed),
+            self.endpoint.clone(),
+            Arc::clone(&self.token),
+        );
         let c = self.client().await?;
         // Set when the follow-up state lookup lost the connection: the
         // action's result stands, but the connection is retired.
@@ -690,6 +978,18 @@ impl Session {
                     "mimeType": "image/png",
                     "data": base64::engine::general_purpose::STANDARD.encode(shot?.png),
                 })]
+            }
+            "claim" => {
+                let token = token.lock().await.clone().expect("connected with a token");
+                let tab = claimed.claim(&endpoint, &token, tab.0).await?;
+                vec![text_item(format!(
+                    "claimed the notes of tab {tab}: each note the person sends or changes there arrives as a {NOTE_CHANGED} notification with its id, tab and status. A {NOTES_MISSED} notification means some were missed (claims_lost: the claim ended too); read notes then."
+                ))]
+            }
+            "release" => {
+                let token = token.lock().await.clone().expect("connected with a token");
+                let tab = claimed.release(&endpoint, &token, tab.0).await?;
+                vec![text_item(format!("released the notes of tab {tab}"))]
             }
             other => unreachable!("parse_call admits only known tools, not {other}"),
         };
@@ -937,7 +1237,65 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+/// The client's name without control characters, cut at a character
+/// boundary to 64 bytes, so the holder with its pid fits the service's
+/// 128-byte limit.
+fn client_name(name: &str) -> String {
+    let mut kept = String::new();
+    for c in name.chars().filter(|c| !c.is_control()) {
+        if kept.len() + c.len_utf8() > 64 {
+            break;
+        }
+        kept.push(c);
+    }
+    kept
+}
+
+#[test]
+fn a_full_notification_queue_reports_what_it_dropped() {
+    let (notify, mut queue) = tokio::sync::mpsc::channel(1);
+    let outbox = Outbox {
+        notify,
+        missed: std::sync::Mutex::default(),
+    };
+    let change = |n: u32| notification(NOTE_CHANGED, json!({ "note": format!("n{n}") }));
+    let missed = |tabs: Value, lost: bool| {
+        notification(NOTES_MISSED, json!({ "tabs": tabs, "claims_lost": lost }))
+    };
+    let push = |n| outbox.push("t1", change(n));
+
+    // The last change dropped is reported once the client reads again,
+    // with no later change to carry it.
+    assert!(push(1));
+    assert!(push(2), "dropped, not closed");
+    assert_eq!(queue.try_recv().unwrap(), change(1));
+    outbox.flush();
+    assert_eq!(queue.try_recv().unwrap(), missed(json!(["t1"]), false));
+
+    // A loss that finds the queue full is kept, merged, and still a loss.
+    assert!(push(3));
+    assert!(outbox.miss(vec!["t2".into()], true));
+    assert!(push(4));
+    assert_eq!(queue.try_recv().unwrap(), change(3));
+    outbox.flush();
+    assert_eq!(queue.try_recv().unwrap(), missed(json!(["t1", "t2"]), true));
+
+    drop(queue);
+    assert!(!push(5), "the main loop is gone");
+}
+
+#[test]
+fn a_long_client_name_keeps_the_holder_within_the_limit() {
+    let name = client_name(&"名".repeat(64));
+    assert_eq!(name, "名".repeat(21));
+    assert!(format!("{name} (pid {})", u32::MAX).len() <= 128);
+    assert_eq!(client_name("claude\ncode"), "claudecode");
+}
+
 fn initialize(params: &Value) -> Value {
+    if let Some(name) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
+        let _ = CLIENT_NAME.set(client_name(name));
+    }
     let asked = params.get("protocolVersion").and_then(Value::as_str);
     let version = asked
         .filter(|v| PROTOCOL_VERSIONS.contains(v))
@@ -1106,6 +1464,16 @@ fn tools() -> Value {
             "name": "notes",
             "description": format!("Notes the person sent you, pinned on page elements, oldest first: id, status, tab, the element, what the person wrote, and your last answer. Take one on with note_ack, fix it, reload the page, then note_answer. {UNTRUSTED_NOTE}"),
             "inputSchema": schema(json!({}), &[]),
+        },
+        {
+            "name": "claim",
+            "description": "Take a tab's notes: the person sees you hold them, and each note sent or changed on the tab reaches you as a notifications/clast/note_changed notification (note id, tab, status), so you need not poll notes. One agent holds a tab at a time; a held tab answers claimed with the holder's name. Ends with release or when this server stops.",
+            "inputSchema": schema(json!({ "tab": { "type": "string" } }), &["tab"]),
+        },
+        {
+            "name": "release",
+            "description": "Give up a tab's notes taken with claim.",
+            "inputSchema": schema(json!({ "tab": { "type": "string" } }), &["tab"]),
         },
         {
             "name": "note_ack",

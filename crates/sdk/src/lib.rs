@@ -586,6 +586,21 @@ impl Client {
         }
     }
 
+    /// Turns this connection into one agent's note claims, under `holder`,
+    /// the name the person sees. Needs the `events` capability.
+    pub async fn note_claims(mut self, holder: &str) -> Result<NoteClaims> {
+        let holder = holder.to_owned();
+        self.done(Op::NoteClaims { holder }).await?;
+        Ok(NoteClaims {
+            reader: self.reader,
+            writer: self.writer,
+            partial: Vec::new(),
+            next_id: self.next_id,
+            events: std::collections::VecDeque::new(),
+            in_flight: false,
+        })
+    }
+
     pub async fn acknowledge_note(&mut self, note: &str) -> Result<Note> {
         let note = note.to_owned();
         self.note(Op::NoteAck { note }).await
@@ -720,6 +735,97 @@ impl Subscription {
             ServerMessage::Event { event } => Ok(Some(event)),
             other => Err(Error::Protocol(format!("expected an event, got {other:?}"))),
         }
+    }
+}
+
+/// One agent's note claims, from [`Client::note_claims`]: claim and release
+/// tabs, and read what happens to them in order with the replies. The
+/// claims end when this is dropped.
+pub struct NoteClaims {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+    /// The part of the next line read so far, kept across a cancelled
+    /// [`NoteClaims::next`].
+    partial: Vec<u8>,
+    next_id: u64,
+    /// Events that arrived while a claim or release waited for its reply.
+    events: std::collections::VecDeque<Event>,
+    /// Set while a claim or release waits; still set means one was dropped
+    /// mid-flight and replies can no longer be paired.
+    in_flight: bool,
+}
+
+impl NoteClaims {
+    /// Takes the tab's notes. Changes on it arrive from [`NoteClaims::next`]
+    /// after this returns. Another agent's claim fails with
+    /// [`ErrorCode::Claimed`] naming it.
+    pub async fn claim(&mut self, tab: &Tab) -> Result<()> {
+        self.exchange(Op::NoteClaim { tab: tab.0.clone() }).await
+    }
+
+    pub async fn release(&mut self, tab: &Tab) -> Result<()> {
+        self.exchange(Op::NoteRelease { tab: tab.0.clone() }).await
+    }
+
+    /// The next event: [`Event::NoteChanged`] on a claimed tab,
+    /// [`Event::TabClosed`] for a claimed tab, also when its browser exited
+    /// (its claim ended), or [`Event::Lagged`].
+    /// `None` once the service closed the connection. Cancellation safe.
+    pub async fn next(&mut self) -> Result<Option<Event>> {
+        if let Some(event) = self.events.pop_front() {
+            return Ok(Some(event));
+        }
+        match self.message().await? {
+            None => Ok(None),
+            Some(ServerMessage::Event { event }) => Ok(Some(event)),
+            Some(other) => Err(Error::Protocol(format!("expected an event, got {other:?}"))),
+        }
+    }
+
+    async fn exchange(&mut self, op: Op) -> Result<()> {
+        if self.in_flight {
+            return Err(Error::Protocol(
+                "an earlier claim or release was cancelled before its reply; connect again".into(),
+            ));
+        }
+        self.in_flight = true;
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut line = serde_json::to_vec(&ClientMessage::Request { id, op })
+            .map_err(|e| Error::Protocol(e.to_string()))?;
+        line.push(b'\n');
+        self.writer.write_all(&line).await?;
+        loop {
+            match self.message().await? {
+                None => return Err(Error::Protocol("service closed the connection".into())),
+                Some(ServerMessage::Event { event }) => self.events.push_back(event),
+                Some(ServerMessage::Response {
+                    id: got, result, ..
+                }) if got == id => {
+                    self.in_flight = false;
+                    return match result {
+                        Outcome::Ok(_) => Ok(()),
+                        Outcome::Err(body) => Err(Error::Service(body)),
+                    };
+                }
+                Some(ServerMessage::Rejected { error }) => return Err(Error::Rejected(error)),
+                Some(other) => {
+                    return Err(Error::Protocol(format!("unexpected message {other:?}")));
+                }
+            }
+        }
+    }
+
+    async fn message(&mut self) -> Result<Option<ServerMessage>> {
+        // `read_until` keeps what it read in `partial` when cancelled.
+        if self.reader.read_until(b'\n', &mut self.partial).await? == 0 && self.partial.is_empty() {
+            return Ok(None);
+        }
+        let line = std::mem::take(&mut self.partial);
+        serde_json::from_slice(&line).map(Some).map_err(|e| {
+            let line = String::from_utf8_lossy(&line);
+            Error::Protocol(format!("{e}: {line}"))
+        })
     }
 }
 

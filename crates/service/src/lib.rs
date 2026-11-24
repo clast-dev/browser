@@ -31,6 +31,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
+mod claims;
 mod hosted;
 mod lease;
 mod notes;
@@ -42,6 +43,8 @@ use hosted::Ctx;
 
 /// Longest accepted message line from an authenticated client.
 const MAX_LINE: u64 = 1 << 20;
+/// Requests a claims connection runs before it sends the events due.
+const CLAIM_BATCH: usize = 16;
 
 /// Longest line from a host: its replies carry page captures (a full-page
 /// screenshot is base64 in one line), where a client's request is small.
@@ -220,6 +223,9 @@ struct Stream {
     /// so no tab event of a browser comes after that browser's exit, and
     /// a late exit of an older browser never cuts off a newer one's.
     feeding: std::sync::Mutex<Option<u64>>,
+    /// Tabs whose notes an agent claimed. Here so a tab's close or its
+    /// browser's exit ends their claims as the stream records it.
+    claims: claims::Claims,
 }
 
 impl Stream {
@@ -227,6 +233,7 @@ impl Stream {
         Arc::new(Self {
             sender: broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
             feeding: std::sync::Mutex::new(None),
+            claims: claims::Claims::default(),
         })
     }
 
@@ -244,6 +251,9 @@ impl Stream {
     fn feed(&self, generation: u64, event: Event) {
         let feeding = lock(&self.feeding);
         if *feeding == Some(generation) {
+            if let Event::TabClosed { tab } = &event {
+                self.claims.close_tab(tab);
+            }
             self.send(event);
         }
     }
@@ -257,6 +267,9 @@ impl Stream {
             return;
         }
         *feeding = None;
+        // Only this browser's tabs exist to be claimed: a newer browser
+        // would feed the stream already.
+        self.claims.end_browser();
         self.send(last);
     }
 }
@@ -562,6 +575,148 @@ impl<E: Engine> Service<E> {
         }
     }
 
+    /// Serves an [`Op::NoteClaims`] connection (#823): its claim and release
+    /// requests, and the workspace's events that concern its claims, on
+    /// one socket in the order they happen. Its claims end when it hangs up.
+    async fn claim_stream(
+        &self,
+        grant: &Grant<Ctx<E::Context>>,
+        w: &WorkspaceEntry<Ctx<E::Context>>,
+        conn: u64,
+        (mut events, reader, ahead, write): (
+            broadcast::Receiver<Event>,
+            &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+            &mut Vec<u8>,
+            &mut tokio::net::unix::OwnedWriteHalf,
+        ),
+    ) -> std::io::Result<()> {
+        // The event the last turn waited for, not handled yet.
+        let mut received: Option<Event> = None;
+        loop {
+            // Whole requests already read run first, each before any event
+            // that comes after it; at most a batch per turn, so a client
+            // that keeps sending cannot hold up its own events.
+            let mut batch = 0;
+            while batch < CLAIM_BATCH
+                && let Some(end) = ahead.iter().position(|&b| b == b'\n')
+            {
+                batch += 1;
+                if end as u64 >= MAX_LINE {
+                    let e = format!("message longer than {MAX_LINE} bytes");
+                    return reject(write, ErrorCode::BadRequest, e).await;
+                }
+                let Some(msg) = read_message(reader, ahead, MAX_LINE).await? else {
+                    return Ok(());
+                };
+                let (id, op) = match msg {
+                    Ok(ClientMessage::Request { id, op }) => (id, op),
+                    Ok(_) => {
+                        let e = "a note_claims connection takes only requests";
+                        return reject(write, ErrorCode::BadRequest, e).await;
+                    }
+                    Err(e) => return reject(write, ErrorCode::BadRequest, e).await,
+                };
+                let result = match op {
+                    Op::NoteClaim { .. } | Op::NoteRelease { .. } => {
+                        // A client that hangs up gives up on the reply: its
+                        // claims end now, not when a slow check finishes.
+                        let run = self.run(grant, conn, op);
+                        tokio::pin!(run);
+                        loop {
+                            tokio::select! {
+                                done = &mut run => break done.0,
+                                read = reader.read_buf(ahead) => match read {
+                                    Ok(0) | Err(_) => return Ok(()),
+                                    Ok(_) if ahead.len() as u64 > MAX_LINE => {
+                                        let e = format!("more than {MAX_LINE} bytes sent ahead of a reply");
+                                        return reject(write, ErrorCode::BadRequest, e).await;
+                                    }
+                                    Ok(_) => {}
+                                },
+                            }
+                        }
+                    }
+                    _ => Err(ErrorBody {
+                        code: ErrorCode::BadRequest,
+                        message: "a note_claims connection takes only note_claim and note_release"
+                            .into(),
+                    }),
+                };
+                let result = match result {
+                    Ok(reply) => Outcome::Ok(reply),
+                    Err(body) => Outcome::Err(body),
+                };
+                let response = ServerMessage::Response {
+                    id,
+                    result,
+                    notice: None,
+                };
+                if !send_watching(write, reader, ahead, &response).await? {
+                    return Ok(());
+                }
+            }
+            if ahead.len() as u64 > MAX_LINE {
+                let e = format!("message longer than {MAX_LINE} bytes");
+                return reject(write, ErrorCode::BadRequest, e).await;
+            }
+            // Published events in their order, a batch per turn. A close or
+            // a browser's exit ended its claims when the stream recorded it,
+            // so the claimant hears the end where the event stands: after
+            // the changes before it.
+            let mut more = false;
+            for _ in 0..CLAIM_BATCH {
+                let event = match received.take().map_or_else(|| events.try_recv(), Ok) {
+                    Ok(e) => e,
+                    Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                        Event::Lagged { missed: Some(n) }
+                    }
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Closed) => return Ok(()),
+                };
+                let claims = &w.events.claims;
+                let closed =
+                    |tabs: Vec<String>| tabs.into_iter().map(|tab| Event::TabClosed { tab });
+                let out: Vec<Event> = match event {
+                    Event::NoteChanged {
+                        tab: Some(ref tab), ..
+                    } if claims.holds(conn, tab) => {
+                        vec![event]
+                    }
+                    Event::TabClosed { ref tab } if claims.take_closed(conn, tab) => vec![event],
+                    Event::BrowserExited { .. } => closed(claims.take_exit(conn)).collect(),
+                    // The ends whose events the lag lost are told now.
+                    Event::Lagged { .. } => std::iter::once(event)
+                        .chain(closed(claims.take_all(conn)))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for event in out {
+                    if !send_watching(write, reader, ahead, &ServerMessage::Event { event }).await?
+                    {
+                        return Ok(());
+                    }
+                }
+                more = true;
+            }
+            more &= !events.is_empty();
+            tokio::select! {
+                // Handled at the top of the next turn, in order.
+                event = events.recv() => match event {
+                    Ok(e) => received = Some(e),
+                    Err(broadcast::error::RecvError::Lagged(n)) => received = Some(Event::Lagged { missed: Some(n) }),
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                },
+                read = reader.read_buf(ahead), if !ahead.contains(&b'\n') => {
+                    if read? == 0 {
+                        return Ok(());
+                    }
+                }
+                // Requests or events left over from a batch run next turn.
+                () = std::future::ready(()), if more || ahead.contains(&b'\n') => {}
+            }
+        }
+    }
+
     pub async fn serve(self: Arc<Self>, listener: UnixListener) -> std::io::Result<()> {
         loop {
             let (stream, _) = listener.accept().await?;
@@ -644,6 +799,7 @@ impl<E: Engine> Service<E> {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let served = self.requests(&grant, conn, reader, ahead, write).await;
         if let Grant::Workspace(w) = &grant {
+            w.events.claims.release_all(conn);
             self.release_leases(w, conn).await;
         }
         served
@@ -821,6 +977,35 @@ impl<E: Engine> Service<E> {
                 };
                 send(&mut write, &done).await?;
                 return Self::stream_events(events, &mut reader, &mut ahead, &mut write).await;
+            }
+            if let (Op::NoteClaims { holder }, Grant::Workspace(w)) = (&op, grant)
+                && self.caps(w).contains(&Capability::Events)
+            {
+                let result = if holder.trim().is_empty() || holder.len() > claims::MAX_HOLDER {
+                    Outcome::Err(ErrorBody {
+                        code: ErrorCode::BadRequest,
+                        message: format!("a holder is a name of 1 to {} bytes", claims::MAX_HOLDER),
+                    })
+                } else {
+                    Outcome::Ok(Reply::Done)
+                };
+                let refused = matches!(result, Outcome::Err(_));
+                // Subscribed before the reply, so no event after it is lost.
+                let events = w.events.sender.subscribe();
+                if !refused {
+                    w.events.claims.register(conn, holder.clone());
+                }
+                let done = ServerMessage::Response {
+                    id,
+                    result,
+                    notice: None,
+                };
+                send(&mut write, &done).await?;
+                if refused {
+                    continue;
+                }
+                let streams = (events, &mut reader, &mut ahead, &mut write);
+                return self.claim_stream(grant, w, conn, streams).await;
             }
             // A client that hangs up has given up on the reply: drop the
             // request, which releases its tab locks, instead of running it
@@ -1315,6 +1500,34 @@ impl<E: Engine> Service<E> {
                     revision,
                 }))
             }
+            // The connection serves it before it gets here, when the engine
+            // has events at all.
+            Op::NoteClaims { .. } => Err(error(EngineError::Unsupported(Capability::Events))),
+            // A tab that closes after this check sends `tab_closed` down
+            // the claims connection, which ends the claim there.
+            Op::NoteClaim { tab } => {
+                let id = TabId(tab.clone());
+                ws.tab_info(&id).await.map_err(error)?;
+                let client = client_tab(tab, epoch);
+                let fresh = entry.events.claims.claim(conn, &client)?;
+                // A close or crash recorded between the check and the claim
+                // found no claim to end: look again, and undo a new claim, so
+                // it fails as if it came after. A claim held before keeps the
+                // end its close recorded, which its agent still hears.
+                match ws.tab_info(&id).await {
+                    Err(e @ (EngineError::UnknownTab(_) | EngineError::Crashed(_))) => {
+                        if fresh {
+                            entry.events.claims.forget(conn, &client);
+                        }
+                        Err(error(e))
+                    }
+                    _ => Ok(Reply::Done),
+                }
+            }
+            Op::NoteRelease { tab } => {
+                entry.events.claims.release(conn, &client_tab(tab, epoch))?;
+                Ok(Reply::Done)
+            }
         }
     }
 
@@ -1623,6 +1836,33 @@ impl<E: Engine> Service<E> {
 /// The next message: from the bytes already read `ahead` first, then from
 /// `reader`; whatever follows it stays in `ahead`. `None` at end of
 /// stream; `Some(Err)` for a line that is not a message.
+/// Sends `message` while still reading the client, so one that stops
+/// reading and hangs up cannot hold the write, and the claims it holds,
+/// forever. Bytes it sends meanwhile are kept, up to [`MAX_LINE`]. False
+/// when the client is gone or sent more than that: the connection ends.
+async fn send_watching(
+    write: &mut tokio::net::unix::OwnedWriteHalf,
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    ahead: &mut Vec<u8>,
+    message: &ServerMessage,
+) -> std::io::Result<bool> {
+    let sending = send(write, message);
+    tokio::pin!(sending);
+    loop {
+        tokio::select! {
+            sent = &mut sending => {
+                sent?;
+                return Ok(true);
+            }
+            read = reader.read_buf(ahead) => match read {
+                Ok(0) | Err(_) => return Ok(false),
+                Ok(_) if ahead.len() as u64 > MAX_LINE => return Ok(false),
+                Ok(_) => {}
+            },
+        }
+    }
+}
+
 async fn read_message(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     ahead: &mut Vec<u8>,
@@ -1792,6 +2032,7 @@ fn note_changed(note: &Note) -> Event {
     Event::NoteChanged {
         note: note.note.clone(),
         status: note.status,
+        tab: Some(note.tab.clone()),
     }
 }
 
@@ -2085,13 +2326,16 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Takeover { tab }
         | Op::HandBack { tab }
         | Op::NoteCreate { tab, .. }
-        | Op::SetNoteMarkers { tab, .. } => Some(tab),
+        | Op::SetNoteMarkers { tab, .. }
+        | Op::NoteClaim { tab, .. }
+        | Op::NoteRelease { tab } => Some(tab),
         Op::CreateWorkspace { .. }
         | Op::OpenTab { .. }
         | Op::ListTabs
         | Op::Usage
         | Op::Evidence { .. }
         | Op::Subscribe
+        | Op::NoteClaims { .. }
         | Op::NoteSend
         | Op::NoteList { .. }
         | Op::NoteAck { .. }
@@ -2130,7 +2374,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteAck { .. }
         | Op::NoteResolve { .. }
         | Op::NoteReopen { .. }
-        | Op::NoteImage { .. } => None,
+        | Op::NoteImage { .. }
+        | Op::NoteClaims { .. } => None,
         Op::CreateWorkspace { .. }
         | Op::OpenTab { .. }
         | Op::TabInfo { .. }
@@ -2147,7 +2392,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Evidence { .. }
         | Op::Subscribe
         | Op::Takeover { .. }
-        | Op::HandBack { .. } => None,
+        | Op::HandBack { .. }
+        | Op::NoteClaim { .. }
+        | Op::NoteRelease { .. } => None,
     }
 }
 
@@ -2167,11 +2414,14 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::NoteCreate { .. } => Capability::Snapshot,
         Op::NoteAnswer { .. } => Capability::Screenshot,
         Op::SetNoteMarkers { .. } => Capability::Markers,
-        Op::OpenTab { .. } | Op::TabInfo { .. } | Op::ListTabs | Op::CloseTab { .. } => {
-            Capability::Open
-        }
+        Op::OpenTab { .. }
+        | Op::TabInfo { .. }
+        | Op::ListTabs
+        | Op::CloseTab { .. }
+        | Op::NoteClaim { .. }
+        | Op::NoteRelease { .. } => Capability::Open,
         Op::Usage => Capability::Budget,
-        Op::Subscribe => Capability::Events,
+        Op::Subscribe | Op::NoteClaims { .. } => Capability::Events,
         Op::Takeover { .. } | Op::HandBack { .. } => Capability::Takeover,
         Op::Navigate { .. } => Capability::Navigate,
         Op::Back { .. } | Op::Forward { .. } | Op::Reload { .. } | Op::Stop { .. } => {
