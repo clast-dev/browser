@@ -115,7 +115,7 @@ impl PickerFixture<'_> {
             .find(|view| view.isKindOfClass(class))
     }
 
-    fn markers_follow_scroll_and_stay_outside_the_page(&self) {
+    fn markers_follow_scroll_and_stay_outside_the_page(&mut self) {
         self.navigate("counter.html");
         self.eval("document.body.style.height = '1500px'; document.querySelector('button').style.marginTop = '130px'; 'ok'");
         self.eval("document.body.insertAdjacentHTML('beforeend', '<button id=\"marker-hidden\">Hide me</button>'); 'ok'");
@@ -214,6 +214,13 @@ impl PickerFixture<'_> {
         assert_eq!(
             self.client_eval("typeof __clastPage.stopMarkers"),
             "undefined"
+        );
+        let lost = wait(self.run_loop, || self.events.try_recv().ok());
+        assert_eq!(&lost.tab, self.tab);
+        assert_eq!(lost.kind, TabEventKind::NoteAnchorLost);
+        assert!(
+            self.events.try_recv().is_err(),
+            "one report loses both anchors, so one event"
         );
 
         self.eval("document.body.insertAdjacentHTML('afterbegin', '<button>Add one</button>'); scrollTo(0, 0); 'ok'");
