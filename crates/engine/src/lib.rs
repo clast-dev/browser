@@ -13,6 +13,9 @@ use std::time::Duration;
 
 #[cfg(feature = "fake")]
 pub mod fake;
+mod keys;
+
+pub use keys::{ALT, CONTROL, Chord, Key, META, SHIFT};
 
 /// Opaque tab id, unique within its context.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -68,6 +71,10 @@ pub enum Capability {
     Snapshot,
     /// Click and type by ref.
     Input,
+    /// Press a key or chord ([`Context::press`]).
+    Press,
+    /// Replace a text field's value and read it back ([`Context::fill`]).
+    Fill,
     /// Find an element by CSS selector and tell whether an element is
     /// visible.
     Locate,
@@ -537,6 +544,31 @@ pub trait Context: Send + Sync + 'static {
         r: &str,
         text: &str,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Presses `key` with its modifiers in the focused element, after
+    /// focusing the element behind `r` when given.
+    fn press(
+        &self,
+        tab: &TabId,
+        r: Option<&str>,
+        key: &Chord,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, r, key);
+        async { Err(EngineError::Unsupported(Capability::Press)) }
+    }
+
+    /// Focuses the text field behind `r`, selects all of it and replaces it
+    /// with `text`; returns the value the field then holds. An element
+    /// that takes no text fails with [`EngineError::NotInteractable`].
+    fn fill(
+        &self,
+        tab: &TabId,
+        r: &str,
+        text: &str,
+    ) -> impl Future<Output = Result<String>> + Send {
+        let _ = (tab, r, text);
+        async { Err(EngineError::Unsupported(Capability::Fill)) }
+    }
 
     /// PNG of `area` of the tab, in CSS pixels at the device scale. Fails
     /// with a retryable engine error when the page commits a new revision

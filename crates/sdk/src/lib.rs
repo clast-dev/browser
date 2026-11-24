@@ -337,6 +337,33 @@ impl Client {
         .await
     }
 
+    /// Presses a key or chord (`Enter`, `Mod+A`) in the focused element,
+    /// after focusing the element behind `r` when given.
+    pub async fn press(&mut self, tab: &Tab, r: Option<&str>, key: &str) -> Result<()> {
+        self.done(Op::Press {
+            tab: tab.0.clone(),
+            r#ref: r.map(str::to_owned),
+            key: key.to_owned(),
+        })
+        .await
+    }
+
+    /// Replaces the text field's value with `text` and returns the value it
+    /// then holds, which the page may have changed.
+    pub async fn fill(&mut self, tab: &Tab, r: &str, text: &str) -> Result<Untrusted> {
+        match self
+            .request(Op::Fill {
+                tab: tab.0.clone(),
+                r#ref: r.to_owned(),
+                text: text.to_owned(),
+            })
+            .await?
+        {
+            Reply::Filled { value } => Ok(value),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// PNG of the tab's viewport and the revision it shows.
     pub async fn screenshot(&mut self, tab: &Tab) -> Result<Screenshot> {
         self.screenshot_of(tab, Area::Viewport).await

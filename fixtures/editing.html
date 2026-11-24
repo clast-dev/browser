@@ -1,0 +1,20 @@
+<!doctype html>
+<title>Editing</title>
+<form id="form">
+	<input id="who" aria-label="Name" value="Wrong name" />
+	<textarea aria-label="Notes">old notes</textarea>
+	<div aria-label="Story" role="textbox" contenteditable="true">old story</div>
+	<input aria-label="Agree" type="checkbox" />
+</form>
+<input aria-label="Code" oninput="this.value = this.value.toUpperCase()" />
+<p id="out"></p>
+<p id="keys"></p>
+<script>
+	form.onsubmit = (e) => {
+		e.preventDefault();
+		out.textContent = 'Submitted ' + who.value;
+	};
+	addEventListener('keydown', (e) => {
+		keys.textContent = (e.isTrusted ? 'trusted ' : 'untrusted ') + e.key;
+	});
+</script>

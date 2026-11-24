@@ -132,6 +132,8 @@ pub(crate) fn mutates(op: &Op) -> bool {
             | Op::Stop { .. }
             | Op::Click { .. }
             | Op::Type { .. }
+            | Op::Press { .. }
+            | Op::Fill { .. }
             // A pick takes over the page's clicks, and ending one ends the
             // holder's.
             | Op::PickStart { .. }
@@ -189,6 +191,16 @@ mod tests {
             r#ref: r()
         }));
         assert!(mutates(&Op::Type {
+            tab: tab(),
+            r#ref: r(),
+            text: "x".into()
+        }));
+        assert!(mutates(&Op::Press {
+            tab: tab(),
+            r#ref: None,
+            key: "Enter".into()
+        }));
+        assert!(mutates(&Op::Fill {
             tab: tab(),
             r#ref: r(),
             text: "x".into()

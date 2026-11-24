@@ -563,6 +563,115 @@ async fn typing_by_ref_changes_the_input_value() {
     assert!(snap.contains("Hello Ada"), "input event fired: {snap}");
 }
 
+// #813
+
+#[tokio::test]
+async fn fill_replaces_a_fields_whole_value_and_reads_it_back() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/editing.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+
+    for (field, text) in [
+        (r#"textbox "Name""#, "Ada"),
+        (r#"textbox "Notes""#, "new notes"),
+        (r#"textbox "Story""#, "new story"),
+    ] {
+        let value = ws.fill(&tab, &ref_of(&snap, field), text).await.unwrap();
+        assert_eq!(value.text, text, "{field}");
+    }
+    let after = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        after.contains(r#"textbox "Name""#) && after.contains(r#": "Ada""#),
+        "{after}"
+    );
+    assert!(
+        !after.contains("Wrong name") && !after.contains("old "),
+        "{after}"
+    );
+
+    for field in [r#"textbox "Name""#, r#"textbox "Story""#] {
+        let cleared = ws.fill(&tab, &ref_of(&snap, field), "").await;
+        assert_eq!(cleared.unwrap().text, "", "{field}");
+    }
+
+    // The value the page kept, not the text sent.
+    let code = ws
+        .fill(&tab, &ref_of(&snap, r#"textbox "Code""#), "abc")
+        .await
+        .unwrap();
+    assert_eq!(code.text, "ABC");
+
+    let err = ws
+        .fill(&tab, &ref_of(&snap, r#"checkbox "Agree""#), "x")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NotInteractable), "{err}");
+}
+
+#[tokio::test]
+async fn press_edits_a_field_and_submits_with_trusted_keys() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/editing.html")))
+        .await
+        .unwrap();
+    let name = ref_of(
+        &ws.snapshot(&tab).await.unwrap().content.text,
+        r#"textbox "Name""#,
+    );
+
+    // Select all and delete, then type and submit: what a person does to
+    // correct a field. Focus leaves the caret at the start, so Delete
+    // without the selection would leave "rong name".
+    ws.press(&tab, Some(&name), "Mod+A").await.unwrap();
+    ws.press(&tab, None, "Delete").await.unwrap();
+    let field = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        field.contains(&format!("textbox \"Name\" [ref={name}]\n")),
+        "emptied: {field}"
+    );
+    ws.type_text(&tab, &name, "Grace").await.unwrap();
+    ws.press(&tab, None, "Enter").await.unwrap();
+
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        snap.contains(&format!(r#"textbox "Name" [ref={name}]: "Grace""#)),
+        "{snap}"
+    );
+    assert!(snap.contains(r#"text "Submitted Grace""#), "{snap}");
+    assert!(
+        snap.contains("trusted Enter") && !snap.contains("untrusted"),
+        "{snap}"
+    );
+
+    let err = ws.press(&tab, None, "Hyper+A").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
+}
+
+#[tokio::test]
+async fn a_workflow_fills_and_presses() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws.open_tab(None).await.unwrap();
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "navigate", "url": format!("{base}/editing.html") },
+        { "step": "fill", "selector": "#who", "text": "Ada" },
+        { "step": "press", "selector": "#who", "key": "Enter" },
+        { "step": "assert", "text": "Submitted Ada" },
+        { "step": "press", "key": "Nope" },
+    ]))
+    .unwrap();
+    let report = ws.workflow(&tab, steps).await.unwrap();
+    assert_eq!(report.passed, 4, "{report:?}");
+    let failed = report.failed.unwrap();
+    assert_eq!(failed.error.code, ErrorCode::BadRequest, "{failed:?}");
+}
+
 #[tokio::test]
 async fn stale_ref_after_navigation_is_a_typed_error() {
     let (service, base) = (Service::start().await, fixtures().await);

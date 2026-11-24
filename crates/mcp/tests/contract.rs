@@ -273,6 +273,8 @@ async fn lists_the_tools() {
             "snapshot",
             "click",
             "type",
+            "press",
+            "fill",
             "screenshot",
             "tabs",
             "close",
@@ -312,6 +314,33 @@ async fn open_snapshot_and_click_change_the_page() {
     assert!(clicked.contains("take a snapshot"), "{clicked}");
     let snap = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
     assert!(snap.contains(r#"heading "Count: 1""#), "{snap}");
+}
+
+#[tokio::test]
+async fn fill_corrects_a_field_and_press_submits_it() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({ "url": format!("{base}/editing.html") }))
+        .await;
+    let snap = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
+    let name = ref_of(&snap, r#"textbox "Name""#);
+
+    let filled = mcp
+        .ok("fill", json!({ "tab": "t1", "ref": name, "text": "Ada" }))
+        .await;
+    assert!(filled.contains("<<<untrusted-page-content"), "{filled}");
+    assert!(filled.contains("\nAda\n"), "{filled}");
+    let pressed = mcp
+        .ok("press", json!({ "tab": "t1", "ref": name, "key": "Enter" }))
+        .await;
+    assert!(pressed.starts_with("pressed Enter"), "{pressed}");
+    let snap = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
+    assert!(snap.contains("Submitted Ada"), "{snap}");
+
+    let bad = mcp
+        .err("press", json!({ "tab": "t1", "key": "Hyper+A" }))
+        .await;
+    assert!(bad.contains("Hyper"), "{bad}");
 }
 
 #[tokio::test]

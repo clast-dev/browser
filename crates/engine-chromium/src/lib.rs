@@ -5,6 +5,7 @@ mod cdp;
 mod download;
 mod events;
 mod evidence;
+mod keys;
 mod movie;
 mod navigation;
 mod pick;
@@ -20,12 +21,12 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area, BodyContent, Capability, ConsoleMessage, Context, Engine, EngineError, NetworkRequest,
-    PageSnapshot, PickedRefs, Recorded, Recording, ResponseBody, Result, Screenshot, TabEvent,
-    TabEventKind, TabId, TabInfo, TraceSummary, Usage, anchor_expression,
+    Area, BodyContent, Capability, Chord, ConsoleMessage, Context, Engine, EngineError,
+    NetworkRequest, PageSnapshot, PickedRefs, Recorded, Recording, ResponseBody, Result,
+    Screenshot, TabEvent, TabEventKind, TabId, TabInfo, TraceSummary, Usage, anchor_expression,
 };
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub use download::{
     CHROME_VERSION, HeldChrome, UpdateOutcome, default_cache_dir, ensure_chrome, hold_chrome,
@@ -67,6 +68,38 @@ const VISIBLE_CHECK: &str = "function () {
     if (r.width < 1 || r.height < 1) return 'hidden';
     const shown = this.checkVisibility({ opacityProperty: true, visibilityProperty: true });
     return shown ? 'visible' : 'hidden';
+}";
+
+/// Run on a focused element in an isolated world: selects all of its text
+/// so that the next insert replaces it. `ok`, or why it takes no text.
+const FILL_SELECT: &str = "function () {
+    if (!this.isConnected) return 'detached';
+    const textual = ['text', 'search', 'url', 'tel', 'email', 'password', 'number'];
+    if (this instanceof HTMLTextAreaElement
+        || (this instanceof HTMLInputElement && textual.includes(this.type))) {
+        if (this.disabled || this.readOnly) return 'read-only';
+        this.select();
+        return 'ok';
+    }
+    if (this.isContentEditable) {
+        const range = document.createRange();
+        range.selectNodeContents(this);
+        const selection = getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        return 'ok';
+    }
+    return 'not a text field';
+}";
+
+/// Run on the field [`FILL_SELECT`] selected: deletes the selection.
+const FILL_CLEAR: &str = "function () { document.execCommand('delete'); }";
+
+/// Run on a field in an isolated world: the text it holds. An emptied
+/// editable element keeps a placeholder line break, which is no text.
+const FIELD_VALUE: &str = "function () {
+    if (!this.isContentEditable) return String(this.value);
+    return this.innerText === '\\n' ? '' : this.innerText;
 }";
 
 #[derive(Debug, Clone)]
@@ -171,6 +204,8 @@ impl Engine for Chromium {
             Capability::History,
             Capability::Snapshot,
             Capability::Input,
+            Capability::Press,
+            Capability::Fill,
             Capability::Locate,
             Capability::Screenshot,
             Capability::Console,
@@ -430,8 +465,9 @@ struct Tab {
     /// world until the frame navigates, so a world per check would pile up
     /// while a workflow polls.
     world: Mutex<Option<(String, i64)>>,
-    /// Serializes client navigations, snapshots and actions.
-    busy: Mutex<()>,
+    /// Serializes client navigations, snapshots and actions. Shared so
+    /// that work outliving its call (a chord's key events) keeps holding it.
+    busy: Arc<Mutex<()>>,
     loading: navigation::Loading,
     /// Console and network evidence, filled by `recorder`.
     log: Arc<std::sync::Mutex<evidence::Log>>,
@@ -1104,7 +1140,7 @@ impl Shared {
             revision,
             refs: Mutex::default(),
             world: Mutex::default(),
-            busy: Mutex::default(),
+            busy: Arc::default(),
             loading: navigation::Loading::default(),
             log,
             recorder,
@@ -1211,6 +1247,34 @@ impl Shared {
             }
         }
         String::from_utf8(raw).map_err(|e| EngineError::Engine(format!("trace data: {e}")))
+    }
+
+    /// Presses and releases `key` in the tab's focused element.
+    /// The events run to the end in their own task, holding the tab's lock
+    /// `busy`, even when the caller stops waiting; every key that went down
+    /// is released after a failed event. No request leaves a key held, and
+    /// no other call runs between a chord's events.
+    async fn press_keys(&self, tab: &Tab, key: &Chord, busy: OwnedMutexGuard<()>) -> Result<()> {
+        let (cdp, session) = (self.cdp.clone(), tab.session.clone());
+        let events = keys::events(key, cfg!(target_os = "macos"));
+        tokio::spawn(async move {
+            let _busy = busy;
+            let mut failed = None;
+            for event in events {
+                if failed.is_some() && event["type"] != "keyUp" {
+                    continue;
+                }
+                if let Err(e) = cdp
+                    .call(Some(&session), "Input.dispatchKeyEvent", event)
+                    .await
+                {
+                    failed.get_or_insert(engine(e));
+                }
+            }
+            failed.map_or(Ok(()), Err)
+        })
+        .await
+        .map_err(|e| EngineError::Engine(format!("key events: {e}")))?
     }
 
     /// Calls `function` on the element in the isolated click world.
@@ -1947,6 +2011,64 @@ impl Context for ChromiumContext {
         self.call(&tab, "Input.insertText", json!({ "text": text }))
             .await?;
         Ok(())
+    }
+
+    async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
+        let tab = self.tab(tab).await?;
+        let busy = Arc::clone(&tab.busy).lock_owned().await;
+        if let Some(r) = r {
+            let node = self.element(&tab, r).await?;
+            self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
+                .await?;
+            self.element(&tab, r).await?;
+        }
+        self.press_keys(&tab, key, busy).await
+    }
+
+    async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.busy.lock().await;
+        let revision = tab.revision.get();
+        let node = self.element(&tab, r).await?;
+        self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
+            .await?;
+        let group = "clast-fill";
+        let value = async {
+            let object = self.isolated_element(&tab, r, node, group).await?;
+            match self
+                .on_isolated(&tab, &object, FILL_SELECT, json!([]))
+                .await?
+                .as_str()
+            {
+                "ok" => {}
+                "detached" => return Err(EngineError::StaleRef(r.to_owned())),
+                "" => return Err(EngineError::Engine("could not select the field".into())),
+                why => return Err(EngineError::NotInteractable(r.to_owned(), why.into())),
+            }
+            // Inserting nothing leaves the selection in place; deleting it
+            // is the browser's own edit, with its input events.
+            if text.is_empty() {
+                self.on_isolated(&tab, &object, FILL_CLEAR, json!([]))
+                    .await?;
+            } else {
+                self.call(&tab, "Input.insertText", json!({ "text": text }))
+                    .await?;
+            }
+            self.on_isolated(&tab, &object, FIELD_VALUE, json!([]))
+                .await
+        }
+        .await;
+        let _ = self
+            .call(
+                &tab,
+                "Runtime.releaseObjectGroup",
+                json!({ "objectGroup": group }),
+            )
+            .await;
+        if tab.revision.get() != revision {
+            return Err(EngineError::StaleRef(r.to_owned()));
+        }
+        value
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {

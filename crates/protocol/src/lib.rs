@@ -528,6 +528,25 @@ pub enum Op {
         r#ref: String,
         text: String,
     },
+    /// Presses `key` in the focused element, after focusing `ref` when
+    /// given, as a person's keyboard would. `key` is a key or a chord such
+    /// as `Enter`, `Shift+Tab` or `Mod+A`: modifiers `Alt`, `Control`,
+    /// `Meta`, `Shift` and `Mod` (⌘ on macOS, Ctrl elsewhere), then a
+    /// letter, a digit or a named key. An unknown name is a
+    /// [`ErrorCode::BadRequest`].
+    Press {
+        tab: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        r#ref: Option<String>,
+        key: String,
+    },
+    /// Focuses the text field, selects all of it and replaces it with
+    /// `text`. Answers [`Reply::Filled`] with the value the field then holds.
+    Fill {
+        tab: String,
+        r#ref: String,
+        text: String,
+    },
     /// PNG of part of the tab; the viewport when `area` is absent.
     Screenshot {
         tab: String,
@@ -794,6 +813,19 @@ pub enum Step {
         target: Target,
         text: String,
     },
+    /// Presses a key or chord, after focusing the target when given, like
+    /// [`Op::Press`].
+    Press {
+        #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+        target: Option<Target>,
+        key: String,
+    },
+    /// Replaces the field's value, like [`Op::Fill`].
+    Fill {
+        #[serde(flatten)]
+        target: Target,
+        text: String,
+    },
     /// Checks the condition until it holds, failing with
     /// [`ErrorCode::Timeout`] after `timeout_ms` (default 5 s, at most 60 s).
     Wait {
@@ -840,6 +872,7 @@ struct RawStep {
     selector: Option<String>,
     text: Option<String>,
     visible: Option<Target>,
+    key: Option<String>,
     timeout_ms: Option<u64>,
 }
 
@@ -849,6 +882,8 @@ enum StepKind {
     Navigate,
     Click,
     Type,
+    Press,
+    Fill,
     Wait,
     Assert,
 }
@@ -864,12 +899,15 @@ impl TryFrom<RawStep> for Step {
             selector,
             text,
             visible,
+            key,
             timeout_ms,
         } = raw;
         let name = match step {
             StepKind::Navigate => "navigate",
             StepKind::Click => "click",
             StepKind::Type => "type",
+            StepKind::Press => "press",
+            StepKind::Fill => "fill",
             StepKind::Wait => "wait",
             StepKind::Assert => "assert",
         };
@@ -887,21 +925,21 @@ impl TryFrom<RawStep> for Step {
                 "a {name} step takes exactly one of text and visible"
             )),
         };
+        let targeted = matches!(
+            step,
+            StepKind::Click | StepKind::Type | StepKind::Press | StepKind::Fill
+        );
         // Fields this kind of step does not take, by name.
         let extra: Vec<&str> = [
             ("url", url.is_some() && step != StepKind::Navigate),
-            (
-                "ref",
-                r#ref.is_some() && !matches!(step, StepKind::Click | StepKind::Type),
-            ),
-            (
-                "selector",
-                selector.is_some() && !matches!(step, StepKind::Click | StepKind::Type),
-            ),
+            ("ref", r#ref.is_some() && !targeted),
+            ("selector", selector.is_some() && !targeted),
             (
                 "text",
-                text.is_some() && matches!(step, StepKind::Navigate | StepKind::Click),
+                text.is_some()
+                    && matches!(step, StepKind::Navigate | StepKind::Click | StepKind::Press),
             ),
+            ("key", key.is_some() && step != StepKind::Press),
             (
                 "visible",
                 visible.is_some() && !matches!(step, StepKind::Wait | StepKind::Assert),
@@ -924,6 +962,17 @@ impl TryFrom<RawStep> for Step {
             StepKind::Type => Step::Type {
                 target: target(r#ref, selector)?,
                 text: text.ok_or("a type step needs text")?,
+            },
+            StepKind::Press => Step::Press {
+                target: match (r#ref, selector) {
+                    (None, None) => None,
+                    (r, s) => Some(target(r, s)?),
+                },
+                key: key.ok_or("a press step needs key")?,
+            },
+            StepKind::Fill => Step::Fill {
+                target: target(r#ref, selector)?,
+                text: text.ok_or("a fill step needs text")?,
             },
             StepKind::Wait => Step::Wait {
                 until: condition(text, visible)?,
@@ -996,6 +1045,10 @@ pub enum Reply {
         tabs: Vec<TabEntry>,
     },
     Snapshot(Snapshot),
+    /// The field's value after [`Op::Fill`]; the page may have changed it.
+    Filled {
+        value: Untrusted,
+    },
     Screenshot {
         png_base64: String,
         revision: u64,
@@ -1590,6 +1643,14 @@ mod tests {
                 target: Target::Ref("e2".into()),
                 text: "hi".into(),
             },
+            Step::Fill {
+                target: Target::Selector("#name".into()),
+                text: "Ada".into(),
+            },
+            Step::Press {
+                target: None,
+                key: "Mod+A".into(),
+            },
             Step::Wait {
                 until: Condition::Text("Count: 1".into()),
                 timeout_ms: Some(2000),
@@ -1605,6 +1666,8 @@ mod tests {
                 r#"[{"step":"navigate","url":"http://a/"},"#,
                 r#"{"step":"click","selector":"button"},"#,
                 r#"{"step":"type","ref":"e2","text":"hi"},"#,
+                r##"{"step":"fill","selector":"#name","text":"Ada"},"##,
+                r#"{"step":"press","key":"Mod+A"},"#,
                 r#"{"step":"wait","text":"Count: 1","timeout_ms":2000},"#,
                 r##"{"step":"assert","visible":{"selector":"#out"}}]"##
             )

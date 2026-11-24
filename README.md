@@ -95,8 +95,8 @@ cargo install --path crates/mcp && cargo install --path crates/cli
 
 Each MCP server process gets its own workspace, so two agents share the one
 browser without seeing each other's tabs. Its tools are `open`, `navigate`,
-`snapshot`, `click`, `type`, `screenshot` (viewport, full page or one element),
-`tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
+`snapshot`, `click`, `type`, `press`, `fill`, `screenshot` (viewport, full page
+or one element), `tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
 ref. `workflow` runs several steps in one call and `evidence` fetches what it
 captured (see [Workflows](#workflows)). `notes`, `note_ack`, `note_answer`
 and `note_image` work the person's notes (see [Notes](#notes)). The evidence
@@ -154,6 +154,20 @@ or history restore. Fragment changes and other same-document navigations keep
 the revision. `screenshot` and `screenshot_of` return the PNG in `Screenshot::png`
 alongside `Screenshot::revision`.
 
+## Keys
+
+`type` inserts text at the caret. `press` sends a key or chord, such as
+`Enter`, `Delete`, `Shift+Tab` or `Mod+A`: modifiers `Alt`, `Control`, `Meta`,
+`Shift` and `Mod` (⌘ on macOS, Ctrl elsewhere), then a letter, a digit or a
+named key (`Enter`, `Tab`, `Backspace`, `Delete`, `Escape`, `Space`, the
+arrows, `Home`, `End`, `PageUp`, `PageDown`). An unknown name is a
+`bad_request`, and so are copy, cut and paste chords (they would reach the
+person's clipboard) and `Shift` with a digit (its symbol depends on the
+keyboard layout; `type` the symbol instead). `fill` focuses a text field, selects all of it, replaces it and
+returns the value the field then holds; an element that takes no text is
+`not_interactable`. Chromium sends both as browser input events, which pages
+see as trusted. Hosted WebKit tabs answer `unsupported` for now (#813).
+
 ## Workflows
 
 A workflow (SDK: `Client::workflow`) runs ordered steps on one tab in one
@@ -169,10 +183,12 @@ request and stops at the first that fails:
 ]
 ```
 
-- `click` and `type` take a `ref` from the tab's latest snapshot or a CSS
-  `selector`, which names the first matching element when the step runs (and
-  gets a ref in the same series as snapshot refs). No match fails the step
-  with `no_match`; a selector that does not parse fails it with `bad_request`.
+- `click`, `type`, `fill` and `press` take a `ref` from the tab's latest
+  snapshot or a CSS `selector`, which names the first matching element when
+  the step runs (and gets a ref in the same series as snapshot refs). No
+  match fails the step with `no_match`; a selector that does not parse fails
+  it with `bad_request`. `press` may omit both to press in the focused
+  element.
 - `wait` checks its condition every 100 ms until it holds, for `timeout_ms`
   (default 5 s, at most 60 s), then fails with `timeout`. The deadline also
   bounds each check. A check that fails because the page is navigating (a

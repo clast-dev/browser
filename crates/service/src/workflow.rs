@@ -131,6 +131,27 @@ impl<C: Context> Runner<'_, C> {
                     .await
                     .map_err(crate::error)
             }
+            Step::Press { target, key } => {
+                self.needs(Capability::Press)?;
+                let key = crate::chord(&key)?;
+                let r = match &target {
+                    Some(target) => Some(self.element(target).await?),
+                    None => None,
+                };
+                self.ctx
+                    .press(self.tab, r.as_deref(), &key)
+                    .await
+                    .map_err(crate::error)
+            }
+            Step::Fill { target, text } => {
+                self.needs(Capability::Fill)?;
+                let r = self.element(&target).await?;
+                self.ctx
+                    .fill(self.tab, &r, &text)
+                    .await
+                    .map(drop)
+                    .map_err(crate::error)
+            }
             Step::Wait { until, timeout_ms } => {
                 let limit = timeout_ms.map_or(DEFAULT_WAIT, Duration::from_millis);
                 let deadline = tokio::time::Instant::now() + limit;

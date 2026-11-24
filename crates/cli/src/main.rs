@@ -7,6 +7,8 @@
 //! clast-browser snapshot TAB
 //! clast-browser click TAB REF
 //! clast-browser type TAB REF TEXT
+//! clast-browser press TAB [REF] KEY      # Enter, Mod+A, Shift+Tab
+//! clast-browser fill TAB REF TEXT        # prints the field's new value
 //! clast-browser screenshot TAB FILE      # writes a PNG
 //! clast-browser tabs
 //! clast-browser close TAB
@@ -22,7 +24,7 @@ use std::process::ExitCode;
 
 use clast_browser_sdk::{Client, Endpoint, Error, Tab, describe_notice};
 
-const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB | click TAB REF | type TAB REF TEXT | screenshot TAB FILE | tabs | close TAB";
+const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | screenshot TAB FILE | tabs | close TAB";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -81,6 +83,9 @@ fn valid(args: &[&str]) -> bool {
             | ["snapshot", _]
             | ["click", _, _]
             | ["type", _, _, _]
+            | ["press", _, _]
+            | ["press", _, _, _]
+            | ["fill", _, _, _]
             | ["screenshot", _, _]
             | ["tabs"]
             | ["close", _]
@@ -120,6 +125,9 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
             }
             ["click", t, r] => c.click(&tab(t), r).await?,
             ["type", t, r, text] => c.type_text(&tab(t), r, text).await?,
+            ["press", t, key] => c.press(&tab(t), None, key).await?,
+            ["press", t, r, key] => c.press(&tab(t), Some(r), key).await?,
+            ["fill", t, r, text] => println!("{}", c.fill(&tab(t), r, text).await?.marked()),
             ["screenshot", t, _] => {
                 let shot = c.screenshot(&tab(t)).await?;
                 let file = file.expect("set for screenshot");

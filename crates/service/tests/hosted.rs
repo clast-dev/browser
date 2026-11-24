@@ -720,6 +720,24 @@ async fn note_markers_are_unsupported_without_the_host_capability() {
     assert_eq!(error.code(), Some(ErrorCode::Unsupported));
 }
 
+/// #813: hosted WebKit has no key input yet; nothing reaches the host.
+#[tokio::test]
+async fn press_and_fill_are_unsupported_on_a_hosted_tab() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let calls = host.log.lock().unwrap().len();
+
+    let error = agent.press(&tab, Some("e1"), "Enter").await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
+    let error = agent.fill(&tab, "e1", "x").await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
+    assert_eq!(host.log.lock().unwrap().len(), calls);
+    host.quit().await;
+}
+
 #[tokio::test]
 async fn an_agent_and_the_host_share_one_tab_id_and_revision() {
     let env = start().await;

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use clast_browser_engine::{BodyContent, Capability, Context, Engine, EngineError, TabId};
+use clast_browser_engine::{BodyContent, Capability, Chord, Context, Engine, EngineError, TabId};
 use clast_browser_protocol::{
     Area, Bounds, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode, Level,
     NetworkLog, NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply, ResponseBody, Role,
@@ -1038,6 +1038,23 @@ impl<E: Engine> Service<E> {
                     .map_err(error)?;
                 Ok(Reply::Done)
             }
+            Op::Press { tab, r#ref, key } => {
+                ws.press(&TabId(tab), r#ref.as_deref(), &chord(&key)?)
+                    .await
+                    .map_err(error)?;
+                Ok(Reply::Done)
+            }
+            Op::Fill { tab, r#ref, text } => {
+                let tab = TabId(tab);
+                // Read before the change, so no error follows a fill that
+                // ran. A fill that saw its document change fails stale, so
+                // this is the readback's origin.
+                let url = ws.tab_info(&tab).await.map_err(error)?.url;
+                let value = ws.fill(&tab, &r#ref, &text).await.map_err(error)?;
+                Ok(Reply::Filled {
+                    value: self.untrusted(&url, value),
+                })
+            }
             Op::Screenshot { tab, area } => {
                 let area = match area {
                     Area::Viewport => clast_browser_engine::Area::Viewport,
@@ -1679,6 +1696,14 @@ fn forbidden(message: &str) -> ErrorBody {
     }
 }
 
+/// A client's key or chord, or why it names none.
+pub(crate) fn chord(key: &str) -> Result<Chord, ErrorBody> {
+    key.parse().map_err(|message| ErrorBody {
+        code: ErrorCode::BadRequest,
+        message,
+    })
+}
+
 fn error(e: EngineError) -> ErrorBody {
     let code = match &e {
         EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
@@ -2023,6 +2048,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Snapshot { tab }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
+        | Op::Press { tab, .. }
+        | Op::Fill { tab, .. }
         | Op::Screenshot { tab, .. }
         | Op::Console { tab, .. }
         | Op::Network { tab, .. }
@@ -2063,6 +2090,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Snapshot { tab }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
+        | Op::Press { tab, .. }
+        | Op::Fill { tab, .. }
         | Op::Screenshot { tab, .. }
         | Op::ChromiumTraceStart { tab }
         | Op::ChromiumTraceStop { tab }
@@ -2128,6 +2157,8 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::PickStart { .. } | Op::PickCancel { .. } => Capability::Pick,
         Op::Snapshot { .. } => Capability::Snapshot,
         Op::Click { .. } | Op::Type { .. } => Capability::Input,
+        Op::Press { .. } => Capability::Press,
+        Op::Fill { .. } => Capability::Fill,
         Op::Screenshot { .. } => Capability::Screenshot,
         Op::Console { .. } => Capability::Console,
         Op::Network { .. } | Op::ResponseBody { .. } => Capability::Network,
