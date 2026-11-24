@@ -1355,6 +1355,7 @@ async fn check_shell_page(
             shell.frame().active().unwrap().tab.clone(),
         )
     });
+    check_join_prompt(cx, window, &page, &socket, &tab, runtime).await;
     let original = tab.clone();
     let agent_socket = socket.clone();
     let url = fixtures.url("counter.html");
@@ -1757,6 +1758,68 @@ async fn check_shell_page(
     native_picker_queues_a_note_and_draws_its_marker(cx, window, &shell, &fixtures).await;
     sidebar_collapses_to_a_rail(cx, window, &shell).await;
     closing_window_releases_leases(cx, window, shell, socket, runtime).await;
+}
+
+async fn check_join_prompt(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    page: &WKWebView,
+    socket: &std::path::Path,
+    tab: &Tab,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let socket = socket.to_owned();
+    let pending = runtime.spawn(async move {
+        let mut pairing = Client::pair(&socket).await.unwrap();
+        let workspace = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let discovery = pairing.list_joinable().await.unwrap();
+                assert!(discovery.host_connected);
+                assert_eq!(discovery.workspaces.len(), 1);
+                let workspace = discovery.workspaces.into_iter().next().unwrap();
+                if workspace.focused_unix_ms.is_some() {
+                    break workspace;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the shell reports that its window is focused");
+        assert_eq!(workspace.title, "Clast Browser");
+        let grant = pairing
+            .request_join(&workspace.workspace, "Example MCP agent")
+            .await
+            .unwrap();
+        Client::connect(&socket, &grant.token)
+            .await
+            .unwrap()
+            .list_tabs()
+            .await
+            .unwrap()
+    });
+    let height = page.frame().size.height;
+    let banner_height = wait_for(cx, "join prompt to appear above the page", |_| {
+        let difference = height - page.frame().size.height;
+        (difference > 0.).then_some(difference)
+    })
+    .await;
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    capture(&chrome.window().unwrap(), "join-prompt");
+    click(
+        &chrome,
+        chrome.bounds().size.width - 40.,
+        2. * TOOLBAR_Y + banner_height / 2.,
+    );
+    wait_for(cx, "join prompt to clear after Allow", |_| {
+        (page.frame().size.height == height).then_some(())
+    })
+    .await;
+    let tabs = pending.await.unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(&tabs[0].tab, tab);
+    println!("ok allowing_a_join_grants_access_to_the_visible_workspace");
 }
 
 pub(crate) fn shell_mounts_the_default_workspace() {

@@ -2,8 +2,8 @@
 //!
 //! Every tool is one SDK call (plus a `tab_info` for the short state line);
 //! there is no browser logic here. Each server process works in one
-//! workspace: `CLAST_BROWSER_TOKEN` names it, otherwise the server creates a
-//! new one with the owner token, so two agents never see each other's tabs.
+//! workspace: `CLAST_BROWSER_TOKEN` names it, otherwise the server asks to
+//! join the visible shell or creates its own headless workspace.
 //! Settings are read as described in `clast_browser_sdk::Endpoint`.
 //!
 //! Messages are JSON-RPC 2.0, one per line (the MCP stdio transport).
@@ -15,9 +15,9 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use clast_browser_sdk::{
-    Area, Client, ConsoleLog, Endpoint, Error, ErrorCode, Event, Evidence, EvidenceKind, Level,
-    NetworkFilter, NetworkLog, Note, NoteClaims, NoteImage, Notice, ResponseBody, SnapshotScope,
-    Step, Tab, Target, TraceSummary, WorkflowReport, describe_notice,
+    Area, Client, ConsoleLog, Endpoint, Error, ErrorBody, ErrorCode, Event, Evidence, EvidenceKind,
+    Level, NetworkFilter, NetworkLog, Note, NoteClaims, NoteImage, Notice, ResponseBody,
+    SnapshotScope, Step, Tab, Target, TraceSummary, WorkflowReport, describe_notice,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -74,6 +74,7 @@ async fn main() -> std::process::ExitCode {
         task: tokio::sync::Mutex::default(),
     });
     let mut idle = Some(Session::new(&endpoint, &token, &claimed));
+    let mut requester = "MCP agent".to_owned();
     let mut running: Option<(Value, Running)> = None;
     let mut queued: VecDeque<(Value, String, Value)> = VecDeque::new();
     // After stdin closes, accepted calls still run and get their replies.
@@ -86,6 +87,7 @@ async fn main() -> std::process::ExitCode {
             && let Some((id, name, args)) = queued.pop_front()
         {
             let mut session = idle.take().expect("idle while nothing runs");
+            session.requester.clone_from(&requester);
             let call: Running = Box::pin(async move {
                 let result = session.call(&name, &args).await;
                 (session, result)
@@ -108,6 +110,10 @@ async fn main() -> std::process::ExitCode {
                 };
                 match incoming {
                     Incoming::Reply(reply) => Some(reply),
+                    Incoming::Initialize(reply, name) => {
+                        requester = name;
+                        Some(reply)
+                    }
                     Incoming::Call(id, ..) if queued.len() >= MAX_QUEUED => Some(rpc_error(
                         id,
                         -32000,
@@ -190,6 +196,7 @@ async fn read_lines(tx: tokio::sync::mpsc::Sender<Line>) {
 enum Incoming {
     /// Answered at once: a result or a JSON-RPC error.
     Reply(Value),
+    Initialize(Value, String),
     /// A valid tools/call: request id, tool name, checked arguments.
     Call(Value, String, Value),
     /// notifications/cancelled for a request id.
@@ -243,7 +250,24 @@ fn parse(line: &str) -> Incoming {
         };
     };
     let result = match method {
-        "initialize" => initialize(&params),
+        "initialize" => {
+            let name: String = params["clientInfo"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(100)
+                .collect();
+            let name = match name.trim() {
+                "" => "MCP agent",
+                name => name,
+            };
+            let result = initialize(&params);
+            return Incoming::Initialize(
+                json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                name.to_owned(),
+            );
+        }
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools() }),
         "tools/call" => return parse_call(id, &params),
@@ -659,6 +683,7 @@ struct Session {
     endpoint: Endpoint,
     token: Token,
     claimed: Arc<Claimed>,
+    requester: String,
     client: Option<Client>,
 }
 
@@ -668,6 +693,7 @@ impl Session {
             endpoint: endpoint.clone(),
             token: Arc::clone(token),
             claimed: Arc::clone(claimed),
+            requester: String::new(),
             client: None,
         }
     }
@@ -700,24 +726,62 @@ impl Session {
 
     async fn client(&mut self) -> Result<&mut Client, Error> {
         if self.client.is_none() {
-            // In its own task, so a cancelled call cannot drop a mint that
-            // the service already carried out.
-            let endpoint = self.endpoint.clone();
-            let shared = Arc::clone(&self.token);
-            let token = tokio::spawn(async move {
-                let mut slot = shared.lock().await;
-                if let Some(token) = slot.as_ref() {
-                    return Ok(token.clone());
+            let token = self.workspace_token().await?;
+            match Client::connect(&self.endpoint.socket, &token).await {
+                Ok(client) => self.client = Some(client),
+                // A token this process got itself (a grant the person since
+                // revoked) is forgotten, so the next call asks again.
+                Err(e)
+                    if self.endpoint.token.is_none()
+                        && e.code() == Some(ErrorCode::Unauthorized) =>
+                {
+                    self.token.lock().await.take();
+                    return Err(e);
                 }
-                let minted = endpoint.workspace_token().await?;
-                *slot = Some(minted.clone());
-                Ok::<_, Error>(minted)
-            })
-            .await
-            .map_err(|e| Error::Protocol(format!("workspace creation stopped: {e}")))??;
-            self.client = Some(Client::connect(&self.endpoint.socket, &token).await?);
+                Err(e) => return Err(e),
+            }
         }
         Ok(self.client.as_mut().expect("connected above"))
+    }
+
+    async fn workspace_token(&self) -> Result<String, Error> {
+        let mut slot = self.token.clone().lock_owned().await;
+        if let Some(token) = slot.as_ref() {
+            return Ok(token.clone());
+        }
+
+        // Keep the pairing socket in this call so cancellation withdraws the request.
+        let mut pairing = Client::pair(&self.endpoint.socket).await?;
+        let discovery = pairing.list_joinable().await?;
+        if discovery.host_connected {
+            let workspace = discovery.workspaces.first().ok_or_else(|| {
+                Error::Service(ErrorBody {
+                    code: ErrorCode::NotJoinable,
+                    message: "The Clast Browser window is open but not accepting agents".into(),
+                })
+            })?;
+            match pairing
+                .request_join(&workspace.workspace, &self.requester)
+                .await
+            {
+                Ok(grant) => {
+                    *slot = Some(grant.token.clone());
+                    return Ok(grant.token);
+                }
+                Err(error) if error.code() == Some(ErrorCode::JoinDenied) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        // Let a headless mint finish even if the caller is cancelled after dispatch.
+        let endpoint = self.endpoint.clone();
+        tokio::spawn(async move {
+            let minted = endpoint.workspace_token().await?;
+            *slot = Some(minted.clone());
+            Ok(minted)
+        })
+        .await
+        .map_err(|e| Error::Protocol(format!("workspace creation stopped: {e}")))?
     }
 
     /// Runs a tool whose name and arguments [`parse_call`] already checked.
@@ -1028,6 +1092,12 @@ fn describe(e: &Error) -> String {
         .and_then(|c| c.as_str().map(str::to_owned))
         .unwrap_or_else(|| "connection".into());
     match e {
+        Error::Service(b) if matches!(b.code, ErrorCode::NotJoinable | ErrorCode::JoinTimeout) => {
+            format!(
+                "{code}: {}. The person must allow joining in the Clast Browser window.",
+                b.message.trim_end_matches('.')
+            )
+        }
         Error::Service(b) | Error::Rejected(b) => format!("{code}: {}", b.message),
         other => format!("{code}: {other}"),
     }

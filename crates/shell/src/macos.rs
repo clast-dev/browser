@@ -2,6 +2,7 @@ mod idle;
 mod last_look;
 mod notes;
 mod page_slot;
+mod pairing;
 mod sidebar;
 mod theme;
 
@@ -33,6 +34,7 @@ use self::{
     idle::{MemoryPressure, Sweep},
     notes::NotesUi,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
+    pairing::{PairingCommand, PairingUi, PairingUpdate},
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::sleep::IdleTabs;
@@ -49,6 +51,7 @@ actions!(
         NewTab,
         CloseTab,
         CopyWorkspaceToken,
+        ManageApprovedAgents,
         InspectPage,
         ToggleInspection,
         ToggleSidebar,
@@ -82,6 +85,7 @@ impl gpui::AssetSource for ShellAssets {
 
 /// The margin between the window's frame and the page's rounded card.
 const PAGE_INSET: f32 = 8.;
+const WINDOW_TITLE: &str = "Clast Browser";
 
 const INSPECT_HINT: &str = "Inspection is on for this tab. In Safari, choose Develop → Inspect Apps and Devices, then this page. No Develop menu? Turn on Safari Settings → Advanced → Show features for web developers.";
 
@@ -90,6 +94,7 @@ enum Update {
     Ready(Frame, Arc<AppKitHost>, Option<String>),
     Changed(Frame),
     PickerChanged(Tab, Option<PickerState>),
+    Pairing(PairingUpdate),
     Selected(Frame),
     Finished(Frame, Option<String>),
     ViewChanged(Option<Tab>),
@@ -97,11 +102,28 @@ enum Update {
     Disconnected(String),
 }
 
+enum Command {
+    Browser(Action),
+    Pairing(PairingCommand),
+}
+
+impl From<Action> for Command {
+    fn from(action: Action) -> Self {
+        Self::Browser(action)
+    }
+}
+
+impl From<PairingCommand> for Command {
+    fn from(action: PairingCommand) -> Self {
+        Self::Pairing(action)
+    }
+}
+
 async fn drive(
     endpoint: Endpoint,
     token: Option<String>,
     host: AppKitHost,
-    mut actions: mpsc::Receiver<Action>,
+    mut actions: mpsc::Receiver<Command>,
     updates: mpsc::Sender<Update>,
     timeout: Duration,
 ) {
@@ -109,7 +131,7 @@ async fn drive(
         endpoint: Endpoint,
         token: Option<String>,
         mut host: AppKitHost,
-        actions: &mut mpsc::Receiver<Action>,
+        actions: &mut mpsc::Receiver<Command>,
         updates: &mpsc::Sender<Update>,
         timeout: Duration,
     ) -> Result<(), ActionError> {
@@ -120,6 +142,7 @@ async fn drive(
         }
         let host = Arc::new(host);
         session.host = Some(host.clone());
+        session.requests.set_joinable(Some(WINDOW_TITLE)).await?;
         if updates
             .send(Update::Ready(
                 session.frame().clone(),
@@ -148,7 +171,24 @@ async fn drive(
             let idle_check = !timeout.is_zero() && sweep.is_none();
             let update = tokio::select! {
                 action = actions.recv() => {
-                    let Some(action) = action else { return Ok(()) };
+                    let action = match action {
+                        None => return Ok(()),
+                        Some(Command::Browser(action)) => action,
+                        Some(Command::Pairing(action)) => {
+                            let update = match action.run(&mut session.requests).await {
+                                Ok(Some(update)) => Update::Pairing(update),
+                                Ok(None) => continue,
+                                Err(Error::Service(error)) => {
+                                    Update::Finished(session.frame().clone(), Some(error.message))
+                                }
+                                Err(error) => return Err(error.into()),
+                            };
+                            if updates.send(update).await.is_err() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                    };
                     let selected_from_chrome = matches!(action, Action::Select(_));
                     if matches!(action, Action::Select(_) | Action::Open | Action::Close(_)) {
                         sweep = None;
@@ -173,9 +213,26 @@ async fn drive(
                         if matches!(event, Event::NoteChanged { .. }) {
                             sweep = None;
                         }
-                        session.apply_event(event).await?;
+                        if matches!(event, Event::Lagged { .. }) {
+                            // The stream cannot replay pending joins. End them before
+                            // subscribing again so nobody waits on a lost prompt.
+                            session.requests.set_joinable(None).await?;
+                            session.apply_event(event).await?;
+                            session.requests.set_joinable(Some(WINDOW_TITLE)).await?;
+                            if updates.send(Update::Pairing(PairingUpdate::ClearRequests)).await.is_err() {
+                                return Ok(());
+                            }
+                        } else {
+                            session.apply_event(event).await?;
+                        }
                     }
                     match event {
+                        SessionEvent::Browser(Event::JoinRequested { request, name }) => {
+                            Update::Pairing(PairingUpdate::Requested { request, name })
+                        }
+                        SessionEvent::Browser(Event::JoinEnded { request, .. }) => {
+                            Update::Pairing(PairingUpdate::Ended(request))
+                        }
                         SessionEvent::Browser(Event::Picked { tab, .. } | Event::PickCancelled { tab }) => {
                             let tab = Tab(tab);
                             let picker = session.frame().notes().picker(&tab).cloned();
@@ -271,12 +328,13 @@ pub struct Shell {
     tab_scroll: ScrollHandle,
     page: PageSlot,
     notes: NotesUi,
+    pairing: PairingUi,
     wake_on_selection: bool,
     focus_page_on_mount: bool,
     page_should_have_focus: bool,
     page_had_focus_on_mouse_down: bool,
     workspace_token: Option<String>,
-    actions: mpsc::Sender<Action>,
+    actions: mpsc::Sender<Command>,
     connected: bool,
     error: Option<String>,
     notice: Option<&'static str>,
@@ -292,13 +350,14 @@ pub struct Shell {
     drag_window: bool,
     _address_events: Subscription,
     _focus_monitor: Option<FocusMonitor>,
+    _window_activation: Subscription,
 }
 
 impl Shell {
     fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
-        actions: mpsc::Sender<Action>,
+        actions: mpsc::Sender<Command>,
         mut updates: mpsc::Receiver<Update>,
         preferences: Option<PathBuf>,
     ) -> Self {
@@ -323,6 +382,9 @@ impl Shell {
                 }
             });
         });
+        let window_activation = cx.observe_window_activation(window, |shell, window, cx| {
+            shell.report_focus(window, cx);
+        });
         cx.spawn_in(window, async move |shell, cx| {
             while let Some(update) = updates.recv().await {
                 if cx
@@ -344,6 +406,7 @@ impl Shell {
             tab_scroll: ScrollHandle::new(),
             page: PageSlot::default(),
             notes: NotesUi::default(),
+            pairing: PairingUi::default(),
             wake_on_selection: false,
             focus_page_on_mount: false,
             page_should_have_focus: false,
@@ -367,6 +430,7 @@ impl Shell {
             drag_window: false,
             _address_events: address_events,
             _focus_monitor: focus_monitor,
+            _window_activation: window_activation,
         }
     }
 
@@ -415,11 +479,11 @@ impl Shell {
         self.connected
     }
 
-    fn send(&mut self, action: Action, cx: &mut Context<Self>) -> bool {
+    fn send(&mut self, action: impl Into<Command>, cx: &mut Context<Self>) -> bool {
         if !self.can_act() {
             return false;
         }
-        if let Err(error) = self.actions.try_send(action) {
+        if let Err(error) = self.actions.try_send(action.into()) {
             self.error = Some(
                 match error {
                     mpsc::error::TrySendError::Full(_) => {
@@ -435,6 +499,20 @@ impl Shell {
         self.error = None;
         cx.notify();
         true
+    }
+
+    fn report_focus(&self, window: &Window, cx: &mut Context<Self>) {
+        if self.connected
+            && window.is_window_active()
+            && let Err(mpsc::error::TrySendError::Full(command)) =
+                self.actions.try_send(PairingCommand::Focused.into())
+        {
+            let actions = self.actions.clone();
+            cx.spawn(async move |_, _| {
+                let _ = actions.send(command).await;
+            })
+            .detach();
+        }
     }
 
     fn submit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -547,11 +625,19 @@ impl Shell {
         let frame = match update {
             Update::Ready(frame, host, token) => {
                 self.connected = true;
+                self.report_focus(window, cx);
                 self.page.host = Some(host);
                 self.workspace_token = token;
                 frame
             }
             Update::Changed(frame) | Update::Selected(frame) => frame,
+            Update::Pairing(update) => {
+                if let Some(error) = self.pairing.update(update) {
+                    self.error = Some(error);
+                }
+                cx.notify();
+                return;
+            }
             Update::PickerChanged(tab, state) => {
                 let mut frame = self.frame.clone();
                 frame.notes.set_picker(tab, state);
@@ -586,6 +672,7 @@ impl Shell {
                 self.page.unmount();
                 self.page.host = None;
                 self.notes = NotesUi::default();
+                self.pairing = PairingUi::default();
                 for tab in &mut self.frame.tabs {
                     tab.held_by_you = false;
                 }
@@ -887,6 +974,7 @@ fn install_menus(cx: &App, inspectable: bool) {
             MenuItem::action("New Tab", NewTab),
             MenuItem::action("Close Tab", CloseTab),
             MenuItem::separator(),
+            MenuItem::action("Manage Approved Agents", ManageApprovedAgents),
             MenuItem::action("Copy Workspace Token", CopyWorkspaceToken),
         ]),
         Menu::new("Edit").items([
@@ -958,11 +1046,22 @@ impl Render for Shell {
                 cx.listener(|shell, _: &FocusAddress, window, cx| shell.focus_address(window, cx)),
             )
             .on_action(cx.listener(|shell, _: &FocusPage, window, cx| shell.focus_page(window, cx)))
-            .on_action(cx.listener(|shell, _: &CopyWorkspaceToken, _, _| {
-                if let Some(token) = &shell.workspace_token {
-                    copy_token(&NSPasteboard::generalPasteboard(), token);
-                }
-            }))
+            // Without a known agents' token (only CLAST_BROWSER_HOST_TOKEN
+            // was set) the item has no handler, so the menu shows it disabled.
+            .when(self.workspace_token.is_some(), |frame| {
+                frame.on_action(cx.listener(|shell, _: &CopyWorkspaceToken, _, _| {
+                    if let Some(token) = &shell.workspace_token {
+                        copy_token(&NSPasteboard::generalPasteboard(), token);
+                    }
+                }))
+            })
+            .when(self.connected, |frame| {
+                frame.on_action(cx.listener(|shell, _: &ManageApprovedAgents, _, cx| {
+                    if shell.send(PairingCommand::ListGrants, cx) {
+                        shell.pairing.show_grants();
+                    }
+                }))
+            })
             .capture_any_mouse_down(cx.listener(|shell, _, window, cx| {
                 // Native page clicks are delivered directly to WebKit. A
                 // click in GPUI chrome returns native input to GPUI.
@@ -1060,6 +1159,10 @@ impl Render for Shell {
                             .child(self.picker_button(cx))
                             .child(self.notes_button(cx)),
                     )
+                    .when_some(self.join_prompt(cx), |frame, prompt| frame.child(prompt))
+                    .when_some(self.approved_agents(cx), |frame, agents| {
+                        frame.child(agents)
+                    })
                     .when_some(error, |frame, error| {
                         frame.child(
                             div()
@@ -1219,7 +1322,7 @@ pub fn open_shell_with_idle_timeout(
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Clast Browser".into()),
+                title: Some(WINDOW_TITLE.into()),
                 appears_transparent: true,
                 // Centered in the sidebar's top strip.
                 traffic_light_position: Some(point(px(14.), px(15.))),
@@ -1423,11 +1526,56 @@ mod tests {
                 assert!(shell.send(Action::Open, cx));
                 assert!(!shell.send(Action::Open, cx));
                 assert!(shell.error.as_deref().unwrap().contains("Try again"));
-                assert!(matches!(commands.try_recv(), Ok(Action::Open)));
+                assert!(matches!(
+                    commands.try_recv(),
+                    Ok(Command::Browser(Action::Open))
+                ));
                 assert!(shell.send(Action::Open, cx));
                 assert!(shell.error.is_none());
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn join_prompt_sends_allow_and_clears_when_the_request_ends(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(1);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        assert!(cx.debug_bounds("allow-join").is_none());
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.connected = true;
+                shell.update(
+                    Update::Pairing(PairingUpdate::Requested {
+                        request: 7,
+                        name: "MCP agent".into(),
+                    }),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        let allow = cx.debug_bounds("allow-join").expect("join prompt appears");
+        cx.simulate_click(allow.center(), gpui::Modifiers::none());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Pairing(PairingCommand::Answer {
+                request: 7,
+                allow: true
+            }))
+        ));
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.update(Update::Pairing(PairingUpdate::Ended(7)), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("allow-join").is_none());
     }
 
     #[gpui::test]

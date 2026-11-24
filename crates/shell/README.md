@@ -7,6 +7,12 @@ history controls and a native WebKit page view. With a running
 **Copy Workspace Token**) to reopen an existing hosted workspace. The shell
 attaches the host before it starts its SDK session, using the host token on
 both connections. Only one host can attach to a workspace at a time.
+
+When an agent asks to join, a prompt above the page shows its name. Click
+**Allow** to let it use the workspace or **Deny** to decline. **File →
+Manage Approved Agents** lists the grants for this window and lets you revoke
+them. **File → Copy Workspace Token** is available for manual setup.
+
 If the token is not a hosted workspace's host token, or the workspace has a
 live host, the shell explains the refusal. Choose **Open Fresh Hosted Workspace**
 to start over in the same window when the service's state directory is
@@ -171,7 +177,10 @@ BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
 
 The test launches the shell's GPUI window with no workspace token. A second
 SDK client navigates and clicks in the visible tab, and the test checks the
-DOM of the mounted WebKit view. The harness enters two URLs in the address
+DOM of the mounted WebKit view. A pairing client asks to join, the test
+clicks **Allow**, and the grant reaches that same tab. Set
+`CLAST_SHELL_CAPTURE_DIR` to save `join-prompt.png` before the click.
+The harness enters two URLs in the address
 bar, clicks Back and Forward, checks that Reload advances the page revision,
 and stops a held response without showing an error. It also checks that a
 native link click and a page's `history.pushState` update the shell chrome.

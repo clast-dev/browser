@@ -78,11 +78,11 @@ Limits:
 
 The MCP server and the CLI find the daemon through the same settings:
 
-| Variable                  | Default                                                                 |
-| ------------------------- | ----------------------------------------------------------------------- |
-| `CLAST_BROWSER_STATE_DIR` | `$XDG_STATE_HOME/clast-browser`, else `~/.local/state/clast-browser`    |
-| `CLAST_BROWSER_SOCKET`    | `<state dir>/browser.sock`                                              |
-| `CLAST_BROWSER_TOKEN`     | none: the MCP server creates a workspace with `<state dir>/owner-token` |
+| Variable                  | Default                                                              |
+| ------------------------- | -------------------------------------------------------------------- |
+| `CLAST_BROWSER_STATE_DIR` | `$XDG_STATE_HOME/clast-browser`, else `~/.local/state/clast-browser` |
+| `CLAST_BROWSER_SOCKET`    | `<state dir>/browser.sock`                                           |
+| `CLAST_BROWSER_TOKEN`     | Unset. MCP asks to [join the visible shell](#joining-by-approval)    |
 
 With `CLAST_BROWSER_SOCKET` and `CLAST_BROWSER_TOKEN` both set, no state dir is needed.
 
@@ -95,8 +95,10 @@ cargo run --release --bin clast-browserd -- --socket "$dir/browser.sock" --state
 cargo install --path crates/mcp && cargo install --path crates/cli
 ```
 
-Each MCP server process gets its own workspace, so two agents share the one
-browser without seeing each other's tabs. Its tools are `open`, `navigate`,
+Each MCP server process uses one workspace. Without a configured token, it
+asks to join the visible shell on its first browser tool call. If no shell
+is connected or the person denies the request, MCP creates its own headless
+workspace with `<state dir>/owner-token`. Its tools are `open`, `navigate`,
 `snapshot`, `click`, `type`, `press`, `fill`, `screenshot` (viewport, full page
 or one element), `tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
 ref. `workflow` runs several steps in one call and `evidence` fetches what it
@@ -456,6 +458,13 @@ use the workspace token or a grant. One host per workspace: a second gets
 ### Joining by approval
 
 An agent with no token asks to join the window a person is looking at (#814).
+When several windows are accepting requests, MCP picks the one that was
+focused most recently. The person sees the request above the page and can
+click **Allow** or **Deny**. If a shell is connected and no window accepts
+requests, MCP returns `not_joinable`.
+**File → Manage Approved Agents** lists and revokes grants, and **File →
+Copy Workspace Token** provides a token for manual configuration.
+
 It connects with `pair` instead of `hello` (SDK: `Client::pair`), which allows
 two calls only:
 
@@ -492,7 +501,7 @@ On macOS, [mount a hosted tab in an AppKit window](docs/view-hosting.md#native-v
 with `clast-browser-view`. The runnable sample walks through mounting,
 resizing, focusing, inspection in Safari and closing the tab.
 The [macOS shell](crates/shell/README.md) creates a hosted workspace by
-default and can share its token with an agent to work in the visible tab.
+default and can approve an agent to work in the visible tab.
 
 Hosted WebKit supports Back, Forward, Reload and the element picker. It
 reports page-initiated navigation, title and history changes to subscribers.

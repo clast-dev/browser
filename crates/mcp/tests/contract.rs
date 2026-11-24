@@ -2,13 +2,16 @@
 //! `clast-browser-mcp` binary, against a real service and Chromium running in
 //! this test process and the pages in `browser/fixtures/`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use clast_browser_engine::fake::FakeEngine;
 use clast_browser_engine::{Capability, Engine};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
+use clast_browser_sdk::host::{Host, HostCalls, HostOp, HostResult, HostSender};
+use clast_browser_sdk::{Client, Event, JoinEnd, Subscription, WorkspaceGrant};
 use clast_browser_service::{Config, Service};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
@@ -201,6 +204,261 @@ fn text(content: &[Value]) -> String {
         .filter_map(|c| c["text"].as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+struct PairingFixture {
+    state: tempfile::TempDir,
+    socket: PathBuf,
+    owner: Client,
+    service: Arc<Service<FakeEngine>>,
+}
+
+struct ShownWorkspace {
+    grant: WorkspaceGrant,
+    requests: Client,
+    events: Subscription,
+    calls: HostCalls,
+    sender: HostSender,
+}
+
+const PAIRING_WAIT: Duration = Duration::from_secs(5);
+
+impl PairingFixture {
+    async fn start() -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let socket = state.path().join("browser.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (service, owner) = Service::new(FakeEngine, state.path().join("files"));
+        std::fs::write(state.path().join("owner-token"), &owner).unwrap();
+        tokio::spawn(service.clone().serve(listener));
+        let owner = Client::connect(&socket, &owner).await.unwrap();
+        Self {
+            state,
+            socket,
+            owner,
+            service,
+        }
+    }
+
+    async fn hosted(&mut self, title: Option<&str>) -> ShownWorkspace {
+        let grant = self.owner.create_hosted_workspace().await.unwrap();
+        let (calls, sender) = Host::connect(&self.socket, &grant.host_token, "webkit", &["open"])
+            .await
+            .unwrap();
+        let events = Client::connect(&self.socket, &grant.host_token)
+            .await
+            .unwrap()
+            .subscribe()
+            .await
+            .unwrap();
+        let mut requests = Client::connect(&self.socket, &grant.host_token)
+            .await
+            .unwrap();
+        requests.set_joinable(title).await.unwrap();
+        ShownWorkspace {
+            grant,
+            requests,
+            events,
+            calls,
+            sender,
+        }
+    }
+}
+
+impl ShownWorkspace {
+    async fn next_event(&mut self) -> Event {
+        tokio::time::timeout(PAIRING_WAIT, self.events.next())
+            .await
+            .expect("shell event in time")
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn request(&mut self) -> u64 {
+        match self.next_event().await {
+            Event::JoinRequested { request, name } => {
+                assert_eq!(name, "test", "MCP clientInfo names the requester");
+                request
+            }
+            other => panic!("expected a join request, got {other:?}"),
+        }
+    }
+
+    async fn next_open(&mut self) -> u64 {
+        let call = tokio::time::timeout(PAIRING_WAIT, self.calls.next_call())
+            .await
+            .expect("MCP open reaches the host")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(call.call, HostOp::OpenTab { .. }), "{call:?}");
+        call.id
+    }
+}
+
+async fn start_tool(mcp: &mut Mcp, name: &str) -> u64 {
+    mcp.request("tools/call", json!({ "name": name, "arguments": {} }))
+        .await
+}
+
+#[tokio::test]
+async fn mcp_joins_the_focused_host_and_reuses_its_grant_on_reconnect() {
+    let mut fixture = PairingFixture::start().await;
+    let mut focused = fixture.hosted(Some("Focused")).await;
+    let mut other = fixture.hosted(Some("Other")).await;
+    focused.requests.focused().await.unwrap();
+    // The agent can join without access to the owner credential.
+    std::fs::remove_file(fixture.state.path().join("owner-token")).unwrap();
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+
+    let open = start_tool(&mut mcp, "open").await;
+    let request = focused.request().await;
+    assert!(focused.requests.list_tabs().await.unwrap().is_empty());
+    focused.requests.answer_join(request, true).await.unwrap();
+    let call = focused.next_open().await;
+    focused
+        .sender
+        .reply(call, 1, Ok(HostResult::Done))
+        .await
+        .unwrap();
+    let reply = mcp.recv("open in the approved workspace").await;
+    assert_eq!(reply["id"], open);
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    let tabs = focused.requests.list_tabs().await.unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert!(other.requests.list_tabs().await.unwrap().is_empty());
+
+    let cancelled = start_tool(&mut mcp, "open").await;
+    focused.next_open().await;
+    mcp.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": cancelled },
+    }))
+    .await;
+    let result = tokio::time::timeout(PAIRING_WAIT, mcp.ok("tabs", json!({})))
+        .await
+        .expect("reconnect does not ask for approval again");
+    assert!(
+        result.contains(&format!("tab {} at ", tabs[0].tab.0)),
+        "{result}"
+    );
+    assert_eq!(focused.requests.list_grants().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn mcp_asks_again_after_its_grant_is_revoked() {
+    let mut fixture = PairingFixture::start().await;
+    let mut shown = fixture.hosted(Some("Shown")).await;
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+
+    let tabs = start_tool(&mut mcp, "tabs").await;
+    let request = shown.request().await;
+    shown.requests.answer_join(request, true).await.unwrap();
+    let reply = mcp.recv("tabs in the approved workspace").await;
+    assert_eq!(reply["id"], tabs);
+    let grant = &shown.requests.list_grants().await.unwrap()[0];
+    shown.requests.revoke_grant(&grant.grant).await.unwrap();
+
+    // The revoked grant fails until it is forgotten; then the agent asks
+    // the person again instead of failing forever.
+    let mut asked = None;
+    for _ in 0..3 {
+        let call = start_tool(&mut mcp, "tabs").await;
+        let pending = tokio::time::timeout(Duration::from_millis(500), shown.events.next()).await;
+        if let Ok(Ok(Some(Event::JoinRequested { request, .. }))) = pending {
+            asked = Some((call, request));
+            break;
+        }
+        mcp.recv("a refused call").await;
+    }
+    let (call, request) = asked.expect("the agent asks to join again");
+    shown.requests.answer_join(request, true).await.unwrap();
+    let reply = mcp.recv("tabs after joining again").await;
+    assert_eq!(reply["id"], call);
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+}
+
+#[tokio::test]
+async fn mcp_reports_when_a_host_is_connected_but_no_workspace_is_joinable() {
+    let mut fixture = PairingFixture::start().await;
+    let _host = fixture.hosted(None).await;
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    let error = mcp.err("tabs", json!({})).await;
+    assert!(error.starts_with("not_joinable: "), "{error}");
+    assert!(
+        error.contains("allow joining in the Clast Browser window"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_falls_back_to_its_headless_workspace_on_denial() {
+    let mut fixture = PairingFixture::start().await;
+    let mut shown = fixture.hosted(Some("Shell")).await;
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    let open = start_tool(&mut mcp, "open").await;
+    let request = shown.request().await;
+    shown.requests.answer_join(request, false).await.unwrap();
+    let reply = mcp.recv("open in a headless workspace").await;
+    assert_eq!(reply["id"], open);
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert!(mcp.ok("tabs", json!({})).await.contains("tab t1 at "));
+    assert!(shown.requests.list_tabs().await.unwrap().is_empty());
+    assert!(shown.requests.list_grants().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_reports_a_join_timeout_without_falling_back() {
+    let mut fixture = PairingFixture::start().await;
+    let _host = fixture.hosted(Some("Shell")).await;
+    fixture.service.set_join_timeout(Duration::from_millis(100));
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    let error = mcp.err("tabs", json!({})).await;
+    assert!(error.starts_with("join_timeout: "), "{error}");
+    assert!(
+        error.contains("allow joining in the Clast Browser window"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_cancels_a_pending_join_and_respects_manual_tokens() {
+    let mut fixture = PairingFixture::start().await;
+    let mut shown = fixture.hosted(Some("Shell")).await;
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    let cancelled = start_tool(&mut mcp, "tabs").await;
+    let request = shown.request().await;
+    mcp.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": cancelled },
+    }))
+    .await;
+    assert_eq!(
+        shown.next_event().await,
+        Event::JoinEnded {
+            request,
+            reason: JoinEnd::RequesterGone
+        },
+    );
+
+    let mut manual = Mcp::start_with(|cmd| {
+        cmd.env_clear()
+            .env("CLAST_BROWSER_SOCKET", &fixture.socket)
+            .env("CLAST_BROWSER_TOKEN", &shown.grant.token);
+    })
+    .await;
+    let open = start_tool(&mut manual, "open").await;
+    let call = shown.next_open().await;
+    shown
+        .sender
+        .reply(call, 1, Ok(HostResult::Done))
+        .await
+        .unwrap();
+    let reply = manual.recv("open with the manually copied token").await;
+    assert_eq!(reply["id"], open);
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert!(shown.requests.list_grants().await.unwrap().is_empty());
 }
 
 fn fixture_dir() -> &'static Path {

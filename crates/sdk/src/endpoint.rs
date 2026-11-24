@@ -52,6 +52,13 @@ pub struct HostedTokens {
     pub token: Option<String>,
 }
 
+/// Leaves the tokens out: they are credentials.
+impl std::fmt::Debug for HostedTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostedTokens").finish_non_exhaustive()
+    }
+}
+
 impl Endpoint {
     /// From `CLAST_BROWSER_*` variables, falling back to the defaults above.
     /// An explicit socket and token need no state dir and no `HOME`.
