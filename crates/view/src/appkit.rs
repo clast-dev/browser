@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use clast_browser_engine::Engine;
-use clast_browser_engine_webkit::WebKitEngine;
+use clast_browser_engine_webkit::{WebKitEngine, inspector};
 use clast_browser_sdk::{Tab, host::Host};
 use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
@@ -190,17 +190,29 @@ impl ViewHost for AppKitHost {
         }
         // SAFETY: AppKit owns the superview on the main thread.
         let current = unsafe { view.superview() };
-        if !current.is_some_and(|view| std::ptr::eq(&*view, parent)) {
+        let in_parent = current.is_some_and(|view| std::ptr::eq(&*view, parent));
+        if !in_parent {
+            // A docked inspector would stay behind in the old parent.
+            inspector::close(&view);
             parent.addSubview(&view);
         }
-        view.setFrame(frame);
+        // WebKit splits the parent between the page and a docked inspector.
+        // Resetting the page's frame here would cover the inspector until
+        // WebKit splits it again.
+        if !inspector::is_docked(&view) {
+            view.setFrame(frame);
+        }
         Ok(())
     }
 
     fn set_bounds(&self, tab: &Tab, bounds: Bounds) -> Result<()> {
         let view = self.view(tab)?;
         require_mounted(&view, tab)?;
-        view.setFrame(frame(bounds)?);
+        let frame = frame(bounds)?;
+        // A docked inspector shares these bounds; WebKit sizes the page.
+        if !inspector::is_docked(&view) {
+            view.setFrame(frame);
+        }
         Ok(())
     }
 
@@ -226,8 +238,25 @@ impl ViewHost for AppKitHost {
         Ok(())
     }
 
+    fn inspector(&self, tab: &Tab, open: bool) -> Result<()> {
+        let view = self.view(tab)?;
+        require_mounted(&view, tab)?;
+        if !open {
+            inspector::close(&view);
+        } else if !inspector::show(&view) {
+            return Err(Error::InspectorUnavailable);
+        }
+        Ok(())
+    }
+
+    fn inspector_open(&self, tab: &Tab) -> bool {
+        self.view(tab).is_ok_and(|view| inspector::is_open(&view))
+    }
+
     fn unmount(&self, tab: &Tab) -> Result<()> {
         let view = self.view(tab)?;
+        // A docked inspector stays in the parent when its page leaves.
+        inspector::close(&view);
         set_inspectable(&view, false);
         view.removeFromSuperview();
         Ok(())

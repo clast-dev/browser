@@ -83,6 +83,8 @@ impl Drop for Tab {
             self.view.setNavigationDelegate(None);
             self.view.stopLoading();
         }
+        // A docked inspector would stay behind in the superview.
+        crate::inspector::close(&self.view);
         self.view.removeFromSuperview();
     }
 }

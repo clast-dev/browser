@@ -67,12 +67,21 @@ close the active tab. Quit with **⌘Q**. Stop a service you started in a
 terminal with **Ctrl+C**; stop one the shell started with
 `pkill -x clast-browserd`.
 
-To inspect a page, choose **View → Inspect Page** or press **⌥⌘I**, then in
-Safari choose **Develop → Inspect Apps and Devices** and pick the page. Safari
-shows the Develop menu once **Safari Settings → Advanced → Show features for
-web developers** is on. Each tab keeps its own setting while you switch tabs;
-choose **View → Allow Inspection** again to turn it off, which closes an open
-inspector. The shell uses Safari's Web Inspector, not one of its own.
+To inspect a page, choose **View → Developer Tools** or press **⌥⌘I**. WebKit's
+Web Inspector (Elements, Console, Sources, Network, Timelines, Storage and the
+rest) docks below the page in the same window; its toolbar moves it to the
+side or into its own window. The same command closes it. Each tab keeps its
+inspector open across tab switches and sleep. This uses WebKit's private
+`_WKInspector` API, as Tauri does, so this app cannot ship in the Mac App
+Store. If a macOS release drops that API, the command falls back to Safari's
+inspector, described next.
+
+To inspect a page from Safari instead, choose **View → Allow Safari
+Inspection**, then in Safari choose **Develop → Inspect Apps and Devices** and
+pick the page. Safari shows the Develop menu once **Safari Settings → Advanced
+→ Show features for web developers** is on. Each tab keeps its own setting
+while you switch tabs; choose the menu item again to turn it off, which closes
+an open Safari inspector.
 
 To let an agent join the visible workspace, choose **File → Copy Workspace
 Token** and pass that value as `CLAST_BROWSER_TOKEN` to the agent's CLI or MCP

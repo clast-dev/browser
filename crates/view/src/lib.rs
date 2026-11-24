@@ -59,12 +59,22 @@ pub trait ViewHost {
     type Parent: ?Sized;
 
     /// Attach the tab's live view, moving it if it already has a parent.
+    /// Moving closes the tab's inspector. While the inspector is docked, the
+    /// engine sizes the view next to it, so `bounds` is ignored.
     fn mount(&self, tab: &Tab, parent: &Self::Parent, bounds: Bounds) -> Result<()>;
     fn set_bounds(&self, tab: &Tab, bounds: Bounds) -> Result<()>;
     fn focus(&self, tab: &Tab) -> Result<()>;
-    /// Allow or revoke native developer tools for the mounted tab.
+    /// Allow or revoke an external inspector (Safari's) for the mounted tab.
     fn devtools(&self, tab: &Tab, enabled: bool) -> Result<()>;
-    /// Detach the view and revoke developer tools. The tab remains live.
-    /// Returns `Ok(())` if the live view is already unmounted.
+    /// Show or close the engine's own developer tools for the mounted tab,
+    /// docked in the view's parent. `InspectorUnavailable` means this system
+    /// has none; `devtools` is the fallback. Showing completes asynchronously.
+    fn inspector(&self, tab: &Tab, open: bool) -> Result<()>;
+    /// Whether the tab's developer tools are open or opening, docked or in
+    /// their own window.
+    fn inspector_open(&self, tab: &Tab) -> bool;
+    /// Close the inspector, detach the view and revoke developer tools. The
+    /// tab remains live. Returns `Ok(())` if the live view is already
+    /// unmounted.
     fn unmount(&self, tab: &Tab) -> Result<()>;
 }

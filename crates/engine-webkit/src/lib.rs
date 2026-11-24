@@ -3,6 +3,7 @@
 
 #![cfg(target_os = "macos")]
 
+pub mod inspector;
 mod lifecycle;
 mod markers;
 mod metadata;

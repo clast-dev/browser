@@ -19,8 +19,12 @@ pub(super) struct PageSlot {
     parent: Option<Retained<NSView>>,
     pub(super) host: Option<Arc<AppKitHost>>,
     mounted: Option<Tab>,
+    /// The native view last mounted. A woken tab gets a new one.
+    mounted_view: Option<Retained<NSView>>,
     /// Tabs the person allowed Safari's Web Inspector to attach to.
     inspectable: Vec<Tab>,
+    /// Tabs whose developer tools reopen when their view is mounted again.
+    inspecting: Vec<Tab>,
     last_look: LastLook,
 }
 
@@ -49,22 +53,26 @@ impl PageSlot {
         slot: gpui::Bounds<Pixels>,
         active: Option<&Tab>,
     ) -> clast_browser_view::Result<()> {
-        let Some((host, tab)) = self.host.as_ref().zip(active) else {
+        let Some((host, tab)) = self.host.clone().zip(active) else {
             return Ok(());
         };
         let Some(chrome) = chrome_view(window) else {
             return Ok(());
         };
         let frame = slot_frame(slot, chrome.bounds(), chrome.isFlipped());
-        let parent = self.parent.get_or_insert_with(|| {
-            let mtm = MainThreadMarker::new().expect("AppKit layout runs on the main thread");
-            let parent = NSView::initWithFrame(mtm.alloc(), frame);
-            parent.setHidden(true);
-            parent.setAutoresizingMask(FILL);
-            round_corners(&parent, f64::from(f32::from(theme::RADIUS_MD)));
-            chrome.addSubview(&parent);
-            parent
-        });
+        let parent = self
+            .parent
+            .get_or_insert_with(|| {
+                let mtm = MainThreadMarker::new().expect("AppKit layout runs on the main thread");
+                let parent = NSView::initWithFrame(mtm.alloc(), frame);
+                parent.setHidden(true);
+                parent.setAutoresizingMask(FILL);
+                round_corners(&parent, f64::from(f32::from(theme::RADIUS_MD)));
+                chrome.addSubview(&parent);
+                parent
+            })
+            .clone();
+        let parent = &*parent;
         if parent.frame() != frame {
             parent.setFrame(frame);
         }
@@ -84,9 +92,33 @@ impl PageSlot {
         if !still {
             self.last_look.clear();
         }
-        if shown && let Some(page) = parent.subviews().firstObject() {
+        // A docked inspector sits below the page, so the page is the last
+        // subview. WebKit sizes the inspector itself.
+        let page = shown.then(|| parent.subviews().lastObject()).flatten();
+        if let Some(page) = &page {
             page.setAutoresizingMask(FILL);
         }
+        let fresh = page.is_some() && page != self.mounted_view;
+        let inspector = if fresh && self.inspecting.contains(tab) {
+            host.inspector(tab, true)
+        } else {
+            if shown {
+                self.note_inspector(tab);
+            }
+            Ok(())
+        };
+        let inspector = match inspector {
+            // Developer Tools chosen while the tab slept, on a system
+            // without WebKit's in-window inspector: use Safari's instead.
+            Err(ViewError::InspectorUnavailable) => {
+                self.inspecting.retain(|known| known != tab);
+                if !self.inspectable.contains(tab) {
+                    self.inspectable.push(tab.clone());
+                }
+                Ok(())
+            }
+            result => result,
+        };
         // Unmounting revokes inspection, and a woken tab has a new view.
         let inspection = if shown && self.inspectable.contains(tab) {
             host.devtools(tab, true)
@@ -95,10 +127,44 @@ impl PageSlot {
         };
         parent.setHidden(!shown && !still);
         self.mounted = shown.then(|| tab.clone());
+        self.mounted_view = page;
         if inspection.is_err() {
             self.inspectable.retain(|known| known != tab);
         }
-        inspection
+        if inspector.is_err() {
+            self.inspecting.retain(|known| known != tab);
+        }
+        inspection.and(inspector)
+    }
+
+    /// Forget a tab's developer tools once the person closes them from the
+    /// inspector's own toolbar.
+    fn note_inspector(&mut self, tab: &Tab) {
+        if self
+            .host
+            .as_ref()
+            .is_some_and(|host| !host.inspector_open(tab))
+        {
+            self.inspecting.retain(|known| known != tab);
+        }
+    }
+
+    /// Open the tab's developer tools, or close them if open. A sleeping
+    /// tab opens them when its view is mounted again.
+    pub(super) fn toggle_inspector(&mut self, tab: &Tab) -> clast_browser_view::Result<()> {
+        let host = self.host.as_ref().ok_or(ViewError::Disconnected)?;
+        let open = if self.mounted.as_ref() == Some(tab) {
+            let open = !host.inspector_open(tab);
+            host.inspector(tab, open)?;
+            open
+        } else {
+            !self.inspecting.contains(tab)
+        };
+        self.inspecting.retain(|known| known != tab);
+        if open {
+            self.inspecting.push(tab.clone());
+        }
+        Ok(())
     }
 
     pub(super) fn is_inspectable(&self, tab: &Tab) -> bool {
@@ -130,11 +196,22 @@ impl PageSlot {
 
     /// Forget the setting of tabs the service no longer has.
     pub(super) fn retain_inspectable(&mut self, live: impl Fn(&Tab) -> bool) {
-        self.inspectable.retain(live);
+        self.inspectable.retain(&live);
+        self.inspecting.retain(live);
     }
 
     pub(super) fn unmount(&mut self) {
         self.last_look.clear();
+        // Sleep may already have destroyed the view, which says nothing
+        // about whether the person closed its developer tools.
+        let live = self
+            .mounted_view
+            .take()
+            // SAFETY: AppKit owns the superview on the main thread.
+            .is_some_and(|view| unsafe { view.superview() }.is_some());
+        if live && let Some(tab) = self.mounted.clone() {
+            self.note_inspector(&tab);
+        }
         if let Some((host, tab)) = self.host.as_ref().zip(self.mounted.take()) {
             // The host may already have detached the view on close or sleep.
             let _ = host.unmount(&tab);

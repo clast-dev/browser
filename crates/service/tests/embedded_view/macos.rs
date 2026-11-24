@@ -890,8 +890,22 @@ fn resize_focus_inspect_and_detach(
     assert!(!unsafe { view.isInspectable() });
     host.devtools(tab, true).unwrap();
     assert!(unsafe { view.isInspectable() });
+    // Too small to dock, so WebKit opens its inspector in a window.
+    assert!(!host.inspector_open(tab));
+    host.inspector(tab, true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !host.inspector_open(tab) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "inspector did not open"
+        );
+        autoreleasepool(|_| {
+            NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01))
+        });
+    }
     daemon.assert_no_process_tree_tcp_listeners();
     host.unmount(tab).unwrap();
+    assert!(!host.inspector_open(tab), "unmounting closes the inspector");
     host.unmount(tab).unwrap();
     assert!(!unsafe { view.isInspectable() });
     assert_eq!(parent.subviews().count(), 0);

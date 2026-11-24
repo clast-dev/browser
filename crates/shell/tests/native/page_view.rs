@@ -21,7 +21,7 @@ use objc2_app_kit::{
     NSEventType, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString,
     NSPasteboardWriting, NSScreen, NSView, NSWindow,
 };
-use objc2_foundation::{NSArray, NSError, NSPoint, NSSize, NSString};
+use objc2_foundation::{NSArray, NSError, NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::WKWebView;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -54,8 +54,21 @@ fn chrome(window: &Window) -> &NSView {
     unsafe { handle.ns_view.cast::<NSView>().as_ref() }
 }
 
+/// WebKit's docked Web Inspector is a WKWebView subclass beside the page.
+/// Key-value observing renames it `NSKVONotifying_WKInspectorWKWebView`.
+fn is_inspector(view: &NSView) -> bool {
+    view.class()
+        .name()
+        .to_bytes()
+        .windows(b"WKInspector".len())
+        .any(|part| part == b"WKInspector")
+}
+
 fn mounted_web_view(parent: &NSView) -> Option<Retained<WKWebView>> {
     for view in parent.subviews().to_vec() {
+        if is_inspector(&view) {
+            continue;
+        }
         match view.downcast::<WKWebView>() {
             Ok(view) => return Some(view),
             Err(view) => {
@@ -66,6 +79,34 @@ fn mounted_web_view(parent: &NSView) -> Option<Retained<WKWebView>> {
         }
     }
     None
+}
+
+/// The docked inspector and the page beside it, when one is docked.
+fn docked_inspector(page: &WKWebView) -> Option<Retained<NSView>> {
+    // SAFETY: the retained page belongs to this AppKit thread.
+    let parent = unsafe { page.superview() }?;
+    parent
+        .subviews()
+        .to_vec()
+        .into_iter()
+        .find(|view| is_inspector(view))
+}
+
+async fn wait_for_docked_inspector(cx: &mut AsyncApp, page: &WKWebView) {
+    let inspector = wait_for(cx, "the inspector to dock beside the page", |_| {
+        docked_inspector(page)
+    })
+    .await;
+    // The page and the inspector split the slot without overlapping.
+    wait_for(cx, "the page to make room for the inspector", |_| {
+        let (page, inspector) = (page.frame(), inspector.frame());
+        let apart = |a: NSRect, b: NSRect| {
+            a.origin.x >= b.origin.x + b.size.width || a.origin.y >= b.origin.y + b.size.height
+        };
+        (inspector.size.height > 0. && (apart(page, inspector) || apart(inspector, page)))
+            .then_some(())
+    })
+    .await;
 }
 
 fn mounted(cx: &mut AsyncApp, window: ShellWindow) -> Option<Retained<WKWebView>> {
@@ -1353,25 +1394,70 @@ async fn check_shell_page(
     let chrome = window
         .update(cx, |_, window, _| Retained::from(chrome(window)))
         .unwrap();
-    assert!(!inspectable(&page));
-    assert_eq!(
-        view_menu_item("Allow Inspection").state(),
-        NSControlStateValueOff
-    );
-    key(
-        &native_window,
-        "i",
-        34,
-        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
-    );
-    assert!(inspectable(&page), "⌥⌘I makes the active tab inspectable");
-    assert_eq!(
-        view_menu_item("Allow Inspection").state(),
-        NSControlStateValueOn
+    let inspect = |window: &NSWindow| {
+        key(
+            window,
+            "i",
+            34,
+            NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+        )
+    };
+    assert!(docked_inspector(&page).is_none());
+    // WebKit persists a detach, including its own fallback while opening;
+    // Developer Tools must dock anyway.
+    // SAFETY: NSUserDefaults is thread-safe; both arguments are valid.
+    unsafe {
+        let defaults: Retained<AnyObject> =
+            objc2::msg_send![objc2::class!(NSUserDefaults), standardUserDefaults];
+        let key =
+            NSString::from_str("__WebInspectorPageGroupLevel1__.WebKit2InspectorStartsAttached");
+        let _: () = objc2::msg_send![&*defaults, setBool: false, forKey: &*key];
+    }
+    inspect(&native_window);
+    wait_for_docked_inspector(cx, &page).await;
+    assert!(
+        !inspectable(&page),
+        "the docked inspector needs no Safari access"
     );
     key(&native_window, "t", 17, NSEventModifierFlags::Command);
     let second = wait_for(cx, "second tab to replace the mounted view", |cx| {
         mounted(cx, window).filter(|mounted| mounted != &page)
+    })
+    .await;
+    assert!(
+        docked_inspector(&second).is_none(),
+        "the inspector closes with its tab's view and is per tab"
+    );
+    click(&chrome, 70., tab_row(0));
+    wait_for(cx, "first tab to remount the original view", |cx| {
+        (mounted(cx, window).as_ref() == Some(&page)).then_some(())
+    })
+    .await;
+    wait_for_docked_inspector(cx, &page).await;
+    choose_view_menu_item(cx, "Developer Tools").await;
+    assert!(
+        docked_inspector(&page).is_none(),
+        "Developer Tools closes it"
+    );
+    println!("ok developer_tools_dock_per_tab_and_close");
+
+    assert!(!inspectable(&page));
+    assert_eq!(
+        view_menu_item("Allow Safari Inspection").state(),
+        NSControlStateValueOff
+    );
+    choose_view_menu_item(cx, "Allow Safari Inspection").await;
+    assert!(
+        inspectable(&page),
+        "the menu makes the active tab inspectable"
+    );
+    assert_eq!(
+        view_menu_item("Allow Safari Inspection").state(),
+        NSControlStateValueOn
+    );
+    click(&chrome, 70., tab_row(1));
+    wait_for(cx, "second tab to replace the mounted view", |cx| {
+        (mounted(cx, window).as_ref() == Some(&second)).then_some(())
     })
     .await;
     // SAFETY: Both retained views belong to this AppKit thread.
@@ -1379,7 +1465,7 @@ async fn check_shell_page(
     assert!(!inspectable(&page), "an unmounted view is not inspectable");
     assert!(!inspectable(&second), "the setting is per tab");
     assert_eq!(
-        view_menu_item("Allow Inspection").state(),
+        view_menu_item("Allow Safari Inspection").state(),
         NSControlStateValueOff
     );
     click(&chrome, 70., tab_row(0));
@@ -1389,13 +1475,13 @@ async fn check_shell_page(
     .await;
     assert!(inspectable(&page), "the tab's setting survives a switch");
     assert_eq!(
-        view_menu_item("Allow Inspection").state(),
+        view_menu_item("Allow Safari Inspection").state(),
         NSControlStateValueOn
     );
-    choose_view_menu_item(cx, "Allow Inspection").await;
-    assert!(!inspectable(&page), "Allow Inspection turns it off");
+    choose_view_menu_item(cx, "Allow Safari Inspection").await;
+    assert!(!inspectable(&page), "Allow Safari Inspection turns it off");
     assert_eq!(
-        view_menu_item("Allow Inspection").state(),
+        view_menu_item("Allow Safari Inspection").state(),
         NSControlStateValueOff
     );
     println!("ok inspection_is_per_tab_and_can_be_turned_off");
@@ -1432,7 +1518,7 @@ async fn check_shell_page(
         page_has_focus(&second),
         "closing the focused tab transfers page focus"
     );
-    let (tabs, mut agent) = runtime
+    let (tabs, agent) = runtime
         .spawn(async move { (agent.list_tabs().await.unwrap(), agent) })
         .await
         .unwrap();
@@ -1441,21 +1527,20 @@ async fn check_shell_page(
     println!("ok closing_a_tab_detaches_its_view");
 
     let tab = tabs[0].tab.clone();
-    choose_view_menu_item(cx, "Inspect Page").await;
+    choose_view_menu_item(cx, "Allow Safari Inspection").await;
     assert!(inspectable(&second));
     let sleep = cx.update(|cx| runtime.spawn(shell.read(cx).sleep_tab(&tab).unwrap()));
     sleep.await.unwrap().unwrap();
     assert!(unsafe { second.superview() }.is_none());
-    // The sleeping tab has no view to apply this to, which must not drop it.
-    choose_view_menu_item(cx, "Inspect Page").await;
     assert_eq!(
-        view_menu_item("Allow Inspection").state(),
+        view_menu_item("Allow Safari Inspection").state(),
         NSControlStateValueOn
     );
-    runtime
-        .spawn(async move { agent.snapshot(&tab).await.unwrap() })
-        .await
-        .unwrap();
+    let wake = |mut agent: Client, tab: Tab| async move {
+        agent.snapshot(&tab).await.unwrap();
+        agent
+    };
+    let agent = runtime.spawn(wake(agent, tab.clone())).await.unwrap();
     let rebuilt = wait_for(cx, "woken tab to mount a rebuilt view", |cx| {
         mounted(cx, window).filter(|view| view != &second)
     })
@@ -1467,6 +1552,45 @@ async fn check_shell_page(
     assert!(inspectable(&rebuilt), "a woken tab keeps its inspection");
     println!("ok ready_event_remounts_a_woken_tab");
 
+    inspect(&native_window);
+    wait_for_docked_inspector(cx, &rebuilt).await;
+    let sleep = cx.update(|cx| runtime.spawn(shell.read(cx).sleep_tab(&tab).unwrap()));
+    sleep.await.unwrap().unwrap();
+    let agent = runtime.spawn(wake(agent, tab.clone())).await.unwrap();
+    let rebuilt = wait_for(cx, "woken tab to mount another rebuilt view", |cx| {
+        mounted(cx, window).filter(|view| view != &rebuilt)
+    })
+    .await;
+    wait_for_docked_inspector(cx, &rebuilt).await;
+    println!("ok developer_tools_reopen_on_a_woken_tab");
+
+    // Close it the way the inspector's own close button does.
+    // SAFETY: `_inspector` and `close` exist where the inspector docked.
+    unsafe {
+        let inspector: Retained<AnyObject> = objc2::msg_send![&*rebuilt, _inspector];
+        let _: () = objc2::msg_send![&*inspector, close];
+    }
+    assert!(docked_inspector(&rebuilt).is_none());
+    window.update(cx, |_, window, _| window.refresh()).unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(200))
+        .await;
+    let sleep = cx.update(|cx| runtime.spawn(shell.read(cx).sleep_tab(&tab).unwrap()));
+    sleep.await.unwrap().unwrap();
+    let agent = runtime.spawn(wake(agent, tab.clone())).await.unwrap();
+    let rebuilt = wait_for(cx, "woken tab to mount a third rebuilt view", |cx| {
+        mounted(cx, window).filter(|view| view != &rebuilt)
+    })
+    .await;
+    // Opening takes about a second; give a wrongly reopened one time to dock.
+    cx.background_executor().timer(Duration::from_secs(3)).await;
+    assert!(
+        docked_inspector(&rebuilt).is_none(),
+        "developer tools the person closed stay closed after sleep"
+    );
+    drop(agent);
+    println!("ok closed_developer_tools_stay_closed_after_sleep");
+
     key(&native_window, "l", 37, NSEventModifierFlags::Command);
     assert!(
         window
@@ -1475,15 +1599,24 @@ async fn check_shell_page(
                 .address_has_focus(window, cx))
             .unwrap()
     );
+    let slot = unsafe { rebuilt.superview() }.unwrap();
     key(&native_window, "w", 13, NSEventModifierFlags::Command);
     wait_for(cx, "last tab to detach", |cx| {
         mounted(cx, window).is_none().then_some(())
     })
     .await;
     assert!(unsafe { rebuilt.superview() }.is_none());
+    assert!(
+        !slot
+            .subviews()
+            .to_vec()
+            .iter()
+            .any(|view| is_inspector(view)),
+        "closing a tab closes its docked inspector"
+    );
     println!("ok closing_the_last_tab_detaches_its_view");
     wait_for(cx, "inspection commands to disable without tabs", |_| {
-        ["Inspect Page", "Allow Inspection"]
+        ["Developer Tools", "Allow Safari Inspection"]
             .into_iter()
             .all(|title| !view_menu_item(title).isEnabled())
             .then_some(())

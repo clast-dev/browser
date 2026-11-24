@@ -447,9 +447,18 @@ impl Shell {
         }
     }
 
-    /// Let Safari's Web Inspector attach to the active tab.
+    /// Open or close WebKit's Web Inspector docked in the window. Where this
+    /// macOS has none, let Safari's Web Inspector attach instead.
     fn inspect_page(&mut self, cx: &mut Context<Self>) {
-        self.set_inspection(true, cx);
+        let Some(tab) = self.frame.active().map(|tab| tab.tab.clone()) else {
+            return;
+        };
+        match self.page.toggle_inspector(&tab) {
+            Ok(()) => self.notice = None,
+            Err(ViewError::InspectorUnavailable) => return self.set_inspection(true, cx),
+            Err(error) => self.inspection_failed(&error),
+        }
+        cx.notify();
     }
 
     fn toggle_inspection(&mut self, cx: &mut Context<Self>) {
@@ -618,9 +627,11 @@ impl Shell {
         let active = self.frame.active().map(|tab| &tab.tab);
         if let Err(error) = self.page.layout(window, bounds, active) {
             self.inspection_failed(&error);
-            self.sync_menus(cx);
             cx.notify();
         }
+        // A woken tab may fall back to Safari inspection. This rebuilds the
+        // menus only when the checkmark changes.
+        self.sync_menus(cx);
         if self.page.is_mounted() {
             self.wake_on_selection = false;
             if self.focus_page_on_mount && (self.page.has_focus(window) || self.page.focus()) {
@@ -849,8 +860,8 @@ fn install_menus(cx: &App, inspectable: bool) {
             MenuItem::action("Focus Page", FocusPage),
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::separator(),
-            MenuItem::action("Inspect Page", InspectPage),
-            MenuItem::action("Allow Inspection", ToggleInspection).checked(inspectable),
+            MenuItem::action("Developer Tools", InspectPage),
+            MenuItem::action("Allow Safari Inspection", ToggleInspection).checked(inspectable),
         ]),
     ]);
     connect_undo_menu();
