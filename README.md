@@ -256,6 +256,9 @@ requests. Events come in order, from the subscribe on:
   connection. It can come just before or after the events of the call that
   caused it.
 - `picked` and `pick_cancelled`: the result of a pick, see below.
+- `note_anchor_lost`: an element the tab's note markers point at left the
+  document without a navigation (macOS WebKit). Call `set_note_markers`
+  again to learn whether its note is now missing.
 - `browser_exited`: the browser exited while idle, or crashed (`crashed`).
   Every tab is gone, and no tab event of that browser follows; a notice of
   a call that was already running may still come. An idle exit is

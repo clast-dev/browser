@@ -199,11 +199,12 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_missing_elemen
     })
     .await;
     agent.answer_note(&id, "Confirmation gone").await.unwrap();
+    // The new answer's image arrives after the list, off the request path.
     until(&mut session, |frame, _| {
-        frame.notes().missing(&frame.notes().items()[0])
+        frame.notes().missing(&frame.notes().items()[0]) && frame.notes().capture(&id).is_some()
     })
     .await;
-    assert!(session.frame().notes().capture(&id).is_some());
+    assert!(session.frame().notes().unavailable().is_none());
 }
 
 #[tokio::test]

@@ -291,6 +291,7 @@ pub enum SessionEvent {
     Browser(Event),
     NavigationFinished,
     NoteMarkersChanged,
+    NoteImagesChanged,
 }
 
 /// The window's request connection, subscription and in-flight navigation.
@@ -304,6 +305,7 @@ pub struct Session {
     loads: JoinSet<LoadResult>,
     load_handles: HashMap<String, AbortHandle>,
     markers: notes::MarkerSync,
+    captures: notes::CaptureFetch,
     #[cfg(target_os = "macos")]
     host: Option<std::sync::Arc<clast_browser_view::AppKitHost>>,
 }
@@ -333,6 +335,7 @@ impl Session {
             loads: JoinSet::new(),
             load_handles: HashMap::new(),
             markers: notes::MarkerSync::new(),
+            captures: notes::CaptureFetch::new(),
             #[cfg(target_os = "macos")]
             host: None,
         };
@@ -345,6 +348,8 @@ impl Session {
     }
 
     pub async fn act(&mut self, action: Action) -> std::result::Result<(), ActionError> {
+        let active_may_change =
+            matches!(action, Action::Open | Action::Select(_) | Action::Close(_));
         match action {
             Action::Open => {
                 let tab = match self.requests.open_tab(None).await {
@@ -414,7 +419,20 @@ impl Session {
             }
             Action::Notes(action) => self.act_on_notes(action).await?,
         }
+        if active_may_change {
+            self.schedule_markers();
+        } else {
+            // Stop can end a load that held a sync back.
+            self.start_markers();
+        }
         Ok(())
+    }
+
+    /// The window released or restored a tab's native view. A sleeping tab
+    /// gets no marker sync, since its snapshot would wake it.
+    pub fn set_tab_asleep(&mut self, tab: &Tab, asleep: bool) {
+        self.markers.set_asleep(tab, asleep);
+        self.start_markers();
     }
 
     /// Re-read the loaded and unloaded tab counts after a tab opens, closes,
@@ -539,14 +557,24 @@ impl Session {
                     .ok_or_else(|| Error::Protocol("The browser service disconnected.".into())),
                 completed = self.loads.join_next_with_id(), if !self.loads.is_empty() => {
                     finish_load(&mut self.frame, &mut self.load_handles, completed.expect("nonempty navigation set"));
+                    self.start_markers();
                     return Ok(SessionEvent::NavigationFinished);
                 }
-                _ = self.markers.tick.tick(), if self.markers.jobs.is_empty() => {
-                    self.schedule_markers();
+                () = tokio::time::sleep_until(self.markers.retry_at().unwrap_or_else(tokio::time::Instant::now)),
+                    if self.markers.retry_at().is_some() => {
+                    self.markers.retry_due();
+                    self.start_markers();
                 }
                 completed = self.markers.jobs.join_next(), if !self.markers.jobs.is_empty() => {
-                    if let Some(Ok(update)) = completed && self.finish_markers(update) {
+                    let changed = self.finish_markers(completed.and_then(|done| done.ok()));
+                    self.start_markers();
+                    if changed {
                         return Ok(SessionEvent::NoteMarkersChanged);
+                    }
+                }
+                completed = self.captures.jobs.join_next(), if !self.captures.jobs.is_empty() => {
+                    if self.finish_captures(completed.and_then(|done| done.ok())) {
+                        return Ok(SessionEvent::NoteImagesChanged);
                     }
                 }
             }
@@ -607,8 +635,31 @@ impl Session {
                 self.refresh_notes().await;
             }
             Event::NoteChanged { .. } => self.refresh_notes().await,
-            Event::TabClosed { tab } => self.frame.notes.closed(tab),
-            _ => {}
+            Event::TabClosed { tab } => {
+                self.frame.notes.closed(tab);
+                self.markers.set_asleep(&Tab(tab.clone()), false);
+                self.schedule_markers();
+            }
+            Event::TabOpened { .. } => self.schedule_markers(),
+            // Markers follow the active page's document, and an element
+            // they point at leaving it.
+            Event::NavigationCommitted { tab, .. }
+            | Event::UrlChanged { tab, .. }
+            | Event::NoteAnchorLost { tab }
+            | Event::LoadState {
+                tab,
+                state: LoadState::Complete,
+            } if self
+                .frame
+                .active
+                .as_ref()
+                .is_some_and(|active| active.0 == *tab) =>
+            {
+                self.schedule_markers();
+            }
+            // A sync held back by a load resumes however the load ended:
+            // a failed or stopped navigation sends no `complete`.
+            _ => self.start_markers(),
         }
         Ok(())
     }

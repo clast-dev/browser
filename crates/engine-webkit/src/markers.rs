@@ -28,6 +28,8 @@ pub(super) struct Report {
 #[derive(Default)]
 pub(super) struct Markers {
     generation: Cell<Option<u64>>,
+    /// Notes whose element was still in the document at the last report.
+    anchored: Cell<usize>,
     overlay: RefCell<Option<Retained<MarkerOverlay>>>,
 }
 
@@ -120,10 +122,15 @@ impl Markers {
         });
     }
 
-    pub(super) fn update(&self, view: &WKWebView, json: &str) {
-        if let Ok(report) = serde_json::from_str(json) {
-            let _ = self.apply(view, report);
-        }
+    /// Applies a report the page sent on its own. Returns whether an anchor
+    /// left the document since the last report: the page drops it for good,
+    /// so only a new marker set can tell whether its note is missing.
+    pub(super) fn update(&self, view: &WKWebView, json: &str) -> bool {
+        let before = self.anchored.get();
+        serde_json::from_str(json)
+            .ok()
+            .and_then(|report| self.apply(view, report).ok())
+            .is_some_and(|_| self.anchored.get() < before)
     }
 
     pub(super) fn apply(&self, view: &WKWebView, report: Report) -> Result<MarkerPlacement> {
@@ -132,6 +139,7 @@ impl Markers {
                 "the marker set was replaced".into(),
             ));
         }
+        self.anchored.set(report.badges.len() + report.hidden.len());
         let drawn = report
             .badges
             .iter()

@@ -80,7 +80,9 @@ define_class!(
             };
             // SAFETY: the message name belongs to this main-thread callback.
             if unsafe { message.name() }.to_string() == MARKERS_BINDING {
-                self.ivars().markers.update(&view, &body.to_string());
+                if self.ivars().markers.update(&view, &body.to_string()) {
+                    self.emit(TabEventKind::NoteAnchorLost);
+                }
             } else if let Ok(report) = serde_json::from_str(&body.to_string()) {
                 self.report(&view, report);
             }

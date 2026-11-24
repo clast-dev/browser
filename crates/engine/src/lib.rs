@@ -179,6 +179,9 @@ pub enum TabEventKind {
     /// The pick ended without an element: cancelled, the page navigated, or
     /// the element could not be named.
     PickCancelled,
+    /// An element the tab's note markers point at left the document. Set
+    /// the markers again to learn whether its note is now missing.
+    NoteAnchorLost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -299,6 +299,8 @@ pub enum HostEvent {
         revision: u64,
     },
     PickCancelled,
+    /// An element the note markers point at left the document.
+    NoteAnchorLost,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -379,6 +381,12 @@ pub enum Event {
     /// The pick ended without an element: cancelled ([`Op::PickCancel`] or
     /// Escape), the page navigated, or the element could not be named.
     PickCancelled {
+        tab: String,
+    },
+    /// An element the tab's note markers ([`Op::SetNoteMarkers`]) point at
+    /// left the document, without a navigation. Set the markers again to
+    /// learn whether its note is now missing.
+    NoteAnchorLost {
         tab: String,
     },
     /// The browser ended: it crashed (`crashed`) or exited while every
@@ -1644,6 +1652,10 @@ mod tests {
         let line = serde_json::to_string(&notice).unwrap();
         assert_eq!(line, r#"{"kind":"notice","notice":{"kind":"restarted"}}"#);
         assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), notice);
+        assert_eq!(
+            serde_json::to_string(&Event::NoteAnchorLost { tab: "t1".into() }).unwrap(),
+            r#"{"kind":"note_anchor_lost","tab":"t1"}"#
+        );
         let newer: Event = serde_json::from_str(r#"{"kind":"tab_moved","tab":"t1"}"#).unwrap();
         assert_eq!(newer, Event::Unknown);
         assert_eq!(

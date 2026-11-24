@@ -1073,6 +1073,7 @@ impl HostSession {
                 })
             }
             H::PickCancelled => Some(TabEventKind::PickCancelled),
+            H::NoteAnchorLost => Some(TabEventKind::NoteAnchorLost),
         };
         if early_pick_result
             && let Some((_, start)) = st
@@ -1399,6 +1400,19 @@ mod tests {
         session.reply(call.id, 1, done());
         let tab = opening.await.unwrap().unwrap();
         (ctx, session, tab)
+    }
+
+    #[tokio::test]
+    async fn a_lost_note_anchor_reaches_the_tab_event_stream() {
+        let (ctx, session, tab) = with_tab(Timing::default()).await;
+        let mut events = ctx.events().unwrap();
+        session.event(&tab.0, wire::HostEvent::NoteAnchorLost);
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.tab, tab);
+        assert!(matches!(event.kind, TabEventKind::NoteAnchorLost));
     }
 
     #[tokio::test]

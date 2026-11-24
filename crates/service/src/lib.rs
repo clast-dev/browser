@@ -1958,6 +1958,7 @@ fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> E
             revision,
         },
         K::PickCancelled => Event::PickCancelled { tab },
+        K::NoteAnchorLost => Event::NoteAnchorLost { tab },
         K::Missed => Event::Lagged { missed: None },
     }
 }

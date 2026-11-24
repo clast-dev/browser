@@ -176,7 +176,13 @@ async fn drive(
                     }
                 }
                 event = view_events.recv() => match event {
-                    Ok(ViewEvent::Ready(tab) | ViewEvent::Slept(tab)) => {
+                    Ok(view @ (ViewEvent::Ready(_) | ViewEvent::Slept(_))) => {
+                        let (tab, asleep) = match view {
+                            ViewEvent::Ready(tab) => (tab, false),
+                            ViewEvent::Slept(tab) => (tab, true),
+                            ViewEvent::Attached => unreachable!("matched above"),
+                        };
+                        session.set_tab_asleep(&tab, asleep);
                         // A woken tab restarts its idle clock; a sleeping one is
                         // skipped by the sweep, so touching it is harmless.
                         idle.touched(&tab, Instant::now());

@@ -413,6 +413,7 @@ impl HostedViews {
                 revision: revision + base,
             },
             TabEventKind::PickCancelled => HostEvent::PickCancelled,
+            TabEventKind::NoteAnchorLost => HostEvent::NoteAnchorLost,
             _ => return Ok(()),
         };
         sender.event(&tab, event).await
