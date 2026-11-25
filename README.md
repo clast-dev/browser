@@ -458,6 +458,23 @@ still holds), when more than 256 notifications wait unread, or when a closed
 tab or the connection ended its claims. The agent then reads `notes`, and
 claims again after a loss.
 
+The server also declares the Claude Code channel capability
+(`experimental["claude/channel"]`). A note the person sends or reopens, and
+every `notes_missed`, is followed by a `notifications/claude/channel` event,
+so Claude Code starts a turn without chat input. The agent's own
+acknowledgements and answers send none. The event names only ids and
+statuses; the note's text still comes from `notes`. Other clients ignore it.
+Custom channels are a development feature in Claude Code, enabled per
+session:
+
+```sh
+claude --dangerously-load-development-channels server:<name>
+```
+
+`<name>` is the server's key in the MCP configuration. The flag needs a
+claude.ai login or a Console key and is ignored with `-p`. Team and
+Enterprise organizations must also set `channelsEnabled`.
+
 Notes belong to their workspace: another workspace's note id answers
 `unknown_note`. They expire with the workspace's browser context, like
 workflow evidence, because their tabs do. A workspace keeps at most 256

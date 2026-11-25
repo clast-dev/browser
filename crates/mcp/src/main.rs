@@ -155,10 +155,18 @@ async fn main() -> std::process::ExitCode {
                 idle = Some(session);
                 Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
             }
-            Some(note) = notifications.recv() => {
+            Some(messages) = notifications.recv() => {
                 // Its slot is free: a `notes_missed` owed can take it.
                 claimed.outbox.flush();
-                Some(note)
+                let mut out = String::new();
+                for message in messages {
+                    out.push_str(&message.to_string());
+                    out.push('\n');
+                }
+                if stdout.write_all(out.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
+                    break;
+                }
+                continue;
             }
         };
         let Some(reply) = reply else { continue };
@@ -473,10 +481,64 @@ fn notification(method: &str, params: Value) -> Value {
     json!({ "jsonrpc": "2.0", "method": method, "params": params })
 }
 
+/// Claude Code channel event (`claude/channel` capability): Claude Code
+/// shows `content` to the model as a new turn, with `meta` as attributes.
+/// Other clients ignore it. The content names only ids and statuses; the
+/// person's text reaches the agent through `notes`, never through here.
+const CHANNEL: &str = "notifications/claude/channel";
+
+/// What a note change on a claimed tab sends: the notification, then, for a
+/// note the person sent or reopened, a channel event that starts the agent's
+/// turn. The agent's own steps (acknowledged, answered) wake nobody.
+fn note_changed(note: &str, tab: &str, status: &Value) -> Vec<Value> {
+    let mut messages = vec![notification(
+        NOTE_CHANGED,
+        json!({ "note": note, "tab": tab, "status": status }),
+    )];
+    if status == "open" {
+        messages.push(notification(
+            CHANNEL,
+            json!({
+                "content": format!("The person sent note {note} on tab {tab}. Read it with notes, take it on with note_ack, then fix it and note_answer."),
+                "meta": { "note": note, "tab": tab, "status": "open" },
+            }),
+        ));
+    }
+    messages
+}
+
+/// What a missed change sends: the notification and a channel event.
+fn notes_missed(tabs: &std::collections::BTreeSet<String>, claims_lost: bool) -> Vec<Value> {
+    let list = tabs
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let then = if claims_lost {
+        " Claims on them ended: claim them again to keep receiving notes."
+    } else {
+        ""
+    };
+    vec![
+        notification(
+            NOTES_MISSED,
+            json!({ "tabs": tabs, "claims_lost": claims_lost }),
+        ),
+        notification(
+            CHANNEL,
+            json!({
+                "content": format!("Note changes on tab {list} may have been missed. Read notes again.{then}"),
+                "meta": { "tabs": list, "claims_lost": claims_lost.to_string() },
+            }),
+        ),
+    ]
+}
+
 /// Notifications for the main loop to write, bounded: a change that does
 /// not fit is owed as a `notes_missed` until one fits.
 struct Outbox {
-    notify: tokio::sync::mpsc::Sender<Value>,
+    /// Each item is one change's messages, written together.
+    notify: tokio::sync::mpsc::Sender<Vec<Value>>,
     missed: std::sync::Mutex<Option<Missed>>,
 }
 
@@ -498,8 +560,10 @@ impl Outbox {
         let Some(missed) = owed.take() else {
             return true;
         };
-        let params = json!({ "tabs": missed.tabs, "claims_lost": missed.claims_lost });
-        match self.notify.try_send(notification(NOTES_MISSED, params)) {
+        match self
+            .notify
+            .try_send(notes_missed(&missed.tabs, missed.claims_lost))
+        {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
                 *owed = Some(missed);
@@ -526,14 +590,14 @@ impl Outbox {
 
     /// Queues a change on `tab` after any `notes_missed` owed; while that
     /// cannot go out, the change joins it. False once the main loop is gone.
-    fn push(&self, tab: &str, message: Value) -> bool {
+    fn push(&self, tab: &str, messages: Vec<Value>) -> bool {
         use tokio::sync::mpsc::error::TrySendError;
         let mut owed = self.missed();
         if !self.flush_into(&mut owed) {
             return false;
         }
         if owed.is_none() {
-            match self.notify.try_send(message) {
+            match self.notify.try_send(messages) {
                 Ok(()) => return true,
                 Err(TrySendError::Closed(_)) => return false,
                 Err(TrySendError::Full(_)) => {}
@@ -661,8 +725,8 @@ async fn run_claims(
                 // A change read before a release's reply, but handed out
                 // after it, is for a tab no longer held.
                 Ok(Some(Event::NoteChanged { note, status, tab: Some(tab) })) => {
-                    let params = json!({ "note": note, "tab": tab, "status": status });
-                    !held.contains(&tab) || outbox.push(&tab, notification(NOTE_CHANGED, params))
+                    !held.contains(&tab)
+                        || outbox.push(&tab, note_changed(&note, &tab, &json!(status)))
                 }
                 Ok(Some(Event::TabClosed { tab })) => {
                     !held.remove(&tab) || outbox.miss(vec![tab], true)
@@ -1378,9 +1442,9 @@ fn a_full_notification_queue_reports_what_it_dropped() {
         notify,
         missed: std::sync::Mutex::default(),
     };
-    let change = |n: u32| notification(NOTE_CHANGED, json!({ "note": format!("n{n}") }));
-    let missed = |tabs: Value, lost: bool| {
-        notification(NOTES_MISSED, json!({ "tabs": tabs, "claims_lost": lost }))
+    let change = |n: u32| note_changed(&format!("n{n}"), "t1", &json!("acknowledged"));
+    let missed = |tabs: &[&str], lost: bool| {
+        notes_missed(&tabs.iter().map(|t| t.to_string()).collect(), lost)
     };
     let push = |n| outbox.push("t1", change(n));
 
@@ -1390,7 +1454,7 @@ fn a_full_notification_queue_reports_what_it_dropped() {
     assert!(push(2), "dropped, not closed");
     assert_eq!(queue.try_recv().unwrap(), change(1));
     outbox.flush();
-    assert_eq!(queue.try_recv().unwrap(), missed(json!(["t1"]), false));
+    assert_eq!(queue.try_recv().unwrap(), missed(&["t1"], false));
 
     // A loss that finds the queue full is kept, merged, and still a loss.
     assert!(push(3));
@@ -1398,7 +1462,7 @@ fn a_full_notification_queue_reports_what_it_dropped() {
     assert!(push(4));
     assert_eq!(queue.try_recv().unwrap(), change(3));
     outbox.flush();
-    assert_eq!(queue.try_recv().unwrap(), missed(json!(["t1", "t2"]), true));
+    assert_eq!(queue.try_recv().unwrap(), missed(&["t1", "t2"], true));
 
     drop(queue);
     assert!(!push(5), "the main loop is gone");
@@ -1422,10 +1486,10 @@ fn initialize(params: &Value) -> Value {
         .unwrap_or(PROTOCOL_VERSIONS[0]);
     json!({
         "protocolVersion": version,
-        "capabilities": { "tools": {} },
+        "capabilities": { "tools": {}, "experimental": { "claude/channel": {} } },
         "serverInfo": { "name": "clast-browser", "version": env!("CARGO_PKG_VERSION") },
         "instructions": format!(
-            "A shared browser. Open a tab, take a snapshot, then act on elements by the ref the snapshot printed for that tab. {UNTRUSTED_NOTE}"
+            "A shared browser. Open a tab, take a snapshot, then act on elements by the ref the snapshot printed for that tab. On a tab you claim, a note the person sends arrives as <channel source=\"...\" note=\"n1\" tab=\"t1\" status=\"open\">: read it with notes, then note_ack; no reply goes through the channel. {UNTRUSTED_NOTE}"
         ),
     })
 }
@@ -1587,7 +1651,7 @@ fn tools() -> Value {
         },
         {
             "name": "claim",
-            "description": "Take a tab's notes: the person sees you hold them, and each note sent or changed on the tab reaches you as a notifications/clast/note_changed notification (note id, tab, status), so you need not poll notes. One agent holds a tab at a time; a held tab answers claimed with the holder's name. Ends with release or when this server stops.",
+            "description": "Take a tab's notes: the person sees you hold them, and each note sent or changed on the tab reaches you as a notifications/clast/note_changed notification (note id, tab, status), so you need not poll notes. In Claude Code with channels on, a note the person sends also starts your turn. One agent holds a tab at a time; a held tab answers claimed with the holder's name. Ends with release or when this server stops.",
             "inputSchema": schema(json!({ "tab": { "type": "string" } }), &["tab"]),
         },
         {

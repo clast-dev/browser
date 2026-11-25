@@ -1533,6 +1533,43 @@ async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
             "params": { "note": mine.note, "tab": claimed.0, "status": "open" },
         })
     );
+    // Then the Claude Code channel event that starts the agent's turn.
+    let wake: Value =
+        serde_json::from_str(&agent.lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(wake["method"], "notifications/claude/channel", "{wake}");
+    assert_eq!(
+        wake["params"]["meta"],
+        json!({ "note": mine.note, "tab": claimed.0, "status": "open" })
+    );
+    assert!(
+        wake["params"]["content"]
+            .as_str()
+            .is_some_and(|c| c.contains(&mine.note) && c.contains("notes")),
+        "{wake}"
+    );
+    // The agent's own acknowledgement is forwarded but wakes nobody.
+    // Its reply and the notification may come in either order.
+    let ack = agent
+        .request(
+            "tools/call",
+            json!({ "name": "note_ack", "arguments": { "note": mine.note } }),
+        )
+        .await;
+    let (mut replied, mut forwarded) = (false, false);
+    while !(replied && forwarded) {
+        let message = agent.recv("note_ack and its notification").await;
+        if message["id"] == ack {
+            assert_ne!(message["result"]["isError"], true, "{message}");
+            replied = true;
+        } else {
+            assert_eq!(
+                message["method"], "notifications/clast/note_changed",
+                "{message}"
+            );
+            assert_eq!(message["params"]["status"], "acknowledged", "{message}");
+            forwarded = true;
+        }
+    }
     let more = tokio::time::timeout(Duration::from_millis(500), agent.lines.next_line()).await;
     assert!(
         more.is_err(),
@@ -1559,5 +1596,12 @@ async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
             "method": "notifications/clast/notes_missed",
             "params": { "tabs": [claimed.0], "claims_lost": true },
         })
+    );
+    let wake: Value =
+        serde_json::from_str(&other.lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(wake["method"], "notifications/claude/channel", "{wake}");
+    assert_eq!(
+        wake["params"]["meta"],
+        json!({ "tabs": claimed.0, "claims_lost": "true" })
     );
 }
