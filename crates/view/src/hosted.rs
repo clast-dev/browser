@@ -1043,6 +1043,7 @@ fn error_body(error: EngineError) -> ErrorBody {
         EngineError::ViewNotMounted(_) => ErrorCode::ViewNotMounted,
         EngineError::DialogOpen(_) | EngineError::DialogOpened(_) => ErrorCode::DialogOpen,
         EngineError::NoDialog(_) => ErrorCode::NoDialog,
+        EngineError::Interrupted(_) => ErrorCode::Interrupted,
         _ => ErrorCode::Engine,
     };
     ErrorBody {

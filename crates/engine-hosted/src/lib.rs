@@ -1029,6 +1029,7 @@ fn host_error(e: wire::ErrorBody, tab: &str, reference: Option<&str>) -> EngineE
         C::BrowserCrashed => EngineError::Crashed(e.message),
         C::ViewNotMounted => EngineError::ViewNotMounted(tab.to_owned()),
         C::NoDialog => EngineError::NoDialog(tab.to_owned()),
+        C::Interrupted => EngineError::Interrupted(e.message),
         _ => EngineError::Engine(e.message),
     }
 }

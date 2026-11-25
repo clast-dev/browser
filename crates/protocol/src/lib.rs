@@ -1464,8 +1464,9 @@ pub enum Gesture {
     /// [`MAX_DRAG_POINTS`] points; the service adds moves between them, at
     /// most 8 CSS pixels apart, unless the path would need more than 1024
     /// moves: then each segment gets its share of those and steps grow.
-    /// A takeover or a pick started meanwhile stops it after the event in
-    /// flight and releases the button first ([`ErrorCode::Interrupted`]).
+    /// A takeover or a pick started meanwhile, or a navigation of the page
+    /// to another document, stops it after the event in flight and releases
+    /// the button first ([`ErrorCode::Interrupted`]).
     Drag { path: Vec<[f64; 2]> },
     /// Moves there, then scrolls the wheel by the deltas, in CSS pixels.
     Wheel {
@@ -2099,7 +2100,8 @@ pub enum ErrorCode {
     /// [`Op::AnswerDialog`] on a tab with no open dialog.
     NoDialog,
     /// A drag stopped partway: a person took the tab ([`Op::Takeover`]) or
-    /// armed the element picker while it ran. The event in flight finished,
+    /// armed the element picker while it ran, or the page navigated to
+    /// another document. The event in flight finished,
     /// the button was released where the pointer was, and the rest of the
     /// path never ran. It may have had partial effects: take a new look
     /// before retrying.

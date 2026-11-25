@@ -1,0 +1,39 @@
+<!doctype html>
+<title>Leave</title>
+<script>
+	// After the jump (`?left`), the new document logs the button going up,
+	// so a test can tell the drag released it there.
+	const left = location.search === '?left';
+	const ups = [];
+	if (left) {
+		addEventListener('mouseup', (e) => {
+			ups.push(`up ${e.isTrusted ? 'trusted' : 'untrusted'}`);
+			const log = document.getElementById('log');
+			if (log) log.textContent = ups.join(' | ');
+		});
+	}
+</script>
+<style>
+	body {
+		margin: 0;
+		padding: 24px;
+	}
+	#pad {
+		width: 300px;
+		height: 200px;
+		background: #ddd;
+	}
+</style>
+<div id="pad" role="button" aria-label="Pad"></div>
+<p id="log">waiting</p>
+<script>
+	if (left) {
+		document.getElementById('log').textContent = ups.join(' | ') || 'waiting';
+	} else {
+		// A pad that leaves the page a few moves into a drag across it.
+		let moves = 0;
+		document.getElementById('pad').addEventListener('pointermove', (e) => {
+			if (e.buttons === 1 && ++moves === 3) location.href = '?left';
+		});
+	}
+</script>

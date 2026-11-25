@@ -4507,3 +4507,60 @@ async fn a_takeover_mid_drag_releases_the_button_and_interrupts_the_drag() {
         "{log}"
     );
 }
+
+/// #817: a page that navigates to another document during a drag stops it
+/// after the event in flight, the button goes up in the new document, and
+/// the drag answers `interrupted`, not `stale_ref` or `geometry_changed`.
+#[tokio::test]
+async fn a_navigation_mid_drag_releases_the_button_and_interrupts_the_drag() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent
+        .open_tab(Some(&format!("{base}/leave.html")))
+        .await
+        .unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap().content.text;
+    let pad = ref_of(&snap, r#"button "Pad""#);
+
+    // Long enough to outlast the navigation the third move starts.
+    let path = (0..256)
+        .map(|i| {
+            [
+                if i % 2 == 0 { 0.05 } else { 0.95 },
+                0.1 + 0.003 * f64::from(i),
+            ]
+        })
+        .collect();
+    let err = agent
+        .pointer(
+            &tab,
+            &pad,
+            Gesture::Drag { path },
+            Origin::Content,
+            Unit::Frac,
+        )
+        .await
+        .expect_err("the navigation stopped the drag");
+    assert_eq!(err.code(), Some(ErrorCode::Interrupted), "{err}");
+    assert!(err.to_string().contains("navigated"), "{err}");
+
+    // The new document saw the button go up, from a trusted release.
+    let mut log = String::new();
+    for _ in 0..50 {
+        log = pointer_log(&mut agent, &tab).await;
+        if log != "waiting" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(log, "up trusted");
+}

@@ -3117,6 +3117,7 @@ fn error(e: EngineError) -> ErrorBody {
         },
         EngineError::DialogOpen(_) | EngineError::DialogOpened(_) => ErrorCode::DialogOpen,
         EngineError::NoDialog(_) => ErrorCode::NoDialog,
+        EngineError::Interrupted(_) => ErrorCode::Interrupted,
         EngineError::Engine(_) => ErrorCode::Engine,
     };
     ErrorBody {

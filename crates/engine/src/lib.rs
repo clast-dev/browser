@@ -607,6 +607,11 @@ pub enum EngineError {
     /// says why and names the input path.
     #[error("pointer on {0} refused: {2}")]
     PointRefused(String, Refusal, String),
+    /// A gesture that stopped part way, such as a drag whose page navigated
+    /// to another document. It stopped after the event in flight and
+    /// released the button; the text says why and names the input path.
+    #[error("interrupted: {0}")]
+    Interrupted(String),
     /// A modal dialog blocks the tab's page, so the call, a change or a
     /// read that needs the page, did not run: it fails at once instead of
     /// waiting for the dialog to close.

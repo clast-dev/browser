@@ -577,6 +577,17 @@ impl Shared {
                 .map(drop),
             Pointer::Drag(_) => {
                 let down = json!({ "button": "left", "buttons": 1, "clickCount": 1 });
+                // The document the drag runs in: a navigation to another
+                // one (the page's own, from a handler) interrupts it.
+                let revision = tab.revision.get();
+                let navigated = || {
+                    EngineError::Interrupted(
+                        "the page navigated to another document during the drag; it stopped \
+                         after the event in flight and the button was released where the \
+                         pointer was. Take a new snapshot before retrying (input: cdp)"
+                            .into(),
+                    )
+                };
                 let mut release = Undo::new(
                     &self.cdp,
                     tab,
@@ -595,7 +606,14 @@ impl Shared {
                     // element; after the press and each move, it must still
                     // hold before the next move. A change made by the last
                     // move does not undo a drag that ran in full.
-                    if self.frame(tab, r, node).await?.changed_from(&frame) {
+                    let now = self.frame(tab, r, node).await;
+                    if tab.revision.get() != revision {
+                        // Dropping the guard releases where the last event
+                        // went, in the new document.
+                        drop(release);
+                        return Err(navigated());
+                    }
+                    if now?.changed_from(&frame) {
                         release.disarm();
                         self.call(
                             tab,
@@ -621,12 +639,18 @@ impl Shared {
                         at("mouseReleased", p, button.clone()),
                     );
                     std::mem::replace(&mut release, moved_release).disarm();
-                    self.call(
-                        tab,
-                        "Input.dispatchMouseEvent",
-                        at("mouseMoved", p, down.clone()),
-                    )
-                    .await?;
+                    let moved = self
+                        .call(
+                            tab,
+                            "Input.dispatchMouseEvent",
+                            at("mouseMoved", p, down.clone()),
+                        )
+                        .await;
+                    if moved.is_err() && tab.revision.get() != revision {
+                        drop(release);
+                        return Err(navigated());
+                    }
+                    moved?;
                     last = p;
                 }
                 release.disarm();
