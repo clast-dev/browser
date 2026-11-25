@@ -83,7 +83,10 @@ The incarnation stays stable through navigation, reload, sleep and host
 reconnect. Opening a new tab creates a new address and incarnation.
 
 The SDK exposes response metadata through `Client::last_identity` and
-`Client::last_close_reason`. MCP includes it in `structuredContent`;
+`Client::last_close_reason`. MCP ends each tool result with a
+`browser: <identity>` text line and puts both in the result's `_meta`
+(`clast.dev/identity`, `clast.dev/close_reason`), not in
+`structuredContent`, which Claude Code shows instead of the text;
 the CLI prints it on stderr, and `tabs` lists each tab's incarnation as
 its second column. The last 64 closed tabs in a workspace
 answer `tab_closed` with a `close_reason` of `client`, `page`, `person`,

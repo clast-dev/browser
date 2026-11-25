@@ -172,10 +172,21 @@ impl Mcp {
             "{name}: protocol error {reply}"
         );
         let result = &reply["result"];
-        let content = result["content"]
+        let mut content = result["content"]
             .as_array()
             .unwrap_or_else(|| panic!("{name}: no content array in {reply}"))
             .clone();
+        // The identity line closes a reply that has one; tests compare the
+        // rest.
+        if result["_meta"].get("clast.dev/identity").is_some() {
+            let last = content.pop();
+            assert!(
+                last.as_ref()
+                    .and_then(|l| l["text"].as_str())
+                    .is_some_and(|t| t.starts_with("browser: ")),
+                "{name}: no identity line in {reply}"
+            );
+        }
         (result["isError"] == true, content)
     }
 
@@ -592,7 +603,7 @@ async fn fill_corrects_a_field_and_press_submits_it() {
             json!({ "name": "snapshot", "arguments": { "tab": "t1", "depth": 4 } }),
         )
         .await;
-    let identity = &snapshot["result"]["structuredContent"]["identity"];
+    let identity = &snapshot["result"]["_meta"]["clast.dev/identity"];
     assert_eq!(identity["engine"], "chromium");
     assert_eq!(identity["mode"], "headless");
     assert!(identity["incarnation"].as_str().is_some());
@@ -605,7 +616,7 @@ async fn fill_corrects_a_field_and_press_submits_it() {
             json!({ "name": "fill", "arguments": { "tab": "t1", "ref": name, "text": "Ada" } }),
         )
         .await;
-    assert_eq!(&filled["result"]["structuredContent"]["identity"], identity);
+    assert_eq!(&filled["result"]["_meta"]["clast.dev/identity"], identity);
     let filled = filled["result"]["content"][0]["text"].as_str().unwrap();
     assert!(filled.contains("<<<untrusted-page-content"), "{filled}");
     assert!(filled.contains("\nAda\n"), "{filled}");
@@ -615,10 +626,7 @@ async fn fill_corrects_a_field_and_press_submits_it() {
             json!({ "name": "press", "arguments": { "tab": "t1", "ref": name, "key": "Enter" } }),
         )
         .await;
-    assert_eq!(
-        &pressed["result"]["structuredContent"]["identity"],
-        identity
-    );
+    assert_eq!(&pressed["result"]["_meta"]["clast.dev/identity"], identity);
     let pressed = pressed["result"]["content"][0]["text"].as_str().unwrap();
     assert!(pressed.starts_with("pressed Enter"), "{pressed}");
     let snap = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
@@ -744,11 +752,25 @@ async fn tabs_lists_and_close_removes() {
             gone.starts_with("tab_closed: ") && gone.ends_with("(client)"),
             "{gone}"
         );
-        let metadata = &result["structuredContent"];
-        assert_eq!(metadata["identity"]["engine"], "chromium");
-        assert_eq!(metadata["identity"]["mode"], "headless");
-        assert!(metadata["identity"]["incarnation"].as_str().is_some());
-        assert_eq!(metadata["close_reason"], "client");
+        let metadata = &result["_meta"];
+        assert_eq!(metadata["clast.dev/identity"]["engine"], "chromium");
+        assert_eq!(metadata["clast.dev/identity"]["mode"], "headless");
+        assert!(
+            metadata["clast.dev/identity"]["incarnation"]
+                .as_str()
+                .is_some()
+        );
+        assert_eq!(metadata["clast.dev/close_reason"], "client");
+        // The model sees the identity as text; structuredContent would
+        // replace the text in Claude Code.
+        assert!(result.get("structuredContent").is_none(), "{result}");
+        let last = result["content"].as_array().unwrap().last().unwrap();
+        assert!(
+            last["text"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("browser: chromium headless")),
+            "{last}"
+        );
     }
 }
 

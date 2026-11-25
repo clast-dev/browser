@@ -816,12 +816,17 @@ impl Session {
                 json!({ "content": content, "isError": true })
             }
         };
+        // Not structuredContent: a client that supports it, such as Claude
+        // Code, shows it to the model instead of the text content.
         if let Some(identity) = main.identity {
-            let mut data = json!({ "identity": identity });
-            if let Some(reason) = main.close_reason {
-                data["close_reason"] = json!(reason);
+            if let Some(items) = reply["content"].as_array_mut() {
+                items.push(text_item(format!("browser: {identity}")));
             }
-            reply["structuredContent"] = data;
+            let mut data = json!({ "clast.dev/identity": identity });
+            if let Some(reason) = main.close_reason {
+                data["clast.dev/close_reason"] = json!(reason);
+            }
+            reply["_meta"] = data;
         }
         reply
     }
