@@ -5,14 +5,14 @@
 //! cancel or a new document. It exercises SDK → socket → service →
 //! engine without a browser. Enable with the `fake` feature.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
 
 use crate::{
-    Area, Bounds, Capability, CloseReason, Context, EVENT_BUFFER, Engine, EngineError, LoadState,
-    PageSnapshot, Result, Screenshot, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver,
+    Area, Bounds, Capability, Chord, CloseReason, Context, EVENT_BUFFER, Engine, EngineError,
+    HeldKey, LoadState, PageSnapshot, Result, Screenshot, TabEvent, TabEventKind, TabId, TabInfo,
+    TabLifecycle, TabLifecycleEvent, TabObserver,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -23,6 +23,42 @@ pub const FAKE_SNAPSHOT: &str = "- document \"Fake page\"\n  - button \"Fake but
 
 #[derive(Default)]
 pub struct FakeEngine;
+
+/// What a [`LoggingEngine`]'s contexts did to held keys, in order: lines
+/// such as `key_down t1 ShiftLeft` and `release_keys t1 KeyA ShiftLeft`
+/// (the keys released, last pressed first).
+pub type KeyLog = Arc<Mutex<Vec<String>>>;
+
+/// A [`FakeEngine`] whose contexts log their key calls to `log`, for tests
+/// that check what the engine saw and when.
+pub struct LoggingEngine(pub KeyLog);
+
+impl Engine for LoggingEngine {
+    type Context = FakeContext;
+
+    fn capabilities(&self) -> &'static [Capability] {
+        &[
+            Capability::Open,
+            Capability::Navigate,
+            Capability::History,
+            Capability::Snapshot,
+            Capability::SnapshotRoot,
+            Capability::Locate,
+            Capability::Events,
+            Capability::Pick,
+            Capability::Takeover,
+            Capability::KeyHold,
+            Capability::Press,
+        ]
+    }
+
+    async fn create_context(&self) -> Result<FakeContext> {
+        Ok(FakeContext {
+            log: Some(self.0.clone()),
+            ..FakeContext::default()
+        })
+    }
+}
 
 impl Engine for FakeEngine {
     type Context = FakeContext;
@@ -42,6 +78,7 @@ impl Engine for FakeEngine {
             Capability::Events,
             Capability::Pick,
             Capability::Takeover,
+            Capability::KeyHold,
         ]
     }
 
@@ -56,6 +93,7 @@ pub struct FakeContext {
     tabs: Mutex<(u64, Vec<(String, Page)>)>,
     events: broadcast::Sender<TabEvent>,
     lifecycle: TabLifecycle,
+    log: Option<KeyLog>,
 }
 
 impl Default for FakeContext {
@@ -64,6 +102,7 @@ impl Default for FakeContext {
             tabs: Mutex::default(),
             events: broadcast::channel(EVENT_BUFFER).0,
             lifecycle: TabLifecycle::default(),
+            log: None,
         }
     }
 }
@@ -77,6 +116,8 @@ struct Page {
     next_ref: u64,
     current_ref: Option<u64>,
     picking: bool,
+    /// Key codes held down, in press order.
+    held: Vec<String>,
 }
 
 impl Page {
@@ -155,6 +196,12 @@ impl FakeContext {
         }
     }
 
+    fn log(&self, line: String) {
+        if let Some(log) = &self.log {
+            log.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+        }
+    }
+
     fn with_tab<T>(
         &self,
         tab: &TabId,
@@ -193,6 +240,7 @@ impl Context for FakeContext {
                     next_ref: 0,
                     current_ref: None,
                     picking: false,
+                    held: Vec::new(),
                 },
             ));
             self.lifecycle.emit(&id, TabLifecycleEvent::Opened);
@@ -210,6 +258,18 @@ impl Context for FakeContext {
     }
 
     async fn list_tabs(&self) -> Result<Vec<(TabId, TabInfo)>> {
+        // A tab whose URL contains `slowlist` stalls the listing until it
+        // navigates away, so tests can hold a takeover midway.
+        while self
+            .tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .iter()
+            .any(|(_, p)| p.history[p.index].0.contains("slowlist"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
         Ok(tabs
             .1
@@ -301,6 +361,11 @@ impl Context for FakeContext {
     }
 
     async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<String>> {
+        // A tab whose URL contains `slowlocate` resolves selectors only once
+        // it navigates away, so tests can hold a workflow step midway.
+        while self.with_page(tab, |p| p.history[p.index].0.contains("slowlocate"))? {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         self.with_page(tab, |page| match selector {
             "button" => Ok(Some(page.button_ref())),
             s if s.contains("((") => Err(EngineError::InvalidSelector(s.into())),
@@ -319,6 +384,16 @@ impl Context for FakeContext {
     }
 
     async fn pick_start(&self, tab: &TabId) -> Result<()> {
+        // A tab whose URL contains `slowpick` fails its start, once it
+        // navigates away.
+        let mut slow = false;
+        while self.with_page(tab, |p| p.history[p.index].0.contains("slowpick"))? {
+            slow = true;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if slow {
+            return Err(EngineError::Engine("the pick could not start".into()));
+        }
         let started = self.with_page(tab, |page| {
             if page.picking {
                 return None;
@@ -352,6 +427,44 @@ impl Context for FakeContext {
         if self.with_page(tab, |page| std::mem::take(&mut page.picking))? {
             self.emit(tab, TabEventKind::PickCancelled);
         }
+        Ok(())
+    }
+
+    async fn picking(&self, tab: &TabId) -> Result<bool> {
+        self.with_page(tab, |page| page.picking)
+    }
+
+    /// A tab whose URL contains `stall` takes its time to press a key, until
+    /// it navigates away, so tests can hold a press in flight.
+    /// Only a logging context presses: the line is `press t1 <chord>`.
+    async fn press(&self, tab: &TabId, _: Option<&str>, key: &Chord) -> Result<()> {
+        if self.log.is_none() {
+            return Err(EngineError::Unsupported(Capability::Press));
+        }
+        self.with_page(tab, |_| ())?;
+        self.log(format!("press {} {key}", tab.0));
+        Ok(())
+    }
+
+    async fn key_down(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
+        while self.with_page(tab, |page| page.history[page.index].0.contains("stall"))? {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        self.with_page(tab, |page| page.held.push(key.key.code.clone()))?;
+        self.log(format!("key_down {} {}", tab.0, key.key.code));
+        Ok(())
+    }
+
+    async fn key_up(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
+        self.with_page(tab, |page| page.held.retain(|c| *c != key.key.code))?;
+        self.log(format!("key_up {} {}", tab.0, key.key.code));
+        Ok(())
+    }
+
+    async fn release_keys(&self, tab: &TabId) -> Result<()> {
+        let mut held = self.with_page(tab, |page| std::mem::take(&mut page.held))?;
+        held.reverse();
+        self.log(format!("release_keys {} {}", tab.0, held.join(" ")));
         Ok(())
     }
 

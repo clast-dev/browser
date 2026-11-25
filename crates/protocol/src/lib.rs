@@ -681,6 +681,24 @@ pub enum Op {
         r#ref: String,
         text: String,
     },
+    /// Presses one key and leaves it down (#813). `key` is a single key as
+    /// [`Op::Press`] names them, or a modifier: `Alt`, `Control`, `Meta`,
+    /// `Shift`. The connection then owns the tab's input until its last
+    /// held key goes up ([`Op::KeyUp`]): other connections' input answers
+    /// [`ErrorCode::InputBusy`]. A key held with no input for 30 seconds,
+    /// or by a connection that closes, is released. A key already held, or
+    /// one that with the held modifiers makes a chord `press` refuses, is a
+    /// [`ErrorCode::BadRequest`].
+    KeyDown {
+        tab: String,
+        key: String,
+    },
+    /// Releases a key this connection holds with [`Op::KeyDown`]. A key it
+    /// does not hold is a [`ErrorCode::BadRequest`].
+    KeyUp {
+        tab: String,
+        key: String,
+    },
     /// PNG of part of the tab; the viewport when `area` is absent.
     Screenshot {
         tab: String,
@@ -1648,6 +1666,13 @@ pub enum ErrorCode {
     /// Another connection, a person's, controls the tab ([`Op::Takeover`]).
     /// Retry after [`Event::HandedBack`]; take a new snapshot first.
     UnderHumanControl,
+    /// Another connection holds a key down in the tab ([`Op::KeyDown`]) and
+    /// owns its input until it releases. Nothing ran; reads still work.
+    /// Retry later.
+    InputBusy,
+    /// The element picker is armed in the tab, so agent input is refused
+    /// until it ends. Nothing ran; reads still work.
+    PickerActive,
     /// The note is not this workspace's, or it expired with the
     /// workspace's browser context.
     UnknownNote,
@@ -2000,6 +2025,25 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{wire}\""));
         }
+    }
+
+    #[test]
+    fn key_holds_and_input_refusals_have_stable_names() {
+        for (code, name) in [
+            (ErrorCode::InputBusy, "input_busy"),
+            (ErrorCode::PickerActive, "picker_active"),
+        ] {
+            let json = format!(r#""{name}""#);
+            assert_eq!(serde_json::to_string(&code).unwrap(), json);
+            assert_eq!(serde_json::from_str::<ErrorCode>(&json).unwrap(), code);
+        }
+        let down = Op::KeyDown {
+            tab: "t1".into(),
+            key: "Shift".into(),
+        };
+        let json = serde_json::to_string(&down).unwrap();
+        assert!(json.contains(r#""op":"key_down""#), "{json}");
+        assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), down);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use clast_browser_engine::{
-    Area, Chord, ConsoleMessage, Context, MarkerPlacement, MarkerTarget, NetworkRequest,
+    Area, Chord, ConsoleMessage, Context, HeldKey, MarkerPlacement, MarkerTarget, NetworkRequest,
     PageSnapshot, Recorded, Recording, ResponseBody, Result, Screenshot, TabEvent, TabId, TabInfo,
     TabObserver, TraceSummary, Usage,
 };
@@ -61,12 +61,16 @@ impl<C: Context> Context for Ctx<C> {
         type_text(tab: &TabId, r: &str, text: &str) -> ();
         press(tab: &TabId, r: Option<&str>, key: &Chord) -> ();
         fill(tab: &TabId, r: &str, text: &str) -> String;
+        key_down(tab: &TabId, key: &HeldKey) -> ();
+        key_up(tab: &TabId, key: &HeldKey) -> ();
+        release_keys(tab: &TabId) -> ();
         screenshot(tab: &TabId, area: &Area) -> Screenshot;
         console(tab: &TabId) -> Recorded<ConsoleMessage>;
         network(tab: &TabId) -> Recorded<NetworkRequest>;
         unload_idle(idle: Duration) -> Vec<TabId>;
         pick_start(tab: &TabId) -> ();
         pick_cancel(tab: &TabId) -> ();
+        picking(tab: &TabId) -> bool;
         has_picked_ref(tab: &TabId, reference: &str, revision: u64) -> bool;
         picked_anchor(tab: &TabId, reference: &str, revision: u64) -> Option<String>;
         find_anchor(tab: &TabId, anchor: &str) -> Option<String>;

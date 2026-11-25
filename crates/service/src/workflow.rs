@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use clast_browser_engine::{Capability, Context, EngineError, TabId};
+use clast_browser_engine::{Capability, Chord, Context, EngineError, TabId};
 use clast_browser_protocol::{Condition, ErrorBody, ErrorCode, FailedStep, Reply, Step, Target};
 
 /// Most steps in one workflow.
@@ -50,17 +50,21 @@ pub(crate) fn check(steps: &[Step]) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-/// Fails while a person controls the tab.
-pub(crate) type Held<'a> = dyn Fn() -> Result<(), ErrorBody> + Sync + 'a;
+/// Fails while a person controls the tab, or, for an input step (its first
+/// argument), while another connection holds its input or a picker runs,
+/// or, for a press step (its second), when the chord is refused with the
+/// keys this connection holds.
+pub(crate) type Held<'a> = dyn Fn(bool, Option<&Chord>) -> Result<(), ErrorBody> + Sync + 'a;
 
 /// Runs `steps` in order on `tab`: how many passed, and the first failure.
-/// `held` is checked before each step and while a step waits, so a
+/// `gate` is the tab's hold gate. `held` is checked before each step and while a step waits, so a
 /// takeover stops the workflow there.
 pub(crate) async fn run<C: Context>(
     ctx: &C,
     capabilities: &[Capability],
     tab: &TabId,
     held: &Held<'_>,
+    gate: &tokio::sync::Mutex<()>,
     steps: Vec<Step>,
 ) -> (u32, Option<FailedStep>) {
     let runner = Runner {
@@ -72,7 +76,19 @@ pub(crate) async fn run<C: Context>(
     let total = steps.len() as u32;
     for (i, step) in (1..).zip(steps) {
         if let Err(error) = async {
-            held()?;
+            // A key that does not parse fails in its step, as it always did.
+            let chord = match &step {
+                Step::Press { key, .. } => crate::chord(key).ok(),
+                _ => None,
+            };
+            let input = matches!(
+                step,
+                Step::Click { .. } | Step::Type { .. } | Step::Press { .. } | Step::Fill { .. }
+            );
+            // An input step checks and dispatches, its target's resolution
+            // included, under the tab's gate: no hold is claimed between.
+            let _gate = if input { Some(gate.lock().await) } else { None };
+            held(input, chord.as_ref())?;
             runner.step(step).await
         }
         .await
@@ -95,7 +111,7 @@ impl<C: Context> Runner<'_, C> {
     async fn taken(&self) -> ErrorBody {
         loop {
             tokio::time::sleep(POLL).await;
-            if let Err(e) = (self.held)() {
+            if let Err(e) = (self.held)(false, None) {
                 return e;
             }
         }
@@ -188,7 +204,7 @@ impl<C: Context> Runner<'_, C> {
                         });
                     }
                     tokio::time::sleep(left.min(POLL)).await;
-                    (self.held)()?;
+                    (self.held)(false, None)?;
                 }
             }
             Step::Assert { that } => {

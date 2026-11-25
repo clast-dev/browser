@@ -15,7 +15,7 @@ use std::time::Duration;
 pub mod fake;
 mod keys;
 
-pub use keys::{ALT, CONTROL, Chord, Key, META, SHIFT};
+pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 
 /// Opaque tab id, unique within its context.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -109,6 +109,9 @@ pub enum Capability {
     Press,
     /// Replace a text field's value and read it back ([`Context::fill`]).
     Fill,
+    /// Leave a key pressed across calls and release it later
+    /// ([`Context::key_down`]).
+    KeyHold,
     /// Find an element by CSS selector and tell whether an element is
     /// visible.
     Locate,
@@ -618,6 +621,29 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::Press)) }
     }
 
+    /// Presses `key` and leaves it down in the tab's focused element, so
+    /// that keys pressed later see its modifier. The service never calls it
+    /// for a key already held. Held keys stay down until [`Context::key_up`]
+    /// or [`Context::release_keys`].
+    fn key_down(&self, tab: &TabId, key: &HeldKey) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, key);
+        async { Err(EngineError::Unsupported(Capability::KeyHold)) }
+    }
+
+    /// Releases a key [`Context::key_down`] left down.
+    fn key_up(&self, tab: &TabId, key: &HeldKey) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, key);
+        async { Err(EngineError::Unsupported(Capability::KeyHold)) }
+    }
+
+    /// Releases every key held in the tab, the last pressed first, and
+    /// leaves none held even when an event fails. A tab that is gone has
+    /// none held.
+    fn release_keys(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::KeyHold)) }
+    }
+
     /// Focuses the text field behind `r`, selects all of it and replaces it
     /// with `text`; returns the value the field then holds. An element
     /// that takes no text fails with [`EngineError::NotInteractable`].
@@ -704,6 +730,14 @@ pub trait Context: Send + Sync + 'static {
 
     /// Ends the tab's pick like Escape does; does nothing when none runs.
     fn pick_cancel(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Pick)) }
+    }
+
+    /// Whether a pick ([`Context::pick_start`]) runs on the tab now, for a
+    /// caller that may have missed its end event. Unsupported by default, so
+    /// a context that does not answer never reads as "no pick runs".
+    fn picking(&self, tab: &TabId) -> impl Future<Output = Result<bool>> + Send {
         let _ = tab;
         async { Err(EngineError::Unsupported(Capability::Pick)) }
     }

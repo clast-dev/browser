@@ -655,6 +655,64 @@ async fn press_edits_a_field_and_submits_with_trusted_keys() {
 }
 
 #[tokio::test]
+async fn held_keys_shape_later_keys_and_a_disconnect_leaves_none_down() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let connect = || Client::connect(&service.socket, &grant.token);
+    let mut ws = connect().await.unwrap();
+    let tab = ws
+        .open_tab(Some(&format!("{base}/editing.html")))
+        .await
+        .unwrap();
+    let name = ref_of(
+        &ws.snapshot(&tab).await.unwrap().content.text,
+        r#"textbox "Name""#,
+    );
+    let value_of = |snap: &str| {
+        snap.lines()
+            .find(|l| l.contains(&format!("[ref={name}]")))
+            .unwrap()
+            .to_owned()
+    };
+
+    ws.fill(&tab, &name, "").await.unwrap();
+    ws.key_down(&tab, "Shift").await.unwrap();
+    ws.key_down(&tab, "a").await.unwrap();
+    ws.key_up(&tab, "a").await.unwrap();
+    ws.key_up(&tab, "Shift").await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(value_of(&snap).ends_with(r#": "A""#), "{snap}");
+
+    // A held modifier shapes an ordinary press too, and the press leaves it
+    // down.
+    ws.key_down(&tab, "Shift").await.unwrap();
+    ws.press(&tab, None, "b").await.unwrap();
+    ws.key_up(&tab, "Shift").await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(value_of(&snap).ends_with(r#": "AB""#), "{snap}");
+
+    // A connection that leaves Shift down and goes away must not leave it
+    // down for the next one.
+    ws.key_down(&tab, "Shift").await.unwrap();
+    let mut other = connect().await.unwrap();
+    let busy = other.press(&tab, None, "a").await.unwrap_err();
+    assert_eq!(busy.code(), Some(ErrorCode::InputBusy), "{busy}");
+    drop(ws);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while other.press(&tab, None, "a").await.is_err() {
+        assert!(Instant::now() < deadline, "the hold never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let snap = other.snapshot(&tab).await.unwrap().content.text;
+    assert!(value_of(&snap).ends_with(r#": "ABa""#), "{snap}");
+}
+
+#[tokio::test]
 async fn a_workflow_fills_and_presses() {
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.workspace().await;

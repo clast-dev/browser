@@ -121,8 +121,11 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_missing_elemen
     })
     .await;
 
-    // The driver's connection only supplies the trusted click for the picker.
-    let mut driver = Client::connect(&endpoint.socket, token).await.unwrap();
+    // The driver's connection only supplies the trusted click for the picker:
+    // it takes the tab as the person's hand, since agent input never
+    // completes a pick. Only the host token may take over.
+    let host = endpoint.host_token.as_deref().unwrap();
+    let mut driver = Client::connect(&endpoint.socket, host).await.unwrap();
     let snap = driver.snapshot(&tab).await.unwrap();
     let reference = snap
         .content
@@ -140,8 +143,8 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_missing_elemen
         .act(Action::Notes(NotesAction::StartPick(tab.clone())))
         .await
         .unwrap();
+    driver.take_over(&tab).await.unwrap();
     driver.click(&tab, reference).await.unwrap();
-    drop(driver);
     until(&mut session, |frame, _| {
         matches!(frame.notes().picker(&tab), Some(PickerState::Picked { .. }))
     })
@@ -153,6 +156,10 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_missing_elemen
         }))
         .await
         .unwrap();
+    // Handing the tab back makes earlier refs stale: only after the note
+    // pinned the picked one.
+    driver.hand_back(&tab).await.unwrap();
+    drop(driver);
     assert_eq!(session.frame().notes().items()[0].status, NoteStatus::Draft);
     let id = session.frame().notes().items()[0].note.clone();
     drop(session);

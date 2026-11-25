@@ -3,7 +3,7 @@
 //! which synthesized events never reach, so those events name the editing
 //! command themselves.
 
-use clast_browser_engine::{ALT, CONTROL, Chord, META, SHIFT};
+use clast_browser_engine::{ALT, CONTROL, Chord, HeldKey, META, SHIFT};
 use serde_json::{Value, json};
 
 /// Modifier keys in the order they go down: `(bit, key, code, key code)`.
@@ -83,43 +83,50 @@ const MAC_COMMANDS: &[(u8, &str, &str)] = &[
     (META | SHIFT, "KeyZ", "redo"),
 ];
 
-/// The `Input.dispatchKeyEvent` parameters that press and release `chord`:
-/// modifiers down, the key down and up, modifiers up in reverse.
-pub(crate) fn events(chord: &Chord, macos: bool) -> Vec<Value> {
-    let held = chord.modifiers(macos);
-    let modifiers: Vec<_> = MODIFIERS.iter().filter(|m| held & m.0 != 0).collect();
+/// The `Input.dispatchKeyEvent` parameters that press and release `chord`
+/// while the modifiers `held` (by `key_down`) are already down: the chord's
+/// other modifiers down, the key down and up, those modifiers up in reverse.
+/// A held modifier applies to the key and is never released here.
+pub(crate) fn events(chord: &Chord, macos: bool, held: u8) -> Vec<Value> {
+    let wanted = chord.modifiers(macos);
+    let all = wanted | held;
+    let own: Vec<_> = MODIFIERS
+        .iter()
+        .filter(|m| wanted & m.0 != 0 && held & m.0 == 0)
+        .collect();
     let mut out = Vec::new();
-    let mut down = 0;
-    for &&(bit, key, code, key_code) in &modifiers {
+    let mut down = held;
+    for &&(bit, key, code, key_code) in &own {
         down |= bit;
         out.push(json!({
             "type": "rawKeyDown", "modifiers": down, "key": key, "code": code,
             "windowsVirtualKeyCode": key_code,
         }));
     }
-    let key = &chord.key;
+    let mut key = chord.key.clone();
+    // A letter parsed without Shift types lowercase; a held Shift fixes that.
+    if held & SHIFT != 0 && wanted & SHIFT == 0 && key.code.starts_with("Key") {
+        key.key = key.key.to_ascii_uppercase();
+        key.text = key.text.map(|t| t.to_ascii_uppercase());
+    }
     // A shortcut such as Ctrl+A types nothing; Shift alone still types.
-    let text = key.text.as_deref().filter(|_| held & !SHIFT == 0);
+    let text = key.text.as_deref().filter(|_| all & !SHIFT == 0);
     let mut press = json!({
         "type": if text.is_some() { "keyDown" } else { "rawKeyDown" },
-        "modifiers": held, "key": key.key, "code": key.code,
+        "modifiers": all, "key": key.key, "code": key.code,
         "windowsVirtualKeyCode": key.key_code,
     });
     if let Some(text) = text {
         press["text"] = json!(text);
         press["unmodifiedText"] = json!(text);
     }
-    if macos
-        && let Some(&(_, _, command)) = MAC_COMMANDS.iter().find(|c| c.0 == held && c.1 == key.code)
-    {
-        press["commands"] = json!([command]);
-    }
+    add_command(&mut press, macos, all, &key.code);
     out.push(press);
     out.push(json!({
-        "type": "keyUp", "modifiers": held, "key": key.key, "code": key.code,
+        "type": "keyUp", "modifiers": all, "key": key.key, "code": key.code,
         "windowsVirtualKeyCode": key.key_code,
     }));
-    for &&(bit, key, code, key_code) in modifiers.iter().rev() {
+    for &&(bit, key, code, key_code) in own.iter().rev() {
         down &= !bit;
         out.push(json!({
             "type": "keyUp", "modifiers": down, "key": key, "code": code,
@@ -129,12 +136,56 @@ pub(crate) fn events(chord: &Chord, macos: bool) -> Vec<Value> {
     out
 }
 
+/// Names the macOS editing command a key down with these modifiers runs.
+fn add_command(event: &mut Value, macos: bool, modifiers: u8, code: &str) {
+    if macos
+        && let Some(&(_, _, command)) = MAC_COMMANDS
+            .iter()
+            .find(|c| c.0 == modifiers && c.1 == code)
+    {
+        event["commands"] = json!([command]);
+    }
+}
+
+/// The modifiers the held keys hold down.
+pub(crate) fn modifiers(held: &[HeldKey]) -> u8 {
+    held.iter().fold(0, |m, k| m | k.modifier)
+}
+
+/// The `Input.dispatchKeyEvent` parameters for one held key going down or
+/// up; `modifiers` are those down after the change.
+pub(crate) fn hold_event(key: &HeldKey, modifiers: u8, down: bool, macos: bool) -> Value {
+    let k = &key.key;
+    // A shortcut such as Ctrl+A types nothing; Shift alone still types.
+    let text = k
+        .text
+        .as_deref()
+        .filter(|_| down && modifiers & !SHIFT == 0);
+    let mut event = json!({
+        "type": match (down, text) {
+            (false, _) => "keyUp",
+            (true, Some(_)) => "keyDown",
+            (true, None) => "rawKeyDown",
+        },
+        "modifiers": modifiers, "key": k.key, "code": k.code,
+        "windowsVirtualKeyCode": k.key_code,
+    });
+    if let Some(text) = text {
+        event["text"] = json!(text);
+        event["unmodifiedText"] = json!(text);
+    }
+    if down {
+        add_command(&mut event, macos, modifiers, &k.code);
+    }
+    event
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn events_of(chord: &str, macos: bool) -> Vec<Value> {
-        events(&chord.parse().unwrap(), macos)
+        events(&chord.parse().unwrap(), macos, 0)
     }
 
     #[test]
@@ -161,6 +212,73 @@ mod tests {
         let linux = events_of("Mod+A", false);
         assert_eq!(linux[0]["key"], "Control");
         assert!(linux[1].get("commands").is_none());
+    }
+
+    #[test]
+    fn a_held_modifier_shapes_the_key_after_it() {
+        let shift = HeldKey::parse("Shift", 0).unwrap();
+        let down = hold_event(&shift, SHIFT, true, false);
+        assert_eq!(
+            (down["type"].clone(), down["modifiers"].clone()),
+            (json!("rawKeyDown"), json!(SHIFT))
+        );
+        let a = HeldKey::parse("a", SHIFT).unwrap();
+        let typed = hold_event(&a, SHIFT, true, false);
+        assert_eq!(
+            (typed["type"].clone(), typed["text"].clone()),
+            (json!("keyDown"), json!("A"))
+        );
+        assert_eq!(hold_event(&shift, 0, false, false)["modifiers"], json!(0));
+        let ctrl = HeldKey::parse("Control", 0).unwrap();
+        let held = hold_event(&HeldKey::parse("a", 0).unwrap(), CONTROL, true, false);
+        assert!(held.get("text").is_none(), "a shortcut types nothing");
+        assert_eq!(modifiers(&[shift, ctrl, a]), SHIFT | CONTROL);
+    }
+
+    #[test]
+    fn held_modifiers_apply_to_a_press_and_outlive_it() {
+        let held = events(&"a".parse().unwrap(), false, SHIFT);
+        assert_eq!(held.len(), 2, "no modifier events of its own");
+        assert_eq!(held[0]["key"], "A");
+        assert_eq!(
+            (held[0]["text"].clone(), held[0]["modifiers"].clone()),
+            (json!("A"), json!(SHIFT))
+        );
+        assert_eq!(held[1]["modifiers"], json!(SHIFT));
+        // The chord's own Shift is already down: it is neither pressed nor
+        // released again.
+        let same = events(&"Shift+Tab".parse().unwrap(), false, SHIFT);
+        assert_eq!(same.len(), 2, "{same:?}");
+        // Other modifiers of the chord go down and up around the key and
+        // leave the held one down.
+        let mixed = events(&"Alt+Tab".parse().unwrap(), false, SHIFT);
+        assert_eq!(mixed.len(), 4);
+        assert_eq!(mixed[0]["modifiers"], json!(SHIFT | ALT));
+        assert_eq!(mixed[3]["modifiers"], json!(SHIFT));
+    }
+
+    #[test]
+    fn a_held_key_down_names_its_mac_command_and_a_key_up_never_does() {
+        let delete = HeldKey::parse("Delete", 0).unwrap();
+        assert_eq!(
+            hold_event(&delete, 0, true, true)["commands"],
+            json!(["deleteForward"])
+        );
+        assert!(
+            hold_event(&delete, 0, true, false)
+                .get("commands")
+                .is_none()
+        );
+        assert!(
+            hold_event(&delete, 0, false, true)
+                .get("commands")
+                .is_none()
+        );
+        let select_all = HeldKey::parse("a", META).unwrap();
+        assert_eq!(
+            hold_event(&select_all, META, true, true)["commands"],
+            json!(["selectAll"])
+        );
     }
 
     #[test]

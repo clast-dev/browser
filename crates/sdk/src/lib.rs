@@ -505,6 +505,28 @@ impl Client {
         .await
     }
 
+    /// Presses one key (a letter, digit, named key or modifier) and leaves
+    /// it down. This connection owns the tab's input until its last held
+    /// key goes up: other connections' input answers
+    /// [`ErrorCode::InputBusy`]. Held keys release after 30 seconds without
+    /// key input, on disconnect and on takeover.
+    pub async fn key_down(&mut self, tab: &Tab, key: &str) -> Result<()> {
+        self.done(Op::KeyDown {
+            tab: tab.0.clone(),
+            key: key.to_owned(),
+        })
+        .await
+    }
+
+    /// Releases a key this connection holds with [`Client::key_down`].
+    pub async fn key_up(&mut self, tab: &Tab, key: &str) -> Result<()> {
+        self.done(Op::KeyUp {
+            tab: tab.0.clone(),
+            key: key.to_owned(),
+        })
+        .await
+    }
+
     /// Replaces the text field's value with `text` and returns the value it
     /// then holds, which the page may have changed.
     pub async fn fill(&mut self, tab: &Tab, r: &str, text: &str) -> Result<Untrusted> {

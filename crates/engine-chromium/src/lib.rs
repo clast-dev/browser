@@ -22,9 +22,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, Chord, CloseReason, ConsoleMessage, Context, Engine,
-    EngineError, NetworkRequest, PageSnapshot, PickedRefs, Recorded, Recording, ResponseBody,
-    Result, Screenshot, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver, TraceSummary, Usage, anchor_expression,
+    EngineError, HeldKey, NetworkRequest, PageSnapshot, PickedRefs, Recorded, Recording,
+    ResponseBody, Result, Screenshot, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TraceSummary, Usage, anchor_expression,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -218,6 +218,7 @@ impl Engine for Chromium {
             Capability::Input,
             Capability::Press,
             Capability::Fill,
+            Capability::KeyHold,
             Capability::Locate,
             Capability::Screenshot,
             Capability::Console,
@@ -501,6 +502,8 @@ struct Tab {
     picking: std::sync::Mutex<Option<pick::Picking>>,
     /// Starts and cancels of a pick take turns ([`pick`]).
     pick_gate: Mutex<()>,
+    /// Keys left down by `key_down`, in press order.
+    held: std::sync::Mutex<Vec<HeldKey>>,
 }
 
 /// Sets a flag back to false when dropped.
@@ -516,6 +519,10 @@ impl Drop for ClearOnDrop<'_> {
 struct Recorder {
     stop: tokio::sync::oneshot::Sender<()>,
     done: tokio::task::JoinHandle<Result<Recording>>,
+}
+
+fn lock_held(tab: &Tab) -> std::sync::MutexGuard<'_, Vec<HeldKey>> {
+    tab.held.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Tab {
@@ -1185,6 +1192,7 @@ impl Shared {
             recording: Mutex::default(),
             picking: Default::default(),
             pick_gate: Mutex::default(),
+            held: Default::default(),
         };
         self.call(&tab, "Page.enable", json!({})).await?;
         self.call(&tab, "Runtime.enable", json!({})).await?;
@@ -1292,7 +1300,8 @@ impl Shared {
     /// no other call runs between a chord's events.
     async fn press_keys(&self, tab: &Tab, key: &Chord, busy: OwnedMutexGuard<()>) -> Result<()> {
         let (cdp, session) = (self.cdp.clone(), tab.session.clone());
-        let events = keys::events(key, cfg!(target_os = "macos"));
+        let held = keys::modifiers(&lock_held(tab));
+        let events = keys::events(key, cfg!(target_os = "macos"), held);
         tokio::spawn(async move {
             let _busy = busy;
             let mut failed = None;
@@ -1311,6 +1320,11 @@ impl Shared {
         })
         .await
         .map_err(|e| EngineError::Engine(format!("key events: {e}")))?
+    }
+
+    async fn dispatch_key(&self, tab: &Tab, event: Value) -> Result<()> {
+        self.call(tab, "Input.dispatchKeyEvent", event).await?;
+        Ok(())
     }
 
     /// Calls `function` on the element in the isolated click world.
@@ -1487,8 +1501,8 @@ impl Shared {
             .await;
         verdict(r, &checked?, "ok")?;
         self.element(tab, r).await?;
-        let mouse =
-            |kind| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 });
+        let held = keys::modifiers(&lock_held(tab));
+        let mouse = |kind| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1, "modifiers": held });
         // A press is always followed by a release, so a dropped click never
         // leaves the button down in the page.
         let release = Undo::new(
@@ -1999,7 +2013,7 @@ impl Context for ChromiumContext {
         self.call(
             &tab,
             "Input.dispatchMouseEvent",
-            json!({ "type": "mouseMoved", "x": x, "y": y }),
+            json!({ "type": "mouseMoved", "x": x, "y": y, "modifiers": keys::modifiers(&lock_held(&tab)) }),
         )
         .await?;
         self.checked_click(&tab, r, node, x, y).await
@@ -2011,6 +2025,16 @@ impl Context for ChromiumContext {
 
     async fn pick_cancel(&self, tab: &TabId) -> Result<()> {
         self.end_pick(tab).await
+    }
+
+    async fn picking(&self, tab: &TabId) -> Result<bool> {
+        // An unloaded tab ended its pick on the way out.
+        Ok(self.live_tab(tab).await?.is_some_and(|t| {
+            t.picking
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        }))
     }
 
     async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<String>> {
@@ -2109,6 +2133,10 @@ impl Context for ChromiumContext {
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
         let tab = self.tab(tab).await?;
         let busy = Arc::clone(&tab.busy).lock_owned().await;
+        // The service checks this too; a combination that slipped past it
+        // is refused here rather than sent.
+        key.check_held(keys::modifiers(&lock_held(&tab)))
+            .map_err(EngineError::Engine)?;
         if let Some(r) = r {
             let node = self.element(&tab, r).await?;
             self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
@@ -2116,6 +2144,79 @@ impl Context for ChromiumContext {
             self.element(&tab, r).await?;
         }
         self.press_keys(&tab, key, busy).await
+    }
+
+    async fn key_down(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.busy.lock().await;
+        // Recorded first: a call dropped midway still gets the key released.
+        let modifiers = {
+            let mut held = lock_held(&tab);
+            held.push(key.clone());
+            keys::modifiers(&held)
+        };
+        let sent = self
+            .dispatch_key(
+                &tab,
+                keys::hold_event(key, modifiers, true, cfg!(target_os = "macos")),
+            )
+            .await;
+        if sent.is_err() {
+            // The event may have taken effect before the call failed or
+            // timed out: release it, as a failed chord does.
+            let modifiers = {
+                let mut held = lock_held(&tab);
+                held.retain(|k| k != key);
+                keys::modifiers(&held)
+            };
+            let up = keys::hold_event(key, modifiers, false, cfg!(target_os = "macos"));
+            let _ = self.dispatch_key(&tab, up).await;
+        }
+        sent
+    }
+
+    async fn key_up(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.busy.lock().await;
+        let modifiers = {
+            let mut held = lock_held(&tab);
+            held.retain(|k| k != key);
+            keys::modifiers(&held)
+        };
+        self.dispatch_key(
+            &tab,
+            keys::hold_event(key, modifiers, false, cfg!(target_os = "macos")),
+        )
+        .await
+    }
+
+    async fn release_keys(&self, tab: &TabId) -> Result<()> {
+        let tab = match self.tab(tab).await {
+            Ok(tab) => tab,
+            Err(EngineError::UnknownTab(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let _busy = tab.busy.lock().await;
+        let mut failed = None;
+        loop {
+            // Each key leaves the record before its event, so a failure
+            // never leaves one held in it.
+            let (key, modifiers) = {
+                let mut held = lock_held(&tab);
+                let Some(key) = held.pop() else { break };
+                (key, keys::modifiers(&held))
+            };
+            if let Err(e) = self
+                .dispatch_key(
+                    &tab,
+                    keys::hold_event(&key, modifiers, false, cfg!(target_os = "macos")),
+                )
+                .await
+            {
+                failed.get_or_insert(e);
+            }
+        }
+        failed.map_or(Ok(()), Err)
     }
 
     async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
@@ -2552,9 +2653,11 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// No call holds the tab (calls keep their own reference while they run),
-/// none has needed its page for `idle`, and no trace or recording runs in it.
+/// none has needed its page for `idle`, no trace or recording runs in it,
+/// and no key is held down in it: unloading would drop the held keys.
 fn unused(tab: &Arc<Tab>, idle: Duration) -> bool {
     Arc::strong_count(tab) == 1
+        && lock_held(tab).is_empty()
         && tab.idle_for(Instant::now()) >= idle
         && !tab.tracing.load(Ordering::Relaxed)
         && tab.recording.try_lock().is_ok_and(|r| r.is_none())
@@ -2941,6 +3044,25 @@ mod tests {
         let context = Arc::new(chromium.create_context().await.unwrap());
         context.set_max_loaded_tabs(Some(max)).unwrap();
         (chromium, context)
+    }
+
+    /// A tab with a key held down is never evicted for another: its page and
+    /// its held keys stay until the key goes up.
+    #[tokio::test]
+    async fn a_tab_with_held_keys_is_not_unloaded_to_make_room() {
+        let (_chromium, context) = capped_context(1).await;
+        let a = context.open_tab(None).await.unwrap();
+        let shift = HeldKey::parse("Shift", 0).unwrap();
+        context.key_down(&a, &shift).await.unwrap();
+        let refused = context.open_tab(None).await;
+        assert!(
+            matches!(refused, Err(EngineError::OverBudget(1))),
+            "{refused:?}"
+        );
+        context.key_up(&a, &shift).await.unwrap();
+        context.open_tab(None).await.unwrap();
+        let usage = context.usage().await.unwrap();
+        assert_eq!((usage.loaded_tabs, usage.unloaded_tabs), (1, 1));
     }
 
     /// A page that went away on its own frees its place: the next open is

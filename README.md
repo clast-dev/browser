@@ -119,7 +119,7 @@ Each MCP server process uses one workspace. Without a configured token, it
 asks to join the visible shell on its first browser tool call. If no shell
 is connected or the person denies the request, MCP creates its own headless
 workspace with `<state dir>/owner-token`. Its tools are `open`, `navigate`,
-`snapshot`, `click`, `type`, `press`, `fill`, `screenshot` (viewport, full page
+`snapshot`, `click`, `type`, `press`, `key_down`, `key_up`, `fill`, `screenshot` (viewport, full page
 or one element), `tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
 ref. `workflow` runs several steps in one call and `evidence` fetches what it
 captured (see [Workflows](#workflows)). `notes`, `note_ack`, `note_answer`
@@ -221,6 +221,27 @@ with no input method: `Alt` chords send the plain letter, not the
 character the person's layout would type. Hosted WebKit acts in the main
 frame only, like its snapshots. A host declares `press` and `fill`; one
 that doesn't answers `unsupported`.
+
+### Holding keys
+
+`key_down` presses one key and leaves it down; `key_up` releases it (SDK:
+`Client::key_down`/`key_up`, MCP: `key_down`/`key_up`; the CLI has no such
+commands, as each invocation is its own connection and ends its hold). A key is a letter, a digit, a named key or a modifier (`Alt`,
+`Control`, `Meta`, `Shift`). A held modifier applies to the keys pressed
+after it, so `Shift` then `a` types `A`. A key already held, a key not held
+and a key that with the held modifiers makes a refused chord (copy, cut,
+paste, `Shift` with a digit) are `bad_request`.
+
+The connection that holds a key owns the tab's input until its last key goes
+up. Other connections' `click`, `type`, `press`, `fill`, `key_down` and
+`key_up` on the tab, also as workflow steps, answer `input_busy` before
+anything runs; reads still work. A hold ends after 30 seconds without
+`key_down` or `key_up` from its holder, when the holder disconnects, and when
+a person takes the tab (the keys are released first, then the lease starts).
+Arming the element picker releases the tab's hold too, and while it runs any
+connection but the one that armed it, or that holds the tab with `takeover`,
+answers `picker_active`; a pick ends on a click, a cancel or a navigation. Chromium only: hosted WebKit does not
+declare `key_hold` and answers `unsupported`. Workflows have no key hold step.
 
 ## Workflows
 

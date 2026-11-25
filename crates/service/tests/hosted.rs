@@ -978,6 +978,43 @@ async fn press_and_fill_are_unsupported_on_a_host_without_them() {
     host.quit().await;
 }
 
+/// #813: hosted WebKit cannot hold keys, so no host declares `key_hold`.
+#[tokio::test]
+async fn key_holds_are_unsupported_on_a_host() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "press", "fill"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "keys", &caps)
+        .await
+        .unwrap();
+    let seen: Arc<Mutex<Vec<HostOp>>> = Arc::default();
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            log.lock().unwrap().push(call.call.clone());
+            sender
+                .reply(call.id, 1, Ok(HostResult::Done))
+                .await
+                .unwrap();
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let calls = seen.lock().unwrap().len();
+    for result in [
+        agent.key_down(&tab, "Shift").await,
+        agent.key_up(&tab, "Shift").await,
+    ] {
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        calls,
+        "nothing reached the host"
+    );
+}
+
 #[tokio::test]
 async fn press_and_fill_reach_a_host_that_declares_them() {
     let env = start().await;

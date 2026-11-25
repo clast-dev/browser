@@ -35,6 +35,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
 mod claims;
+mod holds;
 mod hosted;
 mod lease;
 mod notes;
@@ -154,6 +155,8 @@ pub struct Service<E: Engine> {
     join_timeout: std::sync::Mutex<Duration>,
     /// Names each approved join's grant.
     next_grant: std::sync::atomic::AtomicU64,
+    /// How long a key hold lasts without key input.
+    hold_timeout: std::sync::Mutex<Duration>,
 }
 
 /// What a token grants in a service on engine `E`.
@@ -246,6 +249,8 @@ struct WorkspaceEntry<C> {
     tabs: Arc<std::sync::Mutex<tab_lifecycle::Tabs>>,
     /// Tabs a person took over, and the connection holding each.
     leases: lease::Leases,
+    /// Tabs where a connection holds keys down.
+    holds: holds::Holds,
     /// Set for a workspace whose tabs live in a host app (#676): it has no
     /// context in the browser, and its tabs outlive any one host.
     hosted: Option<Arc<HostedContext>>,
@@ -271,6 +276,34 @@ impl Recorded {
     }
 }
 
+impl<C> WorkspaceEntry<C> {
+    /// Takes the tab's gate and checks `conn`'s lease and input under it, so
+    /// a takeover, hold or picker cannot start between the check and the
+    /// dispatch the guard covers.
+    async fn input_gate(
+        &self,
+        conn: u64,
+        tab: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, ErrorBody> {
+        let guard = self.holds.gate(tab).lock_owned().await;
+        // A takeover that finished while this waited.
+        self.leases.check(conn, tab)?;
+        self.check_input(conn, tab)?;
+        Ok(guard)
+    }
+
+    /// Fails when `conn`'s input to `tab` is refused before dispatch: a
+    /// picker runs there and `conn` is neither the person's (the one that
+    /// armed it, or that holds the tab's lease) nor, for the hold, the
+    /// holder; or another connection holds keys down.
+    fn check_input(&self, conn: u64, tab: &str) -> Result<(), ErrorBody> {
+        if self.leases.holder(tab) != Some(conn) {
+            self.events.pickers.check(conn, tab)?;
+        }
+        self.holds.check(conn, tab)
+    }
+}
+
 /// A workspace's event stream: each subscriber holds a receiver.
 struct Stream {
     sender: broadcast::Sender<Recorded>,
@@ -282,6 +315,9 @@ struct Stream {
     /// Tabs whose notes an agent claimed. Here so a tab's close or its
     /// browser's exit ends their claims as the stream records it.
     claims: claims::Claims,
+    /// Tabs with a running element pick; its end event, which comes
+    /// through here, disarms the tab.
+    pickers: holds::Pickers,
 }
 
 impl Stream {
@@ -290,6 +326,7 @@ impl Stream {
             sender: broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
             feeding: std::sync::Mutex::new(None),
             claims: claims::Claims::default(),
+            pickers: holds::Pickers::default(),
         })
     }
 
@@ -310,6 +347,9 @@ impl Stream {
             if let Event::TabClosed { tab } = &event {
                 self.claims.close_tab(tab);
             }
+            if let Event::Picked { tab, .. } | Event::PickCancelled { tab } = &event {
+                self.pickers.disarm(tab);
+            }
             self.send(event);
         }
     }
@@ -325,6 +365,7 @@ impl Stream {
         *feeding = None;
         // Only this browser's tabs exist to be claimed: a newer browser
         // would feed the stream already.
+        self.pickers.clear();
         let exit = Some(self.claims.end_browser());
         let _ = self.sender.send(Recorded { event: last, exit });
     }
@@ -379,13 +420,14 @@ impl<C: Context> Pipe<C> {
     /// tabs that are no longer open. Tabs claimed while the list is read
     /// are left alone, since they are not in it yet.
     async fn reconcile(&self) {
+        let Some(context) = self.context.upgrade() else {
+            return;
+        };
+        self.reconcile_picks(&context).await;
         let claimed = self.to.claims.tabs();
         if claimed.is_empty() {
             return;
         }
-        let Some(context) = self.context.upgrade() else {
-            return;
-        };
         let Ok(tabs) = context.list_tabs().await else {
             return;
         };
@@ -395,6 +437,26 @@ impl<C: Context> Pipe<C> {
             .map(|(t, _)| client_tab(t.0, epoch))
             .collect();
         self.to.reconcile(generation, claimed, &open);
+    }
+
+    /// The lag may have lost a pick's end event too: disarms the started
+    /// picks the engine no longer runs. A pick armed later has another id,
+    /// and one still starting is not listed, so neither is disarmed.
+    async fn reconcile_picks(&self, context: &C) {
+        let (generation, epoch) = self.feed;
+        for (client, id) in self.to.pickers.running() {
+            let Some(tab) = engine_tab(&client, epoch) else {
+                continue;
+            };
+            // A tab gone from the browser runs no pick either.
+            let running = !matches!(
+                context.picking(&TabId(tab)).await,
+                Ok(false) | Err(EngineError::UnknownTab(_))
+            );
+            if !running && *lock(&self.to.feeding) == Some(generation) {
+                self.to.pickers.disarm_if(&client, id);
+            }
+        }
     }
 }
 
@@ -462,6 +524,7 @@ impl<E: Engine> Service<E> {
             host_timing: std::sync::Mutex::new(Timing::default()),
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
             next_grant: std::sync::atomic::AtomicU64::new(1),
+            hold_timeout: std::sync::Mutex::new(holds::HOLD_TIMEOUT),
         };
         (Arc::new(service), owner)
     }
@@ -968,6 +1031,8 @@ impl<E: Engine> Service<E> {
         if let Grant::Workspace(w, _) = &grant {
             w.events.claims.release_all(conn, |e| w.events.send(e));
             w.pairing.closed(conn, &|e| w.events.send(e));
+            self.release_holds(w, conn).await;
+            self.release_pickers(w, conn).await;
             self.release_leases(w, conn).await;
         }
         served
@@ -1372,6 +1437,7 @@ impl<E: Engine> Service<E> {
         let mutates = lease::mutates(&op);
         let closes = matches!(op, Op::CloseTab { .. });
         let mut person_closes = None;
+        let input = holds::is_input(&op);
         if let Some(tab) = tab_of(&mut op) {
             match engine_tab(tab, epoch) {
                 Some(id) => {
@@ -1399,6 +1465,9 @@ impl<E: Engine> Service<E> {
                             return (Err(e), restarted);
                         }
                         ws.leases.remove(&client);
+                    }
+                    if input && let Err(e) = ws.check_input(conn, &client) {
+                        return (Err(e), restarted);
                     }
                     if closes && *access == Access::Host {
                         person_closes = Some(client);
@@ -1444,7 +1513,7 @@ impl<E: Engine> Service<E> {
 
     async fn execute(
         &self,
-        entry: &WorkspaceEntry<Ctx<E::Context>>,
+        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
         ws: &Arc<Ctx<E::Context>>,
         epoch: u32,
         conn: u64,
@@ -1504,7 +1573,11 @@ impl<E: Engine> Service<E> {
             }
             Op::CloseTab { tab } => {
                 ws.close_tab(&TabId(tab.clone())).await.map_err(error)?;
-                entry.leases.remove(&client_tab(tab, epoch));
+                let client = client_tab(tab, epoch);
+                entry.leases.remove(&client);
+                entry.holds.remove(&client);
+                entry.holds.drop_gate(&client);
+                entry.events.pickers.disarm(&client);
                 Ok(Reply::Done)
             }
             Op::Navigate { tab, url } => {
@@ -1557,22 +1630,35 @@ impl<E: Engine> Service<E> {
                 }))
             }
             Op::Click { tab, r#ref } => {
+                let _gate = entry
+                    .input_gate(conn, &client_tab(tab.clone(), epoch))
+                    .await?;
                 ws.click(&TabId(tab), &r#ref).await.map_err(error)?;
                 Ok(Reply::Done)
             }
             Op::Type { tab, r#ref, text } => {
+                let _gate = entry
+                    .input_gate(conn, &client_tab(tab.clone(), epoch))
+                    .await?;
                 ws.type_text(&TabId(tab), &r#ref, &text)
                     .await
                     .map_err(error)?;
                 Ok(Reply::Done)
             }
             Op::Press { tab, r#ref, key } => {
-                ws.press(&TabId(tab), r#ref.as_deref(), &chord(&key)?)
+                let chord = chord(&key)?;
+                let client = client_tab(tab.clone(), epoch);
+                let _gate = entry.input_gate(conn, &client).await?;
+                entry.holds.check_press(conn, &client, &chord)?;
+                ws.press(&TabId(tab), r#ref.as_deref(), &chord)
                     .await
                     .map_err(error)?;
                 Ok(Reply::Done)
             }
             Op::Fill { tab, r#ref, text } => {
+                let _gate = entry
+                    .input_gate(conn, &client_tab(tab.clone(), epoch))
+                    .await?;
                 let tab = TabId(tab);
                 // Read before the change, so no error follows a fill that
                 // ran. A fill that saw its document change fails stale, so
@@ -1582,6 +1668,33 @@ impl<E: Engine> Service<E> {
                 Ok(Reply::Filled {
                     value: self.untrusted(&url, value),
                 })
+            }
+            Op::KeyDown { tab, key } => {
+                let client = client_tab(tab.clone(), epoch);
+                let gate = entry.holds.gate(&client);
+                let _gate = gate.lock().await;
+                // A takeover or pick that finished while this waited.
+                entry.leases.check(conn, &client)?;
+                entry.check_input(conn, &client)?;
+                let held = entry.holds.claim(conn, &client, &key)?;
+                if let Err(e) = ws.key_down(&TabId(tab), &held).await {
+                    entry.holds.forget(&client, &held);
+                    return Err(error(e));
+                }
+                self.hold_timer(entry, &client);
+                Ok(Reply::Done)
+            }
+            Op::KeyUp { tab, key } => {
+                let client = client_tab(tab.clone(), epoch);
+                let gate = entry.holds.gate(&client);
+                let _gate = gate.lock().await;
+                entry.leases.check(conn, &client)?;
+                entry.check_input(conn, &client)?;
+                let held = entry.holds.find(conn, &client, &key)?;
+                ws.key_up(&TabId(tab), &held).await.map_err(error)?;
+                entry.holds.forget(&client, &held);
+                self.hold_timer(entry, &client);
+                Ok(Reply::Done)
             }
             Op::Screenshot { tab, area } => {
                 let area = match area {
@@ -1663,11 +1776,51 @@ impl<E: Engine> Service<E> {
                 }))
             }
             Op::PickStart { tab } => {
-                ws.pick_start(&TabId(tab)).await.map_err(error)?;
+                // The pick interrupts agent input like a takeover: the hold
+                // ends first, and only then does the picker take events.
+                let client = client_tab(tab.clone(), epoch);
+                // Release and arm under the tab's gate, so no key press
+                // claims between them. A requester that goes away mid-start
+                // leaves the tab armed in its name; its disconnect cancels
+                // the pick ([`Service::release_pickers`]), whatever the
+                // engine's start then did.
+                let gate = entry.holds.gate(&client);
+                let _gate = gate.lock().await;
+                // A takeover that finished while this waited.
+                entry.leases.check(conn, &client)?;
+                // A running pick refuses a second start, as the engine
+                // would, before anyone's keys are released.
+                if entry.events.pickers.is_armed(&client) {
+                    return Err(error(EngineError::Busy(format!(
+                        "a pick is already running in tab {client}"
+                    ))));
+                }
+                let live = Some((ws, TabId(tab.clone())));
+                release_locked(entry, live, &client, holds::Only::Any).await;
+                let armed = entry.events.pickers.arm(conn, &client);
+                // Armed before it starts: a pick that ends at once sends
+                // its end event, which disarms, before this call returns.
+                if let Err(e) = ws.pick_start(&TabId(tab)).await {
+                    if let Some(id) = armed {
+                        entry.events.pickers.disarm_if(&client, id);
+                    }
+                    return Err(error(e));
+                }
+                if let Some(id) = armed {
+                    entry.events.pickers.started(&client, id);
+                }
                 Ok(Reply::Done)
             }
             Op::PickCancel { tab } => {
-                ws.pick_cancel(&TabId(tab)).await.map_err(error)?;
+                let client = client_tab(tab.clone(), epoch);
+                // Under the gate `PickStart` takes, so a pick started while
+                // this one ends is not disarmed with it.
+                let gate = entry.holds.gate(&client);
+                let _gate = gate.lock().await;
+                entry.leases.check(conn, &client)?;
+                cancel_pick(entry, ws.as_ref(), &TabId(tab), &client)
+                    .await
+                    .map_err(error)?;
                 Ok(Reply::Done)
             }
             Op::ChromiumTraceStart { tab } => {
@@ -1711,11 +1864,23 @@ impl<E: Engine> Service<E> {
             Op::Workflow { tab, steps } => {
                 workflow::check(&steps)?;
                 let client = client_tab(tab.clone(), epoch);
+                let gate = entry.holds.gate(&client);
                 let mark = entry.leases.mark(&client);
-                let held = || entry.leases.check_since(conn, &client, mark);
+                // Input steps also wait for a hold or a picker, as direct
+                // calls do; reads and navigation do not.
+                let held = |input: bool, press: Option<&Chord>| {
+                    entry.leases.check_since(conn, &client, mark)?;
+                    if input {
+                        entry.check_input(conn, &client)?;
+                    }
+                    if let Some(chord) = press {
+                        entry.holds.check_press(conn, &client, chord)?;
+                    }
+                    Ok(())
+                };
                 let tab = TabId(tab);
                 let (passed, failed) =
-                    workflow::run(ws.as_ref(), &self.caps(entry), &tab, &held, steps).await;
+                    workflow::run(ws.as_ref(), &self.caps(entry), &tab, &held, &gate, steps).await;
                 let info = ws.tab_info(&tab).await.ok();
                 let evidence = self.capture(entry, ws, epoch, &tab).await;
                 Ok(Reply::Workflow(WorkflowReport {
@@ -1734,7 +1899,20 @@ impl<E: Engine> Service<E> {
             Op::Subscribe => Err(error(EngineError::Unsupported(Capability::Events))),
             Op::Takeover { tab } => {
                 ws.tab_info(&TabId(tab.clone())).await.map_err(error)?;
-                let client = client_tab(tab, epoch);
+                let client = client_tab(tab.clone(), epoch);
+                // The person's lease starts after the agent's keys are up,
+                // and no key press claims before it: the gate is held from
+                // the release to the lease.
+                let gate = entry.holds.gate(&client);
+                let _gate = gate.lock().await;
+                // Another person's lease refuses this before anything of
+                // its holder's is touched.
+                entry.leases.check(conn, &client)?;
+                // Taking a tab again is a no-op: the holder's own keys stay.
+                if entry.leases.holder(&client) == Some(conn) {
+                    return Ok(Reply::Done);
+                }
+                release_locked(entry, Some((ws, TabId(tab))), &client, holds::Only::Any).await;
                 // Free records of tabs that are gone (closed by the page, or
                 // in an earlier browser) go, so they never pile up.
                 let open: HashSet<String> = ws
@@ -2111,6 +2289,57 @@ impl<E: Engine> Service<E> {
         *lock(&self.host_timing) = Timing { deadline, grace };
     }
 
+    /// How long a held key stays down without key input from its holder
+    /// (30 seconds by default), for key presses from now on.
+    pub fn set_hold_timeout(&self, timeout: Duration) {
+        *lock(&self.hold_timeout) = timeout;
+    }
+
+    /// Restarts the deadline that ends `client`'s hold.
+    fn hold_timer(&self, entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>, client: &str) {
+        let Some(id) = entry.holds.id_of(client) else {
+            return;
+        };
+        let after = *lock(&self.hold_timeout);
+        let (entry2, client2) = (entry.clone(), client.to_owned());
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            // This hold only: a later one on the tab is not its to end.
+            release_hold(&entry2, &client2, holds::Only::Hold(id)).await;
+        });
+        entry.holds.set_timer(client, task.abort_handle());
+    }
+
+    /// Releases every key the closed connection `conn` held. Grant
+    /// revocation calls this for the connections it closes.
+    async fn release_holds(&self, entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>, conn: u64) {
+        for client in entry.holds.held_by(conn) {
+            release_hold(entry, &client, holds::Only::Holder(conn)).await;
+        }
+    }
+
+    /// Cancels the picks the closed connection `conn` armed: its owner is
+    /// gone and no one else may complete them.
+    async fn release_pickers(&self, entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>, conn: u64) {
+        for client in entry.events.pickers.armed_by(conn) {
+            let _gate = entry.holds.gate(&client).lock_owned().await;
+            if !entry.events.pickers.owned_by(conn, &client) {
+                continue;
+            }
+            match live_tab(entry, &client).await {
+                Some((ws, tab)) => {
+                    if cancel_pick(entry, ws.as_ref(), &tab, &client)
+                        .await
+                        .is_err()
+                    {
+                        entry.events.pickers.disarm(&client);
+                    }
+                }
+                None => entry.events.pickers.disarm(&client),
+            }
+        }
+    }
+
     async fn create_workspace(&self, engine: Option<WorkspaceEngine>) -> Result<Reply, ErrorBody> {
         let _active = Active::enter(&self.activity);
         let events = Stream::new();
@@ -2158,6 +2387,7 @@ impl<E: Engine> Service<E> {
             events,
             tabs,
             leases: lease::Leases::default(),
+            holds: holds::Holds::default(),
             hosted,
             pairing: pairing::Pairing::default(),
         });
@@ -2444,6 +2674,79 @@ async fn hand_back<C: Context>(
     };
     entry.leases.release(&client, || entry.events.send(back));
     Ok(())
+}
+
+/// Releases the keys held in `client`'s tab and drops its hold, when `only`
+/// still names it: in the engine first, so nothing else sends input while a
+/// key is still down. `live` is the tab in the workspace's current context,
+/// if it is there. The caller holds the tab's gate.
+async fn release_locked<C: Context>(
+    entry: &WorkspaceEntry<C>,
+    live: Option<(&Arc<C>, TabId)>,
+    client: &str,
+    only: holds::Only,
+) {
+    if !entry.holds.matches(client, only) {
+        return;
+    }
+    if let Some((ws, tab)) = live {
+        // A tab that is gone has no key held, and a failure leaves the
+        // engine's own record to the next release.
+        let _ = ws.release_keys(&tab).await;
+    }
+    entry.holds.remove(client);
+}
+
+/// Longest a cancel waits for its pick's end event before it disarms the
+/// tab itself (the event may have been lost to a lag).
+const PICK_END_WAIT: Duration = Duration::from_secs(2);
+
+/// Cancels the pick on `tab` and disarms it, under the tab's gate. A pick
+/// that ran sends an end event the forwarder disarms on; this waits for it,
+/// so a pick started after this returns is never disarmed by that late
+/// event.
+async fn cancel_pick<C: Context>(
+    entry: &WorkspaceEntry<C>,
+    ws: &C,
+    tab: &TabId,
+    client: &str,
+) -> clast_browser_engine::Result<()> {
+    let pickers = &entry.events.pickers;
+    let Some((id, started)) = pickers.arm_of(client) else {
+        return ws.pick_cancel(tab).await;
+    };
+    // A start dropped midway may have left a pick in the engine, unmarked.
+    let ran = started || !matches!(ws.picking(tab).await, Ok(false));
+    ws.pick_cancel(tab).await?;
+    if ran {
+        let deadline = tokio::time::Instant::now() + PICK_END_WAIT;
+        while pickers.arm_of(client).is_some_and(|(a, _)| a == id)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    pickers.disarm_if(client, id);
+    Ok(())
+}
+
+/// The tab in the workspace's current context, if it is there.
+async fn live_tab<C: Context>(entry: &WorkspaceEntry<C>, client: &str) -> Option<(Arc<C>, TabId)> {
+    let (context, epoch) = {
+        let binding = entry.binding.lock().await;
+        (binding.context.clone(), binding.epoch)
+    };
+    let ((_, ws), id) = context.zip(engine_tab(client, epoch))?;
+    Some((ws, TabId(id)))
+}
+
+/// [`release_locked`] for a tab found through the workspace's binding, behind
+/// any key press still on its way to the engine.
+async fn release_hold<C: Context>(entry: &Arc<WorkspaceEntry<C>>, client: &str, only: holds::Only) {
+    let _gate = entry.holds.gate(client).lock_owned().await;
+    let live = live_tab(entry, client).await;
+    let live = live.as_ref().map(|(ws, tab)| (ws, tab.clone()));
+    release_locked(entry, live, client, only).await;
 }
 
 fn forbidden(message: &str) -> ErrorBody {
@@ -2858,6 +3161,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
         | Op::Fill { tab, .. }
+        | Op::KeyDown { tab, .. }
+        | Op::KeyUp { tab, .. }
         | Op::Screenshot { tab, .. }
         | Op::Console { tab, .. }
         | Op::Network { tab, .. }
@@ -2910,6 +3215,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
         | Op::Fill { tab, .. }
+        | Op::KeyDown { tab, .. }
+        | Op::KeyUp { tab, .. }
         | Op::Screenshot { tab, .. }
         | Op::ChromiumTraceStart { tab }
         | Op::ChromiumTraceStop { tab }
@@ -2998,6 +3305,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Click { .. } | Op::Type { .. } => Capability::Input,
         Op::Press { .. } => Capability::Press,
         Op::Fill { .. } => Capability::Fill,
+        Op::KeyDown { .. } | Op::KeyUp { .. } => Capability::KeyHold,
         Op::Screenshot { .. } => Capability::Screenshot,
         Op::Console { .. } => Capability::Console,
         Op::Network { .. } | Op::ResponseBody { .. } => Capability::Network,
@@ -3218,6 +3526,56 @@ mod tests {
         assert!(
             stream.claims.holds(1, &kept.0),
             "the open tab stays claimed"
+        );
+    }
+
+    /// A pick's end that a lag behind the engine dropped still disarms the
+    /// tab; a pick still running stays armed.
+    #[tokio::test]
+    async fn a_pick_end_lost_to_an_engine_lag_still_disarms_the_tab() {
+        use clast_browser_engine::{Context as _, EVENT_BUFFER, fake::FakeContext};
+        // Through the wrapper the service runs, so the query is forwarded.
+        let context = Arc::new(super::Ctx::Local(FakeContext::default()));
+        let from = context.events().unwrap();
+        let stream = Stream::new();
+        stream.start_feed(1);
+        let ended = context.open_tab(Some("http://a/pending")).await.unwrap();
+        let running = context.open_tab(Some("http://a/pending")).await.unwrap();
+        let busy = context.open_tab(None).await.unwrap();
+        for tab in [&ended, &running] {
+            context.pick_start(tab).await.unwrap();
+            let id = stream.pickers.arm(7, &tab.0).unwrap();
+            stream.pickers.started(&tab.0, id);
+        }
+        // The cancel, then enough loads to push it out of the engine's
+        // buffer, all before the forwarder reads anything.
+        context.pick_cancel(&ended).await.unwrap();
+        for i in 0..EVENT_BUFFER {
+            context
+                .navigate(&busy, &format!("http://a/{i}"))
+                .await
+                .unwrap();
+        }
+
+        let pipe = Pipe {
+            context: Arc::downgrade(&context),
+            to: stream.clone(),
+            feed: (1, 0),
+            nonce: String::new(),
+        };
+        let task = tokio::spawn(pipe.run(from));
+        let disarmed = async {
+            while stream.pickers.is_armed(&ended.0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), disarmed)
+            .await
+            .expect("the ended pick is disarmed");
+        task.abort();
+        assert!(
+            stream.pickers.is_armed(&running.0),
+            "the running pick stays"
         );
     }
 

@@ -547,6 +547,8 @@ async fn lists_the_tools() {
             "click",
             "type",
             "press",
+            "key_down",
+            "key_up",
             "fill",
             "screenshot",
             "tabs",
@@ -636,6 +638,26 @@ async fn fill_corrects_a_field_and_press_submits_it() {
         .err("press", json!({ "tab": "t1", "key": "Hyper+A" }))
         .await;
     assert!(bad.contains("Hyper"), "{bad}");
+}
+
+#[tokio::test]
+async fn key_down_and_key_up_hold_and_release_a_key() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({ "url": format!("{base}/editing.html") }))
+        .await;
+    let held = mcp
+        .ok("key_down", json!({ "tab": "t1", "key": "Shift" }))
+        .await;
+    assert!(held.starts_with("holding Shift"), "{held}");
+    let again = mcp
+        .err("key_down", json!({ "tab": "t1", "key": "Shift" }))
+        .await;
+    assert!(again.contains("already held"), "{again}");
+    let released = mcp
+        .ok("key_up", json!({ "tab": "t1", "key": "Shift" }))
+        .await;
+    assert!(released.starts_with("released Shift"), "{released}");
 }
 
 #[tokio::test]

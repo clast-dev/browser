@@ -65,6 +65,24 @@ impl Chord {
     }
 }
 
+impl Chord {
+    /// Refuses this chord pressed while the modifiers `held` (by
+    /// `key_down`) are down, when the combination is one that parsing
+    /// refuses on its own: a clipboard shortcut or Shift with a digit.
+    pub fn check_held(&self, held: u8) -> Result<(), String> {
+        let all = self.modifiers | held;
+        if all & SHIFT != 0 && self.key.code.starts_with("Digit")
+            || clipboard(&self.key.code, all, self.platform)
+        {
+            return Err(format!(
+                "{:?} with the held modifiers is a refused combination (a clipboard shortcut, or Shift with a digit); release them first",
+                self.written
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl std::fmt::Display for Chord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.written)
@@ -113,12 +131,7 @@ impl std::str::FromStr for Chord {
                 "{written:?}: Shift with a digit depends on the keyboard layout; type the symbol instead"
             ));
         }
-        // Copy, cut and paste would reach the person's own clipboard.
-        // Shift+Delete is cut on Linux.
-        let shortcut = platform || modifiers & (CONTROL | META) != 0;
-        let clipboard = shortcut && ["KeyC", "KeyX", "KeyV"].contains(&key.code.as_str())
-            || modifiers & SHIFT != 0 && key.code == "Delete";
-        if clipboard {
+        if clipboard(&key.code, modifiers, platform) {
             return Err(format!(
                 "{written:?}: clipboard shortcuts are not sent; type the text instead"
             ));
@@ -129,6 +142,71 @@ impl std::str::FromStr for Chord {
             platform,
             key,
         })
+    }
+}
+
+/// Copy, cut and paste would reach the person's own clipboard.
+/// Shift+Delete is cut on Linux.
+fn clipboard(code: &str, modifiers: u8, platform: bool) -> bool {
+    let shortcut = platform || modifiers & (CONTROL | META) != 0;
+    shortcut && ["KeyC", "KeyX", "KeyV"].contains(&code)
+        || modifiers & SHIFT != 0 && code == "Delete"
+}
+
+/// A key pressed on its own and left down by [`crate::Context::key_down`]:
+/// one key or one modifier, never a chord.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldKey {
+    pub key: Key,
+    /// The modifier bit ([`ALT`], [`CONTROL`], [`META`], [`SHIFT`]) this key
+    /// holds down, or 0 for any other key.
+    pub modifier: u8,
+}
+
+impl HeldKey {
+    /// Parses one key name, written as a chord's last part or as a modifier
+    /// (`Alt`/`Option`, `Control`/`Ctrl`, `Meta`/`Cmd`/`Command`, `Shift`),
+    /// pressed while `held` modifiers are down. Refuses what [`Chord`]
+    /// refuses with those modifiers.
+    pub fn parse(name: &str, held: u8) -> Result<Self, String> {
+        let is = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+        let modifier = [
+            (ALT, "Alt", 18, &["Alt", "Option"][..]),
+            (CONTROL, "Control", 17, &["Control", "Ctrl"]),
+            (META, "Meta", 91, &["Meta", "Cmd", "Command"]),
+            (SHIFT, "Shift", 16, &["Shift"]),
+        ]
+        .into_iter()
+        .find(|m| is(m.3));
+        if let Some((bit, key, key_code, _)) = modifier {
+            return Ok(HeldKey {
+                key: Key {
+                    key: key.to_owned(),
+                    code: format!("{key}Left"),
+                    key_code,
+                    text: None,
+                },
+                modifier: bit,
+            });
+        }
+        let key = key(name, held & SHIFT != 0).ok_or_else(|| {
+            let names: Vec<&str> = NAMED.iter().map(|n| n.0).collect();
+            format!(
+                "unknown key {name:?}; use a letter, a digit, a modifier (Alt, Control, Meta, Shift) or one of {}",
+                names.join(", ")
+            )
+        })?;
+        if held & SHIFT != 0 && key.code.starts_with("Digit") {
+            return Err(format!(
+                "{name:?} with Shift held depends on the keyboard layout; type the symbol instead"
+            ));
+        }
+        if clipboard(&key.code, held, false) {
+            return Err(format!(
+                "{name:?} with the held modifiers is a clipboard shortcut, which is not sent; type the text instead"
+            ));
+        }
+        Ok(HeldKey { key, modifier: 0 })
     }
 }
 
@@ -213,6 +291,45 @@ mod tests {
         for good in ["Alt+V", "Shift+V", "V", "1"] {
             assert!(good.parse::<Chord>().is_ok(), "{good}");
         }
+    }
+
+    #[test]
+    fn held_keys_are_modifiers_or_keys_and_refuse_what_a_chord_refuses() {
+        let shift = HeldKey::parse("shift", 0).unwrap();
+        assert_eq!(
+            (shift.modifier, shift.key.code.as_str()),
+            (SHIFT, "ShiftLeft")
+        );
+        assert_eq!(HeldKey::parse("Cmd", 0).unwrap().modifier, META);
+        let a = HeldKey::parse("a", SHIFT).unwrap();
+        assert_eq!((a.modifier, a.key.key.as_str()), (0, "A"));
+        assert_eq!(HeldKey::parse("a", 0).unwrap().key.key, "a");
+        for (key, held) in [("c", META), ("V", CONTROL), ("Delete", SHIFT), ("1", SHIFT)] {
+            assert!(HeldKey::parse(key, held).is_err(), "{key} with {held}");
+        }
+        for bad in ["Mod", "Shift+a", "F13", ""] {
+            assert!(HeldKey::parse(bad, 0).is_err(), "{bad:?}");
+        }
+        assert!(HeldKey::parse("c", ALT).is_ok());
+    }
+
+    #[test]
+    fn held_modifiers_join_the_chord_rules() {
+        for (chord, held) in [
+            ("v", CONTROL),
+            ("c", META),
+            ("x", CONTROL),
+            ("Delete", SHIFT),
+            ("1", SHIFT),
+            ("Mod+v", 0),
+        ] {
+            let chord = chord.parse::<Chord>();
+            assert!(chord.map_or(true, |c| c.check_held(held).is_err()));
+        }
+        assert!(chord("v").check_held(ALT).is_ok());
+        assert!(chord("c").check_held(SHIFT).is_ok());
+        assert!(chord("Alt+v").check_held(SHIFT).is_ok());
+        assert!(chord("v").check_held(CONTROL | ALT).is_err());
     }
 
     #[test]

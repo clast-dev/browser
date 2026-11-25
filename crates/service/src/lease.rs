@@ -134,6 +134,8 @@ pub(crate) fn mutates(op: &Op) -> bool {
             | Op::Type { .. }
             | Op::Press { .. }
             | Op::Fill { .. }
+            | Op::KeyDown { .. }
+            | Op::KeyUp { .. }
             // A pick takes over the page's clicks, and ending one ends the
             // holder's.
             | Op::PickStart { .. }

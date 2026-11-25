@@ -1419,6 +1419,10 @@ impl Context for HostedContext {
         self.done(tab, wire::HostOp::PickCancel).await
     }
 
+    async fn picking(&self, tab: &TabId) -> Result<bool> {
+        Ok(self.shared.lock().tab(tab)?.picking)
+    }
+
     async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {
         let mut st = self.shared.lock();
         let tab = st.tab(tab)?;

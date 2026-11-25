@@ -1,0 +1,653 @@
+//! #813: input ownership over the socket with the fake engine. An agent
+//! leaves keys down and owns the tab's input; a second connection (another
+//! agent) is refused before dispatch; a takeover, a picker, a disconnect or
+//! the deadline ends the hold. What the engine saw is read from its key log.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clast_browser_engine::fake::{KeyLog, LoggingEngine};
+use clast_browser_sdk::{Client, ErrorCode, Event, Step, Subscription, Tab, WorkspaceGrant};
+use clast_browser_service::Service;
+use serde_json::json;
+
+struct Env {
+    service: Arc<Service<LoggingEngine>>,
+    log: KeyLog,
+    token: String,
+    grant: WorkspaceGrant,
+    socket: std::path::PathBuf,
+    /// The tab the tests hold keys in.
+    tab: Tab,
+    /// A tab whose pick never ends by itself.
+    pending: Tab,
+    _dir: tempfile::TempDir,
+}
+
+async fn start() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let log = KeyLog::default();
+    let (service, owner) = Service::new(LoggingEngine(log.clone()), dir.path().join("files"));
+    tokio::spawn(service.clone().serve(listener));
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let token = grant.token.clone();
+    let mut setup = Client::connect(&socket, &token).await.unwrap();
+    let tab = setup.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let pending = setup
+        .open_tab(Some("http://fixture.test/pending"))
+        .await
+        .unwrap();
+    Env {
+        service,
+        log,
+        token,
+        grant,
+        socket,
+        tab,
+        pending,
+        _dir: dir,
+    }
+}
+
+impl Env {
+    async fn client(&self) -> Client {
+        Client::connect(&self.socket, &self.token).await.unwrap()
+    }
+
+    /// A connection with the workspace's host token: the person's app.
+    async fn host(&self) -> Client {
+        Client::connect(&self.socket, &self.grant.host_token)
+            .await
+            .unwrap()
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+
+    /// Waits until the engine's log has `line`.
+    async fn saw(&self, line: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.log().iter().any(|l| l == line) {
+            assert!(
+                Instant::now() < deadline,
+                "the engine never saw {line:?}: {:?}",
+                self.log()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+fn code<T: std::fmt::Debug>(result: clast_browser_sdk::Result<T>) -> Option<ErrorCode> {
+    result.expect_err("the call ran").code()
+}
+
+fn steps(json: serde_json::Value) -> Vec<Step> {
+    serde_json::from_value(json).unwrap()
+}
+
+/// The next event `wanted` accepts.
+async fn event(events: &mut Subscription, wanted: impl Fn(&Event) -> bool) -> Event {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("an event in time")
+            .unwrap()
+            .expect("the stream is open");
+        if wanted(&event) {
+            return event;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_hold_blocks_other_connections_input_but_not_reads_or_the_holders() {
+    let env = start().await;
+    let (mut holder, mut other) = (env.client().await, env.client().await);
+    holder.key_down(&env.tab, "Shift").await.unwrap();
+    holder.key_down(&env.tab, "a").await.unwrap();
+
+    assert_eq!(
+        code(other.key_down(&env.tab, "b").await),
+        Some(ErrorCode::InputBusy)
+    );
+    assert_eq!(
+        code(other.key_up(&env.tab, "Shift").await),
+        Some(ErrorCode::InputBusy)
+    );
+    // Workflow input steps are refused per step; the fake has no input, so
+    // the holder's own step gets as far as `unsupported`.
+    let step = json!([{ "step": "click", "ref": "e1" }]);
+    let failed = other.workflow(&env.tab, steps(step.clone())).await;
+    let failed = failed.unwrap().failed.expect("the step was refused");
+    assert_eq!((failed.step, failed.error.code), (1, ErrorCode::InputBusy));
+    let own = holder.workflow(&env.tab, steps(step)).await.unwrap();
+    assert_eq!(own.failed.unwrap().error.code, ErrorCode::Unsupported);
+    let read = json!([{ "step": "assert", "text": "Fake" }]);
+    assert!(
+        other
+            .workflow(&env.tab, steps(read))
+            .await
+            .unwrap()
+            .failed
+            .is_none()
+    );
+    // Reads and other tabs are free.
+    assert!(other.snapshot(&env.tab).await.is_ok());
+    assert!(other.key_down(&env.pending, "b").await.is_ok());
+
+    // The holder's own keys: a repeat and an unheld release are refused.
+    assert_eq!(
+        code(holder.key_down(&env.tab, "Shift").await),
+        Some(ErrorCode::BadRequest)
+    );
+    assert_eq!(
+        code(holder.key_up(&env.tab, "b").await),
+        Some(ErrorCode::BadRequest)
+    );
+    assert_eq!(
+        code(holder.key_down(&env.tab, "nope").await),
+        Some(ErrorCode::BadRequest)
+    );
+
+    // The tab frees when the last key goes up.
+    holder.key_up(&env.tab, "a").await.unwrap();
+    assert_eq!(
+        code(other.key_down(&env.tab, "b").await),
+        Some(ErrorCode::InputBusy)
+    );
+    holder.key_up(&env.tab, "Shift").await.unwrap();
+    other.key_down(&env.tab, "b").await.unwrap();
+    let engine: Vec<_> = env.log().into_iter().filter(|l| l.contains("t1")).collect();
+    assert_eq!(
+        engine,
+        [
+            "key_down t1 ShiftLeft",
+            "key_down t1 KeyA",
+            "key_up t1 KeyA",
+            "key_up t1 ShiftLeft",
+            "key_down t1 KeyB",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_held_modifier_makes_a_clipboard_chord_a_bad_request() {
+    let env = start().await;
+    let mut holder = env.client().await;
+    holder.key_down(&env.tab, "Meta").await.unwrap();
+    assert_eq!(
+        code(holder.key_down(&env.tab, "c").await),
+        Some(ErrorCode::BadRequest)
+    );
+    holder.key_down(&env.tab, "a").await.unwrap();
+    holder.key_up(&env.tab, "Meta").await.unwrap();
+    holder.key_up(&env.tab, "a").await.unwrap();
+    assert!(!env.log().iter().any(|l| l.contains("KeyC")));
+}
+
+#[tokio::test]
+async fn a_hold_ends_after_its_holders_last_key_input() {
+    let env = start().await;
+    env.service.set_hold_timeout(Duration::from_millis(800));
+    let (mut holder, mut other) = (env.client().await, env.client().await);
+    holder.key_down(&env.tab, "Shift").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Measured from the last input, not the first: 1 s after the first key,
+    // 500 ms after the second.
+    holder.key_down(&env.tab, "a").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        code(other.key_down(&env.tab, "b").await),
+        Some(ErrorCode::InputBusy)
+    );
+    env.saw("release_keys t1 KeyA ShiftLeft").await;
+    other.key_down(&env.tab, "b").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_disconnect_releases_the_holders_keys() {
+    let env = start().await;
+    let mut other = env.client().await;
+    let mut holder = env.client().await;
+    holder.key_down(&env.tab, "Control").await.unwrap();
+    drop(holder);
+    env.saw("release_keys t1 ControlLeft").await;
+    other.key_down(&env.tab, "b").await.unwrap();
+}
+
+#[tokio::test]
+async fn revoking_a_grant_releases_the_keys_its_connection_holds() {
+    let env = start().await;
+    let mut requests = Client::connect(&env.socket, &env.grant.host_token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
+    let mut host = Client::connect(&env.socket, &env.grant.host_token)
+        .await
+        .unwrap();
+    host.set_joinable(Some("Clast Browser")).await.unwrap();
+    let (socket, workspace) = (env.socket.clone(), env.grant.workspace.clone());
+    let asking = tokio::spawn(async move {
+        Client::pair(&socket)
+            .await?
+            .request_join(&workspace, "agent")
+            .await
+    });
+    let request = match event(&mut requests, |e| matches!(e, Event::JoinRequested { .. })).await {
+        Event::JoinRequested { request, .. } => request,
+        _ => unreachable!(),
+    };
+    host.answer_join(request, true).await.unwrap();
+    let joined = asking.await.unwrap().unwrap();
+    let mut agent = Client::connect(&env.socket, &joined.token).await.unwrap();
+    agent.key_down(&env.tab, "Shift").await.unwrap();
+    let mut other = env.client().await;
+    assert_eq!(
+        code(other.key_down(&env.tab, "b").await),
+        Some(ErrorCode::InputBusy)
+    );
+
+    host.revoke_grant(&joined.grant).await.unwrap();
+    env.saw("release_keys t1 ShiftLeft").await;
+    other.key_down(&env.tab, "b").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_takeover_releases_held_keys_before_the_lease_starts() {
+    let env = start().await;
+    let mut events = env.client().await.subscribe().await.unwrap();
+    let (mut holder, mut person) = (env.client().await, env.host().await);
+    holder.key_down(&env.tab, "Shift").await.unwrap();
+    holder.key_down(&env.tab, "a").await.unwrap();
+
+    person.take_over(&env.tab).await.unwrap();
+    let taken = event(&mut events, |e| matches!(e, Event::TakenOver { .. })).await;
+    assert_eq!(
+        taken,
+        Event::TakenOver {
+            tab: env.tab.0.clone()
+        }
+    );
+    // The event is sent after the release: the log has it by now.
+    let log = env.log();
+    assert_eq!(log.last().unwrap(), "release_keys t1 KeyA ShiftLeft");
+    // The holder's keys are gone, and the person owns the tab.
+    assert_eq!(
+        code(holder.key_up(&env.tab, "a").await),
+        Some(ErrorCode::UnderHumanControl)
+    );
+    person.hand_back(&env.tab).await.unwrap();
+    holder.key_down(&env.tab, "b").await.unwrap();
+}
+
+#[tokio::test]
+async fn an_armed_picker_releases_holds_and_refuses_agent_input_until_it_ends() {
+    let env = start().await;
+    let mut events = env.client().await.subscribe().await.unwrap();
+    let (mut agent, mut person) = (env.client().await, env.client().await);
+    agent.key_down(&env.pending, "Shift").await.unwrap();
+
+    person.pick_start(&env.pending).await.unwrap();
+    assert_eq!(env.log().last().unwrap(), "release_keys t2 ShiftLeft");
+    assert_eq!(
+        code(agent.key_down(&env.pending, "a").await),
+        Some(ErrorCode::PickerActive)
+    );
+    let step = json!([{ "step": "type", "ref": "e1", "text": "x" }]);
+    let report = agent.workflow(&env.pending, steps(step)).await.unwrap();
+    assert_eq!(report.failed.unwrap().error.code, ErrorCode::PickerActive);
+    // Reads work, and the person who armed it keeps their own input.
+    assert!(agent.snapshot(&env.pending).await.is_ok());
+    person.key_down(&env.pending, "b").await.unwrap();
+    person.key_up(&env.pending, "b").await.unwrap();
+
+    person.pick_cancel(&env.pending).await.unwrap();
+    event(&mut events, |e| matches!(e, Event::PickCancelled { .. })).await;
+    agent.key_down(&env.pending, "a").await.unwrap();
+
+    // A pick that completes ends the refusal too; the fake picks at once.
+    person.pick_start(&env.tab).await.unwrap();
+    event(&mut events, |e| matches!(e, Event::Picked { .. })).await;
+    agent.key_down(&env.tab, "a").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_second_pick_does_not_take_the_first_ones_ownership() {
+    let env = start().await;
+    let (mut first, mut second) = (env.client().await, env.client().await);
+    first.pick_start(&env.pending).await.unwrap();
+    let busy = second.pick_start(&env.pending).await;
+    assert_eq!(code(busy), Some(ErrorCode::Busy));
+
+    // The first still owns the picker: its input runs, the second's does not.
+    first.key_down(&env.pending, "b").await.unwrap();
+    assert_eq!(
+        code(second.key_up(&env.pending, "b").await),
+        Some(ErrorCode::PickerActive)
+    );
+    first.key_up(&env.pending, "b").await.unwrap();
+    assert_eq!(
+        code(second.key_down(&env.pending, "a").await),
+        Some(ErrorCode::PickerActive)
+    );
+}
+
+/// An expiry that comes while the holder's next key is still on its way to
+/// the engine waits for it, and then releases it too.
+#[tokio::test]
+async fn an_expiry_never_leaves_an_in_flight_key_down_untracked() {
+    let env = start().await;
+    env.service.set_hold_timeout(Duration::from_millis(150));
+    let (mut holder, mut other) = (env.client().await, env.client().await);
+    holder.key_down(&env.tab, "Shift").await.unwrap();
+    other
+        .navigate(&env.tab, "http://fixture.test/stall")
+        .await
+        .unwrap();
+    let tab = env.tab.clone();
+    let pressing = tokio::spawn(async move { holder.key_down(&tab, "a").await });
+
+    // Long past the deadline, the press is still stuck in the engine and the
+    // expiry has not released anything under it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!pressing.is_finished());
+    assert!(!env.log().iter().any(|l| l.starts_with("release_keys")));
+
+    other
+        .navigate(&env.tab, "http://fixture.test/a")
+        .await
+        .unwrap();
+    pressing.await.unwrap().unwrap();
+    env.saw("release_keys t1 KeyA ShiftLeft").await;
+    assert_eq!(
+        env.log(),
+        [
+            "key_down t1 ShiftLeft",
+            "key_down t1 KeyA",
+            "release_keys t1 KeyA ShiftLeft",
+        ]
+    );
+}
+
+/// The log's lines that are not key holds or releases.
+fn presses(env: &Env) -> Vec<String> {
+    env.log()
+        .into_iter()
+        .filter(|l| l.starts_with("press"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_held_modifier_cannot_turn_a_press_into_a_refused_chord() {
+    let env = start().await;
+    let mut agent = env.client().await;
+    let press = |key: &'static str| steps(json!([{ "step": "press", "key": key }]));
+
+    agent.key_down(&env.tab, "Control").await.unwrap();
+    assert_eq!(
+        code(agent.press(&env.tab, None, "v").await),
+        Some(ErrorCode::BadRequest)
+    );
+    agent.key_up(&env.tab, "Control").await.unwrap();
+
+    agent.key_down(&env.tab, "Shift").await.unwrap();
+    for refused in ["Delete", "1"] {
+        assert_eq!(
+            code(agent.press(&env.tab, None, refused).await),
+            Some(ErrorCode::BadRequest),
+            "{refused}"
+        );
+    }
+    agent.key_up(&env.tab, "Shift").await.unwrap();
+
+    // The same through a workflow step, which fails before dispatch.
+    agent.key_down(&env.tab, "Meta").await.unwrap();
+    let report = agent.workflow(&env.tab, press("c")).await.unwrap();
+    assert_eq!(report.failed.unwrap().error.code, ErrorCode::BadRequest);
+    // Chords that stay legal with the modifier still go through.
+    agent.press(&env.tab, None, "a").await.unwrap();
+    assert_eq!(presses(&env), ["press t1 a"], "nothing else was dispatched");
+}
+
+#[tokio::test]
+async fn a_press_of_a_key_the_holder_holds_is_refused() {
+    let env = start().await;
+    let mut agent = env.client().await;
+    agent.key_down(&env.tab, "ArrowDown").await.unwrap();
+    assert_eq!(
+        code(agent.press(&env.tab, None, "ArrowDown").await),
+        Some(ErrorCode::BadRequest)
+    );
+    agent.press(&env.tab, None, "ArrowUp").await.unwrap();
+    assert_eq!(presses(&env), ["press t1 ArrowUp"]);
+}
+
+/// A key press that waits on the tab's gate while a takeover runs finds the
+/// lease when it gets in, and presses nothing.
+#[tokio::test]
+async fn a_key_down_queued_behind_a_takeover_does_not_hold_the_tab() {
+    let env = start().await;
+    let (mut person, mut agent, mut other) =
+        (env.host().await, env.client().await, env.client().await);
+    other
+        .navigate(&env.tab, "http://fixture.test/slowlist")
+        .await
+        .unwrap();
+    let tab = env.tab.clone();
+    let taking = tokio::spawn(async move { person.take_over(&tab).await.map(|()| person) });
+    // The takeover is stuck listing tabs, with the gate held.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let tab = env.tab.clone();
+    let pressing = tokio::spawn(async move { agent.key_down(&tab, "a").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!taking.is_finished() && !pressing.is_finished());
+
+    other
+        .navigate(&env.tab, "http://fixture.test/a")
+        .await
+        .unwrap();
+    let _person = taking.await.unwrap().unwrap();
+    assert_eq!(
+        code(pressing.await.unwrap()),
+        Some(ErrorCode::UnderHumanControl)
+    );
+    assert!(env.log().is_empty(), "{:?}", env.log());
+}
+
+/// Direct input that waits on the tab's gate while a takeover runs finds the
+/// lease when it gets in, and dispatches nothing.
+#[tokio::test]
+async fn a_press_queued_behind_a_takeover_presses_nothing() {
+    let env = start().await;
+    let (mut person, mut agent, mut other) =
+        (env.host().await, env.client().await, env.client().await);
+    other
+        .navigate(&env.tab, "http://fixture.test/slowlist")
+        .await
+        .unwrap();
+    let tab = env.tab.clone();
+    let taking = tokio::spawn(async move { person.take_over(&tab).await.map(|()| person) });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let tab = env.tab.clone();
+    let pressing = tokio::spawn(async move { agent.press(&tab, None, "a").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!taking.is_finished() && !pressing.is_finished());
+
+    other
+        .navigate(&env.tab, "http://fixture.test/a")
+        .await
+        .unwrap();
+    let _person = taking.await.unwrap().unwrap();
+    assert_eq!(
+        code(pressing.await.unwrap()),
+        Some(ErrorCode::UnderHumanControl)
+    );
+    assert!(presses(&env).is_empty(), "{:?}", env.log());
+}
+
+/// A pick start that waits on the tab's gate while a takeover runs finds the
+/// lease when it gets in, and starts nothing.
+#[tokio::test]
+async fn a_pick_start_queued_behind_a_takeover_starts_nothing() {
+    let env = start().await;
+    let (mut person, mut agent, mut other) =
+        (env.host().await, env.client().await, env.client().await);
+    other
+        .navigate(&env.pending, "http://fixture.test/pending-slowlist")
+        .await
+        .unwrap();
+    let tab = env.pending.clone();
+    let taking = tokio::spawn(async move { person.take_over(&tab).await.map(|()| person) });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let tab = env.pending.clone();
+    let picking = tokio::spawn(async move { agent.pick_start(&tab).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!taking.is_finished() && !picking.is_finished());
+
+    other
+        .navigate(&env.pending, "http://fixture.test/pending")
+        .await
+        .unwrap();
+    let mut person = taking.await.unwrap().unwrap();
+    assert_eq!(
+        code(picking.await.unwrap()),
+        Some(ErrorCode::UnderHumanControl)
+    );
+    // No pick runs: the person can start their own.
+    person.pick_start(&env.pending).await.unwrap();
+}
+
+/// A second pick start is refused before it releases anyone's keys: the
+/// picker's owner keeps its hold.
+#[tokio::test]
+async fn a_refused_second_pick_leaves_the_owners_keys_down() {
+    let env = start().await;
+    let (mut first, mut second) = (env.client().await, env.client().await);
+    first.pick_start(&env.pending).await.unwrap();
+    first.key_down(&env.pending, "Shift").await.unwrap();
+    assert_eq!(
+        code(second.pick_start(&env.pending).await),
+        Some(ErrorCode::Busy)
+    );
+    assert_eq!(env.log(), ["key_down t2 ShiftLeft"], "nothing was released");
+    first.key_up(&env.pending, "Shift").await.unwrap();
+}
+
+/// A workflow press whose target resolves slowly runs its check and its
+/// dispatch together: a key hold claimed meanwhile waits for it.
+#[tokio::test]
+async fn a_slow_workflow_press_is_not_merged_with_a_hold_claimed_meanwhile() {
+    let env = start().await;
+    let (mut agent, mut other, mut mover) =
+        (env.client().await, env.client().await, env.client().await);
+    mover
+        .navigate(&env.tab, "http://fixture.test/slowlocate")
+        .await
+        .unwrap();
+    let tab = env.tab.clone();
+    let running = tokio::spawn(async move {
+        let step = json!([{ "step": "press", "selector": "button", "key": "v" }]);
+        agent.workflow(&tab, steps(step)).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let tab = env.tab.clone();
+    let claiming = tokio::spawn(async move { other.key_down(&tab, "Control").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!running.is_finished() && !claiming.is_finished());
+    assert!(env.log().is_empty(), "{:?}", env.log());
+
+    mover
+        .navigate(&env.tab, "http://fixture.test/a")
+        .await
+        .unwrap();
+    let report = running.await.unwrap().unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    claiming.await.unwrap().unwrap();
+    // The press went first, with nothing held; Control came after it.
+    assert_eq!(env.log(), ["press t1 v", "key_down t1 ControlLeft"]);
+}
+
+/// A pick whose requester disconnects mid-start, and then fails to start,
+/// leaves the tab free of the picker.
+#[tokio::test]
+async fn a_pick_start_dropped_midway_and_failed_leaves_no_picker() {
+    let env = start().await;
+    let (mut mover, mut agent) = (env.client().await, env.client().await);
+    mover
+        .navigate(&env.tab, "http://fixture.test/slowpick")
+        .await
+        .unwrap();
+    let (tab, mut person) = (env.tab.clone(), env.client().await);
+    let starting = tokio::spawn(async move { person.pick_start(&tab).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    starting.abort();
+    let _ = starting.await;
+    mover
+        .navigate(&env.tab, "http://fixture.test/a")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Err(e) = agent.key_down(&env.tab, "a").await {
+        assert_eq!(e.code(), Some(ErrorCode::PickerActive), "{e}");
+        assert!(Instant::now() < deadline, "the tab stayed picker_active");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The connection that armed a picker is its owner: when it goes, the pick
+/// is cancelled and agent input is allowed again.
+#[tokio::test]
+async fn a_pick_ends_with_the_connection_that_armed_it() {
+    let env = start().await;
+    let (mut person, mut agent) = (env.client().await, env.client().await);
+    let mut events = env.client().await.subscribe().await.unwrap();
+    person.pick_start(&env.pending).await.unwrap();
+    assert_eq!(
+        code(agent.key_down(&env.pending, "a").await),
+        Some(ErrorCode::PickerActive)
+    );
+    drop(person);
+    event(&mut events, |e| matches!(e, Event::PickCancelled { .. })).await;
+    agent.key_down(&env.pending, "a").await.unwrap();
+}
+
+/// Taking a tab its connection already holds again keeps that connection's
+/// keys down.
+#[tokio::test]
+async fn retaking_a_held_tab_keeps_the_holders_keys_down() {
+    let env = start().await;
+    let mut person = env.host().await;
+    person.take_over(&env.tab).await.unwrap();
+    person.key_down(&env.tab, "Shift").await.unwrap();
+    person.take_over(&env.tab).await.unwrap();
+    assert_eq!(env.log(), ["key_down t1 ShiftLeft"], "nothing was released");
+    person.key_up(&env.tab, "Shift").await.unwrap();
+}
+
+/// A refused takeover does not interrupt the lease holder's keys.
+#[tokio::test]
+async fn a_refused_takeover_leaves_the_lease_holders_keys_down() {
+    let env = start().await;
+    // Two host connections: only a host may take over, and the second is
+    // refused because the first holds the lease.
+    let (mut person, mut other) = (env.host().await, env.host().await);
+    person.take_over(&env.tab).await.unwrap();
+    person.key_down(&env.tab, "Shift").await.unwrap();
+    assert_eq!(
+        code(other.take_over(&env.tab).await),
+        Some(ErrorCode::UnderHumanControl)
+    );
+    assert_eq!(env.log(), ["key_down t1 ShiftLeft"], "nothing was released");
+    person.key_up(&env.tab, "Shift").await.unwrap();
+}

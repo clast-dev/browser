@@ -363,6 +363,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         "click" => &[TAB, ("ref", Kind::Str, true)],
         "type" | "fill" => &[TAB, ("ref", Kind::Str, true), ("text", Kind::Str, true)],
         "press" => &[TAB, ("ref", Kind::Str, false), ("key", Kind::Str, true)],
+        "key_down" | "key_up" => &[TAB, ("key", Kind::Str, true)],
         "screenshot" => &[
             TAB,
             ("ref", Kind::Str, false),
@@ -989,6 +990,22 @@ impl Session {
                     state(c, &tab, &mut broken).await
                 ))]
             }
+            "key_down" | "key_up" => {
+                let down = name == "key_down";
+                let done = if down {
+                    c.key_down(&tab, arg("key")).await
+                } else {
+                    c.key_up(&tab, arg("key")).await
+                };
+                main.capture(c);
+                done?;
+                vec![text_item(format!(
+                    "{} {}\n{}",
+                    if down { "holding" } else { "released" },
+                    arg("key"),
+                    state(c, &tab, &mut broken).await
+                ))]
+            }
             "fill" => {
                 let value = c.fill(&tab, arg("ref"), arg("text")).await;
                 main.capture(c);
@@ -1585,6 +1602,16 @@ fn tools() -> Value {
             "name": "press",
             "description": format!("Press a key or chord in the focused element, after focusing the element by ref when given. {KEY_NOTE}"),
             "inputSchema": schema(json!({ "tab": tab, "ref": r#ref, "key": { "type": "string", "description": "Such as Enter, Tab, Delete, ArrowDown, Shift+Tab or Mod+A." } }), &["tab", "key"]),
+        },
+        {
+            "name": "key_down",
+            "description": "Press one key and leave it down: a letter, a digit, a named key or a modifier (Alt, Control, Meta, Shift). Until the last held key goes up with key_up, this session owns the tab's input and other sessions' input answers input_busy; reads still work. Held keys are released after 30 seconds without key input, when the session ends, or when a person takes the tab. A held modifier applies to the keys pressed after it.",
+            "inputSchema": schema(json!({ "tab": tab, "key": { "type": "string", "description": "One key, such as Shift, a or ArrowDown." } }), &["tab", "key"]),
+        },
+        {
+            "name": "key_up",
+            "description": "Release a key this session holds with key_down.",
+            "inputSchema": schema(json!({ "tab": tab, "key": { "type": "string", "description": "The key to release, as key_down named it." } }), &["tab", "key"]),
         },
         {
             "name": "fill",
