@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 use crate::{
-    Area, Bounds, Capability, Chord, CloseReason, Context, EVENT_BUFFER, Engine, EngineError,
-    HeldKey, LoadState, PageSnapshot, PointFrame, Pointer, Result, Screenshot, SelectedOption,
-    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver,
+    Area, Bounds, Capability, Chord, CloseReason, Context, Dialog, DialogKind, EVENT_BUFFER,
+    Engine, EngineError, HeldKey, LoadState, PageSnapshot, PointFrame, Pointer, Result, Screenshot,
+    SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -51,6 +52,7 @@ impl Engine for LoggingEngine {
             Capability::Press,
             Capability::SelectOption,
             Capability::Paste,
+            Capability::Dialogs,
             Capability::Pointer,
         ]
     }
@@ -121,6 +123,8 @@ struct Page {
     picking: bool,
     /// Key codes held down, in press order.
     held: Vec<String>,
+    /// The open dialog; a new document ends it.
+    dialog: Option<Dialog>,
     /// Where the pointer is while its button is down.
     button: Option<[f64; 2]>,
 }
@@ -139,6 +143,7 @@ impl Page {
     fn commit(&mut self) {
         self.revision += 1;
         self.current_ref = None;
+        self.dialog = None;
     }
 
     /// A new document ends the pick; whether there was one.
@@ -246,6 +251,7 @@ impl Context for FakeContext {
                     current_ref: None,
                     picking: false,
                     held: Vec::new(),
+                    dialog: None,
                     button: None,
                 },
             ));
@@ -442,13 +448,53 @@ impl Context for FakeContext {
 
     /// A tab whose URL contains `stall` takes its time to press a key, until
     /// it navigates away, so tests can hold a press in flight.
-    /// Only a logging context presses: the line is `press t1 <chord>`.
+    /// Only a logging context presses: the line is `press t1 <chord>`. On a
+    /// tab whose URL contains `dialog`, `Enter` opens an alert saying
+    /// `pressed Enter` and the press returns [`EngineError::DialogOpened`], as
+    /// a click that opens one does in a browser.
     async fn press(&self, tab: &TabId, _: Option<&str>, key: &Chord) -> Result<()> {
         if self.log.is_none() {
             return Err(EngineError::Unsupported(Capability::Press));
         }
-        self.with_page(tab, |_| ())?;
+        let key = key.to_string();
+        let dialog = self.with_page(tab, |page| {
+            let opens = key == "Enter" && page.history[page.index].0.contains("dialog");
+            opens.then(|| {
+                let dialog = Dialog {
+                    kind: DialogKind::Alert,
+                    url: page.history[page.index].0.clone(),
+                    message: format!("pressed {key}"),
+                    default_prompt: None,
+                };
+                page.dialog = Some(dialog.clone());
+                dialog
+            })
+        })?;
         self.log(format!("press {} {key}", tab.0));
+        if let Some(dialog) = dialog {
+            self.emit(tab, TabEventKind::DialogOpened(dialog.clone()));
+            return Err(EngineError::DialogOpened(dialog));
+        }
+        Ok(())
+    }
+
+    async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {
+        self.with_page(tab, |page| page.dialog.clone())
+    }
+
+    /// Logs `answer_dialog t1 accept|dismiss [text]`.
+    async fn answer_dialog(&self, tab: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
+        if self.log.is_none() {
+            return Err(EngineError::Unsupported(Capability::Dialogs));
+        }
+        let open = self.with_page(tab, |page| page.dialog.take().is_some())?;
+        if !open {
+            return Err(EngineError::NoDialog(tab.0.clone()));
+        }
+        let verdict = if accept { "accept" } else { "dismiss" };
+        let text = text.map(|t| format!(" {t}")).unwrap_or_default();
+        self.log(format!("answer_dialog {} {verdict}{text}", tab.0));
+        self.emit(tab, TabEventKind::DialogClosed);
         Ok(())
     }
 

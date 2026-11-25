@@ -248,6 +248,55 @@ it. Chromium implements both; a host
 declares `select_option` and `paste`, and hosted WebKit doesn't yet, so it
 answers `unsupported`. Neither is a workflow step yet.
 
+### Dialogs
+
+A click, key, navigation or workflow step that opens a modal JavaScript
+dialog (`alert`, `confirm`, `prompt`, or a page's `beforeunload` prompt)
+does not wait for it to close. It returns at once, as a result and not a
+failure, with the dialog's kind and its message (and a prompt's default
+text) between the usual untrusted markers: `Reply::DialogOpen` on the wire
+and `Error::DialogOpened` from the SDK (the call ran). MCP returns a normal
+(not error) result that starts `dialog_open: the action ran and opened a
+KIND dialog` and then `message:` and the marked text; the CLI prints
+`dialog_open: KIND` and the marked message on stdout and exits 0. A
+workflow stops at that step with the later ones unrun, and the failed step
+is `dialog_open` with the same text. The text is shown as the page gave it:
+#812's redaction of dialog text waits until workflow secrets exist, and none
+do yet.
+
+`answer_dialog` (SDK: `Client::answer_dialog`, MCP: `answer_dialog`, CLI:
+`answer-dialog TAB accept|dismiss [TEXT]`) accepts (OK) or dismisses
+(Cancel) it. `TEXT` answers a prompt and is ignored by other dialogs;
+accepting a prompt without `TEXT` answers the default text the prompt shows.
+With no dialog open it is `no_dialog`. It is input like the rest: a hold or
+the picker of another connection, or a person's lease, refuses it as they
+refuse a click.
+
+While a dialog is open on a tab, every other change to it, from any
+connection, answers `dialog_open` before anything runs: `navigate`, `back`,
+`forward`, `reload`, `stop`, `click`, `type`, `press`, `fill`,
+`select_option`, `paste`, `pointer` (every gesture), `key_down`, `key_up`,
+`pick_start`, `pick_cancel` and workflows. Only `answer_dialog` and closing the tab pass. On Chromium
+the page is blocked, so reads that need it (`snapshot`, `screenshot`,
+`response_body`, a workflow's `wait` and `assert`) fail at once with
+`dialog_open` instead of hanging; tab info, the tab list, console and
+network still work. A hosted workspace's reads go to the host, which
+decides: the service refuses only changes. A dialog the page opens on its
+own (a timer, its load) counts the same: the next change gets
+`dialog_open`, and a subscriber gets `dialog_opened` and later
+`dialog_closed` events. A dialog the person closes, a new document, or the
+page going away ends it. A tab with a dialog open is not unloaded when idle.
+
+Chromium needs no setup and sees a call that opens a dialog end at once,
+even though the browser holds back its own reply. `beforeunload` shows up
+after a navigation, reload or history step away from a page that set a
+handler and had a click, as in a browser. A host declares `dialogs`: it
+reports `dialog_opened` and `dialog_closed` events, answers the call that
+opened a dialog with the error `dialog_open` after the `dialog_opened`
+event, and runs `answer_dialog`. A host that doesn't declare it answers
+`unsupported`, and hosted WebKit doesn't yet. Frames other than the main
+one are not distinguished: a dialog from an iframe counts for the tab.
+
 ### Holding keys
 
 `key_down` presses one key and leaves it down; `key_up` releases it (SDK:

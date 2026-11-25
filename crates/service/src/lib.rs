@@ -22,13 +22,15 @@ use clast_browser_engine::{
     TabId,
 };
 use clast_browser_protocol::{
-    Area, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode,
-    Joinable, Level, NetworkLog, NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply,
-    ReplyIdentity, ResponseBody, Role, ServerMessage, Snapshot, TabEntry, Untrusted, Usage,
-    WorkspaceEngine, monotonic_now_ms,
+    Area, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog, DialogKind,
+    ErrorBody, ErrorCode, Joinable, Level, NetworkLog, NetworkRequest, Notice, Op, Outcome,
+    PROTOCOL_VERSION, Reply, ReplyIdentity, ResponseBody, Role, ServerMessage, Snapshot, TabEntry,
+    Untrusted, Usage, WorkspaceEngine, monotonic_now_ms,
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
-use clast_browser_protocol::{Event, EvidenceHandle, EvidenceKind, Target, WorkflowReport};
+use clast_browser_protocol::{
+    Event, EvidenceHandle, EvidenceKind, FailedStep, Target, WorkflowReport,
+};
 use clast_browser_protocol::{Gesture, InputPath, Origin, Unit};
 use clast_browser_protocol::{
     MarkerOutline, Note, NoteAnswer, NoteMarkers, NoteStatus, NoteStatus as S,
@@ -1444,6 +1446,11 @@ impl<E: Engine> Service<E> {
             return (Err(error(EngineError::UnknownTab(tab))), restarted);
         }
         let mutates = lease::mutates(&op);
+        // A dialog refuses every change but its answer, and a tab's close.
+        // A workflow is refused whole: it would stop at its first step.
+        let refused_by_dialog = (mutates || matches!(op, Op::Workflow { .. }))
+            && !matches!(op, Op::AnswerDialog { .. } | Op::CloseTab { .. })
+            && caps.contains(&Capability::Dialogs);
         let closes = matches!(op, Op::CloseTab { .. });
         let mut person_closes = None;
         let input = holds::is_input(&op);
@@ -1478,6 +1485,11 @@ impl<E: Engine> Service<E> {
                     if input && let Err(e) = ws.check_input(conn, &client) {
                         return (Err(e), restarted);
                     }
+                    if refused_by_dialog
+                        && let Some(dialog) = open_dialog(context.as_ref(), &id).await
+                    {
+                        return (Err(self.dialog_refusal(dialog)), restarted);
+                    }
                     if closes && *access == Access::Host {
                         person_closes = Some(client);
                     }
@@ -1497,7 +1509,7 @@ impl<E: Engine> Service<E> {
         // The operation itself reloads an unloaded tab; tell the client
         // that its page state is gone.
         let (result, reload) =
-            clast_browser_engine::reporting_reload(self.execute(ws, &context, epoch, conn, op))
+            clast_browser_engine::reporting_reload(self.executing(ws, &context, epoch, conn, op))
                 .await;
         let crashed = match &result {
             Err(e) => Some(e),
@@ -1520,7 +1532,10 @@ impl<E: Engine> Service<E> {
         (result, restarted.or(reloaded))
     }
 
-    async fn execute(
+    /// [`Service::execute`] with its dialog outcomes made replies: a call
+    /// that opened a dialog ran, so it answers [`Reply::DialogOpen`], and a
+    /// call a dialog refused answers the error that names it.
+    async fn executing(
         &self,
         entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
         ws: &Arc<Ctx<E::Context>>,
@@ -1528,6 +1543,47 @@ impl<E: Engine> Service<E> {
         conn: u64,
         op: Op,
     ) -> Result<Reply, ErrorBody> {
+        // Boxed: its future is large, and a workflow nests more under it.
+        match Box::pin(self.execute(entry, ws, epoch, conn, op)).await {
+            Ok(reply) => Ok(reply),
+            Err(Failure::Opened(dialog)) => Ok(Reply::DialogOpen {
+                dialog: wire_dialog(dialog, &self.nonce),
+            }),
+            Err(failure) => Err(self.failed(failure)),
+        }
+    }
+
+    /// The error a failure is, outside the one place a dialog is a reply.
+    fn failed(&self, failure: Failure) -> ErrorBody {
+        match failure {
+            Failure::Error(e) => e,
+            // A workflow step that opened one failed there, and says why.
+            Failure::Refused(dialog) | Failure::Opened(dialog) => self.dialog_refusal(dialog),
+        }
+    }
+
+    /// [`ErrorCode::DialogOpen`] naming the dialog, its text marked as the
+    /// page's.
+    fn dialog_refusal(&self, dialog: clast_browser_engine::Dialog) -> ErrorBody {
+        let kind = dialog.kind.name();
+        let view = wire_dialog(dialog, &self.nonce);
+        let mut message =
+            format!("a {kind} dialog is open in this tab; answer it with answer_dialog\n");
+        message += &view.message.marked();
+        if let Some(prompt) = &view.default_prompt {
+            message += &format!("\nits default prompt text:\n{}", prompt.marked());
+        }
+        err(ErrorCode::DialogOpen, &message)
+    }
+
+    async fn execute(
+        &self,
+        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        ws: &Arc<Ctx<E::Context>>,
+        epoch: u32,
+        conn: u64,
+        op: Op,
+    ) -> Result<Reply, Failure> {
         let workspace = entry.id.as_str();
         match op {
             Op::CreateWorkspace { .. }
@@ -1539,11 +1595,11 @@ impl<E: Engine> Service<E> {
             | Op::ListGrants
             | Op::RevokeGrant { .. } => unreachable!("handled in run"),
             Op::OpenTab { url } => {
-                let tab = ws.open_tab(url.as_deref()).await.map_err(error)?;
+                let tab = ws.open_tab(url.as_deref()).await.map_err(fail)?;
                 Ok(Reply::Tab { tab: tab.0 })
             }
             Op::TabInfo { tab } => {
-                let info = ws.tab_info(&TabId(tab)).await.map_err(error)?;
+                let info = ws.tab_info(&TabId(tab)).await.map_err(fail)?;
                 Ok(Reply::TabInfo {
                     title: self.untrusted(&info.url, info.title),
                     url: info.url,
@@ -1553,7 +1609,7 @@ impl<E: Engine> Service<E> {
                 })
             }
             Op::ListTabs => {
-                let tabs = ws.list_tabs().await.map_err(error)?;
+                let tabs = ws.list_tabs().await.map_err(fail)?;
                 let tabs = tabs
                     .into_iter()
                     .map(|(tab, info)| TabEntry {
@@ -1573,7 +1629,7 @@ impl<E: Engine> Service<E> {
                 Ok(Reply::Tabs { tabs })
             }
             Op::Usage => {
-                let usage = ws.usage().await.map_err(error)?;
+                let usage = ws.usage().await.map_err(fail)?;
                 Ok(Reply::Usage(Usage {
                     loaded_tabs: usage.loaded_tabs as u64,
                     unloaded_tabs: usage.unloaded_tabs as u64,
@@ -1581,7 +1637,7 @@ impl<E: Engine> Service<E> {
                 }))
             }
             Op::CloseTab { tab } => {
-                ws.close_tab(&TabId(tab.clone())).await.map_err(error)?;
+                ws.close_tab(&TabId(tab.clone())).await.map_err(fail)?;
                 let client = client_tab(tab, epoch);
                 entry.leases.remove(&client);
                 entry.holds.remove(&client);
@@ -1590,23 +1646,23 @@ impl<E: Engine> Service<E> {
                 Ok(Reply::Done)
             }
             Op::Navigate { tab, url } => {
-                ws.navigate(&TabId(tab), &url).await.map_err(error)?;
+                ws.navigate(&TabId(tab), &url).await.map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::Back { tab } => {
-                ws.back(&TabId(tab)).await.map_err(error)?;
+                ws.back(&TabId(tab)).await.map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::Forward { tab } => {
-                ws.forward(&TabId(tab)).await.map_err(error)?;
+                ws.forward(&TabId(tab)).await.map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::Reload { tab } => {
-                ws.reload(&TabId(tab)).await.map_err(error)?;
+                ws.reload(&TabId(tab)).await.map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::Stop { tab } => {
-                ws.stop(&TabId(tab)).await.map_err(error)?;
+                ws.stop(&TabId(tab)).await.map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::Snapshot { tab, scope } => {
@@ -1616,9 +1672,9 @@ impl<E: Engine> Service<E> {
                     Some(Target::Ref(r)) => Some(r.clone()),
                     Some(Target::Selector(s)) => {
                         if !self.caps(entry).contains(&Capability::Locate) {
-                            return Err(error(EngineError::Unsupported(Capability::Locate)));
+                            return Err(error(EngineError::Unsupported(Capability::Locate)).into());
                         }
-                        let found = ws.locate(&tab, s).await.map_err(error)?;
+                        let found = ws.locate(&tab, s).await.map_err(fail)?;
                         Some(found.ok_or_else(|| ErrorBody {
                             code: ErrorCode::NoMatch,
                             message: format!("no element matches the selector {s}"),
@@ -1629,7 +1685,7 @@ impl<E: Engine> Service<E> {
                     Some(r) => ws.snapshot_root(&tab, r).await,
                     None => ws.snapshot(&tab).await,
                 }
-                .map_err(error)?;
+                .map_err(fail)?;
                 let (text, omitted) = scope::apply(&snap.text, &scope);
                 Ok(Reply::Snapshot(Snapshot {
                     content: self.untrusted(&snap.url, text),
@@ -1642,7 +1698,7 @@ impl<E: Engine> Service<E> {
                 let client = client_tab(tab.clone(), epoch);
                 let _gate = entry.input_gate(conn, &client).await?;
                 entry.holds.check_button_up(&client)?;
-                ws.click(&TabId(tab), &r#ref).await.map_err(error)?;
+                ws.click(&TabId(tab), &r#ref).await.map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::Type { tab, r#ref, text } => {
@@ -1651,7 +1707,7 @@ impl<E: Engine> Service<E> {
                     .await?;
                 ws.type_text(&TabId(tab), &r#ref, &text)
                     .await
-                    .map_err(error)?;
+                    .map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::Press { tab, r#ref, key } => {
@@ -1661,7 +1717,7 @@ impl<E: Engine> Service<E> {
                 entry.holds.check_press(conn, &client, &chord)?;
                 ws.press(&TabId(tab), r#ref.as_deref(), &chord)
                     .await
-                    .map_err(error)?;
+                    .map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::Fill { tab, r#ref, text } => {
@@ -1672,8 +1728,8 @@ impl<E: Engine> Service<E> {
                 // Read before the change, so no error follows a fill that
                 // ran. A fill that saw its document change fails stale, so
                 // this is the readback's origin.
-                let url = ws.tab_info(&tab).await.map_err(error)?.url;
-                let value = ws.fill(&tab, &r#ref, &text).await.map_err(error)?;
+                let url = ws.tab_info(&tab).await.map_err(fail)?.url;
+                let value = ws.fill(&tab, &r#ref, &text).await.map_err(fail)?;
                 Ok(Reply::Filled {
                     value: self.untrusted(&url, value),
                 })
@@ -1684,11 +1740,11 @@ impl<E: Engine> Service<E> {
                     .await?;
                 let tab = TabId(tab);
                 // Read before the change, as for a fill.
-                let url = ws.tab_info(&tab).await.map_err(error)?.url;
+                let url = ws.tab_info(&tab).await.map_err(fail)?.url;
                 let selected = ws
                     .select_option(&tab, &r#ref, &option)
                     .await
-                    .map_err(error)?;
+                    .map_err(fail)?;
                 Ok(Reply::Selected {
                     value: self.untrusted(&url, selected.value),
                     label: self.untrusted(&url, selected.label),
@@ -1700,7 +1756,18 @@ impl<E: Engine> Service<E> {
                     .await?;
                 ws.paste(&TabId(tab), r#ref.as_deref(), &text)
                     .await
-                    .map_err(error)?;
+                    .map_err(fail)?;
+                Ok(Reply::Done)
+            }
+            Op::AnswerDialog { tab, accept, text } => {
+                // Input like the rest (lease, hold and picker checks), but
+                // the one change a dialog does not refuse.
+                let _gate = entry
+                    .input_gate(conn, &client_tab(tab.clone(), epoch))
+                    .await?;
+                ws.answer_dialog(&TabId(tab), accept, text.as_deref())
+                    .await
+                    .map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::Pointer {
@@ -1753,7 +1820,7 @@ impl<E: Engine> Service<E> {
                 let held = entry.holds.claim(conn, &client, &key)?;
                 if let Err(e) = ws.key_down(&TabId(tab), &held).await {
                     entry.holds.forget(&client, &held);
-                    return Err(error(e));
+                    return Err(fail(e));
                 }
                 self.hold_timer(entry, &client);
                 Ok(Reply::Done)
@@ -1765,7 +1832,7 @@ impl<E: Engine> Service<E> {
                 entry.leases.check(conn, &client)?;
                 entry.check_input(conn, &client)?;
                 let held = entry.holds.find(conn, &client, &key)?;
-                ws.key_up(&TabId(tab), &held).await.map_err(error)?;
+                ws.key_up(&TabId(tab), &held).await.map_err(fail)?;
                 entry.holds.forget(&client, &held);
                 self.hold_timer(entry, &client);
                 Ok(Reply::Done)
@@ -1778,7 +1845,7 @@ impl<E: Engine> Service<E> {
                 let open: HashSet<String> = ws
                     .list_tabs()
                     .await
-                    .map_err(error)?
+                    .map_err(fail)?
                     .into_iter()
                     .map(|(t, _)| client_tab(t.0, epoch))
                     .collect();
@@ -1799,7 +1866,7 @@ impl<E: Engine> Service<E> {
                 if let Some(url) = reload {
                     clast_browser_engine::report_reload(url);
                 }
-                selected.map_err(error)?;
+                selected.map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::Screenshot { tab, area } => {
@@ -1808,11 +1875,11 @@ impl<E: Engine> Service<E> {
                     Area::FullPage => clast_browser_engine::Area::FullPage,
                     Area::Element(r) => clast_browser_engine::Area::Element(r),
                 };
-                let shot = ws.screenshot(&TabId(tab), &area).await.map_err(error)?;
+                let shot = ws.screenshot(&TabId(tab), &area).await.map_err(fail)?;
                 Ok(screenshot_reply(shot))
             }
             Op::Console { tab, min_level } => {
-                let all = ws.console(&TabId(tab)).await.map_err(error)?;
+                let all = ws.console(&TabId(tab)).await.map_err(fail)?;
                 let min = min_level.unwrap_or(Level::Debug);
                 let messages = all
                     .entries
@@ -1835,7 +1902,7 @@ impl<E: Engine> Service<E> {
                 url_contains,
                 failed_only,
             } => {
-                let all = ws.network(&TabId(tab)).await.map_err(error)?;
+                let all = ws.network(&TabId(tab)).await.map_err(fail)?;
                 let requests = all
                     .entries
                     .into_iter()
@@ -1867,7 +1934,7 @@ impl<E: Engine> Service<E> {
                 let body = ws
                     .response_body(&TabId(tab), &request, max)
                     .await
-                    .map_err(error)?;
+                    .map_err(fail)?;
                 let (text, base64) = match body.content {
                     BodyContent::Text(t) => (Some(self.untrusted(&body.url, t)), None),
                     BodyContent::Binary(b) => (
@@ -1905,7 +1972,7 @@ impl<E: Engine> Service<E> {
                 // A running pick refuses a second start, as the engine
                 // would, before anyone's keys are released.
                 if entry.events.pickers.is_armed(&client) {
-                    return Err(error(EngineError::Busy(format!(
+                    return Err(fail(EngineError::Busy(format!(
                         "a pick is already running in tab {client}"
                     ))));
                 }
@@ -1918,7 +1985,7 @@ impl<E: Engine> Service<E> {
                     if let Some(id) = armed {
                         entry.events.pickers.disarm_if(&client, id);
                     }
-                    return Err(error(e));
+                    return Err(fail(e));
                 }
                 if let Some(id) = armed {
                     entry.events.pickers.started(&client, id);
@@ -1934,11 +2001,11 @@ impl<E: Engine> Service<E> {
                 entry.leases.check(conn, &client)?;
                 cancel_pick(entry, ws.as_ref(), &TabId(tab), &client)
                     .await
-                    .map_err(error)?;
+                    .map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::ChromiumTraceStart { tab } => {
-                ws.trace_start(&TabId(tab)).await.map_err(error)?;
+                ws.trace_start(&TabId(tab)).await.map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::ChromiumTraceStop { tab } => {
@@ -1956,7 +2023,7 @@ impl<E: Engine> Service<E> {
             Op::ChromiumRecordStart { tab } => {
                 let dir = self.files_dir.join(Kind::Recording.dir());
                 let file = new_file(&dir, Kind::Recording, workspace).map_err(dir_error(&dir))?;
-                ws.record_start(&TabId(tab), &file).await.map_err(error)?;
+                ws.record_start(&TabId(tab), &file).await.map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::ChromiumRecordStop { tab } => {
@@ -1993,7 +2060,7 @@ impl<E: Engine> Service<E> {
                 };
                 let tab = TabId(tab);
                 let caps = self.caps(entry);
-                let (passed, failed) = workflow::run(
+                let (passed, failed) = Box::pin(workflow::run(
                     ws.as_ref(),
                     &caps,
                     &tab,
@@ -2001,8 +2068,12 @@ impl<E: Engine> Service<E> {
                     &entry.holds,
                     &client,
                     steps,
-                )
+                ))
                 .await;
+                let failed = failed.map(|(step, failure)| FailedStep {
+                    step,
+                    error: self.failed(failure),
+                });
                 let info = ws.tab_info(&tab).await.ok();
                 let evidence = self.capture(entry, ws, epoch, &tab).await;
                 Ok(Reply::Workflow(WorkflowReport {
@@ -2015,12 +2086,14 @@ impl<E: Engine> Service<E> {
                     evidence,
                 }))
             }
-            Op::Evidence { handle } => lock(&entry.evidence).get(epoch, &handle),
+            Op::Evidence { handle } => lock(&entry.evidence)
+                .get(epoch, &handle)
+                .map_err(Failure::from),
             // The connection serves it before it gets here, when the
             // engine has events at all ([`capability`] refuses it otherwise).
-            Op::Subscribe => Err(error(EngineError::Unsupported(Capability::Events))),
+            Op::Subscribe => Err(fail(EngineError::Unsupported(Capability::Events))),
             Op::Takeover { tab } => {
-                ws.tab_info(&TabId(tab.clone())).await.map_err(error)?;
+                ws.tab_info(&TabId(tab.clone())).await.map_err(fail)?;
                 let client = client_tab(tab.clone(), epoch);
                 // The person's lease starts after the agent's keys are up,
                 // and no key press claims before it: the gate is held from
@@ -2051,7 +2124,7 @@ impl<E: Engine> Service<E> {
                 let open: HashSet<String> = ws
                     .list_tabs()
                     .await
-                    .map_err(error)?
+                    .map_err(fail)?
                     .into_iter()
                     .map(|(t, _)| client_tab(t.0, epoch))
                     .collect();
@@ -2068,7 +2141,9 @@ impl<E: Engine> Service<E> {
                 let client = client_tab(tab.clone(), epoch);
                 match entry.leases.holder(&client) {
                     None => return Ok(Reply::Done),
-                    Some(holder) if holder != conn => return Err(lease::under_control(&client)),
+                    Some(holder) if holder != conn => {
+                        return Err(lease::under_control(&client).into());
+                    }
                     Some(_) => {}
                 }
                 hand_back(entry, Some((ws, TabId(tab))), client, false).await?;
@@ -2084,7 +2159,7 @@ impl<E: Engine> Service<E> {
                 // The text is checked first, as `note_create` does.
                 check_text(&text)?;
                 if screenshot && !self.caps(entry).contains(&Capability::Screenshot) {
-                    return Err(error(EngineError::Unsupported(Capability::Screenshot)));
+                    return Err(fail(EngineError::Unsupported(Capability::Screenshot)));
                 }
                 let pin = (tab.clone(), r#ref);
                 let (note, place, pinned) = self
@@ -2109,24 +2184,26 @@ impl<E: Engine> Service<E> {
                 tab,
                 note_ids,
                 outline,
-            } => {
-                set_note_markers(
-                    ws.as_ref(),
-                    &entry.notes,
-                    epoch,
-                    TabId(tab),
-                    note_ids,
-                    outline,
-                )
-                .await
+            } => set_note_markers(
+                ws.as_ref(),
+                &entry.notes,
+                epoch,
+                TabId(tab),
+                note_ids,
+                outline,
+            )
+            .await
+            .map_err(Failure::from),
+            Op::NoteAck { note } => {
+                note_step(entry, epoch, &note, &[S::Open], S::Acknowledged).map_err(Failure::from)
             }
-            Op::NoteAck { note } => note_step(entry, epoch, &note, &[S::Open], S::Acknowledged),
             Op::NoteResolve { note } => {
                 let from = &[S::Open, S::Acknowledged, S::Answered];
-                note_step(entry, epoch, &note, from, S::Resolved)
+                note_step(entry, epoch, &note, from, S::Resolved).map_err(Failure::from)
             }
             Op::NoteReopen { note } => {
                 note_step(entry, epoch, &note, &[S::Answered, S::Resolved], S::Open)
+                    .map_err(Failure::from)
             }
             Op::NoteAnswer { note, text } => {
                 check_text(&text)?;
@@ -2146,12 +2223,12 @@ impl<E: Engine> Service<E> {
             }
             // The connection serves it before it gets here, when the engine
             // has events at all.
-            Op::NoteClaims { .. } => Err(error(EngineError::Unsupported(Capability::Events))),
+            Op::NoteClaims { .. } => Err(fail(EngineError::Unsupported(Capability::Events))),
             // A tab that closes after this check sends `tab_closed` down
             // the claims connection, which ends the claim there.
             Op::NoteClaim { tab } => {
                 let id = TabId(tab.clone());
-                ws.tab_info(&id).await.map_err(error)?;
+                ws.tab_info(&id).await.map_err(fail)?;
                 let client = client_tab(tab, epoch);
                 let fresh = entry.events.claims.claim(conn, &client)?;
                 // A close or crash recorded between the check and the claim
@@ -2163,7 +2240,7 @@ impl<E: Engine> Service<E> {
                         if fresh {
                             entry.events.claims.forget(conn, &client);
                         }
-                        Err(error(e))
+                        Err(fail(e))
                     }
                     _ => {
                         if fresh {
@@ -2864,6 +2941,12 @@ async fn cancel_pick<C: Context>(
     Ok(())
 }
 
+/// The dialog open in the tab, if its engine says so. An engine without
+/// dialogs, or a tab it does not know, has none.
+async fn open_dialog<C: Context>(ws: &C, tab: &str) -> Option<clast_browser_engine::Dialog> {
+    ws.dialog(&TabId(tab.to_owned())).await.ok().flatten()
+}
+
 /// The tab in the workspace's current context, if it is there.
 async fn live_tab<C: Context>(entry: &WorkspaceEntry<C>, client: &str) -> Option<(Arc<C>, TabId)> {
     let (context, epoch) = {
@@ -2928,14 +3011,14 @@ pub(crate) async fn point<C: Context>(
     r: &str,
     pointer: &Pointer,
     frame: PointFrame,
-) -> Result<(), ErrorBody> {
+) -> Result<(), Failure> {
     let call = ctx.pointer(tab, r, pointer, frame);
     if !matches!(pointer, Pointer::Drag(_)) {
-        return call.await.map_err(error);
+        return call.await.map_err(fail);
     }
     match gestures.run(client, call).await {
-        Some(done) => done.map_err(error),
-        None => Err(holds::interrupted(client)),
+        Some(done) => done.map_err(fail),
+        None => Err(holds::interrupted(client).into()),
     }
 }
 
@@ -2952,6 +3035,31 @@ pub(crate) fn chord(key: &str) -> Result<Chord, ErrorBody> {
         code: ErrorCode::BadRequest,
         message,
     })
+}
+
+/// Why a call failed, for the one place that tells a dialog it opened from
+/// an error: [`Service::executing`].
+pub(crate) enum Failure {
+    Error(ErrorBody),
+    /// A dialog was open, so the call did not run.
+    Refused(clast_browser_engine::Dialog),
+    /// The call opened a dialog, or one opened while it ran.
+    Opened(clast_browser_engine::Dialog),
+}
+
+impl From<ErrorBody> for Failure {
+    fn from(e: ErrorBody) -> Self {
+        Failure::Error(e)
+    }
+}
+
+/// [`error`], keeping the dialog a dialog failure carries.
+pub(crate) fn fail(e: EngineError) -> Failure {
+    match e {
+        EngineError::DialogOpen(dialog) => Failure::Refused(dialog),
+        EngineError::DialogOpened(dialog) => Failure::Opened(dialog),
+        e => Failure::Error(error(e)),
+    }
 }
 
 fn error(e: EngineError) -> ErrorBody {
@@ -2979,6 +3087,8 @@ fn error(e: EngineError) -> ErrorBody {
             Refusal::InFrame => ErrorCode::InFrame,
             Refusal::GeometryChanged => ErrorCode::GeometryChanged,
         },
+        EngineError::DialogOpen(_) | EngineError::DialogOpened(_) => ErrorCode::DialogOpen,
+        EngineError::NoDialog(_) => ErrorCode::NoDialog,
         EngineError::Engine(_) => ErrorCode::Engine,
     };
     ErrorBody {
@@ -3279,6 +3389,27 @@ fn streamed_notice(notice: &Notice) -> Notice {
     }
 }
 
+/// A dialog with its text marked as page text of the origin of the document
+/// that opened it.
+fn wire_dialog(dialog: clast_browser_engine::Dialog, nonce: &str) -> Dialog {
+    use clast_browser_engine::DialogKind as K;
+    let untrusted = |text| Untrusted {
+        origin: origin(&dialog.url),
+        nonce: nonce.to_owned(),
+        text,
+    };
+    Dialog {
+        kind: match dialog.kind {
+            K::Alert => DialogKind::Alert,
+            K::Confirm => DialogKind::Confirm,
+            K::Prompt => DialogKind::Prompt,
+            K::BeforeUnload => DialogKind::BeforeUnload,
+        },
+        message: untrusted(dialog.message.clone()),
+        default_prompt: dialog.default_prompt.clone().map(untrusted),
+    }
+}
+
 /// An engine's tab event as the workspace's clients see it in `epoch`,
 /// titles marked as page text with the service's `nonce`.
 fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> Event {
@@ -3327,6 +3458,11 @@ fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> E
         },
         K::PickCancelled => Event::PickCancelled { tab },
         K::NoteAnchorLost => Event::NoteAnchorLost { tab },
+        K::DialogOpened(dialog) => Event::DialogOpened {
+            tab,
+            dialog: wire_dialog(dialog, nonce),
+        },
+        K::DialogClosed => Event::DialogClosed { tab },
         K::Missed => Event::Lagged { missed: None },
     }
 }
@@ -3358,6 +3494,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::SelectOption { tab, .. }
         | Op::Paste { tab, .. }
         | Op::Pointer { tab, .. }
+        | Op::AnswerDialog { tab, .. }
         | Op::KeyDown { tab, .. }
         | Op::KeyUp { tab, .. }
         | Op::Screenshot { tab, .. }
@@ -3447,6 +3584,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Forward { .. }
         | Op::Stop { .. }
         | Op::PickCancel { .. }
+        // An unloaded tab has no dialog to answer, and is not loaded for one.
+        | Op::AnswerDialog { .. }
         | Op::Console { .. }
         | Op::Network { .. }
         | Op::ResponseBody { .. }
@@ -3511,6 +3650,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::SelectOption { .. } => Capability::SelectOption,
         Op::Paste { .. } => Capability::Paste,
         Op::Pointer { .. } => Capability::Pointer,
+        Op::AnswerDialog { .. } => Capability::Dialogs,
         Op::KeyDown { .. } | Op::KeyUp { .. } => Capability::KeyHold,
         Op::SelectTab { .. } => Capability::SelectTab,
         Op::Screenshot { .. } => Capability::Screenshot,

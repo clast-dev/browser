@@ -8,8 +8,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    Area, BrowserMode, Client, CloseReason, ErrorCode, Event, Evidence, EvidenceKind, Level,
-    LoadState, NetworkFilter, Notice, Role, SnapshotScope, Step, Subscription, Tab, Target, Usage,
+    Area, BrowserMode, Client, CloseReason, Dialog, DialogKind, Error, ErrorCode, Event, Evidence,
+    EvidenceKind, Level, LoadState, NetworkFilter, Notice, Role, SnapshotScope, Step, Subscription,
+    Tab, Target, Usage,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -709,6 +710,604 @@ async fn paste_sends_a_paste_event_and_inserts_what_the_page_did_not_handle() {
         shadow.contains(&format!("textbox \"Inner\" [ref={inner}]\n")),
         "{shadow}"
     );
+}
+
+/// The dialog a call opened: such a call ran, and says so instead of
+/// returning what it would have.
+fn opened(result: Result<(), Error>) -> Dialog {
+    match result {
+        Err(Error::DialogOpened(dialog)) => *dialog,
+        other => panic!("expected a dialog to open, got {other:?}"),
+    }
+}
+
+/// A press whose `mousedown` opens a dialog still releases the button: the
+/// release waits for the answer, since the blocked page would drop it.
+#[tokio::test]
+async fn a_click_whose_press_opens_a_dialog_releases_the_button_after_the_answer() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/dialogs.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    let press = ref_of(&snap, r#"button "Press""#);
+
+    // A click, a pointer click, and a held press whose press failed.
+    for n in 0..3 {
+        let result = match n {
+            0 => ws.click(&tab, &press).await,
+            1 => {
+                let click = Gesture::Click { x: 3.0, y: 3.0 };
+                ws.pointer(&tab, &press, click, Origin::Border, Unit::Px)
+                    .await
+                    .map(drop)
+            }
+            _ => {
+                let down = Gesture::Down { x: 3.0, y: 3.0 };
+                ws.pointer(&tab, &press, down, Origin::Border, Unit::Px)
+                    .await
+                    .map(drop)
+            }
+        };
+        assert_eq!(opened(result).message.text, "Pressed");
+        ws.answer_dialog(&tab, true, None).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let page = ws.snapshot(&tab).await.unwrap().content.text;
+            if page.matches("press up").count() > n {
+                break;
+            }
+            assert!(Instant::now() < deadline, "button left down: {page}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dialog_returns_at_once_refuses_changes_and_is_answered() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/dialogs.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    let (ask, count) = (
+        ref_of(&snap, r#"button "Ask""#),
+        ref_of(&snap, r#"button "Count""#),
+    );
+
+    // A click whose handler calls confirm() does not wait for it.
+    let started = Instant::now();
+    let dialog = opened(ws.click(&tab, &ask).await);
+    assert!(started.elapsed() < Duration::from_secs(10), "waited for it");
+    assert_eq!(dialog.kind, DialogKind::Confirm);
+    assert_eq!(dialog.message.text, "Delete everything?");
+    assert_eq!(dialog.default_prompt, None);
+    let seen = events_until(&mut events, |e| matches!(e, Event::DialogOpened { .. })).await;
+    assert!(
+        matches!(seen.last(), Some(Event::DialogOpened { tab: t, dialog: d })
+            if *t == tab.0 && d.message.text == "Delete everything?"),
+        "{seen:#?}"
+    );
+
+    // Another change is refused before it runs, and says why.
+    let started = Instant::now();
+    let err = ws.click(&tab, &count).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::DialogOpen), "{err}");
+    let message = err.to_string();
+    assert!(
+        message.contains("confirm") && message.contains("Delete everything?"),
+        "{message}"
+    );
+    assert!(message.contains("untrusted-page-content"), "{message}");
+    let err = ws.navigate(&tab, &format!("{base}/controls.html")).await;
+    assert_eq!(err.unwrap_err().code(), Some(ErrorCode::DialogOpen));
+    // Reads that need the blocked page fail fast, rather than hang.
+    let err = ws.snapshot(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::DialogOpen), "{err}");
+    let err = ws.screenshot(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::DialogOpen), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(10), "a read hung");
+    // Reads that do not need it still work.
+    let info = ws.tab_info(&tab).await.unwrap();
+    assert!(info.url.ends_with("/dialogs.html"), "{}", info.url);
+    assert_eq!(ws.list_tabs().await.unwrap().len(), 1);
+    assert!(ws.console(&tab, None).await.is_ok());
+
+    // Dismissing is a cancel: the page sees false, and never saw the
+    // refused click.
+    ws.answer_dialog(&tab, false, None).await.unwrap();
+    let after = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(after.contains("confirm false"), "{after}");
+    assert!(!after.contains("count"), "{after}");
+    let seen = events_until(&mut events, |e| matches!(e, Event::DialogClosed { .. })).await;
+    assert!(
+        matches!(seen.last(), Some(Event::DialogClosed { tab: t }) if *t == tab.0),
+        "{seen:#?}"
+    );
+
+    // Accepting is an OK; changes work again, with the same refs.
+    opened(ws.click(&tab, &ask).await);
+    ws.answer_dialog(&tab, true, None).await.unwrap();
+    ws.click(&tab, &count).await.unwrap();
+    let after = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(after.contains("confirm true"), "{after}");
+    assert!(after.contains("count 1"), "{after}");
+
+    // With none open, an answer is a typed error.
+    let err = ws.answer_dialog(&tab, true, None).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NoDialog), "{err}");
+}
+
+#[tokio::test]
+async fn an_alert_and_a_prompt_are_answered_with_their_kind_and_text() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/dialogs.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    let (warn, name, long) = (
+        ref_of(&snap, r#"button "Warn""#),
+        ref_of(&snap, r#"button "Name""#),
+        ref_of(&snap, r#"button "Long""#),
+    );
+
+    let alert = opened(ws.click(&tab, &warn).await);
+    assert_eq!(alert.kind, DialogKind::Alert);
+    assert_eq!(alert.message.text, "Careful");
+    ws.answer_dialog(&tab, true, None).await.unwrap();
+
+    let prompt = opened(ws.click(&tab, &name).await);
+    assert_eq!(prompt.kind, DialogKind::Prompt);
+    assert_eq!(prompt.message.text, "Your name?");
+    assert_eq!(
+        prompt.default_prompt.map(|p| p.text),
+        Some("anon".to_owned())
+    );
+    ws.answer_dialog(&tab, true, Some("Ada")).await.unwrap();
+    opened(ws.click(&tab, &name).await);
+    ws.answer_dialog(&tab, false, Some("ignored"))
+        .await
+        .unwrap();
+    opened(ws.click(&tab, &name).await);
+    // Accepting without text keeps the default.
+    ws.answer_dialog(&tab, true, None).await.unwrap();
+    // The default the page gave, not the copy cut for display.
+    let shown = opened(ws.click(&tab, &long).await);
+    assert!(
+        shown.default_prompt.is_some_and(|p| p.text.len() < 10_000),
+        "cut for display"
+    );
+    ws.answer_dialog(&tab, true, None).await.unwrap();
+    let after = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        after.contains("alert done prompt Ada prompt null prompt anon long 10000"),
+        "{after}"
+    );
+}
+
+#[tokio::test]
+async fn pointer_input_opens_and_is_refused_under_a_dialog() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/dialogs.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    let (ask, count) = (
+        ref_of(&snap, r#"button "Ask""#),
+        ref_of(&snap, r#"button "Count""#),
+    );
+    let click = Gesture::Click { x: 3.0, y: 3.0 };
+    let started = Instant::now();
+    let opened = ws
+        .pointer(&tab, &ask, click.clone(), Origin::Border, Unit::Px)
+        .await;
+    let Err(Error::DialogOpened(dialog)) = opened else {
+        panic!("the pointer click opened a dialog: {opened:?}")
+    };
+    assert_eq!(dialog.kind, DialogKind::Confirm);
+    assert!(started.elapsed() < Duration::from_secs(10), "waited for it");
+    // Every pointer gesture is a change, refused before anything is sent.
+    for gesture in [
+        click,
+        Gesture::Hover { x: 3.0, y: 3.0 },
+        Gesture::Wheel {
+            x: 3.0,
+            y: 3.0,
+            delta_x: 0.0,
+            delta_y: 10.0,
+        },
+        Gesture::Drag {
+            path: vec![[1.0, 1.0], [5.0, 5.0]],
+        },
+        Gesture::ScrollIntoView {},
+    ] {
+        let err = ws
+            .pointer(&tab, &count, gesture, Origin::Border, Unit::Px)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::DialogOpen), "{err}");
+    }
+    ws.answer_dialog(&tab, true, None).await.unwrap();
+    let after = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        after.contains("confirm true") && !after.contains("count"),
+        "{after}"
+    );
+}
+
+/// A page that alerts while it loads still opened: the tab and its id are
+/// the caller's, and the dialog is waiting there.
+#[tokio::test]
+async fn a_dialog_during_the_first_load_still_opens_the_tab() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/dialog-on-load.html")))
+        .await
+        .expect("the open succeeds");
+    let seen = events_until(&mut events, |e| matches!(e, Event::DialogOpened { .. })).await;
+    assert!(
+        matches!(seen.last(), Some(Event::DialogOpened { tab: t, .. }) if *t == tab.0),
+        "{seen:#?}"
+    );
+    assert_eq!(ws.list_tabs().await.unwrap().len(), 1);
+    let err = ws.snapshot(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::DialogOpen), "{err}");
+    assert!(err.to_string().contains("loading"), "{err}");
+    let err = ws.navigate(&tab, &format!("{base}/controls.html")).await;
+    assert_eq!(err.unwrap_err().code(), Some(ErrorCode::DialogOpen));
+    ws.answer_dialog(&tab, true, None).await.unwrap();
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains("loaded"), "{page}");
+}
+
+/// A hold's teardown under a dialog must still release the key in the page.
+#[tokio::test]
+async fn a_held_key_is_released_in_the_page_when_its_holder_leaves_under_a_dialog() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut holder = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let mut other = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = holder
+        .open_tab(Some(&format!("{base}/dialogs.html")))
+        .await
+        .unwrap();
+    let snap = holder.snapshot(&tab).await.unwrap().content.text;
+    let field = ref_of(&snap, r#"textbox "Field""#);
+    holder.click(&tab, &field).await.unwrap();
+    holder.key_down(&tab, "a").await.unwrap();
+    // Enter in the field alerts, and the field keeps the focus.
+    opened(holder.press(&tab, None, "Enter").await);
+    drop(holder);
+    // The hold ends with its connection; then the answer is allowed.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while other.answer_dialog(&tab, true, None).await.is_err() {
+        assert!(Instant::now() < deadline, "the hold never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let page = other.snapshot(&tab).await.unwrap().content.text;
+        if page.contains("keyup a") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the page never saw the key up: {page}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A button held down across calls is released in the page once the dialog
+/// that opened meanwhile is answered, when its holder leaves.
+#[tokio::test]
+async fn a_held_pointer_is_released_in_the_page_when_its_holder_leaves_under_a_dialog() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut holder = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let mut other = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = holder
+        .open_tab(Some(&format!("{base}/dialogs.html")))
+        .await
+        .unwrap();
+    let snap = holder.snapshot(&tab).await.unwrap().content.text;
+    let field = ref_of(&snap, r#"textbox "Field""#);
+    let down = Gesture::Down { x: 3.0, y: 3.0 };
+    holder
+        .pointer(&tab, &field, down, Origin::Border, Unit::Px)
+        .await
+        .unwrap();
+    // Enter in the field alerts; the button is still down.
+    opened(holder.press(&tab, None, "Enter").await);
+    drop(holder);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while other.answer_dialog(&tab, true, None).await.is_err() {
+        assert!(Instant::now() < deadline, "the hold never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let page = other.snapshot(&tab).await.unwrap().content.text;
+        if page.contains("mouseup") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the page never saw the mouseup: {page}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A picker whose connection leaves under a dialog must not leave its
+/// overlay behind: once the dialog is answered the pick is over.
+#[tokio::test]
+async fn a_picker_that_leaves_under_a_dialog_is_cancelled_after_the_answer() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut picker = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let mut other = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let events = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let mut events = events.subscribe().await.unwrap();
+    let tab = picker
+        .open_tab(Some(&format!("{base}/dialogs.html")))
+        .await
+        .unwrap();
+    let snap = picker.snapshot(&tab).await.unwrap().content.text;
+    let (slow, count) = (
+        ref_of(&snap, r#"button "Slow""#),
+        ref_of(&snap, r#"button "Count""#),
+    );
+    picker.click(&tab, &slow).await.unwrap();
+    picker.pick_start(&tab).await.unwrap();
+    events_until(&mut events, |e| matches!(e, Event::DialogOpened { .. })).await;
+    drop(picker);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while other.answer_dialog(&tab, true, None).await.is_err() {
+        assert!(Instant::now() < deadline, "the picker never left");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The overlay is gone: a new pick starts, and input reaches the page.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match other.pick_start(&tab).await {
+            Ok(()) => break,
+            Err(e) => assert!(Instant::now() < deadline, "the pick is still running: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    other.pick_cancel(&tab).await.unwrap();
+    other.click(&tab, &count).await.unwrap();
+    let page = other.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains("count 1"), "{page}");
+}
+
+/// A tab restored after an idle unload whose page alerts while it loads is
+/// restored: the dialog is on it, and answering it works.
+#[tokio::test]
+async fn a_dialog_while_an_unloaded_tab_is_restored_keeps_the_tab() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--unload-idle-after", "1s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/alert-on-restore.html")))
+        .await
+        .unwrap();
+    ws.snapshot(&tab).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The restore alerts, so the call is refused, but the tab is back.
+    let err = ws.snapshot(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::DialogOpen), "{err}");
+    assert!(err.to_string().contains("again"), "{err}");
+    ws.answer_dialog(&tab, true, None).await.unwrap();
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains("restored"), "{page}");
+}
+
+#[tokio::test]
+async fn a_key_that_opens_a_dialog_leaves_the_tab_free_for_its_answer() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/dialogs.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    let field = ref_of(&snap, r#"textbox "Field""#);
+
+    let started = Instant::now();
+    let dialog = opened(ws.press(&tab, Some(&field), "Enter").await);
+    assert_eq!(dialog.message.text, "Entered");
+    // The key event is still waiting in the browser; reads, the refusal and
+    // the answer must not wait behind it.
+    let err = ws.snapshot(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::DialogOpen), "{err}");
+    let err = ws.press(&tab, None, "Enter").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::DialogOpen), "{err}");
+    ws.answer_dialog(&tab, true, None).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "something hung"
+    );
+    let after = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(after.contains("entered"), "{after}");
+    ws.press(&tab, Some(&field), "a").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dialog_the_page_opens_on_its_own_blocks_the_next_change() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/dialogs.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    let (later, count) = (
+        ref_of(&snap, r#"button "Later""#),
+        ref_of(&snap, r#"button "Count""#),
+    );
+
+    // The timer fires after the click returned.
+    ws.click(&tab, &later).await.unwrap();
+    let seen = events_until(&mut events, |e| matches!(e, Event::DialogOpened { .. })).await;
+    assert!(
+        matches!(seen.last(), Some(Event::DialogOpened { dialog, .. })
+            if dialog.message.text == "From a timer"),
+        "{seen:#?}"
+    );
+    let err = ws.click(&tab, &count).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::DialogOpen), "{err}");
+    assert!(err.to_string().contains("From a timer"), "{err}");
+    ws.answer_dialog(&tab, true, None).await.unwrap();
+    ws.click(&tab, &count).await.unwrap();
+    let after = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(after.contains("timer true count 1"), "{after}");
+}
+
+#[tokio::test]
+async fn a_workflow_stops_at_the_step_that_opens_a_dialog() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/dialogs.html")))
+        .await
+        .unwrap();
+    let report = ws
+        .workflow(
+            &tab,
+            vec![
+                Step::Click {
+                    target: Target::Selector("#count".into()),
+                },
+                Step::Click {
+                    target: Target::Selector("#ask".into()),
+                },
+                Step::Click {
+                    target: Target::Selector("#count".into()),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    // The second step ran and opened it; the third did not run.
+    assert_eq!(report.passed, 1);
+    let failed = report.failed.expect("stopped at a step");
+    assert_eq!(failed.step, 2);
+    assert_eq!(failed.error.code, ErrorCode::DialogOpen);
+    assert!(
+        failed.error.message.contains("Delete everything?"),
+        "{}",
+        failed.error.message
+    );
+    // A workflow on a tab with a dialog open is refused whole.
+    let again = ws
+        .workflow(
+            &tab,
+            vec![Step::Click {
+                target: Target::Selector("#count".into()),
+            }],
+        )
+        .await;
+    assert_eq!(again.unwrap_err().code(), Some(ErrorCode::DialogOpen));
+    ws.answer_dialog(&tab, true, None).await.unwrap();
+    let after = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(after.contains("count 1 confirm true"), "{after}");
+    assert!(!after.contains("count 2"), "{after}");
+}
+
+#[tokio::test]
+async fn navigating_away_from_a_page_that_asks_to_stay_opens_a_beforeunload_dialog() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/dialogs.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    // The click gives the page the user activation Chromium wants before
+    // it shows the dialog.
+    ws.click(&tab, &ref_of(&snap, r#"button "Guard""#))
+        .await
+        .unwrap();
+    let elsewhere = format!("{base}/controls.html");
+
+    let started = Instant::now();
+    let dialog = opened(ws.navigate(&tab, &elsewhere).await);
+    assert!(started.elapsed() < Duration::from_secs(10), "waited for it");
+    assert_eq!(dialog.kind, DialogKind::BeforeUnload);
+    // Staying keeps the page, and the tab can be driven again.
+    ws.answer_dialog(&tab, false, None).await.unwrap();
+    assert!(
+        ws.tab_info(&tab)
+            .await
+            .unwrap()
+            .url
+            .ends_with("/dialogs.html")
+    );
+    let again = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(again.contains("guarded"), "{again}");
+
+    // Leaving lets the navigation finish.
+    opened(ws.navigate(&tab, &elsewhere).await);
+    ws.answer_dialog(&tab, true, None).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ws
+        .tab_info(&tab)
+        .await
+        .unwrap()
+        .url
+        .ends_with("/controls.html")
+    {
+        assert!(Instant::now() < deadline, "the page never left");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let err = ws.answer_dialog(&tab, true, None).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NoDialog), "{err}");
 }
 
 #[tokio::test]

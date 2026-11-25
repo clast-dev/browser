@@ -1,0 +1,9 @@
+<!doctype html>
+<title>Alerts on its second load</title>
+<p>restored</p>
+<script>
+	// The first load leaves a mark; a load after it, such as a restore of an
+	// unloaded tab, alerts.
+	if (localStorage.getItem('seen')) alert('again');
+	else localStorage.setItem('seen', '1');
+</script>

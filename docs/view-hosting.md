@@ -344,7 +344,7 @@ operation to exercise.
   connection, and its per-workspace choice is an enum context wrapper.
 - The first version forwards `open_tab`, `close_tab`, `navigate`, `back`,
   `forward`, `reload`, `stop`, `snapshot`, `click`, `type`, `press`, `fill`,
-  `select_option`, `paste`, `screenshot`, `console`, `network`, `pick_start`, `pick_cancel`, `find_anchor`,
+  `select_option`, `paste`, `answer_dialog`, `screenshot`, `console`, `network`, `pick_start`, `pick_cancel`, `find_anchor`,
   `set_markers` and `wake`. Takeover, `locate`, response bodies and the
   Chromium traces and recordings answer `unsupported` on a hosted workspace.
 - Hosted refs include a scope and document revision (`e1~0.2`). A ref from
@@ -406,6 +406,25 @@ service tab IDs to the in-process WebKit views.
   host. `Slept(tab)` signals that the native view was removed and the service
   tab is still open. If the receiver reports `Lagged`, reconcile with the
   SDK's tab list and mount the live views the app wants to show.
+- Dialogs (#820): a host that declares `dialogs` sends `dialog_opened`
+  (kind, message, prompt default) and `dialog_closed` events. A call that
+  opens a dialog is answered with the error `dialog_open` after the
+  `dialog_opened` event. The service reads that answer as "this call opened
+  it" (the call ran, and the agent gets a `dialog_open` result) only when the
+  `dialog_opened` event arrived while the call was in flight; if a dialog was
+  already open before the call, the same error is a refusal and nothing ran.
+  A page that opens a dialog while it loads, in answer to `open_tab` or to
+  the reopen on a replacement host, is the same: the host reports
+  `dialog_opened`, then answers the open with `dialog_open`; the open
+  succeeded, so the tab stays, with its id and its dialog. A call that is
+  answered `dialog_open` with no dialog reported at all is an ordinary
+  engine error. The service refuses later changes to the tab
+  without sending them (reads still go to the host, which may refuse them
+  with `dialog_open` too) and sends `answer_dialog { accept, text }`. For a
+  prompt, `accept: true` with `text: None` must answer the default text the
+  prompt shows; `text` is ignored for other dialogs and when dismissing. A
+  host with no dialog open answers `no_dialog`. `AppKitHost` doesn't declare
+  it yet.
 - `AppKitHost` declares `select_tab` (#813). Input (click, type, press,
   fill, select_option, paste) to a view in no window answers `view_not_mounted`, checked on
   AppKit right before the input, and the service refuses input to a

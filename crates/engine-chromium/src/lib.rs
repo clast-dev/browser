@@ -15,6 +15,7 @@ mod snapshot;
 mod trace;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -22,10 +23,11 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area, BodyContent, Capability, Chord, CloseReason, ConsoleMessage, Context, Engine,
-    EngineError, HeldKey, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded,
-    Recording, ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId,
-    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TraceSummary, Usage, anchor_expression,
+    Area, BodyContent, Capability, Chord, CloseReason, ConsoleMessage, Context, Dialog, DialogKind,
+    Engine, EngineError, HeldKey, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer,
+    Recorded, Recording, ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabEventKind,
+    TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TraceSummary, Usage,
+    anchor_expression,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -265,6 +267,7 @@ impl Engine for Chromium {
             Capability::Fill,
             Capability::SelectOption,
             Capability::Paste,
+            Capability::Dialogs,
             Capability::KeyHold,
             Capability::Pointer,
             Capability::Locate,
@@ -451,20 +454,23 @@ impl Drop for Opening {
 /// A command sent in a tab's session when dropped, unless disarmed: it
 /// undoes what a call started in the browser when the call is dropped part
 /// way, for example because its client disconnected.
-struct Undo<'a> {
-    cdp: &'a Cdp,
-    session: &'a str,
+/// Under a dialog the page cannot take it (Chromium drops input sent behind
+/// a blocked page, so a release would leave a button down): it is then sent
+/// once the dialog is gone, as [`Shared::after_dialog`] does.
+struct Undo {
+    cdp: Arc<Cdp>,
+    session: String,
+    shown: tokio::sync::watch::Receiver<Option<cdp::Shown>>,
     command: Option<(&'static str, Value)>,
 }
 
-impl<'a> Undo<'a> {
-    fn new(cdp: &'a Cdp, tab: &'a Tab, method: &'static str, params: Value) -> Self {
-        let session = &tab.session;
-        let command = Some((method, params));
+impl Undo {
+    fn new(cdp: &Arc<Cdp>, tab: &Tab, method: &'static str, params: Value) -> Self {
         Self {
-            cdp,
-            session,
-            command,
+            cdp: cdp.clone(),
+            session: tab.session.clone(),
+            shown: tab.revision.dialog(),
+            command: Some((method, params)),
         }
     }
 
@@ -473,11 +479,26 @@ impl<'a> Undo<'a> {
     }
 }
 
-impl Drop for Undo<'_> {
+impl Drop for Undo {
     fn drop(&mut self) {
-        if let Some((method, params)) = self.command.take() {
-            self.cdp.send_and_forget(Some(self.session), method, params);
+        let Some((method, params)) = self.command.take() else {
+            return;
+        };
+        if self.shown.borrow().is_none() {
+            self.cdp
+                .send_and_forget(Some(&self.session), method, params);
+            return;
         }
+        let (cdp, session, mut shown) = (
+            self.cdp.clone(),
+            std::mem::take(&mut self.session),
+            self.shown.clone(),
+        );
+        tokio::spawn(async move {
+            // A tab that goes away clears it too.
+            let _ = shown.wait_for(Option::is_none).await;
+            cdp.send_and_forget(Some(&session), method, params);
+        });
     }
 }
 
@@ -554,6 +575,25 @@ struct Tab {
     held: std::sync::Mutex<Vec<HeldKey>>,
     /// The pointer button left down by `Pointer::Down`.
     button: std::sync::Mutex<pointer::Button>,
+}
+
+/// Fails with [`EngineError::DialogOpen`] while the page has a dialog open.
+fn refuse_open(shown: &tokio::sync::watch::Receiver<Option<cdp::Shown>>) -> Result<()> {
+    match &*shown.borrow() {
+        Some(open) => Err(EngineError::DialogOpen(open.dialog.clone())),
+        None => Ok(()),
+    }
+}
+
+/// Resolves with the dialog once the page has one open, at once if it has;
+/// never when it does not.
+async fn blocked(shown: &mut tokio::sync::watch::Receiver<Option<cdp::Shown>>) -> Dialog {
+    if let Ok(open) = shown.wait_for(Option::is_some).await
+        && let Some(open) = &*open
+    {
+        return open.dialog.clone();
+    }
+    std::future::pending().await
 }
 
 /// Sets a flag back to false when dropped.
@@ -859,6 +899,7 @@ impl Shared {
                 };
                 parked.restoring_page = Arc::downgrade(&fresh);
             }
+            let mut dialog = false;
             if let Err(e) = self.navigate_registered(&fresh, &url, wait).await {
                 // A page that no longer loads (server gone) still comes back
                 // as the browser's error page. Unless a page is confirmed to
@@ -868,14 +909,21 @@ impl Shared {
                 if navigation::stopped(&e) {
                     return Err(e);
                 }
-                let committed = self.main_frame(&fresh).await.is_ok_and(|frame| {
-                    str_field(&frame, "url").is_ok_and(|url| url != "about:blank")
-                });
-                if !committed {
-                    return Err(e);
+                // A dialog while it loads is a restore that worked, as for
+                // `open_tab`: the page is there, with the dialog on it.
+                dialog = matches!(e, EngineError::DialogOpened(_) | EngineError::DialogOpen(_));
+                if !dialog {
+                    let committed = self.main_frame(&fresh).await.is_ok_and(|frame| {
+                        str_field(&frame, "url").is_ok_and(|url| url != "about:blank")
+                    });
+                    if !committed {
+                        return Err(e);
+                    }
                 }
             }
-            self.forget_initial_blank(&fresh).await?;
+            if !dialog {
+                self.forget_initial_blank(&fresh).await?;
+            }
         }
         let mut refs = fresh.refs.lock().await;
         let mut registry = self.tabs.lock().await;
@@ -1151,7 +1199,16 @@ impl Shared {
             .await;
     }
 
+    /// A call on the tab's page, [`Shared::unless_dialog`].
     async fn call(&self, tab: &Tab, method: &str, params: Value) -> Result<Value> {
+        let sent = self.cdp.call(Some(&tab.session), method, params);
+        self.unless_dialog(tab, async { sent.await.map_err(engine) })
+            .await
+    }
+
+    /// A call a dialog does not cut short, as it does [`Shared::call`]: the
+    /// answer to the dialog, or cleanup that must go on (a trace's end).
+    async fn call_any(&self, tab: &Tab, method: &str, params: Value) -> Result<Value> {
         self.cdp
             .call(Some(&tab.session), method, params)
             .await
@@ -1160,10 +1217,30 @@ impl Shared {
 
     /// A call on the element behind ref `r`; CDP errors become element errors.
     async fn on_element(&self, tab: &Tab, r: &str, method: &str, params: Value) -> Result<Value> {
-        self.cdp
-            .call(Some(&tab.session), method, params)
+        let sent = self.cdp.call(Some(&tab.session), method, params);
+        self.unless_dialog(tab, async { sent.await.map_err(|e| element_error(r, e)) })
             .await
-            .map_err(|e| element_error(r, e))
+    }
+
+    /// Runs `work`, which the tab's page must answer: with a dialog open
+    /// the page is blocked and `work` would wait until it closes, so this
+    /// fails with [`EngineError::DialogOpen`] at once, before `work` is
+    /// polled, and with [`EngineError::DialogOpened`] as soon as one opens
+    /// while it runs. `work` is dropped then, as a caller's cancellation
+    /// would; a call Chromium holds back until the dialog closes finishes
+    /// unheard (a late reply finds no waiter).
+    async fn unless_dialog<T>(
+        &self,
+        tab: &Tab,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let mut shown = tab.revision.dialog();
+        refuse_open(&shown)?;
+        tokio::select! {
+            biased;
+            dialog = blocked(&mut shown) => Err(EngineError::DialogOpened(dialog)),
+            done = work => done,
+        }
     }
 
     async fn main_frame(&self, tab: &Tab) -> Result<Value> {
@@ -1293,7 +1370,7 @@ impl Shared {
     /// the kept part to `out`.
     async fn collect_trace(&self, tab: &Tab, out: &Path) -> Result<TraceSummary> {
         let mut events = self.cdp.subscribe();
-        let ended = self.call(tab, "Tracing.end", json!({})).await;
+        let ended = self.call_any(tab, "Tracing.end", json!({})).await;
         tab.tracing.store(false, Ordering::Relaxed);
         ended?;
         // A lagged channel may have dropped the completion event; tracing has
@@ -1306,7 +1383,7 @@ impl Shared {
         .map_err(|_| EngineError::Timeout("trace data; the trace is lost".into()))??;
         let raw = self.read_stream(tab, &stream).await;
         let _ = self
-            .call(tab, "IO.close", json!({ "handle": stream }))
+            .call_any(tab, "IO.close", json!({ "handle": stream }))
             .await;
         let raw = raw?;
         let out = out.to_owned();
@@ -1324,7 +1401,7 @@ impl Shared {
         let mut raw = Vec::new();
         loop {
             let chunk = self
-                .call(tab, "IO.read", json!({ "handle": handle, "size": 1 << 20 }))
+                .call_any(tab, "IO.read", json!({ "handle": handle, "size": 1 << 20 }))
                 .await?;
             let data = str_field(&chunk, "data")?;
             if chunk.get("base64Encoded").and_then(Value::as_bool) == Some(true) {
@@ -1354,32 +1431,86 @@ impl Shared {
     /// is released after a failed event. No request leaves a key held, and
     /// no other call runs between a chord's events.
     async fn press_keys(&self, tab: &Tab, key: &Chord, busy: OwnedMutexGuard<()>) -> Result<()> {
+        let mut shown = tab.revision.dialog();
+        // Before anything is sent: a key a blocked page took would act when
+        // the dialog is answered, after the caller was told it did not run.
+        refuse_open(&shown)?;
         let (cdp, session) = (self.cdp.clone(), tab.session.clone());
         let held = keys::modifiers(&lock_held(tab));
         let events = keys::events(key, cfg!(target_os = "macos"), held);
-        tokio::spawn(async move {
-            let _busy = busy;
+        let task = tokio::spawn(async move {
+            let mut busy = Some(busy);
             let mut failed = None;
             for event in events {
                 if failed.is_some() && event["type"] != "keyUp" {
                     continue;
                 }
-                if let Err(e) = cdp
-                    .call(Some(&session), "Input.dispatchKeyEvent", event)
-                    .await
-                {
+                let sent = cdp.call(Some(&session), "Input.dispatchKeyEvent", event);
+                tokio::pin!(sent);
+                // An event that opens a dialog is answered when it closes.
+                // The tab is free for reads and the answer meanwhile. The
+                // remaining releases wait for the dialog to close, not for
+                // the reply, which can time out first: Chromium drops input
+                // sent behind a blocked page, leaving the keys down.
+                let reply = tokio::select! {
+                    reply = &mut sent => reply,
+                    _ = blocked(&mut shown) => {
+                        busy.take();
+                        let closed = async {
+                            // The watch's borrow is not `Send`; drop it here.
+                            let _ = shown.wait_for(Option::is_none).await;
+                        };
+                        tokio::join!(sent, closed).0
+                    }
+                };
+                if let Err(e) = reply {
                     failed.get_or_insert(engine(e));
                 }
             }
             failed.map_or(Ok(()), Err)
+        });
+        self.unless_dialog(tab, async {
+            task.await
+                .map_err(|e| EngineError::Engine(format!("key events: {e}")))?
         })
         .await
-        .map_err(|e| EngineError::Engine(format!("key events: {e}")))?
     }
 
     async fn dispatch_key(&self, tab: &Tab, event: Value) -> Result<()> {
         self.call(tab, "Input.dispatchKeyEvent", event).await?;
         Ok(())
+    }
+
+    /// Sends `method` once the tab's dialog is gone, from a task that holds
+    /// no lock and is not waited for. For a teardown the page cannot take
+    /// under a dialog (Chromium drops input queued behind a blocked page),
+    /// and that must still happen.
+    fn after_dialog(&self, tab: &Tab, method: &'static str, params: Value) {
+        let (cdp, session) = (self.cdp.clone(), tab.session.clone());
+        let mut shown = tab.revision.dialog();
+        tokio::spawn(async move {
+            // A tab that goes away clears it too.
+            let _ = shown.wait_for(Option::is_none).await;
+            cdp.send_and_forget(Some(&session), method, params);
+        });
+    }
+
+    /// A release of held input. Forgetting it under a dialog would leave
+    /// the key or button down in the browser with no record: it is sent once
+    /// the dialog is gone ([`Shared::after_dialog`]).
+    async fn release_input(&self, tab: &Tab, method: &'static str, event: Value) -> Result<()> {
+        match self.call(tab, method, event.clone()).await {
+            Err(EngineError::DialogOpen(_)) => {
+                self.after_dialog(tab, method, event);
+                Ok(())
+            }
+            released => released.map(drop),
+        }
+    }
+
+    async fn release_key(&self, tab: &Tab, event: Value) -> Result<()> {
+        self.release_input(tab, "Input.dispatchKeyEvent", event)
+            .await
     }
 
     /// Calls `function` on the element in the isolated click world.
@@ -1588,10 +1719,10 @@ impl Shared {
             }
             Err(engine(e))
         };
-        let closed = input("mousePressed").await?;
+        let closed = self.unless_dialog(tab, input("mousePressed")).await?;
         release.disarm();
         if !closed {
-            input("mouseReleased").await?;
+            self.unless_dialog(tab, input("mouseReleased")).await?;
         }
         Ok(())
     }
@@ -1805,7 +1936,11 @@ impl Context for ChromiumContext {
         .await;
         drop(tab);
         match loaded {
-            Ok(()) => {
+            // A page that opens a dialog while it loads still opened: the
+            // tab stays, the dialog stays tracked, and the next change to the
+            // tab hears of it. (The blank page it started on may stay in its
+            // history.)
+            Ok(()) | Err(EngineError::DialogOpened(_) | EngineError::DialogOpen(_)) => {
                 opening.context = None;
                 Ok(id)
             }
@@ -2237,7 +2372,7 @@ impl Context for ChromiumContext {
                 keys::modifiers(&held)
             };
             let up = keys::hold_event(key, modifiers, false, cfg!(target_os = "macos"));
-            let _ = self.dispatch_key(&tab, up).await;
+            let _ = self.release_key(&tab, up).await;
         }
         sent
     }
@@ -2250,7 +2385,7 @@ impl Context for ChromiumContext {
             held.retain(|k| k != key);
             keys::modifiers(&held)
         };
-        self.dispatch_key(
+        self.release_key(
             &tab,
             keys::hold_event(key, modifiers, false, cfg!(target_os = "macos")),
         )
@@ -2276,7 +2411,10 @@ impl Context for ChromiumContext {
                 "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0,
                 "clickCount": 1, "modifiers": keys::modifiers(&lock_held(&tab)),
             });
-            if let Err(e) = self.call(&tab, "Input.dispatchMouseEvent", release).await {
+            if let Err(e) = self
+                .release_input(&tab, "Input.dispatchMouseEvent", release)
+                .await
+            {
                 failed.get_or_insert(e);
             }
         }
@@ -2289,7 +2427,7 @@ impl Context for ChromiumContext {
                 (key, keys::modifiers(&held))
             };
             if let Err(e) = self
-                .dispatch_key(
+                .release_key(
                     &tab,
                     keys::hold_event(&key, modifiers, false, cfg!(target_os = "macos")),
                 )
@@ -2433,6 +2571,63 @@ impl Context for ChromiumContext {
         Ok(())
     }
 
+    async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {
+        // An unloaded tab has no page, so no dialog.
+        self.slot(tab, |slot| match slot {
+            Slot::Live(t) => t
+                .revision
+                .dialog()
+                .borrow()
+                .as_ref()
+                .map(|d| d.dialog.clone()),
+            Slot::Unloaded(_) => None,
+        })
+        .await
+    }
+
+    async fn answer_dialog(&self, id: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
+        let none = || EngineError::NoDialog(id.0.clone());
+        let tab = self.live_tab(id).await?.ok_or_else(none)?;
+        let mut shown = tab.revision.dialog();
+        let open = shown.borrow().clone().ok_or_else(none)?;
+        let mut params = json!({ "accept": accept });
+        // OK on a prompt without text keeps the default it shows, as a
+        // person's does; the page's own text, not the display copy.
+        let default = (accept && open.dialog.kind == DialogKind::Prompt)
+            .then_some(open.default_answer.as_deref())
+            .flatten();
+        if let Some(text) = text.or(default) {
+            params["promptText"] = json!(text);
+        }
+        // Not through `call`: this is the one call a dialog must not stop.
+        if let Err(e) = self
+            .call_any(&tab, "Page.handleJavaScriptDialog", params)
+            .await
+        {
+            // Closed by the person or the page since the check, and its
+            // close event never came: the state was stale.
+            return Err(match e {
+                EngineError::Engine(m) if m.contains("No dialog") => {
+                    tab.revision.forget_dialog(open.id);
+                    none()
+                }
+                e => e,
+            });
+        }
+        // Chromium reports the close right after the answer; a change that
+        // follows must not still see the dialog, nor lose a new one the page
+        // opens at once (`id` tells them apart). Without the report the
+        // answer stands, so the state is dropped here.
+        let gone = shown.wait_for(|d| d.as_ref().is_none_or(|d| d.id != open.id));
+        if tokio::time::timeout(Duration::from_secs(2), gone)
+            .await
+            .is_err()
+        {
+            tab.revision.forget_dialog(open.id);
+        }
+        Ok(())
+    }
+
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
         let tab = self.tab(tab).await?;
         let mut params = json!({ "format": "png" });
@@ -2518,28 +2713,30 @@ impl Context for ChromiumContext {
             .unwrap_or_else(|e| e.into_inner())
             .url_of(request)
             .ok_or_else(unknown)?;
+        // The renderer holds the body, so a dialog blocks this call too.
+        let sent = self.cdp.call(
+            Some(&tab.session),
+            "Network.getResponseBody",
+            json!({ "requestId": request }),
+        );
         let reply = self
-            .cdp
-            .call(
-                Some(&tab.session),
-                "Network.getResponseBody",
-                json!({ "requestId": request }),
-            )
-            .await
-            .map_err(|e| {
-                if e.message.contains("No resource with given identifier") {
-                    unknown()
-                } else if e.timed_out || e.exited {
-                    engine(e)
-                } else {
-                    // Recorded, but still loading, too large to keep, or gone
-                    // with its document.
-                    EngineError::Engine(format!(
-                        "body of {request} is not available: {}",
-                        e.message
-                    ))
-                }
-            })?;
+            .unless_dialog(&tab, async {
+                sent.await.map_err(|e| {
+                    if e.message.contains("No resource with given identifier") {
+                        unknown()
+                    } else if e.timed_out || e.exited {
+                        engine(e)
+                    } else {
+                        // Recorded, but still loading, too large to keep, or
+                        // gone with its document.
+                        EngineError::Engine(format!(
+                            "body of {request} is not available: {}",
+                            e.message
+                        ))
+                    }
+                })
+            })
+            .await?;
         let data = str_field(&reply, "body")?;
         if reply.get("base64Encoded").and_then(Value::as_bool) == Some(true) {
             let mut bytes = base64::engine::general_purpose::STANDARD
@@ -2674,7 +2871,7 @@ impl Context for ChromiumContext {
             .ok_or_else(|| EngineError::Engine("this tab is not recording".into()))?;
         // Stopped first, so a frame still on its way reaches the route
         // (and the movie) instead of the broadcast every tab reads.
-        let _ = self.call(&tab, "Page.stopScreencast", json!({})).await;
+        let _ = self.call_any(&tab, "Page.stopScreencast", json!({})).await;
         let _ = recorder.stop.send(());
         recorder
             .done
@@ -2822,13 +3019,14 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// No call holds the tab (calls keep their own reference while they run),
 /// none has needed its page for `idle`, no trace or recording runs in it,
-/// and no key is held down in it: unloading would drop the held keys.
+/// and no key is held down in it nor dialog open: unloading would drop them.
 fn unused(tab: &Arc<Tab>, idle: Duration) -> bool {
     Arc::strong_count(tab) == 1
         && lock_held(tab).is_empty()
         && tab.idle_for(Instant::now()) >= idle
         && !tab.tracing.load(Ordering::Relaxed)
         && tab.recording.try_lock().is_ok_and(|r| r.is_none())
+        && tab.revision.dialog().borrow().is_none()
 }
 
 /// `t12` → 12, for listing tabs in the order they were opened.
@@ -3131,6 +3329,118 @@ mod tests {
             "just used: idle starts when the call ends"
         );
 
+        tokio::time::sleep(2 * idle).await;
+        assert_eq!(context.unload_idle(idle).await.unwrap(), [tab]);
+    }
+
+    /// A page that opens an alert 50 ms after it loads, and records any key
+    /// it receives in its text.
+    const ALERTING: &str = "data:text/html,%3Cp%3Eready%3C/p%3E%3Cscript%3Ewindow.onkeydown=()=%3Edocument.querySelector('p').textContent='keyed';setTimeout(()=%3Ealert('x'),50)%3C/script%3E";
+
+    async fn until_dialog(context: &ChromiumContext, tab: &TabId) -> Dialog {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(dialog) = context.dialog(tab).await.unwrap() {
+                return dialog;
+            }
+            assert!(Instant::now() < deadline, "no dialog opened");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A key refused under a dialog is never sent: it must not reach the
+    /// page when the dialog is answered, after the caller was told no.
+    /// Reads and the teardown calls that stay unguarded return, rather than
+    /// waiting out the CDP timeout behind the modal.
+    #[tokio::test]
+    async fn a_key_under_a_dialog_is_refused_and_never_reaches_the_page() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(Some(ALERTING)).await.unwrap();
+        let dialog = until_dialog(&context, &tab).await;
+        assert_eq!(
+            (dialog.kind, dialog.message.as_str()),
+            (DialogKind::Alert, "x")
+        );
+        assert!(dialog.url.starts_with("data:"), "{}", dialog.url);
+
+        let key: Chord = "a".parse().unwrap();
+        let refused = context.press(&tab, None, &key).await;
+        assert!(
+            matches!(refused, Err(EngineError::DialogOpen(_))),
+            "{refused:?}"
+        );
+        let started = Instant::now();
+        let read = context.snapshot(&tab).await;
+        assert!(matches!(read, Err(EngineError::DialogOpen(_))), "{read:?}");
+        // A recorded body is read through the blocked page too.
+        let requests = context.network(&tab).await.unwrap().entries;
+        if let Some(request) = requests.first() {
+            let _ = context.response_body(&tab, &request.id, 100).await;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited on the page"
+        );
+
+        context.answer_dialog(&tab, true, None).await.unwrap();
+        assert_eq!(context.dialog(&tab).await.unwrap(), None);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let page = context.snapshot(&tab).await.unwrap().text;
+        assert!(page.contains("ready") && !page.contains("keyed"), "{page}");
+        let none = context.answer_dialog(&tab, true, None).await;
+        assert!(matches!(none, Err(EngineError::NoDialog(_))), "{none:?}");
+    }
+
+    /// A chord whose key opens a dialog releases its keys once the dialog
+    /// closes, even when the dialog outlasts the CDP call timeout: releases
+    /// sent behind the blocked page would be dropped, leaving keys down.
+    #[tokio::test]
+    async fn a_chord_that_opens_a_dialog_releases_its_keys_after_the_answer() {
+        const UPS: &str = "data:text/html,%3Cp%3Eready%3C/p%3E%3Cscript%3Ewindow.onkeydown=e=%3E%7Bif(e.key==='Enter')alert('x')%7D;window.onkeyup=e=%3Edocument.querySelector('p').textContent+='%20up:'+e.key%3C/script%3E";
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            call_timeout: Duration::from_secs(2),
+            ..LaunchOptions::default()
+        };
+        let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+        let context = chromium.create_context().await.unwrap();
+        let tab = context.open_tab(Some(UPS)).await.unwrap();
+
+        let key: Chord = "Shift+Enter".parse().unwrap();
+        let pressed = context.press(&tab, None, &key).await;
+        assert!(
+            matches!(pressed, Err(EngineError::DialogOpened(_))),
+            "{pressed:?}"
+        );
+        // Past the call timeout: the blocked keyDown's reply has failed.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        context.answer_dialog(&tab, true, None).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let page = context.snapshot(&tab).await.unwrap().text;
+            if page.contains("up:Enter") && page.contains("up:Shift") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "keys left down: {page}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Unloading would lose the dialog, so a tab that has one open stays.
+    #[tokio::test]
+    async fn a_tab_with_an_open_dialog_is_not_unloaded() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(Some(ALERTING)).await.unwrap();
+        until_dialog(&context, &tab).await;
+        let idle = Duration::from_millis(200);
+        tokio::time::sleep(2 * idle).await;
+        assert!(context.unload_idle(idle).await.unwrap().is_empty());
+        assert!(context.dialog(&tab).await.unwrap().is_some());
+        context.answer_dialog(&tab, true, None).await.unwrap();
         tokio::time::sleep(2 * idle).await;
         assert_eq!(context.unload_idle(idle).await.unwrap(), [tab]);
     }

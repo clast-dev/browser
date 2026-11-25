@@ -106,7 +106,10 @@ impl Shared {
         // "Not attached to an active page" for a moment.
         let mut tries = 0;
         let mut reply = loop {
-            match self.call(tab, "Page.getNavigationHistory", json!({})).await {
+            // Not cut short by a dialog: the browser process answers it,
+            // so a tab's info stays readable while its page is blocked.
+            let history = self.call_any(tab, "Page.getNavigationHistory", json!({}));
+            match history.await {
                 Err(EngineError::Engine(m)) if m.contains("Not attached") && tries < 20 => {
                     tries += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -306,6 +309,8 @@ impl Shared {
         };
         // A dropped client or an expired deadline must release the tab
         // even if the browser is still waiting for a response.
+        let mut shown = tab.revision.dialog();
+        crate::refuse_open(&shown)?;
         let stop = Undo::new(&self.cdp, tab, "Page.stopLoading", json!({}));
         // A stop that came while the load was preparing wins before its
         // command is sent.
@@ -315,10 +320,19 @@ impl Shared {
                 stop.disarm();
                 Err(EngineError::NavigationFailed(LOAD_STOPPED.into()))
             }
-            result = tokio::time::timeout(NAVIGATION_TIMEOUT, run) => {
-                result.map_err(|_| timeout())??;
+            // A `beforeunload` dialog holds the load until it is answered:
+            // the load goes on or ends with the answer, so it is not
+            // stopped here.
+            dialog = crate::blocked(&mut shown) => {
                 stop.disarm();
-                Ok(())
+                Err(EngineError::DialogOpened(dialog))
+            }
+            result = tokio::time::timeout(NAVIGATION_TIMEOUT, run) => {
+                let result = result.map_err(|_| timeout())?;
+                if matches!(result, Ok(()) | Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_))) {
+                    stop.disarm();
+                }
+                result
             }
         }
     }

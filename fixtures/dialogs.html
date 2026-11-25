@@ -1,0 +1,43 @@
+<!doctype html>
+<title>Dialogs</title>
+<button id="ask">Ask</button>
+<button id="warn">Warn</button>
+<button id="who">Name</button>
+<button id="long">Long</button>
+<button id="slow">Slow</button>
+<button id="later">Later</button>
+<button id="guard">Guard</button>
+<button id="count">Count</button>
+<button id="press">Press</button>
+<input id="field" aria-label="Field" />
+<p id="log"></p>
+<script>
+	let clicks = 0;
+	const record = (line) => (log.textContent += ' ' + line);
+	ask.onclick = () => record('confirm ' + confirm('Delete everything?'));
+	warn.onclick = () => {
+		alert('Careful');
+		record('alert done');
+	};
+	who.onclick = () => record('prompt ' + prompt('Your name?', 'anon'));
+	long.onclick = () => record('long ' + prompt('Long?', 'z'.repeat(10000)).length);
+	slow.onclick = () => setTimeout(() => record('slow ' + confirm('Slow?')), 600);
+	field.onmouseup = () => record('mouseup');
+	later.onclick = () => setTimeout(() => record('timer ' + confirm('From a timer')), 100);
+	// A page asks to confirm leaving only after the person touched it, and
+	// only once a handler is set.
+	guard.onclick = () => {
+		onbeforeunload = (e) => {
+			e.preventDefault();
+			e.returnValue = '';
+		};
+		record('guarded');
+	};
+	field.onkeydown = (e) =>
+		e.key === 'Enter' ? (alert('Entered'), record('entered')) : record('keydown ' + e.key);
+	field.onkeyup = (e) => record('keyup ' + e.key);
+	count.onclick = () => record('count ' + ++clicks);
+	// The press itself alerts: the release must still reach the page.
+	press.onmousedown = () => alert('Pressed');
+	press.onmouseup = () => record('press up');
+</script>

@@ -157,6 +157,7 @@ pub(crate) fn mutates(op: &Op) -> bool {
             | Op::SelectOption { .. }
             | Op::Paste { .. }
             | Op::Pointer { .. }
+            | Op::AnswerDialog { .. }
             | Op::KeyDown { .. }
             | Op::KeyUp { .. }
             // A pick takes over the page's clicks, and ending one ends the

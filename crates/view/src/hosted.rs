@@ -718,6 +718,10 @@ impl HostedViews {
                 ctx.paste(page, r#ref.as_deref(), text).await?;
                 HostResult::Done
             }
+            HostOp::AnswerDialog { accept, text } => {
+                ctx.answer_dialog(page, *accept, text.as_deref()).await?;
+                HostResult::Done
+            }
             HostOp::Screenshot { area } => {
                 let area = match area {
                     Area::Viewport => clast_browser_engine::Area::Viewport,
@@ -1037,6 +1041,8 @@ fn error_body(error: EngineError) -> ErrorBody {
         EngineError::Busy(_) => ErrorCode::Busy,
         EngineError::Timeout(_) => ErrorCode::Timeout,
         EngineError::ViewNotMounted(_) => ErrorCode::ViewNotMounted,
+        EngineError::DialogOpen(_) | EngineError::DialogOpened(_) => ErrorCode::DialogOpen,
+        EngineError::NoDialog(_) => ErrorCode::NoDialog,
         _ => ErrorCode::Engine,
     };
     ErrorBody {

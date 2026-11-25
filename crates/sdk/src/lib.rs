@@ -25,11 +25,12 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub use clast_browser_protocol::{
-    Area, Bounds, Condition, ConsoleLog, ConsoleMessage, Contributor, ErrorBody, ErrorCode, Event,
-    EvidenceHandle, EvidenceKind, FailedStep, GrantEntry, JoinEnd, Joinable, Level, LoadState,
-    LoadTimings, LongTask, MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer, NoteImage,
-    NoteMarkers, NoteStatus, Notice, Recording, ResponseBody, Role, Snapshot, SnapshotScope, Step,
-    Target, TraceSummary, Untrusted, Usage, WorkflowReport, WorkspaceEngine,
+    Area, Bounds, Condition, ConsoleLog, ConsoleMessage, Contributor, Dialog, DialogKind,
+    ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, FailedStep, GrantEntry, JoinEnd,
+    Joinable, Level, LoadState, LoadTimings, LongTask, MarkerOutline, NetworkLog, NetworkRequest,
+    Note, NoteAnswer, NoteImage, NoteMarkers, NoteStatus, Notice, Recording, ResponseBody, Role,
+    Snapshot, SnapshotScope, Step, Target, TraceSummary, Untrusted, Usage, WorkflowReport,
+    WorkspaceEngine,
 };
 pub use clast_browser_protocol::{BrowserMode, CloseReason, ReplyIdentity};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
@@ -47,12 +48,19 @@ pub enum Error {
     /// The service ran the request and it failed.
     #[error("{:?}: {}", .0.code, .0.message)]
     Service(ErrorBody),
+    /// The call ran and opened a modal dialog, so it did not wait for it to
+    /// close ([`Reply::DialogOpen`]); whatever it would have returned is
+    /// lost. Answer with [`Client::answer_dialog`]. Later changes to the
+    /// tab fail with [`ErrorCode::DialogOpen`] until then.
+    #[error("the call opened a {:?} dialog", .0.kind)]
+    DialogOpened(Box<Dialog>),
 }
 
 impl Error {
     pub fn code(&self) -> Option<ErrorCode> {
         match self {
             Error::Rejected(b) | Error::Service(b) => Some(b.code),
+            Error::DialogOpened(_) => Some(ErrorCode::DialogOpen),
             _ => None,
         }
     }
@@ -612,6 +620,22 @@ impl Client {
         .await
     }
 
+    /// Accepts or dismisses the tab's open dialog; `text` answers a prompt.
+    /// Fails with [`ErrorCode::NoDialog`] when none is open.
+    pub async fn answer_dialog(
+        &mut self,
+        tab: &Tab,
+        accept: bool,
+        text: Option<&str>,
+    ) -> Result<()> {
+        self.done(Op::AnswerDialog {
+            tab: tab.0.clone(),
+            accept,
+            text: text.map(str::to_owned),
+        })
+        .await
+    }
+
     /// PNG of the tab's viewport and the revision it shows.
     pub async fn screenshot(&mut self, tab: &Tab) -> Result<Screenshot> {
         self.screenshot_of(tab, Area::Viewport).await
@@ -940,6 +964,9 @@ impl Client {
                 self.identity = identity;
                 self.close_reason = close_reason;
                 match result {
+                    Outcome::Ok(Reply::DialogOpen { dialog }) => {
+                        Err(Error::DialogOpened(Box::new(dialog)))
+                    }
                     Outcome::Ok(reply) => Ok(reply),
                     Outcome::Err(body) => Err(Error::Service(body)),
                 }

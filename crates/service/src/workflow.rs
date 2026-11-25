@@ -6,9 +6,9 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use clast_browser_engine::{Capability, Chord, Context, EngineError, TabId};
-use clast_browser_protocol::{
-    Condition, ErrorBody, ErrorCode, FailedStep, Gesture, Reply, Step, Target,
-};
+use clast_browser_protocol::{Condition, ErrorBody, ErrorCode, Gesture, Reply, Step, Target};
+
+use crate::Failure;
 
 /// Most steps in one workflow.
 pub(crate) const MAX_STEPS: usize = 64;
@@ -83,7 +83,7 @@ pub(crate) async fn run<C: Context>(
     holds: &crate::holds::Holds,
     client: &str,
     steps: Vec<Step>,
-) -> (u32, Option<FailedStep>) {
+) -> (u32, Option<(u32, Failure)>) {
     let gate = holds.gate(client);
     let runner = Runner {
         ctx,
@@ -95,7 +95,7 @@ pub(crate) async fn run<C: Context>(
     };
     let total = steps.len() as u32;
     for (i, step) in (1..).zip(steps) {
-        if let Err(error) = async {
+        if let Err(failure) = async {
             // A key that does not parse fails in its step, as it always did.
             let chord = match &step {
                 Step::Press { key, .. } => crate::chord(key).ok(),
@@ -131,7 +131,7 @@ pub(crate) async fn run<C: Context>(
         }
         .await
         {
-            return (i - 1, Some(FailedStep { step: i, error }));
+            return (i - 1, Some((i, failure)));
         }
     }
     (total, None)
@@ -165,19 +165,16 @@ impl<C: Context> Runner<'_, C> {
         }
     }
 
-    async fn step(&self, step: Step) -> Result<(), ErrorBody> {
+    async fn step(&self, step: Step) -> Result<(), Failure> {
         match step {
             Step::Navigate { url } => {
                 self.needs(Capability::Navigate)?;
-                self.ctx
-                    .navigate(self.tab, &url)
-                    .await
-                    .map_err(crate::error)
+                self.ctx.navigate(self.tab, &url).await.map_err(crate::fail)
             }
             Step::Click { target } => {
                 self.needs(Capability::Input)?;
                 let r = self.element(&target).await?;
-                self.ctx.click(self.tab, &r).await.map_err(crate::error)
+                self.ctx.click(self.tab, &r).await.map_err(crate::fail)
             }
             Step::Type { target, text } => {
                 self.needs(Capability::Input)?;
@@ -185,7 +182,7 @@ impl<C: Context> Runner<'_, C> {
                 self.ctx
                     .type_text(self.tab, &r, &text)
                     .await
-                    .map_err(crate::error)
+                    .map_err(crate::fail)
             }
             Step::Press { target, key } => {
                 self.needs(Capability::Press)?;
@@ -197,7 +194,7 @@ impl<C: Context> Runner<'_, C> {
                 self.ctx
                     .press(self.tab, r.as_deref(), &key)
                     .await
-                    .map_err(crate::error)
+                    .map_err(crate::fail)
             }
             Step::Fill { target, text } => {
                 self.needs(Capability::Fill)?;
@@ -206,7 +203,7 @@ impl<C: Context> Runner<'_, C> {
                     .fill(self.tab, &r, &text)
                     .await
                     .map(drop)
-                    .map_err(crate::error)
+                    .map_err(crate::fail)
             }
             Step::Pointer {
                 target,
@@ -242,12 +239,12 @@ impl<C: Context> Runner<'_, C> {
                     let check = tokio::time::timeout(left, self.holds(&until));
                     let checked = tokio::select! {
                         checked = check => checked,
-                        taken = self.taken() => return Err(taken),
+                        taken = self.taken() => return Err(taken.into()),
                     };
                     match checked {
                         Ok(Ok(true)) => return Ok(()),
                         Ok(Ok(false)) | Err(_) => {}
-                        Ok(Err(e)) if navigating(&e, &until) => last = Some(e),
+                        Ok(Err(Failure::Error(e))) if navigating(&e, &until) => last = Some(e),
                         Ok(Err(e)) => return Err(e),
                     }
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -262,7 +259,8 @@ impl<C: Context> Runner<'_, C> {
                                 limit.as_millis(),
                                 describe(&until)
                             ),
-                        });
+                        }
+                        .into());
                     }
                     tokio::time::sleep(left.min(POLL)).await;
                     (self.held)(false, None)?;
@@ -275,38 +273,42 @@ impl<C: Context> Runner<'_, C> {
                     Err(ErrorBody {
                         code: ErrorCode::AssertionFailed,
                         message: format!("expected {}", describe(&that)),
-                    })
+                    }
+                    .into())
                 }
             }
         }
     }
 
     /// The ref of the element a step acts on.
-    async fn element(&self, target: &Target) -> Result<String, ErrorBody> {
+    async fn element(&self, target: &Target) -> Result<String, Failure> {
         match target {
             Target::Ref(r) => Ok(r.clone()),
-            Target::Selector(s) => self.locate(s).await?.ok_or_else(|| ErrorBody {
-                code: ErrorCode::NoMatch,
-                message: format!("no element matches the selector {s}"),
+            Target::Selector(s) => self.locate(s).await?.ok_or_else(|| {
+                ErrorBody {
+                    code: ErrorCode::NoMatch,
+                    message: format!("no element matches the selector {s}"),
+                }
+                .into()
             }),
         }
     }
 
-    async fn locate(&self, selector: &str) -> Result<Option<String>, ErrorBody> {
+    async fn locate(&self, selector: &str) -> Result<Option<String>, Failure> {
         self.needs(Capability::Locate)?;
         self.ctx
             .locate(self.tab, selector)
             .await
-            .map_err(crate::error)
+            .map_err(crate::fail)
     }
 
     /// Whether the condition holds now. A missing element is not visible;
     /// a stale ref or a broken selector is an error, not a false.
-    async fn holds(&self, condition: &Condition) -> Result<bool, ErrorBody> {
+    async fn holds(&self, condition: &Condition) -> Result<bool, Failure> {
         match condition {
             Condition::Text(text) => {
                 self.needs(Capability::Snapshot)?;
-                let snap = self.ctx.snapshot(self.tab).await.map_err(crate::error)?;
+                let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
                 Ok(quoted(&snap.text).any(|s| s.contains(text.as_str())))
             }
             Condition::Visible(target) => {
@@ -318,10 +320,7 @@ impl<C: Context> Runner<'_, C> {
                         None => return Ok(false),
                     },
                 };
-                self.ctx
-                    .is_visible(self.tab, &r)
-                    .await
-                    .map_err(crate::error)
+                self.ctx.is_visible(self.tab, &r).await.map_err(crate::fail)
             }
         }
     }

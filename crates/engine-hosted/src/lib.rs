@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, EVENT_BUFFER, Engine,
-    EngineError, Level, LoadState, NetworkRequest, PageSnapshot, PickedRefs, Recorded, Result,
-    Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, Usage,
+    Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Dialog, DialogKind,
+    EVENT_BUFFER, Engine, EngineError, Level, LoadState, NetworkRequest, PageSnapshot, PickedRefs,
+    Recorded, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo,
+    TabLifecycle, TabLifecycleEvent, TabObserver, Usage,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -38,6 +38,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Fill,
     Capability::SelectOption,
     Capability::Paste,
+    Capability::Dialogs,
     Capability::Screenshot,
     Capability::Console,
     Capability::Network,
@@ -64,6 +65,7 @@ pub fn declared_capability(name: &str) -> Option<Capability> {
         "fill" => Capability::Fill,
         "select_option" => Capability::SelectOption,
         "paste" => Capability::Paste,
+        "dialogs" => Capability::Dialogs,
         "screenshot" => Capability::Screenshot,
         "console" => Capability::Console,
         "network" => Capability::Network,
@@ -294,6 +296,11 @@ struct Tab {
     reload_owed: bool,
     picking: bool,
     picked: PickedRefs,
+    /// The dialog the host reported open ([`wire::HostEvent::DialogOpened`]).
+    dialog: Option<Dialog>,
+    /// How many dialogs the host has reported open: a call that finds it
+    /// higher on a `dialog_open` answer opened one.
+    dialogs_opened: u64,
 }
 
 impl Tab {
@@ -317,10 +324,15 @@ impl Tab {
 }
 
 enum Waiter {
-    Caller(oneshot::Sender<(u64, u64, wire::HostOutcome)>),
+    Caller(oneshot::Sender<Answered>),
     /// A reattach's `open_tab`: nobody waits, the reply sets the tab up.
     Reopen,
 }
+
+/// A host's answer as the waiting call gets it: the revision and ref epoch
+/// it maps to, the outcome, and for a `dialog_open` error the engine error,
+/// decided when the answer arrived, from the dialog then on the tab.
+type Answered = (u64, u64, wire::HostOutcome, Option<EngineError>);
 
 struct Pending {
     generation: u64,
@@ -335,6 +347,8 @@ struct Pending {
     closes: bool,
     /// A successful start needs a picker result unless it already arrived.
     awaits_pick: bool,
+    /// The tab's count of reported dialogs when the call was queued.
+    dialogs_opened: u64,
     /// The call while it waits to be written. Held here, not in the queue, so
     /// a caller that gives up (or a host that goes) frees its payload at once.
     outgoing: Option<OutgoingCall>,
@@ -451,6 +465,10 @@ impl Shared {
             if std::mem::take(&mut tab.picking) {
                 self.emit(id, TabEventKind::PickCancelled);
             }
+            // The host's dialog went with its view.
+            if tab.dialog.take().is_some() {
+                self.emit(id, TabEventKind::DialogClosed);
+            }
         }
     }
 }
@@ -522,6 +540,8 @@ impl HostedContext {
             // Owed from now, not from the host's reply: a call queued behind
             // the reopen must already report it.
             tab.reload_owed = true;
+            // A dialog of the host before has no page here.
+            tab.dialog = None;
             reopen.push((id.clone(), tab.url.clone()));
         }
         let reopened = !reopen.is_empty();
@@ -552,6 +572,7 @@ impl HostedContext {
                     opens: false,
                     closes: false,
                     awaits_pick: false,
+                    dialogs_opened: 0,
                     outgoing: Some(outgoing),
                 },
             );
@@ -619,6 +640,7 @@ impl HostedContext {
         let mutates = op.mutates();
         let state = st.tab(tab)?;
         let (host_revision, epoch) = (state.host_revision, state.ref_epoch);
+        let dialogs_opened = state.dialogs_opened;
         let suffix = ref_suffix(epoch, state.revision);
         let Some(host) = &st.host else {
             return Err(unavailable("no host is connected to this workspace"));
@@ -631,6 +653,7 @@ impl HostedContext {
             wire::HostOp::Fill { .. } => Some(Capability::Fill),
             wire::HostOp::SelectOption { .. } => Some(Capability::SelectOption),
             wire::HostOp::Paste { .. } => Some(Capability::Paste),
+            wire::HostOp::AnswerDialog { .. } => Some(Capability::Dialogs),
             wire::HostOp::SelectTab => Some(Capability::SelectTab),
             _ => None,
         };
@@ -711,6 +734,7 @@ impl HostedContext {
                 opens,
                 closes,
                 awaits_pick,
+                dialogs_opened,
                 outgoing: Some(call),
             },
         );
@@ -743,6 +767,7 @@ impl HostedContext {
             tab,
             reference,
         } = queued;
+        let opening = opens.is_some();
         // A caller that gives up leaves nothing behind, and its call is not
         // sent late.
         let mut forget = Forget {
@@ -765,7 +790,7 @@ impl HostedContext {
             }
         };
         let (keep, result) = match tokio::time::timeout(self.shared.timing.deadline, answer).await {
-            Ok(Ok((revision, epoch, wire::HostOutcome::Result(result)))) => (
+            Ok(Ok((revision, epoch, wire::HostOutcome::Result(result), _))) => (
                 true,
                 Ok(Answer {
                     revision,
@@ -774,10 +799,13 @@ impl HostedContext {
                 }),
             ),
             // A host that says the outcome is unknown may have opened the view.
-            Ok(Ok((_, _, wire::HostOutcome::Error(e)))) => (
-                e.code == wire::ErrorCode::OutcomeUnknown,
-                Err(host_error(e, &tab.0, reference.as_deref())),
-            ),
+            Ok(Ok((_, _, wire::HostOutcome::Error(e), dialog))) => {
+                // A host's open that ended in a dialog opened the tab.
+                let keep = e.code == wire::ErrorCode::OutcomeUnknown
+                    || (opening && e.code == wire::ErrorCode::DialogOpen);
+                let error = dialog.unwrap_or_else(|| host_error(e, &tab.0, reference.as_deref()));
+                (keep, Err(error))
+            }
             Ok(Err(_)) => {
                 let (keep, e) = lost("the host disconnected");
                 (keep, Err(e))
@@ -906,7 +934,7 @@ impl HostedContext {
 
 /// A call in the host's queue and what its caller needs to wait for it.
 struct Queued {
-    answer: oneshot::Receiver<(u64, u64, wire::HostOutcome)>,
+    answer: oneshot::Receiver<Answered>,
     generation: u64,
     id: u64,
     claim: Claim,
@@ -961,6 +989,21 @@ async fn silent_host(shared: Arc<Shared>, generation: u64) {
     }
 }
 
+/// The dialog the host reported, opened in the document at `url`.
+fn dialog_of(d: wire::HostDialog, url: &str) -> Dialog {
+    Dialog {
+        url: url.to_owned(),
+        kind: match d.kind {
+            wire::DialogKind::Alert => DialogKind::Alert,
+            wire::DialogKind::Confirm => DialogKind::Confirm,
+            wire::DialogKind::Prompt => DialogKind::Prompt,
+            wire::DialogKind::BeforeUnload => DialogKind::BeforeUnload,
+        },
+        message: d.message,
+        default_prompt: d.default_prompt,
+    }
+}
+
 fn unavailable(why: &str) -> EngineError {
     EngineError::HostUnavailable(why.to_owned())
 }
@@ -985,6 +1028,7 @@ fn host_error(e: wire::ErrorBody, tab: &str, reference: Option<&str>) -> EngineE
         C::OutcomeUnknown => EngineError::OutcomeUnknown(e.message),
         C::BrowserCrashed => EngineError::Crashed(e.message),
         C::ViewNotMounted => EngineError::ViewNotMounted(tab.to_owned()),
+        C::NoDialog => EngineError::NoDialog(tab.to_owned()),
         _ => EngineError::Engine(e.message),
     }
 }
@@ -1101,13 +1145,22 @@ impl HostSession {
         // A caller's open that failed outright goes too, under this lock,
         // before a replacement host could be told to reopen it. So does a
         // tab the host closed.
+        let dialog_open = |e: &wire::ErrorBody| {
+            e.code == wire::ErrorCode::DialogOpen
+                && st
+                    .tabs
+                    .iter()
+                    .any(|(id, t)| *id == tab && t.dialog.is_some())
+        };
         let missing = match (&p.waiter, &outcome) {
             (_, wire::HostOutcome::Result(_)) => p.closes,
-            // Any open, a caller's or a reopen: only an unknown outcome keeps it.
+            // Any open, a caller's or a reopen: only an unknown outcome
+            // keeps it, and a dialog the page opened while loading: the
+            // view is there, with the dialog on it.
             (waiter, wire::HostOutcome::Error(e))
                 if p.opens || matches!(waiter, Waiter::Reopen) =>
             {
-                e.code != wire::ErrorCode::OutcomeUnknown
+                e.code != wire::ErrorCode::OutcomeUnknown && !dialog_open(e)
             }
             (_, wire::HostOutcome::Error(e)) => e.code == wire::ErrorCode::UnknownTab,
         };
@@ -1119,9 +1172,26 @@ impl HostSession {
             };
             self.shared.remove_tab(&mut st, &tab, reason);
         }
+        // `dialog_open` is the call's own dialog only if the host reported
+        // one open while the call ran; a dialog that was open before it
+        // refused the call. Decided here, under the lock, from the dialog
+        // the host reported before this answer.
+        let dialog = match &outcome {
+            wire::HostOutcome::Error(e) if e.code == wire::ErrorCode::DialogOpen => {
+                st.tab(&tab).ok().and_then(|t| {
+                    let dialog = t.dialog.clone()?;
+                    Some(if t.dialogs_opened > p.dialogs_opened {
+                        EngineError::DialogOpened(dialog)
+                    } else {
+                        EngineError::DialogOpen(dialog)
+                    })
+                })
+            }
+            _ => None,
+        };
         drop(st);
         if let Waiter::Caller(tx) = p.waiter {
-            let _ = tx.send((mapped, p.ref_epoch, outcome));
+            let _ = tx.send((mapped, p.ref_epoch, outcome, dialog));
         }
     }
 
@@ -1147,6 +1217,8 @@ impl HostSession {
             } => {
                 t.url = url.clone();
                 t.adopt(revision_hint);
+                // A dialog cannot outlive its document.
+                t.dialog = None;
                 t.can_go_back = can_go_back;
                 t.can_go_forward = can_go_forward;
                 Some(TabEventKind::NavigationCommitted { url })
@@ -1204,6 +1276,13 @@ impl HostSession {
             }
             H::PickCancelled => Some(TabEventKind::PickCancelled),
             H::NoteAnchorLost => Some(TabEventKind::NoteAnchorLost),
+            H::DialogOpened { dialog } => {
+                let dialog = dialog_of(dialog, &t.url);
+                t.dialog = Some(dialog.clone());
+                t.dialogs_opened += 1;
+                Some(TabEventKind::DialogOpened(dialog))
+            }
+            H::DialogClosed => t.dialog.take().map(|_| TabEventKind::DialogClosed),
         };
         if early_pick_result
             && let Some((_, start)) = st
@@ -1261,6 +1340,8 @@ impl Context for HostedContext {
                 reload_owed: false,
                 picking: false,
                 picked: PickedRefs::default(),
+                dialog: None,
+                dialogs_opened: 0,
             };
             st.tabs.push((id.clone(), tab));
             let queued = match self.enqueue(&mut st, &id, open) {
@@ -1277,8 +1358,11 @@ impl Context for HostedContext {
         };
         // Taken back, with its call, when the open did not happen, also if
         // this future is dropped first.
-        self.wait(queued, Some(id.clone())).await?;
-        Ok(id)
+        match self.wait(queued, Some(id.clone())).await {
+            // The page opened a dialog while it loaded: the tab is open.
+            Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::DialogOpen(_)) => Ok(id),
+            Err(e) => Err(e),
+        }
     }
 
     async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
@@ -1396,6 +1480,28 @@ impl Context for HostedContext {
             text: text.to_owned(),
         };
         self.input_call(tab, op).await.map(|_| ())
+    }
+
+    async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {
+        Ok(self.shared.lock().tab(tab)?.dialog.clone())
+    }
+
+    /// A sleeping view has no dialog, so it is not woken for one.
+    async fn answer_dialog(&self, tab: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
+        self.lacks(Capability::Dialogs)?;
+        let op = wire::HostOp::AnswerDialog {
+            accept,
+            text: text.map(str::to_owned),
+        };
+        let answered = self.done(tab, op).await;
+        // A host with none open means the cached one is stale.
+        if matches!(answered, Err(EngineError::NoDialog(_)))
+            && let Ok(t) = self.shared.lock().tab(tab)
+            && t.dialog.take().is_some()
+        {
+            self.shared.emit(tab, TabEventKind::DialogClosed);
+        }
+        answered
     }
 
     /// Wakes a sleeping view first, so the host has one to mount.

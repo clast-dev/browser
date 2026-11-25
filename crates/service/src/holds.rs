@@ -553,6 +553,7 @@ pub(crate) fn is_input(op: &Op) -> bool {
             | Op::SelectOption { .. }
             | Op::Paste { .. }
             | Op::Pointer { .. }
+            | Op::AnswerDialog { .. }
             | Op::KeyDown { .. }
             | Op::KeyUp { .. }
     )

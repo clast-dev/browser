@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use clast_browser_engine::{Dialog, DialogKind};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 #[derive(Debug, Clone)]
 pub struct Event {
@@ -79,7 +80,25 @@ type Pending = Arc<Mutex<Option<HashMap<u64, Entry>>>>;
 /// Events of one method in one session that go to their own receiver
 /// instead of the broadcast (see [`Cdp::route`]).
 type Routes = Arc<Mutex<HashMap<(String, String), mpsc::UnboundedSender<Value>>>>;
-type Revisions = Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>;
+/// What the pipe reader keeps per page session, before any subscriber
+/// could lag past it: the document count and the open dialog.
+type Revisions = Arc<Mutex<HashMap<String, Tracked>>>;
+
+struct Tracked {
+    revision: Arc<AtomicU64>,
+    dialog: watch::Sender<Option<Shown>>,
+}
+
+/// A dialog a page has open. `id` tells it from the next one, even an
+/// identical one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    pub id: u64,
+    pub dialog: Dialog,
+    /// The prompt's default text as the page gave it, for answering with:
+    /// `dialog.default_prompt` is cut for display.
+    pub default_answer: Option<String>,
+}
 
 pub struct Cdp {
     next_id: AtomicU64,
@@ -195,11 +214,18 @@ impl Cdp {
 
     /// Count commits in the pipe reader before later replies are delivered.
     /// A lagging broadcast subscriber must never miss a revision.
+    /// Follows the session's open dialog the same way: [`Revision::dialog`].
     pub fn track_revision(&self, session: &str, initial: u64) -> Revision {
         let value = Arc::new(AtomicU64::new(initial));
-        lock(&self.revisions).insert(session.to_owned(), value.clone());
+        let (dialog, shown) = watch::channel(None);
+        let tracked = Tracked {
+            revision: value.clone(),
+            dialog,
+        };
+        lock(&self.revisions).insert(session.to_owned(), tracked);
         Revision {
             value,
+            shown,
             session: session.to_owned(),
             revisions: self.revisions.clone(),
         }
@@ -225,6 +251,7 @@ impl Cdp {
 
 pub struct Revision {
     value: Arc<AtomicU64>,
+    shown: watch::Receiver<Option<Shown>>,
     session: String,
     revisions: Revisions,
 }
@@ -232,6 +259,27 @@ pub struct Revision {
 impl Revision {
     pub fn get(&self) -> u64 {
         self.value.load(Ordering::Relaxed)
+    }
+
+    /// The session's open dialog now, and every change of it. Set when
+    /// Chromium reports it opening, cleared when it reports it closed or
+    /// the main frame commits another document.
+    pub fn dialog(&self) -> watch::Receiver<Option<Shown>> {
+        self.shown.clone()
+    }
+
+    /// Forgets dialog `id` if it is still the open one, for a dialog the
+    /// browser no longer has (a close event that never came).
+    pub fn forget_dialog(&self, id: u64) {
+        if let Some(tracked) = lock(&self.revisions).get(&self.session) {
+            tracked.dialog.send_if_modified(|open| {
+                let same = open.as_ref().is_some_and(|d| d.id == id);
+                if same {
+                    *open = None;
+                }
+                same
+            });
+        }
     }
 }
 
@@ -437,6 +485,7 @@ fn read_loop(
     revisions: Revisions,
 ) {
     let mut buf = Vec::new();
+    let mut next_dialog = 0;
     loop {
         buf.clear();
         match reader.read_until(0, &mut buf) {
@@ -498,9 +547,39 @@ fn read_loop(
                 && let Some(frame) = params.get("frame")
                 && frame.get("parentId").is_none()
                 && let Some(session) = &session
-                && let Some(revision) = lock(&revisions).get(session)
+                && let Some(tracked) = lock(&revisions).get(session)
             {
-                revision.fetch_add(1, Ordering::Relaxed);
+                tracked.revision.fetch_add(1, Ordering::Relaxed);
+                // A dialog cannot outlive its document.
+                tracked.dialog.send_replace(None);
+            }
+            // The session whose page is gone has no dialog either.
+            let ended = match (method.as_str(), &session) {
+                ("Target.detachedFromTarget", None) => {
+                    params.get("sessionId").and_then(Value::as_str)
+                }
+                ("Inspector.detached" | "Inspector.targetCrashed", Some(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            if let Some(ended) = ended
+                && let Some(tracked) = lock(&revisions).get(ended)
+            {
+                tracked.dialog.send_replace(None);
+            }
+            if let Some(session) = &session
+                && let Some(tracked) = lock(&revisions).get(session)
+            {
+                match method.as_str() {
+                    "Page.javascriptDialogOpening" => {
+                        next_dialog += 1;
+                        let id = next_dialog;
+                        tracked.dialog.send_replace(shown_of(id, &params));
+                    }
+                    "Page.javascriptDialogClosed" => {
+                        tracked.dialog.send_replace(None);
+                    }
+                    _ => {}
+                }
             }
             let params = match &session {
                 Some(s) => deliver_routed(&routes, s, &method, params),
@@ -522,6 +601,40 @@ fn read_loop(
             let _ = tx.send(Err(CdpError::exited("browser exited")));
         }
     }
+}
+
+/// The dialog a `Page.javascriptDialogOpening` event reports.
+pub(crate) fn dialog_of(params: &Value) -> Option<Dialog> {
+    let kind = match params.get("type").and_then(Value::as_str)? {
+        "alert" => DialogKind::Alert,
+        "confirm" => DialogKind::Confirm,
+        "prompt" => DialogKind::Prompt,
+        "beforeunload" => DialogKind::BeforeUnload,
+        _ => return None,
+    };
+    let text = |key: &str| params.get(key).and_then(Value::as_str);
+    Some(Dialog {
+        kind,
+        url: crate::evidence::bounded(text("url").unwrap_or_default()),
+        message: crate::evidence::bounded(text("message").unwrap_or_default()),
+        default_prompt: text("defaultPrompt")
+            .filter(|p| !p.is_empty())
+            .map(crate::evidence::bounded),
+    })
+}
+
+/// The dialog a `Page.javascriptDialogOpening` event reports, numbered.
+fn shown_of(id: u64, params: &Value) -> Option<Shown> {
+    let default_answer = params
+        .get("defaultPrompt")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned);
+    Some(Shown {
+        id,
+        dialog: dialog_of(params)?,
+        default_answer,
+    })
 }
 
 /// Fails every call still waiting on `session`, which has detached: no
@@ -812,5 +925,89 @@ mod tests {
         );
         assert_eq!(tab.get(), 4);
         assert_eq!(other.get(), 1);
+    }
+
+    /// The reader keeps each session's open dialog, so a subscriber that
+    /// lags never loses it, and a new document ends it.
+    #[test]
+    fn a_dialog_is_open_from_its_opening_to_its_close_or_the_next_document() {
+        let (cdp, _sent, events) = detached_cdp(Duration::from_secs(1));
+        let tab = cdp.track_revision("S1", 1);
+        let other = cdp.track_revision("S2", 1);
+        let (shown, elsewhere) = (tab.dialog(), other.dialog());
+        let read = |incoming: &[(&str, Value)]| {
+            let mut wire = Vec::new();
+            for (method, params) in incoming {
+                let msg = json!({"sessionId": "S1", "method": method, "params": params});
+                wire.extend(msg.to_string().bytes());
+                wire.push(0);
+            }
+            read_loop(
+                std::io::Cursor::new(wire),
+                cdp.pending.clone(),
+                events.clone(),
+                cdp.routes.clone(),
+                cdp.revisions.clone(),
+            );
+        };
+        let prompt = json!({"type": "prompt", "message": "Name?", "defaultPrompt": "anon"});
+        read(&[("Page.javascriptDialogOpening", prompt)]);
+        let open = shown.borrow().clone().expect("open");
+        assert_eq!(open.dialog.kind, DialogKind::Prompt);
+        assert_eq!(open.dialog.message, "Name?");
+        assert_eq!(open.dialog.default_prompt.as_deref(), Some("anon"));
+        assert!(elsewhere.borrow().is_none(), "another session's page");
+
+        read(&[("Page.javascriptDialogClosed", json!({"result": true}))]);
+        assert!(shown.borrow().is_none());
+        // The same text again is another dialog: its number tells.
+        let alert = json!({"type": "alert", "message": "Hi"});
+        read(&[("Page.javascriptDialogOpening", alert)]);
+        assert!(
+            shown
+                .borrow()
+                .as_ref()
+                .is_some_and(|d| d.dialog.default_prompt.is_none())
+        );
+        // A document the main frame commits ends it.
+        let commit = json!({"frame": {"loaderId": "B"}});
+        read(&[("Page.frameNavigated", commit)]);
+        assert!(shown.borrow().is_none());
+        // A kind Chromium may add is no dialog we can answer.
+        read(&[("Page.javascriptDialogOpening", json!({"type": "other"}))]);
+        assert!(shown.borrow().is_none());
+
+        // A session that detaches or crashes has no dialog, and a close
+        // event that never came is dropped by `forget_dialog`, but only for
+        // the dialog it names.
+        let alert = json!({"type": "alert", "message": "Hi", "url": "http://a/"});
+        for ending in [
+            ("Inspector.detached", json!({})),
+            ("Inspector.targetCrashed", json!({})),
+        ] {
+            read(&[("Page.javascriptDialogOpening", alert.clone()), ending]);
+            assert!(shown.borrow().is_none());
+        }
+        read(&[("Page.javascriptDialogOpening", alert.clone())]);
+        let open = shown.borrow().clone().expect("open");
+        assert_eq!(open.dialog.url, "http://a/");
+        tab.forget_dialog(open.id + 1);
+        assert!(shown.borrow().is_some(), "another dialog's number");
+        tab.forget_dialog(open.id);
+        assert!(shown.borrow().is_none());
+        read(&[("Page.javascriptDialogOpening", alert)]);
+        let detached = json!({"sessionId": "S1"});
+        let mut wire = json!({"method": "Target.detachedFromTarget", "params": detached})
+            .to_string()
+            .into_bytes();
+        wire.push(0);
+        read_loop(
+            std::io::Cursor::new(wire),
+            cdp.pending.clone(),
+            events.clone(),
+            cdp.routes.clone(),
+            cdp.revisions.clone(),
+        );
+        assert!(shown.borrow().is_none());
     }
 }

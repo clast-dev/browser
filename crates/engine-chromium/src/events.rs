@@ -174,6 +174,8 @@ fn page_event(method: &str, p: &Value, main: &str) -> Option<TabEventKind> {
             "load" => TabEventKind::Load(LoadState::Complete),
             _ => return None,
         },
+        "Page.javascriptDialogOpening" => TabEventKind::DialogOpened(crate::cdp::dialog_of(p)?),
+        "Page.javascriptDialogClosed" => TabEventKind::DialogClosed,
         "Runtime.bindingCalled" if str_at(p, "/name") == Some(TITLE_BINDING) => {
             let report: Value = serde_json::from_str(str_at(p, "/payload")?).ok()?;
             TabEventKind::TitleChanged {
@@ -326,6 +328,25 @@ mod tests {
             ]
         );
         assert_eq!(page.on("Page.frameStoppedLoading", &stopped), vec![]);
+    }
+
+    #[test]
+    fn dialogs_opening_and_closing_are_events() {
+        let opening = json!({"type": "confirm", "message": "Sure?", "defaultPrompt": ""});
+        assert_eq!(
+            page_event("Page.javascriptDialogOpening", &opening, "T"),
+            Some(TabEventKind::DialogOpened(clast_browser_engine::Dialog {
+                kind: clast_browser_engine::DialogKind::Confirm,
+                url: String::new(),
+                message: "Sure?".into(),
+                default_prompt: None,
+            }))
+        );
+        let closed = json!({"result": false});
+        assert_eq!(
+            page_event("Page.javascriptDialogClosed", &closed, "T"),
+            Some(TabEventKind::DialogClosed)
+        );
     }
 
     #[test]

@@ -114,6 +114,11 @@ pub enum Capability {
     /// Paste a payload the client sends, without the system clipboard
     /// ([`Context::paste`]).
     Paste,
+    /// Report the modal dialog a page opened and answer it
+    /// ([`Context::dialog`], [`Context::answer_dialog`]); a call that
+    /// opens one returns [`EngineError::DialogOpened`] instead of waiting,
+    /// and later calls that need the page [`EngineError::DialogOpen`].
+    Dialogs,
     /// Leave a key pressed across calls and release it later
     /// ([`Context::key_down`]).
     KeyHold,
@@ -270,6 +275,41 @@ pub enum TabEventKind {
     /// An element the tab's note markers point at left the document. Set
     /// the markers again to learn whether its note is now missing.
     NoteAnchorLost,
+    /// The page opened a modal dialog.
+    DialogOpened(Dialog),
+    /// The tab's dialog ended: answered by anyone, or closed by the browser.
+    DialogClosed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+    BeforeUnload,
+}
+
+impl DialogKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            DialogKind::Alert => "alert",
+            DialogKind::Confirm => "confirm",
+            DialogKind::Prompt => "prompt",
+            DialogKind::BeforeUnload => "beforeunload",
+        }
+    }
+}
+
+/// A modal dialog a page opened. `message`, `default_prompt` and `url` are
+/// page-controlled, and cut for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dialog {
+    pub kind: DialogKind,
+    /// The URL of the document that opened it, as it was then: the origin
+    /// its text is marked with, whichever document the tab shows later.
+    pub url: String,
+    pub message: String,
+    pub default_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -544,6 +584,19 @@ pub enum EngineError {
     /// says why and names the input path.
     #[error("pointer on {0} refused: {2}")]
     PointRefused(String, Refusal, String),
+    /// A modal dialog blocks the tab's page, so the call, a change or a
+    /// read that needs the page, did not run: it fails at once instead of
+    /// waiting for the dialog to close.
+    #[error("a {} dialog is open", .0.kind.name())]
+    DialogOpen(Dialog),
+    /// The call opened a modal dialog, or one opened while it ran, and it
+    /// stopped waiting. The change itself ran as far as the page let it; a
+    /// reply it would have had is lost.
+    #[error("the call opened a {} dialog", .0.kind.name())]
+    DialogOpened(Dialog),
+    /// [`Context::answer_dialog`] on a tab with no dialog open.
+    #[error("tab {0} has no open dialog")]
+    NoDialog(String),
     #[error("engine: {0}")]
     Engine(String),
 }
@@ -773,6 +826,28 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = (tab, r, pointer, frame);
         async { Err(EngineError::Unsupported(Capability::Pointer)) }
+    }
+
+    /// The modal dialog open in the tab, if any. A context whose engine
+    /// declares no [`Capability::Dialogs`] has none.
+    fn dialog(&self, tab: &TabId) -> impl Future<Output = Result<Option<Dialog>>> + Send {
+        let _ = tab;
+        async { Ok(None) }
+    }
+
+    /// Accepts or dismisses the tab's open dialog; `text` answers a prompt
+    /// and is ignored by the other kinds. Accepting a prompt without `text`
+    /// answers the default text the prompt shows. Fails with
+    /// [`EngineError::NoDialog`] when none is open. Returns once the page
+    /// has the answer and the dialog is gone from [`Context::dialog`].
+    fn answer_dialog(
+        &self,
+        tab: &TabId,
+        accept: bool,
+        text: Option<&str>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, accept, text);
+        async { Err(EngineError::Unsupported(Capability::Dialogs)) }
     }
 
     /// PNG of `area` of the tab, in CSS pixels at the device scale. Fails

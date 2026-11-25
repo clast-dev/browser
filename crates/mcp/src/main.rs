@@ -15,10 +15,10 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use clast_browser_sdk::{
-    Area, Client, CloseReason, ConsoleLog, Endpoint, Error, ErrorBody, ErrorCode, Event, Evidence,
-    EvidenceKind, Gesture, Level, NetworkFilter, NetworkLog, Note, NoteClaims, NoteImage, Notice,
-    Origin, ReplyIdentity, ResponseBody, SnapshotScope, Step, Tab, Target, TraceSummary, Unit,
-    WorkflowReport, describe_notice,
+    Area, Client, CloseReason, ConsoleLog, Dialog, Endpoint, Error, ErrorBody, ErrorCode, Event,
+    Evidence, EvidenceKind, Gesture, Level, NetworkFilter, NetworkLog, Note, NoteClaims, NoteImage,
+    Notice, Origin, ReplyIdentity, ResponseBody, SnapshotScope, Step, Tab, Target, TraceSummary,
+    Unit, WorkflowReport, describe_notice,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -371,6 +371,11 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         "press" => &[TAB, ("ref", Kind::Str, false), ("key", Kind::Str, true)],
         "select_option" => &[TAB, ("ref", Kind::Str, true), ("option", Kind::Str, true)],
         "paste" => &[TAB, ("ref", Kind::Str, false), ("text", Kind::Str, true)],
+        "answer_dialog" => &[
+            TAB,
+            ("accept", Kind::Bool, true),
+            ("text", Kind::Str, false),
+        ],
         "key_down" | "key_up" => &[TAB, ("key", Kind::Str, true)],
         "pointer" => &[
             TAB,
@@ -824,6 +829,11 @@ impl Session {
                 content.extend(items);
                 json!({ "content": content })
             }
+            // The action ran and opened a dialog: a result, not a failure.
+            Err(Error::DialogOpened(dialog)) => {
+                content.push(text_item(dialog_text(&dialog)));
+                json!({ "content": content })
+            }
             Err(e) => {
                 // A transport or protocol failure (including a cancelled call)
                 // retires the connection; the next call connects again.
@@ -1082,6 +1092,18 @@ impl Session {
                     state(c, &tab, &mut broken).await
                 ))]
             }
+            "answer_dialog" => {
+                let accept = args.get("accept").and_then(Value::as_bool) == Some(true);
+                let text = args.get("text").and_then(Value::as_str);
+                let done = c.answer_dialog(&tab, accept, text).await;
+                main.capture(c);
+                done?;
+                vec![text_item(format!(
+                    "{}; take a snapshot to see how the page reacted\n{}",
+                    if accept { "accepted" } else { "dismissed" },
+                    state(c, &tab, &mut broken).await
+                ))]
+            }
             "screenshot" => {
                 let area = match args.get("ref").and_then(Value::as_str) {
                     Some(r) => Area::Element(r.to_owned()),
@@ -1283,6 +1305,20 @@ async fn state(c: &mut Client, tab: &Tab, broken: &mut bool) -> String {
             format!("tab {}: state unavailable ({})", tab.0, describe(&e))
         }
     }
+}
+
+/// The dialog an action opened, its text between untrusted markers.
+fn dialog_text(dialog: &Dialog) -> String {
+    let kind = serde_json::to_value(dialog.kind).unwrap_or_default();
+    let mut text = format!(
+        "dialog_open: the action ran and opened a {} dialog, which blocks the page. Answer it with answer_dialog (accept or dismiss). Until then changes to this tab fail with dialog_open, and snapshot and screenshot cannot read the page.\nmessage:\n{}",
+        kind.as_str().unwrap_or("modal"),
+        dialog.message.marked()
+    );
+    if let Some(prompt) = &dialog.default_prompt {
+        text.push_str(&format!("\ndefault prompt text:\n{}", prompt.marked()));
+    }
+    text
 }
 
 /// `code: message`, with the service's typed code, or `connection` for a
@@ -1577,7 +1613,7 @@ fn initialize(params: &Value) -> Value {
         "capabilities": { "tools": {}, "experimental": { "claude/channel": {} } },
         "serverInfo": { "name": "clast-browser", "version": env!("CARGO_PKG_VERSION") },
         "instructions": format!(
-            "A shared browser. Open a tab, take a snapshot, then act on elements by the ref the snapshot printed for that tab. On a tab you claim, a note the person sends arrives as <channel source=\"...\" note=\"n1\" tab=\"t1\" status=\"open\">: read it with notes, then note_ack; no reply goes through the channel. {UNTRUSTED_NOTE}"
+            "A shared browser. Open a tab, take a snapshot, then act on elements by the ref the snapshot printed for that tab. On a tab you claim, a note the person sends arrives as <channel source=\"...\" note=\"n1\" tab=\"t1\" status=\"open\">: read it with notes, then note_ack; no reply goes through the channel. An action that opens a JavaScript dialog returns at once with dialog_open; answer it with answer_dialog. {UNTRUSTED_NOTE}"
         ),
     })
 }
@@ -1751,6 +1787,11 @@ fn tools() -> Value {
             "name": "paste",
             "description": "Paste text into the focused element, after focusing the element by ref when given. The page gets a paste event carrying the text, then the text is inserted unless the page handled the paste itself. The person's clipboard is never read or changed.",
             "inputSchema": schema(json!({ "tab": tab, "ref": r#ref, "text": { "type": "string", "description": "The text to paste." } }), &["tab", "text"]),
+        },
+        {
+            "name": "answer_dialog",
+            "description": format!("Accept or dismiss the JavaScript dialog (alert, confirm, prompt or beforeunload) a click, navigation or workflow step opened. Those return at once with dialog_open and the dialog's message, and while it is open every change to the tab fails with dialog_open. `text` is the answer to a prompt. {UNTRUSTED_NOTE}"),
+            "inputSchema": schema(json!({ "tab": tab, "accept": { "type": "boolean", "description": "true accepts (OK); false dismisses (Cancel)." }, "text": { "type": "string", "description": "A prompt's answer; ignored by other dialogs." } }), &["tab", "accept"]),
         },
         {
             "name": "screenshot",

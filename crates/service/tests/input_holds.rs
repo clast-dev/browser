@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clast_browser_engine::fake::{KeyLog, LoggingEngine};
-use clast_browser_sdk::{Client, ErrorCode, Event, Step, Subscription, Tab, WorkspaceGrant};
+use clast_browser_sdk::{
+    Client, DialogKind, Error, ErrorCode, Event, Step, Subscription, Tab, WorkspaceGrant,
+};
 use clast_browser_service::Service;
 use serde_json::json;
 
@@ -208,6 +210,110 @@ async fn a_hold_refuses_other_connections_select_option_and_paste() {
             "paste t1 y",
         ]
     );
+}
+
+/// #820: a dialog refuses every connection's changes, and only its answer
+/// gets through; the answer still obeys a hold.
+#[tokio::test]
+async fn a_dialog_refuses_changes_but_not_its_answer() {
+    let env = start().await;
+    let (mut opener, mut other) = (env.client().await, env.client().await);
+    // The fake's page at this URL opens an alert on Enter.
+    let tab = opener
+        .open_tab(Some("http://fixture.test/dialog"))
+        .await
+        .unwrap();
+    let Err(Error::DialogOpened(dialog)) = opener.press(&tab, None, "Enter").await else {
+        panic!("the press opened a dialog")
+    };
+    assert_eq!(dialog.kind, DialogKind::Alert);
+    assert_eq!(dialog.message.text, "pressed Enter");
+
+    // Nobody changes the tab meanwhile, whoever opened it.
+    for refused in [
+        code(other.press(&tab, None, "a").await),
+        code(opener.press(&tab, None, "a").await),
+        code(other.paste(&tab, None, "x").await),
+        code(other.select_option(&tab, "e1", "m").await),
+        code(other.navigate(&tab, "http://fixture.test/b").await),
+        code(other.key_down(&tab, "Shift").await),
+        code(
+            other
+                .workflow(&tab, steps(json!([{ "step": "press", "key": "a" }])))
+                .await,
+        ),
+    ] {
+        assert_eq!(refused, Some(ErrorCode::DialogOpen));
+    }
+    let err = other.press(&tab, None, "a").await.unwrap_err();
+    assert!(err.to_string().contains("pressed Enter"), "{err}");
+    // Reads and other tabs are untouched.
+    other.snapshot(&tab).await.unwrap();
+    other.paste(&env.tab, None, "elsewhere").await.unwrap();
+
+    other.answer_dialog(&tab, false, None).await.unwrap();
+    assert_eq!(
+        code(other.answer_dialog(&tab, true, None).await),
+        Some(ErrorCode::NoDialog)
+    );
+    opener.press(&tab, None, "b").await.unwrap();
+    let engine: Vec<_> = env.log().into_iter().filter(|l| l.contains("t3")).collect();
+    assert_eq!(
+        engine,
+        ["press t3 Enter", "answer_dialog t3 dismiss", "press t3 b"]
+    );
+}
+
+/// The answer is input like the rest: another connection's hold refuses it.
+#[tokio::test]
+async fn a_hold_refuses_another_connections_answer_to_a_dialog() {
+    let env = start().await;
+    let (mut holder, mut other) = (env.client().await, env.client().await);
+    let tab = holder
+        .open_tab(Some("http://fixture.test/dialog"))
+        .await
+        .unwrap();
+    holder.key_down(&tab, "Shift").await.unwrap();
+    // A hold cannot start under a dialog, so the holder's own press opens it.
+    holder.press(&tab, None, "Enter").await.unwrap_err();
+    assert_eq!(
+        code(other.answer_dialog(&tab, true, Some("ok")).await),
+        Some(ErrorCode::InputBusy)
+    );
+    holder.answer_dialog(&tab, true, Some("ok")).await.unwrap();
+    assert!(
+        env.log().contains(&"answer_dialog t3 accept ok".to_owned()),
+        "{:?}",
+        env.log()
+    );
+}
+
+/// #820: a workflow stops at the step that opens a dialog and reports it.
+#[tokio::test]
+async fn a_workflow_stops_at_a_step_that_opens_a_dialog() {
+    let env = start().await;
+    let mut ws = env.client().await;
+    let tab = ws
+        .open_tab(Some("http://fixture.test/dialog"))
+        .await
+        .unwrap();
+    let report = ws
+        .workflow(
+            &tab,
+            steps(json!([
+                { "step": "press", "key": "a" },
+                { "step": "press", "key": "Enter" },
+                { "step": "press", "key": "b" },
+            ])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.passed, 1);
+    let failed = report.failed.expect("stopped at the dialog");
+    assert_eq!((failed.step, failed.error.code), (2, ErrorCode::DialogOpen));
+    assert!(failed.error.message.contains("pressed Enter"), "{failed:?}");
+    let engine: Vec<_> = env.log().into_iter().filter(|l| l.contains("t3")).collect();
+    assert_eq!(engine, ["press t3 a", "press t3 Enter"]);
 }
 
 #[tokio::test]

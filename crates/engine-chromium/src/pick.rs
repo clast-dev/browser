@@ -168,12 +168,16 @@ impl crate::Shared {
             return Ok(());
         };
         // The overlay reports the cancel itself; the task sends the event.
-        self.call(
-            &tab,
-            "Runtime.evaluate",
-            json!({ "expression": cancel_src(pick), "contextId": context }),
-        )
-        .await?;
+        // Under a dialog the page cannot run it: it runs once the dialog is
+        // gone, whoever asked, or the overlay would keep taking input.
+        let cancel = json!({ "expression": cancel_src(pick), "contextId": context });
+        match self.call(&tab, "Runtime.evaluate", cancel.clone()).await {
+            Err(EngineError::DialogOpen(_)) => {
+                self.after_dialog(&tab, "Runtime.evaluate", cancel);
+                return Ok(());
+            }
+            cancelled => cancelled?,
+        };
         // Returns once the pick is over, so a start may follow at once.
         let over = async {
             while lock(&tab).as_ref().is_some_and(|p| p.id == pick) {
@@ -197,13 +201,14 @@ impl crate::Shared {
         };
         p.task.abort();
         // Should the page stay (the unload can fail), it has no overlay.
+        // Not waited out behind a dialog: the page cannot run it then.
+        let cancel = self.cdp.call(
+            Some(&tab.session),
+            "Runtime.evaluate",
+            json!({ "expression": cancel_src(p.id), "contextId": p.context }),
+        );
         let _ = self
-            .cdp
-            .call(
-                Some(&tab.session),
-                "Runtime.evaluate",
-                json!({ "expression": cancel_src(p.id), "contextId": p.context }),
-            )
+            .unless_dialog(tab, async { cancel.await.map_err(crate::engine) })
             .await;
         let open = tab.open.lock().unwrap_or_else(|e| e.into_inner());
         if *open {

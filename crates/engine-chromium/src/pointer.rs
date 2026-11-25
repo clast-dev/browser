@@ -425,10 +425,11 @@ impl Shared {
                     .await;
                 if pressed.is_err() {
                     // The press may have taken effect before the call failed
-                    // or timed out: release it, as a failed key hold does.
+                    // or timed out: release it, as a failed key hold does,
+                    // after the dialog the press opened, if any.
                     lock_button(tab).down = false;
                     let _ = self
-                        .call(
+                        .release_input(
                             tab,
                             "Input.dispatchMouseEvent",
                             at(

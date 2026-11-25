@@ -272,6 +272,16 @@ pub enum HostOp {
         r#ref: Option<String>,
         text: String,
     },
+    /// Accepts or dismisses the tab's open dialog. `text` answers a prompt
+    /// and is ignored by other kinds; accepting a prompt with no `text`
+    /// answers the default text the prompt shows. Hosts that declare
+    /// `dialogs`. With no dialog open the host answers
+    /// [`ErrorCode::NoDialog`].
+    AnswerDialog {
+        accept: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
     Screenshot {
         #[serde(default, skip_serializing_if = "Area::is_viewport")]
         area: Area,
@@ -313,6 +323,7 @@ impl HostOp {
                 | HostOp::Fill { .. }
                 | HostOp::SelectOption { .. }
                 | HostOp::Paste { .. }
+                | HostOp::AnswerDialog { .. }
         )
     }
 }
@@ -438,6 +449,43 @@ pub enum HostEvent {
     PickCancelled,
     /// An element the note markers point at left the document.
     NoteAnchorLost,
+    /// The page opened a modal dialog. Hosts that declare `dialogs` send it
+    /// before they answer the call that opened it, and answer that call
+    /// with [`ErrorCode::DialogOpen`]. The service reads that answer as
+    /// "this call opened the dialog" (the call ran) only when this event
+    /// came while the call was in flight; when a dialog was already open
+    /// before the call, the answer is a refusal and nothing ran. Either way
+    /// the service refuses later changes to the tab until
+    /// [`HostEvent::DialogClosed`]. A dialog a page opens while it loads in
+    /// answer to [`HostOp::OpenTab`] (or the reopen on a replacement host)
+    /// is the same: the host reports `dialog_opened`, then answers the open
+    /// with `dialog_open`, and the open succeeded: the tab stays, with its
+    /// id, and the dialog stays on it.
+    DialogOpened {
+        dialog: HostDialog,
+    },
+    /// The dialog ended: answered by anyone, or the document went away.
+    DialogClosed,
+}
+
+/// A dialog as a host reports it; the page's text is plain here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostDialog {
+    pub kind: DialogKind,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_prompt: Option<String>,
+}
+
+/// What kind of modal dialog the page opened.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+    /// The page's `beforeunload` handler asked to confirm leaving.
+    BeforeUnload,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -574,9 +622,32 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         holder: Option<String>,
     },
+    /// The tab's page opened a modal dialog, or a call just did: later
+    /// changes to the tab answer [`ErrorCode::DialogOpen`] until it ends.
+    /// MCP and CLI clients need not subscribe: the call that opened it
+    /// answers [`Reply::DialogOpen`].
+    DialogOpened {
+        tab: String,
+        dialog: Dialog,
+    },
+    /// The tab's dialog ended: answered ([`Op::AnswerDialog`] or the
+    /// person), or closed by the browser.
+    DialogClosed {
+        tab: String,
+    },
     /// An event this client does not know yet, from a newer service.
     #[serde(other)]
     Unknown,
+}
+
+/// A modal dialog the page opened. `message` and `default_prompt` are the
+/// page's text, so untrusted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Dialog {
+    pub kind: DialogKind,
+    pub message: Untrusted,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_prompt: Option<Untrusted>,
 }
 
 /// A box in viewport CSS pixels.
@@ -744,6 +815,17 @@ pub enum Op {
         origin: Origin,
         #[serde(default, skip_serializing_if = "Unit::is_px")]
         unit: Unit,
+    },
+    /// Accepts or dismisses the tab's open dialog ([`Reply::DialogOpen`]);
+    /// `text` answers a prompt and is ignored by other kinds, and accepting
+    /// a prompt without `text` keeps the default text it shows. Answers
+    /// [`Reply::Done`], or [`ErrorCode::NoDialog`] when none is open. The
+    /// only change the tab accepts while a dialog is open.
+    AnswerDialog {
+        tab: String,
+        accept: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     /// Presses one key and leaves it down (#813). `key` is a single key as
     /// [`Op::Press`] names them, or a modifier: `Alt`, `Control`, `Meta`,
@@ -1600,6 +1682,15 @@ pub enum Reply {
     Pointed {
         input: InputPath,
     },
+    /// A change (click, type, navigate, a workflow step...) ran and opened
+    /// a modal dialog, so it did not wait for it to close; anything it
+    /// would have returned is lost, and a workflow stopped there with its
+    /// later steps unrun ([`WorkflowReport::failed`] then carries
+    /// [`ErrorCode::DialogOpen`]). Answer with [`Op::AnswerDialog`]. Reads
+    /// that need the blocked page fail with [`ErrorCode::DialogOpen`].
+    DialogOpen {
+        dialog: Dialog,
+    },
     Screenshot {
         png_base64: String,
         revision: u64,
@@ -1969,6 +2060,13 @@ pub enum ErrorCode {
     /// covered it (only the move ran; nothing was pressed). Take a new look
     /// before retrying.
     GeometryChanged,
+    /// A modal dialog is open in the tab: nothing ran. Its kind and message
+    /// are in the error's message, the message between untrusted markers.
+    /// Answer it with [`Op::AnswerDialog`]; reads that do not need the
+    /// blocked page still work.
+    DialogOpen,
+    /// [`Op::AnswerDialog`] on a tab with no open dialog.
+    NoDialog,
     /// A drag stopped partway: a person took the tab ([`Op::Takeover`]) or
     /// armed the element picker while it ran. The event in flight finished,
     /// the button was released where the pointer was, and the rest of the
@@ -2102,6 +2200,45 @@ mod tests {
             serde_json::from_str::<ServerMessage>(&line).unwrap(),
             reloaded
         );
+    }
+
+    /// #820: a dialog's kind is a lowercase word, the answer names the tab,
+    /// and a reply that opened one carries the page's text as untrusted.
+    #[test]
+    fn dialogs_on_the_wire() {
+        let op = Op::AnswerDialog {
+            tab: "t1".into(),
+            accept: true,
+            text: Some("Ada".into()),
+        };
+        let json = r#"{"op":"answer_dialog","tab":"t1","accept":true,"text":"Ada"}"#;
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Op>(json).unwrap(), op);
+        let dismiss: Op =
+            serde_json::from_str(r#"{"op":"answer_dialog","tab":"t1","accept":false}"#).unwrap();
+        assert!(matches!(dismiss, Op::AnswerDialog { text: None, .. }));
+
+        let text = |t: &str| Untrusted {
+            origin: "http://a".into(),
+            nonce: "n".into(),
+            text: t.into(),
+        };
+        let reply = Reply::DialogOpen {
+            dialog: Dialog {
+                kind: DialogKind::BeforeUnload,
+                message: text("Leave?"),
+                default_prompt: None,
+            },
+        };
+        let value = serde_json::to_value(&reply).unwrap();
+        assert_eq!(value["kind"], "dialog_open");
+        assert_eq!(value["dialog"]["kind"], "beforeunload");
+        assert_eq!(value["dialog"]["message"]["text"], "Leave?");
+        assert_eq!(serde_json::from_value::<Reply>(value).unwrap(), reply);
+        let refused = serde_json::to_string(&ErrorCode::DialogOpen).unwrap();
+        assert_eq!(refused, r#""dialog_open""#);
+        let none = serde_json::to_string(&ErrorCode::NoDialog).unwrap();
+        assert_eq!(none, r#""no_dialog""#);
     }
 
     /// #659: history operations name only the tab, and every reply that

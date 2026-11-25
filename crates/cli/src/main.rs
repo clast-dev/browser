@@ -13,10 +13,15 @@
 //! clast-browser paste TAB [REF] TEXT     # never uses the system clipboard
 //! clast-browser pointer TAB REF GESTURE [--border] [--frac]
 //!     # GESTURE: {"kind":"drag","path":[[0.1,0.1],[0.5,0.5]]}; prints the input path
+//! clast-browser answer-dialog TAB accept|dismiss [TEXT]  # a prompt's answer
 //! clast-browser screenshot TAB FILE      # writes a PNG
 //! clast-browser tabs
 //! clast-browser close TAB
 //! ```
+//!
+//! A command whose action opens a JavaScript dialog (alert, confirm, prompt,
+//! beforeunload) succeeds at once and prints `dialog_open: KIND` and the
+//! dialog's message; answer it with `answer-dialog`.
 //!
 //! Each run is one connection, so every verb except `workspace` needs
 //! `CLAST_BROWSER_TOKEN`: without it each run would land in a new, empty
@@ -30,7 +35,7 @@ use clast_browser_sdk::{
     Client, Endpoint, Error, Gesture, Origin, SnapshotScope, Tab, Target, Unit, describe_notice,
 };
 
-const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | pointer TAB REF GESTURE [--border] [--frac] | screenshot TAB FILE | tabs | select TAB | close TAB";
+const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] | screenshot TAB FILE | tabs | select TAB | close TAB";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -94,6 +99,8 @@ fn valid(args: &[&str]) -> bool {
             | ["select-option", _, _, _]
             | ["paste", _, _]
             | ["paste", _, _, _]
+            | ["answer-dialog", _, "accept" | "dismiss"]
+            | ["answer-dialog", _, "accept" | "dismiss", _]
             | ["screenshot", _, _]
             | ["tabs"]
             | ["close", _]
@@ -191,6 +198,11 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
                 let input = c.pointer(&tab(t), r, gesture, origin, unit).await?;
                 println!("input: {input}");
             }
+            ["answer-dialog", t, verdict, text @ ..] => {
+                let accept = *verdict == "accept";
+                c.answer_dialog(&tab(t), accept, text.first().copied())
+                    .await?
+            }
             ["screenshot", t, _] => {
                 let shot = c.screenshot(&tab(t)).await?;
                 let file = file.expect("set for screenshot");
@@ -218,6 +230,15 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
     }
     if let Some(reason) = c.last_close_reason() {
         eprintln!("clast-browser: close reason {reason}");
+    }
+    // The action ran and opened a dialog: a result, not a failure.
+    if let Err(Error::DialogOpened(dialog)) = &result {
+        let kind = format!("{:?}", dialog.kind).to_lowercase();
+        println!("dialog_open: {kind}\n{}", dialog.message.marked());
+        if let Some(prompt) = &dialog.default_prompt {
+            println!("default prompt text:\n{}", prompt.marked());
+        }
+        return Ok(());
     }
     result?;
     Ok(())

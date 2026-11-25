@@ -11,11 +11,11 @@ use std::time::Duration;
 use clast_browser_engine::fake::{FAKE_TITLE, FakeContext, FakeEngine};
 use clast_browser_engine::{Context, EngineError, TabEventKind, TabId};
 use clast_browser_sdk::host::{
-    Host, HostCall, HostEvent, HostOp, HostResult, HostSender, ViewState,
+    Host, HostCall, HostCalls, HostDialog, HostEvent, HostOp, HostResult, HostSender, ViewState,
 };
 use clast_browser_sdk::{
-    Area, BrowserMode, Client, CloseReason, Endpoint, ErrorBody, ErrorCode, Event, LoadState,
-    MarkerOutline, Notice, SnapshotScope, Subscription, Tab, Target,
+    Area, BrowserMode, Client, CloseReason, DialogKind, Endpoint, Error, ErrorBody, ErrorCode,
+    Event, LoadState, MarkerOutline, Notice, SnapshotScope, Subscription, Tab, Target,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -1124,6 +1124,373 @@ async fn select_option_and_paste_reach_only_a_host_that_declares_them() {
             ),
         ]
     );
+}
+
+/// #820: a dialog reaches only a host that declares `dialogs`. The host
+/// reports it before it answers the call that opened it; the service then
+/// refuses later changes without sending them.
+#[tokio::test]
+async fn dialogs_reach_only_a_host_that_declares_them() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let plain = env.host(&token).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let calls = plain.log.lock().unwrap().len();
+    let error = agent.answer_dialog(&tab, true, None).await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
+    assert_eq!(plain.log.lock().unwrap().len(), calls, "nothing reached it");
+    plain.quit().await;
+
+    let caps = ["open", "snapshot", "input", "dialogs"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    let log: Arc<Mutex<Vec<HostOp>>> = Arc::default();
+    let seen = log.clone();
+    // Set while the host refuses reads because a dialog is open.
+    let refuse = Arc::new(AtomicBool::new(false));
+    let refusing = refuse.clone();
+    tokio::spawn(async move {
+        let mut open = false;
+        while let Ok(Some(call)) = calls.next_call().await {
+            seen.lock().unwrap().push(call.call.clone());
+            let result = match &call.call {
+                HostOp::Snapshot { .. } if refusing.load(Ordering::SeqCst) => Err(ErrorBody {
+                    code: ErrorCode::DialogOpen,
+                    message: "a confirm dialog is open".into(),
+                }),
+                HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                    url: "http://fixture.test/a".into(),
+                    content: "- button \"Ask\" [ref=e1]".into(),
+                }),
+                // The click opens a confirm: the event first, then the answer.
+                HostOp::Click { .. } => {
+                    open = true;
+                    let dialog = HostDialog {
+                        kind: DialogKind::Confirm,
+                        message: "Sure?".into(),
+                        default_prompt: None,
+                    };
+                    sender
+                        .event(&call.tab, HostEvent::DialogOpened { dialog })
+                        .await
+                        .unwrap();
+                    Err(ErrorBody {
+                        code: ErrorCode::DialogOpen,
+                        message: "a confirm dialog is open".into(),
+                    })
+                }
+                HostOp::AnswerDialog { .. } if open => {
+                    open = false;
+                    sender
+                        .event(&call.tab, HostEvent::DialogClosed)
+                        .await
+                        .unwrap();
+                    Ok(HostResult::Done)
+                }
+                HostOp::AnswerDialog { .. } => Err(ErrorBody {
+                    code: ErrorCode::NoDialog,
+                    message: "no dialog".into(),
+                }),
+                _ => Ok(HostResult::Done),
+            };
+            sender.reply(call.id, 1, result).await.unwrap();
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
+    let ask = snapshot
+        .split_once("[ref=")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap();
+
+    let Err(Error::DialogOpened(dialog)) = agent.click(&tab, &ask).await else {
+        panic!("the click opened a dialog")
+    };
+    assert_eq!(dialog.kind, DialogKind::Confirm);
+    assert_eq!(dialog.message.text, "Sure?");
+    assert_eq!(dialog.message.origin, "http://fixture.test");
+    // A second change is refused, and never sent to the host.
+    let sent = log.lock().unwrap().len();
+    let error = agent.click(&tab, &ask).await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::DialogOpen), "{error}");
+    assert!(error.to_string().contains("Sure?"), "{error}");
+    assert_eq!(log.lock().unwrap().len(), sent, "nothing reached the host");
+    // Reads still go through.
+    agent.snapshot(&tab).await.unwrap();
+
+    agent.answer_dialog(&tab, false, Some("t")).await.unwrap();
+    assert_eq!(
+        log.lock().unwrap().last(),
+        Some(&HostOp::AnswerDialog {
+            accept: false,
+            text: Some("t".into())
+        })
+    );
+    let Err(Error::DialogOpened(_)) = agent.click(&tab, &ask).await else {
+        panic!("the dialog is answered, so the click ran")
+    };
+    // A host that refuses a read for a dialog that was open before it is
+    // refusing, not reporting a dialog this call opened.
+    refuse.store(true, Ordering::SeqCst);
+    let error = agent.snapshot(&tab).await.unwrap_err();
+    assert!(matches!(error, Error::Service(_)), "{error:?}");
+    assert_eq!(error.code(), Some(ErrorCode::DialogOpen), "{error}");
+    assert!(error.to_string().contains("Sure?"), "{error}");
+    refuse.store(false, Ordering::SeqCst);
+    agent.answer_dialog(&tab, true, None).await.unwrap();
+    // The host's own typed error comes through.
+    let error = agent.answer_dialog(&tab, true, None).await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NoDialog), "{error}");
+}
+
+/// A dialog belongs to the host view that showed it: when that host goes
+/// and another reopens the tab, the old dialog no longer blocks changes.
+#[tokio::test]
+async fn a_dialog_does_not_outlive_its_host() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "input", "dialogs"];
+    let serve =
+        |mut calls: HostCalls, sender: HostSender, opens: bool, log: Arc<Mutex<Vec<HostOp>>>| {
+            tokio::spawn(async move {
+                while let Ok(Some(call)) = calls.next_call().await {
+                    log.lock().unwrap().push(call.call.clone());
+                    let result = match &call.call {
+                        HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                            url: "http://fixture.test/a".into(),
+                            content: "- button \"Ask\" [ref=e1]".into(),
+                        }),
+                        HostOp::Click { .. } if opens => {
+                            let dialog = HostDialog {
+                                kind: DialogKind::Alert,
+                                message: "old".into(),
+                                default_prompt: None,
+                            };
+                            let event = HostEvent::DialogOpened { dialog };
+                            sender.event(&call.tab, event).await.unwrap();
+                            Err(ErrorBody {
+                                code: ErrorCode::DialogOpen,
+                                message: "open".into(),
+                            })
+                        }
+                        _ => Ok(HostResult::Done),
+                    };
+                    sender.reply(call.id, 1, result).await.unwrap();
+                }
+            })
+        };
+    let (calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    let first = serve(calls, sender, true, Arc::default());
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
+    let ask = snapshot
+        .split_once("[ref=")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap();
+    let Err(Error::DialogOpened(_)) = agent.click(&tab, &ask).await else {
+        panic!("the click opened a dialog")
+    };
+    let refused = agent.click(&tab, &ask).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::DialogOpen), "{refused}");
+
+    // The host leaves and a new one reopens the tab.
+    first.abort();
+    let _ = first.await;
+    let log: Arc<Mutex<Vec<HostOp>>> = Arc::default();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let (calls, sender) = loop {
+        match Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps).await {
+            Ok(host) => break host,
+            Err(e) => assert!(std::time::Instant::now() < deadline, "no new host: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let _second = serve(calls, sender, false, log.clone());
+    let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
+    let ask = snapshot
+        .split_once("[ref=")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap();
+    agent
+        .click(&tab, &ask)
+        .await
+        .expect("the old dialog is gone");
+    assert!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|op| matches!(op, HostOp::Click { .. })),
+        "the click reached the new host"
+    );
+}
+
+/// A page that opens a dialog while it loads still opened: on `open_tab`
+/// and on the reopen by a replacement host, the tab stays with its dialog.
+#[tokio::test]
+async fn a_dialog_while_a_hosted_tab_loads_keeps_the_tab() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "input", "dialogs"];
+    let serve = |mut calls: HostCalls, sender: HostSender, log: Arc<Mutex<Vec<HostOp>>>| {
+        tokio::spawn(async move {
+            let mut open = false;
+            while let Ok(Some(call)) = calls.next_call().await {
+                log.lock().unwrap().push(call.call.clone());
+                let result = match &call.call {
+                    // Every load alerts: the event, then the error.
+                    HostOp::OpenTab { .. } => {
+                        open = true;
+                        let dialog = HostDialog {
+                            kind: DialogKind::Alert,
+                            message: "while loading".into(),
+                            default_prompt: None,
+                        };
+                        let event = HostEvent::DialogOpened { dialog };
+                        sender.event(&call.tab, event).await.unwrap();
+                        Err(ErrorBody {
+                            code: ErrorCode::DialogOpen,
+                            message: "open".into(),
+                        })
+                    }
+                    HostOp::AnswerDialog { .. } => {
+                        open = false;
+                        sender
+                            .event(&call.tab, HostEvent::DialogClosed)
+                            .await
+                            .unwrap();
+                        Ok(HostResult::Done)
+                    }
+                    _ => {
+                        assert!(!open, "a change reached a host with a dialog open");
+                        Ok(HostResult::Done)
+                    }
+                };
+                sender.reply(call.id, 1, result).await.unwrap();
+            }
+        })
+    };
+    let (calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    let log: Arc<Mutex<Vec<HostOp>>> = Arc::default();
+    let first = serve(calls, sender, log.clone());
+    let mut agent = env.client(&token).await;
+    let tab = agent
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .expect("the open succeeds");
+    assert_eq!(agent.list_tabs().await.unwrap().len(), 1);
+    let refused = agent.click(&tab, "e1").await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::DialogOpen), "{refused}");
+    assert!(refused.to_string().contains("while loading"), "{refused}");
+    agent.answer_dialog(&tab, true, None).await.unwrap();
+    assert!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|op| matches!(op, HostOp::AnswerDialog { .. })),
+        "the answer reached the host"
+    );
+
+    // A replacement host reopens the tab, and its page alerts again.
+    first.abort();
+    let _ = first.await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let (calls, sender) = loop {
+        match Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps).await {
+            Ok(host) => break host,
+            Err(e) => assert!(std::time::Instant::now() < deadline, "no new host: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let _second = serve(calls, sender, Arc::default());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let refused = loop {
+        let result = agent.click(&tab, "e1").await;
+        match result {
+            Err(e) if e.code() == Some(ErrorCode::DialogOpen) => break e,
+            other => assert!(std::time::Instant::now() < deadline, "{other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(refused.to_string().contains("while loading"), "{refused}");
+    assert_eq!(
+        agent.list_tabs().await.unwrap().len(),
+        1,
+        "the tab survived"
+    );
+    agent.answer_dialog(&tab, true, None).await.unwrap();
+}
+
+/// A change that opened a dialog ran, even when the dialog is closed again
+/// before the caller reads its answer: it is classified when the host's
+/// answer arrives.
+#[tokio::test]
+async fn a_dialog_closed_right_after_the_answer_still_means_the_call_ran() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "input", "dialogs"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            if let HostOp::Click { .. } = &call.call {
+                let dialog = HostDialog {
+                    kind: DialogKind::Alert,
+                    message: "flash".into(),
+                    default_prompt: None,
+                };
+                let event = HostEvent::DialogOpened { dialog };
+                sender.event(&call.tab, event).await.unwrap();
+                let refused = ErrorBody {
+                    code: ErrorCode::DialogOpen,
+                    message: "open".into(),
+                };
+                sender.reply(call.id, 1, Err(refused)).await.unwrap();
+                // Gone again before the caller can look.
+                sender
+                    .event(&call.tab, HostEvent::DialogClosed)
+                    .await
+                    .unwrap();
+            } else if let HostOp::Snapshot { .. } = &call.call {
+                let snapshot = HostResult::Snapshot {
+                    url: "http://fixture.test/a".into(),
+                    content: "- button \"Ask\" [ref=e1]".into(),
+                };
+                sender.reply(call.id, 1, Ok(snapshot)).await.unwrap();
+            } else {
+                sender
+                    .reply(call.id, 1, Ok(HostResult::Done))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
+    let ask = snapshot
+        .split_once("[ref=")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap();
+    for _ in 0..20 {
+        let clicked = agent.click(&tab, &ask).await;
+        let Err(Error::DialogOpened(dialog)) = clicked else {
+            panic!("the click ran and opened a dialog: {clicked:?}")
+        };
+        assert_eq!(dialog.message.text, "flash");
+    }
 }
 
 #[tokio::test]
