@@ -141,6 +141,8 @@ pub struct TabSummary {
     pub revision: u64,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    /// The holder name of the agent that claimed the tab's notes.
+    pub notes_claimed_by: Option<String>,
 }
 
 /// Which requests [`Client::network`] returns; the default is all of them.
@@ -381,6 +383,7 @@ impl Client {
                     revision: t.revision,
                     can_go_back: t.can_go_back,
                     can_go_forward: t.can_go_forward,
+                    notes_claimed_by: t.notes_claimed_by,
                 })
                 .collect()),
             other => Err(unexpected(other)),

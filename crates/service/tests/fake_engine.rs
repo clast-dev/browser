@@ -1206,6 +1206,54 @@ async fn one_connection_claims_a_tabs_notes_until_it_lets_go() {
 }
 
 #[tokio::test]
+async fn the_workspace_hears_who_claims_a_tabs_notes() {
+    let running = start().await;
+    let grant = Client::connect(&running.socket, &running.owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let connect = || Client::connect(&running.socket, &grant.token);
+    let mut person = connect().await.unwrap();
+    let tab = person.open_tab(None).await.unwrap();
+    let mut events = connect().await.unwrap().subscribe().await.unwrap();
+    let mut claims = connect().await.unwrap().note_claims("agent").await.unwrap();
+    let mut next_claim = async || loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Event::NotesClaimed { tab: t, holder } = event {
+            assert_eq!(t, tab.0);
+            return holder;
+        }
+    };
+    let holders = async |person: &mut Client| {
+        let tabs = person.list_tabs().await.unwrap();
+        tabs.into_iter()
+            .map(|t| t.notes_claimed_by)
+            .collect::<Vec<_>>()
+    };
+
+    claims.claim(&tab).await.unwrap();
+    assert_eq!(next_claim().await.as_deref(), Some("agent"));
+    assert_eq!(holders(&mut person).await, [Some("agent".to_owned())]);
+    claims.claim(&tab).await.unwrap();
+    claims.release(&tab).await.unwrap();
+    assert_eq!(next_claim().await, None, "claiming again sent nothing");
+    assert_eq!(holders(&mut person).await, [None]);
+    claims.release(&tab).await.unwrap();
+
+    // A claim also ends, and says so, with its connection.
+    claims.claim(&tab).await.unwrap();
+    assert_eq!(next_claim().await.as_deref(), Some("agent"));
+    drop(claims);
+    assert_eq!(next_claim().await, None);
+}
+
+#[tokio::test]
 async fn a_browser_exit_closes_each_claimed_tab_for_its_claimant() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");

@@ -442,6 +442,12 @@ come `note_changed` for its tabs only, `tab_closed` when one closes, also with
 its browser (its claim ends), and `lagged`. Claims also end with `release` and
 with the connection. It needs the `events` capability.
 
+The workspace's event stream says who holds a tab's notes: `notes_claimed`
+with the tab and `holder` when a claim starts, and without `holder` when a
+release or the connection ends it (a close or exit sends only its own event).
+`list_tabs` gives each tab's `notes_claimed_by`. The shell shows a claimed tab
+with a bot badge whose tooltip names the holder.
+
 The MCP server's `claim` and `release` use one such connection, named by the
 client and process (`claude-code (pid 4242)`), so a cancelled tool call never
 ends a claim. Each `note_changed` becomes a `notifications/clast/note_changed`

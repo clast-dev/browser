@@ -200,6 +200,9 @@ Last, **⌃⌘S** collapses the sidebar and its button expands it, which widens 
 narrows the page, and dragging the sidebar's edge narrows the page and back.
 Set `CLAST_SHELL_CAPTURE_DIR` to a directory to save `sidebar-expanded.png`,
 `sidebar-collapsed.png` and `sidebar-resized.png` of the window there.
+An agent's claim on the active tab's notes then shows the bot badge in the
+sidebar and the rail (`sidebar-claimed-expanded.png`,
+`sidebar-claimed-collapsed.png`), and its release removes it.
 If a higher-density display is connected, the test moves the window there
 and verifies that the page keeps its logical dimensions.
 

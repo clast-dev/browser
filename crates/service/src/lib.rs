@@ -966,7 +966,7 @@ impl<E: Engine> Service<E> {
             None => requests.await,
         };
         if let Grant::Workspace(w, _) = &grant {
-            w.events.claims.release_all(conn);
+            w.events.claims.release_all(conn, |e| w.events.send(e));
             w.pairing.closed(conn, &|e| w.events.send(e));
             self.release_leases(w, conn).await;
         }
@@ -1479,6 +1479,10 @@ impl<E: Engine> Service<E> {
                 let tabs = tabs
                     .into_iter()
                     .map(|(tab, info)| TabEntry {
+                        notes_claimed_by: entry
+                            .events
+                            .claims
+                            .holder(&client_tab(tab.0.clone(), epoch)),
                         tab: tab.0,
                         incarnation: None,
                         title: self.untrusted(&info.url, info.title),
@@ -1850,11 +1854,20 @@ impl<E: Engine> Service<E> {
                         }
                         Err(error(e))
                     }
-                    _ => Ok(Reply::Done),
+                    _ => {
+                        if fresh {
+                            let events = &entry.events;
+                            events.claims.announce(conn, &client, |e| events.send(e));
+                        }
+                        Ok(Reply::Done)
+                    }
                 }
             }
             Op::NoteRelease { tab } => {
-                entry.events.claims.release(conn, &client_tab(tab, epoch))?;
+                let events = &entry.events;
+                events
+                    .claims
+                    .release(conn, &client_tab(tab, epoch), |e| events.send(e))?;
                 Ok(Reply::Done)
             }
         }

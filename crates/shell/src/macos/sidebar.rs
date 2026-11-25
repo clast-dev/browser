@@ -221,11 +221,19 @@ impl Shell {
         let target = tab.tab.clone();
         let asleep = self.tab_is_asleep(&tab.tab);
         let held = tab.held_by_you;
-        let tooltip: SharedString = match (asleep, held) {
-            (true, true) => format!("{label} (sleeping, held by you)").into(),
-            (true, false) => format!("{label} (sleeping)").into(),
-            (false, true) => format!("{label} (held by you)").into(),
-            (false, false) => label.clone(),
+        let claimant = tab.notes_holder.clone();
+        let states = [
+            asleep.then(|| "sleeping".to_owned()),
+            held.then(|| "held by you".to_owned()),
+            claimant
+                .as_ref()
+                .map(|holder| format!("notes go to {holder}")),
+        ];
+        let states: Vec<_> = states.into_iter().flatten().collect();
+        let tooltip: SharedString = if states.is_empty() {
+            label.clone()
+        } else {
+            format!("{label} ({})", states.join(", ")).into()
         };
         let row = div()
             .id(SharedString::from(format!("tab-{}", tab.tab.0)))
@@ -256,6 +264,10 @@ impl Shell {
                 .when(held, |row| {
                     row.child(held_marker().absolute().bottom(px(2.)).right(px(3.)))
                 })
+                .when(claimant.is_some(), |row| {
+                    // Flush left: an inset badge covers the favicon's letter.
+                    row.child(claim_marker().absolute().bottom(px(2.)).left_0())
+                })
         } else {
             row.pl(px(8.))
                 .pr(px(3.))
@@ -268,6 +280,7 @@ impl Shell {
                     )
                 })
                 .when(tab.loading, |row| row.child(activity_dot()))
+                .when(claimant.is_some(), |row| row.child(claim_marker()))
                 .when(held, |row| row.child(held_marker()))
                 .child(
                     div()
@@ -456,7 +469,16 @@ fn control_action(held: bool) -> (&'static str, fn(Tab) -> Action) {
     }
 }
 
+/// An agent claimed the tab's notes (#823); the row's tooltip names it.
+fn claim_marker() -> gpui::Div {
+    row_marker(IconName::Bot, theme::INFO)
+}
+
 fn held_marker() -> gpui::Div {
+    row_marker(IconName::CircleUser, theme::POSITIVE)
+}
+
+fn row_marker(icon: IconName, color: theme::Oklch) -> gpui::Div {
     div()
         .size(px(16.))
         .flex_shrink_0()
@@ -465,9 +487,5 @@ fn held_marker() -> gpui::Div {
         .justify_center()
         .rounded(theme::RADIUS_XS)
         .bg(theme::SURFACE_3)
-        .child(
-            Icon::new(IconName::CircleUser)
-                .size(px(12.))
-                .text_color(theme::POSITIVE),
-        )
+        .child(Icon::new(icon).size(px(12.)).text_color(color))
 }

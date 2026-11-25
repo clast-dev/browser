@@ -539,6 +539,16 @@ pub enum Event {
         request: u64,
         reason: JoinEnd,
     },
+    /// An agent claimed the tab's notes ([`Op::NoteClaim`]), under the
+    /// `holder` name its claims connection gave (client-chosen text), or
+    /// the claim ended without the tab (`holder` absent): a release, or its
+    /// connection closed. A tab's close or its browser's exit ends its
+    /// claim with no event of this kind.
+    NotesClaimed {
+        tab: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<String>,
+    },
     /// An event this client does not know yet, from a newer service.
     #[serde(other)]
     Unknown,
@@ -1506,6 +1516,11 @@ pub struct TabEntry {
     pub revision: u64,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    /// The holder name of the agent that claimed the tab's notes
+    /// (client-chosen text); absent when none did, or from services before
+    /// #823's claimant badge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_claimed_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2251,6 +2266,24 @@ mod tests {
         let older: Event =
             serde_json::from_str(r#"{"kind":"note_changed","note":"n1","status":"open"}"#).unwrap();
         assert!(matches!(older, Event::NoteChanged { tab: None, .. }));
+        let claimed = Event::NotesClaimed {
+            tab: "t1".into(),
+            holder: Some("agent".into()),
+        };
+        let line = serde_json::to_string(&claimed).unwrap();
+        assert_eq!(
+            line,
+            r#"{"kind":"notes_claimed","tab":"t1","holder":"agent"}"#
+        );
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), claimed);
+        assert_eq!(
+            serde_json::to_string(&Event::NotesClaimed {
+                tab: "t1".into(),
+                holder: None
+            })
+            .unwrap(),
+            r#"{"kind":"notes_claimed","tab":"t1"}"#
+        );
         let newer: NoteStatus = serde_json::from_str(r#""archived""#).unwrap();
         assert_eq!(newer, NoteStatus::Unknown);
     }

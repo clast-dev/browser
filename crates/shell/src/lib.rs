@@ -56,6 +56,8 @@ pub struct FrameTab {
     pub can_go_forward: bool,
     pub loading: bool,
     pub held_by_you: bool,
+    /// The agent that claimed this tab's notes, by the name it gave.
+    pub notes_holder: Option<String>,
     browser_loading: bool,
     pub navigation_error: Option<String>,
 }
@@ -77,6 +79,7 @@ impl From<TabSummary> for FrameTab {
             can_go_forward: tab.can_go_forward,
             loading: false,
             held_by_you: false,
+            notes_holder: tab.notes_claimed_by,
             browser_loading: false,
             navigation_error: None,
         }
@@ -91,6 +94,10 @@ pub struct Frame {
     notes: NotesFrame,
     reloaded: Option<String>,
     usage: Option<Usage>,
+    /// Holders of tabs whose claim arrived before their `tab_opened`: the
+    /// service sends a claim directly, but tab events through the engine's
+    /// forwarder (Codex on #839).
+    early_holders: HashMap<String, String>,
 }
 
 impl Frame {
@@ -145,6 +152,7 @@ impl Frame {
                 can_go_forward: false,
                 loading: false,
                 held_by_you: false,
+                notes_holder: self.early_holders.remove(&tab.0),
                 browser_loading: false,
                 navigation_error: None,
             });
@@ -153,6 +161,7 @@ impl Frame {
     }
 
     fn closed(&mut self, id: &str) {
+        self.early_holders.remove(id);
         if let Some(index) = self.tabs.iter().position(|tab| tab.tab.0 == id) {
             let removed = self.tabs.remove(index);
             if self.active.as_ref() == Some(&removed.tab) {
@@ -166,6 +175,8 @@ impl Frame {
     }
 
     fn replace_tabs(&mut self, tabs: Vec<TabSummary>) {
+        // The listing carries every holder.
+        self.early_holders.clear();
         if !tabs.is_empty() {
             self.browser_exit = None;
         }
@@ -226,7 +237,17 @@ impl Frame {
                     tab.title.clone_from(&title.text);
                 }
             }
+            Event::NotesClaimed { tab: id, holder } => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.notes_holder.clone_from(holder);
+                } else if let Some(holder) = holder {
+                    self.early_holders.insert(id.clone(), holder.clone());
+                } else {
+                    self.early_holders.remove(id);
+                }
+            }
             Event::BrowserExited { crashed } => {
+                self.early_holders.clear();
                 self.tabs.clear();
                 self.active = None;
                 self.browser_exit = Some(*crashed);
@@ -828,6 +849,50 @@ mod tests {
                 .unwrap()
                 .contains("injected navigation panic")
         );
+    }
+
+    #[test]
+    fn notes_claims_follow_their_tab() {
+        let mut frame = Frame::default();
+        for id in ["claimed", "other"] {
+            frame.opened(Tab(id.into()));
+        }
+        let claim = |holder: Option<&str>| Event::NotesClaimed {
+            tab: "claimed".into(),
+            holder: holder.map(Into::into),
+        };
+        frame.apply(&claim(Some("Claude Code")));
+        assert_eq!(frame.tabs()[0].notes_holder.as_deref(), Some("Claude Code"));
+        assert_eq!(frame.tabs()[1].notes_holder, None);
+        frame.apply(&claim(None));
+        assert_eq!(frame.tabs()[0].notes_holder, None);
+        // A claim can arrive before its tab's `tab_opened` (Codex on #839).
+        frame.apply(&Event::NotesClaimed {
+            tab: "early".into(),
+            holder: Some("agent".into()),
+        });
+        assert_eq!(frame.tabs().len(), 2, "a claim never opens a tab");
+        frame.apply(&Event::TabOpened {
+            tab: "early".into(),
+        });
+        assert_eq!(frame.tabs()[2].notes_holder.as_deref(), Some("agent"));
+        // One that ends, or whose tab closes, before the open is dropped.
+        for end in [
+            Event::NotesClaimed {
+                tab: "gone".into(),
+                holder: None,
+            },
+            Event::TabClosed { tab: "gone".into() },
+        ] {
+            frame.apply(&Event::NotesClaimed {
+                tab: "gone".into(),
+                holder: Some("agent".into()),
+            });
+            frame.apply(&end);
+            frame.apply(&Event::TabOpened { tab: "gone".into() });
+            assert_eq!(frame.tabs()[3].notes_holder, None, "{end:?}");
+            frame.apply(&Event::TabClosed { tab: "gone".into() });
+        }
     }
 
     #[test]

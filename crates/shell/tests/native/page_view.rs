@@ -1087,6 +1087,94 @@ fn tab_control(chrome: &NSView) {
     );
 }
 
+/// #823: an agent's claim on a tab's notes shows a badge naming it, in the
+/// sidebar and the rail, until it releases them.
+async fn claimed_notes_show_their_holder(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    let (token, tab) = cx.read_entity(shell, |shell, _| {
+        (
+            shell.workspace_token().unwrap().to_owned(),
+            shell.frame().active().unwrap().tab.clone(),
+        )
+    });
+    let claimed = tab.clone();
+    let mut claims = runtime
+        .spawn(async move {
+            let mut claims = Client::connect(socket, &token)
+                .await
+                .unwrap()
+                .note_claims("native test agent")
+                .await
+                .unwrap();
+            claims.claim(&claimed).await.unwrap();
+            claims
+        })
+        .await
+        .unwrap();
+    let holder = |want: Option<&'static str>| {
+        let tab = tab.clone();
+        move |cx: &mut AsyncApp| {
+            cx.read_entity(shell, |shell, _| {
+                shell
+                    .frame()
+                    .tabs()
+                    .iter()
+                    .any(|row| row.tab == tab && row.notes_holder.as_deref() == want)
+                    .then_some(())
+            })
+        }
+    };
+    wait_for(
+        cx,
+        "the claimed tab to show its holder",
+        holder(Some("native test agent")),
+    )
+    .await;
+
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+        capture(&native, "sidebar-claimed-expanded");
+        click(&chrome, 224., TOOLBAR_Y);
+        wait_for(cx, "the claimed tab to move to the rail", |cx| {
+            cx.read_entity(shell, |shell, _| shell.sidebar_is_collapsed().then_some(()))
+        })
+        .await;
+        cx.background_executor()
+            .timer(Duration::from_millis(500))
+            .await;
+        capture(&native, "sidebar-claimed-collapsed");
+        click(&chrome, 100., TOOLBAR_Y);
+        wait_for(cx, "the sidebar to expand", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                (!shell.sidebar_is_collapsed()).then_some(())
+            })
+        })
+        .await;
+    }
+
+    let released = tab.clone();
+    runtime
+        .spawn(async move {
+            claims.release(&released).await.unwrap();
+            claims
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the released tab to drop its badge", holder(None)).await;
+    println!("ok claimed_notes_show_their_holder");
+}
+
 async fn wait_for_lease(cx: &mut AsyncApp, shell: &Entity<Shell>, tab: &Tab, held: bool) {
     let action = if held { "take control of" } else { "hand back" };
     wait_for(cx, &format!("the shell to {action} {}", tab.0), |cx| {
@@ -1759,6 +1847,7 @@ async fn check_shell_page(
     .await;
     native_picker_queues_a_note_and_draws_its_marker(cx, window, &shell, &fixtures).await;
     sidebar_collapses_to_a_rail(cx, window, &shell).await;
+    claimed_notes_show_their_holder(cx, window, &shell, socket.clone(), runtime).await;
     closing_window_releases_leases(cx, window, shell, socket, runtime).await;
 }
 

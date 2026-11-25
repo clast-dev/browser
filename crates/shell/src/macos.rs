@@ -60,7 +60,10 @@ actions!(
 );
 
 // The default asset source embeds only the component library's own icons.
-gpui_kit_assets::icon_assets!(HeaderIcons, [Hand, Lock, SquareMousePointer, StickyNote]);
+gpui_kit_assets::icon_assets!(
+    HeaderIcons,
+    [Bot, Hand, Lock, SquareMousePointer, StickyNote]
+);
 
 /// The component icons plus the ones the shell's header adds. Register it
 /// with the application instead of `gpui_kit_assets::Assets`.
@@ -1404,6 +1407,7 @@ mod tests {
         for icon in [
             IconName::ArrowLeft,
             IconName::ArrowRight,
+            IconName::Bot,
             IconName::CircleUser,
             IconName::Close,
             IconName::Globe,

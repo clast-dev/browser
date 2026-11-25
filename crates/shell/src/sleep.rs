@@ -248,6 +248,7 @@ mod tests {
             can_go_forward: false,
             loading: false,
             held_by_you: false,
+            notes_holder: None,
             browser_loading: false,
             navigation_error: None,
         }

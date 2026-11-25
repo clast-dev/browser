@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use clast_browser_protocol::{ErrorBody, ErrorCode};
+use clast_browser_protocol::{ErrorBody, ErrorCode, Event};
 
 /// Longest holder name a client may give.
 pub(crate) const MAX_HOLDER: usize = 128;
@@ -63,8 +63,34 @@ impl Claims {
         }
     }
 
-    /// Ends `conn`'s claim on `tab`; a free tab is a no-op.
-    pub(crate) fn release(&self, conn: u64, tab: &str) -> Result<(), ErrorBody> {
+    /// The holder name of `tab`'s claim, if it has one.
+    pub(crate) fn holder(&self, tab: &str) -> Option<String> {
+        let inner = self.inner();
+        inner.tabs.get(tab).map(|conn| inner.holders[conn].clone())
+    }
+
+    // Each change of a tab's holder is published under the lock, so the
+    // workspace hears the changes in the order they happened (Codex on #839).
+
+    /// Publishes `conn`'s claim on `tab` while it still holds it.
+    pub(crate) fn announce(&self, conn: u64, tab: &str, publish: impl FnOnce(Event)) {
+        let inner = self.inner();
+        if inner.tabs.get(tab) == Some(&conn) {
+            publish(claim_changed(
+                tab.to_owned(),
+                Some(inner.holders[&conn].clone()),
+            ));
+        }
+    }
+
+    /// Ends `conn`'s claim on `tab` and publishes that; a free tab is a
+    /// no-op.
+    pub(crate) fn release(
+        &self,
+        conn: u64,
+        tab: &str,
+        publish: impl FnOnce(Event),
+    ) -> Result<(), ErrorBody> {
         let mut inner = self.inner();
         if !inner.holders.contains_key(&conn) {
             return Err(not_a_claims_connection());
@@ -73,6 +99,7 @@ impl Claims {
             Some(&other) if other != conn => Err(claimed(tab, &inner.holders[&other])),
             Some(_) => {
                 inner.tabs.remove(tab);
+                publish(claim_changed(tab.to_owned(), None));
                 Ok(())
             }
             None => Ok(()),
@@ -162,13 +189,24 @@ impl Claims {
         take(&mut inner, conn, |x| x.tab == tab);
     }
 
-    /// Forgets the closed connection `conn` and its claims.
-    pub(crate) fn release_all(&self, conn: u64) {
+    /// Forgets the closed connection `conn` and its claims, publishing the
+    /// end of each claim it still held.
+    pub(crate) fn release_all(&self, conn: u64, mut publish: impl FnMut(Event)) {
         let mut inner = self.inner();
-        inner.tabs.retain(|_, c| *c != conn);
+        inner.tabs.retain(|tab, c| {
+            let keep = *c != conn;
+            if !keep {
+                publish(claim_changed(tab.clone(), None));
+            }
+            keep
+        });
         inner.holders.remove(&conn);
         inner.ended.remove(&conn);
     }
+}
+
+fn claim_changed(tab: String, holder: Option<String>) -> Event {
+    Event::NotesClaimed { tab, holder }
 }
 
 fn take(inner: &mut Inner, conn: u64, which: impl Fn(&Ended) -> bool) -> Vec<String> {
@@ -210,13 +248,28 @@ mod tests {
         let err = claims.claim(2, "t1").unwrap_err();
         assert_eq!(err.code, ErrorCode::Claimed);
         assert!(err.message.contains("agent one"), "{}", err.message);
+        let published = std::cell::RefCell::new(Vec::new());
+        let publish = |e| published.borrow_mut().push(e);
         assert_eq!(
-            claims.release(2, "t1").unwrap_err().code,
+            claims.release(2, "t1", publish).unwrap_err().code,
             ErrorCode::Claimed
         );
         assert!(claims.holds(1, "t1") && !claims.holds(2, "t1"));
-        claims.release(1, "t1").unwrap();
-        claims.release(1, "t1").unwrap();
+        assert_eq!(claims.holder("t1").as_deref(), Some("agent one"));
+        claims.announce(2, "t1", publish);
+        claims.announce(1, "t1", publish);
+        claims.release(1, "t1", publish).unwrap();
+        claims.release(1, "t1", publish).unwrap();
+        claims.announce(1, "t1", publish);
+        assert_eq!(claims.holder("t1"), None);
+        assert_eq!(
+            published.into_inner(),
+            [
+                claim_changed("t1".into(), Some("agent one".into())),
+                claim_changed("t1".into(), None),
+            ],
+            "only the holder's claim and its one release"
+        );
         claims.claim(2, "t1").unwrap();
     }
 
@@ -275,7 +328,9 @@ mod tests {
         assert!(!claims.holds(1, "t5@2"));
 
         claims.claim(1, "t3").unwrap();
-        claims.release_all(1);
+        let mut released = Vec::new();
+        claims.release_all(1, |e| released.push(e));
+        assert_eq!(released, [claim_changed("t3".into(), None)]);
         claims.claim(2, "t3").unwrap();
         assert_eq!(
             claims.claim(1, "t4").unwrap_err().code,
