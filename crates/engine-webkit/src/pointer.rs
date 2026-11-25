@@ -18,7 +18,9 @@ use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{NSPoint, NSProcessInfo};
 use objc2_web_kit::WKWebView;
 
-use crate::page::{engine as page_error, evaluate_script, ref_number, was_issued};
+use crate::page::{
+    engine as page_error, evaluate_async_script, evaluate_script, ref_number, was_issued,
+};
 
 /// The input path every refusal names.
 const INPUT: &str = "native";
@@ -51,36 +53,67 @@ pub struct Placement {
 /// scroll)`: with `scroll`, checks the points, scrolls them into view (the
 /// element, when there are none), then places them in the same run as
 /// `GEOMETRY` does. `GEOMETRY;` is the shared geometry function.
-const PLACE: &str = "(el, points, border, frac, scroll) => {
+const PLACE: &str = "async (el, points, border, frac, scroll) => {
+    HELPERS;
     const geometry = GEOMETRY;
-    const check = (place) => JSON.parse(geometry.call(el, points, border, frac, place));
     if (!el?.isConnected) return JSON.stringify({ status: 'detached' });
     if (scroll) {
-        const instant = { block: 'nearest', inline: 'nearest', behavior: 'instant' };
-        const first = check(false);
+        const first = JSON.parse(geometry.call(el, points, border, frac, false));
         if (first.status !== 'ok') return JSON.stringify(first);
-        const r = el.getBoundingClientRect();
-        const xs = first.points.map((p) => r.left + p[0]);
-        const ys = first.points.map((p) => r.top + p[1]);
-        const w = document.documentElement.clientWidth;
-        const h = document.documentElement.clientHeight;
-        const shown = () => {
-            const b = el.getBoundingClientRect();
-            const dx = b.left - r.left;
-            const dy = b.top - r.top;
-            return xs.every((x) => x + dx >= 0 && x + dx < w)
-                && ys.every((y) => y + dy >= 0 && y + dy < h);
-        };
-        if (!xs.length || !shown()) el.scrollIntoView(instant);
-        // An element larger than the viewport: bring the points in, too.
-        if (xs.length && !shown()) {
-            const b = el.getBoundingClientRect();
-            const left = Math.min(...xs) + b.left - r.left;
-            const top = Math.min(...ys) + b.top - r.top;
-            const right = Math.max(...xs) + b.left - r.left;
-            const bottom = Math.max(...ys) + b.top - r.top;
+        if (!first.points.length) {
+            el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+        } else {
+            const xs = first.points.map(([x]) => x);
+            const ys = first.points.map(([, y]) => y);
+            const [left, right] = [Math.min(...xs), Math.max(...xs)];
+            const [top, bottom] = [Math.min(...ys), Math.max(...ys)];
             const by = (lo, hi, size) => (lo < 0 ? lo : hi >= size ? Math.min(hi - size + 1, lo) : 0);
-            scrollBy({ left: by(left, right, w), top: by(top, bottom, h), behavior: 'instant' });
+            const root = document.documentElement;
+            // `hidden` still scrolls from script; only `clip` cannot.
+            const scrollable = (overflow) => ['auto', 'scroll', 'hidden'].includes(overflow);
+            const ports = [];
+            for (let n = up(el); n; n = up(n)) {
+                if (n === root || n === document.scrollingElement) continue;
+                const { overflowX, overflowY } = getComputedStyle(n);
+                const [sx, sy] = [scrollable(overflowX), scrollable(overflowY)];
+                if (sx || sy) ports.push([n, sx, sy]);
+            }
+            // How far each scrollport, innermost first, then the page, must
+            // move to show the points.
+            const need = ([n, sx, sy]) => {
+                const r = el.getBoundingClientRect();
+                const port = n.getBoundingClientRect();
+                const x = r.left - port.left - n.clientLeft;
+                const y = r.top - port.top - n.clientTop;
+                return [sx ? by(x + left, x + right, n.clientWidth) : 0,
+                    sy ? by(y + top, y + bottom, n.clientHeight) : 0];
+            };
+            const page = () => {
+                const r = el.getBoundingClientRect();
+                return [by(r.left + left, r.left + right, root.clientWidth),
+                    by(r.top + top, r.top + bottom, root.clientHeight)];
+            };
+            const at = () => { const r = el.getBoundingClientRect(); return [r.left, r.top].join(); };
+            const start = at();
+            // Native scrolling keeps scroll-padding and scroll-margin (a
+            // fixed header). Nudge only the ports it leaves clipping a point.
+            if ([...ports.map(need), page()].some(([dx, dy]) => dx || dy)) {
+                el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+            }
+            for (const port of ports) {
+                const [dx, dy] = need(port);
+                if (dx || dy) port[0].scrollBy({ left: dx, top: dy, behavior: 'instant' });
+            }
+            const [dx, dy] = page();
+            if (dx || dy) scrollBy({ left: dx, top: dy, behavior: 'instant' });
+            // The wheel uses WebKit's rendered hit regions. Let them update
+            // after scrolling, with a timer for views that miss a frame.
+            if (at() !== start) await new Promise((resolve) => {
+                let frame = requestAnimationFrame(() => {
+                    frame = requestAnimationFrame(() => { clearTimeout(timer); resolve(); });
+                });
+                const timer = setTimeout(() => { cancelAnimationFrame(frame); resolve(); }, 150);
+            });
         }
     }
     return geometry.call(el, points, border, frac, true);
@@ -104,13 +137,14 @@ pub(crate) fn place(
         return;
     };
     let previously_issued = was_issued(view, number);
-    let function = script(&PLACE.replace("GEOMETRY;", &format!("({GEOMETRY});")));
+    let geometry = GEOMETRY.replace("HELPERS;", "");
+    let function = script(&PLACE.replace("GEOMETRY;", &format!("({geometry});")));
     let args = serde_json::json!([points, border, frac, scroll]);
     let source = format!(
-        "(() => {{ const [p, b, f, s] = {args}; \
-         return ({function})(globalThis.__clastPage?.nodes.get({number}), p, b, f, s); }})()"
+        "const [p, b, f, s] = {args}; \
+         return await ({function})(globalThis.__clastPage?.nodes.get({number}), p, b, f, s);"
     );
-    evaluate_script(view, &source, move |result| {
+    evaluate_async_script(view, &source, move |result| {
         let placed = result.and_then(|json| {
             let answer: Answer = serde_json::from_str(&json)
                 .map_err(|e| page_error(format!("pointer check: {e}")))?;

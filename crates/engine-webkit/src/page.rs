@@ -439,8 +439,45 @@ pub(super) fn evaluate_script(
     finish: impl FnOnce(Result<String>) + 'static,
 ) {
     let script = NSString::from_str(script);
+    let callback = script_callback(finish);
+    // SAFETY: main-thread objects and a block WebKit copies. The script
+    // uses the main frame in the native client's isolated world.
+    unsafe {
+        let world = WKContentWorld::defaultClientWorld(view.mtm());
+        view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+            &script,
+            None,
+            &world,
+            Some(&callback),
+        );
+    }
+}
+
+pub(super) fn evaluate_async_script(
+    view: &WKWebView,
+    body: &str,
+    finish: impl FnOnce(Result<String>) + 'static,
+) {
+    let body = NSString::from_str(body);
+    let callback = script_callback(finish);
+    // SAFETY: same main-frame world and lifetime as evaluate_script.
+    unsafe {
+        let world = WKContentWorld::defaultClientWorld(view.mtm());
+        view.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+            &body,
+            None,
+            None,
+            &world,
+            Some(&callback),
+        );
+    }
+}
+
+fn script_callback(
+    finish: impl FnOnce(Result<String>) + 'static,
+) -> RcBlock<dyn Fn(*mut AnyObject, *mut NSError)> {
     let finish = Cell::new(Some(finish));
-    let callback = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
+    RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
         let Some(finish) = finish.take() else { return };
         // SAFETY: WebKit supplies live objects for the duration of this block.
         let result = match unsafe { (value.as_ref(), error.as_ref()) } {
@@ -452,19 +489,7 @@ pub(super) fn evaluate_script(
             (None, None) => Err(engine("missing WebKit page script result")),
         };
         finish(result);
-    });
-    // SAFETY: All calls are on the AppKit main thread and WebKit copies the
-    // completion block for asynchronous delivery. The script uses the main
-    // frame in the native client's isolated world, never the page's globals.
-    unsafe {
-        let world = WKContentWorld::defaultClientWorld(view.mtm());
-        view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
-            &script,
-            None,
-            &world,
-            Some(&callback),
-        );
-    }
+    })
 }
 
 fn capture(

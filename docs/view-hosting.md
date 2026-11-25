@@ -313,12 +313,18 @@ synthetic DOM input leaves the pick active.
 The native pointer fixture (#817) places points on `pointer.html` with the
 shared geometry scripts and sends AppKit mouse events straight to the view
 in a window that is not key: a dragged box reads back from the canvas as
-trusted, a hover and a click land on their points, refusals name their
-cause, and the wheel scrolls the page. WebKit reads `buttons` from
-`+[NSEvent pressedMouseButtons]` (the hardware), so the engine reports the
-left button there while it holds one, and it sends a hover as a left-button
-move with no button held, since WebKit passes a buttonless move in a page
-whose window is not key only to its scrollbars.
+trusted, a hover and a click land on their points, and refusals name their
+cause. The fixture clicks a point clipped by two nested scrollports and
+checks wheel scrolling over both an inner scroller and page content.
+After placement scrolls, it gives WebKit a rendering update to refresh
+wheel hit regions before it maps and checks the final points. WebKit reads
+`buttons` from the hardware through `+[NSEvent pressedMouseButtons]`, so
+the engine reports the left button there while it holds one. It sends a
+hover as a left-button move with no button held, since WebKit passes a
+buttonless move in a page whose window is not key only to its scrollbars.
+
+Pointer coverage uses page zoom 1 and the left button. It still needs a
+live-host reattach between an element screenshot and a pointer call.
 
 The AppKit host declares `pointer_hold` for left-button holds across calls.
 `release_pointer` releases the button at the last point the view received.

@@ -216,12 +216,130 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         ));
     });
 
+    // A wheel over an inner scroller moves just that scrollport.
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    let at = run_on_worker(runtime, run_loop, async move {
+        let text = shared.snapshot(&tab_id).await.unwrap().text;
+        let scroller = line_ref(&text, "listbox \"Scroller\"");
+        shared
+            .place(&tab_id, &scroller, vec![[30.0, 30.0]], false, false, true)
+            .await
+            .unwrap()
+            .points[0]
+    });
+    let page_before = eval(run_loop, &view, "String(scrollY)");
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        shared
+            .mouse(&tab_id, Mouse::Wheel(at, [0.0, 120.0]))
+            .await
+            .unwrap();
+    });
+    let inner = eval_until(run_loop, &view, "String(scroller.scrollTop)", |v| {
+        v.parse::<f64>().is_ok_and(|y| (y - 120.0).abs() <= 1.0)
+    });
+    let page_after = eval(run_loop, &view, "String(scrollY)");
+    assert!(
+        (inner.parse::<f64>().unwrap() - 120.0).abs() <= 1.0,
+        "inner scrollTop {inner}, page scrollY {page_before} -> {page_after}"
+    );
+    assert_eq!(page_after, page_before);
+
+    // The point starts clipped by two scrollports, even though the target
+    // itself can be scrolled into view without revealing the point. The
+    // inner one is `overflow: hidden`, which still scrolls from script.
+    eval(
+        run_loop,
+        &view,
+        "scroller.innerHTML = '<div style=\"height:200px\"></div>\
+         <div id=\"inner\" style=\"height:160px; overflow:hidden; border:4px solid\">\
+         <div id=\"target\" role=\"button\" aria-label=\"Clipped\" style=\"height:360px\"></div></div>'; \
+         target.addEventListener('click', (e) => { \
+         const r = target.getBoundingClientRect(); \
+         target.dataset.click = JSON.stringify([e.clientX - r.left, e.clientY - r.top, e.isTrusted]); }); ''",
+    );
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        let text = shared.snapshot(&tab_id).await.unwrap().text;
+        let target = line_ref(&text, "button \"Clipped\"");
+        let at = shared
+            .place(&tab_id, &target, vec![[45.0, 280.0]], false, false, true)
+            .await
+            .unwrap()
+            .points[0];
+        shared.mouse(&tab_id, Mouse::Down(at)).await.unwrap();
+        shared.mouse(&tab_id, Mouse::Up(at)).await.unwrap();
+    });
+    let click = eval_until(run_loop, &view, "target.dataset.click || ''", |v| {
+        !v.is_empty()
+    });
+    let (x, y, trusted): (f64, f64, bool) = serde_json::from_str(&click).expect("clipped click");
+    assert!(
+        (x - 45.0).abs() <= 1.0 && (y - 280.0).abs() <= 1.0 && trusted,
+        "{click}"
+    );
+    let offsets = eval(
+        run_loop,
+        &view,
+        "JSON.stringify([scroller.scrollTop, inner.scrollTop])",
+    );
+    let [outer, inner]: [f64; 2] = serde_json::from_str(&offsets).unwrap();
+    assert!(outer > 120.0 && inner > 0.0, "{offsets}");
+
+    // A target above the viewport, with a fixed header the page's
+    // scroll-padding accounts for: placement puts the point below it. The
+    // margin leaves the page room to scroll the target down to the padding.
+    eval(
+        run_loop,
+        &view,
+        "document.body.insertAdjacentHTML('afterbegin', \
+         '<div id=\"header\" style=\"position:fixed; top:0; left:0; right:0; height:60px; \
+         background:#fff; z-index:9\"></div>\
+         <div id=\"lead\" role=\"button\" aria-label=\"Top\" style=\"height:40px; margin-top:200px\"></div>'); \
+         document.body.insertAdjacentHTML('beforeend', '<div id=\"spacer\" style=\"height:3000px\"></div>'); \
+         document.documentElement.style.scrollPaddingTop = '60px'; \
+         scrollTo(0, document.documentElement.scrollHeight); \
+         lead.addEventListener('click', (e) => { \
+         const r = lead.getBoundingClientRect(); \
+         lead.dataset.click = JSON.stringify([e.clientX - r.left, e.clientY - r.top]); }); ''",
+    );
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        let text = shared.snapshot(&tab_id).await.unwrap().text;
+        let target = line_ref(&text, "button \"Top\"");
+        let at = shared
+            .place(&tab_id, &target, vec![[10.0, 10.0]], false, false, true)
+            .await
+            .expect("a point below the fixed header")
+            .points[0];
+        shared.mouse(&tab_id, Mouse::Down(at)).await.unwrap();
+        shared.mouse(&tab_id, Mouse::Up(at)).await.unwrap();
+    });
+    let click = eval_until(run_loop, &view, "lead.dataset.click || ''", |v| {
+        !v.is_empty()
+    });
+    let [x, y]: [f64; 2] = serde_json::from_str(&click).expect("header click");
+    assert!(
+        (x - 10.0).abs() <= 1.0 && (y - 10.0).abs() <= 1.0,
+        "{click}"
+    );
+    eval(
+        run_loop,
+        &view,
+        "header.remove(); lead.remove(); spacer.remove(); \
+         document.documentElement.style.scrollPaddingTop = ''; ''",
+    );
+
     // The wheel scrolls the page under the pointer by its delta, as a
     // trusted wheel event.
     eval(
         run_loop,
         &view,
-        "addEventListener('wheel', (e) => { document.body.dataset.wheel = \
+        "scrollTo(0, 0); addEventListener('wheel', (e) => { document.body.dataset.wheel = \
          `${e.deltaY} ${e.isTrusted}`; }, { passive: false }); \
          requestAnimationFrame(() => requestAnimationFrame(() => { \
          document.body.dataset.listening = 'yes'; })); ''",

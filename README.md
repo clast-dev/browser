@@ -442,11 +442,14 @@ points inside an element, named in the element's own frame (#817):
   A host also declares `pointer_hold` to support `down` across calls.
   Hosted WebKit needs unit page zoom for pointer input and element
   screenshots. Its screenshots can capture elements that fit inside the
-  view after scrolling. It rounds wheel deltas to whole CSS
-  pixels. Its wheel scrolls the page but not yet an inner `overflow` scroller. Before
-  placing, it scrolls the element into view and then the page, not an inner
-  scroller that clips the points: such a point answers `covered`. Pointer input is lease-blocked and checked
-  for holds and the picker like `click`.
+  view after scrolling. Wheel turns scroll at the placed point, including
+  inside an `overflow` scroller, with deltas rounded to whole CSS pixels.
+  Placement scrolls the element into view as the browser would, keeping
+  `scroll-padding` and `scroll-margin`, then each scrollport, innermost
+  first, and the page that still clips a point. A point still on screen
+  but clipped (by `overflow: clip`, say) answers `covered`.
+  Pointer input is lease-blocked and checked for holds and the picker like
+  `click`.
 - A takeover or a `pick_start` on the tab stops a running drag after the
   event in flight: the button goes up where the pointer is, before the
   person's lease or the picker starts, the rest of the path never runs, and
