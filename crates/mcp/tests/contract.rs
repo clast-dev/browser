@@ -549,6 +549,7 @@ async fn lists_the_tools() {
             "press",
             "key_down",
             "key_up",
+            "select_tab",
             "fill",
             "screenshot",
             "tabs",
@@ -658,6 +659,16 @@ async fn key_down_and_key_up_hold_and_release_a_key() {
         .ok("key_up", json!({ "tab": "t1", "key": "Shift" }))
         .await;
     assert!(released.starts_with("released Shift"), "{released}");
+}
+
+#[tokio::test]
+async fn select_tab_is_unsupported_where_no_app_shows_tabs() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({ "url": format!("{base}/editing.html") }))
+        .await;
+    let err = mcp.err("select_tab", json!({ "tab": "t1" })).await;
+    assert!(err.contains("unsupported"), "{err}");
 }
 
 #[tokio::test]

@@ -25,6 +25,12 @@ pub enum ViewEvent {
     Ready(Tab),
     /// The native view was destroyed by sleep. The service tab still exists.
     Slept(Tab),
+    /// An agent asks the app to show the tab (`select_tab`). Mount its view
+    /// in the window without activating the app or making the window key;
+    /// the request answers once the view is in a window, or fails at the
+    /// instant given. Ignore it after that instant, or to keep showing what
+    /// the person chose.
+    Select(Tab, std::time::Instant),
 }
 
 /// Navigation initiated by the person using a live native view.
@@ -58,6 +64,9 @@ impl AppKitHost {
         let token = token.to_owned();
         async move {
             let context = engine.create_context().await.map_err(engine_error)?;
+            // The app shows one tab at a time; input to the others, which
+            // are detached, would change a page the person cannot see.
+            context.require_window_for_input();
             let (calls, sender) = Host::connect(
                 socket,
                 &token,
@@ -75,6 +84,7 @@ impl AppKitHost {
                     "pick",
                     "markers",
                     "anchor",
+                    "select_tab",
                 ],
             )
             .await?;
@@ -205,6 +215,9 @@ impl ViewHost for AppKitHost {
         // WebKit splits it again.
         if !inspector::is_docked(&view) {
             view.setFrame(frame);
+        }
+        if let Some(views) = self.views.upgrade() {
+            views.mounted.notify_waiters();
         }
         Ok(())
     }

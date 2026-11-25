@@ -151,17 +151,19 @@ pub(crate) fn install(config: &WKWebViewConfiguration) {
 /// events and scripts to it in order, so its answer follows the events.
 const SETTLE: &str = "'settled'";
 
-/// Presses `chord` in the view's focused element.
+/// Presses `chord` in the view's focused element. `ready` runs right
+/// before the keydown, after the arming script: an error sends no key.
 pub(crate) fn press(
     view: Retained<WKWebView>,
     chord: Chord,
+    ready: impl FnOnce(&WKWebView) -> Result<()> + 'static,
     done: impl FnOnce(Result<()>) + 'static,
 ) {
     let select_all = selects_all(&chord);
     let key = native(&chord);
     let arm = if select_all { ARM } else { SETTLE };
     evaluate_script(&view.clone(), arm, move |armed| {
-        if let Err(e) = armed {
+        if let Err(e) = armed.and_then(|_| ready(&view)) {
             done(Err(e));
             return;
         }

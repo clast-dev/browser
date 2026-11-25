@@ -208,6 +208,7 @@ pub(super) async fn create_context() -> Result<WebKitContext> {
             id,
             events,
             metadata,
+            input_needs_window: Default::default(),
         }));
     })
     .await

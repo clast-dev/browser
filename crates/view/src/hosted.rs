@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::{
@@ -11,7 +12,7 @@ use clast_browser_sdk::host::{
     HostCall, HostCalls, HostEvent, HostOp, HostResult, HostSender, MarkerTarget, ViewState,
 };
 use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, LoadState, Tab};
-use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::{Error, Result, ViewEvent, ViewNavigation, engine_error};
@@ -77,7 +78,12 @@ pub(super) struct HostedViews {
     tabs: Mutex<HashMap<String, HostedTab>>,
     events: broadcast::Sender<ViewEvent>,
     delivery: AsyncMutex<Delivery>,
+    /// Woken whenever the app mounts a view, for `select_tab`.
+    pub(super) mounted: Notify,
 }
+
+/// How long `select_tab` waits for the app to mount the tab's view.
+const SELECT_WAIT: Duration = Duration::from_secs(5);
 
 struct Delivery {
     updates: broadcast::Receiver<(TabId, TabMetadata)>,
@@ -210,7 +216,45 @@ impl HostedViews {
             tabs: Mutex::default(),
             events,
             delivery,
+            mounted: Notify::new(),
         }
+    }
+
+    /// Asks the app to show the tab and waits until its view is in a
+    /// window. Only the app decides: it may be showing the person
+    /// something it keeps, so no answer in time is `ViewNotMounted`.
+    async fn select(
+        &self,
+        tab: &str,
+        page: &TabId,
+        call: &HostCall,
+    ) -> clast_browser_engine::Result<()> {
+        // The call may have waited in the tab's queue since it arrived.
+        let left = Duration::from_millis(call.remaining_ms).saturating_sub(call.received.elapsed());
+        let wait = SELECT_WAIT.min(left);
+        let until = std::time::Instant::now() + wait;
+        let mounted = async {
+            let mut asked = false;
+            loop {
+                let notified = self.mounted.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.context.in_window(page).await? {
+                    return Ok(());
+                }
+                if !asked {
+                    // No app listening leaves the wait to time out.
+                    let _ = self
+                        .events
+                        .send(ViewEvent::Select(Tab(tab.to_owned()), until));
+                    asked = true;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(wait, mounted)
+            .await
+            .unwrap_or_else(|_| Err(EngineError::ViewNotMounted(tab.to_owned())))
     }
 
     pub(super) fn page(&self, tab: &str) -> Result<TabId> {
@@ -610,8 +654,13 @@ impl HostedViews {
                 None => Ok(Answer::live(tab.clone(), outcome)),
             };
         }
-        let page = tab.page.as_ref().ok_or_else(|| {
-            EngineError::HostUnavailable("view went to sleep before the call ran".into())
+        let page = tab.page.as_ref().ok_or_else(|| match &call.call {
+            // The service never wakes a view for input to this host.
+            HostOp::Click { .. }
+            | HostOp::Type { .. }
+            | HostOp::Press { .. }
+            | HostOp::Fill { .. } => EngineError::ViewNotMounted(call.tab.clone()),
+            _ => EngineError::HostUnavailable("view went to sleep before the call ran".into()),
         })?;
         if let Some(expected) = call.revision
             && ctx.tab_info(page).await?.revision + tab.base != expected
@@ -677,6 +726,10 @@ impl HostedViews {
             HostOp::FindAnchor { anchor } => HostResult::Found {
                 r#ref: ctx.find_anchor(page, anchor).await?,
             },
+            HostOp::SelectTab => {
+                self.select(&call.tab, page, call).await?;
+                HostResult::Done
+            }
             HostOp::OpenTab { .. }
             | HostOp::CloseTab
             | HostOp::Wake
@@ -970,6 +1023,7 @@ fn error_body(error: EngineError) -> ErrorBody {
         EngineError::Unsupported(_) => ErrorCode::Unsupported,
         EngineError::Busy(_) => ErrorCode::Busy,
         EngineError::Timeout(_) => ErrorCode::Timeout,
+        EngineError::ViewNotMounted(_) => ErrorCode::ViewNotMounted,
         _ => ErrorCode::Engine,
     };
     ErrorBody {

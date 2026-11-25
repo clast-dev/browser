@@ -131,9 +131,11 @@ pub(super) fn run() {
         &runtime,
         embedded_tab_history_works_through_the_sdk(&mut clients),
     );
+    let tab = drive(&runtime, input_needs_a_mounted_view(&mut clients));
+    host.mount(&tab, &parent, FRAME).unwrap();
     drive(
         &runtime,
-        sdk_press_and_fill_reach_the_hosted_view(&mut clients),
+        sdk_press_and_fill_reach_the_hosted_view(&mut clients, &tab),
     );
     println!("sdk_press_and_fill_reach_the_hosted_view passed");
     drive(
@@ -254,9 +256,35 @@ fn sdk_pick_settles_when_hosted_view_sleeps(
     println!("sdk_pick_settles_when_hosted_view_sleeps passed");
 }
 
-/// The real host declares `press` and `fill` and runs them on its view.
-async fn sdk_press_and_fill_reach_the_hosted_view(clients: &mut Clients) {
+/// #813: the real host refuses input to a view in no window, before
+/// anything reaches the page. Returns the unmounted tab.
+async fn input_needs_a_mounted_view(clients: &mut Clients) -> Tab {
     let tab = clients.app.open_tab(Some(KEYS_PAGE)).await.unwrap();
+    let snapshot = clients.agent.snapshot(&tab).await.unwrap().content.text;
+    let field = snapshot
+        .lines()
+        .find(|line| line.contains("textbox \"Name\""))
+        .and_then(|line| line.split_once("[ref="))
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap_or_else(|| panic!("no Name field: {snapshot}"));
+    for refused in [
+        clients.agent.press(&tab, None, "a").await,
+        clients.agent.fill(&tab, &field, "x").await.map(drop),
+        clients.agent.click(&tab, &field).await,
+    ] {
+        let error = refused.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::ViewNotMounted), "{error}");
+    }
+    let page = clients.agent.snapshot(&tab).await.unwrap().content.text;
+    assert!(!page.contains("true "), "no key reached the page: {page}");
+    println!("input_needs_a_mounted_view passed");
+    tab
+}
+
+/// The real host declares `press` and `fill` and runs them on its view.
+async fn sdk_press_and_fill_reach_the_hosted_view(clients: &mut Clients, tab: &Tab) {
+    let tab = tab.clone();
     let snapshot = clients.agent.snapshot(&tab).await.unwrap();
     let field = snapshot
         .content

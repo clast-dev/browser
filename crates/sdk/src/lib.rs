@@ -527,6 +527,14 @@ impl Client {
         .await
     }
 
+    /// Asks the app that hosts the workspace to show the tab, without
+    /// activating the app, and returns once its view is on screen. Input
+    /// to a hosted tab that is not shown answers
+    /// [`ErrorCode::ViewNotMounted`].
+    pub async fn select_tab(&mut self, tab: &Tab) -> Result<()> {
+        self.done(Op::SelectTab { tab: tab.0.clone() }).await
+    }
+
     /// Replaces the text field's value with `text` and returns the value it
     /// then holds, which the page may have changed.
     pub async fn fill(&mut self, tab: &Tab, r: &str, text: &str) -> Result<Untrusted> {

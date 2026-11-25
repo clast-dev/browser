@@ -1413,6 +1413,67 @@ async fn closing_window_releases_leases(
     println!("ok closing_the_shell_releases_its_leases");
 }
 
+/// #813: input to a tab the shell does not show is refused, and the agent's
+/// `select_tab` mounts it without moving the person's focus.
+async fn agent_selects_tabs(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    agent: Client,
+    shown: &WKWebView,
+    hidden: &WKWebView,
+    runtime: &tokio::runtime::Runtime,
+) -> Client {
+    let (first, second) = cx.read_entity(shell, |shell, _| {
+        let tabs = shell.frame().tabs();
+        (tabs[0].tab.clone(), tabs[1].tab.clone())
+    });
+    let native = shown.window().unwrap();
+    let focus = native.firstResponder();
+    let target = second.clone();
+    let (refused, agent) = runtime
+        .spawn(async move {
+            let mut agent = agent;
+            let refused = agent.press(&target, None, "x").await.unwrap_err();
+            (refused, agent)
+        })
+        .await
+        .unwrap();
+    assert_eq!(refused.code(), Some(ErrorCode::ViewNotMounted), "{refused}");
+    assert_eq!(mounted(cx, window).as_deref(), Some(shown));
+
+    let target = second.clone();
+    let agent = runtime
+        .spawn(async move {
+            let mut agent = agent;
+            agent.select_tab(&target).await.unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    // The call answers once the view is in the window.
+    assert_eq!(mounted(cx, window).as_deref(), Some(hidden));
+    wait_for(cx, "the shell to show the agent's tab", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            (shell.frame().active().map(|tab| &tab.tab) == Some(&second)).then_some(())
+        })
+    })
+    .await;
+    assert_eq!(native.firstResponder(), focus, "focus stays where it was");
+
+    let agent = runtime
+        .spawn(async move {
+            let mut agent = agent;
+            agent.select_tab(&first).await.unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    assert_eq!(mounted(cx, window).as_deref(), Some(shown));
+    println!("ok select_tab_mounts_a_tab_and_input_needs_it_on_screen");
+    agent
+}
+
 async fn check_shell_page(
     cx: &mut AsyncApp,
     window: ShellWindow,
@@ -1712,6 +1773,7 @@ async fn check_shell_page(
         "Count: 1"
     );
     println!("ok switching_tabs_preserves_the_live_document");
+    let mut agent = agent_selects_tabs(cx, window, &shell, agent, &page, &second, runtime).await;
 
     key(
         &native_window,
@@ -1750,6 +1812,18 @@ async fn check_shell_page(
         NSControlStateValueOn
     );
     let wake = |mut agent: Client, tab: Tab| async move {
+        // The shell's sleep returns before the service reads the view's
+        // asleep event. A call that beats it reaches a view that is gone
+        // and answers host_unavailable (see `AppKitHost::sleep`), so wake
+        // only once the service counts the tab unloaded.
+        let slept = async {
+            while agent.usage().await.unwrap().unloaded_tabs == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), slept)
+            .await
+            .expect("the service records the sleep");
         agent.snapshot(&tab).await.unwrap();
         agent
     };

@@ -304,14 +304,31 @@ impl Pickers {
 
     pub(crate) fn check(&self, conn: u64, tab: &str) -> Result<(), ErrorBody> {
         match self.map().1.get(tab) {
-            Some(arm) if arm.conn != conn => Err(ErrorBody {
-                code: ErrorCode::PickerActive,
-                message: format!(
-                    "the element picker is active in tab {tab}; input waits until it ends"
-                ),
-            }),
+            Some(arm) if arm.conn != conn => Err(picker_active(tab)),
             _ => Ok(()),
         }
+    }
+
+    /// Fails when a connection other than `conn` armed a picker in any tab.
+    pub(crate) fn check_none_armed(&self, conn: u64) -> Result<(), ErrorBody> {
+        let map = self.map();
+        let armed = map
+            .1
+            .iter()
+            .filter(|(_, a)| a.conn != conn)
+            .map(|(tab, _)| tab)
+            .min();
+        match armed {
+            Some(tab) => Err(picker_active(tab)),
+            None => Ok(()),
+        }
+    }
+}
+
+fn picker_active(tab: &str) -> ErrorBody {
+    ErrorBody {
+        code: ErrorCode::PickerActive,
+        message: format!("the element picker is active in tab {tab}; input waits until it ends"),
     }
 }
 

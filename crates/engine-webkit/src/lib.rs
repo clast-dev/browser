@@ -19,6 +19,7 @@ use clast_browser_engine::{
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
 use objc2_web_kit::WKWebView;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::broadcast;
 
 use navigation::Navigation;
@@ -81,9 +82,41 @@ pub struct WebKitContext {
     id: u64,
     events: broadcast::Sender<TabEvent>,
     metadata: broadcast::Sender<(TabId, TabMetadata)>,
+    /// Input to a view outside any window fails with `ViewNotMounted`.
+    input_needs_window: AtomicBool,
+}
+
+/// Fails input to a view that is in no window, when the context asks for
+/// one. Checked on AppKit right before the input, so no unmount comes
+/// between.
+fn require_window(windowed: bool, view: &WKWebView, tab: &TabId) -> Result<()> {
+    if windowed && view.window().is_none() {
+        return Err(EngineError::ViewNotMounted(tab.0.clone()));
+    }
+    Ok(())
 }
 
 impl WebKitContext {
+    /// From now on, click, type, press and fill fail with
+    /// [`EngineError::ViewNotMounted`] on a view that is in no window.
+    /// A host app that shows one tab at a time asks for this: its other
+    /// views are detached.
+    pub fn require_window_for_input(&self) {
+        self.input_needs_window.store(true, Ordering::Relaxed);
+    }
+
+    fn windowed(&self) -> bool {
+        self.input_needs_window.load(Ordering::Relaxed)
+    }
+
+    /// Whether the tab's view is in a window.
+    pub async fn in_window(&self, tab: &TabId) -> Result<bool> {
+        lifecycle::with_tab(self.id, tab, "read the view's window", |view, _, reply| {
+            let _ = reply.send(Ok(view.window().is_some()));
+        })
+        .await
+    }
+
     /// The current committed page metadata and latest load, including
     /// their update sequence.
     pub async fn tab_metadata(&self, tab: &TabId) -> Result<TabMetadata> {
@@ -202,8 +235,12 @@ impl Context for WebKitContext {
     }
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
-        let r = r.to_owned();
+        let (r, windowed, id) = (r.to_owned(), self.windowed(), tab.clone());
         lifecycle::with_tab(self.id, tab, "click", move |view, _, reply| {
+            if let Err(e) = require_window(windowed, view, &id) {
+                let _ = reply.send(Err(e));
+                return;
+            }
             page::input(view, r, Action::Click, move |r| {
                 let _ = reply.send(r);
             });
@@ -213,7 +250,12 @@ impl Context for WebKitContext {
 
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
         let (r, text) = (r.to_owned(), text.to_owned());
+        let (windowed, id) = (self.windowed(), tab.clone());
         lifecycle::with_tab(self.id, tab, "type text", move |view, _, reply| {
+            if let Err(e) = require_window(windowed, view, &id) {
+                let _ = reply.send(Err(e));
+                return;
+            }
             page::input(view, r, Action::Type(text), move |r| {
                 let _ = reply.send(r);
             });
@@ -223,19 +265,27 @@ impl Context for WebKitContext {
 
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
         let (r, key) = (r.map(str::to_owned), key.clone());
+        let (windowed, id) = (self.windowed(), tab.clone());
         lifecycle::with_tab(self.id, tab, "press", move |view, _, reply| {
+            if let Err(e) = require_window(windowed, view, &id) {
+                let _ = reply.send(Err(e));
+                return;
+            }
             let view = view.retain();
             let finish = move |r| {
                 let _ = reply.send(r);
             };
+            // Focusing and arming run script first: the view may have left
+            // its window by the time the keydown goes.
+            let ready = move |view: &WKWebView| require_window(windowed, view, &id);
             match r {
-                None => keys::press(view, key, finish),
+                None => keys::press(view, key, ready, finish),
                 Some(r) => page::input(
                     &view.clone(),
                     r,
                     Action::Focus,
                     move |focused| match focused {
-                        Ok(()) => keys::press(view, key, finish),
+                        Ok(()) => keys::press(view, key, ready, finish),
                         Err(e) => finish(Err(e)),
                     },
                 ),
@@ -248,11 +298,18 @@ impl Context for WebKitContext {
     /// the page sees trusted `beforeinput` and `input` events.
     async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
         let (r, text) = (r.to_owned(), text.to_owned());
+        let (windowed, id) = (self.windowed(), tab.clone());
         lifecycle::with_tab(self.id, tab, "fill", move |view, delegate, reply| {
+            if let Err(e) = require_window(windowed, view, &id) {
+                let _ = reply.send(Err(e));
+                return;
+            }
             let (view, delegate) = (view.retain(), delegate.clone());
             let revision = delegate.revision();
             page::input(&view.clone(), r.clone(), Action::Select, move |selected| {
-                if let Err(e) = selected {
+                // Selecting runs script: the view may have left its window
+                // before the text goes.
+                if let Err(e) = selected.and_then(|()| require_window(windowed, &view, &id)) {
                     let _ = reply.send(Err(e));
                     return;
                 }

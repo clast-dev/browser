@@ -405,6 +405,14 @@ service tab IDs to the in-process WebKit views.
   host. `Slept(tab)` signals that the native view was removed and the service
   tab is still open. If the receiver reports `Lagged`, reconcile with the
   SDK's tab list and mount the live views the app wants to show.
+- `AppKitHost` declares `select_tab` (#813). Input (click, type, press,
+  fill) to a view in no window answers `view_not_mounted`, checked on
+  AppKit right before the input, and the service refuses input to a
+  sleeping tab the same way instead of waking it. An agent's `select_tab`
+  arrives as `Select(tab)`: show the tab and mount its view without
+  activating the app or moving keyboard focus. The call answers once the
+  view is in a window and fails with `view_not_mounted` after 5 seconds; an
+  app that ignores the event keeps showing what the person chose.
 - Dropping the host frees its views and closes its host connection. An app
   receives `Closed` after draining the event stream when the host disconnects.
   It can attach a new host with the same token and take its new receiver.

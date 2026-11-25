@@ -119,7 +119,7 @@ Each MCP server process uses one workspace. Without a configured token, it
 asks to join the visible shell on its first browser tool call. If no shell
 is connected or the person denies the request, MCP creates its own headless
 workspace with `<state dir>/owner-token`. Its tools are `open`, `navigate`,
-`snapshot`, `click`, `type`, `press`, `key_down`, `key_up`, `fill`, `screenshot` (viewport, full page
+`snapshot`, `click`, `type`, `press`, `key_down`, `key_up`, `select_tab`, `fill`, `screenshot` (viewport, full page
 or one element), `tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
 ref. `workflow` runs several steps in one call and `evidence` fetches what it
 captured (see [Workflows](#workflows)). `notes`, `note_ack`, `note_answer`
@@ -242,6 +242,27 @@ Arming the element picker releases the tab's hold too, and while it runs any
 connection but the one that armed it, or that holds the tab with `takeover`,
 answers `picker_active`; a pick ends on a click, a cancel or a navigation. Chromium only: hosted WebKit does not
 declare `key_hold` and answers `unsupported`. Workflows have no key hold step.
+
+### Showing a tab
+
+The visible shell shows one tab at a time; the others' views are detached,
+and sleeping tabs have none. Input to a hosted tab that is not on screen
+(`click`, `type`, `press`, `fill`) answers `view_not_mounted`: no click,
+key or text reaches the page (a view that leaves mid-call may already have
+focused or selected the target), and a sleeping tab is not woken for it. `select_tab` (SDK:
+`Client::select_tab`, MCP: `select_tab`, CLI: `select TAB`) asks the shell
+to show the tab, waking it first if it sleeps, and returns once its view is
+in the window. The app is never activated and keyboard focus stays where
+the person left it. The service refuses it with `under_human_control` while
+the person holds any tab of the workspace, and with `picker_active` while a
+picker is armed in one: it does not know which tab the shell shows, so it
+leaves the window alone while the person is busy with any. A takeover or
+pick that starts while a selection waits for the shell waits for it, so no
+selection switches tabs after the person took control. If the shell
+does not mount the tab within 5 seconds the call answers
+`view_not_mounted`. A host declares `select_tab`; Chromium and hosts that
+don't answer `unsupported`, and those hosts' sleeping tabs still wake for
+input.
 
 ## Workflows
 

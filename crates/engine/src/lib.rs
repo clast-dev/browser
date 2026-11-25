@@ -144,6 +144,9 @@ pub enum Capability {
     /// Find a picked element again by its DOM anchor
     /// ([`Context::find_anchor`]).
     Anchor,
+    /// Show a tab in the window of the app that hosts it
+    /// ([`Context::select_tab`]).
+    SelectTab,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -478,6 +481,10 @@ pub enum EngineError {
     /// The page is at another revision than the caller named; nothing ran.
     #[error("stale revision: {0}")]
     StaleRevision(String),
+    /// Input needs the tab's page view on screen and it is detached:
+    /// another tab is shown, or the tab sleeps. Nothing ran.
+    #[error("tab {0} has no view on screen; select it first")]
+    ViewNotMounted(String),
     #[error("engine: {0}")]
     Engine(String),
 }
@@ -642,6 +649,13 @@ pub trait Context: Send + Sync + 'static {
     fn release_keys(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
         let _ = tab;
         async { Err(EngineError::Unsupported(Capability::KeyHold)) }
+    }
+
+    /// Shows the tab in the app window that hosts it, without activating
+    /// the app, and returns once its view is mounted there.
+    fn select_tab(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::SelectTab)) }
     }
 
     /// Focuses the text field behind `r`, selects all of it and replaces it

@@ -99,6 +99,8 @@ enum Update {
     PickerChanged(Tab, Option<PickerState>),
     Pairing(PairingUpdate),
     Selected(Frame),
+    /// An agent's `select_tab` changed the shown tab: focus stays put.
+    SelectedByAgent(Frame),
     Finished(Frame, Option<String>),
     ViewChanged(Option<Tab>),
     WorkspaceRejected(&'static str, Option<oneshot::Sender<()>>),
@@ -265,7 +267,7 @@ async fn drive(
                         let (tab, asleep) = match view {
                             ViewEvent::Ready(tab) => (tab, false),
                             ViewEvent::Slept(tab) => (tab, true),
-                            ViewEvent::Attached => unreachable!("matched above"),
+                            ViewEvent::Attached | ViewEvent::Select(..) => unreachable!("matched above"),
                         };
                         session.set_tab_asleep(&tab, asleep);
                         // A woken tab restarts its idle clock; a sleeping one is
@@ -278,6 +280,36 @@ async fn drive(
                         session.refresh_usage().await?;
                         usage_stale = true;
                         Update::Changed(session.frame().clone())
+                    }
+                    // The service refused it already while the person holds a
+                    // tab or picks; the host waits for the mount this causes.
+                    Ok(ViewEvent::Select(tab, until)) => {
+                        // A request the agent already got view_not_mounted
+                        // for changes nothing. The person may also have taken
+                        // a tab or started a pick since the service checked:
+                        // leave their window, and the request times out.
+                        let frame = session.frame();
+                        if Instant::now() >= until
+                            || frame
+                            .tabs()
+                            .iter()
+                            .any(|t| {
+                                t.held_by_you
+                                    || matches!(
+                                        frame.notes().picker(&t.tab),
+                                        Some(PickerState::Picking | PickerState::Cancelling)
+                                    )
+                            })
+                        {
+                            continue;
+                        }
+                        // No await between the checks and the switch.
+                        if !session.select_now(&tab) {
+                            // A tab closed meanwhile: the request times out.
+                            continue;
+                        }
+                        sweep = None;
+                        Update::SelectedByAgent(session.frame().clone())
                     }
                     Ok(ViewEvent::Attached) | Err(broadcast::error::RecvError::Lagged(_)) => Update::ViewChanged(None),
                     Err(broadcast::error::RecvError::Closed) => {
@@ -622,7 +654,8 @@ impl Shell {
 
     fn update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         let selected_from_chrome = matches!(&update, Update::Selected(_));
-        if selected_from_chrome {
+        let selected_by_agent = matches!(&update, Update::SelectedByAgent(_));
+        if selected_from_chrome || selected_by_agent {
             self.wake_on_selection = true;
         }
         let frame = match update {
@@ -633,7 +666,9 @@ impl Shell {
                 self.workspace_token = token;
                 frame
             }
-            Update::Changed(frame) | Update::Selected(frame) => frame,
+            Update::Changed(frame) | Update::Selected(frame) | Update::SelectedByAgent(frame) => {
+                frame
+            }
             Update::Pairing(update) => {
                 if let Some(error) = self.pairing.update(update) {
                     self.error = Some(error);
@@ -708,6 +743,8 @@ impl Shell {
             self.wake_on_selection = self.frame.active().is_some();
             self.page.unmount();
             match self.frame.active() {
+                // The person keeps the focus they had, in this window or not.
+                Some(_) if selected_by_agent => {}
                 Some(_) if self.page_should_have_focus => self.focus_page(window, cx),
                 Some(tab) if tab.url == "about:blank" => self.focus_address(window, cx),
                 Some(_) if selected_from_chrome => {

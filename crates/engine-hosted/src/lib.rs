@@ -43,6 +43,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Pick,
     Capability::Markers,
     Capability::Anchor,
+    Capability::SelectTab,
     Capability::Budget,
     Capability::Takeover,
 ];
@@ -65,6 +66,7 @@ pub fn declared_capability(name: &str) -> Option<Capability> {
         "pick" => Capability::Pick,
         "markers" => Capability::Markers,
         "anchor" => Capability::Anchor,
+        "select_tab" => Capability::SelectTab,
         _ => return None,
     })
 }
@@ -623,6 +625,7 @@ impl HostedContext {
             wire::HostOp::FindAnchor { .. } => Some(Capability::Anchor),
             wire::HostOp::Press { .. } => Some(Capability::Press),
             wire::HostOp::Fill { .. } => Some(Capability::Fill),
+            wire::HostOp::SelectTab => Some(Capability::SelectTab),
             _ => None,
         };
         if let Some(capability) = declared
@@ -832,6 +835,12 @@ impl HostedContext {
             }
             self.shared.lock().tab(tab)?.asleep = false;
         }
+        self.reported_call(tab, op).await
+    }
+
+    /// Reports a tab a reattached host loaded again as reloaded, then sends
+    /// the call.
+    async fn reported_call(&self, tab: &TabId, op: wire::HostOp) -> Result<Answer> {
         let reload = {
             let mut st = self.shared.lock();
             let t = st.tab(tab)?;
@@ -853,6 +862,30 @@ impl HostedContext {
                 Err(EngineError::Unsupported(capability))
             }
             _ => Ok(()),
+        }
+    }
+
+    /// For input: a host that shows tabs (`select_tab`) needs the view on
+    /// screen, and a sleeping view is not, so the call fails instead of
+    /// waking it, and never takes the waking path: a view that falls asleep
+    /// after this check gets the input and refuses it itself. Other hosts
+    /// wake it as for any page call.
+    async fn input_call(&self, tab: &TabId, op: wire::HostOp) -> Result<Answer> {
+        let shows = {
+            let mut st = self.shared.lock();
+            let shows = st
+                .host
+                .as_ref()
+                .is_some_and(|host| host.capabilities.contains(&Capability::SelectTab));
+            if shows && st.tab(tab)?.asleep {
+                return Err(EngineError::ViewNotMounted(tab.0.clone()));
+            }
+            shows
+        };
+        if shows {
+            self.reported_call(tab, op).await
+        } else {
+            self.page_call(tab, op).await
         }
     }
 
@@ -941,6 +974,7 @@ fn host_error(e: wire::ErrorBody, tab: &str, reference: Option<&str>) -> EngineE
         C::HostUnavailable => EngineError::HostUnavailable(e.message),
         C::OutcomeUnknown => EngineError::OutcomeUnknown(e.message),
         C::BrowserCrashed => EngineError::Crashed(e.message),
+        C::ViewNotMounted => EngineError::ViewNotMounted(tab.to_owned()),
         _ => EngineError::Engine(e.message),
     }
 }
@@ -1301,7 +1335,7 @@ impl Context for HostedContext {
         let op = wire::HostOp::Click {
             r#ref: r.to_owned(),
         };
-        self.page_call(tab, op).await.map(|_| ())
+        self.input_call(tab, op).await.map(|_| ())
     }
 
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
@@ -1309,7 +1343,7 @@ impl Context for HostedContext {
             r#ref: r.to_owned(),
             text: text.to_owned(),
         };
-        self.page_call(tab, op).await.map(|_| ())
+        self.input_call(tab, op).await.map(|_| ())
     }
 
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
@@ -1318,7 +1352,7 @@ impl Context for HostedContext {
             r#ref: r.map(str::to_owned),
             key: key.to_string(),
         };
-        self.page_call(tab, op).await.map(|_| ())
+        self.input_call(tab, op).await.map(|_| ())
     }
 
     async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
@@ -1327,10 +1361,18 @@ impl Context for HostedContext {
             r#ref: r.to_owned(),
             text: text.to_owned(),
         };
-        match self.page_call(tab, op).await?.result {
+        match self.input_call(tab, op).await?.result {
             wire::HostResult::Filled { value } => Ok(value),
             other => Err(unexpected(&other)),
         }
+    }
+
+    /// Wakes a sleeping view first, so the host has one to mount.
+    async fn select_tab(&self, tab: &TabId) -> Result<()> {
+        self.lacks(Capability::SelectTab)?;
+        self.page_call(tab, wire::HostOp::SelectTab)
+            .await
+            .map(|_| ())
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {

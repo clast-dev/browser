@@ -75,7 +75,7 @@ pub enum ClientMessage {
     /// the views (informational) and `capabilities` the engine abilities
     /// the host implements (`open`, `navigate`, `history`, `snapshot`,
     /// `snapshot_root`, `input`, `screenshot`, `console`, `network`, `pick`,
-    /// `markers`; others are ignored). Answered by [`ServerMessage::Welcome`] or
+    /// `markers`, `select_tab`; others are ignored). Answered by [`ServerMessage::Welcome`] or
     /// [`ServerMessage::Rejected`] (`host_taken` when the workspace has a
     /// live host).
     HostHello {
@@ -275,6 +275,10 @@ pub enum HostOp {
         anchor: String,
     },
     Wake,
+    /// Shows the tab in the host's window without activating the app or
+    /// taking focus from the person's frontmost app; answers once the
+    /// tab's view is mounted there. Hosts that declare `select_tab`.
+    SelectTab,
 }
 
 impl HostOp {
@@ -698,6 +702,16 @@ pub enum Op {
     KeyUp {
         tab: String,
         key: String,
+    },
+    /// Asks the host app to show the tab in its window (hosted workspaces,
+    /// #813), so input to it stops answering [`ErrorCode::ViewNotMounted`].
+    /// The app is never activated and the person's frontmost app keeps
+    /// focus. Answers [`Reply::Done`] once the tab's view is mounted.
+    /// Refused with [`ErrorCode::UnderHumanControl`] while the person holds
+    /// a lease on a tab of the workspace, and with
+    /// [`ErrorCode::PickerActive`] while a picker is armed in one.
+    SelectTab {
+        tab: String,
     },
     /// PNG of part of the tab; the viewport when `area` is absent.
     Screenshot {
@@ -1673,6 +1687,12 @@ pub enum ErrorCode {
     /// The element picker is armed in the tab, so agent input is refused
     /// until it ends. Nothing ran; reads still work.
     PickerActive,
+    /// Input to a hosted tab needs its page view on screen, and the view is
+    /// detached: another tab is shown, or the tab sleeps. No click, key or
+    /// text reached the page; when the view left the window mid-call, the
+    /// target may already have been focused or selected. Show the tab with
+    /// [`Op::SelectTab`], then retry.
+    ViewNotMounted,
     /// The note is not this workspace's, or it expired with the
     /// workspace's browser context.
     UnknownNote,
@@ -2032,6 +2052,7 @@ mod tests {
         for (code, name) in [
             (ErrorCode::InputBusy, "input_busy"),
             (ErrorCode::PickerActive, "picker_active"),
+            (ErrorCode::ViewNotMounted, "view_not_mounted"),
         ] {
             let json = format!(r#""{name}""#);
             assert_eq!(serde_json::to_string(&code).unwrap(), json);
@@ -2044,6 +2065,13 @@ mod tests {
         let json = serde_json::to_string(&down).unwrap();
         assert!(json.contains(r#""op":"key_down""#), "{json}");
         assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), down);
+        let select = Op::SelectTab { tab: "t1".into() };
+        let json = serde_json::to_string(&select).unwrap();
+        assert!(json.contains(r#""op":"select_tab""#), "{json}");
+        assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), select);
+        let host = serde_json::to_string(&HostOp::SelectTab).unwrap();
+        assert_eq!(host, r#"{"kind":"select_tab"}"#);
+        assert!(!HostOp::SelectTab.mutates());
     }
 
     #[test]

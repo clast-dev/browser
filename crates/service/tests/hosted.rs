@@ -1852,3 +1852,225 @@ async fn a_host_that_sends_but_never_reads_is_dropped() {
     assert_eq!(err.code(), Some(ErrorCode::HostUnavailable), "{err}");
     host.quit().await;
 }
+
+/// #813: a host that shows tabs (`select_tab`) needs the view on screen for
+/// input. A detached view answers `view_not_mounted`, a sleeping one is not
+/// woken for input, and `select_tab` waits for the person's lease and picker.
+#[tokio::test]
+async fn select_tab_shows_a_tab_and_input_needs_it_on_screen() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "input", "press", "pick", "select_tab"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    let seen: Arc<Mutex<Vec<(String, HostOp)>>> = Arc::default();
+    // The tab whose view the fake app keeps detached.
+    let detached: Arc<Mutex<Option<String>>> = Arc::default();
+    let (log, hidden, replies) = (seen.clone(), detached.clone(), sender.clone());
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            log.lock()
+                .unwrap()
+                .push((call.tab.clone(), call.call.clone()));
+            let result = match &call.call {
+                HostOp::Press { .. } if hidden.lock().unwrap().as_ref() == Some(&call.tab) => {
+                    Err(ErrorBody {
+                        code: ErrorCode::ViewNotMounted,
+                        message: "detached".into(),
+                    })
+                }
+                HostOp::SelectTab => {
+                    hidden.lock().unwrap().take_if(|tab| *tab == call.tab);
+                    Ok(HostResult::Done)
+                }
+                HostOp::Wake => Ok(HostResult::Reloaded {
+                    url: "http://fixture.test/a".into(),
+                }),
+                _ => Ok(HostResult::Done),
+            };
+            replies.reply(call.id, 1, result).await.unwrap();
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let shown = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let other = agent.open_tab(Some("http://fixture.test/b")).await.unwrap();
+    let host_ops = |tab: &Tab| -> Vec<HostOp> {
+        let log = seen.lock().unwrap();
+        log.iter()
+            .filter(|(t, _)| *t == tab.0)
+            .map(|(_, op)| op.clone())
+            .collect()
+    };
+
+    // The host's refusal reaches the agent as the same code.
+    *detached.lock().unwrap() = Some(other.0.clone());
+    let err = agent.press(&other, None, "Enter").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::ViewNotMounted), "{err}");
+    agent.select_tab(&other).await.unwrap();
+    agent.press(&other, None, "Enter").await.unwrap();
+    assert_eq!(
+        host_ops(&other)[1..],
+        [
+            HostOp::Press {
+                r#ref: None,
+                key: "Enter".into()
+            },
+            HostOp::SelectTab,
+            HostOp::Press {
+                r#ref: None,
+                key: "Enter".into()
+            },
+        ]
+    );
+
+    // A sleeping view is not woken for input; selecting it wakes it first.
+    sender
+        .event(
+            &other.0,
+            HostEvent::View {
+                state: ViewState::Asleep,
+            },
+        )
+        .await
+        .unwrap();
+    eventually!(
+        "the view to sleep",
+        agent.usage().await.unwrap().unloaded_tabs == 1
+    );
+    let before = host_ops(&other).len();
+    let err = agent.press(&other, None, "Enter").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::ViewNotMounted), "{err}");
+    assert_eq!(host_ops(&other).len(), before, "nothing reached the host");
+    agent.select_tab(&other).await.unwrap();
+    assert_eq!(
+        host_ops(&other)[before..],
+        [HostOp::Wake, HostOp::SelectTab]
+    );
+    assert!(
+        matches!(agent.take_notice(), Some(Notice::Reloaded { tab, .. }) if tab == other.0),
+        "the woken page is a new document"
+    );
+
+    // The person's lease on any tab, or a picker armed in one, keeps the
+    // window as it is; nothing reaches the host.
+    let mut shell = env.client(&env.host_token(&token)).await;
+    shell.take_over(&shown).await.unwrap();
+    let before = seen.lock().unwrap().len();
+    let err = agent.select_tab(&other).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
+    shell.hand_back(&shown).await.unwrap();
+    shell.pick_start(&shown).await.unwrap();
+    let err = agent.select_tab(&other).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::PickerActive), "{err}");
+    assert_eq!(
+        seen.lock().unwrap()[before..],
+        [(shown.0.clone(), HostOp::PickStart)]
+    );
+    shell.pick_cancel(&shown).await.unwrap();
+    eventually!("the pick to end", agent.select_tab(&other).await.is_ok());
+
+    // A lease on a tab the person closed meanwhile no longer counts.
+    let gone = agent.open_tab(Some("http://fixture.test/c")).await.unwrap();
+    shell.take_over(&gone).await.unwrap();
+    let err = agent.select_tab(&other).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
+    sender.event(&gone.0, HostEvent::Closed).await.unwrap();
+    eventually!(
+        "the tab to close",
+        agent.list_tabs().await.unwrap().len() == 2
+    );
+    agent.select_tab(&other).await.unwrap();
+}
+
+/// A takeover that starts while a selection waits for the host's answer
+/// waits for it, so no selection switches the window after the person took
+/// control; the next selection is refused.
+#[tokio::test]
+async fn a_takeover_waits_for_a_selection_in_flight() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "select_tab"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
+    let replies = sender.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            if call.call == HostOp::SelectTab {
+                // Answered only when the test says so.
+                held_tx.send(call.id).unwrap();
+                continue;
+            }
+            replies
+                .reply(call.id, 1, Ok(HostResult::Done))
+                .await
+                .unwrap();
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let a = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let b = agent.open_tab(Some("http://fixture.test/b")).await.unwrap();
+    let selecting = tokio::spawn({
+        let b = b.clone();
+        async move {
+            let result = agent.select_tab(&b).await;
+            (agent, result)
+        }
+    });
+    let id = within("the select to reach the host", held_rx.recv())
+        .await
+        .unwrap();
+    let mut shell = env.client(&env.host_token(&token)).await;
+    let takeover = tokio::spawn({
+        let a = a.clone();
+        async move {
+            let result = shell.take_over(&a).await;
+            (shell, result)
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!takeover.is_finished(), "the takeover waits for the select");
+    sender.reply(id, 1, Ok(HostResult::Done)).await.unwrap();
+    let (mut agent, selected) = selecting.await.unwrap();
+    selected.unwrap();
+    let (_shell, taken) = takeover.await.unwrap();
+    taken.unwrap();
+    let err = agent.select_tab(&b).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
+}
+
+/// A host that does not show tabs answers `unsupported` without a call,
+/// and its sleeping views still wake for input.
+#[tokio::test]
+async fn select_tab_is_unsupported_on_a_host_that_does_not_show_tabs() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let (mut agent, tab) = with_tab(&env, &token).await;
+    let r = ref_of(&agent.snapshot(&tab).await.unwrap().content.text);
+    let calls = host.calls().len();
+    let err = agent.select_tab(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+    assert_eq!(host.calls().len(), calls);
+
+    host.sender
+        .event(
+            &tab.0,
+            HostEvent::View {
+                state: ViewState::Asleep,
+            },
+        )
+        .await
+        .unwrap();
+    eventually!(
+        "the view to sleep",
+        agent.usage().await.unwrap().unloaded_tabs == 1
+    );
+    // The woken page is a new document: the old ref is stale, not refused.
+    let err = agent.click(&tab, &r).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    assert!(host.calls().contains(&HostOp::Wake));
+    host.quit().await;
+}

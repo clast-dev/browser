@@ -692,6 +692,20 @@ impl Session {
         Ok(())
     }
 
+    /// Shows a tab the frame knows, with no service round trip, so an
+    /// agent's `select_tab` commits right where its deadline was checked.
+    /// History flags come from later events. False when the tab is gone.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn select_now(&mut self, tab: &Tab) -> bool {
+        if self.frame.tab_mut(&tab.0).is_none() {
+            return false;
+        }
+        self.frame.reloaded = None;
+        self.frame.active = Some(tab.clone());
+        self.schedule_markers();
+        true
+    }
+
     async fn refresh_history(&mut self, id: &Tab) -> Result<()> {
         let info = self.requests.tab_info(id).await?;
         if let Some(tab) = self.frame.tab_mut(&id.0) {

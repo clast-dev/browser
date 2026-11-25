@@ -24,7 +24,7 @@ use std::process::ExitCode;
 
 use clast_browser_sdk::{Client, Endpoint, Error, SnapshotScope, Tab, Target, describe_notice};
 
-const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | screenshot TAB FILE | tabs | close TAB";
+const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | screenshot TAB FILE | tabs | select TAB | close TAB";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -88,6 +88,7 @@ fn valid(args: &[&str]) -> bool {
             | ["screenshot", _, _]
             | ["tabs"]
             | ["close", _]
+            | ["select", _]
     ) || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
 }
 
@@ -164,6 +165,7 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
                 }
             }
             ["close", t] => c.close_tab(&tab(t)).await?,
+            ["select", t] => c.select_tab(&tab(t)).await?,
             _ => unreachable!("checked by valid()"),
         }
         Ok(())

@@ -251,6 +251,11 @@ struct WorkspaceEntry<C> {
     leases: lease::Leases,
     /// Tabs where a connection holds keys down.
     holds: holds::Holds,
+    /// Held by a `select_tab` from its lease and picker checks until the
+    /// host answers, and taken by a takeover or pick start before the
+    /// lease or picker begins: no selection switches the window after the
+    /// person took control.
+    selecting: Arc<tokio::sync::Mutex<()>>,
     /// Set for a workspace whose tabs live in a host app (#676): it has no
     /// context in the browser, and its tabs outlive any one host.
     hosted: Option<Arc<HostedContext>>,
@@ -1696,6 +1701,38 @@ impl<E: Engine> Service<E> {
                 self.hold_timer(entry, &client);
                 Ok(Reply::Done)
             }
+            Op::SelectTab { tab } => {
+                // The service does not know which tab the host shows, so a
+                // person's lease or picker on any tab keeps the window as
+                // the person left it. Held until the host answers.
+                let selecting = entry.selecting.clone().lock_owned().await;
+                let open: HashSet<String> = ws
+                    .list_tabs()
+                    .await
+                    .map_err(error)?
+                    .into_iter()
+                    .map(|(t, _)| client_tab(t.0, epoch))
+                    .collect();
+                entry.leases.check_none_held(conn, |t| open.contains(t))?;
+                entry.events.pickers.check_none_armed(conn)?;
+                // The host keeps a sent selection even when this caller goes
+                // away, so the gate stays held until the host answers.
+                let ws = ws.clone();
+                let selected = tokio::spawn(clast_browser_engine::reporting_reload(async move {
+                    let selected = ws.select_tab(&TabId(tab)).await;
+                    drop(selecting);
+                    selected
+                }));
+                let (selected, reload) = selected.await.map_err(|e| ErrorBody {
+                    code: ErrorCode::Engine,
+                    message: format!("select_tab: {e}"),
+                })?;
+                if let Some(url) = reload {
+                    clast_browser_engine::report_reload(url);
+                }
+                selected.map_err(error)?;
+                Ok(Reply::Done)
+            }
             Op::Screenshot { tab, area } => {
                 let area = match area {
                     Area::Viewport => clast_browser_engine::Area::Viewport,
@@ -1783,7 +1820,9 @@ impl<E: Engine> Service<E> {
                 // claims between them. A requester that goes away mid-start
                 // leaves the tab armed in its name; its disconnect cancels
                 // the pick ([`Service::release_pickers`]), whatever the
-                // engine's start then did.
+                // engine's start then did. A selection in flight finishes
+                // first; none starts until the picker is armed.
+                let _selecting = entry.selecting.lock().await;
                 let gate = entry.holds.gate(&client);
                 let _gate = gate.lock().await;
                 // A takeover that finished while this waited.
@@ -1903,6 +1942,9 @@ impl<E: Engine> Service<E> {
                 // The person's lease starts after the agent's keys are up,
                 // and no key press claims before it: the gate is held from
                 // the release to the lease.
+                // A selection in flight finishes first; none starts until
+                // the lease is in place.
+                let _selecting = entry.selecting.lock().await;
                 let gate = entry.holds.gate(&client);
                 let _gate = gate.lock().await;
                 // Another person's lease refuses this before anything of
@@ -2388,6 +2430,7 @@ impl<E: Engine> Service<E> {
             tabs,
             leases: lease::Leases::default(),
             holds: holds::Holds::default(),
+            selecting: Arc::default(),
             hosted,
             pairing: pairing::Pairing::default(),
         });
@@ -2785,6 +2828,7 @@ fn error(e: EngineError) -> ErrorBody {
         EngineError::HostUnavailable(_) => ErrorCode::HostUnavailable,
         EngineError::OutcomeUnknown(_) => ErrorCode::OutcomeUnknown,
         EngineError::StaleRevision(_) => ErrorCode::StaleRevision,
+        EngineError::ViewNotMounted(_) => ErrorCode::ViewNotMounted,
         EngineError::Engine(_) => ErrorCode::Engine,
     };
     ErrorBody {
@@ -3177,7 +3221,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::NoteCreate { tab, .. }
         | Op::SetNoteMarkers { tab, .. }
         | Op::NoteClaim { tab, .. }
-        | Op::NoteRelease { tab } => Some(tab),
+        | Op::NoteRelease { tab }
+        | Op::SelectTab { tab } => Some(tab),
         Op::CreateWorkspace { .. }
         | Op::OpenTab { .. }
         | Op::ListTabs
@@ -3224,7 +3269,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ChromiumRecordStop { tab }
         | Op::Workflow { tab, .. }
         | Op::NoteCreate { tab, .. }
-        | Op::SetNoteMarkers { tab, .. } => Some(tab),
+        | Op::SetNoteMarkers { tab, .. }
+        // Selecting a sleeping view wakes it, which reloads the page.
+        | Op::SelectTab { tab } => Some(tab),
         // A note's answer reloads the note's tab; `run` names it.
         Op::NoteAnswer { .. }
         | Op::NoteSend
@@ -3306,6 +3353,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Press { .. } => Capability::Press,
         Op::Fill { .. } => Capability::Fill,
         Op::KeyDown { .. } | Op::KeyUp { .. } => Capability::KeyHold,
+        Op::SelectTab { .. } => Capability::SelectTab,
         Op::Screenshot { .. } => Capability::Screenshot,
         Op::Console { .. } => Capability::Console,
         Op::Network { .. } | Op::ResponseBody { .. } => Capability::Network,

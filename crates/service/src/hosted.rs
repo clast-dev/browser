@@ -64,6 +64,7 @@ impl<C: Context> Context for Ctx<C> {
         key_down(tab: &TabId, key: &HeldKey) -> ();
         key_up(tab: &TabId, key: &HeldKey) -> ();
         release_keys(tab: &TabId) -> ();
+        select_tab(tab: &TabId) -> ();
         screenshot(tab: &TabId, area: &Area) -> Screenshot;
         console(tab: &TabId) -> Recorded<ConsoleMessage>;
         network(tab: &TabId) -> Recorded<NetworkRequest>;

@@ -42,6 +42,7 @@ fn bad_commands_print_usage_without_touching_the_service() {
 fn a_valid_command_without_a_token_says_how_to_get_one() {
     for args in [
         &["tabs"][..],
+        &["select", "t1"],
         &[
             "snapshot",
             "t1",

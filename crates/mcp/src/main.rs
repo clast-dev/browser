@@ -356,6 +356,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("max_items", Kind::Count, false),
         ],
         "close"
+        | "select_tab"
         | "chromium_trace_start"
         | "chromium_trace_stop"
         | "chromium_record_start"
@@ -1006,6 +1007,16 @@ impl Session {
                     state(c, &tab, &mut broken).await
                 ))]
             }
+            "select_tab" => {
+                let done = c.select_tab(&tab).await;
+                main.capture(c);
+                done?;
+                vec![text_item(format!(
+                    "tab {} is on screen\n{}",
+                    tab.0,
+                    state(c, &tab, &mut broken).await
+                ))]
+            }
             "fill" => {
                 let value = c.fill(&tab, arg("ref"), arg("text")).await;
                 main.capture(c);
@@ -1612,6 +1623,11 @@ fn tools() -> Value {
             "name": "key_up",
             "description": "Release a key this session holds with key_down.",
             "inputSchema": schema(json!({ "tab": tab, "key": { "type": "string", "description": "The key to release, as key_down named it." } }), &["tab", "key"]),
+        },
+        {
+            "name": "select_tab",
+            "description": "Show a tab in the visible browser's window, without bringing the app to the front. Input to a tab that is not on screen answers view_not_mounted; select it first. Refused with under_human_control while the person controls a tab, and with picker_active while they pick an element. Only the visible browser shows tabs; others answer unsupported.",
+            "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
         },
         {
             "name": "fill",

@@ -96,6 +96,26 @@ impl Leases {
         self.map().retain(|tab, t| t.holder.is_some() || keep(tab));
     }
 
+    /// Fails when a connection other than `conn` holds any tab `live`
+    /// accepts: the person may be driving the tab the host shows. A lease
+    /// on a tab that closed meanwhile does not count.
+    pub(crate) fn check_none_held(
+        &self,
+        conn: u64,
+        live: impl Fn(&str) -> bool,
+    ) -> Result<(), ErrorBody> {
+        let map = self.map();
+        let held = map
+            .iter()
+            .filter(|(tab, t)| t.holder.is_some_and(|h| h != conn) && live(tab))
+            .map(|(tab, _)| tab)
+            .min();
+        match held {
+            Some(tab) => Err(under_control(tab)),
+            None => Ok(()),
+        }
+    }
+
     /// The tabs `conn` holds, in id order.
     pub(crate) fn held_by(&self, conn: u64) -> Vec<String> {
         let mut tabs: Vec<String> = self
