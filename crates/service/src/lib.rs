@@ -30,7 +30,7 @@ use clast_browser_protocol::{
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
 use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 use clast_browser_protocol::{
-    Event, EvidenceHandle, EvidenceKind, FailedStep, Target, WorkflowReport,
+    Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep, Target, WorkflowReport,
 };
 use clast_browser_protocol::{
     MarkerOutline, Note, NoteAnswer, NoteMarkers, NoteStatus, NoteStatus as S,
@@ -2125,7 +2125,7 @@ impl<E: Engine> Service<E> {
                 };
                 let tab = TabId(tab);
                 let caps = self.caps(entry);
-                let (passed, failed) = Box::pin(workflow::run(
+                let ran = Box::pin(workflow::run(
                     ws.as_ref(),
                     &caps,
                     &tab,
@@ -2135,21 +2135,38 @@ impl<E: Engine> Service<E> {
                     steps,
                 ))
                 .await;
-                let failed = failed.map(|(step, failure)| FailedStep {
+                let failed = ran.failed.map(|(step, failure)| FailedStep {
                     step,
                     error: self.failed(failure),
                 });
+                let skipped = ran
+                    .skipped
+                    .into_iter()
+                    .map(|(step, error)| FailedStep { step, error })
+                    .collect();
+                let extracted = ran
+                    .extracted
+                    .into_iter()
+                    .map(|read| Extracted {
+                        step: read.step,
+                        text: self.untrusted(&read.url, read.text),
+                        truncated: read.truncated,
+                    })
+                    .collect();
                 let info = ws.tab_info(&tab).await.ok();
                 let evidence = self.capture(entry, ws, epoch, &tab).await;
-                Ok(Reply::Workflow(WorkflowReport {
-                    passed,
+                Ok(Reply::Workflow(Box::new(WorkflowReport {
+                    passed: ran.passed,
                     failed,
+                    skipped,
+                    not_executed: ran.not_executed,
+                    extracted,
                     title: info
                         .as_ref()
                         .map(|i| self.untrusted(&i.url, i.title.clone())),
                     url: info.map(|i| i.url),
                     evidence,
-                }))
+                })))
             }
             Op::Evidence { handle } => lock(&entry.evidence)
                 .get(epoch, &handle)

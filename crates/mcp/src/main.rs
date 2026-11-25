@@ -17,9 +17,10 @@ use std::sync::Arc;
 use base64::Engine as _;
 use clast_browser_sdk::{
     Area, Client, CloseReason, ConsoleLog, Dialog, ElementShot, Endpoint, Error, ErrorBody,
-    ErrorCode, Event, Evidence, EvidenceKind, Gesture, Level, NetworkFilter, NetworkLog, Note,
-    NoteClaims, NoteImage, Notice, Origin, ReplyIdentity, ResponseBody, SnapshotScope, Step, Tab,
-    Target, TraceSummary, Unit, WorkflowReport, describe_notice,
+    ErrorCode, Event, Evidence, EvidenceKind, Gesture, Level, MAX_SLEEP_MS, NetworkFilter,
+    NetworkLog, Note, NoteClaims, NoteImage, Notice, Origin, ReplyIdentity, ResponseBody,
+    SnapshotScope, Tab, Target, TraceSummary, Unit, WORKFLOW_DEADLINE_MS, WorkflowReport,
+    WorkflowStep, describe_notice,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -433,7 +434,7 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
                 .as_array()
                 .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string)),
             Kind::Steps => {
-                if let Err(e) = serde_json::from_value::<Vec<Step>>(value.clone()) {
+                if let Err(e) = serde_json::from_value::<Vec<WorkflowStep>>(value.clone()) {
                     return Err(format!("argument {key}: {e}"));
                 }
                 true
@@ -1240,7 +1241,7 @@ impl Session {
                 ))]
             }
             "workflow" => {
-                let steps: Vec<Step> = serde_json::from_value(args["steps"].clone())
+                let steps: Vec<WorkflowStep> = serde_json::from_value(args["steps"].clone())
                     .expect("parse_call checked the steps");
                 let total = steps.len();
                 let report = c.workflow(&tab, steps).await;
@@ -1502,22 +1503,47 @@ fn trace_text(t: &TraceSummary) -> String {
     out.join("\n")
 }
 
-/// The outcome first (all passed, or which step failed and why), then the
-/// tab's final state and the evidence handles.
+/// The outcome first (all passed, or which step failed and why, and which
+/// did not run or were skipped), then the extracted text, the tab's final
+/// state and the evidence handles.
 fn workflow_text(tab: &Tab, total: usize, r: &WorkflowReport) -> String {
+    let code = |e: &ErrorBody| {
+        let code = serde_json::to_value(e.code).unwrap_or_default();
+        format!("{}: {}", code.as_str().unwrap_or("unknown"), e.message)
+    };
     let mut out = vec![match &r.failed {
-        None => format!("all {total} steps passed"),
-        Some(f) => {
-            let code = serde_json::to_value(f.error.code).unwrap_or_default();
-            format!(
-                "step {} of {total} failed ({} before it passed)\n{}: {}",
-                f.step,
-                r.passed,
-                code.as_str().unwrap_or("unknown"),
-                f.error.message
-            )
-        }
+        None if r.skipped.is_empty() => format!("all {total} steps passed"),
+        None => format!("{} of {total} steps passed", r.passed),
+        Some(f) => format!(
+            "step {} of {total} failed ({} before it passed)\n{}",
+            f.step,
+            r.passed,
+            code(&f.error)
+        ),
     }];
+    if !r.not_executed.is_empty() {
+        let steps: Vec<String> = r.not_executed.iter().map(u32::to_string).collect();
+        out.push(format!("not run: steps {}", steps.join(", ")));
+    }
+    for s in &r.skipped {
+        out.push(format!(
+            "skipped optional step {}: {}",
+            s.step,
+            code(&s.error)
+        ));
+    }
+    for x in &r.extracted {
+        let cut = if x.truncated {
+            " (cut at the workflow's extract limit)"
+        } else {
+            ""
+        };
+        out.push(format!(
+            "extracted by step {}{cut}:\n{}",
+            x.step,
+            x.text.marked()
+        ));
+    }
     out.push(match (&r.url, &r.title) {
         (Some(url), Some(title)) => format!("tab {} at {url}\ntitle: {}", tab.0, title.marked()),
         _ => format!("tab {}: state unavailable", tab.0),
@@ -1707,10 +1733,22 @@ fn step_schema() -> Value {
     let mut shapes = vec![
         ("navigate", json!({ "url": string }), vec!["url"]),
         ("press", json!({ "key": string }), vec!["key"]),
+        ("paste", json!({ "text": string }), vec!["text"]),
+        (
+            "sleep",
+            json!({ "ms": { "type": "integer", "minimum": 0, "maximum": MAX_SLEEP_MS } }),
+            vec!["ms"],
+        ),
     ];
     for (key, kind) in [("ref", &string), ("selector", &string)] {
         shapes.push(("click", json!({ key: kind }), vec![key]));
-        for step in ["type", "fill"] {
+        shapes.push(("extract", json!({ key: kind }), vec![key]));
+        shapes.push((
+            "select_option",
+            json!({ key: kind, "option": string }),
+            vec![key, "option"],
+        ));
+        for step in ["type", "fill", "paste"] {
             shapes.push((
                 step,
                 json!({ key: kind, "text": string }),
@@ -1735,7 +1773,12 @@ fn step_schema() -> Value {
             vec![key, "gesture"],
         ));
     }
-    for (key, kind) in [("text", &string), ("visible", &target)] {
+    for (key, kind) in [
+        ("text", &string),
+        ("visible", &target),
+        ("url", &string),
+        ("gone", &target),
+    ] {
         shapes.push(("wait", json!({ key: kind, "timeout_ms": wait }), vec![key]));
         shapes.push(("assert", json!({ key: kind }), vec![key]));
     }
@@ -1743,6 +1786,7 @@ fn step_schema() -> Value {
         .into_iter()
         .map(|(step, mut props, mut required)| {
             props["step"] = json!({ "const": step });
+            props["optional"] = json!({ "type": "boolean" });
             required.insert(0, "step");
             json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
         })
@@ -1891,7 +1935,7 @@ fn tools() -> Value {
         },
         {
             "name": "workflow",
-            "description": "Run several steps on a tab in one call, in order, stopping at the first that fails. Returns which step failed and why (or that all passed), the tab's final URL and title, and handles to a snapshot and screenshot taken at the end; fetch those with evidence only if you need them. Steps: {\"step\":\"navigate\",\"url\":U}, {\"step\":\"click\",\"ref\":R} or {\"step\":\"click\",\"selector\":CSS}, {\"step\":\"type\",\"ref\" or \"selector\",\"text\":T}, {\"step\":\"fill\",\"ref\" or \"selector\",\"text\":T}, {\"step\":\"press\",\"key\":K} with an optional \"ref\" or \"selector\" to focus first, {\"step\":\"pointer\",\"ref\" or \"selector\",\"gesture\":G} with optional \"origin\" and \"unit\" as the pointer tool takes them (but not its down, move and up gestures, which hold the button across calls), {\"step\":\"wait\",\"text\":T or \"visible\":{\"ref\" or \"selector\"},\"timeout_ms\":N} (default 5000, at most 60000), {\"step\":\"assert\",\"text\":T or \"visible\":{...}}. Text conditions match the tab's snapshot text. A selector names the first matching element when the step runs.",
+            "description": format!("Run several steps on a tab in one call, in order, stopping at the first that fails unless it has \"optional\":true (then it is reported as skipped and the rest run). Returns which step failed and why and which steps did not run (or that all passed), the text extract steps read, the tab's final URL and title, and handles to a snapshot and screenshot taken at the end; fetch those with evidence only if you need them. The whole workflow has {WORKFLOW_DEADLINE_MS} ms. Steps: {{\"step\":\"navigate\",\"url\":U}}, {{\"step\":\"click\",\"ref\":R}} or {{\"step\":\"click\",\"selector\":CSS}}, {{\"step\":\"type\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"fill\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"press\",\"key\":K}} and {{\"step\":\"paste\",\"text\":T}} with an optional \"ref\" or \"selector\" to focus first, {{\"step\":\"select_option\",\"ref\" or \"selector\",\"option\":value or label}}, {{\"step\":\"pointer\",\"ref\" or \"selector\",\"gesture\":G}} with optional \"origin\" and \"unit\" as the pointer tool takes them (but not its down, move and up gestures, which hold the button across calls), {{\"step\":\"sleep\",\"ms\":N}} (at most {MAX_SLEEP_MS}), {{\"step\":\"extract\",\"ref\" or \"selector\"}} (the names and values in the element, as untrusted page text), {{\"step\":\"wait\",\"text\":T or \"visible\":{{\"ref\" or \"selector\"}} or \"gone\":{{...}} or \"url\":part,\"timeout_ms\":N}} (default 5000, at most 60000), {{\"step\":\"assert\",\"text\":T or \"visible\":{{...}} or \"gone\":{{...}} or \"url\":part}}. Text conditions match the tab's snapshot text; url conditions match part of the tab's URL. A selector names the first matching element when the step runs. {UNTRUSTED_NOTE}"),
             "inputSchema": schema(json!({
                 "tab": tab,
                 "steps": { "type": "array", "minItems": 1, "maxItems": 64, "items": step_schema() },

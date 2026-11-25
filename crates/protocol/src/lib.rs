@@ -1043,12 +1043,14 @@ pub enum Op {
     ChromiumRecordStop {
         tab: String,
     },
-    /// Runs `steps` on the tab in order and stops at the first that fails.
-    /// The reply says which step failed, or that all passed, with the tab's
-    /// final state and handles to evidence captured at the end.
+    /// Runs `steps` on the tab in order and stops at the first that fails,
+    /// unless that step is optional. The reply says which step failed and
+    /// which did not run, or that all passed, with the tab's final state,
+    /// the text extract steps read, and handles to evidence captured at the
+    /// end. A workflow has [`WORKFLOW_DEADLINE_MS`] in all.
     Workflow {
         tab: String,
-        steps: Vec<Step>,
+        steps: Vec<WorkflowStep>,
     },
     /// Evidence a [`Op::Workflow`] of this workspace captured: a
     /// [`Reply::Snapshot`] or a [`Reply::Screenshot`]. Handles expire with
@@ -1348,8 +1350,8 @@ pub struct NoteMarkers {
 
 /// One step of a workflow, such as `{"step":"click","selector":"#go"}` or
 /// `{"step":"wait","text":"Saved","timeout_ms":3000}`. Decoding is strict: a
-/// field the step does not take, or both of `ref` and `selector` (`text` and
-/// `visible`), is an error rather than ignored.
+/// field the step does not take, or both of `ref` and `selector` (or two of
+/// `text`, `visible`, `url` and `gone`), is an error rather than ignored.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "step", rename_all = "snake_case", try_from = "RawStep")]
 pub enum Step {
@@ -1391,6 +1393,29 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Unit::is_px")]
         unit: Unit,
     },
+    /// Chooses the option of a `<select>` by value or label, like
+    /// [`Op::SelectOption`].
+    SelectOption {
+        #[serde(flatten)]
+        target: Target,
+        option: String,
+    },
+    /// Pastes the text, after focusing the target when given, like
+    /// [`Op::Paste`].
+    Paste {
+        #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+        target: Option<Target>,
+        text: String,
+    },
+    /// Waits `ms` milliseconds, at most [`MAX_SLEEP_MS`].
+    Sleep { ms: u64 },
+    /// Reads what a person reads in the element and what it contains (its
+    /// names and values, one per line) into the report's `extracted`, as
+    /// untrusted page text.
+    Extract {
+        #[serde(flatten)]
+        target: Target,
+    },
     /// Checks the condition until it holds, failing with
     /// [`ErrorCode::Timeout`] after `timeout_ms` (default 5 s, at most 60 s).
     Wait {
@@ -1425,6 +1450,52 @@ pub enum Condition {
     /// The element exists and is visible: attached, with a size, and not
     /// hidden by CSS.
     Visible(Target),
+    /// The tab's URL contains this text.
+    Url(String),
+    /// The element is not visible: no element matches the selector, the
+    /// one that does is hidden, or the ref's document is gone.
+    Gone(Target),
+}
+
+/// Longest [`Step::Sleep`].
+pub const MAX_SLEEP_MS: u64 = 5_000;
+/// Time a whole [`Op::Workflow`] may take. It is checked before each step,
+/// and waits and sleeps end at it; the step that meets it fails with
+/// [`ErrorCode::Timeout`].
+pub const WORKFLOW_DEADLINE_MS: u64 = 120_000;
+
+/// A [`Step`] of an [`Op::Workflow`], written with the step's own fields:
+/// `{"step":"click","selector":"#banner-close","optional":true}`. An
+/// optional step that fails is reported in `skipped` and the workflow goes
+/// on; any other failure stops it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(try_from = "RawStep")]
+pub struct WorkflowStep {
+    #[serde(flatten)]
+    pub step: Step,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+}
+
+impl From<Step> for WorkflowStep {
+    fn from(step: Step) -> Self {
+        Self {
+            step,
+            optional: false,
+        }
+    }
+}
+
+impl TryFrom<RawStep> for WorkflowStep {
+    type Error = String;
+
+    fn try_from(mut raw: RawStep) -> Result<Self, String> {
+        let optional = raw.optional.take().unwrap_or(false);
+        Ok(Self {
+            step: raw.try_into()?,
+            optional,
+        })
+    }
 }
 
 /// Every field any step takes, for strict decoding into [`Step`].
@@ -1437,11 +1508,16 @@ struct RawStep {
     selector: Option<String>,
     text: Option<String>,
     visible: Option<Target>,
+    gone: Option<Target>,
     key: Option<String>,
     gesture: Option<Gesture>,
     origin: Option<Origin>,
     unit: Option<Unit>,
+    option: Option<String>,
+    ms: Option<u64>,
     timeout_ms: Option<u64>,
+    /// Taken by [`WorkflowStep`]; a bare [`Step`] refuses it.
+    optional: Option<bool>,
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq)]
@@ -1453,6 +1529,10 @@ enum StepKind {
     Press,
     Fill,
     Pointer,
+    SelectOption,
+    Paste,
+    Sleep,
+    Extract,
     Wait,
     Assert,
 }
@@ -1468,11 +1548,15 @@ impl TryFrom<RawStep> for Step {
             selector,
             text,
             visible,
+            gone,
             key,
             gesture,
             origin,
             unit,
+            option,
+            ms,
             timeout_ms,
+            optional,
         } = raw;
         let name = match step {
             StepKind::Navigate => "navigate",
@@ -1481,6 +1565,10 @@ impl TryFrom<RawStep> for Step {
             StepKind::Press => "press",
             StepKind::Fill => "fill",
             StepKind::Pointer => "pointer",
+            StepKind::SelectOption => "select_option",
+            StepKind::Paste => "paste",
+            StepKind::Sleep => "sleep",
+            StepKind::Extract => "extract",
             StepKind::Wait => "wait",
             StepKind::Assert => "assert",
         };
@@ -1491,39 +1579,60 @@ impl TryFrom<RawStep> for Step {
                 "a {name} step takes exactly one of ref and selector"
             )),
         };
-        let condition = |t: Option<String>, v: Option<Target>| match (t, v) {
-            (Some(t), None) => Ok(Condition::Text(t)),
-            (None, Some(v)) => Ok(Condition::Visible(v)),
+        let maybe_target = |r: Option<String>, s: Option<String>| match (r, s) {
+            (None, None) => Ok(None),
+            (r, s) => target(r, s).map(Some),
+        };
+        let checks = matches!(step, StepKind::Wait | StepKind::Assert);
+        let condition = |t: Option<String>,
+                         v: Option<Target>,
+                         u: Option<String>,
+                         g: Option<Target>| match (t, v, u, g) {
+            (Some(t), None, None, None) => Ok(Condition::Text(t)),
+            (None, Some(v), None, None) => Ok(Condition::Visible(v)),
+            (None, None, Some(u), None) => Ok(Condition::Url(u)),
+            (None, None, None, Some(g)) => Ok(Condition::Gone(g)),
             _ => Err(format!(
-                "a {name} step takes exactly one of text and visible"
+                "a {name} step takes exactly one of text, visible, url and gone"
             )),
         };
         let targeted = matches!(
             step,
-            StepKind::Click | StepKind::Type | StepKind::Press | StepKind::Fill | StepKind::Pointer
+            StepKind::Click
+                | StepKind::Type
+                | StepKind::Press
+                | StepKind::Fill
+                | StepKind::Pointer
+                | StepKind::SelectOption
+                | StepKind::Paste
+                | StepKind::Extract
+        );
+        let texts = matches!(
+            step,
+            StepKind::Type | StepKind::Fill | StepKind::Paste | StepKind::Wait | StepKind::Assert
         );
         // Fields this kind of step does not take, by name.
         let extra: Vec<&str> = [
-            ("url", url.is_some() && step != StepKind::Navigate),
+            (
+                "url",
+                url.is_some() && step != StepKind::Navigate && !checks,
+            ),
             ("ref", r#ref.is_some() && !targeted),
             ("selector", selector.is_some() && !targeted),
-            (
-                "text",
-                text.is_some()
-                    && matches!(
-                        step,
-                        StepKind::Navigate | StepKind::Click | StepKind::Press | StepKind::Pointer
-                    ),
-            ),
+            ("text", text.is_some() && !texts),
             ("key", key.is_some() && step != StepKind::Press),
             ("gesture", gesture.is_some() && step != StepKind::Pointer),
             ("origin", origin.is_some() && step != StepKind::Pointer),
             ("unit", unit.is_some() && step != StepKind::Pointer),
-            (
-                "visible",
-                visible.is_some() && !matches!(step, StepKind::Wait | StepKind::Assert),
-            ),
+            ("option", option.is_some() && step != StepKind::SelectOption),
+            ("ms", ms.is_some() && step != StepKind::Sleep),
+            ("visible", visible.is_some() && !checks),
+            ("gone", gone.is_some() && !checks),
             ("timeout_ms", timeout_ms.is_some() && step != StepKind::Wait),
+            (
+                "optional (only a workflow step takes it)",
+                optional.is_some(),
+            ),
         ]
         .into_iter()
         .filter_map(|(field, bad)| bad.then_some(field))
@@ -1543,10 +1652,7 @@ impl TryFrom<RawStep> for Step {
                 text: text.ok_or("a type step needs text")?,
             },
             StepKind::Press => Step::Press {
-                target: match (r#ref, selector) {
-                    (None, None) => None,
-                    (r, s) => Some(target(r, s)?),
-                },
+                target: maybe_target(r#ref, selector)?,
                 key: key.ok_or("a press step needs key")?,
             },
             StepKind::Fill => Step::Fill {
@@ -1559,12 +1665,26 @@ impl TryFrom<RawStep> for Step {
                 origin: origin.unwrap_or_default(),
                 unit: unit.unwrap_or_default(),
             },
+            StepKind::SelectOption => Step::SelectOption {
+                target: target(r#ref, selector)?,
+                option: option.ok_or("a select_option step needs option")?,
+            },
+            StepKind::Paste => Step::Paste {
+                target: maybe_target(r#ref, selector)?,
+                text: text.ok_or("a paste step needs text")?,
+            },
+            StepKind::Sleep => Step::Sleep {
+                ms: ms.ok_or("a sleep step needs ms")?,
+            },
+            StepKind::Extract => Step::Extract {
+                target: target(r#ref, selector)?,
+            },
             StepKind::Wait => Step::Wait {
-                until: condition(text, visible)?,
+                until: condition(text, visible, url, gone)?,
                 timeout_ms,
             },
             StepKind::Assert => Step::Assert {
-                that: condition(text, visible)?,
+                that: condition(text, visible, url, gone)?,
             },
         })
     }
@@ -1881,7 +2001,7 @@ pub enum Reply {
     Trace(TraceSummary),
     Recording(Recording),
     Usage(Usage),
-    Workflow(WorkflowReport),
+    Workflow(Box<WorkflowReport>),
     Note(Box<Note>),
     Notes {
         notes: Vec<Note>,
@@ -1893,10 +2013,19 @@ pub enum Reply {
 /// client fetches it ([`Op::Evidence`]) only when it wants it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkflowReport {
-    /// How many steps passed, from the first; all of them unless `failed`.
+    /// How many steps passed: all of them unless one failed or was skipped.
     pub passed: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<FailedStep>,
+    /// Optional steps that failed, in order; the workflow went on after each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<FailedStep>,
+    /// Positions of the steps after `failed`, which never ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_executed: Vec<u32>,
+    /// What each extract step that passed read, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extracted: Vec<Extracted>,
     /// The tab's URL and title after the last step that ran; absent when
     /// they could not be read (the tab closed, the browser crashed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1913,6 +2042,22 @@ pub struct FailedStep {
     pub step: u32,
     pub error: ErrorBody,
 }
+
+/// The text a [`Step::Extract`] read.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Extracted {
+    /// Position of the extract step, counted from 1.
+    pub step: u32,
+    pub text: Untrusted,
+    /// The text was cut where the workflow's extracts reached
+    /// [`MAX_EXTRACT_BYTES`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// Most bytes of text the extract steps of one workflow return together,
+/// so the report fits in one message.
+pub const MAX_EXTRACT_BYTES: usize = 256 << 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EvidenceHandle {
@@ -2810,6 +2955,76 @@ mod tests {
             let err = serde_json::from_str::<Step>(bad).unwrap_err();
             assert!(!err.to_string().is_empty(), "{bad}");
         }
+    }
+
+    /// #819: the newer steps and conditions, and `optional`, which only a
+    /// workflow step takes.
+    #[test]
+    fn newer_workflow_steps_decode_strictly() {
+        let steps: Vec<WorkflowStep> = serde_json::from_str(concat!(
+            r##"[{"step":"select_option","selector":"#size","option":"L"},"##,
+            r#"{"step":"paste","text":"hi"},"#,
+            r#"{"step":"sleep","ms":200},"#,
+            r#"{"step":"extract","ref":"e4","optional":true},"#,
+            r#"{"step":"wait","url":"/done","timeout_ms":3000},"#,
+            r#"{"step":"assert","gone":{"ref":"e2"}}]"#
+        ))
+        .unwrap();
+        assert_eq!(
+            steps,
+            [
+                Step::SelectOption {
+                    target: Target::Selector("#size".into()),
+                    option: "L".into(),
+                }
+                .into(),
+                Step::Paste {
+                    target: None,
+                    text: "hi".into(),
+                }
+                .into(),
+                Step::Sleep { ms: 200 }.into(),
+                WorkflowStep {
+                    step: Step::Extract {
+                        target: Target::Ref("e4".into()),
+                    },
+                    optional: true,
+                },
+                Step::Wait {
+                    until: Condition::Url("/done".into()),
+                    timeout_ms: Some(3000),
+                }
+                .into(),
+                Step::Assert {
+                    that: Condition::Gone(Target::Ref("e2".into())),
+                }
+                .into(),
+            ]
+        );
+        let line = serde_json::to_string(&steps).unwrap();
+        assert!(
+            line.contains(r#"{"step":"extract","ref":"e4","optional":true}"#),
+            "{line}"
+        );
+        assert!(!line.contains(r#""optional":false"#), "{line}");
+        assert_eq!(
+            serde_json::from_str::<Vec<WorkflowStep>>(&line).unwrap(),
+            steps
+        );
+        for bad in [
+            r#"{"step":"sleep"}"#,
+            r#"{"step":"sleep","ms":5,"text":"x"}"#,
+            r#"{"step":"select_option","ref":"e1"}"#,
+            r#"{"step":"extract"}"#,
+            r#"{"step":"wait","url":"/a","text":"b"}"#,
+            r#"{"step":"click","ref":"e1","url":"/a"}"#,
+            r#"{"step":"click","ref":"e1","option":"L"}"#,
+            r#"{"step":"assert","gone":{"ref":"e1"},"visible":{"ref":"e1"}}"#,
+        ] {
+            assert!(serde_json::from_str::<WorkflowStep>(bad).is_err(), "{bad}");
+        }
+        let bare = serde_json::from_str::<Step>(r#"{"step":"paste","text":"x","optional":true}"#);
+        assert!(bare.unwrap_err().to_string().contains("optional"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::fake::{KeyLog, LoggingEngine};
 use clast_browser_sdk::{
-    Client, DialogKind, Error, ErrorCode, Event, Step, Subscription, Tab, UploadSource,
+    Client, DialogKind, Error, ErrorCode, Event, Subscription, Tab, UploadSource, WorkflowStep,
     WorkspaceGrant,
 };
 use clast_browser_service::Service;
@@ -93,7 +93,7 @@ fn code<T: std::fmt::Debug>(result: clast_browser_sdk::Result<T>) -> Option<Erro
     result.expect_err("the call ran").code()
 }
 
-fn steps(json: serde_json::Value) -> Vec<Step> {
+fn steps(json: serde_json::Value) -> Vec<WorkflowStep> {
     serde_json::from_value(json).unwrap()
 }
 
@@ -349,6 +349,70 @@ async fn a_hold_refuses_another_connections_answer_to_a_dialog() {
         "{:?}",
         env.log()
     );
+}
+
+/// #819: the newer input steps, waits and reads in one workflow; an
+/// optional step that fails is skipped, and the steps after a failure are
+/// listed as not run.
+#[tokio::test]
+async fn a_workflow_skips_optional_steps_and_names_the_ones_it_never_ran() {
+    let env = start().await;
+    let mut ws = env.client().await;
+    let tab = &env.tab;
+    let report = ws
+        .workflow(
+            tab,
+            steps(json!([
+                { "step": "select_option", "selector": "button", "option": "red" },
+                { "step": "paste", "text": "hi" },
+                { "step": "press", "selector": "#banner-close", "key": "Enter", "optional": true },
+                { "step": "extract", "selector": "button" },
+                { "step": "wait", "url": "fixture.test/a", "timeout_ms": 1000 },
+                { "step": "assert", "gone": { "selector": "#banner-close" } },
+                { "step": "sleep", "ms": 10 },
+                { "step": "assert", "url": "elsewhere" },
+                { "step": "paste", "text": "never" },
+            ])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.passed, 6, "{report:?}");
+    let [skipped] = &report.skipped[..] else {
+        panic!("{report:?}")
+    };
+    assert_eq!((skipped.step, skipped.error.code), (3, ErrorCode::NoMatch));
+    let failed = report.failed.clone().expect("the url assertion fails");
+    assert_eq!(
+        (failed.step, failed.error.code),
+        (8, ErrorCode::AssertionFailed)
+    );
+    assert_eq!(report.not_executed, [9]);
+    let [read] = &report.extracted[..] else {
+        panic!("{report:?}")
+    };
+    assert_eq!((read.step, read.text.text.as_str()), (4, "Fake button"));
+    assert_eq!(read.text.origin, "http://fixture.test");
+    let engine: Vec<_> = env
+        .log()
+        .into_iter()
+        .filter(|l| l.contains(&format!(" {} ", tab.0)))
+        .collect();
+    assert_eq!(
+        engine.len(),
+        2,
+        "select and paste ran, the last paste did not: {engine:?}"
+    );
+    assert!(engine[0].starts_with("select_option ") && engine[0].ends_with(" red"));
+    assert_eq!(engine[1], format!("paste {} hi", tab.0));
+
+    // A sleep over the cap makes the whole workflow a bad request.
+    let long = steps(json!([
+        { "step": "paste", "text": "x" },
+        { "step": "sleep", "ms": 5001 },
+    ]));
+    let err = ws.workflow(tab, long).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
+    assert!(!env.log().iter().any(|l| l.ends_with(" x")));
 }
 
 /// #820: a workflow stops at the step that opens a dialog and reports it.

@@ -10,7 +10,7 @@ use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, F
 use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{
     Bounds, BrowserMode, Client, CloseReason, ErrorCode, Event, Evidence, EvidenceKind, LoadState,
-    NoteStatus, Notice, Role, Step, Subscription, Tab, Untrusted,
+    NoteStatus, Notice, Role, Subscription, Tab, Untrusted, WorkflowStep,
 };
 use clast_browser_service::Service;
 use serde_json::json;
@@ -593,7 +593,7 @@ async fn after_an_idle_exit_old_tab_ids_stay_retired() {
     assert_eq!(ws.take_notice(), Some(clast_browser_sdk::Notice::Restarted));
 }
 
-fn steps(json: serde_json::Value) -> Vec<Step> {
+fn steps(json: serde_json::Value) -> Vec<WorkflowStep> {
     serde_json::from_value(json).unwrap()
 }
 
@@ -694,7 +694,7 @@ async fn a_malformed_workflow_runs_no_step() {
     let mut ws = service.workspace().await;
     let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
 
-    let err = ws.workflow(&tab, Vec::new()).await.unwrap_err();
+    let err = ws.workflow(&tab, steps(json!([]))).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
     let long = steps(json!([
         { "step": "navigate", "url": FAKE_BLOCKING_URL },

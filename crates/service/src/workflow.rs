@@ -6,7 +6,11 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use clast_browser_engine::{Capability, Chord, Context, EngineError, TabId};
-use clast_browser_protocol::{Condition, ErrorBody, ErrorCode, Gesture, Reply, Step, Target};
+use clast_browser_protocol::{
+    Condition, ErrorBody, ErrorCode, Gesture, MAX_EXTRACT_BYTES, MAX_SLEEP_MS, Reply, Step, Target,
+    WORKFLOW_DEADLINE_MS, WorkflowStep,
+};
+use tokio::time::Instant;
 
 use crate::Failure;
 
@@ -24,7 +28,7 @@ const KEPT_EVIDENCE: usize = 16;
 const KEPT_EVIDENCE_BYTES: usize = 32 << 20;
 
 /// The workflow is malformed: no step runs.
-pub(crate) fn check(steps: &[Step]) -> Result<(), ErrorBody> {
+pub(crate) fn check(steps: &[WorkflowStep]) -> Result<(), ErrorBody> {
     let bad = |message: String| ErrorBody {
         code: ErrorCode::BadRequest,
         message,
@@ -35,7 +39,12 @@ pub(crate) fn check(steps: &[Step]) -> Result<(), ErrorBody> {
     if steps.len() > MAX_STEPS {
         return Err(bad(format!("a workflow has at most {MAX_STEPS} steps")));
     }
-    for (i, step) in steps.iter().enumerate() {
+    for (i, WorkflowStep { step, .. }) in steps.iter().enumerate() {
+        if let Step::Sleep { ms } = step
+            && *ms > MAX_SLEEP_MS
+        {
+            return Err(bad(format!("step {}: ms is at most {MAX_SLEEP_MS}", i + 1)));
+        }
         // A button left down would outlive the workflow with no hold to
         // own it or end it, so workflows leave held gestures to direct calls.
         if let Step::Pointer {
@@ -71,10 +80,30 @@ pub(crate) fn check(steps: &[Step]) -> Result<(), ErrorBody> {
 /// keys this connection holds.
 pub(crate) type Held<'a> = dyn Fn(bool, Option<&Chord>) -> Result<(), ErrorBody> + Sync + 'a;
 
-/// Runs `steps` in order on `tab`: how many passed, and the first failure.
-/// `holds` keeps `client`, the tab's id for clients: its gate, and its drags
-/// for a takeover to stop. `held` is checked before each step and while a
-/// step waits, so a takeover stops the workflow there.
+/// What a workflow did, by step position (from 1).
+#[derive(Default)]
+pub(crate) struct Ran {
+    pub(crate) passed: u32,
+    pub(crate) failed: Option<(u32, Failure)>,
+    /// Optional steps that failed.
+    pub(crate) skipped: Vec<(u32, ErrorBody)>,
+    pub(crate) not_executed: Vec<u32>,
+    pub(crate) extracted: Vec<Read>,
+}
+
+/// What an extract step read, and the URL it read it at.
+pub(crate) struct Read {
+    pub(crate) step: u32,
+    pub(crate) url: String,
+    pub(crate) text: String,
+    pub(crate) truncated: bool,
+}
+
+/// Runs `steps` in order on `tab` within [`WORKFLOW_DEADLINE_MS`], until
+/// the first failure of a step that is not optional. `holds` keeps
+/// `client`, the tab's id for clients: its gate, and its drags for a
+/// takeover to stop. `held` is checked before each step and while a step
+/// waits, so a takeover stops the workflow there.
 pub(crate) async fn run<C: Context>(
     ctx: &C,
     capabilities: &[Capability],
@@ -82,8 +111,8 @@ pub(crate) async fn run<C: Context>(
     held: &Held<'_>,
     holds: &crate::holds::Holds,
     client: &str,
-    steps: Vec<Step>,
-) -> (u32, Option<(u32, Failure)>) {
+    steps: Vec<WorkflowStep>,
+) -> Ran {
     let gate = holds.gate(client);
     let runner = Runner {
         ctx,
@@ -92,10 +121,13 @@ pub(crate) async fn run<C: Context>(
         held,
         gestures: &holds.gestures,
         client,
+        deadline: Instant::now() + Duration::from_millis(WORKFLOW_DEADLINE_MS),
     };
     let total = steps.len() as u32;
-    for (i, step) in (1..).zip(steps) {
-        if let Err(failure) = async {
+    let mut ran = Ran::default();
+    let mut extract_budget = MAX_EXTRACT_BYTES;
+    for (i, WorkflowStep { step, optional }) in (1..).zip(steps) {
+        let done = async {
             // A key that does not parse fails in its step, as it always did.
             let chord = match &step {
                 Step::Press { key, .. } => crate::chord(key).ok(),
@@ -108,7 +140,12 @@ pub(crate) async fn run<C: Context>(
                     | Step::Press { .. }
                     | Step::Fill { .. }
                     | Step::Pointer { .. }
+                    | Step::SelectOption { .. }
+                    | Step::Paste { .. }
             );
+            if Instant::now() >= runner.deadline {
+                return Err(deadline_passed().into());
+            }
             // An input step checks and dispatches, its target's resolution
             // included, under the tab's gate: no hold is claimed between.
             let _gate = if input { Some(gate.lock().await) } else { None };
@@ -129,12 +166,58 @@ pub(crate) async fn run<C: Context>(
             }
             runner.step(step).await
         }
-        .await
-        {
-            return (i - 1, Some((i, failure)));
+        .await;
+        match done {
+            Ok(read) => {
+                ran.passed += 1;
+                if let Some((url, mut text)) = read {
+                    let truncated = text.len() > extract_budget;
+                    if truncated {
+                        let end = (0..=extract_budget)
+                            .rev()
+                            .find(|&i| text.is_char_boundary(i))
+                            .unwrap_or(0);
+                        text.truncate(end);
+                    }
+                    extract_budget -= text.len();
+                    ran.extracted.push(Read {
+                        step: i,
+                        url,
+                        text,
+                        truncated,
+                    });
+                }
+            }
+            Err(Failure::Error(e)) if optional && skippable(&e, runner.deadline) => {
+                ran.skipped.push((i, e));
+            }
+            Err(failure) => {
+                ran.failed = Some((i, failure));
+                ran.not_executed = (i + 1..=total).collect();
+                break;
+            }
         }
     }
-    (total, None)
+    ran
+}
+
+/// Whether an optional step's failure lets the workflow go on: not when the
+/// tab is gone, a person took it, or the deadline passed.
+fn skippable(e: &ErrorBody, deadline: Instant) -> bool {
+    !matches!(
+        e.code,
+        ErrorCode::UnderHumanControl
+            | ErrorCode::TabClosed
+            | ErrorCode::UnknownTab
+            | ErrorCode::BrowserCrashed
+    ) && Instant::now() < deadline
+}
+
+fn deadline_passed() -> ErrorBody {
+    ErrorBody {
+        code: ErrorCode::Timeout,
+        message: format!("the workflow ran out of its {WORKFLOW_DEADLINE_MS} ms"),
+    }
 }
 
 struct Runner<'a, C> {
@@ -144,6 +227,7 @@ struct Runner<'a, C> {
     held: &'a Held<'a>,
     gestures: &'a crate::holds::Gestures,
     client: &'a str,
+    deadline: Instant,
 }
 
 impl<C: Context> Runner<'_, C> {
@@ -165,7 +249,25 @@ impl<C: Context> Runner<'_, C> {
         }
     }
 
-    async fn step(&self, step: Step) -> Result<(), Failure> {
+    /// Runs one step: for an extract step, the URL and text it read.
+    async fn step(&self, step: Step) -> Result<Option<(String, String)>, Failure> {
+        match step {
+            Step::Extract { target } => {
+                self.needs(Capability::SnapshotRoot)?;
+                let r = self.element(&target).await?;
+                let snap = self
+                    .ctx
+                    .snapshot_root(self.tab, &r)
+                    .await
+                    .map_err(crate::fail)?;
+                let text: Vec<String> = quoted(&snap.text).collect();
+                Ok(Some((snap.url, text.join("\n"))))
+            }
+            step => self.act(step).await.map(|()| None),
+        }
+    }
+
+    async fn act(&self, step: Step) -> Result<(), Failure> {
         match step {
             Step::Navigate { url } => {
                 self.needs(Capability::Navigate)?;
@@ -226,9 +328,47 @@ impl<C: Context> Runner<'_, C> {
                 )
                 .await
             }
+            Step::SelectOption { target, option } => {
+                self.needs(Capability::SelectOption)?;
+                let r = self.element(&target).await?;
+                self.ctx
+                    .select_option(self.tab, &r, &option)
+                    .await
+                    .map(drop)
+                    .map_err(crate::fail)
+            }
+            Step::Paste { target, text } => {
+                self.needs(Capability::Paste)?;
+                let r = match &target {
+                    Some(target) => Some(self.element(target).await?),
+                    None => None,
+                };
+                self.ctx
+                    .paste(self.tab, r.as_deref(), &text)
+                    .await
+                    .map_err(crate::fail)
+            }
+            Step::Sleep { ms } => {
+                let until = Instant::now() + Duration::from_millis(ms);
+                tokio::select! {
+                    () = tokio::time::sleep_until(until.min(self.deadline)) => {}
+                    taken = self.taken() => return Err(taken.into()),
+                }
+                if until > self.deadline {
+                    return Err(deadline_passed().into());
+                }
+                // Nothing above notices the tab closing meanwhile.
+                self.ctx
+                    .tab_info(self.tab)
+                    .await
+                    .map(drop)
+                    .map_err(crate::fail)
+            }
+            Step::Extract { .. } => unreachable!("run by step"),
             Step::Wait { until, timeout_ms } => {
                 let limit = timeout_ms.map_or(DEFAULT_WAIT, Duration::from_millis);
-                let deadline = tokio::time::Instant::now() + limit;
+                let asked = Instant::now() + limit;
+                let deadline = asked.min(self.deadline);
                 // The last check that failed only because the page was
                 // navigating, reported if the wait runs out.
                 let mut last = None;
@@ -249,6 +389,9 @@ impl<C: Context> Runner<'_, C> {
                     }
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if left.is_zero() {
+                        if asked > self.deadline {
+                            return Err(deadline_passed().into());
+                        }
                         let during = last
                             .map(|e| format!(" (last check: {})", e.message))
                             .unwrap_or_default();
@@ -322,6 +465,28 @@ impl<C: Context> Runner<'_, C> {
                 };
                 self.ctx.is_visible(self.tab, &r).await.map_err(crate::fail)
             }
+            Condition::Url(part) => {
+                let info = self.ctx.tab_info(self.tab).await.map_err(crate::fail)?;
+                Ok(info.url.contains(part.as_str()))
+            }
+            Condition::Gone(target) => {
+                self.needs(Capability::Locate)?;
+                let (r, given) = match target {
+                    Target::Ref(r) => (r.clone(), true),
+                    Target::Selector(s) => match self.locate(s).await? {
+                        Some(r) => (r, false),
+                        None => return Ok(true),
+                    },
+                };
+                // A given ref of an older document names nothing on this
+                // one. A selector's fresh ref going stale means the page
+                // navigated mid-check: the selector must be resolved again.
+                match self.ctx.is_visible(self.tab, &r).await {
+                    Ok(visible) => Ok(!visible),
+                    Err(EngineError::StaleRef(_)) if given => Ok(true),
+                    Err(e) => Err(crate::fail(e)),
+                }
+            }
         }
     }
 }
@@ -333,7 +498,10 @@ impl<C: Context> Runner<'_, C> {
 fn navigating(e: &ErrorBody, condition: &Condition) -> bool {
     match (e.code, condition) {
         (ErrorCode::Engine, _) => e.message.contains("navigated"),
-        (ErrorCode::StaleRef, Condition::Visible(Target::Selector(_))) => true,
+        (
+            ErrorCode::StaleRef,
+            Condition::Visible(Target::Selector(_)) | Condition::Gone(Target::Selector(_)),
+        ) => true,
         _ => false,
     }
 }
@@ -362,6 +530,11 @@ fn describe(condition: &Condition) -> String {
         Condition::Text(t) => format!("text {t:?} in the snapshot"),
         Condition::Visible(Target::Ref(r)) => format!("element {r} to be visible"),
         Condition::Visible(Target::Selector(s)) => format!("an element matching {s} to be visible"),
+        Condition::Url(u) => format!("the URL to contain {u:?}"),
+        Condition::Gone(Target::Ref(r)) => format!("element {r} to be gone"),
+        Condition::Gone(Target::Selector(s)) => {
+            format!("no visible element to match {s}")
+        }
     }
 }
 
@@ -438,6 +611,90 @@ mod tests {
             revision: 1,
             element: None,
         }
+    }
+
+    fn wait(ms: u64) -> WorkflowStep {
+        WorkflowStep {
+            step: Step::Wait {
+                until: Condition::Text("never".into()),
+                timeout_ms: Some(ms),
+            },
+            optional: true,
+        }
+    }
+
+    /// #819: optional waits that time out are skipped, until the one the
+    /// 120 s deadline cuts short, which ends the workflow.
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_ends_a_workflow_even_at_an_optional_step() {
+        use clast_browser_engine::Engine as _;
+        use clast_browser_engine::fake::FakeEngine;
+        let engine = FakeEngine;
+        let ctx = engine.create_context().await.unwrap();
+        let tab = ctx.open_tab(Some("http://fixture.test/a")).await.unwrap();
+        let holds = crate::holds::Holds::default();
+        let start = Instant::now();
+        let steps = vec![
+            wait(60_000),
+            wait(50_000),
+            wait(60_000),
+            Step::Sleep { ms: 1 }.into(),
+        ];
+        let ran = run(
+            &ctx,
+            engine.capabilities(),
+            &tab,
+            &|_, _| Ok(()),
+            &holds,
+            "t1",
+            steps,
+        )
+        .await;
+        let skipped: Vec<u32> = ran.skipped.iter().map(|(i, _)| *i).collect();
+        assert_eq!(skipped, [1, 2]);
+        let Some((3, Failure::Error(e))) = &ran.failed else {
+            panic!("step 3 should fail")
+        };
+        assert_eq!(e.code, ErrorCode::Timeout);
+        assert!(e.message.contains("120000 ms"), "{}", e.message);
+        assert_eq!(ran.not_executed, [4]);
+        assert_eq!(ran.passed, 0);
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_secs(120) && took < Duration::from_secs(121),
+            "{took:?}"
+        );
+    }
+
+    /// A tab closed by another connection during a sleep fails that step.
+    #[tokio::test(start_paused = true)]
+    async fn a_sleep_notices_its_tab_closing() {
+        use clast_browser_engine::Engine as _;
+        use clast_browser_engine::fake::FakeEngine;
+        let engine = FakeEngine;
+        let ctx = engine.create_context().await.unwrap();
+        let tab = ctx.open_tab(Some("http://fixture.test/a")).await.unwrap();
+        let holds = crate::holds::Holds::default();
+        let steps = vec![
+            Step::Sleep { ms: 1000 }.into(),
+            Step::Sleep { ms: 1 }.into(),
+        ];
+        let close = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ctx.close_tab(&tab).await.unwrap();
+        };
+        let held = |_: bool, _: Option<&Chord>| Ok(());
+        let caps = engine.capabilities();
+        let run = run(&ctx, caps, &tab, &held, &holds, "t1", steps);
+        let (ran, ()) = tokio::join!(run, close);
+        let Some((1, Failure::Error(e))) = &ran.failed else {
+            panic!("the first sleep should fail")
+        };
+        assert!(
+            matches!(e.code, ErrorCode::TabClosed | ErrorCode::UnknownTab),
+            "{e:?}"
+        );
+        assert_eq!(ran.not_executed, [2]);
     }
 
     #[test]

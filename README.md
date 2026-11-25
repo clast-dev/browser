@@ -499,7 +499,8 @@ content.y) / scale)` with `origin: content`. Pass the id as `pointer`'s
 ## Workflows
 
 A workflow (SDK: `Client::workflow`) runs ordered steps on one tab in one
-request and stops at the first that fails:
+request and stops at the first that fails, unless that step has
+`"optional": true`:
 
 ```json
 [
@@ -511,12 +512,17 @@ request and stops at the first that fails:
 ]
 ```
 
-- `click`, `type`, `fill`, `press` and `pointer` take a `ref` from the tab's latest
+- `click`, `type`, `fill`, `press`, `paste`, `select_option` (with `option`,
+  a value or label), `pointer` and `extract` take a `ref` from the tab's latest
   snapshot or a CSS `selector`, which names the first matching element when
   the step runs (and gets a ref in the same series as snapshot refs). No
   match fails the step with `no_match`; a selector that does not parse fails
-  it with `bad_request`. `press` may omit both to press in the focused
-  element.
+  it with `bad_request`. `press` and `paste` may omit both to act in the
+  focused element.
+- `sleep` waits `ms` (at most 5000). `extract` reads the names and values in
+  the element and what it contains, one per line, into the reply's
+  `extracted` as untrusted page text; one workflow's extracts return at most
+  256 KiB together, and the one that reaches that is marked `truncated`.
 - `wait` checks its condition every 100 ms until it holds, for `timeout_ms`
   (default 5 s, at most 60 s), then fails with `timeout`. The deadline also
   bounds each check. A check that fails because the page is navigating (a
@@ -525,17 +531,26 @@ request and stops at the first that fails:
   `assertion_failed`.
 - Conditions: `text` is part of a name or value in the tab's snapshot (what a
   person reads, not the roles and attributes around it), or the element named
-  by `visible` is attached, has a size and is not hidden by CSS. A missing
-  element is not visible.
+  by `visible` is attached, has a size and is not hidden by CSS, or `url` is
+  part of the tab's URL, or the element named by `gone` is not visible (no
+  match, hidden, or its ref's document is gone). A missing element is not
+  visible.
+- An optional step that fails is listed in the reply's `skipped` with its
+  error, and the workflow goes on. It still stops when a person takes the
+  tab, the tab closes, a dialog opens, or the deadline passes.
+- A whole workflow has 120 s. The deadline is checked before each step and
+  ends waits and sleeps; the step that meets it fails with `timeout`.
 - Steps decode strictly: a field the step does not take, or both `ref` and
-  `selector` (`text` and `visible`), is a `bad_request`. So is an empty
-  workflow, one over 64 steps, or a longer wait; then no step runs.
+  `selector` (or two conditions), is a `bad_request`. So is an empty
+  workflow, one over 64 steps, or a longer wait or sleep; then no step runs.
 - Each step takes the tab only while it runs. Under `--max-loaded-tabs`,
   another call of the same workspace can unload it between steps; the next
   step loads it again and the reply carries the `reloaded` notice.
 
 The reply is compact: how many steps passed, the failed step's position
-(from 1) with its error code, the tab's final URL and title, and handles to
+(from 1) with its error code, the positions of the steps after it that never
+ran (`not_executed`), skipped optional steps, extracted text, the tab's final
+URL and title, and handles to
 a snapshot and a viewport screenshot taken after the last step that ran
 (within 10 s, so a hung page does not hold the reply). The client fetches
 them (`Client::evidence`, MCP `evidence`) only if it wants them. Handles

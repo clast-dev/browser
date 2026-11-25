@@ -26,10 +26,11 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub use clast_browser_protocol::{
     Area, Bounds, Condition, ConsoleLog, ConsoleMessage, Contributor, Dialog, DialogKind,
-    ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, FailedStep, GrantEntry, JoinEnd,
-    Joinable, Level, LoadState, LoadTimings, LongTask, MarkerOutline, NetworkLog, NetworkRequest,
-    Note, NoteAnswer, NoteImage, NoteMarkers, NoteStatus, Notice, Recording, ResponseBody, Role,
-    Snapshot, SnapshotScope, Step, Target, TraceSummary, Untrusted, Usage, WorkflowReport,
+    ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep, GrantEntry,
+    JoinEnd, Joinable, Level, LoadState, LoadTimings, LongTask, MAX_EXTRACT_BYTES, MAX_SLEEP_MS,
+    MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer, NoteImage, NoteMarkers,
+    NoteStatus, Notice, Recording, ResponseBody, Role, Snapshot, SnapshotScope, Step, Target,
+    TraceSummary, Untrusted, Usage, WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep,
     WorkspaceEngine,
 };
 pub use clast_browser_protocol::{BrowserMode, CloseReason, ReplyIdentity};
@@ -968,18 +969,22 @@ impl Client {
     }
 
     /// Runs `steps` on the tab in one request, stopping at the first that
-    /// fails. A failed step, also one naming an unknown tab, is part of the
-    /// report; an error means no step ran (malformed steps, a tab from an
-    /// earlier browser) or the connection failed.
-    pub async fn workflow(&mut self, tab: &Tab, steps: Vec<Step>) -> Result<WorkflowReport> {
+    /// fails and is not optional. A failed step, also one naming an unknown
+    /// tab, is part of the report; an error means no step ran (malformed
+    /// steps, a tab from an earlier browser) or the connection failed.
+    pub async fn workflow(
+        &mut self,
+        tab: &Tab,
+        steps: impl IntoIterator<Item = impl Into<WorkflowStep>>,
+    ) -> Result<WorkflowReport> {
         match self
             .request(Op::Workflow {
                 tab: tab.0.clone(),
-                steps,
+                steps: steps.into_iter().map(Into::into).collect(),
             })
             .await?
         {
-            Reply::Workflow(report) => Ok(report),
+            Reply::Workflow(report) => Ok(*report),
             other => Err(unexpected(other)),
         }
     }
