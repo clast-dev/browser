@@ -17,7 +17,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use clast_browser_engine::{BodyContent, Capability, Chord, Context, Engine, EngineError, TabId};
+use clast_browser_engine::{
+    BodyContent, Capability, Chord, Context, Engine, EngineError, PointFrame, Pointer, Refusal,
+    TabId,
+};
 use clast_browser_protocol::{
     Area, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, ErrorBody, ErrorCode,
     Joinable, Level, NetworkLog, NetworkRequest, Notice, Op, Outcome, PROTOCOL_VERSION, Reply,
@@ -26,6 +29,7 @@ use clast_browser_protocol::{
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
 use clast_browser_protocol::{Event, EvidenceHandle, EvidenceKind, Target, WorkflowReport};
+use clast_browser_protocol::{Gesture, InputPath, Origin, Unit};
 use clast_browser_protocol::{
     MarkerOutline, Note, NoteAnswer, NoteMarkers, NoteStatus, NoteStatus as S,
 };
@@ -1699,6 +1703,24 @@ impl<E: Engine> Service<E> {
                     .map_err(error)?;
                 Ok(Reply::Done)
             }
+            Op::Pointer {
+                tab,
+                r#ref,
+                gesture,
+                origin,
+                unit,
+            } => {
+                let pointer = pointer(&gesture)?;
+                let _gate = entry
+                    .input_gate(conn, &client_tab(tab.clone(), epoch))
+                    .await?;
+                ws.pointer(&TabId(tab), &r#ref, &pointer, point_frame(origin, unit))
+                    .await
+                    .map_err(error)?;
+                Ok(Reply::Pointed {
+                    input: InputPath::Cdp,
+                })
+            }
             Op::KeyDown { tab, key } => {
                 let client = client_tab(tab.clone(), epoch);
                 let gate = entry.holds.gate(&client);
@@ -2828,6 +2850,33 @@ fn err(code: ErrorCode, message: &str) -> ErrorBody {
     }
 }
 
+/// A client's gesture for the engine, or why it is malformed.
+pub(crate) fn pointer(gesture: &Gesture) -> Result<Pointer, ErrorBody> {
+    gesture.check().map_err(|message| ErrorBody {
+        code: ErrorCode::BadRequest,
+        message,
+    })?;
+    Ok(match gesture {
+        Gesture::Click { x, y } => Pointer::Click([*x, *y]),
+        Gesture::Hover { x, y } => Pointer::Hover([*x, *y]),
+        Gesture::Drag { path } => Pointer::Drag(path.clone()),
+        Gesture::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => Pointer::Wheel([*x, *y], [*delta_x, *delta_y]),
+        Gesture::ScrollIntoView {} => Pointer::ScrollIntoView,
+    })
+}
+
+pub(crate) fn point_frame(origin: Origin, unit: Unit) -> PointFrame {
+    PointFrame {
+        border: origin == Origin::Border,
+        frac: unit == Unit::Frac,
+    }
+}
+
 /// A client's key or chord, or why it names none.
 pub(crate) fn chord(key: &str) -> Result<Chord, ErrorBody> {
     key.parse().map_err(|message| ErrorBody {
@@ -2854,6 +2903,13 @@ fn error(e: EngineError) -> ErrorBody {
         EngineError::OutcomeUnknown(_) => ErrorCode::OutcomeUnknown,
         EngineError::StaleRevision(_) => ErrorCode::StaleRevision,
         EngineError::ViewNotMounted(_) => ErrorCode::ViewNotMounted,
+        EngineError::PointRefused(_, refusal, _) => match refusal {
+            Refusal::OutsideBox => ErrorCode::OutsideBox,
+            Refusal::Covered => ErrorCode::Covered,
+            Refusal::Transformed => ErrorCode::Transformed,
+            Refusal::InFrame => ErrorCode::InFrame,
+            Refusal::GeometryChanged => ErrorCode::GeometryChanged,
+        },
         EngineError::Engine(_) => ErrorCode::Engine,
     };
     ErrorBody {
@@ -3232,6 +3288,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Fill { tab, .. }
         | Op::SelectOption { tab, .. }
         | Op::Paste { tab, .. }
+        | Op::Pointer { tab, .. }
         | Op::KeyDown { tab, .. }
         | Op::KeyUp { tab, .. }
         | Op::Screenshot { tab, .. }
@@ -3289,6 +3346,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Fill { tab, .. }
         | Op::SelectOption { tab, .. }
         | Op::Paste { tab, .. }
+        | Op::Pointer { tab, .. }
         | Op::KeyDown { tab, .. }
         | Op::KeyUp { tab, .. }
         | Op::Screenshot { tab, .. }
@@ -3383,6 +3441,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Fill { .. } => Capability::Fill,
         Op::SelectOption { .. } => Capability::SelectOption,
         Op::Paste { .. } => Capability::Paste,
+        Op::Pointer { .. } => Capability::Pointer,
         Op::KeyDown { .. } | Op::KeyUp { .. } => Capability::KeyHold,
         Op::SelectTab { .. } => Capability::SelectTab,
         Op::Screenshot { .. } => Capability::Screenshot,

@@ -342,6 +342,7 @@ pub(crate) fn is_input(op: &Op) -> bool {
             | Op::Fill { .. }
             | Op::SelectOption { .. }
             | Op::Paste { .. }
+            | Op::Pointer { .. }
             | Op::KeyDown { .. }
             | Op::KeyUp { .. }
     )
@@ -445,6 +446,13 @@ mod tests {
                 tab: tab(),
                 r#ref: "e1".into(),
                 text: String::new(),
+            },
+            Op::Pointer {
+                tab: tab(),
+                r#ref: "e1".into(),
+                gesture: clast_browser_protocol::Gesture::Hover { x: 0.0, y: 0.0 },
+                origin: Default::default(),
+                unit: Default::default(),
             },
             Op::KeyDown {
                 tab: tab(),

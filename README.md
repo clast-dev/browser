@@ -119,7 +119,7 @@ Each MCP server process uses one workspace. Without a configured token, it
 asks to join the visible shell on its first browser tool call. If no shell
 is connected or the person denies the request, MCP creates its own headless
 workspace with `<state dir>/owner-token`. Its tools are `open`, `navigate`,
-`snapshot`, `click`, `type`, `press`, `key_down`, `key_up`, `select_tab`, `fill`, `select_option`, `paste`, `screenshot` (viewport, full page
+`snapshot`, `click`, `type`, `press`, `key_down`, `key_up`, `select_tab`, `pointer`, `fill`, `select_option`, `paste`, `screenshot` (viewport, full page
 or one element), `tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
 ref. `workflow` runs several steps in one call and `evidence` fetches what it
 captured (see [Workflows](#workflows)). `notes`, `note_ack`, `note_answer`
@@ -290,6 +290,63 @@ does not mount the tab within 5 seconds the call answers
 don't answer `unsupported`, and those hosts' sleeping tabs still wake for
 input.
 
+## Pointer
+
+`pointer` (SDK: `Client::pointer`, MCP: `pointer`, CLI: `pointer TAB REF
+GESTURE [--border] [--frac]`, workflow step `pointer`) sends mouse input at
+points inside an element, named in the element's own frame (#817):
+
+```json
+{
+	"op": "pointer",
+	"tab": "t1",
+	"ref": "e3",
+	"unit": "frac",
+	"gesture": {
+		"kind": "drag",
+		"path": [
+			[0.1, 0.1],
+			[0.5, 0.5]
+		]
+	}
+}
+```
+
+- Gestures: `click` and `hover` at `x`, `y`; `drag` along a `path` of 2 to
+  256 `[x, y]` points (press at the first, release at the last, with moves
+  at most 8 CSS px apart between them, unless that would take over 1024
+  moves: then each segment gets its share and steps grow); `wheel` at `x`, `y` by `delta_x`,
+  `delta_y` CSS px; `scroll_into_view`, which sends no pointer event.
+- `origin` is `content` (the default: inside borders and padding, the
+  drawing area of a canvas) or `border` (the box an element screenshot
+  shows). `unit` is `px` (CSS pixels, the default) or `frac` (0 to 1 of the
+  box). (0, 0) is the box's top left corner.
+- The service reads the element's geometry when the call runs, scrolls the
+  point into view, maps it to the viewport and checks that the element is
+  what the pointer hits at every point it names. It refuses before any
+  pointer event (the page may have scrolled) with `outside_box` (outside
+  the box, or outside the viewport once scrolled), `covered` (the message
+  names the covering element), `transformed` (the element or an ancestor
+  is rotated, skewed, scaled or in 3D, or on a motion path; a translation
+  is fine) or `in_frame`. A point on the box's far edge (`frac` 1) is
+  moved half a pixel inside.
+- Before pressing or scrolling, the points are mapped again in the page as
+  the pointer's move left it: an element a hover style moved is followed,
+  and one that a hover popup covers fails with `geometry_changed`, since
+  the move ran. A drag then checks the element after the press and after
+  every move but the last; when it moved, resized or changed shape, the
+  button is released where the pointer is and the call fails with
+  `geometry_changed`.
+- The reply names the input path (`cdp`: Chromium's trusted input events),
+  and so does the message of every pointer-specific refusal. Held modifiers ([Holding
+  keys](#holding-keys)) apply. Canvases get a ref in snapshots so they can
+  be targeted.
+- Chromium only so far: hosts do not declare `pointer` and answer
+  `unsupported`. Pointer input is lease-blocked and checked for holds and the
+  picker like `click`. A gesture still finishes once started, even across a
+  takeover; holds across calls (`down`, `move`, `up`), element screenshots at
+  CSS scale with observation ids, and hosted WebKit come in later #817 PRs.
+
 ## Workflows
 
 A workflow (SDK: `Client::workflow`) runs ordered steps on one tab in one
@@ -305,7 +362,7 @@ request and stops at the first that fails:
 ]
 ```
 
-- `click`, `type`, `fill` and `press` take a `ref` from the tab's latest
+- `click`, `type`, `fill`, `press` and `pointer` take a `ref` from the tab's latest
   snapshot or a CSS `selector`, which names the first matching element when
   the step runs (and gets a ref in the same series as snapshot refs). No
   match fails the step with `no_match`; a selector that does not parse fails

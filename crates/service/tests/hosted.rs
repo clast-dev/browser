@@ -978,6 +978,27 @@ async fn press_and_fill_are_unsupported_on_a_host_without_them() {
     host.quit().await;
 }
 
+/// #817: hosted pointer input is not built yet, so no host gets it.
+#[tokio::test]
+async fn pointer_input_is_unsupported_on_a_host() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let calls = host.log.lock().unwrap().len();
+
+    let click = Gesture::Click { x: 0.5, y: 0.5 };
+    let error = agent
+        .pointer(&tab, "e1", click, Origin::Content, Unit::Frac)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
+    assert_eq!(host.log.lock().unwrap().len(), calls);
+    host.quit().await;
+}
+
 /// #813: hosted WebKit cannot hold keys, so no host declares `key_hold`.
 #[tokio::test]
 async fn key_holds_are_unsupported_on_a_host() {

@@ -726,6 +726,25 @@ pub enum Op {
         r#ref: Option<String>,
         text: String,
     },
+    /// Mouse input at points inside the element behind `ref`, named in its
+    /// own frame (#817): `origin` picks its content box (the drawing area
+    /// of a canvas) or its border box, `unit` CSS pixels or fractions of
+    /// that box. The service reads the element's geometry when it
+    /// dispatches, scrolls the point into view, maps it to the viewport
+    /// and checks that the element is what the pointer hits there. A point
+    /// it cannot reach is refused before any event: [`ErrorCode::OutsideBox`],
+    /// [`ErrorCode::Covered`] (naming the covering element),
+    /// [`ErrorCode::Transformed`] or [`ErrorCode::InFrame`]. Answers
+    /// [`Reply::Pointed`].
+    Pointer {
+        tab: String,
+        r#ref: String,
+        gesture: Gesture,
+        #[serde(default, skip_serializing_if = "Origin::is_content")]
+        origin: Origin,
+        #[serde(default, skip_serializing_if = "Unit::is_px")]
+        unit: Unit,
+    },
     /// Presses one key and leaves it down (#813). `key` is a single key as
     /// [`Op::Press`] names them, or a modifier: `Alt`, `Control`, `Meta`,
     /// `Shift`. The connection then owns the tab's input until its last
@@ -1145,6 +1164,16 @@ pub enum Step {
         target: Target,
         text: String,
     },
+    /// Mouse input at points inside the target, like [`Op::Pointer`].
+    Pointer {
+        #[serde(flatten)]
+        target: Target,
+        gesture: Gesture,
+        #[serde(default, skip_serializing_if = "Origin::is_content")]
+        origin: Origin,
+        #[serde(default, skip_serializing_if = "Unit::is_px")]
+        unit: Unit,
+    },
     /// Checks the condition until it holds, failing with
     /// [`ErrorCode::Timeout`] after `timeout_ms` (default 5 s, at most 60 s).
     Wait {
@@ -1192,6 +1221,9 @@ struct RawStep {
     text: Option<String>,
     visible: Option<Target>,
     key: Option<String>,
+    gesture: Option<Gesture>,
+    origin: Option<Origin>,
+    unit: Option<Unit>,
     timeout_ms: Option<u64>,
 }
 
@@ -1203,6 +1235,7 @@ enum StepKind {
     Type,
     Press,
     Fill,
+    Pointer,
     Wait,
     Assert,
 }
@@ -1219,6 +1252,9 @@ impl TryFrom<RawStep> for Step {
             text,
             visible,
             key,
+            gesture,
+            origin,
+            unit,
             timeout_ms,
         } = raw;
         let name = match step {
@@ -1227,6 +1263,7 @@ impl TryFrom<RawStep> for Step {
             StepKind::Type => "type",
             StepKind::Press => "press",
             StepKind::Fill => "fill",
+            StepKind::Pointer => "pointer",
             StepKind::Wait => "wait",
             StepKind::Assert => "assert",
         };
@@ -1246,7 +1283,7 @@ impl TryFrom<RawStep> for Step {
         };
         let targeted = matches!(
             step,
-            StepKind::Click | StepKind::Type | StepKind::Press | StepKind::Fill
+            StepKind::Click | StepKind::Type | StepKind::Press | StepKind::Fill | StepKind::Pointer
         );
         // Fields this kind of step does not take, by name.
         let extra: Vec<&str> = [
@@ -1256,9 +1293,15 @@ impl TryFrom<RawStep> for Step {
             (
                 "text",
                 text.is_some()
-                    && matches!(step, StepKind::Navigate | StepKind::Click | StepKind::Press),
+                    && matches!(
+                        step,
+                        StepKind::Navigate | StepKind::Click | StepKind::Press | StepKind::Pointer
+                    ),
             ),
             ("key", key.is_some() && step != StepKind::Press),
+            ("gesture", gesture.is_some() && step != StepKind::Pointer),
+            ("origin", origin.is_some() && step != StepKind::Pointer),
+            ("unit", unit.is_some() && step != StepKind::Pointer),
             (
                 "visible",
                 visible.is_some() && !matches!(step, StepKind::Wait | StepKind::Assert),
@@ -1293,6 +1336,12 @@ impl TryFrom<RawStep> for Step {
                 target: target(r#ref, selector)?,
                 text: text.ok_or("a fill step needs text")?,
             },
+            StepKind::Pointer => Step::Pointer {
+                target: target(r#ref, selector)?,
+                gesture: gesture.ok_or("a pointer step needs gesture")?,
+                origin: origin.unwrap_or_default(),
+                unit: unit.unwrap_or_default(),
+            },
             StepKind::Wait => Step::Wait {
                 until: condition(text, visible)?,
                 timeout_ms,
@@ -1300,6 +1349,135 @@ impl TryFrom<RawStep> for Step {
             StepKind::Assert => Step::Assert {
                 that: condition(text, visible)?,
             },
+        })
+    }
+}
+
+/// What [`Op::Pointer`] does, at points in the element's frame.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Gesture {
+    /// Moves there, then presses and releases the left button.
+    Click { x: f64, y: f64 },
+    /// Moves the pointer there and leaves it.
+    Hover { x: f64, y: f64 },
+    /// Presses the left button at the first point, moves through the
+    /// others and releases at the last. Every point is mapped from one
+    /// reading of the element's geometry; when the element moves or
+    /// resizes during the drag, the button is released where the pointer
+    /// is and the call fails with [`ErrorCode::GeometryChanged`]. 2 to
+    /// [`MAX_DRAG_POINTS`] points; the service adds moves between them, at
+    /// most 8 CSS pixels apart, unless the path would need more than 1024
+    /// moves: then each segment gets its share of those and steps grow.
+    Drag { path: Vec<[f64; 2]> },
+    /// Moves there, then scrolls the wheel by the deltas, in CSS pixels.
+    Wheel {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        delta_x: f64,
+        #[serde(default)]
+        delta_y: f64,
+    },
+    /// Scrolls the element into view; sends no pointer event. Takes no
+    /// fields (an empty struct, so that unknown ones are refused).
+    ScrollIntoView {},
+}
+
+/// Most points a [`Gesture::Drag`] path may name.
+pub const MAX_DRAG_POINTS: usize = 256;
+
+impl Gesture {
+    /// The points the gesture names, in order.
+    pub fn points(&self) -> Vec<[f64; 2]> {
+        match self {
+            Gesture::Click { x, y } | Gesture::Hover { x, y } | Gesture::Wheel { x, y, .. } => {
+                vec![[*x, *y]]
+            }
+            Gesture::Drag { path } => path.clone(),
+            Gesture::ScrollIntoView {} => Vec::new(),
+        }
+    }
+
+    /// Why the gesture is malformed, if it is.
+    pub fn check(&self) -> Result<(), String> {
+        if let Gesture::Drag { path } = self
+            && !(2..=MAX_DRAG_POINTS).contains(&path.len())
+        {
+            return Err(format!(
+                "a drag path takes 2 to {MAX_DRAG_POINTS} points, not {}",
+                path.len()
+            ));
+        }
+        if let Gesture::Wheel {
+            delta_x, delta_y, ..
+        } = self
+            && !(delta_x.is_finite() && delta_y.is_finite())
+        {
+            return Err("wheel deltas must be finite numbers".into());
+        }
+        if self.points().iter().flatten().any(|v| !v.is_finite()) {
+            return Err("point coordinates must be finite numbers".into());
+        }
+        Ok(())
+    }
+}
+
+/// Which box of the element a point is measured from: its top left corner
+/// is (0, 0).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// Inside borders and padding: the drawing area of a canvas.
+    #[default]
+    Content,
+    /// The outer edge of the border, the box an element screenshot shows.
+    Border,
+}
+
+impl Origin {
+    pub fn is_content(&self) -> bool {
+        *self == Origin::Content
+    }
+}
+
+/// What a point's numbers count.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Unit {
+    /// CSS pixels from the box's top left corner.
+    #[default]
+    Px,
+    /// Fractions of the box's width and height, 0 to 1.
+    Frac,
+}
+
+impl Unit {
+    pub fn is_px(&self) -> bool {
+        *self == Unit::Px
+    }
+}
+
+/// How an input reached the page, named in [`Reply::Pointed`] and in the
+/// message of every pointer-specific refusal ([`ErrorCode::OutsideBox`],
+/// [`ErrorCode::Covered`], [`ErrorCode::Transformed`],
+/// [`ErrorCode::InFrame`], [`ErrorCode::GeometryChanged`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InputPath {
+    /// Chromium's input events over the DevTools protocol: the page sees
+    /// trusted events.
+    Cdp,
+    /// A path this client does not know yet, from a newer service.
+    #[serde(other)]
+    Unknown,
+}
+
+impl std::fmt::Display for InputPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Cdp => "cdp",
+            Self::Unknown => "unknown",
         })
     }
 }
@@ -1390,6 +1568,10 @@ pub enum Reply {
     Selected {
         value: Untrusted,
         label: Untrusted,
+    },
+    /// [`Op::Pointer`] ran; `input` names how its events reached the page.
+    Pointed {
+        input: InputPath,
     },
     Screenshot {
         png_base64: String,
@@ -1740,6 +1922,26 @@ pub enum ErrorCode {
     /// target may already have been focused or selected. Show the tab with
     /// [`Op::SelectTab`], then retry.
     ViewNotMounted,
+    /// A pointer's point lies outside the element's box, or outside the
+    /// viewport once the element is scrolled into view. No pointer event
+    /// was sent; the page may have been scrolled.
+    OutsideBox,
+    /// Another element covers the pointer's point; the message names it.
+    /// No pointer event was sent; the page may have been scrolled.
+    Covered,
+    /// The element, or an ancestor, is rotated, skewed, scaled or in 3D,
+    /// so its frame does not map onto the viewport. No pointer event was
+    /// sent.
+    Transformed,
+    /// The element is inside a frame; pointer input reaches only the main
+    /// document's elements. No pointer event was sent.
+    InFrame,
+    /// The page changed under a pointer once its first event ran: the
+    /// element moved or resized during a drag (the button was released
+    /// where the pointer was), or moving the pointer there made it move or
+    /// covered it (only the move ran; nothing was pressed). Take a new look
+    /// before retrying.
+    GeometryChanged,
     /// The note is not this workspace's, or it expired with the
     /// workspace's browser context.
     UnknownNote,
@@ -2234,6 +2436,81 @@ mod tests {
             let err = serde_json::from_str::<Step>(bad).unwrap_err();
             assert!(!err.to_string().is_empty(), "{bad}");
         }
+    }
+
+    #[test]
+    fn pointer_ops_and_steps_name_their_gesture_and_frame() {
+        let op = Op::Pointer {
+            tab: "t1".into(),
+            r#ref: "e3".into(),
+            gesture: Gesture::Drag {
+                path: vec![[0.1, 0.1], [0.5, 0.5]],
+            },
+            origin: Origin::Content,
+            unit: Unit::Frac,
+        };
+        let line = serde_json::to_string(&op).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"pointer","tab":"t1","ref":"e3","gesture":{"kind":"drag","path":[[0.1,0.1],[0.5,0.5]]},"unit":"frac"}"#
+        );
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), op);
+        let wheel: Gesture =
+            serde_json::from_str(r#"{"kind":"wheel","x":1,"y":2,"delta_y":120}"#).unwrap();
+        assert_eq!(
+            wheel,
+            Gesture::Wheel {
+                x: 1.0,
+                y: 2.0,
+                delta_x: 0.0,
+                delta_y: 120.0
+            }
+        );
+        assert!(serde_json::from_str::<Gesture>(r#"{"kind":"click","x":1,"y":2,"z":3}"#).is_err());
+
+        let step: Step = serde_json::from_str(
+            r##"{"step":"pointer","selector":"#board","origin":"border","gesture":{"kind":"hover","x":3,"y":4}}"##,
+        )
+        .unwrap();
+        assert_eq!(
+            step,
+            Step::Pointer {
+                target: Target::Selector("#board".into()),
+                gesture: Gesture::Hover { x: 3.0, y: 4.0 },
+                origin: Origin::Border,
+                unit: Unit::Px,
+            }
+        );
+        for bad in [
+            r#"{"step":"pointer","ref":"e1"}"#,
+            r#"{"step":"pointer","gesture":{"kind":"scroll_into_view"}}"#,
+            r#"{"step":"click","ref":"e1","unit":"frac"}"#,
+            r#"{"step":"pointer","ref":"e1","text":"x","gesture":{"kind":"scroll_into_view"}}"#,
+        ] {
+            assert!(serde_json::from_str::<Step>(bad).is_err(), "{bad}");
+        }
+
+        assert!(
+            Gesture::Drag {
+                path: vec![[0.0, 0.0]]
+            }
+            .check()
+            .is_err()
+        );
+        assert!(
+            Gesture::Click {
+                x: f64::NAN,
+                y: 0.0
+            }
+            .check()
+            .is_err()
+        );
+        assert!(Gesture::ScrollIntoView {}.check().is_ok());
+        assert_eq!(
+            serde_json::to_string(&Gesture::ScrollIntoView {}).unwrap(),
+            r#"{"kind":"scroll_into_view"}"#
+        );
+        assert!(serde_json::from_str::<Gesture>(r#"{"kind":"scroll_into_view","x":1}"#).is_err());
     }
 
     #[test]

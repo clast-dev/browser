@@ -28,6 +28,15 @@ fn bad_commands_print_usage_without_touching_the_service() {
         &["snapshot", "t1", "--depth", "x"],
         &["snapshot", "t1", "--ref", "e1", "--selector", "form"],
         &["snapshot", "t1", "--bogus"],
+        &["pointer", "t1", "e1"],
+        &["pointer", "t1", "e1", "{\"kind\":\"spin\"}"],
+        &[
+            "pointer",
+            "t1",
+            "e1",
+            "{\"kind\":\"hover\",\"x\":1,\"y\":1}",
+            "--bogus",
+        ],
     ] {
         let (code, stderr) = run(args);
         assert_eq!(code, 2, "{args:?}: {stderr}");
@@ -43,6 +52,14 @@ fn a_valid_command_without_a_token_says_how_to_get_one() {
     for args in [
         &["tabs"][..],
         &["select", "t1"],
+        &[
+            "pointer",
+            "t1",
+            "e1",
+            "{\"kind\":\"drag\",\"path\":[[0,0],[1,1]]}",
+            "--border",
+            "--frac",
+        ],
         &[
             "snapshot",
             "t1",

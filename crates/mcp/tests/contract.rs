@@ -550,6 +550,7 @@ async fn lists_the_tools() {
             "key_down",
             "key_up",
             "select_tab",
+            "pointer",
             "fill",
             "select_option",
             "paste",
@@ -641,6 +642,45 @@ async fn fill_corrects_a_field_and_press_submits_it() {
         .err("press", json!({ "tab": "t1", "key": "Hyper+A" }))
         .await;
     assert!(bad.contains("Hyper"), "{bad}");
+}
+
+#[tokio::test]
+async fn pointer_drags_on_a_canvas_and_names_a_refusal() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({ "url": format!("{base}/pointer.html") }))
+        .await;
+    let snap = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
+    let board = ref_of(&snap, r#"Canvas "Board""#);
+    let dragged = mcp
+        .ok(
+            "pointer",
+            json!({ "tab": "t1", "ref": board, "unit": "frac",
+                    "gesture": { "kind": "drag", "path": [[0.0, 0.0], [0.5, 0.5]] } }),
+        )
+        .await;
+    assert!(dragged.starts_with("done (input: cdp)"), "{dragged}");
+    let snap = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
+    assert!(snap.contains("rect 0,0,150,100 trusted"), "{snap}");
+
+    let covered = ref_of(&snap, r#"button "Hidden""#);
+    let refused = mcp
+        .err(
+            "pointer",
+            json!({ "tab": "t1", "ref": covered, "gesture": { "kind": "click", "x": 1, "y": 1 } }),
+        )
+        .await;
+    assert!(
+        refused.starts_with("covered: ") && refused.contains("div#cover"),
+        "{refused}"
+    );
+    let bad = mcp
+        .err(
+            "pointer",
+            json!({ "tab": "t1", "ref": board, "gesture": { "kind": "spin" } }),
+        )
+        .await;
+    assert!(bad.contains("gesture"), "{bad}");
 }
 
 #[tokio::test]

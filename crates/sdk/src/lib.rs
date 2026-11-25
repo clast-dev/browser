@@ -33,6 +33,7 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{BrowserMode, CloseReason, ReplyIdentity};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
+pub use clast_browser_protocol::{Gesture, InputPath, Origin, Unit};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -569,6 +570,32 @@ impl Client {
             .await?
         {
             Reply::Selected { value, label } => Ok((value, label)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Mouse input at points inside the element behind `r`, in its own
+    /// frame: `origin` picks its content or border box, `unit` CSS pixels
+    /// or fractions of the box. Returns how the events reached the page.
+    pub async fn pointer(
+        &mut self,
+        tab: &Tab,
+        r: &str,
+        gesture: Gesture,
+        origin: Origin,
+        unit: Unit,
+    ) -> Result<InputPath> {
+        match self
+            .request(Op::Pointer {
+                tab: tab.0.clone(),
+                r#ref: r.to_owned(),
+                gesture,
+                origin,
+                unit,
+            })
+            .await?
+        {
+            Reply::Pointed { input } => Ok(input),
             other => Err(unexpected(other)),
         }
     }

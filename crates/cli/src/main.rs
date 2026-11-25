@@ -11,6 +11,8 @@
 //! clast-browser fill TAB REF TEXT        # prints the field's new value
 //! clast-browser select-option TAB REF OPTION  # by value or label; prints the value
 //! clast-browser paste TAB [REF] TEXT     # never uses the system clipboard
+//! clast-browser pointer TAB REF GESTURE [--border] [--frac]
+//!     # GESTURE: {"kind":"drag","path":[[0.1,0.1],[0.5,0.5]]}; prints the input path
 //! clast-browser screenshot TAB FILE      # writes a PNG
 //! clast-browser tabs
 //! clast-browser close TAB
@@ -24,9 +26,11 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clast_browser_sdk::{Client, Endpoint, Error, SnapshotScope, Tab, Target, describe_notice};
+use clast_browser_sdk::{
+    Client, Endpoint, Error, Gesture, Origin, SnapshotScope, Tab, Target, Unit, describe_notice,
+};
 
-const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | screenshot TAB FILE | tabs | select TAB | close TAB";
+const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | pointer TAB REF GESTURE [--border] [--frac] | screenshot TAB FILE | tabs | select TAB | close TAB";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -95,6 +99,21 @@ fn valid(args: &[&str]) -> bool {
             | ["close", _]
             | ["select", _]
     ) || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
+        || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
+}
+
+/// `pointer`'s gesture (JSON) and options: `--border`, `--frac`.
+fn point(gesture: &str, options: &[&str]) -> Option<(Gesture, Origin, Unit)> {
+    let gesture = serde_json::from_str(gesture).ok()?;
+    let (mut origin, mut unit) = (Origin::Content, Unit::Px);
+    for option in options {
+        match *option {
+            "--border" => origin = Origin::Border,
+            "--frac" => unit = Unit::Frac,
+            _ => return None,
+        }
+    }
+    Some((gesture, origin, unit))
 }
 
 /// `snapshot`'s options: `--ref REF` or `--selector CSS`, `--depth N`,
@@ -163,6 +182,11 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
             }
             ["paste", t, text] => c.paste(&tab(t), None, text).await?,
             ["paste", t, r, text] => c.paste(&tab(t), Some(r), text).await?,
+            ["pointer", t, r, gesture, options @ ..] => {
+                let (gesture, origin, unit) = point(gesture, options).expect("checked by valid()");
+                let input = c.pointer(&tab(t), r, gesture, origin, unit).await?;
+                println!("input: {input}");
+            }
             ["screenshot", t, _] => {
                 let shot = c.screenshot(&tab(t)).await?;
                 let file = file.expect("set for screenshot");
@@ -193,4 +217,22 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
     }
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_flags_pick_the_box_and_the_unit() {
+        let hover = r#"{"kind":"hover","x":1,"y":2}"#;
+        let (gesture, origin, unit) = point(hover, &[]).unwrap();
+        assert_eq!(gesture, Gesture::Hover { x: 1.0, y: 2.0 });
+        assert_eq!((origin, unit), (Origin::Content, Unit::Px));
+        let (_, origin, unit) = point(hover, &["--border"]).unwrap();
+        assert_eq!((origin, unit), (Origin::Border, Unit::Px));
+        let (_, origin, unit) = point(hover, &["--frac"]).unwrap();
+        assert_eq!((origin, unit), (Origin::Content, Unit::Frac));
+        assert!(point(hover, &["--fraction"]).is_none());
+    }
 }

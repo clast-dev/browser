@@ -1,0 +1,148 @@
+<!doctype html>
+<title>Pointer</title>
+<style>
+	/* Off the viewport's origin: Chromium on Linux sends a mouse move at
+	   (0, 0) on its own, which must not land on the board. */
+	body {
+		margin: 0;
+		padding: 24px;
+	}
+	#board {
+		width: 300px;
+		height: 200px;
+		border: 5px solid black;
+		padding: 10px;
+		display: block;
+	}
+	#covered {
+		position: relative;
+	}
+	#cover {
+		position: absolute;
+		inset: 0;
+	}
+	/* A card-style hover lift: the button moves up as the pointer arrives. */
+	#lift:hover {
+		transform: translateY(-6px);
+	}
+	#tilted {
+		transform: rotate(10deg);
+	}
+	#grow {
+		width: 100px;
+		height: 60px;
+		background: #ddd;
+	}
+	#scroller {
+		width: 200px;
+		height: 80px;
+		overflow: auto;
+	}
+</style>
+<canvas id="board" aria-label="Board" width="300" height="200"></canvas>
+<p id="log"></p>
+<div id="covered">
+	<button>Hidden</button>
+	<div id="cover"></div>
+</div>
+<button id="tilted">Tilted</button>
+<div style="perspective: 500px"><button style="translate: 0 0 100px">Deep</button></div>
+<button style="offset-path: path('M 0 0 L 100 100')">Path</button>
+<div id="slotted"><button>Slotted</button></div>
+<div id="tail-wrap" style="position: relative; width: 300px; height: 60px">
+	<div id="tail" role="button" aria-label="Tail" style="width: 300px; height: 60px"></div>
+	<div
+		id="tail-cover"
+		style="position: absolute; right: 0; top: 0; width: 60px; height: 60px"
+	></div>
+</div>
+<div id="grow" role="button" aria-label="Grow"></div>
+<div
+	id="spin"
+	role="button"
+	aria-label="Spin"
+	style="width: 80px; height: 80px; background: #ccc"
+></div>
+<div id="scroller" role="listbox" aria-label="Scroller"><div style="height: 600px"></div></div>
+<div id="popup-wrap" style="position: relative">
+	<button id="popup">Popup</button>
+	<div id="popup-cover" hidden style="position: absolute; inset: 0"></div>
+</div>
+<button id="lift">Lift</button>
+<button id="far" style="margin-top: 1500px">Far</button>
+<script>
+	const log = document.getElementById('log');
+	const lines = [];
+	const say = (line) => {
+		lines.push(line);
+		log.textContent = lines.join(' | ');
+	};
+	const board = document.getElementById('board');
+	const ctx = board.getContext('2d');
+	// A point in the canvas's content box, in CSS pixels.
+	const local = (e) => {
+		const r = board.getBoundingClientRect();
+		return [e.clientX - r.left - 15, e.clientY - r.top - 15];
+	};
+	let start = null;
+	board.addEventListener('pointerdown', (e) => {
+		start = local(e);
+		// A press whose buttons mask lacks the left button.
+		start.unpressed = !(e.buttons & 1);
+	});
+	board.addEventListener('pointermove', (e) => {
+		if (start && e.buttons === 1) say('move');
+	});
+	board.addEventListener('pointerup', (e) => {
+		if (!start) return;
+		const [x0, y0] = start;
+		const [x1, y1] = local(e);
+		const unpressed = start.unpressed ? ' unpressed' : '';
+		start = null;
+		ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+		lines.length = 0;
+		say(`rect ${x0},${y0},${x1},${y1} ${e.isTrusted ? 'trusted' : 'untrusted'}${unpressed}`);
+	});
+	board.addEventListener('click', (e) => {
+		const [x, y] = local(e);
+		say(`click ${x},${y}${e.shiftKey ? ' shift' : ''}`);
+	});
+	board.addEventListener('mousemove', (e) => {
+		if (!e.buttons) {
+			const [x, y] = local(e);
+			say(`hover ${x},${y}`);
+		}
+	});
+	board.addEventListener('pointerenter', () => say('entered'));
+	// In the title, so the log stays empty when only a scroll happened.
+	addEventListener('scroll', () => {
+		document.title = `Pointer ${Math.round(scrollY)}`;
+	});
+	const grow = document.getElementById('grow');
+	grow.addEventListener('pointermove', (e) => {
+		if (e.buttons === 1) grow.style.width = '160px';
+	});
+	grow.addEventListener('pointerup', () => say('grow released'));
+	// A press that turns the element half way round keeps its box the same.
+	const spin = document.getElementById('spin');
+	spin.addEventListener('pointerdown', () => {
+		spin.style.transform = 'rotate(180deg)';
+	});
+	spin.addEventListener('pointermove', (e) => {
+		if (e.buttons === 1) say('spin moved');
+	});
+	spin.addEventListener('pointerup', () => say('spin released'));
+	// A light-DOM button slotted into a shadow wrapper scaled 2x.
+	document.getElementById('slotted').attachShadow({ mode: 'open' }).innerHTML =
+		'<div style="transform: scale(2); transform-origin: 0 0"><slot></slot></div>';
+	// Hovering the button shows a cover over it, as a hover popup would.
+	const popup = document.getElementById('popup');
+	popup.addEventListener('mouseenter', () => {
+		document.getElementById('popup-cover').hidden = false;
+	});
+	popup.addEventListener('click', () => say('popup clicked'));
+	document.getElementById('lift').addEventListener('click', () => say('lift clicked'));
+	document.getElementById('scroller').addEventListener('wheel', (e) => {
+		say(`wheel ${e.deltaY}`);
+	});
+</script>

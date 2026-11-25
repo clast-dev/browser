@@ -9,6 +9,7 @@ mod keys;
 mod movie;
 mod navigation;
 mod pick;
+mod pointer;
 mod release;
 mod snapshot;
 mod trace;
@@ -22,9 +23,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, Chord, CloseReason, ConsoleMessage, Context, Engine,
-    EngineError, HeldKey, NetworkRequest, PageSnapshot, PickedRefs, Recorded, Recording,
-    ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo,
-    TabLifecycle, TabLifecycleEvent, TabObserver, TraceSummary, Usage, anchor_expression,
+    EngineError, HeldKey, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded,
+    Recording, ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId,
+    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TraceSummary, Usage, anchor_expression,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -265,6 +266,7 @@ impl Engine for Chromium {
             Capability::SelectOption,
             Capability::Paste,
             Capability::KeyHold,
+            Capability::Pointer,
             Capability::Locate,
             Capability::Screenshot,
             Capability::Console,
@@ -2063,6 +2065,18 @@ impl Context for ChromiumContext {
         )
         .await?;
         self.checked_click(&tab, r, node, x, y).await
+    }
+
+    async fn pointer(
+        &self,
+        tab: &TabId,
+        r: &str,
+        pointer: &Pointer,
+        frame: PointFrame,
+    ) -> Result<()> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.busy.lock().await;
+        self.point(&tab, r, pointer, frame).await
     }
 
     async fn pick_start(&self, tab: &TabId) -> Result<()> {

@@ -152,6 +152,8 @@ pub enum Capability {
     /// Show a tab in the window of the app that hosts it
     /// ([`Context::select_tab`]).
     SelectTab,
+    /// Mouse input at points in an element's frame ([`Context::pointer`]).
+    Pointer,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -292,6 +294,39 @@ pub enum Area {
     FullPage,
     /// The border box of the element behind this ref.
     Element(String),
+}
+
+/// Mouse input at points in an element's frame ([`Context::pointer`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pointer {
+    Click([f64; 2]),
+    Hover([f64; 2]),
+    /// At least two points; every one is mapped from one reading of the
+    /// element's geometry.
+    Drag(Vec<[f64; 2]>),
+    /// The point, then the wheel's `[x, y]` deltas in CSS pixels.
+    Wheel([f64; 2], [f64; 2]),
+    ScrollIntoView,
+}
+
+/// How a [`Pointer`]'s numbers place a point in the element: from its
+/// border box's corner instead of its content box's, and as fractions of
+/// the box instead of CSS pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PointFrame {
+    pub border: bool,
+    pub frac: bool,
+}
+
+/// Why a [`Pointer`] was refused. Every refusal but
+/// [`Refusal::GeometryChanged`] comes before the first event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    OutsideBox,
+    Covered,
+    Transformed,
+    InFrame,
+    GeometryChanged,
 }
 
 /// A page snapshot: indented accessibility lines, actionable elements tagged
@@ -497,6 +532,10 @@ pub enum EngineError {
     /// another tab is shown, or the tab sleeps. Nothing ran.
     #[error("tab {0} has no view on screen; select it first")]
     ViewNotMounted(String),
+    /// A [`Pointer`] on the element behind the ref was refused; the text
+    /// says why and names the input path.
+    #[error("pointer on {0} refused: {2}")]
+    PointRefused(String, Refusal, String),
     #[error("engine: {0}")]
     Engine(String),
 }
@@ -710,6 +749,21 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = (tab, r, text);
         async { Err(EngineError::Unsupported(Capability::Paste)) }
+    }
+
+    /// Sends `pointer` to points in the element behind `r`, placed by
+    /// `frame`, reading the element's geometry at dispatch. A point it
+    /// cannot reach fails with [`EngineError::PointRefused`] before any
+    /// event.
+    fn pointer(
+        &self,
+        tab: &TabId,
+        r: &str,
+        pointer: &Pointer,
+        frame: PointFrame,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, r, pointer, frame);
+        async { Err(EngineError::Unsupported(Capability::Pointer)) }
     }
 
     /// PNG of `area` of the tab, in CSS pixels at the device scale. Fails

@@ -83,7 +83,11 @@ pub(crate) async fn run<C: Context>(
             };
             let input = matches!(
                 step,
-                Step::Click { .. } | Step::Type { .. } | Step::Press { .. } | Step::Fill { .. }
+                Step::Click { .. }
+                    | Step::Type { .. }
+                    | Step::Press { .. }
+                    | Step::Fill { .. }
+                    | Step::Pointer { .. }
             );
             // An input step checks and dispatches, its target's resolution
             // included, under the tab's gate: no hold is claimed between.
@@ -166,6 +170,20 @@ impl<C: Context> Runner<'_, C> {
                     .fill(self.tab, &r, &text)
                     .await
                     .map(drop)
+                    .map_err(crate::error)
+            }
+            Step::Pointer {
+                target,
+                gesture,
+                origin,
+                unit,
+            } => {
+                self.needs(Capability::Pointer)?;
+                let pointer = crate::pointer(&gesture)?;
+                let r = self.element(&target).await?;
+                self.ctx
+                    .pointer(self.tab, &r, &pointer, crate::point_frame(origin, unit))
+                    .await
                     .map_err(crate::error)
             }
             Step::Wait { until, timeout_ms } => {

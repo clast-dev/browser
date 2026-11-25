@@ -3178,5 +3178,359 @@ async fn a_pick_names_what_a_click_hits_under_decoration_and_in_a_modal() {
     }
 }
 
+// #817
+
+/// The pointer fixture's log, as the page shows it.
+async fn pointer_log(ws: &mut Client, tab: &Tab) -> String {
+    let snap = ws.snapshot(tab).await.unwrap().content.text;
+    let line = snap
+        .lines()
+        .find(|l| l.trim_start().starts_with("- text "))
+        .unwrap_or_else(|| panic!("no log in\n{snap}"));
+    line.trim_start()
+        .trim_start_matches("- text ")
+        .trim_matches('"')
+        .to_owned()
+}
+
+/// The numbers in a fixture log entry such as `rect 30,20,150,100 trusted`.
+fn numbers(entry: &str) -> Vec<f64> {
+    entry
+        .split([' ', ','])
+        .filter_map(|n| n.parse().ok())
+        .collect()
+}
+
+async fn pointer_page(service: &Service, base: &str) -> (Client, Tab, String) {
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/pointer.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    (ws, tab, snap)
+}
+
+#[tokio::test]
+async fn a_drag_at_content_box_fractions_draws_the_rectangle_it_names() {
+    use clast_browser_sdk::{Gesture, InputPath, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, tab, snap) = pointer_page(&service, &base).await;
+    let board = ref_of(&snap, r#"Canvas "Board""#);
+
+    // The content box is 300x200 inside 5 px of border and 10 of padding.
+    let drag = Gesture::Drag {
+        path: vec![[0.1, 0.1], [0.3, 0.4], [0.5, 0.5]],
+    };
+    let input = ws
+        .pointer(&tab, &board, drag, Origin::Content, Unit::Frac)
+        .await
+        .unwrap();
+    assert_eq!(input, InputPath::Cdp);
+    // The browser follows a press and release on one element with a click.
+    let log = pointer_log(&mut ws, &tab).await;
+    let rect = log.split(" | ").next().unwrap();
+    assert!(
+        rect.starts_with("rect ") && rect.ends_with(" trusted"),
+        "{log}"
+    );
+    let got = numbers(rect);
+    assert_eq!(got.len(), 4, "{log}");
+    for (got, want) in got.iter().zip([30.0, 20.0, 150.0, 100.0]) {
+        assert!((got - want).abs() <= 1.0, "{log}");
+    }
+
+    // Border-box pixels: 15 px of border and padding come off.
+    let click = Gesture::Click { x: 40.0, y: 30.0 };
+    ws.pointer(&tab, &board, click, Origin::Border, Unit::Px)
+        .await
+        .unwrap();
+    let log = pointer_log(&mut ws, &tab).await;
+    let click = log.rsplit(" | ").next().unwrap();
+    let got = numbers(click);
+    assert!(click.starts_with("click "), "{log}");
+    // The press reported the left button down (`buttons & 1`).
+    assert!(!log.contains("unpressed"), "{log}");
+    assert!(
+        (got[0] - 25.0).abs() <= 1.0 && (got[1] - 15.0).abs() <= 1.0,
+        "{log}"
+    );
+    assert!(!click.ends_with(" shift"), "{log}");
+
+    // A held modifier applies to the click; frac 1 is the far corner,
+    // moved half a pixel inside so the board, not its neighbour, gets it.
+    ws.key_down(&tab, "Shift").await.unwrap();
+    let corner = Gesture::Click { x: 1.0, y: 1.0 };
+    ws.pointer(&tab, &board, corner, Origin::Content, Unit::Frac)
+        .await
+        .unwrap();
+    ws.key_up(&tab, "Shift").await.unwrap();
+    let log = pointer_log(&mut ws, &tab).await;
+    let click = log.rsplit(" | ").next().unwrap();
+    let got = numbers(click);
+    assert!(
+        click.starts_with("click ") && click.ends_with(" shift"),
+        "{log}"
+    );
+    assert!(
+        (got[0] - 300.0).abs() <= 1.0 && (got[1] - 200.0).abs() <= 1.0,
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn hover_wheel_and_scroll_reach_the_element_under_the_point() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, tab, snap) = pointer_page(&service, &base).await;
+    let board = ref_of(&snap, r#"Canvas "Board""#);
+    let scroller = ref_of(&snap, r#"listbox "Scroller""#);
+    let far = ref_of(&snap, r#"button "Far""#);
+
+    let hover = Gesture::Hover { x: 0.5, y: 0.5 };
+    ws.pointer(&tab, &board, hover, Origin::Content, Unit::Frac)
+        .await
+        .unwrap();
+    // Entered, then moved to the centre of the 300x200 content box.
+    let log = pointer_log(&mut ws, &tab).await;
+    let hover = log.rsplit(" | ").next().unwrap();
+    let got = numbers(hover);
+    assert!(
+        log.starts_with("entered") && hover.starts_with("hover "),
+        "{log}"
+    );
+    assert!(
+        (got[0] - 150.0).abs() <= 1.0 && (got[1] - 100.0).abs() <= 1.0,
+        "{log}"
+    );
+
+    let wheel = Gesture::Wheel {
+        x: 0.5,
+        y: 0.5,
+        delta_x: 0.0,
+        delta_y: 120.0,
+    };
+    ws.pointer(&tab, &scroller, wheel, Origin::Content, Unit::Frac)
+        .await
+        .unwrap();
+    assert!(pointer_log(&mut ws, &tab).await.ends_with("wheel 120"));
+
+    // 1500 px below the fold: scroll_into_view scrolls the page down to it.
+    // The fixture keeps the page's scroll offset in its title.
+    let scrolled = |info: clast_browser_sdk::TabInfo| -> f64 {
+        info.title
+            .text
+            .trim_start_matches("Pointer")
+            .trim()
+            .parse()
+            .unwrap_or(0.0)
+    };
+    let before = scrolled(ws.tab_info(&tab).await.unwrap());
+    ws.pointer(
+        &tab,
+        &far,
+        Gesture::ScrollIntoView {},
+        Origin::Border,
+        Unit::Frac,
+    )
+    .await
+    .unwrap();
+    // Scroll events fire on the next frame.
+    let mut after = before;
+    for _ in 0..40 {
+        after = scrolled(ws.tab_info(&tab).await.unwrap());
+        if after > before + 1000.0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(after > before + 1000.0, "scrolled from {before} to {after}");
+    let click = Gesture::Click { x: 0.5, y: 0.5 };
+    ws.pointer(&tab, &far, click, Origin::Border, Unit::Frac)
+        .await
+        .unwrap();
+
+    // A hover lift moves the button 6 px as the pointer arrives: the click
+    // follows it instead of failing.
+    let lift = ref_of(&snap, r#"button "Lift""#);
+    let click = Gesture::Click { x: 0.5, y: 0.5 };
+    ws.pointer(&tab, &lift, click, Origin::Border, Unit::Frac)
+        .await
+        .unwrap();
+    let log = pointer_log(&mut ws, &tab).await;
+    assert!(log.ends_with("lift clicked"), "{log}");
+}
+
+#[tokio::test]
+async fn unreachable_points_are_refused_with_their_cause() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, tab, snap) = pointer_page(&service, &base).await;
+    let board = ref_of(&snap, r#"Canvas "Board""#);
+    let click = |x, y| Gesture::Click { x, y };
+
+    let err = ws
+        .pointer(
+            &tab,
+            &ref_of(&snap, r#"button "Hidden""#),
+            click(0.5, 0.5),
+            Origin::Content,
+            Unit::Frac,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Covered), "{err}");
+    assert!(
+        err.to_string().contains("div#cover") && err.to_string().contains("input: cdp"),
+        "{err}"
+    );
+
+    let err = ws
+        .pointer(
+            &tab,
+            &ref_of(&snap, r#"button "Tilted""#),
+            click(1.0, 1.0),
+            Origin::Content,
+            Unit::Px,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Transformed), "{err}");
+    // A depth under perspective, a motion path, and a slot inside a scaled
+    // shadow wrapper all change the frame.
+    for name in ["Deep", "Path", "Slotted"] {
+        let err = ws
+            .pointer(
+                &tab,
+                &ref_of(&snap, &format!(r#"button "{name}""#)),
+                click(1.0, 1.0),
+                Origin::Content,
+                Unit::Px,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::Transformed), "{name}: {err}");
+    }
+
+    for (point, unit) in [
+        ((301.0, 10.0), Unit::Px),
+        ((0.5, 1.5), Unit::Frac),
+        ((-1.0, 0.0), Unit::Px),
+    ] {
+        let err = ws
+            .pointer(&tab, &board, click(point.0, point.1), Origin::Content, unit)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::OutsideBox), "{point:?}: {err}");
+    }
+
+    // Every point of a drag is checked, not just where it starts.
+    let drag = Gesture::Drag {
+        path: vec![[0.1, 0.5], [0.95, 0.5]],
+    };
+    let err = ws
+        .pointer(
+            &tab,
+            &ref_of(&snap, r#"button "Tail""#),
+            drag,
+            Origin::Content,
+            Unit::Frac,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Covered), "{err}");
+    assert!(err.to_string().contains("div#tail-cover"), "{err}");
+
+    // The move there shows a cover: the press is refused, not misdelivered.
+    // The move itself ran, so this is not a "nothing ran" refusal.
+    let err = ws
+        .pointer(
+            &tab,
+            &ref_of(&snap, r#"button "Popup""#),
+            click(0.5, 0.5),
+            Origin::Content,
+            Unit::Frac,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::GeometryChanged), "{err}");
+    let message = err.to_string();
+    assert!(
+        message.contains("div#popup-cover") && message.contains("only the move ran"),
+        "{err}"
+    );
+
+    let err = ws
+        .pointer(
+            &tab,
+            &board,
+            Gesture::Drag {
+                path: vec![[1.0, 1.0]],
+            },
+            Origin::Content,
+            Unit::Px,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
+    // Nothing reached the page.
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(!snap.contains("- text "), "{snap}");
+}
+
+#[tokio::test]
+async fn a_drag_whose_element_resizes_releases_and_fails() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, tab, snap) = pointer_page(&service, &base).await;
+    let grow = ref_of(&snap, r#"button "Grow""#);
+    let drag = Gesture::Drag {
+        path: vec![[0.1, 0.5], [0.9, 0.5]],
+    };
+    let err = ws
+        .pointer(&tab, &grow, drag, Origin::Content, Unit::Frac)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::GeometryChanged), "{err}");
+    assert_eq!(pointer_log(&mut ws, &tab).await, "grow released");
+
+    // The press turns the element 180° in place: its box is the same, its
+    // frame is not. Released at once, before any move.
+    let spin = ref_of(&snap, r#"button "Spin""#);
+    let drag = Gesture::Drag {
+        path: vec![[0.2, 0.2], [0.8, 0.8]],
+    };
+    let err = ws
+        .pointer(&tab, &spin, drag, Origin::Content, Unit::Frac)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::GeometryChanged), "{err}");
+    let log = pointer_log(&mut ws, &tab).await;
+    assert!(
+        log.ends_with("spin released") && !log.contains("spin moved"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn a_workflow_drags_on_a_canvas_by_selector() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws.open_tab(None).await.unwrap();
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "navigate", "url": format!("{base}/pointer.html") },
+        { "step": "pointer", "selector": "#board", "unit": "frac",
+          "gesture": { "kind": "drag", "path": [[0.0, 0.0], [0.5, 0.5]] } },
+        { "step": "assert", "text": "rect 0,0,150,100 trusted" },
+        { "step": "pointer", "selector": "#board", "origin": "border",
+          "gesture": { "kind": "click", "x": 1000, "y": 0 } },
+    ]))
+    .unwrap();
+    let report = ws.workflow(&tab, steps).await.unwrap();
+    assert_eq!(report.passed, 3, "{report:?}");
+    let failed = report.failed.unwrap();
+    assert_eq!(failed.error.code, ErrorCode::OutsideBox, "{failed:?}");
+}
+
 #[path = "../../../fixtures/picker_cases.rs"]
 mod picker_cases;

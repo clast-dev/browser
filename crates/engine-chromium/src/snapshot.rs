@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-/// Roles that get a ref: the ones a click or typed text is meant for.
+/// Roles that get a ref: the ones a click, typed text or pointer is meant
+/// for.
 const INTERACTIVE: &[&str] = &[
     "button",
     "link",
@@ -25,6 +26,8 @@ const INTERACTIVE: &[&str] = &[
     "slider",
     "spinbutton",
     "treeitem",
+    // Drawn on with pointer input at points inside it (#817).
+    "Canvas",
 ];
 
 /// Roles with no meaning of their own: their children are lifted one level.
