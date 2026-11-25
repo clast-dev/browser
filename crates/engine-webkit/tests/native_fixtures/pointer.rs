@@ -292,8 +292,8 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         assert!(placed.points[0][1] < 480.0, "{:?}", placed.points);
     });
 
-    // A press whose view leaves the window before its release: the refused
-    // release still ends the hold, so a later hover is not pressed.
+    // Detaching the view releases the button on the page before another
+    // engine call arrives. A later hover is unpressed.
     let shared = context.clone();
     let tab_id = tab.clone();
     let at = run_on_worker(runtime, run_loop, async move {
@@ -308,6 +308,10 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         at
     });
     view.removeFromSuperview();
+    let released = eval_until(run_loop, &view, log, |v| {
+        v.contains("rect 20,20,20,20 trusted")
+    });
+    assert!(released.contains("rect 20,20,20,20 trusted"), "{released}");
     let shared = context.clone();
     let tab_id = tab.clone();
     run_on_worker(runtime, run_loop, async move {

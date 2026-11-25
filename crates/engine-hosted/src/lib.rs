@@ -172,9 +172,14 @@ impl OutgoingCall {
     /// write ends.
     pub fn begin(&self) -> Option<Writing> {
         let mut st = self.shared.lock();
+        let h = st
+            .host
+            .as_mut()
+            .filter(|h| h.generation == self.generation)?;
         if !self.claim.begin() {
             return None;
         }
+        h.writing_since = Some(Instant::now());
         if let wire::HostOp::Mouse { event } = &self.call
             && let Ok(t) = st.tab(&TabId(self.tab.clone()))
         {
@@ -183,9 +188,9 @@ impl OutgoingCall {
             | wire::MouseEvent::Up { x, y }
             | wire::MouseEvent::Wheel { x, y, .. }) = *event;
             t.pointer_at = Some([x, y]);
-        }
-        if let Some(h) = st.host.as_mut().filter(|h| h.generation == self.generation) {
-            h.writing_since = Some(Instant::now());
+            if matches!(event, wire::MouseEvent::Down { .. }) {
+                t.pointer_press = Some(self.id);
+            }
         }
         Some(Writing {
             shared: self.shared.clone(),
@@ -314,12 +319,17 @@ struct Tab {
     /// How many dialogs the host has reported open: a call that finds it
     /// higher on a `dialog_open` answer opened one.
     dialogs_opened: u64,
-    /// The host revision of the document a running pointer gesture placed
+    /// The host epoch and revision a running pointer gesture placed
     /// its points in: its mouse events go to that document only.
-    gesture_revision: Option<u64>,
+    gesture_document: Option<(u64, u64)>,
     /// Where the last mouse event the host began writing put the pointer:
     /// a gesture dropped part way releases there, not at a move that never left.
     pointer_at: Option<[f64; 2]>,
+    /// A successful pointer down whose hold continues across calls.
+    pointer_held: bool,
+    /// A press that may have reached the native view, until a later release
+    /// is confirmed. Preserved across host loss.
+    pointer_press: Option<u64>,
 }
 
 impl Tab {
@@ -366,6 +376,7 @@ struct Pending {
     closes: bool,
     /// A successful start needs a picker result unless it already arrived.
     awaits_pick: bool,
+    releases_pointer: bool,
     /// The tab's count of reported dialogs when the call was queued.
     dialogs_opened: u64,
     /// The call while it waits to be written. Held here, not in the queue, so
@@ -376,6 +387,7 @@ struct Pending {
 struct Host {
     generation: u64,
     ref_epoch: u64,
+    pointer_hold: bool,
     /// Woken when the host is dropped, so its connection can end.
     gone: Arc<Notify>,
     /// Ids of calls waiting in `pending`, in order.
@@ -547,6 +559,18 @@ impl HostedContext {
             .collect();
         capabilities.extend([Capability::Events, Capability::Budget, Capability::Takeover]);
         capabilities.dedup();
+        let pointer_hold = declared.iter().any(|n| n == "pointer_hold");
+        let gone = Arc::new(Notify::new());
+        st.host = Some(Host {
+            generation,
+            ref_epoch,
+            pointer_hold,
+            gone: gone.clone(),
+            calls: calls.clone(),
+            capabilities,
+            heard: Instant::now(),
+            writing_since: None,
+        });
         let expires = Instant::now() + self.shared.timing.deadline;
         let mut reopen = Vec::new();
         for (id, tab) in &mut st.tabs {
@@ -561,11 +585,20 @@ impl HostedContext {
             tab.reload_owed = true;
             // A dialog of the host before has no page here.
             tab.dialog = None;
-            reopen.push((id.clone(), tab.url.clone()));
+            tab.pointer_held &= pointer_hold;
+            reopen.push((id.clone(), tab.url.clone(), tab.pointer_press.is_some()));
         }
         let reopened = !reopen.is_empty();
-        // Queued before any other call, so the host knows each tab first.
-        for (tab, url) in reopen {
+        // Cleanup is safe before the replacement has opened any tabs. It
+        // must precede even the reopens, which can execute page handlers.
+        if pointer_hold {
+            for (tab, _, pressed) in &reopen {
+                if *pressed {
+                    let _ = self.enqueue(&mut st, tab, wire::HostOp::ReleasePointer);
+                }
+            }
+        }
+        for (tab, url, _) in reopen {
             st.next_call += 1;
             let id = st.next_call;
             let claim = Claim::default();
@@ -591,22 +624,13 @@ impl HostedContext {
                     opens: false,
                     closes: false,
                     awaits_pick: false,
+                    releases_pointer: false,
                     dialogs_opened: 0,
                     outgoing: Some(outgoing),
                 },
             );
             let _ = calls.send(id);
         }
-        let gone = Arc::new(Notify::new());
-        st.host = Some(Host {
-            generation,
-            ref_epoch,
-            gone: gone.clone(),
-            calls,
-            capabilities,
-            heard: Instant::now(),
-            writing_since: None,
-        });
         // A host that stays on one line past the deadline and the grace period
         // is not reading: it is dropped, whatever else it sends.
         let shared = self.shared.clone();
@@ -659,12 +683,15 @@ impl HostedContext {
         let mutates = op.mutates();
         let state = st.tab(tab)?;
         let (host_revision, epoch) = (state.host_revision, state.ref_epoch);
-        let gesture_revision = state.gesture_revision;
+        let gesture_document = state.gesture_document;
         let dialogs_opened = state.dialogs_opened;
         let suffix = ref_suffix(epoch, state.revision);
         let Some(host) = &st.host else {
             return Err(unavailable("no host is connected to this workspace"));
         };
+        if matches!(op, wire::HostOp::ReleasePointer) && !host.pointer_hold {
+            return Err(EngineError::Unsupported(Capability::Pointer));
+        }
         // Checked again against the host the call goes to: the one checked
         // before a wake may have been replaced meanwhile.
         let declared = match op {
@@ -737,7 +764,15 @@ impl HostedContext {
         // placed in, even when a newer one was reported since.
         let revision = match &op {
             wire::HostOp::Mouse { event } if !matches!(event, wire::MouseEvent::Up { .. }) => {
-                gesture_revision.or(revision)
+                match gesture_document {
+                    Some((document_epoch, _)) if document_epoch != epoch => {
+                        return Err(pointer::reattached());
+                    }
+                    Some((_, document_revision)) if document_revision > 0 => {
+                        Some(document_revision)
+                    }
+                    _ => revision,
+                }
             }
             _ => revision,
         };
@@ -747,6 +782,13 @@ impl HostedContext {
         let opens = matches!(op, wire::HostOp::OpenTab { .. });
         let closes = matches!(op, wire::HostOp::CloseTab);
         let awaits_pick = matches!(op, wire::HostOp::PickStart);
+        let releases_pointer = matches!(
+            op,
+            wire::HostOp::ReleasePointer
+                | wire::HostOp::Mouse {
+                    event: wire::MouseEvent::Up { .. }
+                }
+        );
         let call = OutgoingCall {
             id,
             tab: tab.0.clone(),
@@ -769,6 +811,7 @@ impl HostedContext {
                 opens,
                 closes,
                 awaits_pick,
+                releases_pointer,
                 dialogs_opened,
                 outgoing: Some(call),
             },
@@ -966,13 +1009,9 @@ impl HostedContext {
         self.call(tab, op).await.map(|_| ())
     }
 
-    /// Queues a release of the left button at `(x, y)` ahead of any later
-    /// call, for a gesture dropped part way, without waiting for it: a tab
-    /// or host that is gone has no button down.
-    fn release_soon(&self, tab: &TabId, x: f64, y: f64) {
-        let up = wire::HostOp::Mouse {
-            event: wire::MouseEvent::Up { x, y },
-        };
+    /// Queues cleanup after a failed or cancelled pointer call, ahead of
+    /// later input. On host loss, reattachment queues its own release.
+    fn release_soon(&self, tab: &TabId, up: wire::HostOp) {
         // Its answer goes nowhere; the host's reply clears the call.
         let _ = self.enqueue(&mut self.shared.lock(), tab, up);
     }
@@ -1184,6 +1223,12 @@ impl HostSession {
         // reattach cannot change what this answer's revision means.
         let mut mapped = 0;
         if let Ok(t) = st.tab(&tab) {
+            if p.releases_pointer
+                && matches!(&outcome, wire::HostOutcome::Result(wire::HostResult::Done))
+                && t.pointer_press.is_some_and(|press| press < id)
+            {
+                t.pointer_press = None;
+            }
             if p.awaits_pick && matches!(outcome, wire::HostOutcome::Result(_)) {
                 t.picking = true;
             }
@@ -1407,8 +1452,10 @@ impl Context for HostedContext {
                 picked: PickedRefs::default(),
                 dialog: None,
                 dialogs_opened: 0,
-                gesture_revision: None,
+                gesture_document: None,
                 pointer_at: None,
+                pointer_held: false,
+                pointer_press: None,
             };
             st.tabs.push((id.clone(), tab));
             let queued = match self.enqueue(&mut st, &id, open) {
@@ -1561,6 +1608,20 @@ impl Context for HostedContext {
         frame: PointFrame,
     ) -> Result<()> {
         self.point(tab, r, pointer, frame).await
+    }
+
+    async fn release_keys(&self, tab: &TabId) -> Result<()> {
+        let queued = {
+            let mut st = self.shared.lock();
+            let Ok(state) = st.tab(tab) else {
+                return Ok(());
+            };
+            if !std::mem::take(&mut state.pointer_held) {
+                return Ok(());
+            }
+            self.enqueue(&mut st, tab, wire::HostOp::ReleasePointer)?
+        };
+        self.wait_for_pointer_release(tab, queued).await
     }
 
     async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {

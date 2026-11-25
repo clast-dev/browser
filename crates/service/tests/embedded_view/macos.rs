@@ -146,6 +146,67 @@ pub(super) fn run() {
         sdk_pointer_reaches_the_hosted_view(&mut clients, &tab),
     );
     println!("sdk_pointer_reaches_the_hosted_view passed");
+    let tab = drive(&runtime, clients.app.open_tab(Some(&pointer_page()))).unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(
+        &runtime,
+        sdk_pointer_holds_release(&mut clients, &tab, daemon.socket(), &grant.token),
+    );
+    println!("sdk_pointer_holds_release passed");
+    drive(&runtime, async {
+        let board = pointer_board(&mut clients.agent, &tab).await;
+        pointer_at(
+            &mut clients.agent,
+            &tab,
+            &board,
+            Gesture::Down { x: 30.0, y: 40.0 },
+        )
+        .await;
+        pointer_at(
+            &mut clients.agent,
+            &tab,
+            &board,
+            Gesture::Move { x: 90.0, y: 140.0 },
+        )
+        .await;
+    });
+    host.unmount(&tab).unwrap();
+    drive(&runtime, async {
+        wait_for_rect(&mut clients.agent, &tab, [30.0, 40.0, 90.0, 140.0]).await;
+    });
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(&runtime, async {
+        let board = pointer_board(&mut clients.agent, &tab).await;
+        let error = clients
+            .agent
+            .pointer(
+                &tab,
+                &board,
+                Gesture::Move { x: 72.0, y: 112.0 },
+                Origin::Content,
+                Unit::Px,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::Interrupted), "{error}");
+        assert!(error.to_string().contains("input: native"), "{error}");
+        pointer_at(
+            &mut clients.agent,
+            &tab,
+            &board,
+            Gesture::Down { x: 50.0, y: 50.0 },
+        )
+        .await;
+        pointer_at(
+            &mut clients.agent,
+            &tab,
+            &board,
+            Gesture::Up { x: 80.0, y: 80.0 },
+        )
+        .await;
+        clients.app.close_tab(&tab).await.unwrap();
+    });
+    println!("unmount_releases_the_hosted_pointer passed");
     drive(
         &runtime,
         slow_navigation_does_not_block_another_tab(&daemon, &token, &mut clients),
@@ -377,6 +438,134 @@ async fn sdk_pointer_reaches_the_hosted_view(clients: &mut Clients, tab: &Tab) {
         "{message}"
     );
     clients.app.close_tab(tab).await.unwrap();
+}
+
+async fn pointer_board(client: &mut Client, tab: &Tab) -> String {
+    let snapshot = client.snapshot(tab).await.unwrap().content.text;
+    snapshot
+        .lines()
+        .find(|line| line.contains("canvas \"Board\""))
+        .and_then(|line| line.split_once("[ref="))
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap_or_else(|| panic!("no board: {snapshot}"))
+}
+
+async fn pointer_at(client: &mut Client, tab: &Tab, board: &str, gesture: Gesture) {
+    assert_eq!(
+        client
+            .pointer(tab, board, gesture, Origin::Content, Unit::Px)
+            .await
+            .unwrap(),
+        InputPath::Native
+    );
+}
+
+async fn wait_for_rect(client: &mut Client, tab: &Tab, expected: [f64; 4]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = client.snapshot(tab).await.unwrap().content.text;
+        let rect = text
+            .split_once("rect ")
+            .and_then(|(_, rest)| rest.split_once(" trusted"))
+            .filter(|(_, rest)| !rest.starts_with(" unpressed"))
+            .and_then(|(rect, _)| {
+                rect.split(',')
+                    .map(str::parse::<f64>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()
+            });
+        if rect.is_some_and(|rect| {
+            rect.len() == 4
+                && rect
+                    .iter()
+                    .zip(expected)
+                    .all(|(v, want)| (v - want).abs() <= 1.0)
+        }) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected {expected:?}: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn sdk_pointer_holds_release(
+    clients: &mut Clients,
+    tab: &Tab,
+    socket: &std::path::Path,
+    agent_token: &str,
+) {
+    let board = pointer_board(&mut clients.agent, tab).await;
+    let down = Gesture::Down { x: 30.0, y: 40.0 };
+    let moved = Gesture::Move { x: 90.0, y: 140.0 };
+    pointer_at(&mut clients.agent, tab, &board, down.clone()).await;
+    pointer_at(&mut clients.agent, tab, &board, moved.clone()).await;
+    let page = clients.agent.snapshot(tab).await.unwrap().content.text;
+    assert!(page.contains("| move"), "the page saw a held move: {page}");
+    pointer_at(
+        &mut clients.agent,
+        tab,
+        &board,
+        Gesture::Up { x: 100.0, y: 150.0 },
+    )
+    .await;
+    wait_for_rect(&mut clients.agent, tab, [30.0, 40.0, 100.0, 150.0]).await;
+
+    pointer_at(&mut clients.agent, tab, &board, down.clone()).await;
+    pointer_at(&mut clients.agent, tab, &board, moved.clone()).await;
+    clients.app.take_over(tab).await.unwrap();
+    wait_for_rect(&mut clients.agent, tab, [30.0, 40.0, 90.0, 140.0]).await;
+    let error = clients
+        .agent
+        .pointer(tab, &board, moved.clone(), Origin::Content, Unit::Px)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::UnderHumanControl), "{error}");
+    clients.app.hand_back(tab).await.unwrap();
+
+    // Handing the tab back invalidates its old element refs.
+    let board = pointer_board(&mut clients.agent, tab).await;
+    let pick_move = Gesture::Move { x: 80.0, y: 130.0 };
+    pointer_at(&mut clients.agent, tab, &board, down.clone()).await;
+    pointer_at(&mut clients.agent, tab, &board, pick_move.clone()).await;
+    clients.app.pick_start(tab).await.unwrap();
+    wait_for_rect(&mut clients.agent, tab, [30.0, 40.0, 80.0, 130.0]).await;
+    let error = clients
+        .agent
+        .pointer(tab, &board, pick_move, Origin::Content, Unit::Px)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::PickerActive), "{error}");
+    clients.app.pick_cancel(tab).await.unwrap();
+
+    let expiry_move = Gesture::Move { x: 70.0, y: 120.0 };
+    pointer_at(&mut clients.agent, tab, &board, down).await;
+    pointer_at(&mut clients.agent, tab, &board, expiry_move).await;
+    // The subprocess uses the production timeout. Check ownership before
+    // it expires and the page's release at the last position afterwards.
+    let error = clients
+        .app
+        .pointer(tab, &board, moved, Origin::Content, Unit::Px)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::InputBusy), "{error}");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    wait_for_rect(&mut clients.agent, tab, [30.0, 40.0, 70.0, 120.0]).await;
+
+    let mut holder = Client::connect(socket, agent_token).await.unwrap();
+    pointer_at(&mut holder, tab, &board, Gesture::Down { x: 30.0, y: 40.0 }).await;
+    pointer_at(
+        &mut holder,
+        tab,
+        &board,
+        Gesture::Move { x: 60.0, y: 110.0 },
+    )
+    .await;
+    drop(holder);
+    wait_for_rect(&mut clients.agent, tab, [30.0, 40.0, 60.0, 110.0]).await;
 }
 
 async fn embedded_tab_history_works_through_the_sdk(clients: &mut Clients) {

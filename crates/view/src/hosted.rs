@@ -621,6 +621,19 @@ impl HostedViews {
                 HostResult::Done,
             ));
         }
+        if matches!(&call.call, HostOp::ReleasePointer) {
+            if let Some(tab) = tab {
+                if let Some(page) = &tab.page {
+                    ctx.release_pointer(page).await?;
+                }
+                return Ok(Answer::live(tab.clone(), HostResult::Done));
+            }
+            return Ok(Answer {
+                state: None,
+                outcome: HostResult::Done,
+                revision: 0,
+            });
+        }
         let tab = tab.ok_or_else(|| EngineError::UnknownTab(call.tab.clone()))?;
         if matches!(&call.call, HostOp::CloseTab) {
             if let Some(page) = &tab.page {
@@ -779,6 +792,7 @@ impl HostedViews {
             }
             HostOp::OpenTab { .. }
             | HostOp::CloseTab
+            | HostOp::ReleasePointer
             | HostOp::Wake
             | HostOp::Stop
             | HostOp::SetMarkers { .. } => {

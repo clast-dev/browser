@@ -320,6 +320,13 @@ left button there while it holds one, and it sends a hover as a left-button
 move with no button held, since WebKit passes a buttonless move in a page
 whose window is not key only to its scrollbars.
 
+The AppKit host declares `pointer_hold` for left-button holds across calls.
+`release_pointer` releases the button at the last point the view received.
+AppKit releases the button before removing the view from its parent or
+window. After host loss, the service queues `release_pointer` for any tab
+whose press may still be held, ahead of the reopens. The release succeeds
+when the replacement has no view for that tab yet.
+
 The fixture checks typed `Unsupported` errors for trace and recording.
 Request mocking is outside the engine and socket APIs. The fixture checks
 WebKit's full capability list. A typed mock rejection has no callable

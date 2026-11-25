@@ -187,7 +187,19 @@ pub(crate) fn send(
     mouse: Mouse,
     done: impl FnOnce(Result<()>) + 'static,
 ) {
+    match (mouse, held_at(&view)) {
+        (Mouse::Up(_), None) => return done(Ok(())),
+        (Mouse::Move { held: true, .. }, None) => {
+            return done(Err(EngineError::Interrupted(
+                "the view released the pointer when it detached (input: native)".into(),
+            )));
+        }
+        _ => {}
+    }
     if let Err(e) = dispatch(&view, mouse) {
+        if matches!(mouse, Mouse::Up(_)) {
+            clear_held(&view);
+        }
         done(Err(e));
         return;
     }
@@ -255,15 +267,35 @@ fn in_window(view: &WKWebView, [x, y]: [f64; 2]) -> Result<NSPoint> {
 
 /// The views this module holds the left button down in (their addresses):
 /// a press adds its view, a release or the view going removes it.
-static HELD: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static HELD: Mutex<Vec<(usize, [f64; 2])>> = Mutex::new(Vec::new());
 /// The view an event is being dispatched to (its address), 0 between
 /// events: WebKit reads the buttons while it takes the event, so an event
 /// to one tab never shows another tab's hold.
 static RECEIVING: AtomicUsize = AtomicUsize::new(0);
 
-fn held() -> std::sync::MutexGuard<'static, Vec<usize>> {
+fn held() -> std::sync::MutexGuard<'static, Vec<(usize, [f64; 2])>> {
     HELD.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn held_at(view: &WKWebView) -> Option<[f64; 2]> {
+    held()
+        .iter()
+        .find(|(id, _)| *id == address(view))
+        .map(|(_, at)| *at)
+}
+
+fn clear_held(view: &WKWebView) {
+    held().retain(|(id, _)| *id != address(view));
+}
+
+/// AppKit is about to detach the view. Send the release while its old
+/// window still supplies the coordinate transform.
+pub(crate) fn release_now(view: &WKWebView) {
+    if let Some(at) = held_at(view) {
+        let _ = dispatch(view, Mouse::Up(at));
+        clear_held(view);
+    }
 }
 /// `+[NSEvent pressedMouseButtons]` before [`report_held`] replaced it.
 static PRESSED: OnceLock<Imp> = OnceLock::new();
@@ -279,17 +311,9 @@ fn report_held() {
         // SAFETY: the method's own implementation, with its own signature.
         let original: unsafe extern "C-unwind" fn(&AnyClass, Sel) -> usize =
             unsafe { std::mem::transmute(*original) };
-        // During an event, that view's own hold; between events, as before
-        // per-view holds, any hold, for a read WebKit makes outside one.
+        // Only native events sent by this engine get the synthetic button.
         let receiving = RECEIVING.load(Ordering::SeqCst);
-        let held = {
-            let held = held();
-            usize::from(if receiving == 0 {
-                !held.is_empty()
-            } else {
-                held.contains(&receiving)
-            })
-        };
+        let held = usize::from(held().iter().any(|(id, _)| *id == receiving));
         // SAFETY: called as the method it replaced.
         unsafe { original(class, sel) | held }
     }
@@ -317,8 +341,8 @@ fn address(view: &WKWebView) -> usize {
 /// Forgets a button held down in `view`, which is going away or cannot take
 /// its release: no other view's page may see it pressed.
 pub(crate) fn forget(view: &WKWebView) {
+    clear_held(view);
     let view = address(view);
-    held().retain(|v| *v != view);
     // A view going away takes its acknowledged events with it; a later
     // view at the same address starts fresh.
     let _ = ACKED.try_with(|a| a.borrow_mut().remove(&view));
@@ -341,7 +365,11 @@ fn dispatch(view: &WKWebView, mouse: Mouse) -> Result<()> {
         Mouse::Move { at, .. } => (NSEventType::LeftMouseDragged, at),
         Mouse::Down(at) => (NSEventType::LeftMouseDown, at),
         Mouse::Up(at) => (NSEventType::LeftMouseUp, at),
-        Mouse::Wheel(at, delta) => return wheel(view, at, delta),
+        Mouse::Wheel(at, delta) => {
+            wheel(view, at, delta)?;
+            track(view, at);
+            return Ok(());
+        }
     };
     let point = in_window(view, at)?;
     let window = view.window().map_or(0, |w| w.windowNumber());
@@ -367,13 +395,11 @@ fn dispatch(view: &WKWebView, mouse: Mouse) -> Result<()> {
     // A press is down in its own event; a release is up in its own.
     match kind {
         NSEventType::LeftMouseDown => {
-            let mut held = held();
-            if !held.contains(&address(view)) {
-                held.push(address(view));
-            }
+            clear_held(view);
+            held().push((address(view), at));
         }
-        NSEventType::LeftMouseUp => held().retain(|v| *v != address(view)),
-        _ => {}
+        NSEventType::LeftMouseUp => clear_held(view),
+        _ => track(view, at),
     }
     match kind {
         NSEventType::LeftMouseDown => view.mouseDown(&event),
@@ -381,6 +407,12 @@ fn dispatch(view: &WKWebView, mouse: Mouse) -> Result<()> {
         _ => view.mouseDragged(&event),
     }
     Ok(())
+}
+
+fn track(view: &WKWebView, at: [f64; 2]) {
+    if let Some((_, last)) = held().iter_mut().find(|(id, _)| *id == address(view)) {
+        *last = at;
+    }
 }
 
 #[repr(C)]

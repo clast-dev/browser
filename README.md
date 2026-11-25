@@ -433,15 +433,15 @@ points inside an element, named in the element's own frame (#817):
   keys](#holding-keys)) apply. Canvases get a ref in snapshots so they can
   be targeted.
 - A host declares `pointer`; one that doesn't answers `unsupported`. Hosted
-  WebKit (the visible shell) sends every gesture but `down`, `move` and `up`
-  as native AppKit mouse events to the page view, never through the window
+  WebKit (the visible shell) sends pointer gestures as native AppKit mouse
+  events to the page view, never through the window
   server: the person's cursor, frontmost app and key window stay put. The
   service drives the gesture one host call per event, so a takeover stops
   it between two events. A hover reaches the page while the shell's window
   is not key, and the page sees `buttons` 0 for it and 1 during a press.
-  Hosted WebKit answers `unsupported` for `down`, `move` and `up` (like key
-  holds), needs unit page zoom, rounds wheel deltas to whole CSS pixels, and its
-  wheel scrolls the page but not yet an inner `overflow` scroller. Before
+  A host also declares `pointer_hold` to support `down` across calls.
+  Hosted WebKit needs unit page zoom and rounds wheel deltas to whole CSS
+  pixels. Its wheel scrolls the page but not yet an inner `overflow` scroller. Before
   placing, it scrolls the element into view and then the page, not an inner
   scroller that clips the points: such a point answers `covered`. Pointer input is lease-blocked and checked
   for holds and the picker like `click`.
@@ -481,9 +481,13 @@ content.y) / scale)` with `origin: content`. Pass the id as `pointer`'s
   `bad_request`. The button goes up where the pointer is, together with any
   held keys, after 30 seconds without input from its holder (a `move` or
   `up` counts), when the holder disconnects, and before a takeover's lease
-  or a pick's picker starts. Held modifiers apply to its events. The CLI
-  refuses `down` and `up` (its connection ends with the command and would
-  release the button), and workflows refuse all three before any step runs:
+  or a pick's picker starts. A held move or release goes directly to its
+  mapped point. On hosted WebKit, detaching the view releases its button.
+  A later move that expected it held answers `interrupted`. If the host
+  disconnects with a possible press, the service asks the replacement host
+  to release it before reopening the tab. Held modifiers apply on Chromium.
+  The CLI refuses `down` and `up` (its connection ends with the command and
+  would release the button), and workflows refuse all three before any step runs:
   a button left down would outlive them.
 
 ## Workflows

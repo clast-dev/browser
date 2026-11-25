@@ -81,6 +81,7 @@ impl AppKitHost {
                     "press",
                     "fill",
                     "pointer",
+                    "pointer_hold",
                     "screenshot",
                     "pick",
                     "markers",

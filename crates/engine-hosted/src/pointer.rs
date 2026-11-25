@@ -9,7 +9,7 @@ use clast_browser_engine::{Capability, EngineError, PointFrame, Pointer, Refusal
 use clast_browser_protocol as wire;
 use wire::MouseEvent;
 
-use crate::{HostedContext, unexpected};
+use crate::{HostedContext, Queued, unexpected};
 
 /// The input path every refusal and result names.
 pub(crate) const INPUT: &str = "native";
@@ -20,35 +20,43 @@ struct Placed {
     frame: Frame,
 }
 
-/// Releases the button where the pointer last was when the gesture holding
-/// it is dropped part way: at the last mouse event the host began writing,
-/// else at the press. The release is queued at once, ahead of any later
-/// call to the host, and its answer is not awaited.
+/// Queues cleanup ahead of later input when a gesture or release is
+/// dropped. Explicit holds use the host's last dispatched position.
 struct Release<'a> {
     ctx: &'a HostedContext,
     tab: &'a TabId,
-    pressed: Option<[f64; 2]>,
+    cleanup: Option<Cleanup>,
+}
+
+enum Cleanup {
+    Gesture([f64; 2]),
+    Hold,
 }
 
 impl Release<'_> {
     fn disarm(mut self) {
-        self.pressed = None;
+        self.cleanup = None;
     }
 }
 
 impl Drop for Release<'_> {
     fn drop(&mut self) {
-        if let Some(pressed) = self.pressed.take() {
-            let written = self
-                .ctx
-                .shared
-                .lock()
-                .tab(self.tab)
-                .ok()
-                .and_then(|t| t.pointer_at);
-            let [x, y] = written.unwrap_or(pressed);
-            self.ctx.release_soon(self.tab, x, y);
-        }
+        let op = match self.cleanup.take() {
+            Some(Cleanup::Gesture(pressed)) => {
+                let written = self
+                    .ctx
+                    .shared
+                    .lock()
+                    .tab(self.tab)
+                    .ok()
+                    .and_then(|t| t.pointer_at);
+                let [x, y] = written.unwrap_or(pressed);
+                mouse(MouseEvent::Up { x, y })
+            }
+            Some(Cleanup::Hold) => wire::HostOp::ReleasePointer,
+            None => return,
+        };
+        self.ctx.release_soon(self.tab, op);
     }
 }
 
@@ -60,7 +68,22 @@ fn moved([x, y]: [f64; 2], held: bool) -> wire::HostOp {
     mouse(MouseEvent::Move { x, y, held })
 }
 
+pub(crate) fn reattached() -> EngineError {
+    EngineError::StaleRevision("the host reattached during pointer input (input: native)".into())
+}
+
 impl HostedContext {
+    pub(crate) async fn wait_for_pointer_release(&self, tab: &TabId, queued: Queued) -> Result<()> {
+        let release = Release {
+            ctx: self,
+            tab,
+            cleanup: Some(Cleanup::Hold),
+        };
+        self.wait(queued, None).await?;
+        release.disarm();
+        Ok(())
+    }
+
     /// [`clast_browser_engine::Context::pointer`] for a hosted tab.
     pub(crate) async fn point(
         &self,
@@ -74,24 +97,34 @@ impl HostedContext {
         impl Drop for Unpin<'_> {
             fn drop(&mut self) {
                 if let Ok(t) = self.0.shared.lock().tab(self.1) {
-                    t.gesture_revision = None;
+                    t.gesture_document = None;
                 }
             }
         }
         let _unpin = Unpin(self, tab);
         self.lacks(Capability::Pointer)?;
+        if matches!(pointer, Pointer::Down(_))
+            && self
+                .shared
+                .lock()
+                .host
+                .as_ref()
+                .is_some_and(|host| !host.pointer_hold)
+        {
+            return Err(EngineError::Unsupported(Capability::Pointer));
+        }
         let points: Vec<[f64; 2]> = match pointer {
-            Pointer::Click(p) | Pointer::Hover(p) | Pointer::Wheel(p, _) => vec![*p],
+            Pointer::Click(p)
+            | Pointer::Hover(p)
+            | Pointer::Wheel(p, _)
+            | Pointer::Down(p)
+            | Pointer::Move(p)
+            | Pointer::Up(p) => vec![*p],
             Pointer::Drag(path) if path.len() >= 2 => path.clone(),
             Pointer::Drag(_) => {
                 return Err(EngineError::Engine("a drag needs two points".into()));
             }
             Pointer::ScrollIntoView => vec![],
-            // A button held across calls is a hold, which hosted tabs do not
-            // keep yet, as for keys.
-            Pointer::Down(_) | Pointer::Move(_) | Pointer::Up(_) => {
-                return Err(EngineError::Unsupported(Capability::KeyHold));
-            }
         };
         // First, before any scroll or mapping: points read off an image of
         // another frame shape are refused as that. Checked again after the
@@ -122,9 +155,22 @@ impl HostedContext {
             return Err(unobserved("only the scroll ran, no pointer event was sent"));
         }
         let first = placed.points[0];
-        self.input_call(tab, moved(first, false)).await?;
-        if matches!(pointer, Pointer::Hover(_)) {
-            return Ok(());
+        let held = self.shared.lock().tab(tab)?.pointer_held;
+        if let Err(error) = self.input_call(tab, moved(first, held)).await {
+            if held && matches!(error, EngineError::Interrupted(_)) {
+                self.shared.lock().tab(tab)?.pointer_held = false;
+            }
+            return Err(error);
+        }
+        match pointer {
+            Pointer::Hover(_) | Pointer::Move(_) => return Ok(()),
+            Pointer::Up(_) => {
+                let [x, y] = first;
+                self.input_call(tab, mouse(MouseEvent::Up { x, y })).await?;
+                self.shared.lock().tab(tab)?.pointer_held = false;
+                return Ok(());
+            }
+            _ => {}
         }
         let placed = self.settle(tab, r, &points, frame, first).await?;
         if stale(&placed.frame) {
@@ -141,14 +187,25 @@ impl HostedContext {
                 };
                 self.input_call(tab, mouse(wheel)).await.map(drop)
             }
-            Pointer::Click(_) => {
+            Pointer::Click(_) | Pointer::Down(_) => {
                 let release = Release {
                     ctx: self,
                     tab,
-                    pressed: Some([x, y]),
+                    cleanup: Some(Cleanup::Gesture([x, y])),
                 };
-                self.input_call(tab, mouse(MouseEvent::Down { x, y }))
+                let press = self
+                    .input_call(tab, mouse(MouseEvent::Down { x, y }))
                     .await?;
+                if matches!(pointer, Pointer::Down(_)) {
+                    let mut st = self.shared.lock();
+                    let tab = st.tab(tab)?;
+                    if tab.ref_epoch != press.epoch {
+                        return Err(reattached());
+                    }
+                    tab.pointer_held = true;
+                    release.disarm();
+                    return Ok(());
+                }
                 // Armed until the release is through: one dropped before it
                 // left is taken back, and the guard queues another.
                 let up = self.input_call(tab, mouse(MouseEvent::Up { x, y })).await;
@@ -218,7 +275,7 @@ impl HostedContext {
         let release = Release {
             ctx: self,
             tab,
-            pressed: Some([x, y]),
+            cleanup: Some(Cleanup::Gesture([x, y])),
         };
         let changed = |detail: &str| {
             refused(
@@ -278,11 +335,12 @@ impl HostedContext {
         };
         let answer = self.input_call(tab, op).await?;
         // The gesture's mouse events go to the document this answered from.
-        if let Ok(t) = self.shared.lock().tab(tab)
-            && answer.revision > t.base
-        {
-            t.gesture_revision = Some(answer.revision - t.base);
+        let mut st = self.shared.lock();
+        let t = st.tab(tab)?;
+        if answer.epoch != t.ref_epoch {
+            return Err(reattached());
         }
+        t.gesture_document = Some((answer.epoch, answer.revision.saturating_sub(t.base)));
         match answer.result {
             wire::HostResult::Placed {
                 points: placed,
@@ -323,7 +381,10 @@ mod tests {
     async fn with_tab() -> (Arc<HostedContext>, HostSession, TabId, String) {
         let ctx = Arc::new(HostedContext::new(Timing::default()));
         let mut session = ctx
-            .attach("webkit", &["open".into(), "pointer".into()])
+            .attach(
+                "webkit",
+                &["open".into(), "pointer".into(), "pointer_hold".into()],
+            )
             .unwrap();
         let opening = tokio::spawn({
             let ctx = ctx.clone();
@@ -623,15 +684,133 @@ mod tests {
         click.abort();
     }
 
-    #[tokio::test]
-    async fn a_held_button_across_calls_is_not_offered_yet() {
-        let (ctx, _session, tab, r) = with_tab().await;
-        let down = ctx
-            .pointer(&tab, &r, &Pointer::Down([0.0, 0.0]), PointFrame::default())
-            .await;
-        assert!(
-            matches!(down, Err(EngineError::Unsupported(Capability::KeyHold))),
-            "{down:?}"
+    async fn hold_at(ctx: &Arc<HostedContext>, session: &mut HostSession, tab: &TabId, r: &str) {
+        let mut down = tokio::spawn({
+            let (ctx, tab, r) = (ctx.clone(), tab.clone(), r.to_owned());
+            async move {
+                ctx.pointer(
+                    &tab,
+                    &r,
+                    &Pointer::Down([20.0, 30.0]),
+                    PointFrame::default(),
+                )
+                .await
+            }
+        });
+        tokio::select! {
+            call = session.next_call() => {
+                let call = call.unwrap();
+                assert!(matches!(call.call, wire::HostOp::Place { .. }));
+                drop(call.begin().unwrap());
+                session.reply(call.id, 1, placed(vec![[30.0, 40.0]]));
+            }
+            result = &mut down => panic!("down returned before placing its point: {result:?}"),
+        }
+        assert_eq!(answer(session, done()).await, moved([30.0, 40.0], false));
+        answer(session, placed(vec![[30.0, 40.0]])).await;
+        assert_eq!(
+            answer(session, done()).await,
+            mouse(MouseEvent::Down { x: 30.0, y: 40.0 })
         );
+        down.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_held_move_goes_straight_to_its_point_and_cleanup_releases() {
+        let (ctx, mut session, tab, r) = with_tab().await;
+        hold_at(&ctx, &mut session, &tab, &r).await;
+
+        let drag = tokio::spawn({
+            let (ctx, tab, r) = (ctx.clone(), tab.clone(), r.clone());
+            async move {
+                ctx.pointer(
+                    &tab,
+                    &r,
+                    &Pointer::Move([80.0, 70.0]),
+                    PointFrame::default(),
+                )
+                .await
+            }
+        });
+        answer(&mut session, placed(vec![[90.0, 80.0]])).await;
+        assert_eq!(
+            answer(&mut session, done()).await,
+            moved([90.0, 80.0], true)
+        );
+        drag.await.unwrap().unwrap();
+
+        let release = tokio::spawn(async move { ctx.release_keys(&tab).await });
+        let call = session.next_call().await.unwrap();
+        assert_eq!(call.call, wire::HostOp::ReleasePointer);
+        assert_eq!(call.revision, None);
+        drop(call.begin().unwrap());
+        session.reply(call.id, 1, done());
+        release.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replacement_host_gets_release_before_reopen_even_if_cleanup_ran_offline() {
+        let (ctx, mut session, tab, r) = with_tab().await;
+        hold_at(&ctx, &mut session, &tab, &r).await;
+        drop(session);
+        let _ = ctx.release_keys(&tab).await;
+
+        let mut replacement = ctx
+            .attach(
+                "webkit",
+                &["open".into(), "pointer".into(), "pointer_hold".into()],
+            )
+            .unwrap();
+        let call = replacement.next_call().await.unwrap();
+        assert_eq!(call.call, wire::HostOp::ReleasePointer);
+        assert_eq!(call.revision, None);
+        drop(call.begin().unwrap());
+        replacement.reply(call.id, 0, done());
+        assert!(matches!(
+            answer(&mut replacement, done()).await,
+            wire::HostOp::OpenTab { .. }
+        ));
+        assert!(ctx.shared.lock().tab(&tab).is_ok(), "cleanup kept the tab");
+    }
+
+    #[tokio::test]
+    async fn a_move_placed_by_a_lost_host_cannot_run_on_the_replacement() {
+        let (ctx, mut session, tab, r) = with_tab().await;
+        hold_at(&ctx, &mut session, &tab, &r).await;
+        let moving = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                ctx.pointer(
+                    &tab,
+                    &r,
+                    &Pointer::Move([80.0, 70.0]),
+                    PointFrame::default(),
+                )
+                .await
+            }
+        });
+        assert!(matches!(
+            answer(&mut session, placed(vec![[90.0, 80.0]])).await,
+            wire::HostOp::Place { .. }
+        ));
+        drop(session);
+        let mut replacement = ctx
+            .attach(
+                "webkit",
+                &["open".into(), "pointer".into(), "pointer_hold".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            answer(&mut replacement, done()).await,
+            wire::HostOp::ReleasePointer
+        );
+        assert!(matches!(
+            answer(&mut replacement, done()).await,
+            wire::HostOp::OpenTab { .. }
+        ));
+        assert!(matches!(
+            moving.await.unwrap(),
+            Err(EngineError::StaleRevision(_))
+        ));
     }
 }

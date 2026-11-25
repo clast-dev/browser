@@ -330,6 +330,10 @@ pub enum HostOp {
     Mouse {
         event: MouseEvent,
     },
+    /// Releases a held left button at the host's last pointer position.
+    /// Safe to repeat, including before a tab exists on a replacement host.
+    /// Hosts that declare `pointer_hold`.
+    ReleasePointer,
 }
 
 /// A [`HostOp::Mouse`] event, at viewport point `(x, y)`.

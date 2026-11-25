@@ -1859,6 +1859,13 @@ impl<E: Engine> Service<E> {
                     // A refused or failed press left the button up.
                     (Gesture::Down { .. }, Err(_)) => entry.holds.forget_button(&client),
                     (Gesture::Up { .. }, Ok(())) => entry.holds.forget_button(&client),
+                    (
+                        Gesture::Move { .. } | Gesture::Up { .. } | Gesture::Wheel { .. },
+                        Err(Failure::Error(ErrorBody {
+                            code: ErrorCode::Interrupted,
+                            ..
+                        })),
+                    ) => entry.holds.forget_button(&client),
                     _ => {}
                 }
                 pointed?;
@@ -3008,7 +3015,14 @@ async fn open_dialog<C: Context>(ws: &C, tab: &str) -> Option<clast_browser_engi
 }
 
 /// The tab in the workspace's current context, if it is there.
-async fn live_tab<C: Context>(entry: &WorkspaceEntry<C>, client: &str) -> Option<(Arc<C>, TabId)> {
+async fn live_tab<C: Context>(
+    entry: &WorkspaceEntry<Ctx<C>>,
+    client: &str,
+) -> Option<(Arc<Ctx<C>>, TabId)> {
+    if let Some(hosted) = &entry.hosted {
+        let id = engine_tab(client, 0)?;
+        return Some((Arc::new(Ctx::Hosted(hosted.clone())), TabId(id)));
+    }
     let (context, epoch) = {
         let binding = entry.binding.lock().await;
         (binding.context.clone(), binding.epoch)
@@ -3017,9 +3031,13 @@ async fn live_tab<C: Context>(entry: &WorkspaceEntry<C>, client: &str) -> Option
     Some((ws, TabId(id)))
 }
 
-/// [`release_locked`] for a tab found through the workspace's binding, behind
-/// any key press still on its way to the engine.
-async fn release_hold<C: Context>(entry: &Arc<WorkspaceEntry<C>>, client: &str, only: holds::Only) {
+/// [`release_locked`] for a tab in the workspace's current context, behind
+/// any input still on its way to the engine.
+async fn release_hold<C: Context>(
+    entry: &Arc<WorkspaceEntry<Ctx<C>>>,
+    client: &str,
+    only: holds::Only,
+) {
     let _gate = entry.holds.gate(client).lock_owned().await;
     let live = live_tab(entry, client).await;
     let live = live.as_ref().map(|(ws, tab)| (ws, tab.clone()));

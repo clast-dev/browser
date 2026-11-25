@@ -192,6 +192,21 @@ impl WebKitContext {
         .await
     }
 
+    /// Releases the synthetic left button at the last point sent to the
+    /// view. A detached view has already released it.
+    pub async fn release_pointer(&self, tab: &TabId) -> Result<()> {
+        lifecycle::with_tab(self.id, tab, "release pointer", |view, _, reply| {
+            if let Some(at) = pointer::held_at(view) {
+                pointer::send(view.retain(), Mouse::Up(at), move |r| {
+                    let _ = reply.send(r);
+                });
+            } else {
+                let _ = reply.send(Ok(()));
+            }
+        })
+        .await
+    }
+
     /// Whether the tab's view is in a window.
     pub async fn in_window(&self, tab: &TabId) -> Result<bool> {
         lifecycle::with_tab(self.id, tab, "read the view's window", |view, _, reply| {

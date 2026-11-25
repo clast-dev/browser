@@ -10,7 +10,8 @@ use clast_browser_engine::{EVENT_BUFFER, EngineError, Result, TabEvent, TabId, T
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::{MainThreadMarker, MainThreadOnly, sel};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{NSView, NSWindow};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_web_kit::{
     WKMediaCaptureState, WKMediaPlaybackState, WKWebView, WKWebViewConfiguration,
@@ -47,6 +48,30 @@ struct Tab {
     delegate: Retained<NavigationDelegate>,
 }
 
+define_class!(
+    // SAFETY: WKWebView is subclassable and owned by the AppKit thread.
+    #[unsafe(super(WKWebView))]
+    #[name = "ClastPageView"]
+    #[thread_kind = MainThreadOnly]
+    struct PageView;
+
+    impl PageView {
+        #[unsafe(method(viewWillMoveToSuperview:))]
+        fn will_move_to_superview(&self, parent: Option<&NSView>) {
+            crate::pointer::release_now(self);
+            // SAFETY: forward AppKit's lifecycle callback to WebKit.
+            unsafe { msg_send![super(self), viewWillMoveToSuperview: parent] }
+        }
+
+        #[unsafe(method(viewWillMoveToWindow:))]
+        fn will_move_to_window(&self, window: Option<&NSWindow>) {
+            crate::pointer::release_now(self);
+            // SAFETY: forward AppKit's lifecycle callback to WebKit.
+            unsafe { msg_send![super(self), viewWillMoveToWindow: window] }
+        }
+    }
+);
+
 impl Tab {
     fn new(mtm: MainThreadMarker, id: TabId, context: &NativeContext) -> Self {
         let frame = NSRect::new(NSPoint::ZERO, NSSize::new(1280.0, 720.0));
@@ -60,8 +85,9 @@ impl Tab {
             let picker = Picker::install(&config, id.clone(), context.events.downgrade());
             let metadata = Metadata::new(id.clone(), context.metadata.downgrade());
             let delegate = NavigationDelegate::new(mtm, picker, metadata);
-            let view =
-                WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config);
+            let view: Retained<PageView> =
+                msg_send![PageView::alloc(mtm), initWithFrame: frame, configuration: &*config];
+            let view = Retained::into_super(view);
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             delegate.observe(&view);
             (view, delegate)
@@ -77,6 +103,7 @@ impl Tab {
 
 impl Drop for Tab {
     fn drop(&mut self) {
+        crate::pointer::release_now(&self.view);
         self.delegate.unobserve(&self.view);
         self.delegate.picker().close(&self.view);
         self.delegate.close(&self.id.0);
