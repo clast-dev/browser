@@ -1189,6 +1189,17 @@ impl HostSession {
             }
             _ => None,
         };
+        // A host with no dialog open makes the one cached when the call was
+        // queued stale. One the host reported after that is newer: it stays.
+        if let wire::HostOutcome::Error(e) = &outcome
+            && e.code == wire::ErrorCode::NoDialog
+            && let Ok(t) = st.tab(&tab)
+            && t.dialogs_opened == p.dialogs_opened
+            && t.dialog.take().is_some()
+        {
+            // Sent under the lock, so events keep the order the state changed in.
+            self.shared.emit(&tab, TabEventKind::DialogClosed);
+        }
         drop(st);
         if let Waiter::Caller(tx) = p.waiter {
             let _ = tx.send((mapped, p.ref_epoch, outcome, dialog));
@@ -1493,15 +1504,8 @@ impl Context for HostedContext {
             accept,
             text: text.map(str::to_owned),
         };
-        let answered = self.done(tab, op).await;
-        // A host with none open means the cached one is stale.
-        if matches!(answered, Err(EngineError::NoDialog(_)))
-            && let Ok(t) = self.shared.lock().tab(tab)
-            && t.dialog.take().is_some()
-        {
-            self.shared.emit(tab, TabEventKind::DialogClosed);
-        }
-        answered
+        // A `no_dialog` answer clears the stale cached dialog in `reply`.
+        self.done(tab, op).await
     }
 
     /// Wakes a sleeping view first, so the host has one to mount.

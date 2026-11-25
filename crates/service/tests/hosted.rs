@@ -1493,6 +1493,110 @@ async fn a_dialog_closed_right_after_the_answer_still_means_the_call_ran() {
     }
 }
 
+/// #851: the person closed the dialog before the host saw the answer, and
+/// the page opened another before the caller resumed. The new one stays.
+#[tokio::test]
+async fn a_dialog_opened_right_after_no_dialog_still_gates_the_tab() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "input", "dialogs"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = log.clone();
+    tokio::spawn(async move {
+        let mut open: Option<&str> = None;
+        while let Ok(Some(call)) = calls.next_call().await {
+            seen.lock().unwrap().push(call.call.clone());
+            let opened = |message: &str| HostEvent::DialogOpened {
+                dialog: HostDialog {
+                    kind: DialogKind::Alert,
+                    message: message.into(),
+                    default_prompt: None,
+                },
+            };
+            let refused = |code| ErrorBody {
+                code,
+                message: "dialog".into(),
+            };
+            match &call.call {
+                HostOp::Snapshot { .. } => {
+                    let snapshot = HostResult::Snapshot {
+                        url: "http://fixture.test/a".into(),
+                        content: "- button \"Ask\" [ref=e1]".into(),
+                    };
+                    sender.reply(call.id, 1, Ok(snapshot)).await.unwrap();
+                }
+                HostOp::Click { .. } => {
+                    open = Some("first");
+                    sender.event(&call.tab, opened("first")).await.unwrap();
+                    let error = refused(ErrorCode::DialogOpen);
+                    sender.reply(call.id, 1, Err(error)).await.unwrap();
+                }
+                // The person closed "first" unseen; the page opens "second"
+                // right after the answer.
+                HostOp::AnswerDialog { .. } if open == Some("first") => {
+                    open = Some("second");
+                    let error = refused(ErrorCode::NoDialog);
+                    sender.reply(call.id, 1, Err(error)).await.unwrap();
+                    sender.event(&call.tab, opened("second")).await.unwrap();
+                }
+                HostOp::AnswerDialog { .. } => {
+                    open = None;
+                    sender
+                        .event(&call.tab, HostEvent::DialogClosed)
+                        .await
+                        .unwrap();
+                    sender
+                        .reply(call.id, 1, Ok(HostResult::Done))
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    sender
+                        .reply(call.id, 1, Ok(HostResult::Done))
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let ask = ref_of(&agent.snapshot(&tab).await.unwrap().content.text);
+    let mut dialog_events = Vec::new();
+    for _ in 0..20 {
+        let Err(Error::DialogOpened(_)) = agent.click(&tab, &ask).await else {
+            panic!("the click opened a dialog")
+        };
+        let error = agent.answer_dialog(&tab, true, None).await.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::NoDialog), "{error}");
+        // "second" still gates the tab: refused here, never sent.
+        let sent = log.lock().unwrap().len();
+        let error = within("the gated click", agent.click(&tab, &ask))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::DialogOpen), "{error}");
+        assert!(error.to_string().contains("second"), "{error}");
+        assert_eq!(log.lock().unwrap().len(), sent, "nothing reached the host");
+        agent.answer_dialog(&tab, true, None).await.unwrap();
+        for _ in 0..4 {
+            let event = next_event(&mut events, |e| {
+                matches!(e, Event::DialogOpened { .. } | Event::DialogClosed { .. })
+            })
+            .await;
+            dialog_events.push(match event {
+                Event::DialogOpened { dialog, .. } => dialog.message.text,
+                _ => "closed".to_owned(),
+            });
+        }
+    }
+    let round = ["first", "closed", "second", "closed"];
+    assert_eq!(dialog_events, round.repeat(20));
+}
+
 #[tokio::test]
 async fn press_and_fill_reach_a_host_that_declares_them() {
     let env = start().await;
