@@ -440,7 +440,9 @@ points inside an element, named in the element's own frame (#817):
   it between two events. A hover reaches the page while the shell's window
   is not key, and the page sees `buttons` 0 for it and 1 during a press.
   A host also declares `pointer_hold` to support `down` across calls.
-  Hosted WebKit needs unit page zoom and rounds wheel deltas to whole CSS
+  Hosted WebKit needs unit page zoom for pointer input and element
+  screenshots. Its screenshots can capture elements that fit inside the
+  view after scrolling. It rounds wheel deltas to whole CSS
   pixels. Its wheel scrolls the page but not yet an inner `overflow` scroller. Before
   placing, it scrolls the element into view and then the page, not an inner
   scroller that clips the points: such a point answers `covered`. Pointer input is lease-blocked and checked
@@ -453,8 +455,8 @@ points inside an element, named in the element's own frame (#817):
   drag the same way. Click, hover, wheel and scroll are single actions and
   still finish. On hosted WebKit the release is queued to the shell ahead
   of any later call.
-- Points read off an element screenshot: on Chromium, `screenshot` of a
-  ref (SDK `screenshot_of(tab, Area::Element(ref))`, MCP `screenshot` with
+- Points read off an element screenshot: on Chromium and hosted WebKit,
+  `screenshot` of a ref (SDK `screenshot_of(tab, Area::Element(ref))`, MCP `screenshot` with
   `ref`, CLI `screenshot TAB FILE --ref REF`) captures the border box at
   CSS scale and replies with `element`: `scale` (image px per CSS px, 1),
   `content` (the content box inside the image, in image px) and an
@@ -466,9 +468,9 @@ content.y) / scale)` with `origin: content`. Pass the id as `pointer`'s
   another tab, ref or page revision), the call fails with
   `geometry_changed` before any scroll or event. Scrolling the page or
   moving the element, by layout or a translation, keeps the observation
-  valid. A rotated, skewed, scaled or framed element gets no `element`
-  (its image is not its frame), and its points answer `transformed` as
-  before. Workflows take no observation.
+  valid. Older hosts can return the PNG without `element`. Rotated, skewed,
+  scaled or framed elements have no `element` mapping. Workflows take no
+  observation.
 - `down`, `move` and `up` (at `x`, `y`) hold the left button across calls.
   `down` presses it and leaves it down, `move` moves the pointer (a drag
   segment while the button is down, a plain move otherwise) and `up` moves

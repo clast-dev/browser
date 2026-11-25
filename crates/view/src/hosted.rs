@@ -10,8 +10,8 @@ use clast_browser_engine::{
 };
 use clast_browser_engine_webkit::{LoadPhase, LoadStatus, Mouse, TabMetadata, WebKitContext};
 use clast_browser_sdk::host::{
-    HostCall, HostCalls, HostEvent, HostOp, HostResult, HostSender, MarkerTarget, MouseEvent,
-    ViewState,
+    HostCall, HostCalls, HostElementShot, HostEvent, HostOp, HostResult, HostSender, MarkerTarget,
+    MouseEvent, ViewState,
 };
 use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, LoadState, Tab};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
@@ -747,10 +747,15 @@ impl HostedViews {
                         clast_browser_engine::Area::Element(reference.clone())
                     }
                 };
-                let screenshot = ctx.screenshot(page, &area).await?;
+                let screenshot = ctx.capture(page, area, true).await?;
                 captured = Some(screenshot.revision);
                 HostResult::Screenshot {
                     png_base64: STANDARD.encode(screenshot.png),
+                    element: screenshot.element.map(|element| HostElementShot {
+                        rect: element.frame.rect,
+                        style: element.frame.style,
+                        content: element.content,
+                    }),
                 }
             }
             HostOp::Console => return Err(EngineError::Unsupported(Capability::Console)),

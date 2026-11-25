@@ -276,18 +276,6 @@
 		return previous;
 	}
 
-	if (operation === 'element') {
-		const node = state.nodes.get(argument);
-		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
-		if (visualViewport?.scale !== 1) return JSON.stringify({ status: 'unsupported' });
-		// WebKit captures only what lies inside the view's bounds.
-		node.scrollIntoView?.(instantScroll);
-		const box = node.getBoundingClientRect();
-		if (!box.width || !box.height || getComputedStyle(node).visibility !== 'visible') {
-			return JSON.stringify({ status: 'hidden' });
-		}
-		return JSON.stringify({ status: 'ok', rect: [box.x, box.y, box.width, box.height] });
-	}
 	if (operation === 'value') {
 		// An emptied editable element keeps one placeholder <br>, which is no
 		// text; a newline held as text, or several line breaks, are.

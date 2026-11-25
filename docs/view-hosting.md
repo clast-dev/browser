@@ -362,8 +362,13 @@ operation to exercise.
 - The first version forwards `open_tab`, `close_tab`, `navigate`, `back`,
   `forward`, `reload`, `stop`, `snapshot`, `click`, `type`, `press`, `fill`,
   `select_option`, `paste`, `place` and `mouse` (for `pointer`), `answer_dialog`, `screenshot`, `console`, `network`, `pick_start`, `pick_cancel`, `find_anchor`,
-  `set_markers` and `wake`. Takeover, `locate`, response bodies and the
-  Chromium traces and recordings answer `unsupported` on a hosted workspace.
+  `set_markers` and `wake`. An element `screenshot` reply can include
+  `element: { rect, style, content }`: the frame from the same geometry
+  helpers as `place`, and the content box in the CSS-scale PNG. The
+  service binds that frame to the tab, ref and revision to make the
+  observation. Older hosts omit the optional field. Takeover, `locate`,
+  response bodies and the Chromium traces and recordings answer
+  `unsupported` on a hosted workspace.
 - Hosted refs include a scope and document revision (`e1~0.2`). A ref from
   before a document change, hand-back or reattach answers `stale_ref`.
   If the document changes between dispatch and the host's revision check,
@@ -525,8 +530,11 @@ cargo run --locked -p clast-browser-view --example embedded -- \
 The acceptance harness uses SDK clients and a real daemon. It checks
 navigation across tabs, history and Stop, page-initiated navigation, native
 picker input, AppKit resize and focus, inspector opt-in, view sleep and wake,
-and host disconnect and reattach. With inspection enabled, it
-checks for listening TCP sockets in the fixture and daemon process trees.
+and host disconnect and reattach. It reads a canvas pixel from a CSS-scale
+element screenshot, clicks it with the observation, then verifies that a
+resize makes the same observation return `geometry_changed`. With
+inspection enabled, it checks for listening TCP sockets in the fixture
+and daemon process trees.
 The check covers processes reachable via parent PID. WebKit XPC helpers
 parented by launchd fall outside those trees.
 

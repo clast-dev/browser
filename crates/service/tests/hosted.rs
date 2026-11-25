@@ -371,6 +371,7 @@ async fn run(
         // A capture bigger than a client's request limit.
         HostOp::Screenshot { .. } => Ok(HostResult::Screenshot {
             png_base64: "QUJD".repeat(1 << 20),
+            element: None,
         }),
         HostOp::Type { .. } => Ok(HostResult::Done),
         HostOp::PickStart => done(ctx.pick_start(&tab).await),

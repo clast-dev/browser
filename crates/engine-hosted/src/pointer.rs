@@ -18,6 +18,7 @@ pub(crate) const INPUT: &str = "native";
 struct Placed {
     points: Vec<[f64; 2]>,
     frame: Frame,
+    revision: u64,
 }
 
 /// Queues cleanup ahead of later input when a gesture or release is
@@ -130,9 +131,9 @@ impl HostedContext {
         // another frame shape are refused as that. Checked again after the
         // scroll and after the hover move, which can resize the element too.
         let observed = frame.observed;
-        let revision = self.shared.lock().tab(tab)?.revision;
-        let stale =
-            |now: &Frame| observed.is_some_and(|o| now.observation(&tab.0, r, revision) != o);
+        let stale = |now: &Placed| {
+            observed.is_some_and(|o| now.frame.observation(&tab.0, r, now.revision) != o)
+        };
         let unobserved = |ran: &str| {
             refused(
                 r,
@@ -144,15 +145,15 @@ impl HostedContext {
                 INPUT,
             )
         };
-        if observed.is_some() && stale(&self.place(tab, r, &[], frame, false).await?.frame) {
+        if observed.is_some() && stale(&self.place(tab, r, &[], frame, false).await?) {
             return Err(unobserved("no event was sent"));
         }
-        if matches!(pointer, Pointer::ScrollIntoView) {
-            return self.place(tab, r, &[], frame, true).await.map(drop);
-        }
         let placed = self.place(tab, r, &points, frame, true).await?;
-        if stale(&placed.frame) {
+        if stale(&placed) {
             return Err(unobserved("only the scroll ran, no pointer event was sent"));
+        }
+        if matches!(pointer, Pointer::ScrollIntoView) {
+            return Ok(());
         }
         let first = placed.points[0];
         let held = self.shared.lock().tab(tab)?.pointer_held;
@@ -173,7 +174,7 @@ impl HostedContext {
             _ => {}
         }
         let placed = self.settle(tab, r, &points, frame, first).await?;
-        if stale(&placed.frame) {
+        if stale(&placed) {
             return Err(unobserved("only the move ran, nothing was pressed"));
         }
         let [x, y] = placed.points[0];
@@ -349,6 +350,7 @@ impl HostedContext {
             } if placed.len() == points.len() => Ok(Placed {
                 points: placed,
                 frame: Frame { rect, style },
+                revision: answer.revision,
             }),
             other => Err(unexpected(&other)),
         }
@@ -360,7 +362,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use clast_browser_engine::Context;
+    use clast_browser_engine::{Area, Context};
 
     use super::*;
     use crate::{HostSession, Timing, ref_suffix};
@@ -383,7 +385,12 @@ mod tests {
         let mut session = ctx
             .attach(
                 "webkit",
-                &["open".into(), "pointer".into(), "pointer_hold".into()],
+                &[
+                    "open".into(),
+                    "pointer".into(),
+                    "pointer_hold".into(),
+                    "screenshot".into(),
+                ],
             )
             .unwrap();
         let opening = tokio::spawn({
@@ -423,6 +430,69 @@ mod tests {
 
     fn done() -> wire::HostOutcome {
         result(wire::HostResult::Done)
+    }
+
+    #[tokio::test]
+    async fn a_resized_screenshot_frame_refuses_pointer_before_any_mouse_event() {
+        let (ctx, mut session, tab, r) = with_tab().await;
+        let screenshot = tokio::spawn({
+            let (ctx, tab, r) = (ctx.clone(), tab.clone(), r.clone());
+            async move { ctx.screenshot(&tab, &Area::Element(r)).await }
+        });
+        let rect = [10.0, 10.0, 120.0, 100.0];
+        let style = "0px".to_owned();
+        let content = [0.0, 0.0, 120.0, 100.0];
+        let op = answer(
+            &mut session,
+            result(wire::HostResult::Screenshot {
+                png_base64: "QUJD".into(),
+                element: Some(wire::HostElementShot {
+                    rect,
+                    style: style.clone(),
+                    content,
+                }),
+            }),
+        )
+        .await;
+        assert_eq!(
+            op,
+            wire::HostOp::Screenshot {
+                area: wire::Area::Element("e1".into())
+            }
+        );
+        let shot = screenshot.await.unwrap().unwrap();
+        let observation = Frame { rect, style }.observation(&tab.0, &r, shot.revision);
+        assert_eq!(shot.png, b"ABC");
+        assert_eq!(
+            shot.element,
+            Some(clast_browser_engine::ElementShot {
+                scale: 1.0,
+                content,
+                observation
+            })
+        );
+        let click = tokio::spawn({
+            let (ctx, tab, r) = (ctx.clone(), tab.clone(), r.clone());
+            async move {
+                let frame = PointFrame {
+                    observed: Some(observation),
+                    ..PointFrame::default()
+                };
+                ctx.pointer(&tab, &r, &Pointer::Click([20.0, 20.0]), frame)
+                    .await
+            }
+        });
+        let op = answer(&mut session, placed(vec![])).await;
+        assert!(
+            matches!(op, wire::HostOp::Place { points, scroll: false, .. } if points.is_empty())
+        );
+        assert!(matches!(
+            click.await.unwrap(),
+            Err(EngineError::PointRefused(_, Refusal::GeometryChanged, detail))
+                if detail.contains("no event was sent") && detail.contains("input: native")
+        ));
+        let next = tokio::time::timeout(Duration::from_millis(50), session.next_call()).await;
+        assert!(next.is_err(), "no mouse event is queued");
     }
 
     #[tokio::test]

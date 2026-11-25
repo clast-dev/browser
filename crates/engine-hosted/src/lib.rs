@@ -17,11 +17,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
     Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Dialog, DialogKind,
-    EVENT_BUFFER, Engine, EngineError, Level, LoadState, NetworkRequest, PageSnapshot, PickedRefs,
-    PointFrame, Pointer, Recorded, Refusal, Result, Screenshot, SelectedOption, TabEvent,
-    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, Usage,
+    EVENT_BUFFER, ElementShot, Engine, EngineError, Level, LoadState, NetworkRequest, PageSnapshot,
+    PickedRefs, PointFrame, Pointer, Recorded, Refusal, Result, Screenshot, SelectedOption,
+    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, Usage,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -1648,23 +1649,38 @@ impl Context for HostedContext {
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
-        let area = match area {
+        let host_area = match area {
             Area::Viewport => wire::Area::Viewport,
             Area::FullPage => wire::Area::FullPage,
             Area::Element(r) => wire::Area::Element(r.clone()),
         };
         let answer = self
-            .page_call(tab, wire::HostOp::Screenshot { area })
+            .page_call(tab, wire::HostOp::Screenshot { area: host_area })
             .await?;
         match answer.result {
-            wire::HostResult::Screenshot { png_base64 } => {
+            wire::HostResult::Screenshot {
+                png_base64,
+                element,
+            } => {
                 let png = base64::engine::general_purpose::STANDARD
                     .decode(png_base64)
                     .map_err(|e| EngineError::Engine(format!("host screenshot: {e}")))?;
+                let element = match (area, element) {
+                    (Area::Element(r), Some(shot)) => Some(ElementShot {
+                        scale: 1.0,
+                        content: shot.content,
+                        observation: Frame {
+                            rect: shot.rect,
+                            style: shot.style,
+                        }
+                        .observation(&tab.0, r, answer.revision),
+                    }),
+                    _ => None,
+                };
                 Ok(Screenshot {
                     png,
                     revision: answer.revision,
-                    element: None,
+                    element,
                 })
             }
             other => Err(unexpected(&other)),

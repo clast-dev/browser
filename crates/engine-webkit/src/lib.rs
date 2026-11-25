@@ -27,6 +27,7 @@ use navigation::Navigation;
 use page::Action;
 
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
+pub use page::{CapturedElement, CapturedShot};
 pub use pointer::{Mouse, Placement};
 
 /// An async handle to native WebKit contexts on the process's main thread.
@@ -99,6 +100,20 @@ fn require_window(windowed: bool, view: &WKWebView, tab: &TabId) -> Result<()> {
 }
 
 impl WebKitContext {
+    /// With `css_element`, captures elements at CSS scale and returns their
+    /// sampled frame when it maps to the image.
+    pub async fn capture(
+        &self,
+        tab: &TabId,
+        area: Area,
+        css_element: bool,
+    ) -> Result<CapturedShot> {
+        lifecycle::with_tab(self.id, tab, "screenshot", move |view, delegate, reply| {
+            page::screenshot(view, delegate.clone(), area, css_element, reply);
+        })
+        .await
+    }
+
     /// From now on, click, type, press and fill fail with
     /// [`EngineError::ViewNotMounted`] on a view that is in no window.
     /// A host app that shows one tab at a time asks for this: its other
@@ -325,11 +340,12 @@ impl Context for WebKitContext {
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
-        let area = area.clone();
-        lifecycle::with_tab(self.id, tab, "screenshot", move |view, delegate, reply| {
-            page::screenshot(view, delegate.clone(), area, reply);
+        let shot = self.capture(tab, area.clone(), false).await?;
+        Ok(Screenshot {
+            png: shot.png,
+            revision: shot.revision,
+            element: None,
         })
-        .await
     }
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {

@@ -410,6 +410,8 @@ pub enum HostResult {
     },
     Screenshot {
         png_base64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        element: Option<HostElementShot>,
     },
     Console {
         messages: Vec<HostConsoleMessage>,
@@ -450,6 +452,18 @@ pub enum HostResult {
         rect: [f64; 4],
         style: String,
     },
+}
+
+/// Geometry sampled with a CSS-scale element screenshot. The service
+/// binds it to the public tab, ref and revision to make the observation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostElementShot {
+    /// The CSS border box in the viewport, and the frame's opaque style
+    /// signature, as in `HostResult::Placed`.
+    pub rect: [f64; 4],
+    pub style: String,
+    /// The content box `[x, y, width, height]` inside the image.
+    pub content: [f64; 4],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2709,6 +2723,17 @@ mod tests {
             area: Area::Viewport
         }));
         assert!(!mutates(HostOp::Wake));
+    }
+
+    #[test]
+    fn a_legacy_host_screenshot_reply_has_no_element_mapping() {
+        let json = r#"{"kind":"screenshot","png_base64":"QUJD"}"#;
+        let reply = HostResult::Screenshot {
+            png_base64: "QUJD".into(),
+            element: None,
+        };
+        assert_eq!(serde_json::from_str::<HostResult>(json).unwrap(), reply);
+        assert_eq!(serde_json::to_string(&reply).unwrap(), json);
     }
 
     #[test]

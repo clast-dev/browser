@@ -4,16 +4,16 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, Gesture, InputPath, LoadState, Notice, Origin, Subscription, Tab,
-    Unit, WorkspaceGrant,
+    Area, Client, ErrorCode, Event, Gesture, InputPath, LoadState, Notice, Origin, Subscription,
+    Tab, Unit, WorkspaceGrant,
 };
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSView,
-    NSWindow, NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSScreen,
+    NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSDate, NSError, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 use objc2_web_kit::WKWebView;
@@ -146,6 +146,46 @@ pub(super) fn run() {
         sdk_pointer_reaches_the_hosted_view(&mut clients, &tab),
     );
     println!("sdk_pointer_reaches_the_hosted_view passed");
+    let shot_window = test_window(mtm, NSWindowStyleMask::Titled);
+    shot_window.center();
+    if let Some(screen) = NSScreen::screens(mtm)
+        .to_vec()
+        .into_iter()
+        .find(|screen| screen.backingScaleFactor() > 1.0)
+    {
+        let display = screen.visibleFrame();
+        let mut frame = shot_window.frame();
+        frame.origin.x = display.origin.x + (display.size.width - frame.size.width) / 2.0;
+        frame.origin.y = display.origin.y + (display.size.height - frame.size.height) / 2.0;
+        shot_window.setFrame_display(frame, true);
+    }
+    shot_window.orderFrontRegardless();
+    let shot_parent = shot_window.contentView().unwrap();
+    let tab = drive(&runtime, clients.app.open_tab(Some(&pointer_page()))).unwrap();
+    host.mount(&tab, &shot_parent, FRAME).unwrap();
+    let view = shot_parent
+        .subviews()
+        .firstObject()
+        .unwrap()
+        .downcast::<WKWebView>()
+        .unwrap();
+    let board = drive(
+        &runtime,
+        sdk_element_screenshot_maps_to_pointer(&mut clients, &tab),
+    );
+    evaluate(
+        &view,
+        "document.querySelector('#board').style.width = '280px'",
+    );
+    drive(
+        &runtime,
+        stale_screenshot_refuses_pointer(&mut clients, &tab, board),
+    );
+    println!(
+        "sdk_element_screenshot_maps_to_pointer passed at backing scale {}",
+        shot_window.backingScaleFactor()
+    );
+    shot_window.close();
     let tab = drive(&runtime, clients.app.open_tab(Some(&pointer_page()))).unwrap();
     host.mount(&tab, &parent, FRAME).unwrap();
     drive(
@@ -449,6 +489,100 @@ async fn pointer_board(client: &mut Client, tab: &Tab) -> String {
         .and_then(|(_, rest)| rest.split_once(']'))
         .map(|(r, _)| r.to_owned())
         .unwrap_or_else(|| panic!("no board: {snapshot}"))
+}
+
+async fn sdk_element_screenshot_maps_to_pointer(
+    clients: &mut Clients,
+    tab: &Tab,
+) -> (String, Gesture, String) {
+    let board = pointer_board(&mut clients.agent, tab).await;
+    let shot = clients
+        .agent
+        .screenshot_of(tab, Area::Element(board.clone()))
+        .await
+        .unwrap();
+    let element = shot.element.expect("host measures the screenshot's frame");
+    assert_eq!(element.scale, 1.0);
+    let crop = element.content;
+    assert_eq!(
+        [crop.x, crop.y, crop.width, crop.height],
+        [15.0, 15.0, 300.0, 200.0]
+    );
+
+    let mut reader = png::Decoder::new(std::io::Cursor::new(shot.png))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((info.width, info.height), (330, 230));
+    let red: Vec<_> = pixels[..info.buffer_size()]
+        .chunks_exact(info.color_type.samples())
+        .enumerate()
+        .filter(|(_, pixel)| pixel[0] > 220 && pixel[1] < 40 && pixel[2] < 40)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(red.len(), 9, "the fixture paints a 3x3 red mark");
+    let width = info.width as usize;
+    let x = (red[4] % width) as f64 - crop.x;
+    let y = (red[4] / width) as f64 - crop.y;
+    assert_eq!((x, y), (217.0, 133.0));
+    let click = Gesture::Click { x, y };
+    assert_eq!(
+        clients
+            .agent
+            .pointer_observed(
+                tab,
+                &board,
+                click.clone(),
+                Origin::Content,
+                Unit::Px,
+                Some(&element.observation)
+            )
+            .await
+            .unwrap(),
+        InputPath::Native
+    );
+    eventually(async {
+        loop {
+            let page = clients.agent.snapshot(tab).await.unwrap().content.text;
+            if let Some((_, tail)) = page.rsplit_once("click ") {
+                let point = tail.split(['"', ' ']).next().unwrap();
+                let (at_x, at_y) = point.split_once(',').unwrap();
+                let at_x = at_x.parse::<f64>().unwrap();
+                let at_y = at_y.parse::<f64>().unwrap();
+                assert!(
+                    (at_x - x).abs() <= 1.0 && (at_y - y).abs() <= 1.0,
+                    "clicked ({at_x}, {at_y}), expected ({x}, {y})"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    (board, click, element.observation)
+}
+
+async fn stale_screenshot_refuses_pointer(
+    clients: &mut Clients,
+    tab: &Tab,
+    (board, click, observation): (String, Gesture, String),
+) {
+    let error = clients
+        .agent
+        .pointer_observed(
+            tab,
+            &board,
+            click,
+            Origin::Content,
+            Unit::Px,
+            Some(&observation),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::GeometryChanged), "{error}");
+    assert!(error.to_string().contains("no event was sent"), "{error}");
+    clients.app.close_tab(tab).await.unwrap();
 }
 
 async fn pointer_at(client: &mut Client, tab: &Tab, board: &str, gesture: Gesture) {
