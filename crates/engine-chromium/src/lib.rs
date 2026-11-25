@@ -165,8 +165,12 @@ const UPLOAD_CHUNK: &str = "function (attempt, file, chunk) {
     return '';
 }";
 
-/// Run on the file input in an isolated world: drops a staged attempt.
-const UPLOAD_DROP: &str = "function () { delete this.__clastUpload; return ''; }";
+/// Run on the file input in an isolated world: drops what `attempt` staged,
+/// and nothing a later attempt did.
+const UPLOAD_DROP: &str = "function (attempt) {
+    if (this.__clastUpload?.attempt === attempt) delete this.__clastUpload;
+    return '';
+}";
 
 /// Run on the file input in an isolated world with each file's name and
 /// type: builds the files from `attempt`'s chunks, sets them, and sends
@@ -1432,17 +1436,21 @@ impl Shared {
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
         let node = self.element(tab, r).await?;
-        let group = "clast-upload";
+        static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+        let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        // Its own group: a release deferred past a dialog must not free a
+        // later upload's element.
+        let group = format!("clast-upload-{attempt}");
+        // The element whose copy a dialog kept this from dropping (#855).
+        let mut stranded = None;
         let reply = async {
-            let object = self.isolated_element(tab, r, node, group).await?;
+            let object = self.isolated_element(tab, r, node, &group).await?;
             let checked = self
                 .on_isolated(tab, &object, UPLOAD_CHECK, json!([{ "value": files.len() }]))
                 .await?;
             if checked != "{}" {
                 return Ok(checked);
             }
-            static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
-            let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
             let sent = async {
                 let encoder = &base64::engine::general_purpose::STANDARD;
                 for (i, file) in files.iter().enumerate() {
@@ -1466,7 +1474,12 @@ impl Shared {
             .await;
             if let Err(e) = sent {
                 // A dialog or a slow call stopped it: free the page's copy.
-                let _ = self.on_isolated(tab, &object, UPLOAD_DROP, json!([])).await;
+                let dropped = self
+                    .on_isolated(tab, &object, UPLOAD_DROP, json!([{ "value": attempt }]))
+                    .await;
+                if let Err(EngineError::DialogOpen(_)) = dropped {
+                    stranded = Some(object);
+                }
                 return Err(e);
             }
             let meta: Vec<_> = files
@@ -1475,16 +1488,32 @@ impl Shared {
                 .collect();
             let commit = UPLOAD_COMMIT.replace("UPLOAD_CHECK_FN", UPLOAD_CHECK);
             let args = json!([{ "value": attempt }, { "value": meta }]);
-            self.on_isolated(tab, &object, &commit, args).await
+            let committed = self.on_isolated(tab, &object, &commit, args).await;
+            if let Err(EngineError::DialogOpen(_)) = committed {
+                // It may never have run: its copy stays until it is dropped.
+                stranded = Some(object);
+            }
+            committed
         }
         .await;
-        let _ = self
-            .call(
-                tab,
-                "Runtime.releaseObjectGroup",
-                json!({ "objectGroup": group }),
-            )
-            .await;
+        let release = (
+            "Runtime.releaseObjectGroup",
+            json!({ "objectGroup": group }),
+        );
+        if let Some(object) = stranded {
+            // Under a dialog the page takes neither: both wait for it to go.
+            let drop = json!({
+                "objectId": object,
+                "functionDeclaration": UPLOAD_DROP,
+                "arguments": [{ "value": attempt }],
+                "returnByValue": true,
+            });
+            self.after_dialog_all(tab, vec![("Runtime.callFunctionOn", drop), release]);
+        } else if let Err(EngineError::DialogOpen(_)) =
+            self.call(tab, release.0, release.1.clone()).await
+        {
+            self.after_dialog(tab, release.0, release.1);
+        }
         let reply: Value = serde_json::from_str(&reply?)
             .map_err(|_| EngineError::Engine("could not set the file input".into()))?;
         // A commit that ran succeeded, even if the page's change handler
@@ -1617,12 +1646,19 @@ impl Shared {
     /// under a dialog (Chromium drops input queued behind a blocked page),
     /// and that must still happen.
     fn after_dialog(&self, tab: &Tab, method: &'static str, params: Value) {
+        self.after_dialog_all(tab, vec![(method, params)]);
+    }
+
+    /// [`Shared::after_dialog`] for several commands, sent in order.
+    fn after_dialog_all(&self, tab: &Tab, commands: Vec<(&'static str, Value)>) {
         let (cdp, session) = (self.cdp.clone(), tab.session.clone());
         let mut shown = tab.revision.dialog();
         tokio::spawn(async move {
             // A tab that goes away clears it too.
             let _ = shown.wait_for(Option::is_none).await;
-            cdp.send_and_forget(Some(&session), method, params);
+            for (method, params) in commands {
+                cdp.send_and_forget(Some(&session), method, params);
+            }
         });
     }
 
@@ -3703,6 +3739,78 @@ mod tests {
         assert!(page.contains("ready") && !page.contains("keyed"), "{page}");
         let none = context.answer_dialog(&tab, true, None).await;
         assert!(matches!(none, Err(EngineError::NoDialog(_))), "{none:?}");
+    }
+
+    /// How many chunks of its first file an upload left on element `r`, in
+    /// the isolated world where they are kept.
+    async fn staged_chunks(context: &ChromiumContext, tab: &TabId, r: &str) -> u64 {
+        const COUNT: &str =
+            "function () { return String(this.__clastUpload?.files?.[0]?.length ?? 0); }";
+        let tab = context.tab(tab).await.unwrap();
+        let node = context.element(&tab, r).await.unwrap();
+        let object = context
+            .isolated_element(&tab, r, node, "probe")
+            .await
+            .unwrap();
+        let count = context.on_isolated(&tab, &object, COUNT, json!([])).await;
+        let _ = context
+            .call(
+                &tab,
+                "Runtime.releaseObjectGroup",
+                json!({ "objectGroup": "probe" }),
+            )
+            .await;
+        count.unwrap().parse().unwrap()
+    }
+
+    /// #855: a dialog that opens while an upload's chunks are on their way
+    /// stops it, and the page cannot take the cleanup then: once the dialog
+    /// is answered, the partial copy is gone from the element.
+    #[tokio::test]
+    async fn an_upload_a_dialog_cuts_short_leaves_no_copy_after_the_answer() {
+        const INPUT: &str = "data:text/html,%3Cinput%20type=file%20aria-label=Doc%3E";
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(Some(INPUT)).await.unwrap();
+        let page = context.snapshot(&tab).await.unwrap().text;
+        let line = page.lines().find(|l| l.contains(r#""Doc""#)).unwrap();
+        let start = line.find("[ref=").unwrap() + 5;
+        let doc = line[start..].split(']').next().unwrap().to_owned();
+        let session = context.tab(&tab).await.unwrap().session.clone();
+        let file = UploadFile {
+            name: "big.bin".into(),
+            mime: String::new(),
+            bytes: vec![0; 50_000_000].into(),
+        };
+
+        let interrupt = async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while staged_chunks(&context, &tab, &doc).await == 0 {
+                assert!(Instant::now() < deadline, "no chunk arrived");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let alert = json!({ "expression": "setTimeout(() => alert('mid'))" });
+            context
+                .cdp
+                .send_and_forget(Some(&session), "Runtime.evaluate", alert);
+            until_dialog(&context, &tab).await
+        };
+        let files = [file];
+        let (uploaded, _) = tokio::join!(context.upload(&tab, &doc, &files), interrupt);
+        // Opened during a chunk's call, or seen before the next one.
+        assert!(
+            matches!(
+                uploaded,
+                Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_))
+            ),
+            "{uploaded:?}"
+        );
+
+        context.answer_dialog(&tab, true, None).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while staged_chunks(&context, &tab, &doc).await != 0 {
+            assert!(Instant::now() < deadline, "the partial copy stayed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// A chord whose key opens a dialog releases its keys once the dialog

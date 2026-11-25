@@ -4,7 +4,7 @@
 //! a client names.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -26,9 +26,48 @@ const MAX_NAME: usize = 255;
 #[derive(Default)]
 struct Inner {
     staged: HashMap<String, Staged>,
+    /// Bytes of uploads no longer staged that an engine still holds: a
+    /// commit's task can outlive its request, so they stay counted against
+    /// [`MAX_UPLOAD_STAGED`] until it lets go. A weak reference keeps the
+    /// allocation itself, so [`sweep`] reaps them every [`REAP_TIME`].
+    held: Vec<(Weak<[u8]>, u64)>,
     /// A task is waiting to discard expired uploads; it ends when none
-    /// are left.
+    /// are left, staged or held.
     sweeping: bool,
+    /// Wakes the sweeper when bytes start being held.
+    wake: Arc<tokio::sync::Notify>,
+}
+
+/// How often bytes an engine held are checked for being let go.
+const REAP_TIME: Duration = Duration::from_secs(1);
+
+impl Inner {
+    /// Forgets the staged uploads `pick` names and those past their time,
+    /// keeping track of the bytes someone else still holds.
+    fn forget(&mut self, mut pick: impl FnMut(&str, &Staged) -> bool) {
+        let held = &mut self.held;
+        let before = held.len();
+        self.staged.retain(|id, s| {
+            let gone = pick(id, s) || s.started.elapsed() >= STAGE_TIME;
+            if let (true, Some(whole)) = (gone, &s.whole)
+                && Arc::strong_count(whole) > 1
+            {
+                held.push((Arc::downgrade(whole), s.size));
+            }
+            !gone
+        });
+        if held.len() > before {
+            self.wake.notify_one();
+        }
+        held.retain(|(w, _)| w.strong_count() > 0);
+    }
+
+    /// Bytes staged or still held by an engine.
+    fn bytes(&self) -> u64 {
+        let staged: u64 = self.staged.values().map(|s| s.size).sum();
+        let held: u64 = self.held.iter().map(|(_, size)| size).sum();
+        staged + held
+    }
 }
 
 struct Staged {
@@ -85,18 +124,17 @@ impl Uploads {
             return Err(bad(format!("a file is at most {MAX_UPLOAD_BYTES} bytes")));
         }
         let mut inner = self.live();
-        let staged = &mut inner.staged;
-        let held: u64 = staged.values().map(|s| s.size).sum();
-        if held + size > MAX_UPLOAD_STAGED || staged.len() >= MAX_ENTRIES {
+        let held = inner.bytes();
+        if held + size > MAX_UPLOAD_STAGED || inner.staged.len() >= MAX_ENTRIES {
             return Err(ErrorBody {
                 code: ErrorCode::Busy,
                 message: format!(
-                    "the workspace has {} uploads and {held} bytes staged, of {MAX_ENTRIES} and {MAX_UPLOAD_STAGED}: commit or discard them, close the connection that staged them, or wait for them to expire",
-                    staged.len()
+                    "the workspace has {} uploads and {held} bytes staged or still being set, of {MAX_ENTRIES} and {MAX_UPLOAD_STAGED}: commit or discard them, close the connection that staged them, or wait for them to expire or finish",
+                    inner.staged.len()
                 ),
             });
         }
-        staged.insert(
+        inner.staged.insert(
             id.clone(),
             Staged {
                 conn,
@@ -184,29 +222,25 @@ impl Uploads {
 
     /// Forgets uploads a commit used.
     pub(crate) fn remove(&self, ids: &[String]) {
-        let mut inner = self.live();
-        for id in ids {
-            inner.staged.remove(id);
-        }
+        self.live().forget(|id, _| ids.iter().any(|i| i == id));
     }
 
     /// Forgets `conn`'s uploads among `ids`; others' and unknown ids are
     /// left alone.
     pub(crate) fn discard(&self, conn: u64, ids: &[String]) {
         self.live()
-            .staged
-            .retain(|id, s| s.conn != conn || !ids.contains(id));
+            .forget(|id, s| s.conn == conn && ids.iter().any(|i| i == id));
     }
 
     /// Forgets the uploads a closed connection staged.
     pub(crate) fn closed(&self, conn: u64) {
-        self.live().staged.retain(|_, s| s.conn != conn);
+        self.live().forget(|_, s| s.conn == conn);
     }
 
     /// The uploads, without those past their time.
     fn live(&self) -> std::sync::MutexGuard<'_, Inner> {
         let mut inner = lock(&self.0);
-        inner.staged.retain(|_, s| s.started.elapsed() < STAGE_TIME);
+        inner.forget(|_, _| false);
         inner
     }
 }
@@ -215,23 +249,28 @@ fn lock(inner: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Discards uploads as they expire, without waiting for another call, and
-/// ends once none are staged.
+/// Discards uploads as they expire and frees bytes an engine let go,
+/// without waiting for another call, and ends once none are staged or held.
 async fn sweep(inner: std::sync::Weak<Mutex<Inner>>) {
     loop {
-        let next = {
+        let (next, wake) = {
             let Some(inner) = inner.upgrade() else { return };
             let mut inner = lock(&inner);
-            inner.staged.retain(|_, s| s.started.elapsed() < STAGE_TIME);
-            match inner.staged.values().map(|s| s.started).min() {
-                Some(oldest) => oldest + STAGE_TIME,
+            inner.forget(|_, _| false);
+            let expires = inner.staged.values().map(|s| s.started + STAGE_TIME);
+            let reap = (!inner.held.is_empty()).then(|| Instant::now() + REAP_TIME);
+            match expires.chain(reap).min() {
+                Some(next) => (next, inner.wake.clone()),
                 None => {
                     inner.sweeping = false;
                     return;
                 }
             }
         };
-        tokio::time::sleep_until(next).await;
+        tokio::select! {
+            () = tokio::time::sleep_until(next) => {}
+            () = wake.notified() => {}
+        }
     }
 }
 
@@ -334,6 +373,53 @@ mod tests {
             start(&u, &format!("e{i}"), 0).unwrap();
         }
         assert_eq!(start(&u, "one-more", 0).unwrap_err().code, ErrorCode::Busy);
+    }
+
+    /// #855: an engine's upload task outlives a request its client drops,
+    /// and the bytes it holds count until it ends.
+    #[tokio::test]
+    async fn bytes_an_engine_still_holds_count_against_the_cap() {
+        let u = Uploads::default();
+        for id in ["u1", "u2"] {
+            start(&u, id, MAX_UPLOAD_BYTES).unwrap();
+            let data = vec![0; MAX_UPLOAD_CHUNK];
+            let mut sent = 0;
+            while sent < MAX_UPLOAD_BYTES {
+                let n = (MAX_UPLOAD_BYTES - sent).min(MAX_UPLOAD_CHUNK as u64) as usize;
+                sent = u.chunk(C, id, sent, &data[..n]).unwrap();
+            }
+        }
+        // The engine's copy of a commit, then the client goes away.
+        let engine = u.files(C, &ids(&["u1"])).unwrap();
+        u.closed(C);
+        start(&u, "u3", MAX_UPLOAD_BYTES).unwrap();
+        assert_eq!(start(&u, "u4", 1).unwrap_err().code, ErrorCode::Busy);
+        drop(engine);
+        start(&u, "u4", MAX_UPLOAD_BYTES).unwrap();
+    }
+
+    /// The weak reference that counts held bytes keeps their allocation,
+    /// so it goes soon after the engine lets go, with no other call; a
+    /// commit nobody else holds leaves none.
+    #[tokio::test(start_paused = true)]
+    async fn bytes_an_engine_let_go_are_freed_without_another_call() {
+        let u = Uploads::default();
+        start(&u, "u1", 1).unwrap();
+        u.chunk(C, "u1", 0, b"a").unwrap();
+        let engine = u.files(C, &ids(&["u1"])).unwrap();
+        u.closed(C);
+        assert_eq!(lock(&u.0).held.len(), 1);
+        drop(engine);
+        tokio::time::sleep(REAP_TIME * 2).await;
+        let inner = lock(&u.0);
+        assert!(inner.held.is_empty() && !inner.sweeping);
+        drop(inner);
+
+        start(&u, "u2", 1).unwrap();
+        u.chunk(C, "u2", 0, b"a").unwrap();
+        drop(u.files(C, &ids(&["u2"])).unwrap());
+        u.remove(&ids(&["u2"]));
+        assert!(lock(&u.0).held.is_empty());
     }
 
     #[tokio::test]
