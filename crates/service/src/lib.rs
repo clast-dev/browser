@@ -1865,7 +1865,7 @@ impl<E: Engine> Service<E> {
                 // Pointer input counts as hold input, like a key press.
                 self.hold_timer(entry, &client);
                 Ok(Reply::Pointed {
-                    input: InputPath::Cdp,
+                    input: input_path(ws.input_path()),
                 })
             }
             Op::KeyDown { tab, key } => {
@@ -3078,7 +3078,16 @@ pub(crate) async fn point<C: Context>(
     }
     match gestures.run(client, call).await {
         Some(done) => done.map_err(fail),
-        None => Err(holds::interrupted(client).into()),
+        None => Err(holds::interrupted(client, ctx.input_path()).into()),
+    }
+}
+
+/// The wire name of an engine's [`Context::input_path`].
+fn input_path(name: &str) -> InputPath {
+    match name {
+        "native" => InputPath::Native,
+        "cdp" => InputPath::Cdp,
+        _ => InputPath::Unknown,
     }
 }
 

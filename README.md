@@ -362,7 +362,7 @@ second deadline and is released with the keys.
 
 The visible shell shows one tab at a time; the others' views are detached,
 and sleeping tabs have none. Input to a hosted tab that is not on screen
-(`click`, `type`, `press`, `fill`, `select_option`, `paste`) answers `view_not_mounted`: no click,
+(`click`, `type`, `press`, `fill`, `select_option`, `paste`, `pointer`) answers `view_not_mounted`: no click,
 key or text reaches the page (a view that leaves mid-call may already have
 focused or selected the target), and a sleeping tab is not woken for it. `select_tab` (SDK:
 `Client::select_tab`, MCP: `select_tab`, CLI: `select TAB`) asks the shell
@@ -426,20 +426,33 @@ points inside an element, named in the element's own frame (#817):
   every move but the last; when it moved, resized or changed shape, the
   button is released where the pointer is and the call fails with
   `geometry_changed`.
-- The reply names the input path (`cdp`: Chromium's trusted input events),
-  and so does the message of every pointer-specific refusal. Held modifiers ([Holding
+- The reply names the input path (`cdp`: Chromium's trusted input events;
+  `native`: mouse events the visible shell sends straight to the tab's page
+  view, which the page sees as trusted), and so does the message of every
+  pointer-specific refusal. Held modifiers ([Holding
   keys](#holding-keys)) apply. Canvases get a ref in snapshots so they can
   be targeted.
-- Chromium only so far: hosts do not declare `pointer` and answer
-  `unsupported`. Pointer input is lease-blocked and checked for holds and the
-  picker like `click`.
+- A host declares `pointer`; one that doesn't answers `unsupported`. Hosted
+  WebKit (the visible shell) sends every gesture but `down`, `move` and `up`
+  as native AppKit mouse events to the page view, never through the window
+  server: the person's cursor, frontmost app and key window stay put. The
+  service drives the gesture one host call per event, so a takeover stops
+  it between two events. A hover reaches the page while the shell's window
+  is not key, and the page sees `buttons` 0 for it and 1 during a press.
+  Hosted WebKit answers `unsupported` for `down`, `move` and `up` (like key
+  holds), needs unit page zoom, rounds wheel deltas to whole CSS pixels, and its
+  wheel scrolls the page but not yet an inner `overflow` scroller. Before
+  placing, it scrolls the element into view and then the page, not an inner
+  scroller that clips the points: such a point answers `covered`. Pointer input is lease-blocked and checked
+  for holds and the picker like `click`.
 - A takeover or a `pick_start` on the tab stops a running drag after the
   event in flight: the button goes up where the pointer is, before the
   person's lease or the picker starts, the rest of the path never runs, and
   the drag (or its workflow step) fails with `interrupted`. It may have had
   partial effects; take a new look before retrying. A disconnect drops the
   drag the same way. Click, hover, wheel and scroll are single actions and
-  still finish. Hosted WebKit comes in a later #817 PR.
+  still finish. On hosted WebKit the release is queued to the shell ahead
+  of any later call.
 - Points read off an element screenshot: on Chromium, `screenshot` of a
   ref (SDK `screenshot_of(tab, Area::Element(ref))`, MCP `screenshot` with
   `ref`, CLI `screenshot TAB FILE --ref REF`) captures the border box at

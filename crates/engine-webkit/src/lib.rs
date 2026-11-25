@@ -11,6 +11,7 @@ mod metadata;
 mod navigation;
 mod page;
 mod picker;
+mod pointer;
 
 use clast_browser_engine::{
     Area, Capability, Chord, Context, Engine, EngineError, MarkerPlacement, MarkerTarget,
@@ -26,6 +27,7 @@ use navigation::Navigation;
 use page::Action;
 
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
+pub use pointer::{Mouse, Placement};
 
 /// An async handle to native WebKit contexts on the process's main thread.
 ///
@@ -107,6 +109,87 @@ impl WebKitContext {
 
     fn windowed(&self) -> bool {
         self.input_needs_window.load(Ordering::Relaxed)
+    }
+
+    /// Maps `points` in the element behind `r`, offsets from its content
+    /// box's corner (border box's with `border`) in CSS pixels (fractions
+    /// of the box with `frac`), to viewport points from one reading, after
+    /// scrolling them into view with `scroll`. A point the pointer cannot
+    /// reach fails with [`EngineError::PointRefused`].
+    pub async fn place(
+        &self,
+        tab: &TabId,
+        r: &str,
+        points: Vec<[f64; 2]>,
+        border: bool,
+        frac: bool,
+        scroll: bool,
+    ) -> Result<Placement> {
+        let (r, windowed, id) = (r.to_owned(), self.windowed(), tab.clone());
+        lifecycle::with_tab(
+            self.id,
+            tab,
+            "place points",
+            move |view, delegate, reply| {
+                if let Err(e) = require_window(windowed, view, &id) {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                let delegate = delegate.clone();
+                let revision = delegate.revision();
+                let reference = r.clone();
+                pointer::place(view, r, points, border, frac, scroll, move |placed| {
+                    // Points read from a document that was replaced meanwhile
+                    // belong to no page the pointer could reach.
+                    let placed = match placed {
+                        Ok(_) if delegate.revision() != revision => {
+                            Err(EngineError::StaleRef(reference))
+                        }
+                        Ok((points, frame)) => Ok(Placement {
+                            points,
+                            frame,
+                            revision,
+                        }),
+                        Err(e) => Err(e),
+                    };
+                    let _ = reply.send(placed);
+                });
+            },
+        )
+        .await
+    }
+
+    /// Sends one native mouse event to the tab's view and returns once the
+    /// page has it.
+    pub async fn mouse(&self, tab: &TabId, mouse: Mouse) -> Result<()> {
+        self.mouse_in(tab, mouse, None).await
+    }
+
+    /// [`Self::mouse`] into the document at `revision` only: checked as
+    /// the event is dispatched, so a document that replaced it after any
+    /// earlier check never gets the event ([`EngineError::StaleRevision`]).
+    pub async fn mouse_in(&self, tab: &TabId, mouse: Mouse, revision: Option<u64>) -> Result<()> {
+        let (windowed, id) = (self.windowed(), tab.clone());
+        lifecycle::with_tab(self.id, tab, "mouse", move |view, delegate, reply| {
+            if let Err(e) = require_window(windowed, view, &id) {
+                // A release the view cannot take still ends the hold.
+                if matches!(mouse, Mouse::Up(_)) {
+                    pointer::forget(view);
+                }
+                let _ = reply.send(Err(e));
+                return;
+            }
+            if revision.is_some_and(|r| r != delegate.revision()) {
+                let _ = reply.send(Err(EngineError::StaleRevision(
+                    "the page changed before the mouse event".into(),
+                )));
+                return;
+            }
+            pointer::send(view.retain(), mouse, move |r| {
+                let _ = reply.send(r);
+            });
+        })
+        .await
     }
 
     /// Whether the tab's view is in a window.

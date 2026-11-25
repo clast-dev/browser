@@ -46,6 +46,13 @@ impl<C: Context> Context for Ctx<C> {
         }
     }
 
+    fn input_path(&self) -> &'static str {
+        match self {
+            Ctx::Local(c) => c.input_path(),
+            Ctx::Hosted(c) => c.input_path(),
+        }
+    }
+
     forward! {
         open_tab(url: Option<&str>) -> TabId;
         tab_info(tab: &TabId) -> TabInfo;

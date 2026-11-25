@@ -401,13 +401,16 @@
 		'switch',
 		'slider',
 		'spinbutton',
-		'treeitem'
+		'treeitem',
+		// Drawn on with pointer input at points inside it (#817).
+		'canvas'
 	]);
 	const tags = new Map(
 		Object.entries({
 			article: 'article',
 			aside: 'complementary',
 			blockquote: 'blockquote',
+			canvas: 'canvas',
 			button: 'button',
 			dialog: 'dialog',
 			dl: 'list',

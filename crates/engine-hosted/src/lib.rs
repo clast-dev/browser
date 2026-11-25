@@ -20,11 +20,13 @@ use base64::Engine as _;
 use clast_browser_engine::{
     Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Dialog, DialogKind,
     EVENT_BUFFER, Engine, EngineError, Level, LoadState, NetworkRequest, PageSnapshot, PickedRefs,
-    Recorded, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo,
-    TabLifecycle, TabLifecycleEvent, TabObserver, Usage,
+    PointFrame, Pointer, Recorded, Refusal, Result, Screenshot, SelectedOption, TabEvent,
+    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, Usage,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+
+mod pointer;
 
 /// Hosted capabilities. The context owns events, budgets and takeover.
 pub const CAPABILITIES: &[Capability] = &[
@@ -38,6 +40,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Fill,
     Capability::SelectOption,
     Capability::Paste,
+    Capability::Pointer,
     Capability::Dialogs,
     Capability::Screenshot,
     Capability::Console,
@@ -65,6 +68,7 @@ pub fn declared_capability(name: &str) -> Option<Capability> {
         "fill" => Capability::Fill,
         "select_option" => Capability::SelectOption,
         "paste" => Capability::Paste,
+        "pointer" => Capability::Pointer,
         "dialogs" => Capability::Dialogs,
         "screenshot" => Capability::Screenshot,
         "console" => Capability::Console,
@@ -170,6 +174,15 @@ impl OutgoingCall {
         let mut st = self.shared.lock();
         if !self.claim.begin() {
             return None;
+        }
+        if let wire::HostOp::Mouse { event } = &self.call
+            && let Ok(t) = st.tab(&TabId(self.tab.clone()))
+        {
+            let (wire::MouseEvent::Move { x, y, .. }
+            | wire::MouseEvent::Down { x, y }
+            | wire::MouseEvent::Up { x, y }
+            | wire::MouseEvent::Wheel { x, y, .. }) = *event;
+            t.pointer_at = Some([x, y]);
         }
         if let Some(h) = st.host.as_mut().filter(|h| h.generation == self.generation) {
             h.writing_since = Some(Instant::now());
@@ -301,6 +314,12 @@ struct Tab {
     /// How many dialogs the host has reported open: a call that finds it
     /// higher on a `dialog_open` answer opened one.
     dialogs_opened: u64,
+    /// The host revision of the document a running pointer gesture placed
+    /// its points in: its mouse events go to that document only.
+    gesture_revision: Option<u64>,
+    /// Where the last mouse event the host began writing put the pointer:
+    /// a gesture dropped part way releases there, not at a move that never left.
+    pointer_at: Option<[f64; 2]>,
 }
 
 impl Tab {
@@ -640,6 +659,7 @@ impl HostedContext {
         let mutates = op.mutates();
         let state = st.tab(tab)?;
         let (host_revision, epoch) = (state.host_revision, state.ref_epoch);
+        let gesture_revision = state.gesture_revision;
         let dialogs_opened = state.dialogs_opened;
         let suffix = ref_suffix(epoch, state.revision);
         let Some(host) = &st.host else {
@@ -655,6 +675,7 @@ impl HostedContext {
             wire::HostOp::Paste { .. } => Some(Capability::Paste),
             wire::HostOp::AnswerDialog { .. } => Some(Capability::Dialogs),
             wire::HostOp::SelectTab => Some(Capability::SelectTab),
+            wire::HostOp::Place { .. } | wire::HostOp::Mouse { .. } => Some(Capability::Pointer),
             _ => None,
         };
         if let Some(capability) = declared
@@ -686,6 +707,7 @@ impl HostedContext {
             | wire::HostOp::Type { r#ref, .. }
             | wire::HostOp::Fill { r#ref, .. }
             | wire::HostOp::SelectOption { r#ref, .. }
+            | wire::HostOp::Place { r#ref, .. }
             | wire::HostOp::Press {
                 r#ref: Some(r#ref), ..
             }
@@ -704,8 +726,21 @@ impl HostedContext {
         // The page the caller's refs belong to is the one the service last
         // saw; the host refuses to act on another.
         let uses_refs = reference.is_some()
-            || matches!(&op, wire::HostOp::SetMarkers { markers } if !markers.is_empty());
+            || matches!(&op, wire::HostOp::SetMarkers { markers } if !markers.is_empty())
+            // A mouse event goes to the page the points were placed in; only
+            // a release goes to whatever page is there, so a button never
+            // stays down.
+            || matches!(&op, wire::HostOp::Mouse { event }
+                if !matches!(event, wire::MouseEvent::Up { .. }));
         let revision = (host_revision > 0 && uses_refs).then_some(host_revision);
+        // A gesture's press and moves go to the document its points were
+        // placed in, even when a newer one was reported since.
+        let revision = match &op {
+            wire::HostOp::Mouse { event } if !matches!(event, wire::MouseEvent::Up { .. }) => {
+                gesture_revision.or(revision)
+            }
+            _ => revision,
+        };
         st.next_call += 1;
         let id = st.next_call;
         let claim = Claim::default();
@@ -930,6 +965,17 @@ impl HostedContext {
     async fn done(&self, tab: &TabId, op: wire::HostOp) -> Result<()> {
         self.call(tab, op).await.map(|_| ())
     }
+
+    /// Queues a release of the left button at `(x, y)` ahead of any later
+    /// call, for a gesture dropped part way, without waiting for it: a tab
+    /// or host that is gone has no button down.
+    fn release_soon(&self, tab: &TabId, x: f64, y: f64) {
+        let up = wire::HostOp::Mouse {
+            event: wire::MouseEvent::Up { x, y },
+        };
+        // Its answer goes nowhere; the host's reply clears the call.
+        let _ = self.enqueue(&mut self.shared.lock(), tab, up);
+    }
 }
 
 /// A call in the host's queue and what its caller needs to wait for it.
@@ -1030,6 +1076,13 @@ fn host_error(e: wire::ErrorBody, tab: &str, reference: Option<&str>) -> EngineE
         C::ViewNotMounted => EngineError::ViewNotMounted(tab.to_owned()),
         C::NoDialog => EngineError::NoDialog(tab.to_owned()),
         C::Interrupted => EngineError::Interrupted(e.message),
+        C::OutsideBox => EngineError::PointRefused(subject, Refusal::OutsideBox, e.message),
+        C::Covered => EngineError::PointRefused(subject, Refusal::Covered, e.message),
+        C::Transformed => EngineError::PointRefused(subject, Refusal::Transformed, e.message),
+        C::InFrame => EngineError::PointRefused(subject, Refusal::InFrame, e.message),
+        C::GeometryChanged => {
+            EngineError::PointRefused(subject, Refusal::GeometryChanged, e.message)
+        }
         _ => EngineError::Engine(e.message),
     }
 }
@@ -1354,6 +1407,8 @@ impl Context for HostedContext {
                 picked: PickedRefs::default(),
                 dialog: None,
                 dialogs_opened: 0,
+                gesture_revision: None,
+                pointer_at: None,
             };
             st.tabs.push((id.clone(), tab));
             let queued = match self.enqueue(&mut st, &id, open) {
@@ -1492,6 +1547,20 @@ impl Context for HostedContext {
             text: text.to_owned(),
         };
         self.input_call(tab, op).await.map(|_| ())
+    }
+
+    fn input_path(&self) -> &'static str {
+        pointer::INPUT
+    }
+
+    async fn pointer(
+        &self,
+        tab: &TabId,
+        r: &str,
+        pointer: &Pointer,
+        frame: PointFrame,
+    ) -> Result<()> {
+        self.point(tab, r, pointer, frame).await
     }
 
     async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {

@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, LoadState, Notice, Subscription, Tab, WorkspaceGrant,
+    Client, ErrorCode, Event, Gesture, InputPath, LoadState, Notice, Origin, Subscription, Tab,
+    Unit, WorkspaceGrant,
 };
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
 use objc2::rc::{Retained, autoreleasepool};
@@ -138,6 +139,13 @@ pub(super) fn run() {
         sdk_press_and_fill_reach_the_hosted_view(&mut clients, &tab),
     );
     println!("sdk_press_and_fill_reach_the_hosted_view passed");
+    let tab = drive(&runtime, clients.app.open_tab(Some(&pointer_page()))).unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(
+        &runtime,
+        sdk_pointer_reaches_the_hosted_view(&mut clients, &tab),
+    );
+    println!("sdk_pointer_reaches_the_hosted_view passed");
     drive(
         &runtime,
         slow_navigation_does_not_block_another_tab(&daemon, &token, &mut clients),
@@ -309,6 +317,66 @@ async fn sdk_press_and_fill_reach_the_hosted_view(clients: &mut Clients, tab: &T
         after.content.text
     );
     clients.app.close_tab(&tab).await.unwrap();
+}
+
+/// The shared pointer fixture page, as a file URL.
+fn pointer_page() -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/pointer.html")
+        .canonicalize()
+        .expect("find the pointer fixture");
+    format!("file://{}", path.display())
+}
+
+/// #817: the real host declares `pointer` and sends native mouse events
+/// to its view: a box dragged at content-box fractions reads back from the
+/// canvas, and refusals name the cause and the input path.
+async fn sdk_pointer_reaches_the_hosted_view(clients: &mut Clients, tab: &Tab) {
+    let snapshot = clients.agent.snapshot(tab).await.unwrap().content.text;
+    let find = |needle: &str| {
+        snapshot
+            .lines()
+            .find(|line| line.contains(needle))
+            .and_then(|line| line.split_once("[ref="))
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(r, _)| r.to_owned())
+            .unwrap_or_else(|| panic!("no {needle}: {snapshot}"))
+    };
+    let board = find("canvas \"Board\"");
+    let path = vec![[0.1, 0.2], [0.3, 0.7]];
+    let input = clients
+        .agent
+        .pointer(
+            tab,
+            &board,
+            Gesture::Drag { path },
+            Origin::Content,
+            Unit::Frac,
+        )
+        .await
+        .unwrap();
+    assert_eq!(input, InputPath::Native);
+    let page = clients.agent.snapshot(tab).await.unwrap().content.text;
+    assert!(page.contains("rect 30,40,90,140 trusted"), "{page}");
+    let hidden = find("button \"Hidden\"");
+    let error = clients
+        .agent
+        .pointer(
+            tab,
+            &hidden,
+            Gesture::Click { x: 0.5, y: 0.5 },
+            Origin::Content,
+            Unit::Frac,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Covered), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("div#cover") && message.contains("input: native"),
+        "{message}"
+    );
+    clients.app.close_tab(tab).await.unwrap();
 }
 
 async fn embedded_tab_history_works_through_the_sdk(clients: &mut Clients) {

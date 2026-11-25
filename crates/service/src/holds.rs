@@ -560,14 +560,14 @@ pub(crate) fn is_input(op: &Op) -> bool {
     )
 }
 
-/// A drag a takeover or pick stopped. Only Chromium sends pointer input.
-pub(crate) fn interrupted(tab: &str) -> ErrorBody {
+/// A drag a takeover or pick stopped, sent over the `input` path.
+pub(crate) fn interrupted(tab: &str, input: &str) -> ErrorBody {
     ErrorBody {
         code: ErrorCode::Interrupted,
         message: format!(
             "a person took tab {tab} or started a pick during the drag; it stopped after the \
              event in flight and the button was released where the pointer was. Take a new \
-             look before retrying (input: cdp)"
+             look before retrying (input: {input})"
         ),
     }
 }

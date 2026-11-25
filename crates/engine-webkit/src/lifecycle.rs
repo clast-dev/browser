@@ -56,6 +56,7 @@ impl Tab {
             let config = WKWebViewConfiguration::new(mtm);
             config.setWebsiteDataStore(&context.store);
             crate::keys::install(&config);
+            crate::pointer::install(&config);
             let picker = Picker::install(&config, id.clone(), context.events.downgrade());
             let metadata = Metadata::new(id.clone(), context.metadata.downgrade());
             let delegate = NavigationDelegate::new(mtm, picker, metadata);
@@ -84,6 +85,8 @@ impl Drop for Tab {
             self.view.setNavigationDelegate(None);
             self.view.stopLoading();
         }
+        // A button held down in it goes with it.
+        crate::pointer::forget(&self.view);
         // A docked inspector would stay behind in the superview.
         crate::inspector::close(&self.view);
         self.view.removeFromSuperview();

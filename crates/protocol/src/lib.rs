@@ -303,6 +303,57 @@ pub enum HostOp {
     /// taking focus from the person's frontmost app; answers once the
     /// tab's view is mounted there. Hosts that declare `select_tab`.
     SelectTab,
+    /// Maps `points`, offsets in the element behind `ref` from its content
+    /// box's corner (its border box's with `border`) in CSS pixels
+    /// (fractions of the box with `frac`), to viewport points, and checks
+    /// that each is on screen and hits the element; answers
+    /// [`HostResult::Placed`] from one reading. With `scroll`, the points
+    /// (with none, the element) are scrolled into view first. With no
+    /// points it only reads the element's frame. A point it cannot reach
+    /// answers its refusal ([`ErrorCode::OutsideBox`],
+    /// [`ErrorCode::Covered`], [`ErrorCode::Transformed`],
+    /// [`ErrorCode::InFrame`]). Hosts that declare `pointer`.
+    Place {
+        r#ref: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        points: Vec<[f64; 2]>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        border: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        frac: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        scroll: bool,
+    },
+    /// One native mouse event at a viewport point, in CSS pixels, sent to
+    /// the tab's view; answers once the page has it. Hosts that declare
+    /// `pointer`.
+    Mouse {
+        event: MouseEvent,
+    },
+}
+
+/// A [`HostOp::Mouse`] event, at viewport point `(x, y)`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MouseEvent {
+    /// With `held`, a move with the left button down: a drag step.
+    Move {
+        x: f64,
+        y: f64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        held: bool,
+    },
+    /// Presses the left button.
+    Down { x: f64, y: f64 },
+    /// Releases the left button.
+    Up { x: f64, y: f64 },
+    /// Turns the wheel by `[delta_x, delta_y]` CSS pixels.
+    Wheel {
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    },
 }
 
 impl HostOp {
@@ -324,6 +375,9 @@ impl HostOp {
                 | HostOp::SelectOption { .. }
                 | HostOp::Paste { .. }
                 | HostOp::AnswerDialog { .. }
+                | HostOp::Mouse { .. }
+                // A scroll may run page handlers.
+                | HostOp::Place { scroll: true, .. }
         )
     }
 }
@@ -381,6 +435,16 @@ pub enum HostResult {
     Selected {
         value: String,
         label: String,
+    },
+    /// Answers [`HostOp::Place`]: the viewport points, and the element's
+    /// frame they were mapped with: its border box `[left, top, width,
+    /// height]` in the viewport, and `style`, the borders, padding and
+    /// transforms its mapping rests on, as opaque text.
+    Placed {
+        #[serde(default)]
+        points: Vec<[f64; 2]>,
+        rect: [f64; 4],
+        style: String,
     },
 }
 
@@ -1640,6 +1704,10 @@ pub enum InputPath {
     /// Chromium's input events over the DevTools protocol: the page sees
     /// trusted events.
     Cdp,
+    /// Native mouse events the app hosting a visible tab sends straight to
+    /// its page view (AppKit on macOS), never through the window server:
+    /// the page sees trusted events and the person's cursor stays put.
+    Native,
     /// A path this client does not know yet, from a newer service.
     #[serde(other)]
     Unknown,
@@ -1649,6 +1717,7 @@ impl std::fmt::Display for InputPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Cdp => "cdp",
+            Self::Native => "native",
             Self::Unknown => "unknown",
         })
     }

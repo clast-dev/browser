@@ -80,6 +80,7 @@ impl AppKitHost {
                     "input",
                     "press",
                     "fill",
+                    "pointer",
                     "screenshot",
                     "pick",
                     "markers",

@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::{
-    Capability, Context, EngineError, MarkerPlacement, TabEvent, TabEventKind, TabId, TabInfo,
+    Capability, Context, EngineError, MarkerPlacement, Refusal, TabEvent, TabEventKind, TabId,
+    TabInfo,
 };
-use clast_browser_engine_webkit::{LoadPhase, LoadStatus, TabMetadata, WebKitContext};
+use clast_browser_engine_webkit::{LoadPhase, LoadStatus, Mouse, TabMetadata, WebKitContext};
 use clast_browser_sdk::host::{
-    HostCall, HostCalls, HostEvent, HostOp, HostResult, HostSender, MarkerTarget, ViewState,
+    HostCall, HostCalls, HostEvent, HostOp, HostResult, HostSender, MarkerTarget, MouseEvent,
+    ViewState,
 };
 use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, LoadState, Tab};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
@@ -661,7 +663,9 @@ impl HostedViews {
             | HostOp::Press { .. }
             | HostOp::Fill { .. }
             | HostOp::SelectOption { .. }
-            | HostOp::Paste { .. } => EngineError::ViewNotMounted(call.tab.clone()),
+            | HostOp::Paste { .. }
+            | HostOp::Place { .. }
+            | HostOp::Mouse { .. } => EngineError::ViewNotMounted(call.tab.clone()),
             _ => EngineError::HostUnavailable("view went to sleep before the call ran".into()),
         })?;
         if let Some(expected) = call.revision
@@ -745,6 +749,32 @@ impl HostedViews {
             },
             HostOp::SelectTab => {
                 self.select(&call.tab, page, call).await?;
+                HostResult::Done
+            }
+            HostOp::Place {
+                r#ref,
+                points,
+                border,
+                frac,
+                scroll,
+            } => {
+                let placed = ctx
+                    .place(page, r#ref, points.clone(), *border, *frac, *scroll)
+                    .await?;
+                // Labelled with the document the points came from, not one
+                // that committed before the metadata read.
+                captured = Some(placed.revision);
+                HostResult::Placed {
+                    points: placed.points,
+                    rect: placed.frame.rect,
+                    style: placed.frame.style,
+                }
+            }
+            HostOp::Mouse { event } => {
+                // Checked again at dispatch: a navigation may commit after
+                // the check above. A release carries no revision and always goes.
+                let revision = call.revision.and_then(|r| r.checked_sub(tab.base));
+                ctx.mouse_in(page, mouse(*event), revision).await?;
                 HostResult::Done
             }
             HostOp::OpenTab { .. }
@@ -1028,7 +1058,36 @@ fn is_load(op: &HostOp) -> bool {
     )
 }
 
+/// A wire mouse event as the WebKit engine's.
+fn mouse(event: MouseEvent) -> Mouse {
+    match event {
+        MouseEvent::Move { x, y, held } => Mouse::Move { at: [x, y], held },
+        MouseEvent::Down { x, y } => Mouse::Down([x, y]),
+        MouseEvent::Up { x, y } => Mouse::Up([x, y]),
+        MouseEvent::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => Mouse::Wheel([x, y], [delta_x, delta_y]),
+    }
+}
+
 fn error_body(error: EngineError) -> ErrorBody {
+    // The service names the ref again; the detail names the input path.
+    if let EngineError::PointRefused(_, refusal, detail) = error {
+        let code = match refusal {
+            Refusal::OutsideBox => ErrorCode::OutsideBox,
+            Refusal::Covered => ErrorCode::Covered,
+            Refusal::Transformed => ErrorCode::Transformed,
+            Refusal::InFrame => ErrorCode::InFrame,
+            Refusal::GeometryChanged => ErrorCode::GeometryChanged,
+        };
+        return ErrorBody {
+            code,
+            message: detail,
+        };
+    }
     let code = match error {
         EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
         EngineError::UnknownRef(_) => ErrorCode::UnknownRef,

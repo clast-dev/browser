@@ -21,6 +21,8 @@ use tokio::runtime::Runtime;
 mod keys;
 #[path = "picker.rs"]
 mod picker;
+#[path = "pointer.rs"]
+mod pointer;
 
 pub(super) fn run() {
     // A timeout on the async task alone cannot catch an AppKit call that
@@ -62,6 +64,7 @@ pub(super) fn run() {
             picker_cancels_once(WebKitEngine::new(mtm)),
         );
         picker::exercise_picks(mtm, &runtime, &run_loop);
+        pointer::exercise_pointer(mtm, &runtime, &run_loop);
         keys::exercise_keys(mtm, &runtime, &run_loop);
         exercise_host(mtm, &runtime, &run_loop);
         run_on_worker(

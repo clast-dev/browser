@@ -13,6 +13,7 @@ use std::time::Duration;
 
 #[cfg(feature = "fake")]
 pub mod fake;
+pub mod geometry;
 mod keys;
 
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
@@ -851,6 +852,13 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = (tab, r, text);
         async { Err(EngineError::Unsupported(Capability::Paste)) }
+    }
+
+    /// How [`Context::pointer`] input reaches the page, as replies and
+    /// refusals name it: `cdp` (DevTools input events) or `native` (events
+    /// a host app sends to its page view).
+    fn input_path(&self) -> &'static str {
+        "cdp"
     }
 
     /// Sets the file input behind `r` to `files`, in order, with the

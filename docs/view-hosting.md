@@ -310,6 +310,16 @@ pointer-events and modal fixtures as Chromium. The page-world probe checks
 that both the controller and its message handler are absent and that
 synthetic DOM input leaves the pick active.
 
+The native pointer fixture (#817) places points on `pointer.html` with the
+shared geometry scripts and sends AppKit mouse events straight to the view
+in a window that is not key: a dragged box reads back from the canvas as
+trusted, a hover and a click land on their points, refusals name their
+cause, and the wheel scrolls the page. WebKit reads `buttons` from
+`+[NSEvent pressedMouseButtons]` (the hardware), so the engine reports the
+left button there while it holds one, and it sends a hover as a left-button
+move with no button held, since WebKit passes a buttonless move in a page
+whose window is not key only to its scrollbars.
+
 The fixture checks typed `Unsupported` errors for trace and recording.
 Request mocking is outside the engine and socket APIs. The fixture checks
 WebKit's full capability list. A typed mock rejection has no callable
@@ -344,7 +354,7 @@ operation to exercise.
   connection, and its per-workspace choice is an enum context wrapper.
 - The first version forwards `open_tab`, `close_tab`, `navigate`, `back`,
   `forward`, `reload`, `stop`, `snapshot`, `click`, `type`, `press`, `fill`,
-  `select_option`, `paste`, `answer_dialog`, `screenshot`, `console`, `network`, `pick_start`, `pick_cancel`, `find_anchor`,
+  `select_option`, `paste`, `place` and `mouse` (for `pointer`), `answer_dialog`, `screenshot`, `console`, `network`, `pick_start`, `pick_cancel`, `find_anchor`,
   `set_markers` and `wake`. Takeover, `locate`, response bodies and the
   Chromium traces and recordings answer `unsupported` on a hosted workspace.
 - Hosted refs include a scope and document revision (`e1~0.2`). A ref from

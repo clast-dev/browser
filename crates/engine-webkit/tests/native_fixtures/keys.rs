@@ -27,7 +27,7 @@ unsafe extern "C" {
 /// Seconds since the window server last saw any of `event_types`, from
 /// hardware or from another process posting events (a person, or another
 /// test driving this desktop). Events sent to a view never reach it.
-fn since_input(event_types: &[u32]) -> f64 {
+pub(super) fn since_input(event_types: &[u32]) -> f64 {
     const COMBINED_SESSION_STATE: i32 = 0;
     event_types
         .iter()
@@ -35,21 +35,21 @@ fn since_input(event_types: &[u32]) -> f64 {
         .map(|&t| unsafe { CGEventSourceSecondsSinceLastEventType(COMBINED_SESSION_STATE, t) })
         .fold(f64::INFINITY, f64::min)
 }
-const ANY_INPUT: &[u32] = &[!0];
+pub(super) const ANY_INPUT: &[u32] = &[!0];
 /// Mouse moved, and left, right and other mouse dragged.
-const POINTER_MOVES: &[u32] = &[5, 6, 7, 27];
+pub(super) const POINTER_MOVES: &[u32] = &[5, 6, 7, 27];
 
 /// What the person sees: their frontmost app, this app's key window and
 /// activation, and where the cursor is.
 #[derive(Debug, PartialEq)]
-struct Desktop {
-    frontmost: Option<i32>,
-    active: bool,
-    key_window: bool,
-    cursor: (f64, f64),
+pub(super) struct Desktop {
+    pub(super) frontmost: Option<i32>,
+    pub(super) active: bool,
+    pub(super) key_window: bool,
+    pub(super) cursor: (f64, f64),
 }
 
-fn desktop(mtm: MainThreadMarker) -> Desktop {
+pub(super) fn desktop(mtm: MainThreadMarker) -> Desktop {
     let app = NSApplication::sharedApplication(mtm);
     let cursor = NSEvent::mouseLocation();
     Desktop {
@@ -64,7 +64,7 @@ fn desktop(mtm: MainThreadMarker) -> Desktop {
 
 /// The engine's sources name nothing that moves the cursor, activates an
 /// app or sends input through the window server.
-fn assert_no_desktop_input_apis() {
+pub(super) fn assert_no_desktop_input_apis() {
     const FORBIDDEN: &[&str] = &[
         "CGWarpMouseCursorPosition",
         "CGDisplayMoveCursorToPoint",

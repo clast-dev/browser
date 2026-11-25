@@ -56,7 +56,7 @@ pub(super) fn remember(view: &WKWebView, range: Range<u64>) {
     });
 }
 
-fn was_issued(view: &WKWebView, number: u64) -> bool {
+pub(crate) fn was_issued(view: &WKWebView, number: u64) -> bool {
     ISSUED_REFS.with_borrow(|views| {
         views.get(&ptr::from_ref(view)).is_some_and(|refs| {
             refs.view.load().is_some() && refs.ranges.iter().any(|range| range.contains(&number))
@@ -281,7 +281,7 @@ fn element_screenshot(
     });
 }
 
-fn ref_number(reference: &str) -> Option<u64> {
+pub(crate) fn ref_number(reference: &str) -> Option<u64> {
     reference
         .strip_prefix('e')
         .and_then(|n| n.parse::<u64>().ok())
@@ -524,6 +524,6 @@ fn unsupported() -> EngineError {
     EngineError::Unsupported(Capability::Screenshot)
 }
 
-pub(super) fn engine(message: impl Into<String>) -> EngineError {
+pub(crate) fn engine(message: impl Into<String>) -> EngineError {
     EngineError::Engine(message.into())
 }
