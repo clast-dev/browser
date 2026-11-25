@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use clast_browser_sdk::{
-    Area, Client, ErrorCode, Event, Gesture, InputPath, LoadState, Notice, Origin, Subscription,
-    Tab, Unit, WorkspaceGrant,
+    Area, Client, ErrorCode, Event, Gesture, InputPath, LoadState, Notice, Origin, Snapshot,
+    Subscription, Tab, Unit, WorkspaceGrant,
 };
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
 use objc2::rc::{Retained, autoreleasepool};
@@ -163,6 +163,15 @@ pub(super) fn run() {
     let shot_parent = shot_window.contentView().unwrap();
     let tab = drive(&runtime, clients.app.open_tab(Some(&pointer_page()))).unwrap();
     host.mount(&tab, &shot_parent, FRAME).unwrap();
+    let (host, board) = sdk_pointer_refuses_pre_reattach_observation(
+        &runtime,
+        &daemon,
+        &token,
+        host,
+        &shot_parent,
+        &mut clients.agent,
+        &tab,
+    );
     let view = shot_parent
         .subviews()
         .firstObject()
@@ -171,7 +180,7 @@ pub(super) fn run() {
         .unwrap();
     let board = drive(
         &runtime,
-        sdk_element_screenshot_maps_to_pointer(&mut clients, &tab),
+        sdk_element_screenshot_maps_to_pointer(&mut clients, &tab, board),
     );
     evaluate(
         &view,
@@ -482,6 +491,10 @@ async fn sdk_pointer_reaches_the_hosted_view(clients: &mut Clients, tab: &Tab) {
 
 async fn pointer_board(client: &mut Client, tab: &Tab) -> String {
     let snapshot = client.snapshot(tab).await.unwrap().content.text;
+    pointer_board_ref(&snapshot)
+}
+
+fn pointer_board_ref(snapshot: &str) -> String {
     snapshot
         .lines()
         .find(|line| line.contains("canvas \"Board\""))
@@ -491,11 +504,68 @@ async fn pointer_board(client: &mut Client, tab: &Tab) -> String {
         .unwrap_or_else(|| panic!("no board: {snapshot}"))
 }
 
+fn sdk_pointer_refuses_pre_reattach_observation(
+    runtime: &tokio::runtime::Runtime,
+    daemon: &Daemon,
+    token: &str,
+    host: AppKitHost,
+    parent: &NSView,
+    client: &mut Client,
+    tab: &Tab,
+) -> (AppKitHost, String) {
+    let (old_board, shot) = drive(runtime, async {
+        let board = pointer_board(client, tab).await;
+        let shot = client
+            .screenshot_of(tab, Area::Element(board.clone()))
+            .await
+            .unwrap();
+        (board, shot)
+    });
+    let observation = shot.element.unwrap().observation;
+    drop(host);
+    drive(runtime, wait_for_host_loss(client, tab));
+    let mtm = MainThreadMarker::new().unwrap();
+    let host = drive(runtime, AppKitHost::connect(mtm, daemon.socket(), token)).unwrap();
+    let reloaded = drive(
+        runtime,
+        assert_reloaded(client, tab, shot.revision, &pointer_page()),
+    );
+    let board = pointer_board_ref(&reloaded.content.text);
+    host.mount(tab, parent, FRAME).unwrap();
+
+    drive(runtime, async {
+        for (reference, expected) in [
+            (&old_board, ErrorCode::StaleRef),
+            (&board, ErrorCode::GeometryChanged),
+        ] {
+            let error = client
+                .pointer_observed(
+                    tab,
+                    reference,
+                    Gesture::Click { x: 20.0, y: 20.0 },
+                    Origin::Content,
+                    Unit::Px,
+                    Some(&observation),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), Some(expected), "{error}");
+            if expected == ErrorCode::GeometryChanged {
+                assert!(error.to_string().contains("no event was sent"), "{error}");
+            }
+        }
+        let page = client.snapshot(tab).await.unwrap().content.text;
+        assert!(!page.contains("click "), "unexpected click: {page}");
+    });
+    println!("sdk_pointer_refuses_pre_reattach_observation passed");
+    (host, board)
+}
+
 async fn sdk_element_screenshot_maps_to_pointer(
     clients: &mut Clients,
     tab: &Tab,
+    board: String,
 ) -> (String, Gesture, String) {
-    let board = pointer_board(&mut clients.agent, tab).await;
     let shot = clients
         .agent
         .screenshot_of(tab, Area::Element(board.clone()))
@@ -1284,33 +1354,42 @@ impl Clients {
     }
 
     async fn assert_reloaded(&mut self, revision: u64) -> u64 {
-        let reloaded = self.agent.snapshot(&self.tab).await.unwrap();
-        assert!(reloaded.revision > revision);
+        let reloaded = assert_reloaded(&mut self.agent, &self.tab, revision, SECOND).await;
         assert!(reloaded.content.text.contains("Second document"));
-        assert_eq!(
-            self.agent.take_notice(),
-            Some(Notice::Reloaded {
-                tab: self.tab.0.clone(),
-                url: SECOND.into(),
-            })
-        );
         self.assert_shared_tab(reloaded.revision).await;
         reloaded.revision
     }
 
     async fn wait_for_host_loss(&mut self, revision: u64) {
-        eventually(async {
-            loop {
-                if let Err(error) = self.agent.snapshot(&self.tab).await {
-                    assert_eq!(error.code(), Some(ErrorCode::HostUnavailable));
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
+        wait_for_host_loss(&mut self.agent, &self.tab).await;
         self.assert_shared_tab(revision).await;
     }
+}
+
+async fn assert_reloaded(client: &mut Client, tab: &Tab, revision: u64, url: &str) -> Snapshot {
+    let reloaded = client.snapshot(tab).await.unwrap();
+    assert!(reloaded.revision > revision);
+    assert_eq!(
+        client.take_notice(),
+        Some(Notice::Reloaded {
+            tab: tab.0.clone(),
+            url: url.into(),
+        })
+    );
+    reloaded
+}
+
+async fn wait_for_host_loss(client: &mut Client, tab: &Tab) {
+    eventually(async {
+        loop {
+            if let Err(error) = client.snapshot(tab).await {
+                assert_eq!(error.code(), Some(ErrorCode::HostUnavailable));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
 }
 
 async fn eventually(work: impl Future<Output = ()>) {

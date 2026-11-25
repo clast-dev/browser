@@ -323,8 +323,11 @@ the engine reports the left button there while it holds one. It sends a
 hover as a left-button move with no button held, since WebKit passes a
 buttonless move in a page whose window is not key only to its scrollbars.
 
-Pointer coverage uses page zoom 1 and the left button. It still needs a
-live-host reattach between an element screenshot and a pointer call.
+Pointer coverage uses page zoom 1 and the left button. After a live host
+reattaches, the fixture checks that pointer calls with the old screenshot's
+observation return `stale_ref` with the old ref and `geometry_changed` with
+a fresh ref. Neither call reaches the page, and a fresh screenshot's
+observation lets the click land on the reattached view.
 
 The AppKit host declares `pointer_hold` for left-button holds across calls.
 `release_pointer` releases the button at the last point the view received.
@@ -536,10 +539,11 @@ cargo run --locked -p clast-browser-view --example embedded -- \
 The acceptance harness uses SDK clients and a real daemon. It checks
 navigation across tabs, history and Stop, page-initiated navigation, native
 picker input, AppKit resize and focus, inspector opt-in, view sleep and wake,
-and host disconnect and reattach. It reads a canvas pixel from a CSS-scale
-element screenshot, clicks it with the observation, then verifies that a
-resize makes the same observation return `geometry_changed`. With
-inspection enabled, it checks for listening TCP sockets in the fixture
+and host disconnect and reattach. It checks pointer refusals with a
+pre-reattach screenshot observation, then reads a canvas pixel from a fresh
+CSS-scale element screenshot and clicks it with the new observation. It
+also verifies that a resize makes that observation return `geometry_changed`.
+With inspection enabled, it checks for listening TCP sockets in the fixture
 and daemon process trees.
 The check covers processes reachable via parent PID. WebKit XPC helpers
 parented by launchd fall outside those trees.
