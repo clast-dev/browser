@@ -105,6 +105,10 @@ fn valid(args: &[&str]) -> bool {
 /// `pointer`'s gesture (JSON) and options: `--border`, `--frac`.
 fn point(gesture: &str, options: &[&str]) -> Option<(Gesture, Origin, Unit)> {
     let gesture = serde_json::from_str(gesture).ok()?;
+    // The button would go up when this invocation's connection ends.
+    if matches!(gesture, Gesture::Down { .. } | Gesture::Up { .. }) {
+        return None;
+    }
     let (mut origin, mut unit) = (Origin::Content, Unit::Px);
     for option in options {
         match *option {
@@ -234,5 +238,13 @@ mod tests {
         let (_, origin, unit) = point(hover, &["--frac"]).unwrap();
         assert_eq!((origin, unit), (Origin::Content, Unit::Frac));
         assert!(point(hover, &["--fraction"]).is_none());
+        // Held gestures need a connection that outlives the call.
+        for held in [
+            r#"{"kind":"down","x":1,"y":2}"#,
+            r#"{"kind":"up","x":1,"y":2}"#,
+        ] {
+            assert!(point(held, &[]).is_none(), "{held}");
+        }
+        assert!(point(r#"{"kind":"move","x":1,"y":2}"#, &[]).is_some());
     }
 }

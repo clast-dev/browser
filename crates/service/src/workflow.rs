@@ -6,7 +6,9 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use clast_browser_engine::{Capability, Chord, Context, EngineError, TabId};
-use clast_browser_protocol::{Condition, ErrorBody, ErrorCode, FailedStep, Reply, Step, Target};
+use clast_browser_protocol::{
+    Condition, ErrorBody, ErrorCode, FailedStep, Gesture, Reply, Step, Target,
+};
 
 /// Most steps in one workflow.
 pub(crate) const MAX_STEPS: usize = 64;
@@ -34,6 +36,19 @@ pub(crate) fn check(steps: &[Step]) -> Result<(), ErrorBody> {
         return Err(bad(format!("a workflow has at most {MAX_STEPS} steps")));
     }
     for (i, step) in steps.iter().enumerate() {
+        // A button left down would outlive the workflow with no hold to
+        // own it or end it, so workflows leave held gestures to direct calls.
+        if let Step::Pointer {
+            gesture: Gesture::Down { .. } | Gesture::Move { .. } | Gesture::Up { .. },
+            ..
+        } = step
+        {
+            return Err(bad(format!(
+                "step {}: down, move and up hold the pointer across calls; use the pointer \
+                 operation, or a drag step inside a workflow",
+                i + 1
+            )));
+        }
         if let Step::Wait {
             timeout_ms: Some(ms),
             ..
@@ -98,6 +113,20 @@ pub(crate) async fn run<C: Context>(
             // included, under the tab's gate: no hold is claimed between.
             let _gate = if input { Some(gate.lock().await) } else { None };
             held(input, chord.as_ref())?;
+            // A click, hover or drag would press or move the button the
+            // caller holds down from a direct `down`.
+            if matches!(
+                step,
+                Step::Click { .. }
+                    | Step::Pointer {
+                        gesture: Gesture::Click { .. }
+                            | Gesture::Hover { .. }
+                            | Gesture::Drag { .. },
+                        ..
+                    }
+            ) {
+                holds.check_button_up(client)?;
+            }
             runner.step(step).await
         }
         .await

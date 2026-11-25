@@ -6,7 +6,15 @@ use clast_browser_engine::{EngineError, PointFrame, Pointer, Refusal, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Shared, Tab, Undo, keys, lock_held};
+use crate::{Shared, Tab, Undo, keys, lock_button, lock_held};
+
+/// The pointer button a tab's `Pointer::Down` left down, and where the
+/// pointer last was while it is, so a release lands there.
+#[derive(Default)]
+pub(crate) struct Button {
+    pub(crate) down: bool,
+    pub(crate) at: [f64; 2],
+}
 
 /// Run on an element in an isolated world with `(points, border, frac,
 /// place)`: the points as offsets from the element's border box corner,
@@ -254,7 +262,12 @@ impl Shared {
         let node = self.element(tab, r).await?;
         let target = json!({ "backendNodeId": node });
         let points: Vec<[f64; 2]> = match pointer {
-            Pointer::Click(p) | Pointer::Hover(p) | Pointer::Wheel(p, _) => vec![*p],
+            Pointer::Click(p)
+            | Pointer::Hover(p)
+            | Pointer::Wheel(p, _)
+            | Pointer::Down(p)
+            | Pointer::Move(p)
+            | Pointer::Up(p) => vec![*p],
             Pointer::Drag(path) if path.len() >= 2 => path.clone(),
             Pointer::Drag(_) => {
                 return Err(EngineError::Engine("a drag needs two points".into()));
@@ -292,8 +305,17 @@ impl Shared {
         // A navigation since the ref was resolved makes it stale here.
         self.element(tab, r).await?;
         let held = keys::modifiers(&lock_held(tab));
+        // A button held across calls stays down in every move.
+        let buttons = u8::from(lock_button(tab).down);
+        let track = |p: [f64; 2]| {
+            let mut button = lock_button(tab);
+            if button.down {
+                button.at = p;
+            }
+        };
         let at = |kind: &str, [x, y]: [f64; 2], extra: Value| {
-            let mut event = json!({ "type": kind, "x": x, "y": y, "modifiers": held });
+            let mut event =
+                json!({ "type": kind, "x": x, "y": y, "modifiers": held, "buttons": buttons });
             if let (Some(event), Value::Object(extra)) = (event.as_object_mut(), extra) {
                 event.extend(extra);
             }
@@ -301,14 +323,36 @@ impl Shared {
         };
         let first = placed.points[0];
         let button = json!({ "button": "left", "clickCount": 1 });
+        // Recorded before each dispatch: a call dropped or timed out after
+        // the page got the move still has the button released there.
+        track(first);
         self.call(
             tab,
             "Input.dispatchMouseEvent",
             at("mouseMoved", first, json!({})),
         )
         .await?;
-        if matches!(pointer, Pointer::Hover(_) | Pointer::ScrollIntoView) {
-            return Ok(());
+        match pointer {
+            Pointer::Hover(_) | Pointer::ScrollIntoView | Pointer::Move(_) => return Ok(()),
+            // A move or release of the held button is a drag step: an
+            // element that follows the pointer moves under it by design, so
+            // it is never chased like a hover (that would drag it again).
+            Pointer::Up(_) => {
+                // Still down in the record until the release went out.
+                self.call(
+                    tab,
+                    "Input.dispatchMouseEvent",
+                    at(
+                        "mouseReleased",
+                        first,
+                        json!({ "button": "left", "buttons": 0, "clickCount": 1 }),
+                    ),
+                )
+                .await?;
+                lock_button(tab).down = false;
+                return Ok(());
+            }
+            _ => {}
         }
         // The move may have changed the page: a hover style that lifts the
         // element, or a popup over it. Map the points again in the hovered
@@ -338,6 +382,7 @@ impl Shared {
                 settled = Some(placed);
                 break;
             }
+            track(now);
             self.call(
                 tab,
                 "Input.dispatchMouseEvent",
@@ -356,7 +401,46 @@ impl Shared {
             .ok_or_else(|| EngineError::Engine("placement without a frame".into()))?;
         let first = placed.points[0];
         match pointer {
-            Pointer::Hover(_) | Pointer::ScrollIntoView => Ok(()),
+            // Answered after the first move, above.
+            Pointer::Hover(_) | Pointer::ScrollIntoView | Pointer::Move(_) | Pointer::Up(_) => {
+                Ok(())
+            }
+            Pointer::Down(_) => {
+                // Recorded before the press: a call dropped midway still
+                // gets the button released with the keys.
+                *lock_button(tab) = Button {
+                    down: true,
+                    at: first,
+                };
+                let pressed = self
+                    .call(
+                        tab,
+                        "Input.dispatchMouseEvent",
+                        at(
+                            "mousePressed",
+                            first,
+                            json!({ "button": "left", "buttons": 1, "clickCount": 1 }),
+                        ),
+                    )
+                    .await;
+                if pressed.is_err() {
+                    // The press may have taken effect before the call failed
+                    // or timed out: release it, as a failed key hold does.
+                    lock_button(tab).down = false;
+                    let _ = self
+                        .call(
+                            tab,
+                            "Input.dispatchMouseEvent",
+                            at(
+                                "mouseReleased",
+                                first,
+                                json!({ "button": "left", "buttons": 0, "clickCount": 1 }),
+                            ),
+                        )
+                        .await;
+                }
+                pressed.map(drop)
+            }
             Pointer::Click(_) => {
                 let release = Undo::new(
                     &self.cdp,

@@ -307,6 +307,14 @@ pub enum Pointer {
     /// The point, then the wheel's `[x, y]` deltas in CSS pixels.
     Wheel([f64; 2], [f64; 2]),
     ScrollIntoView,
+    /// Moves there, presses the left button and leaves it down, until
+    /// [`Pointer::Up`] or [`Context::release_keys`]. The service never sends
+    /// it with the button held.
+    Down([f64; 2]),
+    /// Moves there; with the button down, as a drag segment.
+    Move([f64; 2]),
+    /// Moves there and releases the button [`Pointer::Down`] left down.
+    Up([f64; 2]),
 }
 
 /// How a [`Pointer`]'s numbers place a point in the element: from its
@@ -694,9 +702,10 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::KeyHold)) }
     }
 
-    /// Releases every key held in the tab, the last pressed first, and
-    /// leaves none held even when an event fails. A tab that is gone has
-    /// none held.
+    /// Releases the pointer button [`Pointer::Down`] left down, where the
+    /// pointer is, then every key held in the tab, the last pressed first,
+    /// and leaves none held even when an event fails. A tab that is gone
+    /// has none held.
     fn release_keys(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
         let _ = tab;
         async { Err(EngineError::Unsupported(Capability::KeyHold)) }

@@ -1,5 +1,6 @@
 //! Input ownership (#813): one gesture at a time per tab. A connection that
-//! leaves a key down owns the tab's input until its last key goes up; other
+//! leaves a key or the pointer button down (#817) owns the tab's input until
+//! its last key goes up and the button with it; other
 //! connections' input answers [`ErrorCode::InputBusy`] and reads still work.
 //! An armed element picker refuses agent input too
 //! ([`ErrorCode::PickerActive`]). Both refusals come before dispatch.
@@ -15,14 +16,33 @@ use tokio::task::AbortHandle;
 /// A hold ends this long after its holder's last key press or release.
 pub(crate) const HOLD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The tab's keys one connection holds, in press order.
+/// The tab's keys and pointer button one connection holds, keys in press
+/// order.
 struct Hold {
     /// Tells this hold from a later one on the same tab.
     id: u64,
     holder: u64,
     keys: Vec<HeldKey>,
+    /// The left button is down (`Gesture::Down`).
+    button: bool,
     /// Ends the hold at its deadline; replaced on each key press or release.
     timer: Option<AbortHandle>,
+}
+
+impl Hold {
+    fn new(id: u64, holder: u64) -> Self {
+        Hold {
+            id,
+            holder,
+            keys: Vec::new(),
+            button: false,
+            timer: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && !self.button
+    }
 }
 
 impl Drop for Hold {
@@ -90,18 +110,90 @@ impl Holds {
         if keys.iter().any(|k| k.key.code == key.key.code) {
             return Err(bad_request(format!("{name:?} is already held in {tab}")));
         }
-        map.entry(tab.to_owned())
-            .or_insert_with(|| Hold {
-                id: self
-                    .next_id
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                holder: conn,
-                keys: Vec::new(),
-                timer: None,
-            })
-            .keys
-            .push(key.clone());
+        self.hold_of(&mut map, conn, tab).keys.push(key.clone());
         Ok(key)
+    }
+
+    /// The tab's hold, started for `conn` when there is none.
+    fn hold_of<'a>(
+        &self,
+        map: &'a mut HashMap<String, Hold>,
+        conn: u64,
+        tab: &str,
+    ) -> &'a mut Hold {
+        map.entry(tab.to_owned()).or_insert_with(|| {
+            let id = self
+                .next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Hold::new(id, conn)
+        })
+    }
+
+    /// Records `conn` as holding the pointer button in `tab`, before the
+    /// engine presses it. Fails when another connection holds the tab or
+    /// the button is already down.
+    pub(crate) fn claim_button(&self, conn: u64, tab: &str) -> Result<(), ErrorBody> {
+        let mut map = self.map();
+        match map.get(tab) {
+            Some(h) if h.holder != conn => return Err(busy(tab)),
+            Some(h) if h.button => {
+                return Err(bad_request(format!(
+                    "the pointer button is already down in {tab}; release it with up first"
+                )));
+            }
+            _ => {}
+        }
+        self.hold_of(&mut map, conn, tab).button = true;
+        Ok(())
+    }
+
+    /// Takes the button back from the record: it was released, or never
+    /// went down. The hold ends with its last key.
+    pub(crate) fn forget_button(&self, tab: &str) {
+        let mut map = self.map();
+        if let Some(hold) = map.get_mut(tab) {
+            hold.button = false;
+            if hold.is_empty() {
+                map.remove(tab);
+            }
+        }
+    }
+
+    /// Fails when `gesture` is refused given the button `conn` holds in
+    /// `tab`: `up` with none down, and a click, hover or drag with one down
+    /// (they press or move it on their own).
+    pub(crate) fn check_gesture(
+        &self,
+        conn: u64,
+        tab: &str,
+        gesture: &clast_browser_protocol::Gesture,
+    ) -> Result<(), ErrorBody> {
+        self.check(conn, tab)?;
+        use clast_browser_protocol::Gesture;
+        match gesture {
+            Gesture::Up { .. } if !self.button_down(tab) => Err(bad_request(format!(
+                "the pointer button is not down in {tab}"
+            ))),
+            Gesture::Click { .. } | Gesture::Hover { .. } | Gesture::Drag { .. } => {
+                self.check_button_up(tab)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn button_down(&self, tab: &str) -> bool {
+        self.map().get(tab).is_some_and(|h| h.button)
+    }
+
+    /// Fails while the pointer button is down in `tab`: a click, hover or
+    /// drag would press or move it on its own, behind the hold's back.
+    pub(crate) fn check_button_up(&self, tab: &str) -> Result<(), ErrorBody> {
+        if self.button_down(tab) {
+            return Err(bad_request(format!(
+                "the pointer button is down in {tab}; use move and up until it is released"
+            )));
+        }
+        Ok(())
     }
 
     /// Fails when `conn`, holding keys in `tab`, presses a chord that with
@@ -139,12 +231,12 @@ impl Holds {
     }
 
     /// Takes `key` back from the record: it was released, or never went
-    /// down. The hold ends with its last key.
+    /// down. The hold ends with its last key and button.
     pub(crate) fn forget(&self, tab: &str, key: &HeldKey) {
         let mut map = self.map();
         if let Some(hold) = map.get_mut(tab) {
             hold.keys.retain(|k| k != key);
-            if hold.keys.is_empty() {
+            if hold.is_empty() {
                 map.remove(tab);
             }
         }
@@ -482,7 +574,7 @@ fn busy(tab: &str) -> ErrorBody {
     ErrorBody {
         code: ErrorCode::InputBusy,
         message: format!(
-            "another connection holds keys down in tab {tab}; wait until it releases them"
+            "another connection holds keys or the pointer button down in tab {tab}; wait until it releases them"
         ),
     }
 }
@@ -516,6 +608,51 @@ mod tests {
         assert_eq!(holds.find(1, "t1", "shift").unwrap(), shift);
         holds.forget("t1", &shift);
         assert!(holds.check(2, "t1").is_ok(), "the last key went up");
+    }
+
+    #[test]
+    fn the_button_joins_the_hold_and_the_hold_ends_with_its_last_key_and_button() {
+        use clast_browser_protocol::Gesture;
+        let holds = Holds::default();
+        let (up, mv) = (
+            Gesture::Up { x: 0.0, y: 0.0 },
+            Gesture::Move { x: 0.0, y: 0.0 },
+        );
+        assert_eq!(
+            holds.check_gesture(1, "t1", &up).unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+        assert!(holds.check_gesture(1, "t1", &mv).is_ok());
+
+        let shift = holds.claim(1, "t1", "Shift").unwrap();
+        holds.claim_button(1, "t1").unwrap();
+        assert_eq!(
+            holds.claim_button(1, "t1").unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            holds.claim_button(2, "t1").unwrap_err().code,
+            ErrorCode::InputBusy
+        );
+        assert!(holds.check_gesture(1, "t1", &up).is_ok());
+        let click = Gesture::Click { x: 0.0, y: 0.0 };
+        assert_eq!(
+            holds.check_gesture(1, "t1", &click).unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            holds.check_gesture(2, "t1", &mv).unwrap_err().code,
+            ErrorCode::InputBusy
+        );
+        holds.forget("t1", &shift);
+        assert!(holds.matches("t1", Only::Holder(1)), "the button remains");
+        holds.forget_button("t1");
+        assert!(!holds.matches("t1", Only::Any));
+
+        holds.claim_button(2, "t2").unwrap();
+        holds.claim(2, "t2", "a").unwrap();
+        holds.forget_button("t2");
+        assert!(holds.matches("t2", Only::Holder(2)), "the key remains");
     }
 
     #[test]

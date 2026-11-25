@@ -1166,7 +1166,10 @@ pub enum Step {
         target: Target,
         text: String,
     },
-    /// Mouse input at points inside the target, like [`Op::Pointer`].
+    /// Mouse input at points inside the target, like [`Op::Pointer`]. A
+    /// workflow refuses the `down`, `move` and `up` gestures before any
+    /// step runs ([`ErrorCode::BadRequest`]): a button left down would
+    /// outlive it.
     Pointer {
         #[serde(flatten)]
         target: Target,
@@ -1386,6 +1389,23 @@ pub enum Gesture {
     /// Scrolls the element into view; sends no pointer event. Takes no
     /// fields (an empty struct, so that unknown ones are refused).
     ScrollIntoView {},
+    /// Moves there and presses the left button, leaving it down. The
+    /// connection then owns the tab's input like a held key
+    /// ([`Op::KeyDown`]): other connections' input answers
+    /// [`ErrorCode::InputBusy`], and the button is released after 30
+    /// seconds without input from the holder, when it disconnects, and
+    /// before a takeover or pick starts. A second `down` while the button
+    /// is held is [`ErrorCode::BadRequest`], and so are `click`, `hover` and
+    /// `drag` meanwhile. Held modifier keys apply.
+    Down { x: f64, y: f64 },
+    /// Moves the pointer there. With the button held (`down`) that is a
+    /// drag segment; with none it moves like `hover`. The ref may be a
+    /// different element than `down`'s.
+    Move { x: f64, y: f64 },
+    /// Moves there and releases the button `down` left held; with none held
+    /// it is [`ErrorCode::BadRequest`]. The ref may be a different element
+    /// than `down`'s.
+    Up { x: f64, y: f64 },
 }
 
 /// Most points a [`Gesture::Drag`] path may name.
@@ -1395,9 +1415,12 @@ impl Gesture {
     /// The points the gesture names, in order.
     pub fn points(&self) -> Vec<[f64; 2]> {
         match self {
-            Gesture::Click { x, y } | Gesture::Hover { x, y } | Gesture::Wheel { x, y, .. } => {
-                vec![[*x, *y]]
-            }
+            Gesture::Click { x, y }
+            | Gesture::Hover { x, y }
+            | Gesture::Wheel { x, y, .. }
+            | Gesture::Down { x, y }
+            | Gesture::Move { x, y }
+            | Gesture::Up { x, y } => vec![[*x, *y]],
             Gesture::Drag { path } => path.clone(),
             Gesture::ScrollIntoView {} => Vec::new(),
         }
@@ -2522,6 +2545,13 @@ mod tests {
             r#"{"kind":"scroll_into_view"}"#
         );
         assert!(serde_json::from_str::<Gesture>(r#"{"kind":"scroll_into_view","x":1}"#).is_err());
+        for kind in ["down", "move", "up"] {
+            let line = format!(r#"{{"kind":"{kind}","x":1.5,"y":2.0}}"#);
+            let gesture: Gesture = serde_json::from_str(&line).unwrap();
+            assert_eq!(gesture.points(), vec![[1.5, 2.0]], "{kind}");
+            assert!(gesture.check().is_ok());
+            assert!(serde_json::from_str::<Gesture>(&format!(r#"{{"kind":"{kind}"}}"#)).is_err());
+        }
     }
 
     #[test]

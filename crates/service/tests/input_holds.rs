@@ -804,3 +804,238 @@ async fn only_a_takeover_or_pick_that_goes_ahead_stops_a_drag() {
     assert_eq!(lines.len(), 21, "the whole path ran: {lines:?}");
     assert_eq!(lines.last().unwrap(), "pointer_up t1 190,0");
 }
+
+/// A pointer gesture at (x, 0) on `e1`.
+async fn at(
+    client: &mut Client,
+    tab: &Tab,
+    r: &str,
+    gesture: fn(f64, f64) -> clast_browser_sdk::Gesture,
+    x: f64,
+) -> clast_browser_sdk::Result<clast_browser_sdk::InputPath> {
+    client
+        .pointer(
+            tab,
+            r,
+            gesture(x, 0.0),
+            Default::default(),
+            Default::default(),
+        )
+        .await
+}
+
+fn down(x: f64, y: f64) -> clast_browser_sdk::Gesture {
+    clast_browser_sdk::Gesture::Down { x, y }
+}
+fn mv(x: f64, y: f64) -> clast_browser_sdk::Gesture {
+    clast_browser_sdk::Gesture::Move { x, y }
+}
+fn up(x: f64, y: f64) -> clast_browser_sdk::Gesture {
+    clast_browser_sdk::Gesture::Up { x, y }
+}
+fn click(x: f64, y: f64) -> clast_browser_sdk::Gesture {
+    clast_browser_sdk::Gesture::Click { x, y }
+}
+
+/// #817: the button stays down across calls (moves may name another ref),
+/// the holder owns the tab, and up ends the hold.
+#[tokio::test]
+async fn a_button_held_across_calls_owns_the_tab_until_it_goes_up() {
+    let env = start().await;
+    let (mut holder, mut other) = (env.client().await, env.client().await);
+    // A move with no button held is a plain move and holds nothing.
+    at(&mut holder, &env.tab, "e1", mv, 1.0).await.unwrap();
+    other.key_down(&env.tab, "b").await.unwrap();
+    other.key_up(&env.tab, "b").await.unwrap();
+
+    at(&mut holder, &env.tab, "e1", down, 2.0).await.unwrap();
+    at(&mut holder, &env.tab, "e1", mv, 5.0).await.unwrap();
+    // Another connection is refused before dispatch, whatever it sends.
+    assert_eq!(
+        code(at(&mut other, &env.tab, "e1", mv, 9.0).await),
+        Some(ErrorCode::InputBusy)
+    );
+    assert_eq!(
+        code(at(&mut other, &env.tab, "e1", down, 9.0).await),
+        Some(ErrorCode::InputBusy)
+    );
+    assert_eq!(
+        code(other.key_down(&env.tab, "b").await),
+        Some(ErrorCode::InputBusy)
+    );
+    assert!(other.snapshot(&env.tab).await.is_ok(), "reads still work");
+    // The holder's own click would press again, and a second down too.
+    for gesture in [down, click] {
+        assert_eq!(
+            code(at(&mut holder, &env.tab, "e1", gesture, 3.0).await),
+            Some(ErrorCode::BadRequest)
+        );
+    }
+    at(&mut holder, &env.tab, "e2", up, 7.0).await.unwrap();
+    assert_eq!(
+        pointer_lines(&env),
+        [
+            "pointer_move t1 1,0",
+            "pointer_down t1 e1 2,0",
+            "pointer_move t1 5,0",
+            "pointer_up t1 7,0",
+        ]
+    );
+    other.key_down(&env.tab, "b").await.unwrap();
+}
+
+#[tokio::test]
+async fn an_up_with_no_button_down_is_a_bad_request() {
+    let env = start().await;
+    let mut agent = env.client().await;
+    assert_eq!(
+        code(at(&mut agent, &env.tab, "e1", up, 1.0).await),
+        Some(ErrorCode::BadRequest)
+    );
+    assert!(pointer_lines(&env).is_empty(), "nothing reached the engine");
+    // A button another connection holds is refused as busy, not as a stray up.
+    let mut other = env.client().await;
+    at(&mut other, &env.tab, "e1", down, 1.0).await.unwrap();
+    assert_eq!(
+        code(at(&mut agent, &env.tab, "e1", up, 1.0).await),
+        Some(ErrorCode::InputBusy)
+    );
+}
+
+#[tokio::test]
+async fn a_held_modifier_reaches_the_buttons_events() {
+    let env = start().await;
+    let mut agent = env.client().await;
+    agent.key_down(&env.tab, "Shift").await.unwrap();
+    at(&mut agent, &env.tab, "e1", down, 1.0).await.unwrap();
+    at(&mut agent, &env.tab, "e1", up, 2.0).await.unwrap();
+    assert_eq!(
+        pointer_lines(&env),
+        [
+            "pointer_down t1 e1 1,0 keys=ShiftLeft",
+            "pointer_up t1 2,0 keys=ShiftLeft"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_button_held_alone_expires_after_the_deadline_and_input_restarts_it() {
+    let env = start().await;
+    env.service.set_hold_timeout(Duration::from_millis(800));
+    let (mut holder, mut other) = (env.client().await, env.client().await);
+    at(&mut holder, &env.tab, "e1", down, 4.0).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    at(&mut holder, &env.tab, "e1", mv, 6.0).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        code(at(&mut other, &env.tab, "e1", mv, 1.0).await),
+        Some(ErrorCode::InputBusy),
+        "measured from the move"
+    );
+    env.saw("pointer_up t1 6,0").await;
+    at(&mut other, &env.tab, "e1", mv, 1.0).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_disconnect_releases_the_button_with_the_keys() {
+    let env = start().await;
+    let mut other = env.client().await;
+    let mut holder = env.client().await;
+    holder.key_down(&env.tab, "Shift").await.unwrap();
+    at(&mut holder, &env.tab, "e1", down, 4.0).await.unwrap();
+    drop(holder);
+    env.saw("release_keys t1 ShiftLeft").await;
+    let log = env.log();
+    let at_up = log.iter().position(|l| l == "pointer_up t1 4,0").unwrap();
+    assert_eq!(log[at_up + 1], "release_keys t1 ShiftLeft", "{log:?}");
+    at(&mut other, &env.tab, "e1", down, 1.0).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_takeover_releases_the_button_before_the_lease_starts() {
+    let env = start().await;
+    let mut events = env.client().await.subscribe().await.unwrap();
+    let (mut holder, mut person) = (env.client().await, env.host().await);
+    at(&mut holder, &env.tab, "e1", down, 2.0).await.unwrap();
+    at(&mut holder, &env.tab, "e1", mv, 3.0).await.unwrap();
+
+    person.take_over(&env.tab).await.unwrap();
+    event(&mut events, |e| matches!(e, Event::TakenOver { .. })).await;
+    // The event is sent after the release: the log has it by now.
+    assert_eq!(
+        pointer_lines(&env).last().unwrap(),
+        "pointer_up t1 3,0",
+        "released where the pointer was"
+    );
+    assert_eq!(
+        code(at(&mut holder, &env.tab, "e1", up, 3.0).await),
+        Some(ErrorCode::UnderHumanControl)
+    );
+    person.hand_back(&env.tab).await.unwrap();
+    // The hold is gone: an up has nothing to release.
+    assert_eq!(
+        code(at(&mut holder, &env.tab, "e1", up, 3.0).await),
+        Some(ErrorCode::BadRequest)
+    );
+}
+
+#[tokio::test]
+async fn a_pick_start_releases_the_button_before_the_picker_arms() {
+    let env = start().await;
+    let (mut agent, mut person) = (env.client().await, env.client().await);
+    at(&mut agent, &env.pending, "e1", down, 2.0).await.unwrap();
+
+    person.pick_start(&env.pending).await.unwrap();
+    assert_eq!(
+        env.log().iter().rev().nth(1).unwrap(),
+        "pointer_up t2 2,0",
+        "{:?}",
+        env.log()
+    );
+    assert_eq!(
+        code(at(&mut agent, &env.pending, "e1", mv, 3.0).await),
+        Some(ErrorCode::PickerActive)
+    );
+}
+
+#[tokio::test]
+async fn a_workflow_refuses_held_gestures_before_any_step_runs() {
+    let env = start().await;
+    let mut agent = env.client().await;
+    for gesture in [
+        json!({ "kind": "down", "x": 1, "y": 1 }),
+        json!({ "kind": "move", "x": 1, "y": 1 }),
+        json!({ "kind": "up", "x": 1, "y": 1 }),
+    ] {
+        let workflow = steps(json!([
+            { "step": "assert", "text": "Fake" },
+            { "step": "pointer", "ref": "e1", "gesture": gesture },
+        ]));
+        assert_eq!(
+            code(agent.workflow(&env.tab, workflow).await),
+            Some(ErrorCode::BadRequest)
+        );
+    }
+    assert!(pointer_lines(&env).is_empty());
+}
+
+/// A click or hover step in a workflow would press or move the held button.
+#[tokio::test]
+async fn a_click_while_the_button_is_down_is_refused_in_calls_and_workflows() {
+    let env = start().await;
+    let mut agent = env.client().await;
+    at(&mut agent, &env.tab, "e1", down, 2.0).await.unwrap();
+    for step in [
+        json!([{ "step": "click", "ref": "e1" }]),
+        json!([{ "step": "pointer", "ref": "e1", "gesture": { "kind": "hover", "x": 1, "y": 1 } }]),
+    ] {
+        let report = agent.workflow(&env.tab, steps(step)).await.unwrap();
+        let failed = report.failed.expect("the step was refused");
+        assert_eq!((failed.step, failed.error.code), (1, ErrorCode::BadRequest));
+    }
+    at(&mut agent, &env.tab, "e1", up, 3.0).await.unwrap();
+    assert_eq!(
+        pointer_lines(&env),
+        ["pointer_down t1 e1 2,0", "pointer_up t1 3,0"]
+    );
+}

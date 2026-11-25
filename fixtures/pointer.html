@@ -70,6 +70,12 @@
 </div>
 <button id="lift">Lift</button>
 <button id="far" style="margin-top: 1500px">Far</button>
+<div
+	id="knob"
+	role="button"
+	aria-label="Knob"
+	style="position: relative; left: 0; width: 80px; height: 40px; background: #bbb"
+></div>
 <script>
 	const log = document.getElementById('log');
 	const lines = [];
@@ -142,6 +148,23 @@
 	});
 	popup.addEventListener('click', () => say('popup clicked'));
 	document.getElementById('lift').addEventListener('click', () => say('lift clicked'));
+	// A drag handle that follows the pointer while pressed, as sliders and
+	// draggable cards do.
+	const knob = document.getElementById('knob');
+	let grab = null;
+	knob.addEventListener('pointerdown', (e) => {
+		knob.setPointerCapture(e.pointerId);
+		grab = [e.clientX, e.clientY];
+	});
+	knob.addEventListener('pointermove', (e) => {
+		if (!grab || e.buttons !== 1) return;
+		knob.style.left = `${e.clientX - grab[0]}px`;
+		knob.style.top = `${e.clientY - grab[1]}px`;
+	});
+	knob.addEventListener('pointerup', () => {
+		grab = null;
+		say(`knob dropped ${knob.style.left || '0px'},${knob.style.top || '0px'}`);
+	});
 	document.getElementById('scroller').addEventListener('wheel', (e) => {
 		say(`wheel ${e.deltaY}`);
 	});

@@ -3532,6 +3532,119 @@ async fn a_workflow_drags_on_a_canvas_by_selector() {
     assert_eq!(failed.error.code, ErrorCode::OutsideBox, "{failed:?}");
 }
 
+/// #817: the button goes down in one call, moves in another and goes up in a
+/// third; the page sees one trusted press-move-release, and a person's
+/// takeover releases a button left down before its lease starts.
+#[tokio::test]
+async fn a_button_held_across_calls_draws_like_a_drag_and_a_takeover_releases_it() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut person = Client::connect(&service.socket, &grant.host_token)
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent
+        .open_tab(Some(&format!("{base}/pointer.html")))
+        .await
+        .unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap().content.text;
+    let board = ref_of(&snap, r#"Canvas "Board""#);
+    let at = async |agent: &mut Client, gesture: Gesture| {
+        agent
+            .pointer(&tab, &board, gesture, Origin::Content, Unit::Frac)
+            .await
+    };
+
+    at(&mut agent, Gesture::Down { x: 0.1, y: 0.1 })
+        .await
+        .unwrap();
+    at(&mut agent, Gesture::Move { x: 0.3, y: 0.4 })
+        .await
+        .unwrap();
+    // The page sees the button held through the move.
+    let log = pointer_log(&mut agent, &tab).await;
+    assert!(log.contains("move"), "{log}");
+    at(&mut agent, Gesture::Up { x: 0.5, y: 0.5 })
+        .await
+        .unwrap();
+    let log = pointer_log(&mut agent, &tab).await;
+    let rect = log.split(" | ").next().unwrap();
+    assert!(
+        rect.starts_with("rect ") && rect.ends_with(" trusted"),
+        "{log}"
+    );
+    for (got, want) in numbers(rect).iter().zip([30.0, 20.0, 150.0, 100.0]) {
+        assert!((got - want).abs() <= 1.0, "{log}");
+    }
+
+    // A button left down is released where the pointer is when a person
+    // takes the tab: the page draws the rectangle from a trusted release.
+    at(&mut agent, Gesture::Down { x: 0.2, y: 0.2 })
+        .await
+        .unwrap();
+    at(&mut agent, Gesture::Move { x: 0.6, y: 0.6 })
+        .await
+        .unwrap();
+    person.take_over(&tab).await.unwrap();
+    let log = pointer_log(&mut person, &tab).await;
+    let rect = log.split(" | ").next().unwrap();
+    assert!(
+        rect.starts_with("rect ") && rect.ends_with(" trusted"),
+        "{log}"
+    );
+    for (got, want) in numbers(rect).iter().zip([60.0, 40.0, 180.0, 120.0]) {
+        assert!((got - want).abs() <= 1.0, "{log}");
+    }
+    let err = at(&mut agent, Gesture::Up { x: 0.6, y: 0.6 })
+        .await
+        .expect_err("the person has the tab");
+    assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
+}
+
+/// A held move is a drag step: a handle that follows the pointer moves under
+/// it by design and is not chased (which would drag it again and again).
+#[tokio::test]
+async fn a_held_move_does_not_chase_an_element_that_follows_the_pointer() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent
+        .open_tab(Some(&format!("{base}/pointer.html")))
+        .await
+        .unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap().content.text;
+    let knob = ref_of(&snap, r#"button "Knob""#);
+    for gesture in [
+        Gesture::Down { x: 0.25, y: 0.5 },
+        Gesture::Move { x: 0.75, y: 0.5 },
+        // The pointer is at the handle's quarter point again.
+        Gesture::Up { x: 0.25, y: 0.5 },
+    ] {
+        agent
+            .pointer(&tab, &knob, gesture, Origin::Content, Unit::Frac)
+            .await
+            .unwrap();
+    }
+    let log = pointer_log(&mut agent, &tab).await;
+    assert!(log.ends_with("knob dropped 40px,0px"), "{log}");
+}
+
 #[path = "../../../fixtures/picker_cases.rs"]
 mod picker_cases;
 

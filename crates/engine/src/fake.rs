@@ -121,6 +121,8 @@ struct Page {
     picking: bool,
     /// Key codes held down, in press order.
     held: Vec<String>,
+    /// Where the pointer is while its button is down.
+    button: Option<[f64; 2]>,
 }
 
 impl Page {
@@ -244,6 +246,7 @@ impl Context for FakeContext {
                     current_ref: None,
                     picking: false,
                     held: Vec::new(),
+                    button: None,
                 },
             ));
             self.lifecycle.emit(&id, TabLifecycleEvent::Opened);
@@ -476,18 +479,43 @@ impl Context for FakeContext {
     /// Only a logging context points. A drag logs `pointer_down t1 <ref>
     /// x,y` at its first point, then `pointer_move t1 x,y` for each later
     /// point, 20 ms apart, and `pointer_up t1 x,y` where the pointer is,
-    /// also when the call is dropped midway. Any other gesture logs
-    /// `pointer t1 <ref>`.
+    /// also when the call is dropped midway. A held button logs the same
+    /// lines across calls: `Down` logs `pointer_down` at its point, `Move`
+    /// `pointer_move`, `Up` `pointer_up`; keys held then show as a
+    /// ` keys=ShiftLeft` suffix. Any other gesture logs `pointer t1 <ref>`.
     async fn pointer(&self, tab: &TabId, r: &str, pointer: &Pointer, _: PointFrame) -> Result<()> {
         let Some(log) = self.log.clone() else {
             return Err(EngineError::Unsupported(Capability::Pointer));
         };
-        self.with_page(tab, |_| ())?;
+        let keys = self.with_page(tab, |page| page.held.join(" "))?;
+        let keys = if keys.is_empty() {
+            keys
+        } else {
+            format!(" keys={keys}")
+        };
+        let at = |[x, y]: [f64; 2]| format!("{x},{y}");
+        match pointer {
+            Pointer::Down(p) => {
+                self.with_page(tab, |page| page.button = Some(*p))?;
+                self.log(format!("pointer_down {} {r} {}{keys}", tab.0, at(*p)));
+                return Ok(());
+            }
+            Pointer::Move(p) => {
+                self.with_page(tab, |page| page.button.iter_mut().for_each(|b| *b = *p))?;
+                self.log(format!("pointer_move {} {}{keys}", tab.0, at(*p)));
+                return Ok(());
+            }
+            Pointer::Up(p) => {
+                self.with_page(tab, |page| page.button = None)?;
+                self.log(format!("pointer_up {} {}{keys}", tab.0, at(*p)));
+                return Ok(());
+            }
+            _ => {}
+        }
         let Pointer::Drag(path) = pointer else {
             self.log(format!("pointer {} {r}", tab.0));
             return Ok(());
         };
-        let at = |[x, y]: [f64; 2]| format!("{x},{y}");
         self.log(format!("pointer_down {} {r} {}", tab.0, at(path[0])));
         /// Logs the release where the pointer is, on the way out.
         struct Up(KeyLog, String);
@@ -522,6 +550,9 @@ impl Context for FakeContext {
     }
 
     async fn release_keys(&self, tab: &TabId) -> Result<()> {
+        if let Some(p) = self.with_page(tab, |page| page.button.take())? {
+            self.log(format!("pointer_up {} {},{}", tab.0, p[0], p[1]));
+        }
         let mut held = self.with_page(tab, |page| std::mem::take(&mut page.held))?;
         held.reverse();
         self.log(format!("release_keys {} {}", tab.0, held.join(" ")));

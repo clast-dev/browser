@@ -1639,9 +1639,9 @@ impl<E: Engine> Service<E> {
                 }))
             }
             Op::Click { tab, r#ref } => {
-                let _gate = entry
-                    .input_gate(conn, &client_tab(tab.clone(), epoch))
-                    .await?;
+                let client = client_tab(tab.clone(), epoch);
+                let _gate = entry.input_gate(conn, &client).await?;
+                entry.holds.check_button_up(&client)?;
                 ws.click(&TabId(tab), &r#ref).await.map_err(error)?;
                 Ok(Reply::Done)
             }
@@ -1713,18 +1713,32 @@ impl<E: Engine> Service<E> {
                 let pointer = pointer(&gesture)?;
                 let client = client_tab(tab.clone(), epoch);
                 let _gate = entry.input_gate(conn, &client).await?;
+                entry.holds.check_gesture(conn, &client, &gesture)?;
                 let frame = point_frame(origin, unit);
-                let gestures = &entry.holds.gestures;
-                point(
+                // The button joins the tab's hold before the press, so no
+                // other connection's input slips in between.
+                if matches!(gesture, Gesture::Down { .. }) {
+                    entry.holds.claim_button(conn, &client)?;
+                }
+                let pointed = point(
                     ws.as_ref(),
-                    gestures,
+                    &entry.holds.gestures,
                     &client,
                     &TabId(tab),
                     &r#ref,
                     &pointer,
                     frame,
                 )
-                .await?;
+                .await;
+                match (&gesture, &pointed) {
+                    // A refused or failed press left the button up.
+                    (Gesture::Down { .. }, Err(_)) => entry.holds.forget_button(&client),
+                    (Gesture::Up { .. }, Ok(())) => entry.holds.forget_button(&client),
+                    _ => {}
+                }
+                pointed?;
+                // Pointer input counts as hold input, like a key press.
+                self.hold_timer(entry, &client);
                 Ok(Reply::Pointed {
                     input: InputPath::Cdp,
                 })
@@ -2897,6 +2911,9 @@ pub(crate) fn pointer(gesture: &Gesture) -> Result<Pointer, ErrorBody> {
             delta_y,
         } => Pointer::Wheel([*x, *y], [*delta_x, *delta_y]),
         Gesture::ScrollIntoView {} => Pointer::ScrollIntoView,
+        Gesture::Down { x, y } => Pointer::Down([*x, *y]),
+        Gesture::Move { x, y } => Pointer::Move([*x, *y]),
+        Gesture::Up { x, y } => Pointer::Up([*x, *y]),
     })
 }
 

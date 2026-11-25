@@ -268,6 +268,9 @@ Arming the element picker releases the tab's hold too, and while it runs any
 connection but the one that armed it, or that holds the tab with `takeover`,
 answers `picker_active`; a pick ends on a click, a cancel or a navigation. Chromium only: hosted WebKit does not
 declare `key_hold` and answers `unsupported`. Workflows have no key hold step.
+A pointer button held with `pointer` `down` ([Pointer](#pointer)) is part of
+the same hold: it keeps the tab's input with the connection, shares the 30
+second deadline and is released with the keys.
 
 ### Showing a tab
 
@@ -350,9 +353,24 @@ points inside an element, named in the element's own frame (#817):
   the drag (or its workflow step) fails with `interrupted`. It may have had
   partial effects; take a new look before retrying. A disconnect drops the
   drag the same way. Click, hover, wheel and scroll are single actions and
-  still finish. Holds across calls (`down`, `move`, `up`), element
-  screenshots at CSS scale with observation ids, and hosted WebKit come in
-  later #817 PRs.
+  still finish. Element screenshots at CSS scale with observation ids, and
+  hosted WebKit, come in later #817 PRs.
+- `down`, `move` and `up` (at `x`, `y`) hold the left button across calls.
+  `down` presses it and leaves it down, `move` moves the pointer (a drag
+  segment while the button is down, a plain move otherwise) and `up` moves
+  there and releases it; `move` and `up` may name another ref than `down`,
+  and each point gets the same checks and refusals as any gesture. The
+  button joins the tab's hold like a held key ([Holding
+  keys](#holding-keys)): the connection that holds it owns the tab's input
+  and others get `input_busy`. A second `down`, an `up` with no button down,
+  and a `click`, `hover` or `drag` while the button is down are
+  `bad_request`. The button goes up where the pointer is, together with any
+  held keys, after 30 seconds without input from its holder (a `move` or
+  `up` counts), when the holder disconnects, and before a takeover's lease
+  or a pick's picker starts. Held modifiers apply to its events. The CLI
+  refuses `down` and `up` (its connection ends with the command and would
+  release the button), and workflows refuse all three before any step runs:
+  a button left down would outlive them.
 
 ## Workflows
 

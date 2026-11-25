@@ -552,6 +552,8 @@ struct Tab {
     pick_gate: Mutex<()>,
     /// Keys left down by `key_down`, in press order.
     held: std::sync::Mutex<Vec<HeldKey>>,
+    /// The pointer button left down by `Pointer::Down`.
+    button: std::sync::Mutex<pointer::Button>,
 }
 
 /// Sets a flag back to false when dropped.
@@ -571,6 +573,10 @@ struct Recorder {
 
 fn lock_held(tab: &Tab) -> std::sync::MutexGuard<'_, Vec<HeldKey>> {
     tab.held.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_button(tab: &Tab) -> std::sync::MutexGuard<'_, pointer::Button> {
+    tab.button.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Tab {
@@ -1241,6 +1247,7 @@ impl Shared {
             picking: Default::default(),
             pick_gate: Mutex::default(),
             held: Default::default(),
+            button: Default::default(),
         };
         self.call(&tab, "Page.enable", json!({})).await?;
         self.call(&tab, "Runtime.enable", json!({})).await?;
@@ -2258,6 +2265,21 @@ impl Context for ChromiumContext {
         };
         let _busy = tab.busy.lock().await;
         let mut failed = None;
+        // The button went down after the keys, so it goes up first, where
+        // the pointer is, with the modifiers still held.
+        let button = {
+            let mut button = lock_button(&tab);
+            std::mem::take(&mut button.down).then_some(button.at)
+        };
+        if let Some([x, y]) = button {
+            let release = json!({
+                "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0,
+                "clickCount": 1, "modifiers": keys::modifiers(&lock_held(&tab)),
+            });
+            if let Err(e) = self.call(&tab, "Input.dispatchMouseEvent", release).await {
+                failed.get_or_insert(e);
+            }
+        }
         loop {
             // Each key leaves the record before its event, so a failure
             // never leaves one held in it.
