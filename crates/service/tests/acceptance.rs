@@ -1366,6 +1366,10 @@ async fn navigating_away_from_a_page_that_asks_to_stay_opens_a_beforeunload_dial
     ws.click(&tab, &ref_of(&snap, r#"button "Guard""#))
         .await
         .unwrap();
+    // The click can return before its handler sets `onbeforeunload`; a
+    // navigation sent in between leaves without asking.
+    let guarded = snapshot_with(&mut ws, &tab, "guarded").await;
+    assert!(guarded.contains("guarded"), "{guarded}");
     let elsewhere = format!("{base}/controls.html");
 
     let started = Instant::now();
