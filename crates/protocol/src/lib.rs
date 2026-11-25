@@ -798,6 +798,46 @@ pub enum Op {
         r#ref: Option<String>,
         text: String,
     },
+    /// Starts staging one file for [`Op::Upload`]: `name` is its file name
+    /// (no path separators), `mime` its type (empty for none), `size` its
+    /// length in bytes, at most [`MAX_UPLOAD_BYTES`]. Answers
+    /// [`Reply::UploadStarted`] with the id the chunks and the commit name.
+    /// The bytes follow in [`Op::UploadChunk`]s, because one message holds
+    /// at most 1 MiB. The upload belongs to this connection, and is
+    /// discarded when it closes or five minutes after it started unless
+    /// committed first ([`ErrorCode::UnknownUpload`] afterwards). The service
+    /// never reads a file a client names: the client sends the contents.
+    UploadStart {
+        name: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        mime: String,
+        size: u64,
+    },
+    /// The next bytes of a staged upload, base64 in `data`, at most
+    /// [`MAX_UPLOAD_CHUNK`] bytes before encoding. `offset` must be the
+    /// count received so far, so a client that lost a reply can resend
+    /// from [`Reply::UploadReceived`]'s count. Answers that count.
+    UploadChunk {
+        upload: String,
+        offset: u64,
+        data: String,
+    },
+    /// Sets the file input behind `ref` to the fully staged `uploads`, in
+    /// order, with the page's `input` and `change` events. More than one
+    /// needs a `multiple` input. Only the connection that started them may
+    /// commit them. A call that fails keeps them staged for a retry; one
+    /// that succeeds uses them up. An element that is not an enabled file
+    /// input is [`ErrorCode::NotInteractable`].
+    Upload {
+        tab: String,
+        r#ref: String,
+        uploads: Vec<String>,
+    },
+    /// Discards this connection's staged `uploads`, freeing their room
+    /// before they expire. Unknown ids and other connections' are ignored.
+    UploadDiscard {
+        uploads: Vec<String>,
+    },
     /// Mouse input at points inside the element behind `ref`, named in its
     /// own frame (#817): `origin` picks its content box (the drawing area
     /// of a canvas) or its border box, `unit` CSS pixels or fractions of
@@ -1502,6 +1542,20 @@ pub enum Gesture {
 /// Most points a [`Gesture::Drag`] path may name.
 pub const MAX_DRAG_POINTS: usize = 256;
 
+/// Largest file [`Op::UploadStart`] stages: 50 MB.
+pub const MAX_UPLOAD_BYTES: u64 = 50_000_000;
+
+/// Most files one [`Op::Upload`] sets.
+pub const MAX_UPLOAD_FILES: usize = 32;
+
+/// Most bytes a workspace may have staged at once ([`ErrorCode::Busy`]
+/// beyond): two files at the limit.
+pub const MAX_UPLOAD_STAGED: u64 = 2 * MAX_UPLOAD_BYTES;
+
+/// Most bytes one [`Op::UploadChunk`] carries before base64. Encoded, with
+/// the request around it, it stays well inside a message's 1 MiB.
+pub const MAX_UPLOAD_CHUNK: usize = 512 << 10;
+
 impl Gesture {
     /// The points the gesture names, in order.
     pub fn points(&self) -> Vec<[f64; 2]> {
@@ -1704,6 +1758,14 @@ pub enum Reply {
     Selected {
         value: Untrusted,
         label: Untrusted,
+    },
+    /// [`Op::UploadStart`] staged an upload under this id.
+    UploadStarted {
+        upload: String,
+    },
+    /// The bytes of the upload received so far ([`Op::UploadChunk`]).
+    UploadReceived {
+        received: u64,
     },
     /// [`Op::Pointer`] ran; `input` names how its events reached the page.
     Pointed {
@@ -2099,6 +2161,10 @@ pub enum ErrorCode {
     DialogOpen,
     /// [`Op::AnswerDialog`] on a tab with no open dialog.
     NoDialog,
+    /// No staged upload has that id in this workspace: it was never
+    /// started, was already committed, or was discarded five minutes after
+    /// it started. Start it again.
+    UnknownUpload,
     /// A drag stopped partway: a person took the tab ([`Op::Takeover`]) or
     /// armed the element picker while it ran, or the page navigated to
     /// another document. The event in flight finished,

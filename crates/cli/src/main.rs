@@ -11,6 +11,7 @@
 //! clast-browser fill TAB REF TEXT        # prints the field's new value
 //! clast-browser select-option TAB REF OPTION  # by value or label; prints the value
 //! clast-browser paste TAB [REF] TEXT     # never uses the system clipboard
+//! clast-browser upload TAB REF FILE...   # this process reads the files and sends them
 //! clast-browser pointer TAB REF GESTURE [--border] [--frac] [--observation ID]
 //!     # GESTURE: {"kind":"drag","path":[[0.1,0.1],[0.5,0.5]]}; prints the input path
 //! clast-browser answer-dialog TAB accept|dismiss [TEXT]  # a prompt's answer
@@ -37,7 +38,7 @@ use clast_browser_sdk::{
     describe_notice,
 };
 
-const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB";
+const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -101,6 +102,7 @@ fn valid(args: &[&str]) -> bool {
             | ["select-option", _, _, _]
             | ["paste", _, _]
             | ["paste", _, _, _]
+            | ["upload", _, _, _, ..]
             | ["answer-dialog", _, "accept" | "dismiss"]
             | ["answer-dialog", _, "accept" | "dismiss", _]
             | ["screenshot", _, _]
@@ -201,6 +203,10 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
             }
             ["paste", t, text] => c.paste(&tab(t), None, text).await?,
             ["paste", t, r, text] => c.paste(&tab(t), Some(r), text).await?,
+            ["upload", t, r, files @ ..] => {
+                let paths: Vec<&std::path::Path> = files.iter().map(std::path::Path::new).collect();
+                c.upload_paths(&tab(t), r, &paths).await?;
+            }
             ["pointer", t, r, gesture, options @ ..] => {
                 let (gesture, origin, unit, observation) =
                     point(gesture, options).expect("checked by valid()");

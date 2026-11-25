@@ -27,7 +27,7 @@ use clast_browser_engine::{
     ElementShot, Engine, EngineError, HeldKey, NetworkRequest, PageSnapshot, PickedRefs,
     PointFrame, Pointer, Recorded, Recording, ResponseBody, Result, Screenshot, SelectedOption,
     TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver,
-    TraceSummary, Usage, anchor_expression,
+    TraceSummary, UploadFile, Usage, anchor_expression,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -133,6 +133,58 @@ const SELECT_OPTION: &str = "function (wanted) {
     return JSON.stringify(shown
         ? { value: shown.value, label: shown.label }
         : { value: '', label: '' });
+}";
+
+/// Bytes of a file sent to the page per DevTools call, before base64.
+const UPLOAD_CDP_CHUNK: usize = 1 << 20;
+
+/// Run on an element in an isolated world with a file count: why it cannot
+/// take that many files, or `{}`.
+const UPLOAD_CHECK: &str = "function (count) {
+    const fail = (error) => JSON.stringify({ error });
+    if (!this.isConnected) return fail('detached');
+    if (!(this instanceof HTMLInputElement) || this.type !== 'file') {
+        return fail('not a file input');
+    }
+    // Also disabled by an enclosing disabled fieldset.
+    if (this.matches(':disabled')) return fail('the file input is disabled');
+    if (count > 1 && !this.multiple) return fail('the file input takes one file');
+    return '{}';
+}";
+
+/// Run on the file input in an isolated world: decodes one base64 chunk of
+/// file `file` of upload `attempt` and keeps its bytes on this world's
+/// wrapper, out of the page's reach. One slot per element: a new attempt
+/// drops what an earlier, abandoned one left there.
+const UPLOAD_CHUNK: &str = "function (attempt, file, chunk) {
+    const text = atob(chunk);
+    const bytes = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+    if (this.__clastUpload?.attempt !== attempt) this.__clastUpload = { attempt, files: [] };
+    (this.__clastUpload.files[file] ??= []).push(bytes);
+    return '';
+}";
+
+/// Run on the file input in an isolated world: drops a staged attempt.
+const UPLOAD_DROP: &str = "function () { delete this.__clastUpload; return ''; }";
+
+/// Run on the file input in an isolated world with each file's name and
+/// type: builds the files from `attempt`'s chunks, sets them, and sends
+/// `input` and `change`. Why it could not, or `{}`.
+const UPLOAD_COMMIT: &str = "function (attempt, files) {
+    const staged = this.__clastUpload;
+    delete this.__clastUpload;
+    const chunks = staged?.attempt === attempt ? staged.files : [];
+    const checked = JSON.parse((UPLOAD_CHECK_FN).call(this, files.length));
+    if (checked.error) return JSON.stringify(checked);
+    const transfer = new DataTransfer();
+    files.forEach((f, i) => {
+        transfer.items.add(new File(chunks[i] ?? [], f.name, { type: f.type }));
+    });
+    this.files = transfer.files;
+    this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+    return '{}';
 }";
 
 /// Called in an isolated world with the payload: sends the focused element,
@@ -267,6 +319,7 @@ impl Engine for Chromium {
             Capability::Fill,
             Capability::SelectOption,
             Capability::Paste,
+            Capability::Upload,
             Capability::Dialogs,
             Capability::KeyHold,
             Capability::Pointer,
@@ -1363,6 +1416,84 @@ impl Shared {
         )
         .await?;
         Ok(tab)
+    }
+
+    /// [`Context::upload`]: sends the files to the input's isolated world
+    /// in chunks, then builds and sets them there, unless `gone` says its
+    /// caller left: then it stops and cleans up without committing.
+    async fn upload_now(
+        &self,
+        tab: &Tab,
+        r: &str,
+        files: &[UploadFile],
+        gone: &AtomicBool,
+    ) -> Result<()> {
+        let left = || EngineError::Engine("the upload's caller went away".into());
+        let _busy = tab.busy.lock().await;
+        let revision = tab.revision.get();
+        let node = self.element(tab, r).await?;
+        let group = "clast-upload";
+        let reply = async {
+            let object = self.isolated_element(tab, r, node, group).await?;
+            let checked = self
+                .on_isolated(tab, &object, UPLOAD_CHECK, json!([{ "value": files.len() }]))
+                .await?;
+            if checked != "{}" {
+                return Ok(checked);
+            }
+            static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+            let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+            let sent = async {
+                let encoder = &base64::engine::general_purpose::STANDARD;
+                for (i, file) in files.iter().enumerate() {
+                    for chunk in file.bytes.chunks(UPLOAD_CDP_CHUNK) {
+                        if gone.load(Ordering::Relaxed) {
+                            return Err(left());
+                        }
+                        let args = json!([{ "value": attempt }, { "value": i }, { "value": encoder.encode(chunk) }]);
+                        self.on_isolated(tab, &object, UPLOAD_CHUNK, args).await?;
+                    }
+                }
+                if tab.revision.get() != revision {
+                    return Err(EngineError::StaleRef(r.to_owned()));
+                }
+                // The caller's gate and lease end with it: no commit after.
+                if gone.load(Ordering::Relaxed) {
+                    return Err(left());
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(e) = sent {
+                // A dialog or a slow call stopped it: free the page's copy.
+                let _ = self.on_isolated(tab, &object, UPLOAD_DROP, json!([])).await;
+                return Err(e);
+            }
+            let meta: Vec<_> = files
+                .iter()
+                .map(|f| json!({ "name": f.name, "type": f.mime }))
+                .collect();
+            let commit = UPLOAD_COMMIT.replace("UPLOAD_CHECK_FN", UPLOAD_CHECK);
+            let args = json!([{ "value": attempt }, { "value": meta }]);
+            self.on_isolated(tab, &object, &commit, args).await
+        }
+        .await;
+        let _ = self
+            .call(
+                tab,
+                "Runtime.releaseObjectGroup",
+                json!({ "objectGroup": group }),
+            )
+            .await;
+        let reply: Value = serde_json::from_str(&reply?)
+            .map_err(|_| EngineError::Engine("could not set the file input".into()))?;
+        // A commit that ran succeeded, even if the page's change handler
+        // then navigated: a retry would set the files again.
+        match reply.get("error").and_then(Value::as_str) {
+            Some("detached") => Err(EngineError::StaleRef(r.to_owned())),
+            Some(why) => Err(EngineError::NotInteractable(r.to_owned(), why.into())),
+            None => Ok(()),
+        }
     }
 
     /// Reads a CDP stream whole, at most [`MAX_TRACE`] bytes of it.
@@ -2569,6 +2700,32 @@ impl Context for ChromiumContext {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Builds the files in an isolated world from chunks sent there, so
+    /// nothing is written to disk and each file keeps the client's type.
+    async fn upload(&self, tab: &TabId, r: &str, files: &[UploadFile]) -> Result<()> {
+        /// Tells the upload's task that its caller is gone.
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let tab = self.tab(tab).await?;
+        let dropped = Dropped(Arc::default());
+        let (this, r, files, gone) = (
+            self.0.clone(),
+            r.to_owned(),
+            files.to_vec(),
+            dropped.0.clone(),
+        );
+        // Its own task, so that a dropped call still cleans up: it stops
+        // sending, never commits, drops the page's copy of what it sent
+        // and releases the element it resolved.
+        tokio::spawn(async move { this.upload_now(&tab, &r, &files, &gone).await })
+            .await
+            .map_err(|e| EngineError::Engine(format!("upload: {e}")))?
     }
 
     async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {

@@ -48,6 +48,7 @@ mod notes;
 mod pairing;
 mod scope;
 mod tab_lifecycle;
+mod uploads;
 mod workflow;
 
 use clast_browser_engine_hosted::{HostedContext, HostedEngine, Timing};
@@ -267,6 +268,8 @@ struct WorkspaceEntry<C> {
     hosted: Option<Arc<HostedContext>>,
     /// Who may ask to join, who is asking, and the grants approved.
     pairing: pairing::Pairing,
+    /// File contents staged for `upload`.
+    uploads: uploads::Uploads,
 }
 
 /// An event as a workspace's stream records it. A browser's exit carries
@@ -1042,6 +1045,7 @@ impl<E: Engine> Service<E> {
         if let Grant::Workspace(w, _) = &grant {
             w.events.claims.release_all(conn, |e| w.events.send(e));
             w.pairing.closed(conn, &|e| w.events.send(e));
+            w.uploads.closed(conn);
             self.release_holds(w, conn).await;
             self.release_pickers(w, conn).await;
             self.release_leases(w, conn).await;
@@ -1420,6 +1424,36 @@ impl<E: Engine> Service<E> {
         {
             return (Err(error(EngineError::Unsupported(needed))), None);
         }
+        // Staging needs no browser and no tab.
+        match op {
+            Op::UploadStart { name, mime, size } => {
+                let id = random_hex()[..32].to_owned();
+                let started = ws.uploads.start(conn, id, name, mime, size);
+                return (started.map(|upload| Reply::UploadStarted { upload }), None);
+            }
+            Op::UploadChunk {
+                upload,
+                offset,
+                data,
+            } => {
+                let received = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|e| ErrorBody {
+                        code: ErrorCode::BadRequest,
+                        message: format!("chunk data is not base64: {e}"),
+                    })
+                    .and_then(|bytes| ws.uploads.chunk(conn, &upload, offset, &bytes));
+                return (
+                    received.map(|received| Reply::UploadReceived { received }),
+                    None,
+                );
+            }
+            Op::UploadDiscard { uploads } => {
+                ws.uploads.discard(conn, &uploads);
+                return (Ok(Reply::Done), None);
+            }
+            other => op = other,
+        }
         let _active = Active::enter(&self.activity);
         let closed = tab_of(&mut op)
             .map(|tab| canonical_tab(tab))
@@ -1758,6 +1792,23 @@ impl<E: Engine> Service<E> {
                     .await
                     .map_err(fail)?;
                 Ok(Reply::Done)
+            }
+            Op::Upload {
+                tab,
+                r#ref,
+                uploads,
+            } => {
+                let _gate = entry
+                    .input_gate(conn, &client_tab(tab.clone(), epoch))
+                    .await?;
+                let files = entry.uploads.files(conn, &uploads)?;
+                // A failed call leaves them staged, for a retry.
+                ws.upload(&TabId(tab), &r#ref, &files).await.map_err(fail)?;
+                entry.uploads.remove(&uploads);
+                Ok(Reply::Done)
+            }
+            Op::UploadStart { .. } | Op::UploadChunk { .. } | Op::UploadDiscard { .. } => {
+                unreachable!("handled in run")
             }
             Op::AnswerDialog { tab, accept, text } => {
                 // Input like the rest (lease, hold and picker checks), but
@@ -2607,6 +2658,7 @@ impl<E: Engine> Service<E> {
             selecting: Arc::default(),
             hosted,
             pairing: pairing::Pairing::default(),
+            uploads: uploads::Uploads::default(),
         });
         let (token, host_token) = (random_hex(), random_hex());
         let mut grants = self.grants.write().await;
@@ -3535,6 +3587,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Fill { tab, .. }
         | Op::SelectOption { tab, .. }
         | Op::Paste { tab, .. }
+        | Op::Upload { tab, .. }
         | Op::Pointer { tab, .. }
         | Op::AnswerDialog { tab, .. }
         | Op::KeyDown { tab, .. }
@@ -3575,7 +3628,10 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Focused
         | Op::AnswerJoin { .. }
         | Op::ListGrants
-        | Op::RevokeGrant { .. } => None,
+        | Op::RevokeGrant { .. }
+        | Op::UploadStart { .. }
+        | Op::UploadChunk { .. }
+        | Op::UploadDiscard { .. } => None,
     }
 }
 
@@ -3594,6 +3650,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Fill { tab, .. }
         | Op::SelectOption { tab, .. }
         | Op::Paste { tab, .. }
+        | Op::Upload { tab, .. }
         | Op::Pointer { tab, .. }
         | Op::KeyDown { tab, .. }
         | Op::KeyUp { tab, .. }
@@ -3643,7 +3700,10 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Focused
         | Op::AnswerJoin { .. }
         | Op::ListGrants
-        | Op::RevokeGrant { .. } => None,
+        | Op::RevokeGrant { .. }
+        | Op::UploadStart { .. }
+        | Op::UploadChunk { .. }
+        | Op::UploadDiscard { .. } => None,
     }
 }
 
@@ -3691,6 +3751,10 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Fill { .. } => Capability::Fill,
         Op::SelectOption { .. } => Capability::SelectOption,
         Op::Paste { .. } => Capability::Paste,
+        Op::UploadStart { .. }
+        | Op::UploadChunk { .. }
+        | Op::UploadDiscard { .. }
+        | Op::Upload { .. } => Capability::Upload,
         Op::Pointer { .. } => Capability::Pointer,
         Op::AnswerDialog { .. } => Capability::Dialogs,
         Op::KeyDown { .. } | Op::KeyUp { .. } => Capability::KeyHold,

@@ -554,6 +554,7 @@ async fn lists_the_tools() {
             "fill",
             "select_option",
             "paste",
+            "upload",
             "answer_dialog",
             "screenshot",
             "tabs",

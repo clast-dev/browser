@@ -408,6 +408,31 @@ async fn pipelined_requests_are_answered_in_order() {
     }
 }
 
+/// #820: an upload names file contents, never a path the service would
+/// open: a request that gives a path instead is refused as malformed.
+#[tokio::test]
+async fn an_upload_with_a_path_instead_of_contents_is_refused() {
+    let requests = [
+        r#"{"type":"request","id":1,"op":{"op":"upload_start","path":"/etc/hosts","size":3}}"#,
+        r#"{"type":"request","id":2,"op":{"op":"upload","tab":"t1","ref":"e1","path":"/etc/hosts"}}"#,
+        r#"{"type":"request","id":3,"op":{"op":"upload","tab":"t1","ref":"e1","paths":["/etc/hosts"]}}"#,
+    ];
+    for request in requests {
+        // A malformed request ends its connection.
+        let (_service, mut raw, _dir) = raw_workspace().await;
+        raw.get_mut()
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        raw.read_line(&mut reply).await.unwrap();
+        assert!(
+            reply.contains(r#""code":"bad_request""#),
+            "{request}: {reply}"
+        );
+    }
+}
+
 /// A byte of the next request does not end the watch for a hang-up (Codex
 /// review on #639).
 #[tokio::test]

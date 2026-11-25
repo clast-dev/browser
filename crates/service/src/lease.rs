@@ -156,6 +156,7 @@ pub(crate) fn mutates(op: &Op) -> bool {
             | Op::Fill { .. }
             | Op::SelectOption { .. }
             | Op::Paste { .. }
+            | Op::Upload { .. }
             | Op::Pointer { .. }
             | Op::AnswerDialog { .. }
             | Op::KeyDown { .. }

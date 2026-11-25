@@ -1050,6 +1050,14 @@ async fn select_option_and_paste_reach_only_a_host_that_declares_them() {
     assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
     let error = agent.paste(&tab, None, "x").await.unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
+    // No hosted engine takes uploads yet: refused before anything is staged.
+    let file = clast_browser_sdk::UploadSource {
+        name: "a.txt".into(),
+        mime: String::new(),
+        bytes: b"a".to_vec(),
+    };
+    let error = agent.upload(&tab, "e1", &[file]).await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
     assert_eq!(plain.log.lock().unwrap().len(), calls, "nothing reached it");
     plain.quit().await;
 

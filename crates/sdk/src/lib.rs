@@ -68,6 +68,94 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub use clast_browser_protocol::{
+    MAX_UPLOAD_BYTES, MAX_UPLOAD_CHUNK, MAX_UPLOAD_FILES, MAX_UPLOAD_STAGED,
+};
+
+/// A file for [`Client::upload`]: its name, type (empty for none) and
+/// contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadSource {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+impl UploadSource {
+    /// Reads a regular local file in this process, at most
+    /// [`MAX_UPLOAD_BYTES`] of it: a larger file, or one that grows past
+    /// that while read, is refused. The name is its file name, the type
+    /// follows its extension.
+    pub async fn read(path: &Path) -> Result<Self> {
+        Self::read_at_most(path, MAX_UPLOAD_BYTES).await
+    }
+
+    /// [`UploadSource::read`], refusing more than `limit` bytes.
+    async fn read_at_most(path: &Path, limit: u64) -> Result<Self> {
+        use tokio::io::AsyncReadExt;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Error::Protocol(format!("{} has no file name", path.display())))?
+            .to_owned();
+        let not_regular = || Error::Protocol(format!("{} is not a regular file", path.display()));
+        let mut open = tokio::fs::OpenOptions::new();
+        open.read(true);
+        // A FIFO with no writer would block the open; regular files ignore
+        // the flag.
+        #[cfg(unix)]
+        open.custom_flags(libc::O_NONBLOCK);
+        let file = open.open(path).await?;
+        if !file.metadata().await?.is_file() {
+            return Err(not_regular());
+        }
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > limit {
+            let e = format!("{} has more than {limit} bytes", path.display());
+            return Err(Error::Protocol(e));
+        }
+        Ok(Self {
+            mime: mime_of(&name).to_owned(),
+            bytes,
+            name,
+        })
+    }
+}
+
+/// Refuses an upload the service could not stage, before anything is sent
+/// or read.
+fn check_upload_size(files: usize, total: u64) -> Result<()> {
+    if files == 0 || files > MAX_UPLOAD_FILES {
+        let e = format!("an upload sets 1 to {MAX_UPLOAD_FILES} files, not {files}");
+        return Err(Error::Protocol(e));
+    }
+    if total > MAX_UPLOAD_STAGED {
+        let e = format!("the files have {total} bytes; at most {MAX_UPLOAD_STAGED} at once");
+        return Err(Error::Protocol(e));
+    }
+    Ok(())
+}
+
+/// The type of a file named `name`, by its extension; empty when unknown.
+fn mime_of(name: &str) -> &'static str {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("txt") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("html" | "htm") => "text/html",
+        Some("json") => "application/json",
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        _ => "",
+    }
+}
+
 /// A workspace created by an owner connection; hand `token` to its agents.
 /// `host_token` is the person's: it alone attaches as host, takes tabs
 /// over and admits agents.
@@ -587,6 +675,108 @@ impl Client {
             Reply::Selected { value, label } => Ok((value, label)),
             other => Err(unexpected(other)),
         }
+    }
+
+    /// Sets the file input behind `r` to `files`, in order: stages each
+    /// file's contents in chunks, then commits them in one call. A failed
+    /// commit consumes the staged files; calling this again sends them again.
+    pub async fn upload(&mut self, tab: &Tab, r: &str, files: &[UploadSource]) -> Result<()> {
+        let total: u64 = files.iter().map(|f| f.bytes.len() as u64).sum();
+        check_upload_size(files.len(), total)?;
+        let mut uploads = Vec::with_capacity(files.len());
+        let committed = async {
+            for file in files {
+                uploads.push(self.stage(file).await?);
+            }
+            self.done(Op::Upload {
+                tab: tab.0.clone(),
+                r#ref: r.to_owned(),
+                uploads: uploads.clone(),
+            })
+            .await
+        }
+        .await;
+        // The service keeps what a failed call staged: free it now rather
+        // than in five minutes.
+        if committed.is_err() && !uploads.is_empty() {
+            self.discard(uploads).await;
+        }
+        committed
+    }
+
+    /// Best-effort `upload_discard` that keeps the notice, identity and
+    /// close reason of the call that failed, which the caller reads next.
+    async fn discard(&mut self, uploads: Vec<String>) {
+        let kept = (
+            self.notice.take(),
+            self.identity.take(),
+            self.close_reason.take(),
+        );
+        let _ = self.done(Op::UploadDiscard { uploads }).await;
+        (self.notice, self.identity, self.close_reason) = kept;
+    }
+
+    /// Stages one file and returns its upload id.
+    async fn stage(&mut self, file: &UploadSource) -> Result<String> {
+        let started = self
+            .request(Op::UploadStart {
+                name: file.name.clone(),
+                mime: file.mime.clone(),
+                size: file.bytes.len() as u64,
+            })
+            .await?;
+        let Reply::UploadStarted { upload } = started else {
+            return Err(unexpected(started));
+        };
+        let mut offset = 0;
+        for chunk in file.bytes.chunks(MAX_UPLOAD_CHUNK) {
+            let data = base64::engine::general_purpose::STANDARD.encode(chunk);
+            let op = Op::UploadChunk {
+                upload: upload.clone(),
+                offset,
+                data,
+            };
+            match self.request(op).await {
+                Ok(Reply::UploadReceived { received }) => offset = received,
+                failed => {
+                    self.discard(vec![upload]).await;
+                    return Err(match failed {
+                        Ok(other) => unexpected(other),
+                        Err(e) => e,
+                    });
+                }
+            }
+        }
+        Ok(upload)
+    }
+
+    /// [`Client::upload`] with local files this process reads: each keeps
+    /// its file name, and its type follows its extension. The count and
+    /// sizes are checked before any file is read whole.
+    pub async fn upload_paths(&mut self, tab: &Tab, r: &str, paths: &[&Path]) -> Result<()> {
+        let mut total = 0;
+        for path in paths {
+            let meta = tokio::fs::metadata(path).await?;
+            if !meta.is_file() {
+                let e = format!("{} is not a regular file", path.display());
+                return Err(Error::Protocol(e));
+            }
+            if meta.len() > MAX_UPLOAD_BYTES {
+                let e = format!("{} has more than {MAX_UPLOAD_BYTES} bytes", path.display());
+                return Err(Error::Protocol(e));
+            }
+            total += meta.len();
+        }
+        check_upload_size(paths.len(), total)?;
+        // Read against what is left of the total, in case a file grew.
+        let mut left = MAX_UPLOAD_STAGED;
+        let mut files = Vec::with_capacity(paths.len());
+        for path in paths {
+            let file = UploadSource::read_at_most(path, left.min(MAX_UPLOAD_BYTES)).await?;
+            left -= file.bytes.len() as u64;
+            files.push(file);
+        }
+        self.upload(tab, r, &files).await
     }
 
     /// Mouse input at points inside the element behind `r`, in its own
@@ -1184,6 +1374,36 @@ pub fn describe_notice(notice: &Notice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #820: only a regular file is read, and never past the limit.
+    #[tokio::test]
+    async fn an_upload_reads_only_regular_files() {
+        let error = UploadSource::read(Path::new("/dev/zero"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        let dir = std::env::temp_dir().join(format!("clast-sdk-upload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.TXT");
+        std::fs::write(&path, b"hi").unwrap();
+        let file = UploadSource::read(&path).await.unwrap();
+        assert_eq!(
+            (file.name.as_str(), file.mime.as_str()),
+            ("a.TXT", "text/plain")
+        );
+        assert_eq!(file.bytes, b"hi");
+        // A FIFO with no writer is refused without blocking on its open.
+        let fifo = dir.join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(5), UploadSource::read(&fifo));
+        let error = read.await.expect("no block").unwrap_err();
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(check_upload_size(MAX_UPLOAD_FILES + 1, 0).is_err());
+        assert!(check_upload_size(1, MAX_UPLOAD_STAGED + 1).is_err());
+    }
 
     /// A `select!` that drops `next` mid-line must not lose the bytes it
     /// read (Codex critic on #673).

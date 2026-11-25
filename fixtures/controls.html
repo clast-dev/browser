@@ -22,7 +22,28 @@
 <input id="note" aria-label="Note" />
 <div id="rich" aria-label="Rich" role="textbox" contenteditable="true"></div>
 <shadow-field></shadow-field>
+<input id="doc" type="file" aria-label="Doc" />
+<input id="docs" type="file" aria-label="Docs" multiple />
+<input type="file" aria-label="Off" disabled />
 <p id="log"></p>
+<p id="files"></p>
+<script>
+	// Each change lists the input's files as name:size:type:sum, the sum
+	// of their bytes, read back from the page's File objects.
+	const listFiles = async (input) => {
+		const parts = [];
+		for (const file of input.files) {
+			const bytes = new Uint8Array(await file.arrayBuffer());
+			let sum = 0;
+			for (const b of bytes) sum = (sum + b) % 1000000007;
+			parts.push([file.name, file.size, file.type, sum].join(':'));
+		}
+		files.textContent += ' ' + input.id + ' ' + parts.join(',');
+	};
+	doc.oninput = () => (files.textContent += ' input');
+	doc.onchange = () => listFiles(doc);
+	docs.onchange = () => listFiles(docs);
+</script>
 <script>
 	const record = (line) => (log.textContent += ' ' + line);
 	size.oninput = () => record('input ' + size.value);

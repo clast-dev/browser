@@ -552,6 +552,7 @@ pub(crate) fn is_input(op: &Op) -> bool {
             | Op::Fill { .. }
             | Op::SelectOption { .. }
             | Op::Paste { .. }
+            | Op::Upload { .. }
             | Op::Pointer { .. }
             | Op::AnswerDialog { .. }
             | Op::KeyDown { .. }

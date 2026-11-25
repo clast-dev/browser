@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -336,6 +337,8 @@ enum Kind {
     Steps,
     /// A pointer gesture.
     Gesture,
+    /// A non-empty list of strings.
+    Strs,
 }
 
 /// One argument: name, type, and whether it is required.
@@ -371,6 +374,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         "press" => &[TAB, ("ref", Kind::Str, false), ("key", Kind::Str, true)],
         "select_option" => &[TAB, ("ref", Kind::Str, true), ("option", Kind::Str, true)],
         "paste" => &[TAB, ("ref", Kind::Str, false), ("text", Kind::Str, true)],
+        "upload" => &[TAB, ("ref", Kind::Str, true), ("paths", Kind::Strs, true)],
         "answer_dialog" => &[
             TAB,
             ("accept", Kind::Bool, true),
@@ -425,6 +429,9 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
             Kind::Bool => value.is_boolean(),
             Kind::Count => value.is_u64(),
             Kind::OneOf(allowed) => value.as_str().is_some_and(|v| allowed.contains(&v)),
+            Kind::Strs => value
+                .as_array()
+                .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string)),
             Kind::Steps => {
                 if let Err(e) = serde_json::from_value::<Vec<Step>>(value.clone()) {
                     return Err(format!("argument {key}: {e}"));
@@ -444,6 +451,7 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
                 Kind::Bool => "true or false".to_owned(),
                 Kind::Count => "a whole number from 0".to_owned(),
                 Kind::OneOf(allowed) => format!("one of {}", allowed.join(", ")),
+                Kind::Strs => "a non-empty list of strings".to_owned(),
                 Kind::Steps | Kind::Gesture => unreachable!("reported above"),
             };
             return Err(format!("argument {key} must be {wanted}"));
@@ -1093,6 +1101,23 @@ impl Session {
                 done?;
                 vec![text_item(format!(
                     "pasted; take a snapshot to see how the page reacted\n{}",
+                    state(c, &tab, &mut broken).await
+                ))]
+            }
+            "upload" => {
+                let paths: Vec<&Path> = args["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(Path::new)
+                    .collect();
+                let done = c.upload_paths(&tab, arg("ref"), &paths).await;
+                main.capture(c);
+                done?;
+                vec![text_item(format!(
+                    "uploaded {} file(s) to the file input\n{}",
+                    paths.len(),
                     state(c, &tab, &mut broken).await
                 ))]
             }
@@ -1808,6 +1833,11 @@ fn tools() -> Value {
             "name": "paste",
             "description": "Paste text into the focused element, after focusing the element by ref when given. The page gets a paste event carrying the text, then the text is inserted unless the page handled the paste itself. The person's clipboard is never read or changed.",
             "inputSchema": schema(json!({ "tab": tab, "ref": r#ref, "text": { "type": "string", "description": "The text to paste." } }), &["tab", "text"]),
+        },
+        {
+            "name": "upload",
+            "description": "Set a file input by ref to local files. This MCP server reads them and sends their contents; the browser never opens the paths. Each file is at most 50 MB; more than one needs an input that accepts multiple files. The page gets input and change events.",
+            "inputSchema": schema(json!({ "tab": tab, "ref": r#ref, "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Local file paths, in order." } }), &["tab", "ref", "paths"]),
         },
         {
             "name": "answer_dialog",

@@ -10,7 +10,8 @@ use std::time::Duration;
 use clast_browser_engine::{
     Area, Chord, ConsoleMessage, Context, Dialog, HeldKey, MarkerPlacement, MarkerTarget,
     NetworkRequest, PageSnapshot, PointFrame, Pointer, Recorded, Recording, ResponseBody, Result,
-    Screenshot, SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TraceSummary, Usage,
+    Screenshot, SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TraceSummary, UploadFile,
+    Usage,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -63,6 +64,7 @@ impl<C: Context> Context for Ctx<C> {
         fill(tab: &TabId, r: &str, text: &str) -> String;
         select_option(tab: &TabId, r: &str, option: &str) -> SelectedOption;
         paste(tab: &TabId, r: Option<&str>, text: &str) -> ();
+        upload(tab: &TabId, r: &str, files: &[UploadFile]) -> ();
         pointer(tab: &TabId, r: &str, pointer: &Pointer, frame: PointFrame) -> ();
         dialog(tab: &TabId) -> Option<Dialog>;
         answer_dialog(tab: &TabId, accept: bool, text: Option<&str>) -> ();

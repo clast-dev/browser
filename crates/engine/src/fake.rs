@@ -13,7 +13,7 @@ use crate::{
     Area, Bounds, Capability, Chord, CloseReason, Context, Dialog, DialogKind, EVENT_BUFFER,
     Engine, EngineError, HeldKey, LoadState, PageSnapshot, PointFrame, Pointer, Result, Screenshot,
     SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver,
+    TabObserver, UploadFile,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -52,6 +52,7 @@ impl Engine for LoggingEngine {
             Capability::Press,
             Capability::SelectOption,
             Capability::Paste,
+            Capability::Upload,
             Capability::Dialogs,
             Capability::Pointer,
         ]
@@ -519,6 +520,28 @@ impl Context for FakeContext {
         }
         self.with_page(tab, |_| ())?;
         self.log(format!("paste {} {text}", tab.0));
+        Ok(())
+    }
+
+    /// Only a logging context uploads: the line is `upload t1 <ref>
+    /// <name>:<mime>:<contents>,…`, the contents as lossy UTF-8.
+    async fn upload(&self, tab: &TabId, r: &str, files: &[UploadFile]) -> Result<()> {
+        if self.log.is_none() {
+            return Err(EngineError::Unsupported(Capability::Upload));
+        }
+        self.with_page(tab, |_| ())?;
+        let files: Vec<_> = files
+            .iter()
+            .map(|f| {
+                format!(
+                    "{}:{}:{}",
+                    f.name,
+                    f.mime,
+                    String::from_utf8_lossy(&f.bytes)
+                )
+            })
+            .collect();
+        self.log(format!("upload {} {r} {}", tab.0, files.join(",")));
         Ok(())
     }
 

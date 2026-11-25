@@ -29,6 +29,7 @@ clast-browser-sdk.workspace = true
 png.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 block2.workspace = true

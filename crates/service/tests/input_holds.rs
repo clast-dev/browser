@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::fake::{KeyLog, LoggingEngine};
 use clast_browser_sdk::{
-    Client, DialogKind, Error, ErrorCode, Event, Step, Subscription, Tab, WorkspaceGrant,
+    Client, DialogKind, Error, ErrorCode, Event, Step, Subscription, Tab, UploadSource,
+    WorkspaceGrant,
 };
 use clast_browser_service::Service;
 use serde_json::json;
@@ -208,6 +209,68 @@ async fn a_hold_refuses_other_connections_select_option_and_paste() {
             "paste t1 x",
             "key_up t1 ShiftLeft",
             "paste t1 y",
+        ]
+    );
+}
+
+/// #820: a refused commit keeps its files staged in the service, and the
+/// SDK discards them, so the workspace's 100 MB of staging is free again.
+#[tokio::test]
+async fn a_refused_upload_frees_its_staging() {
+    let env = start().await;
+    let (mut holder, mut other) = (env.client().await, env.client().await);
+    let full = |name: &str| UploadSource {
+        name: name.into(),
+        mime: String::new(),
+        bytes: vec![b'x'; clast_browser_sdk::MAX_UPLOAD_BYTES as usize],
+    };
+    holder.key_down(&env.tab, "Shift").await.unwrap();
+    let two = [full("a.bin"), full("b.bin")];
+    assert_eq!(
+        code(other.upload(&env.tab, "e1", &two).await),
+        Some(ErrorCode::InputBusy)
+    );
+    holder.key_up(&env.tab, "Shift").await.unwrap();
+    other
+        .upload(&env.tab, "e1", &[full("c.bin")])
+        .await
+        .unwrap();
+}
+
+/// #820: an upload is input too, and its contents arrive whole across
+/// chunks: 1.2 MB is three of them.
+#[tokio::test]
+async fn a_hold_refuses_other_connections_upload_and_chunks_arrive_whole() {
+    let env = start().await;
+    let (mut holder, mut other) = (env.client().await, env.client().await);
+    let text: String = (0..1_200_000)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
+    let file = |name: &str, text: &str| UploadSource {
+        name: name.into(),
+        mime: "text/plain".into(),
+        bytes: text.as_bytes().to_vec(),
+    };
+    holder.key_down(&env.tab, "Shift").await.unwrap();
+    assert_eq!(
+        code(other.upload(&env.tab, "e1", &[file("a.txt", "a")]).await),
+        Some(ErrorCode::InputBusy)
+    );
+    holder
+        .upload(&env.tab, "e1", &[file("big.txt", &text)])
+        .await
+        .unwrap();
+    holder.key_up(&env.tab, "Shift").await.unwrap();
+    let two = [file("a.txt", "a"), file("b.txt", "b")];
+    other.upload(&env.tab, "e1", &two).await.unwrap();
+    let engine: Vec<_> = env.log().into_iter().filter(|l| l.contains("t1")).collect();
+    assert_eq!(
+        engine,
+        [
+            "key_down t1 ShiftLeft".to_owned(),
+            format!("upload t1 e1 big.txt:text/plain:{text}"),
+            "key_up t1 ShiftLeft".to_owned(),
+            "upload t1 e1 a.txt:text/plain:a,b.txt:text/plain:b".to_owned(),
         ]
     );
 }

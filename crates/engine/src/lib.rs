@@ -114,6 +114,9 @@ pub enum Capability {
     /// Paste a payload the client sends, without the system clipboard
     /// ([`Context::paste`]).
     Paste,
+    /// Set a file input from file contents the client sent
+    /// ([`Context::upload`]).
+    Upload,
     /// Report the modal dialog a page opened and answer it
     /// ([`Context::dialog`], [`Context::answer_dialog`]); a call that
     /// opens one returns [`EngineError::DialogOpened`] instead of waiting,
@@ -392,6 +395,15 @@ pub struct PageSnapshot {
 }
 
 /// The PNG and the page revision captured in it.
+/// A file for [`Context::upload`]: its name, type (empty for none) and
+/// contents, as the client sent them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadFile {
+    pub name: String,
+    pub mime: String,
+    pub bytes: std::sync::Arc<[u8]>,
+}
+
 /// The option a `<select>` shows after [`Context::select_option`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedOption {
@@ -839,6 +851,20 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = (tab, r, text);
         async { Err(EngineError::Unsupported(Capability::Paste)) }
+    }
+
+    /// Sets the file input behind `r` to `files`, in order, with the
+    /// page's `input` and `change` events. An element that is not an
+    /// enabled file input, or several files for one without `multiple`,
+    /// fails with [`EngineError::NotInteractable`]. Never opens a path.
+    fn upload(
+        &self,
+        tab: &TabId,
+        r: &str,
+        files: &[UploadFile],
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, r, files);
+        async { Err(EngineError::Unsupported(Capability::Upload)) }
     }
 
     /// Sends `pointer` to points in the element behind `r`, placed by

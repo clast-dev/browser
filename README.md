@@ -248,6 +248,43 @@ it. Chromium implements both; a host
 declares `select_option` and `paste`, and hosted WebKit doesn't yet, so it
 answers `unsupported`. Neither is a workflow step yet.
 
+`upload` (SDK: `Client::upload` or `Client::upload_paths`, MCP: `upload`
+with `paths`, CLI: `upload TAB REF FILE...`) sets a file input to files the
+client sends. The client process (SDK, MCP server or CLI) reads any local
+file; the service and the shell never open a path a client gives, and the
+protocol has no field for one. Each file goes in three steps:
+`upload_start` (name, type, size; the service answers an id),
+`upload_chunk`s of at most 512 KiB before base64, so each message stays
+inside the socket's 1 MiB, and one `upload` that commits the staged ids, in
+order, to the input. A file is at most 50 MB, a workspace stages at most
+100 MB at once (`busy` beyond), and an upload not committed within five
+minutes is discarded (`unknown_upload` afterwards). An upload belongs to
+the connection that started it: only that connection sends its chunks and
+commits it, and closing the connection discards it, which also frees one
+whose `upload_start` reply was lost. A chunk must start at the count
+received so far, so a client that lost a chunk's reply resends from there.
+A commit that fails keeps the files staged for a retry; one that succeeds
+uses them up. `upload_discard` frees staged files early; the SDK sends it
+when staging or a commit fails, so a failed call never holds the room.
+A workspace also stages at most 64 uploads at once, empty ones included.
+The SDK checks the count (at most 32 per commit) and the total size before
+it reads or sends anything, and reads only regular files, never past
+50 MB. On Chromium each chunk is decoded into an isolated world as
+it arrives and the files are built there at the commit, so nothing is
+written to disk and each file keeps the client's name and type; the page
+process briefly holds about twice the files' size. The page gets synthetic
+`input` and `change` events. A commit that ran counts as done even if the
+page's `change` handler then navigates. A caller that goes away mid-transfer
+never commits, and the page's partial copy is dropped. One limit: when a
+dialog opens mid-transfer, the partial copy stays on that element until the
+next upload to it or the page's next document. An element that is not
+an enabled file input, or several files for an input without `multiple`,
+is `not_interactable`. The SDK and CLI set the type from the file's
+extension for common types, else leave it empty. Hosted engines answer
+`unsupported` for now; a hosted implementation must chunk too, because a
+50 MB file in base64 exceeds the host connection's 64 MiB message. Not a
+workflow step yet.
+
 ### Dialogs
 
 A click, key, navigation or workflow step that opens a modal JavaScript

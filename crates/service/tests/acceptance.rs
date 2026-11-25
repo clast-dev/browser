@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, Dialog, DialogKind, Error, ErrorCode, Event, Evidence,
     EvidenceKind, Level, LoadState, NetworkFilter, Notice, Role, SnapshotScope, Step, Subscription,
-    Tab, Target, Usage,
+    Tab, Target, UploadSource, Usage,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -710,6 +710,98 @@ async fn paste_sends_a_paste_event_and_inserts_what_the_page_did_not_handle() {
         shadow.contains(&format!("textbox \"Inner\" [ref={inner}]\n")),
         "{shadow}"
     );
+}
+
+/// Polls the page until its snapshot contains `want`: a file's bytes are
+/// read back asynchronously.
+async fn snapshot_with(ws: &mut Client, tab: &Tab, want: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap = ws.snapshot(tab).await.unwrap().content.text;
+        if snap.contains(want) || Instant::now() > deadline {
+            return snap;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn upload_sends_file_contents_in_chunks_to_a_file_input() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/controls.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    let (doc, docs) = (ref_of(&snap, r#""Doc""#), ref_of(&snap, r#""Docs""#));
+
+    // 5 MB: ten chunks on the socket, five DevTools calls into the page.
+    let bytes: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+    let sum = bytes
+        .iter()
+        .fold(0u64, |s, &b| (s + u64::from(b)) % 1_000_000_007);
+    let big = UploadSource {
+        name: "big.bin".into(),
+        mime: "application/octet-stream".into(),
+        bytes,
+    };
+    ws.upload(&tab, &doc, std::slice::from_ref(&big))
+        .await
+        .unwrap();
+    let want = format!("input doc big.bin:5000000:application/octet-stream:{sum}");
+    let after = snapshot_with(&mut ws, &tab, &want).await;
+    assert!(after.contains(&want), "{after}");
+
+    let small = |name: &str, text: &str| UploadSource {
+        name: name.into(),
+        mime: "text/plain".into(),
+        bytes: text.as_bytes().to_vec(),
+    };
+    let two = [small("a.txt", "a"), small("b.txt", "bb")];
+    ws.upload(&tab, &docs, &two).await.unwrap();
+    let want = "docs a.txt:1:text/plain:97,b.txt:2:text/plain:196";
+    let after = snapshot_with(&mut ws, &tab, want).await;
+    assert!(after.contains(want), "{after}");
+
+    for (r, files) in [
+        // One file only.
+        (&doc, &two[..]),
+        (&ref_of(&snap, r#""Off""#), &two[..1]),
+        (&ref_of(&snap, r#"textbox "Note""#), &two[..1]),
+    ] {
+        let err = ws.upload(&tab, r, files).await.unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::NotInteractable), "{r}: {err}");
+    }
+    let unchanged = ws.snapshot(&tab).await.unwrap().content.text;
+    assert_eq!(unchanged.matches("a.txt").count(), 1, "{unchanged}");
+}
+
+/// A file at the 50 MB limit reaches the page whole.
+#[tokio::test]
+async fn upload_takes_a_file_at_the_size_limit() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/controls.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    let doc = ref_of(&snap, r#""Doc""#);
+    let size = clast_browser_sdk::MAX_UPLOAD_BYTES;
+    let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let sum = bytes
+        .iter()
+        .fold(0u64, |s, &b| (s + u64::from(b)) % 1_000_000_007);
+    let file = UploadSource {
+        name: "limit.bin".into(),
+        mime: String::new(),
+        bytes,
+    };
+    ws.upload(&tab, &doc, &[file]).await.unwrap();
+    let want = format!("doc limit.bin:{size}::{sum}");
+    let after = snapshot_with(&mut ws, &tab, &want).await;
+    assert!(after.contains(&want), "{after}");
 }
 
 /// The dialog a call opened: such a call ran, and says so instead of
