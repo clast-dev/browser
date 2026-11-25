@@ -721,6 +721,7 @@ mod tests {
                 gesture: clast_browser_protocol::Gesture::Hover { x: 0.0, y: 0.0 },
                 origin: Default::default(),
                 unit: Default::default(),
+                observation: None,
             },
             Op::KeyDown {
                 tab: tab(),

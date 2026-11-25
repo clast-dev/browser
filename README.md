@@ -345,7 +345,7 @@ input.
 ## Pointer
 
 `pointer` (SDK: `Client::pointer`, MCP: `pointer`, CLI: `pointer TAB REF
-GESTURE [--border] [--frac]`, workflow step `pointer`) sends mouse input at
+GESTURE [--border] [--frac] [--observation ID]`, workflow step `pointer`) sends mouse input at
 points inside an element, named in the element's own frame (#817):
 
 ```json
@@ -402,8 +402,23 @@ points inside an element, named in the element's own frame (#817):
   the drag (or its workflow step) fails with `interrupted`. It may have had
   partial effects; take a new look before retrying. A disconnect drops the
   drag the same way. Click, hover, wheel and scroll are single actions and
-  still finish. Element screenshots at CSS scale with observation ids, and
-  hosted WebKit, come in later #817 PRs.
+  still finish. Hosted WebKit comes in a later #817 PR.
+- Points read off an element screenshot: on Chromium, `screenshot` of a
+  ref (SDK `screenshot_of(tab, Area::Element(ref))`, MCP `screenshot` with
+  `ref`, CLI `screenshot TAB FILE --ref REF`) captures the border box at
+  CSS scale and replies with `element`: `scale` (image px per CSS px, 1),
+  `content` (the content box inside the image, in image px) and an
+  `observation` id. Image pixel `(x, y)` is the point `(x / scale, y /
+scale)` with `origin: border`, or `((x - content.x) / scale, (y -
+content.y) / scale)` with `origin: content`. Pass the id as `pointer`'s
+  `observation` (SDK `pointer_observed`, CLI `--observation ID`): when the
+  element's frame no longer matches it (resized, new borders or padding,
+  another tab, ref or page revision), the call fails with
+  `geometry_changed` before any scroll or event. Scrolling the page or
+  moving the element, by layout or a translation, keeps the observation
+  valid. A rotated, skewed, scaled or framed element gets no `element`
+  (its image is not its frame), and its points answer `transformed` as
+  before. Workflows take no observation.
 - `down`, `move` and `up` (at `x`, `y`) hold the left button across calls.
   `down` presses it and leaves it down, `move` moves the pointer (a drag
   segment while the button is down, a plain move otherwise) and `up` moves

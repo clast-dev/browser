@@ -4112,6 +4112,208 @@ async fn a_drag_whose_element_resizes_releases_and_fails() {
 }
 
 #[tokio::test]
+async fn a_pixel_read_off_an_element_screenshot_is_where_its_point_lands() {
+    use clast_browser_sdk::{Area, Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, tab, snap) = pointer_page(&service, &base).await;
+    let board = ref_of(&snap, r#"Canvas "Board""#);
+
+    // 300x200 content inside 10 px of padding and 5 of border, at CSS scale.
+    let shot = ws
+        .screenshot_of(&tab, Area::Element(board.clone()))
+        .await
+        .unwrap();
+    let element = shot.element.clone().expect("Chromium measures the element");
+    assert_eq!(element.scale, 1.0);
+    let c = element.content;
+    assert_eq!((c.x, c.y, c.width, c.height), (15.0, 15.0, 300.0, 200.0));
+    let (width, height, pixels) = decode(&shot.png);
+    assert_eq!((width, height), (330, 230));
+
+    // The fixture's red mark, found in the image and sent back as a point.
+    let red: Vec<(u32, u32)> = (0..width * height)
+        .filter(|i| pixels[*i as usize] == [255, 0, 0])
+        .map(|i| (i % width, i / width))
+        .collect();
+    assert_eq!(red.len(), 9, "the 3x3 mark");
+    let (px, py) = red[4];
+    let point = |p: u32, offset: f64| (f64::from(p) + 0.5 - offset) / element.scale;
+    let click = Gesture::Click {
+        x: point(px, c.x),
+        y: point(py, c.y),
+    };
+    ws.pointer_observed(
+        &tab,
+        &board,
+        click,
+        Origin::Content,
+        Unit::Px,
+        Some(&element.observation),
+    )
+    .await
+    .unwrap();
+    let on_mark = |log: &str| {
+        let click = log.rsplit(" | ").next().unwrap();
+        let got = numbers(click);
+        click.starts_with("click ")
+            && (216.0..219.0).contains(&got[0])
+            && (132.0..135.0).contains(&got[1])
+    };
+    let log = pointer_log(&mut ws, &tab).await;
+    assert!(on_mark(&log), "{log}; the mark is at 216..219, 132..135");
+
+    // Scrolling the page moves the element, not its frame: the
+    // observation still holds.
+    let far = ref_of(&snap, r#"button "Far""#);
+    ws.pointer(
+        &tab,
+        &far,
+        Gesture::ScrollIntoView {},
+        Origin::Content,
+        Unit::Px,
+    )
+    .await
+    .unwrap();
+    let border = Gesture::Click {
+        x: point(px, 0.0),
+        y: point(py, 0.0),
+    };
+    ws.pointer_observed(
+        &tab,
+        &board,
+        border.clone(),
+        Origin::Border,
+        Unit::Px,
+        Some(&element.observation),
+    )
+    .await
+    .unwrap();
+    let log = pointer_log(&mut ws, &tab).await;
+    assert!(on_mark(&log), "{log}");
+
+    // A rotated button's image is the box around it, not its frame.
+    let tilted = ref_of(&snap, r#"button "Tilted""#);
+    let shot = ws.screenshot_of(&tab, Area::Element(tilted)).await.unwrap();
+    assert!(shot.element.is_none(), "{:?}", shot.element);
+
+    // Another element's points are not this image's, and are refused as
+    // that before they are found outside its 100x60 box.
+    let grow = ref_of(&snap, r#"button "Grow""#);
+    let err = ws
+        .pointer_observed(
+            &tab,
+            &grow,
+            Gesture::Click {
+                x: point(px, c.x),
+                y: point(py, c.y),
+            },
+            Origin::Content,
+            Unit::Px,
+            Some(&element.observation),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::GeometryChanged), "{err}");
+    let err = ws
+        .pointer_observed(&tab, &board, border, Origin::Border, Unit::Px, Some("e3"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
+}
+
+#[tokio::test]
+async fn a_resized_element_refuses_points_read_before_the_resize() {
+    use clast_browser_sdk::{Area, Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, tab, snap) = pointer_page(&service, &base).await;
+    let grow = ref_of(&snap, r#"button "Grow""#);
+    let before = ws
+        .screenshot_of(&tab, Area::Element(grow.clone()))
+        .await
+        .unwrap()
+        .element
+        .unwrap();
+    assert_eq!(before.content.width, 100.0);
+
+    // A drag across it makes it 160 px wide.
+    let drag = Gesture::Drag {
+        path: vec![[0.1, 0.5], [0.9, 0.5]],
+    };
+    let _ = ws
+        .pointer(&tab, &grow, drag, Origin::Content, Unit::Frac)
+        .await;
+    assert_eq!(pointer_log(&mut ws, &tab).await, "grow released");
+
+    let click = Gesture::Click { x: 50.0, y: 30.0 };
+    let err = ws
+        .pointer_observed(
+            &tab,
+            &grow,
+            click.clone(),
+            Origin::Content,
+            Unit::Px,
+            Some(&before.observation),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::GeometryChanged), "{err}");
+    assert!(err.to_string().contains("no event was sent"), "{err}");
+    // A click that ran would have logged a second release.
+    assert_eq!(pointer_log(&mut ws, &tab).await, "grow released");
+
+    // A new look gives an observation that holds.
+    let after = ws
+        .screenshot_of(&tab, Area::Element(grow.clone()))
+        .await
+        .unwrap()
+        .element
+        .unwrap();
+    assert_eq!(after.content.width, 160.0);
+    assert_ne!(after.observation, before.observation);
+    ws.pointer_observed(
+        &tab,
+        &grow,
+        click,
+        Origin::Content,
+        Unit::Px,
+        Some(&after.observation),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_element_that_resizes_under_the_pointer_refuses_an_observed_press() {
+    use clast_browser_sdk::{Area, Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, tab, snap) = pointer_page(&service, &base).await;
+    let swell = ref_of(&snap, r#"button "Swell""#);
+    let seen = ws
+        .screenshot_of(&tab, Area::Element(swell.clone()))
+        .await
+        .unwrap()
+        .element
+        .unwrap();
+    // The move widens it from 80 to 120 px: the image no longer shows it.
+    let err = ws
+        .pointer_observed(
+            &tab,
+            &swell,
+            Gesture::Click { x: 20.0, y: 20.0 },
+            Origin::Content,
+            Unit::Px,
+            Some(&seen.observation),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::GeometryChanged), "{err}");
+    assert!(err.to_string().contains("nothing was pressed"), "{err}");
+    // Nothing logged: the page saw no press.
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(!page.contains("swell pressed"), "{page}");
+}
+
+#[tokio::test]
 async fn a_workflow_drags_on_a_canvas_by_selector() {
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.workspace().await;

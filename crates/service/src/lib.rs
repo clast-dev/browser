@@ -28,10 +28,10 @@ use clast_browser_protocol::{
     Untrusted, Usage, WorkspaceEngine, monotonic_now_ms,
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
+use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 use clast_browser_protocol::{
     Event, EvidenceHandle, EvidenceKind, FailedStep, Target, WorkflowReport,
 };
-use clast_browser_protocol::{Gesture, InputPath, Origin, Unit};
 use clast_browser_protocol::{
     MarkerOutline, Note, NoteAnswer, NoteMarkers, NoteStatus, NoteStatus as S,
 };
@@ -1776,12 +1776,17 @@ impl<E: Engine> Service<E> {
                 gesture,
                 origin,
                 unit,
+                observation,
             } => {
                 let pointer = pointer(&gesture)?;
+                let observed = observation.as_deref().map(observed).transpose()?;
                 let client = client_tab(tab.clone(), epoch);
                 let _gate = entry.input_gate(conn, &client).await?;
                 entry.holds.check_gesture(conn, &client, &gesture)?;
-                let frame = point_frame(origin, unit);
+                let frame = PointFrame {
+                    observed,
+                    ..point_frame(origin, unit)
+                };
                 // The button joins the tab's hold before the press, so no
                 // other connection's input slips in between.
                 if matches!(gesture, Gesture::Down { .. }) {
@@ -2219,6 +2224,7 @@ impl<E: Engine> Service<E> {
                 Ok(screenshot_reply(clast_browser_engine::Screenshot {
                     png,
                     revision,
+                    element: None,
                 }))
             }
             // The connection serves it before it gets here, when the engine
@@ -3026,7 +3032,29 @@ pub(crate) fn point_frame(origin: Origin, unit: Unit) -> PointFrame {
     PointFrame {
         border: origin == Origin::Border,
         frac: unit == Unit::Frac,
+        observed: None,
     }
+}
+
+/// How [`ElementShot::observation`] spells an engine's observation.
+const OBSERVATION_PREFIX: &str = "ob_";
+
+fn observation_id(observation: u64) -> String {
+    format!("{OBSERVATION_PREFIX}{observation:016x}")
+}
+
+/// The engine's observation a client's `observation` names, or why it
+/// names none.
+fn observed(id: &str) -> Result<u64, ErrorBody> {
+    id.strip_prefix(OBSERVATION_PREFIX)
+        .filter(|hex| hex.len() == 16)
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .ok_or_else(|| {
+            err(
+                ErrorCode::BadRequest,
+                &format!("{id:?} is not an observation from an element screenshot"),
+            )
+        })
 }
 
 /// A client's key or chord, or why it names none.
@@ -3471,6 +3499,19 @@ fn screenshot_reply(shot: clast_browser_engine::Screenshot) -> Reply {
     Reply::Screenshot {
         png_base64: base64::engine::general_purpose::STANDARD.encode(shot.png),
         revision: shot.revision,
+        element: shot.element.map(|e| {
+            let [x, y, width, height] = e.content;
+            ElementShot {
+                observation: observation_id(e.observation),
+                scale: e.scale,
+                content: Bounds {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            }
+        }),
     }
 }
 

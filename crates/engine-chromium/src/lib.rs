@@ -24,10 +24,10 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, Chord, CloseReason, ConsoleMessage, Context, Dialog, DialogKind,
-    Engine, EngineError, HeldKey, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer,
-    Recorded, Recording, ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabEventKind,
-    TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TraceSummary, Usage,
-    anchor_expression,
+    ElementShot, Engine, EngineError, HeldKey, NetworkRequest, PageSnapshot, PickedRefs,
+    PointFrame, Pointer, Recorded, Recording, ResponseBody, Result, Screenshot, SelectedOption,
+    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver,
+    TraceSummary, Usage, anchor_expression,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -2656,10 +2656,29 @@ impl Context for ChromiumContext {
             }
             Area::Element(r) => Some(self.element_box(&tab, r).await?),
         };
+        // An element is captured at CSS scale, so its pixels line up with
+        // the points `pointer` takes; the page and viewport at device scale.
+        let observed = match area {
+            Area::Element(r) => Some(self.observe(&tab, r).await?),
+            _ => None,
+        };
+        let scale = observed.as_ref().map_or(1.0, |o| 1.0 / o.dpr.max(0.1));
+        let mut cut = [0.0, 0.0];
         if let Some((x, y, width, height)) = clip {
+            if let Some(o) = observed.as_ref().filter(|o| !o.transformed) {
+                // Measured a moment apart: a resize in between would give
+                // an image of one size with the mapping of another.
+                let [w, h] = o.size();
+                if (w - width).abs() > 0.5 || (h - height).abs() > 0.5 {
+                    return Err(EngineError::Engine(
+                        "the element changed during the screenshot; retry".into(),
+                    ));
+                }
+            }
             let (width, height) = (width.min(MAX_CAPTURE), height.min(MAX_CAPTURE));
+            cut = [width, height];
             params["clip"] =
-                json!({ "x": x, "y": y, "width": width, "height": height, "scale": 1 });
+                json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale });
             params["captureBeyondViewport"] = json!(true);
         }
         let shot = self.call(&tab, "Page.captureScreenshot", params).await?;
@@ -2672,7 +2691,52 @@ impl Context for ChromiumContext {
         let png = base64::engine::general_purpose::STANDARD
             .decode(str_field(&shot, "data")?)
             .map_err(|e| EngineError::Engine(format!("screenshot data: {e}")))?;
-        Ok(Screenshot { png, revision })
+        let element = match (area, observed) {
+            // A turned or scaled element's image is the box around it, not
+            // its frame: no mapping to hand out.
+            (Area::Element(r), Some(before)) if !before.transformed => {
+                let observation = before.observation(&tab, r);
+                // A frame that changed during the capture would hand out an
+                // observation the image does not show.
+                // And one that moved would leave the clip on its old place:
+                // the image would be shifted off the frame the observation
+                // names. The observation itself ignores position.
+                let (x0, y0, w0, h0) = clip.expect("an element has a clip");
+                let (x1, y1, w1, h1) = self.element_box(&tab, r).await?;
+                let moved = [(x0, x1), (y0, y1), (w0, w1), (h0, h1)]
+                    .iter()
+                    .any(|(a, b)| (a - b).abs() > 0.5);
+                // A transform that keeps the box (a flip, a 180° turn) is
+                // not in the observation: check it on its own.
+                let after = self.observe(&tab, r).await?;
+                if moved || after.transformed || after.observation(&tab, r) != observation {
+                    return Err(EngineError::Engine(
+                        "the element changed during the screenshot; retry".into(),
+                    ));
+                }
+                // One image pixel per CSS pixel, as requested; the image's
+                // size is the box's rounded to whole pixels. A box cut at
+                // MAX_CAPTURE keeps its content box inside the image.
+                let [x, y, width, height] = before.content;
+                let [cut_w, cut_h] = cut;
+                Some(ElementShot {
+                    scale: 1.0,
+                    content: [
+                        x.min(cut_w),
+                        y.min(cut_h),
+                        width.min((cut_w - x).max(0.0)),
+                        height.min((cut_h - y).max(0.0)),
+                    ],
+                    observation,
+                })
+            }
+            _ => None,
+        };
+        Ok(Screenshot {
+            png,
+            revision,
+            element,
+        })
     }
 
     async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {

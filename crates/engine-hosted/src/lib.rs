@@ -1529,6 +1529,7 @@ impl Context for HostedContext {
                 Ok(Screenshot {
                     png,
                     revision: answer.revision,
+                    element: None,
                 })
             }
             other => Err(unexpected(&other)),

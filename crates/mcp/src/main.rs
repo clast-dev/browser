@@ -15,10 +15,10 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use clast_browser_sdk::{
-    Area, Client, CloseReason, ConsoleLog, Dialog, Endpoint, Error, ErrorBody, ErrorCode, Event,
-    Evidence, EvidenceKind, Gesture, Level, NetworkFilter, NetworkLog, Note, NoteClaims, NoteImage,
-    Notice, Origin, ReplyIdentity, ResponseBody, SnapshotScope, Step, Tab, Target, TraceSummary,
-    Unit, WorkflowReport, describe_notice,
+    Area, Client, CloseReason, ConsoleLog, Dialog, ElementShot, Endpoint, Error, ErrorBody,
+    ErrorCode, Event, Evidence, EvidenceKind, Gesture, Level, NetworkFilter, NetworkLog, Note,
+    NoteClaims, NoteImage, Notice, Origin, ReplyIdentity, ResponseBody, SnapshotScope, Step, Tab,
+    Target, TraceSummary, Unit, WorkflowReport, describe_notice,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -383,6 +383,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("gesture", Kind::Gesture, true),
             ("origin", Kind::OneOf(ORIGINS), false),
             ("unit", Kind::OneOf(UNITS), false),
+            ("observation", Kind::Str, false),
         ],
         "screenshot" => &[
             TAB,
@@ -1053,7 +1054,10 @@ impl Session {
                 let pick = |key: &str| args.get(key).cloned().unwrap_or(Value::Null);
                 let origin: Origin = serde_json::from_value(pick("origin")).unwrap_or_default();
                 let unit: Unit = serde_json::from_value(pick("unit")).unwrap_or_default();
-                let input = c.pointer(&tab, arg("ref"), gesture, origin, unit).await;
+                let observation = args.get("observation").and_then(Value::as_str);
+                let input = c
+                    .pointer_observed(&tab, arg("ref"), gesture, origin, unit, observation)
+                    .await;
                 main.capture(c);
                 let input = input?;
                 vec![text_item(format!(
@@ -1113,11 +1117,15 @@ impl Session {
                 let shot = c.screenshot_of(&tab, area).await;
                 main.capture(c);
                 let shot = shot?;
-                vec![json!({
+                let image = json!({
                     "type": "image",
                     "mimeType": "image/png",
                     "data": base64::engine::general_purpose::STANDARD.encode(shot.png),
-                })]
+                });
+                match shot.element {
+                    Some(e) => vec![image, text_item(element_shot_text(&e))],
+                    None => vec![image],
+                }
             }
             "tabs" => {
                 let tabs = c.list_tabs().await;
@@ -1541,6 +1549,18 @@ fn text_item(text: String) -> Value {
     json!({ "type": "text", "text": text })
 }
 
+/// How an element screenshot maps onto pointer points, for the agent.
+fn element_shot_text(e: &ElementShot) -> String {
+    let c = &e.content;
+    format!(
+        "observation: {}\nscale: {} image px per CSS px\ncontent box in the image: x {}, y {}, \
+         width {}, height {}\nA pixel (x, y) is the point (x/scale, y/scale) with origin border, \
+         or ((x - {})/scale, (y - {})/scale) with origin content (unit px). Pass the observation \
+         to pointer with those points.",
+        e.observation, e.scale, c.x, c.y, c.width, c.height, c.x, c.y
+    )
+}
+
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
@@ -1771,6 +1791,7 @@ fn tools() -> Value {
                 "gesture": gesture_schema(),
                 "origin": { "type": "string", "enum": ORIGINS, "description": "Measure from the content box (default; a canvas's drawing area) or the border box (what an element screenshot shows)." },
                 "unit": { "type": "string", "enum": UNITS, "description": "CSS pixels (default) or fractions 0 to 1 of the box." },
+                "observation": { "type": "string", "description": "The observation an element screenshot of this ref returned, when the points come from that image. If the element was resized or changed since, the call fails with geometry_changed and sends nothing." },
             }), &["tab", "ref", "gesture"]),
         },
         {
@@ -1795,7 +1816,7 @@ fn tools() -> Value {
         },
         {
             "name": "screenshot",
-            "description": "PNG of the tab's viewport, or of the full page, or of one element by ref. Full-page and element shots are cut at 16384 CSS px per side.",
+            "description": "PNG of the tab's viewport, or of the full page, or of one element by ref. Full-page and element shots are cut at 16384 CSS px per side. On Chromium an element shot is at CSS scale and comes with its scale, its content box inside the image and an observation: read points off the image and pass the observation to pointer.",
             "inputSchema": schema(json!({
                 "tab": tab,
                 "ref": { "type": "string", "description": "Shoot only this element (its border box). Excludes full_page." },

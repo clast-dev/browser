@@ -11,10 +11,11 @@
 //! clast-browser fill TAB REF TEXT        # prints the field's new value
 //! clast-browser select-option TAB REF OPTION  # by value or label; prints the value
 //! clast-browser paste TAB [REF] TEXT     # never uses the system clipboard
-//! clast-browser pointer TAB REF GESTURE [--border] [--frac]
+//! clast-browser pointer TAB REF GESTURE [--border] [--frac] [--observation ID]
 //!     # GESTURE: {"kind":"drag","path":[[0.1,0.1],[0.5,0.5]]}; prints the input path
 //! clast-browser answer-dialog TAB accept|dismiss [TEXT]  # a prompt's answer
-//! clast-browser screenshot TAB FILE      # writes a PNG
+//! clast-browser screenshot TAB FILE [--ref REF]  # writes a PNG; for an
+//!     # element, prints its observation, scale and content box
 //! clast-browser tabs
 //! clast-browser close TAB
 //! ```
@@ -32,17 +33,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clast_browser_sdk::{
-    Client, Endpoint, Error, Gesture, Origin, SnapshotScope, Tab, Target, Unit, describe_notice,
+    Area, Client, Endpoint, Error, Gesture, Origin, SnapshotScope, Tab, Target, Unit,
+    describe_notice,
 };
 
-const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] | screenshot TAB FILE | tabs | select TAB | close TAB";
+const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB";
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
     // The screenshot destination is a path and may be any bytes; every other
     // argument must be text, or the command is malformed.
-    let file = (raw.len() == 3 && raw[0] == "screenshot").then(|| PathBuf::from(&raw[2]));
+    let file = (raw.len() >= 3 && raw[0] == "screenshot").then(|| PathBuf::from(&raw[2]));
     let args: Option<Vec<&str>> = raw
         .iter()
         .enumerate()
@@ -102,6 +104,7 @@ fn valid(args: &[&str]) -> bool {
             | ["answer-dialog", _, "accept" | "dismiss"]
             | ["answer-dialog", _, "accept" | "dismiss", _]
             | ["screenshot", _, _]
+            | ["screenshot", _, _, "--ref", _]
             | ["tabs"]
             | ["close", _]
             | ["select", _]
@@ -109,22 +112,27 @@ fn valid(args: &[&str]) -> bool {
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
 }
 
-/// `pointer`'s gesture (JSON) and options: `--border`, `--frac`.
-fn point(gesture: &str, options: &[&str]) -> Option<(Gesture, Origin, Unit)> {
+/// `pointer`'s gesture (JSON) and options: `--border`, `--frac`,
+/// `--observation ID`.
+fn point(gesture: &str, options: &[&str]) -> Option<(Gesture, Origin, Unit, Option<String>)> {
     let gesture = serde_json::from_str(gesture).ok()?;
     // The button would go up when this invocation's connection ends.
     if matches!(gesture, Gesture::Down { .. } | Gesture::Up { .. }) {
         return None;
     }
-    let (mut origin, mut unit) = (Origin::Content, Unit::Px);
-    for option in options {
+    let (mut origin, mut unit, mut observation) = (Origin::Content, Unit::Px, None);
+    let mut rest = options.iter();
+    while let Some(option) = rest.next() {
         match *option {
             "--border" => origin = Origin::Border,
             "--frac" => unit = Unit::Frac,
+            "--observation" if observation.is_none() => {
+                observation = Some((*rest.next()?).to_owned());
+            }
             _ => return None,
         }
     }
-    Some((gesture, origin, unit))
+    Some((gesture, origin, unit, observation))
 }
 
 /// `snapshot`'s options: `--ref REF` or `--selector CSS`, `--depth N`,
@@ -194,8 +202,11 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
             ["paste", t, text] => c.paste(&tab(t), None, text).await?,
             ["paste", t, r, text] => c.paste(&tab(t), Some(r), text).await?,
             ["pointer", t, r, gesture, options @ ..] => {
-                let (gesture, origin, unit) = point(gesture, options).expect("checked by valid()");
-                let input = c.pointer(&tab(t), r, gesture, origin, unit).await?;
+                let (gesture, origin, unit, observation) =
+                    point(gesture, options).expect("checked by valid()");
+                let input = c
+                    .pointer_observed(&tab(t), r, gesture, origin, unit, observation.as_deref())
+                    .await?;
                 println!("input: {input}");
             }
             ["answer-dialog", t, verdict, text @ ..] => {
@@ -203,10 +214,20 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
                 c.answer_dialog(&tab(t), accept, text.first().copied())
                     .await?
             }
-            ["screenshot", t, _] => {
-                let shot = c.screenshot(&tab(t)).await?;
+            ["screenshot", t, _, rest @ ..] => {
+                let area = match rest {
+                    ["--ref", r] => Area::Element((*r).to_owned()),
+                    _ => Area::Viewport,
+                };
+                let shot = c.screenshot_of(&tab(t), area).await?;
                 let file = file.expect("set for screenshot");
                 tokio::fs::write(file, shot.png).await.map_err(Error::Io)?;
+                if let Some(e) = shot.element {
+                    let b = e.content;
+                    println!("observation: {}", e.observation);
+                    println!("scale: {}", e.scale);
+                    println!("content: {} {} {} {}", b.x, b.y, b.width, b.height);
+                }
             }
             ["tabs"] => {
                 for t in c.list_tabs().await? {
@@ -251,14 +272,21 @@ mod tests {
     #[test]
     fn pointer_flags_pick_the_box_and_the_unit() {
         let hover = r#"{"kind":"hover","x":1,"y":2}"#;
-        let (gesture, origin, unit) = point(hover, &[]).unwrap();
+        let (gesture, origin, unit, observation) = point(hover, &[]).unwrap();
         assert_eq!(gesture, Gesture::Hover { x: 1.0, y: 2.0 });
-        assert_eq!((origin, unit), (Origin::Content, Unit::Px));
-        let (_, origin, unit) = point(hover, &["--border"]).unwrap();
+        assert_eq!(
+            (origin, unit, observation),
+            (Origin::Content, Unit::Px, None)
+        );
+        let (_, origin, unit, _) = point(hover, &["--border"]).unwrap();
         assert_eq!((origin, unit), (Origin::Border, Unit::Px));
-        let (_, origin, unit) = point(hover, &["--frac"]).unwrap();
+        let (_, origin, unit, _) = point(hover, &["--frac"]).unwrap();
         assert_eq!((origin, unit), (Origin::Content, Unit::Frac));
         assert!(point(hover, &["--fraction"]).is_none());
+        let (_, _, _, observation) = point(hover, &["--observation", "ob_1", "--frac"]).unwrap();
+        assert_eq!(observation.as_deref(), Some("ob_1"));
+        assert!(point(hover, &["--observation"]).is_none());
+        assert!(point(hover, &["--observation", "a", "--observation", "b"]).is_none());
         // Held gestures need a connection that outlives the call.
         for held in [
             r#"{"kind":"down","x":1,"y":2}"#,

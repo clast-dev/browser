@@ -364,10 +364,15 @@ pub enum Pointer {
 pub struct PointFrame {
     pub border: bool,
     pub frac: bool,
+    /// The [`ElementShot::observation`] the points were read from: when
+    /// the element's frame no longer matches it, the call fails with
+    /// [`Refusal::GeometryChanged`] before any event.
+    pub observed: Option<u64>,
 }
 
 /// Why a [`Pointer`] was refused. Every refusal but
-/// [`Refusal::GeometryChanged`] comes before the first event.
+/// [`Refusal::GeometryChanged`] comes before the first event; that one does
+/// too when the frame no longer matches [`PointFrame::observed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     OutsideBox,
@@ -398,6 +403,24 @@ pub struct SelectedOption {
 pub struct Screenshot {
     pub png: Vec<u8>,
     pub revision: u64,
+    /// For an element capture by an engine that measures it: how the
+    /// image maps onto the element's frame.
+    pub element: Option<ElementShot>,
+}
+
+/// How an element screenshot maps onto the element's frame. The image
+/// shows the border box from its top left corner: image pixel `(x, y)` is
+/// the border-box point `(x / scale, y / scale)` in CSS pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementShot {
+    /// Image pixels per CSS pixel.
+    pub scale: f64,
+    /// The content box inside the image, in image pixels: `[x, y, width,
+    /// height]`.
+    pub content: [f64; 4],
+    /// The element's frame when it was captured: its ref, revision, size,
+    /// borders, padding and transforms. Pass it as [`PointFrame::observed`].
+    pub observation: u64,
 }
 
 /// A context's tabs against its cap on loaded tabs.

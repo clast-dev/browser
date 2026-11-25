@@ -436,6 +436,7 @@ mod tests {
         Reply::Screenshot {
             png_base64: "a".repeat(bytes),
             revision: 1,
+            element: None,
         }
     }
 

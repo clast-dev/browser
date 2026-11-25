@@ -155,7 +155,11 @@ pub(crate) fn screenshot(
     let finish = move |result: Result<Vec<u8>>| {
         let result = result.and_then(|png| {
             if delegate.revision() == revision {
-                Ok(Screenshot { png, revision })
+                Ok(Screenshot {
+                    png,
+                    revision,
+                    element: None,
+                })
             } else {
                 Err(engine("page changed during screenshot; retry"))
             }

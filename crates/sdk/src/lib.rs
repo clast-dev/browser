@@ -34,7 +34,7 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{BrowserMode, CloseReason, ReplyIdentity};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
-pub use clast_browser_protocol::{Gesture, InputPath, Origin, Unit};
+pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -129,14 +129,21 @@ pub struct TabInfo {
 pub struct Screenshot {
     pub png: Vec<u8>,
     pub revision: u64,
+    /// For an element screenshot: how the image maps onto the element's
+    /// frame, and the observation to pass to [`Client::pointer_observed`].
+    pub element: Option<ElementShot>,
 }
 
 impl Screenshot {
-    fn decode(png_base64: String, revision: u64) -> Result<Self> {
+    fn decode(png_base64: String, revision: u64, element: Option<ElementShot>) -> Result<Self> {
         let png = base64::engine::general_purpose::STANDARD
             .decode(png_base64)
             .map_err(|e| Error::Protocol(format!("screenshot: {e}")))?;
-        Ok(Self { png, revision })
+        Ok(Self {
+            png,
+            revision,
+            element,
+        })
     }
 }
 
@@ -593,6 +600,23 @@ impl Client {
         origin: Origin,
         unit: Unit,
     ) -> Result<InputPath> {
+        self.pointer_observed(tab, r, gesture, origin, unit, None)
+            .await
+    }
+
+    /// [`Client::pointer`] with points read from an element screenshot of
+    /// `r`: `observation` is its [`ElementShot::observation`]. A frame that
+    /// changed since is refused with [`ErrorCode::GeometryChanged`] before
+    /// any event.
+    pub async fn pointer_observed(
+        &mut self,
+        tab: &Tab,
+        r: &str,
+        gesture: Gesture,
+        origin: Origin,
+        unit: Unit,
+        observation: Option<&str>,
+    ) -> Result<InputPath> {
         match self
             .request(Op::Pointer {
                 tab: tab.0.clone(),
@@ -600,6 +624,7 @@ impl Client {
                 gesture,
                 origin,
                 unit,
+                observation: observation.map(str::to_owned),
             })
             .await?
         {
@@ -642,7 +667,8 @@ impl Client {
     }
 
     /// PNG bytes of `area`: the viewport, the full page, or one element by
-    /// snapshot ref. An element screenshot is exactly its border box.
+    /// snapshot ref. An element screenshot is exactly its border box, and
+    /// on Chromium carries [`Screenshot::element`].
     pub async fn screenshot_of(&mut self, tab: &Tab, area: Area) -> Result<Screenshot> {
         match self
             .request(Op::Screenshot {
@@ -654,7 +680,8 @@ impl Client {
             Reply::Screenshot {
                 png_base64,
                 revision,
-            } => Screenshot::decode(png_base64, revision),
+                element,
+            } => Screenshot::decode(png_base64, revision, element),
             other => Err(unexpected(other)),
         }
     }
@@ -779,7 +806,8 @@ impl Client {
             Reply::Screenshot {
                 png_base64,
                 revision,
-            } => Screenshot::decode(png_base64, revision).map(Evidence::Screenshot),
+                element,
+            } => Screenshot::decode(png_base64, revision, element).map(Evidence::Screenshot),
             other => Err(unexpected(other)),
         }
     }
@@ -906,7 +934,8 @@ impl Client {
             Reply::Screenshot {
                 png_base64,
                 revision,
-            } => Screenshot::decode(png_base64, revision),
+                element,
+            } => Screenshot::decode(png_base64, revision, element),
             other => Err(unexpected(other)),
         }
     }

@@ -650,7 +650,8 @@ pub struct Dialog {
     pub default_prompt: Option<Untrusted>,
 }
 
-/// A box in viewport CSS pixels.
+/// A box in viewport CSS pixels, unless the field holding it says
+/// otherwise.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Bounds {
     pub x: f64,
@@ -805,7 +806,12 @@ pub enum Op {
     /// and checks that the element is what the pointer hits there. A point
     /// it cannot reach is refused before any event: [`ErrorCode::OutsideBox`],
     /// [`ErrorCode::Covered`] (naming the covering element),
-    /// [`ErrorCode::Transformed`] or [`ErrorCode::InFrame`]. Answers
+    /// [`ErrorCode::Transformed`] or [`ErrorCode::InFrame`]. With
+    /// `observation` (from [`ElementShot::observation`] of a screenshot of
+    /// the same ref), the points were read from that image: when the
+    /// element's frame no longer matches it (resized, new padding, another
+    /// page revision, another ref), the call fails with
+    /// [`ErrorCode::GeometryChanged`] before any event. Answers
     /// [`Reply::Pointed`].
     Pointer {
         tab: String,
@@ -815,6 +821,8 @@ pub enum Op {
         origin: Origin,
         #[serde(default, skip_serializing_if = "Unit::is_px")]
         unit: Unit,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observation: Option<String>,
     },
     /// Accepts or dismisses the tab's open dialog ([`Reply::DialogOpen`]);
     /// `text` answers a prompt and is ignored by other kinds, and accepting
@@ -1612,6 +1620,24 @@ impl Area {
     }
 }
 
+/// How an element screenshot maps onto the element's frame (#817). The
+/// image is the border box at CSS scale: image pixel `(x, y)` is the point
+/// `(x / scale, y / scale)` with `origin: border, unit: px`, and the point
+/// `((x - content.x) / scale, (y - content.y) / scale)` with `origin:
+/// content`. Chromium captures at `scale` 1, the image's size rounded to
+/// whole pixels, and sends none for an element that is rotated, skewed,
+/// scaled or in a frame (its image is then not its frame).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ElementShot {
+    /// Pass it as [`Op::Pointer`]'s `observation` with points read from
+    /// this image, so a changed frame is refused instead of missed.
+    pub observation: String,
+    /// Image pixels per CSS pixel.
+    pub scale: f64,
+    /// The content box inside the image, in image pixels.
+    pub content: Bounds,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
@@ -1694,6 +1720,10 @@ pub enum Reply {
     Screenshot {
         png_base64: String,
         revision: u64,
+        /// For an element screenshot on an engine that measures it: how
+        /// the image maps onto the element's frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        element: Option<ElementShot>,
     },
     Console(ConsoleLog),
     Network(NetworkLog),
@@ -2057,8 +2087,9 @@ pub enum ErrorCode {
     /// The page changed under a pointer once its first event ran: the
     /// element moved or resized during a drag (the button was released
     /// where the pointer was), or moving the pointer there made it move or
-    /// covered it (only the move ran; nothing was pressed). Take a new look
-    /// before retrying.
+    /// covered it (only the move ran; nothing was pressed), or its frame no
+    /// longer matches the `observation` the points were read from (no event
+    /// was sent). Take a new look before retrying.
     GeometryChanged,
     /// A modal dialog is open in the tab: nothing ran. Its kind and message
     /// are in the error's message, the message between untrusted markers.
@@ -2277,9 +2308,15 @@ mod tests {
         let shot = serde_json::to_value(Reply::Screenshot {
             png_base64: String::new(),
             revision: 3,
+            element: None,
         })
         .unwrap();
         assert_eq!(shot["revision"], 3);
+        assert!(shot.get("element").is_none(), "{shot}");
+        // An element shot from an older service carries no `element`.
+        let old: Reply =
+            serde_json::from_str(r#"{"kind":"screenshot","png_base64":"","revision":3}"#).unwrap();
+        assert!(matches!(old, Reply::Screenshot { element: None, .. }));
         const { assert!(PROTOCOL_VERSION >= 3, "replies gained required fields") };
     }
 
@@ -2619,6 +2656,7 @@ mod tests {
             },
             origin: Origin::Content,
             unit: Unit::Frac,
+            observation: None,
         };
         let line = serde_json::to_string(&op).unwrap();
         assert_eq!(
@@ -2626,6 +2664,11 @@ mod tests {
             r#"{"op":"pointer","tab":"t1","ref":"e3","gesture":{"kind":"drag","path":[[0.1,0.1],[0.5,0.5]]},"unit":"frac"}"#
         );
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), op);
+        let observed: Op = serde_json::from_str(
+            r#"{"op":"pointer","tab":"t1","ref":"e3","gesture":{"kind":"click","x":4,"y":5},"observation":"ob1"}"#,
+        )
+        .unwrap();
+        assert!(matches!(observed, Op::Pointer { observation: Some(o), .. } if o == "ob1"));
         let wheel: Gesture =
             serde_json::from_str(r#"{"kind":"wheel","x":1,"y":2,"delta_y":120}"#).unwrap();
         assert_eq!(

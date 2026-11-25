@@ -69,6 +69,12 @@
 	<div id="popup-cover" hidden style="position: absolute; inset: 0"></div>
 </div>
 <button id="lift">Lift</button>
+<div
+	id="swell"
+	role="button"
+	aria-label="Swell"
+	style="width: 80px; height: 40px; background: #aaa"
+></div>
 <button id="far" style="margin-top: 1500px">Far</button>
 <div
 	id="knob"
@@ -85,6 +91,11 @@
 	};
 	const board = document.getElementById('board');
 	const ctx = board.getContext('2d');
+	// A red 3x3 mark around (217, 133) of the content box, for a test that
+	// reads a point off an element screenshot.
+	ctx.fillStyle = 'rgb(255, 0, 0)';
+	ctx.fillRect(216, 132, 3, 3);
+	ctx.fillStyle = 'black';
 	// A point in the canvas's content box, in CSS pixels.
 	const local = (e) => {
 		const r = board.getBoundingClientRect();
@@ -148,6 +159,12 @@
 	});
 	popup.addEventListener('click', () => say('popup clicked'));
 	document.getElementById('lift').addEventListener('click', () => say('lift clicked'));
+	// Widens as the pointer arrives, as an expanding card does.
+	const swell = document.getElementById('swell');
+	swell.addEventListener('mouseenter', () => {
+		swell.style.width = '120px';
+	});
+	swell.addEventListener('pointerdown', () => say('swell pressed'));
 	// A drag handle that follows the pointer while pressed, as sliders and
 	// draggable cards do.
 	const knob = document.getElementById('knob');

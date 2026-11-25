@@ -26,42 +26,9 @@ const GEOMETRY: &str = "function (points, border, frac, place) {
     HELPERS;
     if (!this.isConnected) return JSON.stringify({ status: 'detached' });
     if (this.ownerDocument !== document) return JSON.stringify({ status: 'in_frame' });
-    for (let n = this; n; n = up(n)) {
-        const s = getComputedStyle(n);
-        const t = s.transform;
-        const moved = /^matrix\\(1, 0, 0, 1, [^,]+, [^)]+\\)$/;
-        if ((t !== 'none' && !moved.test(t))
-            || (s.scale && s.scale !== 'none')
-            || (s.rotate && s.rotate !== 'none')
-            // A depth (third value) projects the box; a flat move is fine.
-            || (s.translate && s.translate.trim().split(/\\s+/).length > 2)
-            || (s.zoom && s.zoom !== '1' && s.zoom !== 'normal')
-            // A motion path can turn the element with no transform set.
-            || (s.offsetPath && s.offsetPath !== 'none')) {
-            return JSON.stringify({ status: 'transformed', by: describe(n) });
-        }
-    }
-    const r = this.getBoundingClientRect();
-    const s = getComputedStyle(this);
-    const px = (v) => parseFloat(v) || 0;
-    // A classic scrollbar sits between the padding and the border; the
-    // client size leaves it out (it is whole pixels, so ignore under 1).
-    // On the left (right to left), clientLeft counts it with the border.
-    const gutter = (outer, client) => (client && outer - client > 1 ? outer - client : 0);
-    const before = (client, edge) => (client - edge > 1 ? client - edge : 0);
-    const left = border ? 0 : px(s.borderLeftWidth) + px(s.paddingLeft)
-        + before(this.clientLeft, px(s.borderLeftWidth));
-    const top = border ? 0 : px(s.borderTopWidth) + px(s.paddingTop)
-        + before(this.clientTop, px(s.borderTopWidth));
-    const bx = px(s.borderLeftWidth) + px(s.borderRightWidth);
-    const by = px(s.borderTopWidth) + px(s.borderBottomWidth);
-    // The gutter comes off the size once, on whichever side it sits.
-    const width = border ? r.width
-        : r.width - bx - px(s.paddingLeft) - px(s.paddingRight)
-            - gutter(r.width - bx, this.clientWidth);
-    const height = border ? r.height
-        : r.height - by - px(s.paddingTop) - px(s.paddingBottom)
-            - gutter(r.height - by, this.clientHeight);
+    const turned = transformedBy(this);
+    if (turned) return JSON.stringify({ status: 'transformed', by: turned });
+    const { left, top, width, height } = boxOf(this, border);
     if (width <= 0 || height <= 0) {
         return JSON.stringify({ status: 'outside', why: 'the box is empty' });
     }
@@ -87,6 +54,20 @@ const FRAME: &str = "function () {
     return JSON.stringify(frameOf(this));
 }";
 
+/// Run on an element in an isolated world, for an element screenshot: its
+/// `frameOf`, its content box as `[left, top, width, height]` from its
+/// border box corner, the device pixel ratio, and whether a transform
+/// keeps the image from showing the element's frame. JSON, or `null` when
+/// the element left the document.
+const OBSERVE: &str = "function () {
+    HELPERS;
+    if (!this.isConnected) return 'null';
+    const c = boxOf(this, false);
+    return JSON.stringify({ frame: frameOf(this),
+        content: [c.left, c.top, c.width, c.height], dpr: devicePixelRatio,
+        transformed: !!transformedBy(this) || this.ownerDocument !== document });
+}";
+
 /// What the scripts above share; [`script`] puts it in for `HELPERS;`.
 ///
 /// - `up`: the parent in the rendered (composed) tree: a slotted element's
@@ -95,6 +76,12 @@ const FRAME: &str = "function () {
 ///   on. Its border box, and as text its borders, padding, client box and
 ///   every transform and motion path up the rendered tree: a change to any
 ///   (a 180° turn, new padding) can move the frame without moving the box.
+/// - `boxOf`: the border box (`border`) or the content box, as `{left,
+///   top}` offsets from the border box corner and `{width, height}`.
+/// - `transformedBy`: the element, or the ancestor, whose rotation, skew,
+///   scale, depth, zoom or motion path keeps its frame from mapping onto
+///   the viewport, described; `null` when there is none (a flat move is
+///   fine).
 /// - `placeOf`: offsets from the border box corner as viewport points,
 ///   every one on screen and on the element (or what it contains), with
 ///   the `frameOf` they were mapped with, from one reading.
@@ -123,6 +110,48 @@ const HELPERS: &str = "
                 c.offsetPath, c.offsetDistance, c.offsetRotate].join(' ');
         }
         return { rect: [r.left, r.top, r.width, r.height], style };
+    };
+    const transformedBy = (el) => {
+        for (let n = el; n; n = up(n)) {
+            const s = getComputedStyle(n);
+            const t = s.transform;
+            const moved = /^matrix\\(1, 0, 0, 1, [^,]+, [^)]+\\)$/;
+            if ((t !== 'none' && !moved.test(t))
+                || (s.scale && s.scale !== 'none')
+                || (s.rotate && s.rotate !== 'none')
+                // A depth (third value) projects the box; a flat move is fine.
+                || (s.translate && s.translate.trim().split(/\\s+/).length > 2)
+                || (s.zoom && s.zoom !== '1' && s.zoom !== 'normal')
+                // A motion path can turn the element with no transform set.
+                || (s.offsetPath && s.offsetPath !== 'none')) {
+                return describe(n);
+            }
+        }
+        return null;
+    };
+    const boxOf = (el, border) => {
+        const r = el.getBoundingClientRect();
+        if (border) return { left: 0, top: 0, width: r.width, height: r.height };
+        const s = getComputedStyle(el);
+        const px = (v) => parseFloat(v) || 0;
+        // A classic scrollbar sits between the padding and the border; the
+        // client size leaves it out (it is whole pixels, so ignore under 1).
+        // On the left (right to left), clientLeft counts it with the border.
+        const gutter = (outer, client) => (client && outer - client > 1 ? outer - client : 0);
+        const before = (client, edge) => (client - edge > 1 ? client - edge : 0);
+        const bx = px(s.borderLeftWidth) + px(s.borderRightWidth);
+        const by = px(s.borderTopWidth) + px(s.borderBottomWidth);
+        return {
+            left: px(s.borderLeftWidth) + px(s.paddingLeft)
+                + before(el.clientLeft, px(s.borderLeftWidth)),
+            top: px(s.borderTopWidth) + px(s.paddingTop)
+                + before(el.clientTop, px(s.borderTopWidth)),
+            // The gutter comes off the size once, on whichever side it sits.
+            width: r.width - bx - px(s.paddingLeft) - px(s.paddingRight)
+                - gutter(r.width - bx, el.clientWidth),
+            height: r.height - by - px(s.paddingTop) - px(s.paddingBottom)
+                - gutter(r.height - by, el.clientHeight),
+        };
     };
     const placeOf = (el, offsets) => {
         const r = el.getBoundingClientRect();
@@ -238,7 +267,46 @@ struct Frame {
     style: String,
 }
 
+/// One reading of [`OBSERVE`].
+#[derive(Deserialize)]
+pub(crate) struct Observed {
+    frame: Frame,
+    pub(crate) content: [f64; 4],
+    pub(crate) dpr: f64,
+    /// A rotation, skew, scale or frame: the image does not show the
+    /// element's frame, so the screenshot carries no mapping.
+    pub(crate) transformed: bool,
+}
+
+impl Observed {
+    /// [`clast_browser_engine::ElementShot::observation`] for this reading
+    /// of `r` in `tab`.
+    pub(crate) fn observation(&self, tab: &Tab, r: &str) -> u64 {
+        self.frame.observation(&tab.target, r, tab.revision.get())
+    }
+
+    /// The border box's width and height, in CSS pixels.
+    pub(crate) fn size(&self) -> [f64; 2] {
+        [self.frame.rect[2], self.frame.rect[3]]
+    }
+}
+
 impl Frame {
+    /// A fingerprint of the frame's shape, not its place: the tab, the
+    /// ref, the page revision, the box's size, and the element's own
+    /// borders, padding and client box. Scrolling or moving the element,
+    /// by layout or by a translation, keeps it; resizing it does not. A
+    /// transform that turns or scales it is refused as `transformed` on
+    /// its own. FNV-1a, so that it stays the same across builds.
+    fn observation(&self, target: &str, r: &str, revision: u64) -> u64 {
+        let [_, _, width, height] = self.rect;
+        let own = self.style.split('|').next().unwrap_or_default();
+        let text = format!("{target}|{r}|{revision}|{width:.2}|{height:.2}|{own}");
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, b| {
+            (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
     fn changed_from(&self, earlier: &Frame) -> bool {
         self.style != earlier.style
             || self
@@ -260,6 +328,28 @@ impl Shared {
         frame: PointFrame,
     ) -> Result<()> {
         let node = self.element(tab, r).await?;
+        // First, before any scroll or mapping: points read off an image of
+        // another frame shape are refused as that, not as whatever they now
+        // miss (outside the box, covered).
+        // Checked again after the scroll and after the hover move, which can
+        // resize the element too.
+        let observed = frame.observed;
+        let stale = |now: &Frame| {
+            observed.is_some_and(|o| now.observation(&tab.target, r, tab.revision.get()) != o)
+        };
+        let unobserved = |ran: &str| {
+            refused(
+                r,
+                Refusal::GeometryChanged,
+                format!(
+                    "the element's frame no longer matches the observation the points \
+                     were read from; {ran}"
+                ),
+            )
+        };
+        if observed.is_some() && stale(&self.frame(tab, r, node).await?) {
+            return Err(unobserved("no event was sent"));
+        }
         let target = json!({ "backendNodeId": node });
         let points: Vec<[f64; 2]> = match pointer {
             Pointer::Click(p)
@@ -304,6 +394,9 @@ impl Shared {
         let placed = self.run(tab, r, node, GEOMETRY, geometry(true)).await?;
         // A navigation since the ref was resolved makes it stale here.
         self.element(tab, r).await?;
+        if placed.frame.as_ref().is_some_and(&stale) {
+            return Err(unobserved("only the scroll ran, no pointer event was sent"));
+        }
         let held = keys::modifiers(&lock_held(tab));
         // A button held across calls stays down in every move.
         let buttons = u8::from(lock_button(tab).down);
@@ -399,6 +492,10 @@ impl Shared {
         let frame = placed
             .frame
             .ok_or_else(|| EngineError::Engine("placement without a frame".into()))?;
+        // The hover may have resized it; nothing was pressed yet.
+        if stale(&frame) {
+            return Err(unobserved("only the move ran, nothing was pressed"));
+        }
         let first = placed.points[0];
         match pointer {
             // Answered after the first move, above.
@@ -580,6 +677,27 @@ impl Shared {
         }
     }
 
+    /// One reading of [`OBSERVE`] on the element behind `r`, for an element
+    /// screenshot.
+    pub(crate) async fn observe(&self, tab: &Tab, r: &str) -> Result<Observed> {
+        let node = self.element(tab, r).await?;
+        let group = "clast-pointer";
+        let object = self.isolated_element(tab, r, node, group).await?;
+        let got = self
+            .on_isolated(tab, &object, &script(OBSERVE), json!([]))
+            .await;
+        let _ = self
+            .call(
+                tab,
+                "Runtime.releaseObjectGroup",
+                json!({ "objectGroup": group }),
+            )
+            .await;
+        serde_json::from_str::<Option<Observed>>(&got?)
+            .map_err(|e| EngineError::Engine(format!("element observation: {e}")))?
+            .ok_or_else(|| EngineError::StaleRef(r.to_owned()))
+    }
+
     /// One reading of [`FRAME`], to tell whether the mapping still holds.
     async fn frame(&self, tab: &Tab, r: &str, node: i64) -> Result<Frame> {
         let group = "clast-pointer";
@@ -641,6 +759,32 @@ mod tests {
         let moves = interpolate(&path);
         assert!(moves.len() <= MAX_DRAG_MOVES, "{}", moves.len());
         assert_eq!(moves.last(), path.last());
+    }
+
+    #[test]
+    fn an_observation_follows_the_frames_shape_not_its_place() {
+        let frame = |rect: [f64; 4], style: &str| Frame {
+            rect,
+            style: style.into(),
+        };
+        let box_ = [10.0, 20.0, 300.0, 200.0];
+        let seen = frame(box_, "5px|none").observation("T1", "e1", 2);
+        // Scrolled, moved, or moved by a translation up the tree: the same.
+        let moved = frame(
+            [10.0, -480.0, 300.0, 200.0],
+            "5px|matrix(1, 0, 0, 1, 0, 40)",
+        );
+        assert_eq!(moved.observation("T1", "e1", 2), seen);
+        // Resized, restyled, another tab, ref or revision: not.
+        for (f, t, r, rev) in [
+            (frame([10.0, 20.0, 301.0, 200.0], "5px|none"), "T1", "e1", 2),
+            (frame(box_, "6px|none"), "T1", "e1", 2),
+            (frame(box_, "5px|none"), "T2", "e1", 2),
+            (frame(box_, "5px|none"), "T1", "e2", 2),
+            (frame(box_, "5px|none"), "T1", "e1", 3),
+        ] {
+            assert_ne!(f.observation(t, r, rev), seen, "{t} {r} {rev}");
+        }
     }
 
     #[test]

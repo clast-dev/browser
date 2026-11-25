@@ -37,6 +37,15 @@ fn bad_commands_print_usage_without_touching_the_service() {
             "{\"kind\":\"hover\",\"x\":1,\"y\":1}",
             "--bogus",
         ],
+        &[
+            "pointer",
+            "t1",
+            "e1",
+            "{\"kind\":\"hover\",\"x\":1,\"y\":1}",
+            "--observation",
+        ],
+        &["screenshot", "t1", "shot.png", "--ref"],
+        &["screenshot", "t1", "shot.png", "--full", "e1"],
     ] {
         let (code, stderr) = run(args);
         assert_eq!(code, 2, "{args:?}: {stderr}");
@@ -70,6 +79,15 @@ fn a_valid_command_without_a_token_says_how_to_get_one() {
             "--interactive",
             "--max",
             "5",
+        ],
+        &["screenshot", "t1", "shot.png", "--ref", "e1"],
+        &[
+            "pointer",
+            "t1",
+            "e1",
+            "{\"kind\":\"click\",\"x\":1,\"y\":1}",
+            "--observation",
+            "ob_0000000000000001",
         ],
     ] {
         let (code, stderr) = run(args);
