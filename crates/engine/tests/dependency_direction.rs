@@ -1,6 +1,7 @@
 //! #608's dependency direction, checked on the workspace's real graph:
 //! `mcp, cli, bench, shell → sdk → protocol ← service → engine`. The backends
-//! depend on `engine`. Native views use the SDK and WebKit on the app side.
+//! depend on `engine`. Native views use the SDK and WebKit on the app side,
+//! and draw the agent cursor with `cursor`, which depends on none of them.
 //! The hosted backend (#676) also speaks the host messages of `protocol`: it
 //! forwards calls to an app, so those types are its interface.
 //! The engine side knows nothing about the socket protocol, the service or
@@ -32,12 +33,15 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     ("clast-browser-sdk", &["clast-browser-protocol"]),
+    // The agent cursor (#818) knows no other crate and no platform.
+    ("clast-browser-cursor", &[]),
     (
         "clast-browser-view",
         &[
             "clast-browser-sdk",
             "clast-browser-engine",
             "clast-browser-engine-webkit",
+            "clast-browser-cursor",
         ],
     ),
     ("clast-browser-mcp", &["clast-browser-sdk"]),

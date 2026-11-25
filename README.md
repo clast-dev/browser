@@ -9,17 +9,18 @@ browser. No client ever gets a raw CDP endpoint.
 This folder is its own Rust workspace and imports nothing from clast, so it can
 move to its own repository later.
 
-| Crate                    | Role                                                                                               |
-| ------------------------ | -------------------------------------------------------------------------------------------------- |
-| `crates/protocol`        | Socket messages: `hello` with a token, then one response per request, or events after `subscribe`. |
-| `crates/engine`          | The portable engine trait over browser contexts, capability declarations, a fake engine (`fake`).  |
-| `crates/engine-chromium` | Pinned `chrome-headless-shell`: download and SHA-256 check, CDP over a pipe, snapshots and refs.   |
-| `crates/engine-webkit`   | Standalone macOS engine backed by `WKWebView`.                                                     |
-| `crates/engine-hosted`   | Backend that forwards a workspace's calls to the app hosting its page views (host role, below).    |
-| `crates/service`         | `clast-browserd`: the socket, token grants, one workspace (engine context) per token.              |
-| `crates/sdk`             | The only client of the protocol. The MCP adapter and the CLI build on it.                          |
-| `crates/mcp`             | `clast-browser-mcp`: MCP server on stdio. Each tool is one SDK call.                               |
-| `crates/cli`             | `clast-browser`: the same verbs for a shell.                                                       |
+| Crate                    | Role                                                                                                       |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `crates/protocol`        | Socket messages: `hello` with a token, then one response per request, or events after `subscribe`.         |
+| `crates/engine`          | The portable engine trait over browser contexts, capability declarations, a fake engine (`fake`).          |
+| `crates/engine-chromium` | Pinned `chrome-headless-shell`: download and SHA-256 check, CDP over a pipe, snapshots and refs.           |
+| `crates/engine-webkit`   | Standalone macOS engine backed by `WKWebView`.                                                             |
+| `crates/engine-hosted`   | Backend that forwards a workspace's calls to the app hosting its page views (host role, below).            |
+| `crates/cursor`          | The agent cursor shown over a hosted page: settings, motion, wgpu renderer ([docs](docs/agent-cursor.md)). |
+| `crates/service`         | `clast-browserd`: the socket, token grants, one workspace (engine context) per token.                      |
+| `crates/sdk`             | The only client of the protocol. The MCP adapter and the CLI build on it.                                  |
+| `crates/mcp`             | `clast-browser-mcp`: MCP server on stdio. Each tool is one SDK call.                                       |
+| `crates/cli`             | `clast-browser`: the same verbs for a shell.                                                               |
 
 ## Run it
 

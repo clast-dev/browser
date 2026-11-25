@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{Endpoint, Error, ErrorCode, Event, Tab};
-use clast_browser_view::{AppKitHost, Error as ViewError, ViewEvent};
+use clast_browser_view::{AgentCursorState, AppKitHost, Error as ViewError, ViewEvent};
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, EntityInputHandler, FocusHandle, Focusable as _,
     KeyBinding, Menu, MenuItem, OsAction, Render, ScrollHandle, SharedString, Subscription,
@@ -39,8 +39,8 @@ use self::{
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::sleep::IdleTabs;
 use crate::{
-    Action, ActionError, Frame, FrameTab, PickerState, Session, SessionEvent, navigation_url,
-    sidebar_collapsed, sidebar_width,
+    AGENT_CURSOR_FILE, Action, ActionError, Frame, FrameTab, PickerState, Session, SessionEvent,
+    navigation_url, sidebar_collapsed, sidebar_width,
 };
 
 actions!(
@@ -217,6 +217,11 @@ async fn drive(
                     if let SessionEvent::Browser(event) = &event {
                         if matches!(event, Event::NoteChanged { .. }) {
                             sweep = None;
+                        }
+                        // The agents' pointer is not the person's: it goes
+                        // when they take the tab. The host does not hear of it.
+                        if let Event::TakenOver { tab } = event {
+                            host.clear_agent_cursor(&Tab(tab.clone()));
                         }
                         if matches!(event, Event::Lagged { .. }) {
                             // The stream cannot replay pending joins. End them before
@@ -433,13 +438,18 @@ impl Shell {
             }
         })
         .detach();
+        let page = PageSlot::new(
+            preferences
+                .as_deref()
+                .map(|dir| dir.join(AGENT_CURSOR_FILE)),
+        );
         Self {
             frame: Frame::default(),
             address,
             synced_address: String::new(),
             focus: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
-            page: PageSlot::default(),
+            page,
             notes: NotesUi::default(),
             pairing: PairingUi::default(),
             wake_on_selection: false,
@@ -495,6 +505,11 @@ impl Shell {
             .host
             .as_ref()
             .is_some_and(|host| host.last_look(tab).is_some())
+    }
+
+    /// Where the agent cursor is shown over the page, if it is.
+    pub fn agent_cursor(&self) -> Option<AgentCursorState> {
+        self.page.host.as_ref()?.agent_cursor()
     }
 
     /// Whether the tab sidebar is collapsed to its rail.

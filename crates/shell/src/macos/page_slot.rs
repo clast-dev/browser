@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -7,7 +8,9 @@ use clast_browser_sdk::Tab;
 use clast_browser_view::{AppKitHost, Bounds, Error as ViewError, ViewHost};
 use gpui::{App, AsyncApp, Pixels, Window};
 use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject};
-use objc2_app_kit::{NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventType, NSView};
+use objc2_app_kit::{
+    NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventType, NSView, NSWindowOrderingMode,
+};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -26,12 +29,21 @@ pub(super) struct PageSlot {
     /// Tabs whose developer tools reopen when their view is mounted again.
     inspecting: Vec<Tab>,
     last_look: LastLook,
+    /// The agent cursor's settings file.
+    cursor_settings: Option<PathBuf>,
 }
 
 pub(super) const FILL: NSAutoresizingMaskOptions =
     NSAutoresizingMaskOptions::ViewWidthSizable.union(NSAutoresizingMaskOptions::ViewHeightSizable);
 
 impl PageSlot {
+    pub(super) fn new(cursor_settings: Option<PathBuf>) -> Self {
+        Self {
+            cursor_settings,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn is_mounted(&self) -> bool {
         self.mounted.is_some()
     }
@@ -75,6 +87,24 @@ impl PageSlot {
         let parent = &*parent;
         if parent.frame() != frame {
             parent.setFrame(frame);
+        }
+        // The agent cursor lies over the page as the slot's sibling: inside
+        // the slot it would be taken for the page, the slot's last subview.
+        if let Ok(cursor) = host.agent_cursor_view(self.cursor_settings.as_deref()) {
+            // SAFETY: AppKit owns the superview on the main thread.
+            if unsafe { cursor.superview() }.as_deref() != Some(chrome) {
+                cursor.setAutoresizingMask(FILL);
+                // Cut at the slot's corners like the page under it.
+                round_corners(&cursor, f64::from(f32::from(theme::RADIUS_MD)));
+                chrome.addSubview_positioned_relativeTo(
+                    &cursor,
+                    NSWindowOrderingMode::Above,
+                    Some(parent),
+                );
+            }
+            if cursor.frame() != frame {
+                cursor.setFrame(frame);
+            }
         }
         let bounds = Bounds {
             x: 0.,

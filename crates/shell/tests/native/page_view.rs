@@ -6,8 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use block2::RcBlock;
-use clast_browser_sdk::{Client, ErrorCode, Event, NoteStatus, Snapshot, Tab};
+use clast_browser_sdk::{
+    Area, Client, ErrorCode, Event, Gesture, NoteStatus, Origin, Snapshot, Tab, Unit,
+};
 use clast_browser_shell::{PickerState, Shell, open_shell};
+use clast_browser_view::AgentCursorState;
 use gpui::{
     AppContext as _, AsyncApp, Entity, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
     Window, WindowHandle, point, px,
@@ -449,6 +452,14 @@ async fn serve_fixtures() -> Fixtures {
                         "<!doctype html><title>Page A</title><a id='next' href='/b'>Page B</a>"
                     }
                     Some("/b") => "<!doctype html><title>Page B</title><h1>Page B</h1>",
+                    // One flat pad at the viewport's origin that counts its clicks.
+                    Some("/pad") => concat!(
+                        "<!doctype html><title>Pad</title><style>body { margin: 0 } ",
+                        "#pad { width: 240px; height: 180px; background: rgb(30, 110, 60) }",
+                        "</style><div id='pad' role='button' aria-label='Pad'></div>",
+                        "<p id='hits'>0</p><script>pad.onclick = () => ",
+                        "hits.textContent = 1 + +hits.textContent</script>",
+                    ),
                     _ => concat!(
                         include_str!("../../../../fixtures/counter.html"),
                         "<label>Draft <input id='draft'></label>",
@@ -1173,6 +1184,298 @@ async fn claimed_notes_show_their_holder(
         .unwrap();
     wait_for(cx, "the released tab to drop its badge", holder(None)).await;
     println!("ok claimed_notes_show_their_holder");
+}
+
+/// The agent cursor's overlay, above the page's slot in the chrome.
+fn cursor_overlay(chrome: &NSView) -> Option<Retained<NSView>> {
+    let overlay = AnyClass::get(c"ClastAgentCursorOverlay")?;
+    chrome
+        .subviews()
+        .to_vec()
+        .into_iter()
+        .find(|view| view.isKindOfClass(overlay))
+}
+
+/// #818: the agent cursor follows the agent's pointer over the page and
+/// shows its press, is no part of a screenshot, lets a person's click
+/// through to the page, and goes on takeover, navigation and unmount.
+async fn agent_cursor_follows_the_agents_pointer(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    fixtures: &Fixtures,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    let (token, tab, other) = cx.read_entity(shell, |shell, _| {
+        let frame = shell.frame();
+        let active = frame.active().unwrap().tab.clone();
+        let other = frame.tabs().iter().find(|row| row.tab != active).unwrap();
+        (
+            shell.workspace_token().unwrap().to_owned(),
+            active,
+            other.tab.clone(),
+        )
+    });
+    let pad = fixtures.url("pad");
+    // The fixture's daemon keeps its socket in the state directory.
+    let settings = socket
+        .parent()
+        .unwrap()
+        .join(clast_browser_shell::AGENT_CURSOR_FILE);
+    let shown = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.agent_cursor());
+    assert_eq!(shown(cx), None, "no pointer input yet");
+
+    // A drag in steps: down, a move, and the release further below.
+    let (url, target) = (pad.clone(), tab.clone());
+    let (mut agent, pad_ref) = runtime
+        .spawn(async move {
+            let mut agent = Client::connect(socket, &token).await.unwrap();
+            agent.navigate(&target, &url).await.unwrap();
+            let snapshot = agent.snapshot(&target).await.unwrap();
+            let pad = snapshot_ref(&snapshot, "button \"Pad\"").to_owned();
+            let down = Gesture::Down { x: 40., y: 50. };
+            agent
+                .pointer(&target, &pad, down, Origin::Border, Unit::Px)
+                .await
+                .unwrap();
+            (agent, pad)
+        })
+        .await
+        .unwrap();
+    let pressed_at = |at: [f64; 2]| AgentCursorState {
+        tab: tab.clone(),
+        at,
+        pressed: true,
+    };
+    assert_eq!(
+        shown(cx),
+        Some(pressed_at([40., 50.])),
+        "pressed where it went down"
+    );
+    let page = mounted(cx, window).unwrap();
+    // SAFETY: the mounted view belongs to this AppKit thread.
+    let slot = unsafe { page.superview() }.unwrap();
+    let overlay = wait_for(cx, "the overlay to draw the cursor", |_| {
+        cursor_overlay(&chrome).filter(|overlay| !overlay.isHidden())
+    })
+    .await;
+    assert_eq!(overlay.frame(), slot.frame(), "it covers the page's slot");
+    let order = chrome.subviews().to_vec();
+    let index = |view: &NSView| order.iter().position(|sibling| &**sibling == view).unwrap();
+    assert!(
+        index(&overlay) > index(&slot),
+        "above the page, as its sibling"
+    );
+
+    let (target, r) = (tab.clone(), pad_ref.clone());
+    let (mut agent, shot) = runtime
+        .spawn(async move {
+            let step = Gesture::Move { x: 200., y: 150. };
+            agent
+                .pointer(&target, &r, step, Origin::Border, Unit::Px)
+                .await
+                .unwrap();
+            // Taken with the cursor over the pad, the button still down.
+            let shot = agent
+                .screenshot_of(&target, Area::Element(r))
+                .await
+                .unwrap();
+            (agent, shot)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        shown(cx),
+        Some(pressed_at([200., 150.])),
+        "it moved, still pressed"
+    );
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&shot.png));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    let channels = info.color_type.samples();
+    assert!(info.width >= 240 && channels >= 3, "{info:?}");
+    // One flat green, whatever the display's colour space makes of it.
+    let pad_colour = pixels[..3].to_vec();
+    assert!(pad_colour[1] > pad_colour[0] && pad_colour[1] > pad_colour[2]);
+    let off = pixels[..info.buffer_size()]
+        .chunks(channels)
+        .filter(|pixel| {
+            pad_colour
+                .iter()
+                .zip(*pixel)
+                .any(|(a, b)| a.abs_diff(*b) > 3)
+        })
+        .count();
+    assert_eq!(off, 0, "the pad's screenshot is the pad alone");
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        // Let the glide arrive.
+        cx.background_executor()
+            .timer(Duration::from_millis(600))
+            .await;
+        capture(&native, "agent-cursor-pressed");
+    }
+    println!("ok agent_cursor_shows_a_drag_and_stays_out_of_screenshots");
+
+    let (target, r) = (tab.clone(), pad_ref.clone());
+    agent = runtime
+        .spawn(async move {
+            let up = Gesture::Up { x: 200., y: 150. };
+            agent
+                .pointer(&target, &r, up, Origin::Border, Unit::Px)
+                .await
+                .unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    let resting = AgentCursorState {
+        tab: tab.clone(),
+        at: [200., 150.],
+        pressed: false,
+    };
+    assert_eq!(shown(cx), Some(resting.clone()), "released where it was");
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        cx.background_executor()
+            .timer(Duration::from_millis(1500))
+            .await;
+        capture(&native, "agent-cursor-resting");
+        // The settings file is read again while the cursor shows.
+        let restyled = r##"{ "colour": { "tint": "#ff6a3d", "colour": 1 },
+            "visibility": { "size_px": 44 } }"##;
+        std::fs::write(&settings, restyled).unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(1500))
+            .await;
+        capture(&native, "agent-cursor-restyled");
+        std::fs::remove_file(&settings).unwrap();
+    }
+
+    // A person clicks the spot under the cursor's body: the page gets it.
+    let hits = "document.querySelector('#hits').textContent";
+    let before: u32 = javascript(&page, hits).await.parse().unwrap();
+    assert!(!overlay.isHidden());
+    click(&page, 206., 160.);
+    let mut after = before;
+    for _ in 0..200 {
+        after = javascript(&page, hits).await.parse().unwrap();
+        if after != before {
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    assert_eq!(
+        after,
+        before + 1,
+        "a click under the overlay reaches the page"
+    );
+    assert_eq!(
+        shown(cx),
+        Some(resting.clone()),
+        "and leaves the agent's cursor"
+    );
+    println!("ok agent_cursor_overlay_lets_clicks_through");
+
+    // The page leaves the window, as when its tab moves to another one: its
+    // cursor does not stay behind, and is drawn again when the page is back.
+    page.removeFromSuperview();
+    wait_for(cx, "the overlay to hide without its page", |_| {
+        overlay.isHidden().then_some(())
+    })
+    .await;
+    slot.addSubview(&page);
+    wait_for(cx, "the overlay to show with its page", |_| {
+        (!overlay.isHidden()).then_some(())
+    })
+    .await;
+    assert_eq!(shown(cx), Some(resting), "the pointer itself never left");
+    println!("ok agent_cursor_goes_and_comes_with_its_page");
+
+    // Takeover: the person's tab shows no agent pointer.
+    tab_control(&chrome);
+    wait_for_lease(cx, shell, &tab, true).await;
+    wait_for(cx, "the cursor to go on takeover", |cx| {
+        shown(cx).is_none().then_some(())
+    })
+    .await;
+    wait_for(cx, "the overlay to hide", |_| {
+        overlay.isHidden().then_some(())
+    })
+    .await;
+    tab_control(&chrome);
+    wait_for_lease(cx, shell, &tab, false).await;
+
+    // Navigation: the cursor belongs to the document it acted in.
+    let hover = |mut agent: Client, target: Tab| async move {
+        let snapshot = agent.snapshot(&target).await.unwrap();
+        let pad = snapshot_ref(&snapshot, "button \"Pad\"").to_owned();
+        let hover = Gesture::Hover { x: 100., y: 100. };
+        agent
+            .pointer(&target, &pad, hover, Origin::Border, Unit::Px)
+            .await
+            .unwrap();
+        agent
+    };
+    let hovering = Some(AgentCursorState {
+        tab: tab.clone(),
+        at: [100., 100.],
+        pressed: false,
+    });
+    agent = runtime.spawn(hover(agent, tab.clone())).await.unwrap();
+    assert_eq!(shown(cx), hovering);
+    let (target, url) = (tab.clone(), fixtures.url("b"));
+    agent = runtime
+        .spawn(async move {
+            agent.navigate(&target, &url).await.unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the cursor to go on navigation", |cx| {
+        shown(cx).is_none().then_some(())
+    })
+    .await;
+
+    // Unmount: another tab takes the window.
+    let (target, url) = (tab.clone(), pad);
+    agent = runtime
+        .spawn(async move {
+            agent.navigate(&target, &url).await.unwrap();
+            hover(agent, target).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(shown(cx), hovering);
+    let (first, second) = (tab.clone(), other);
+    let agent = runtime
+        .spawn(async move {
+            agent.select_tab(&second).await.unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    assert_eq!(shown(cx), None, "the cursor goes with its page's view");
+    runtime
+        .spawn(async move {
+            let mut agent = agent;
+            agent.select_tab(&first).await.unwrap();
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the first tab to come back", |cx| {
+        (mounted(cx, window).as_ref() == Some(&page)).then_some(())
+    })
+    .await;
+    assert_eq!(shown(cx), None, "and does not come back with it");
+    println!("ok agent_cursor_clears_on_takeover_navigation_and_unmount");
 }
 
 async fn wait_for_lease(cx: &mut AsyncApp, shell: &Entity<Shell>, tab: &Tab, held: bool) {
@@ -1922,6 +2225,8 @@ async fn check_shell_page(
     native_picker_queues_a_note_and_draws_its_marker(cx, window, &shell, &fixtures).await;
     sidebar_collapses_to_a_rail(cx, window, &shell).await;
     claimed_notes_show_their_holder(cx, window, &shell, socket.clone(), runtime).await;
+    agent_cursor_follows_the_agents_pointer(cx, window, &shell, &fixtures, socket.clone(), runtime)
+        .await;
     closing_window_releases_leases(cx, window, shell, socket, runtime).await;
 }
 

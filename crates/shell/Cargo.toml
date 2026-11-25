@@ -26,7 +26,7 @@ gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features =
 objc2.workspace = true
 block2.workspace = true
 dispatch2 = { workspace = true, features = ["block2"] }
-objc2-app-kit = { workspace = true, features = ["block2", "NSApplication", "NSCell", "NSEvent", "NSImage", "NSImageView", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSView", "NSWindow"] }
+objc2-app-kit = { workspace = true, features = ["block2", "NSApplication", "NSCell", "NSEvent", "NSGraphics", "NSImage", "NSImageView", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSView", "NSWindow"] }
 objc2-foundation = { workspace = true, features = ["NSArray", "NSData", "NSGeometry", "NSString"] }
 raw-window-handle = "=0.6.2"
 
@@ -34,6 +34,7 @@ raw-window-handle = "=0.6.2"
 gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
 objc2-app-kit = { workspace = true, features = ["NSGraphicsContext", "NSScreen"] }
 objc2-web-kit = { workspace = true, features = ["block2", "objc2-app-kit", "WKWebView"] }
+png.workspace = true
 
 [[test]]
 name = "page_view"

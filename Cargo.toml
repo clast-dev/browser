@@ -14,6 +14,7 @@ publish = false
 # Exact pins (#608: pin versions); bump deliberately with Cargo.lock.
 [workspace.dependencies]
 clast-browser-protocol = { path = "crates/protocol" }
+clast-browser-cursor = { path = "crates/cursor" }
 clast-browser-engine = { path = "crates/engine" }
 clast-browser-engine-chromium = { path = "crates/engine-chromium" }
 clast-browser-engine-hosted = { path = "crates/engine-hosted" }
@@ -39,6 +40,7 @@ tempfile = "=3.27.0"
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time", "process", "signal", "fs"] }
 ureq = "=3.5.2"
+wgpu = { version = "=30.0.2", default-features = false, features = ["metal", "wgsl"] }
 zip = { version = "=9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]

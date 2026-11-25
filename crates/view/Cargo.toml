@@ -13,12 +13,15 @@ thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 base64.workspace = true
+block2.workspace = true
+clast-browser-cursor.workspace = true
 clast-browser-engine.workspace = true
 clast-browser-engine-webkit.workspace = true
+dispatch2.workspace = true
 objc2.workspace = true
-objc2-app-kit = { workspace = true, features = ["NSResponder", "NSView", "NSWindow"] }
-objc2-foundation = { workspace = true, features = ["NSGeometry"] }
-objc2-web-kit = { workspace = true, features = ["objc2-app-kit", "WKWebView"] }
+objc2-app-kit = { workspace = true, features = ["NSImage", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { workspace = true, features = ["NSError", "NSGeometry"] }
+objc2-web-kit = { workspace = true, features = ["block2", "objc2-app-kit", "WKSnapshotConfiguration", "WKWebView"] }
 tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

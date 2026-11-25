@@ -4,11 +4,15 @@
 #[cfg(target_os = "macos")]
 mod appkit;
 #[cfg(target_os = "macos")]
+mod cursor;
+#[cfg(target_os = "macos")]
 mod hosted;
 
 #[cfg(target_os = "macos")]
 pub use appkit::{AppKitHost, ViewEvent, ViewNavigation};
 use clast_browser_sdk::Tab;
+#[cfg(target_os = "macos")]
+pub use cursor::AgentCursorState;
 
 /// A rectangle in the native parent's local units and coordinate space.
 /// AppKit uses points. A non-flipped parent's origin is at the bottom left

@@ -845,6 +845,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "clast-browser-cursor"
+version = "0.1.0"
+dependencies = [
+ "png 0.18.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "wgpu",
+]
+
+[[package]]
 name = "clast-browser-engine"
 version = "0.1.0"
 dependencies = [
@@ -976,6 +987,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-web-kit",
+ "png 0.18.1",
  "raw-window-handle",
  "serde_json",
  "tempfile",
@@ -989,9 +1001,12 @@ name = "clast-browser-view"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "block2 0.6.2",
+ "clast-browser-cursor",
  "clast-browser-engine",
  "clast-browser-engine-webkit",
  "clast-browser-sdk",
+ "dispatch2",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",

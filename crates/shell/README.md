@@ -77,6 +77,12 @@ close the active tab. Quit with **⌘Q**. Stop a service you started in a
 terminal with **Ctrl+C**; stop one the shell started with
 `pkill -x clast-browserd`.
 
+When an agent moves a pointer in the page, a glass cursor shows where it is,
+when it presses and which element it acts in. It never takes your clicks and
+goes away when you take the tab over. Its look is set in `agent-cursor.json`
+in the state directory, which the shell re-reads when it changes
+([docs/agent-cursor.md](../../docs/agent-cursor.md)).
+
 To inspect a page, choose **View → Developer Tools** or press **⌥⌘I**. WebKit's
 Web Inspector (Elements, Console, Sources, Network, Timelines, Storage and the
 rest) docks below the page in the same window; its toolbar moves it to the

@@ -730,6 +730,10 @@ pub fn usage_label(usage: &Usage) -> String {
     format!("{tabs} {noun} · {} loaded", usage.loaded_tabs)
 }
 
+/// The agent cursor's settings, in the service's state directory
+/// (`docs/agent-cursor.md`). The window re-reads it whenever it changes.
+pub const AGENT_CURSOR_FILE: &str = "agent-cursor.json";
+
 const SIDEBAR_FILE: &str = "shell-sidebar";
 
 /// Whether the window's tab sidebar was last collapsed. The choice is kept

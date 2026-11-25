@@ -13,6 +13,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_web_kit::WKWebView;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::cursor::{AgentCursorState, Overlay};
 use crate::hosted::{HostedViews, NavigateRequest, SleepGuard, SleepRequest, ViewWork};
 use crate::{Bounds, Error, Result, ViewHost, engine_error};
 
@@ -160,6 +161,37 @@ impl AppKitHost {
         result.await.map_err(|_| Error::Disconnected)?
     }
 
+    /// The agent cursor's overlay: a click-through view that shows the
+    /// agents' pointer, its presses and the element it acts in, over the
+    /// tab that last got pointer input. Put it above the view the tabs are
+    /// mounted in, in the same window, and keep it on that view's frame; it
+    /// hides itself while there is nothing to show. Call it again for the
+    /// same view. Screenshots never contain the overlay.
+    ///
+    /// `settings` is the cursor's settings file (`docs/agent-cursor.md`),
+    /// re-read whenever it changes; the first call decides it.
+    pub fn agent_cursor_view(&self, settings: Option<&Path>) -> Result<Retained<NSView>> {
+        let mtm = MainThreadMarker::new().ok_or(Error::WrongThread)?;
+        let views = self.views.upgrade().ok_or(Error::Disconnected)?;
+        Ok(Overlay::view(mtm, &views, settings.map(Path::to_owned)))
+    }
+
+    /// Where the agent cursor is shown, if it is.
+    pub fn agent_cursor(&self) -> Option<AgentCursorState> {
+        self.views.upgrade()?.cursor.shown()
+    }
+
+    /// Hides the agent cursor in `tab`: call it when a person takes the
+    /// tab over (`Event::TakenOver`), which the host does not hear of.
+    /// Navigation, sleep, close and [`ViewHost::unmount`] hide it by
+    /// themselves. A pointer call that was already running does not show
+    /// it again.
+    pub fn clear_agent_cursor(&self, tab: &Tab) {
+        if let Some(views) = self.views.upgrade() {
+            views.cursor.clear(&tab.0);
+        }
+    }
+
     fn request_sleep(
         &self,
         tab: &Tab,
@@ -273,6 +305,7 @@ impl ViewHost for AppKitHost {
     }
 
     fn unmount(&self, tab: &Tab) -> Result<()> {
+        self.clear_agent_cursor(tab);
         let view = self.view(tab)?;
         // A docked inspector stays in the parent when its page leaves.
         inspector::close(&view);

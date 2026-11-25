@@ -17,6 +17,7 @@ use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, LoadState, Tab};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
+use crate::cursor::{AgentCursor, Pointer};
 use crate::{Error, Result, ViewEvent, ViewNavigation, engine_error};
 
 pub(super) struct SleepRequest {
@@ -82,6 +83,8 @@ pub(super) struct HostedViews {
     delivery: AsyncMutex<Delivery>,
     /// Woken whenever the app mounts a view, for `select_tab`.
     pub(super) mounted: Notify,
+    /// Where the agents' pointer is, for the app's overlay.
+    pub(super) cursor: AgentCursor,
 }
 
 /// How long `select_tab` waits for the app to mount the tab's view.
@@ -219,6 +222,7 @@ impl HostedViews {
             events,
             delivery,
             mounted: Notify::new(),
+            cursor: AgentCursor::new(),
         }
     }
 
@@ -510,6 +514,7 @@ impl HostedViews {
                     }
                 } else {
                     self.tabs.lock().unwrap().remove(&call.tab);
+                    self.cursor.clear(&call.tab);
                 }
                 (revision, Ok(answer.outcome))
             }
@@ -615,6 +620,9 @@ impl HostedViews {
         tab: Option<&HostedTab>,
     ) -> clast_browser_engine::Result<Answer> {
         let ctx = &self.context;
+        // Before the call first waits: a cursor cleared while it runs, at
+        // whichever step, is not shown again by it.
+        let mark = self.cursor.mark(&call.tab);
         if let HostOp::OpenTab { url } = &call.call {
             return Ok(Answer::live(
                 self.open(url.as_deref(), 0).await?,
@@ -625,6 +633,7 @@ impl HostedViews {
             if let Some(tab) = tab {
                 if let Some(page) = &tab.page {
                     ctx.release_pointer(page).await?;
+                    self.cursor.show(mark, &call.tab, page, Pointer::Lift);
                 }
                 return Ok(Answer::live(tab.clone(), HostResult::Done));
             }
@@ -779,6 +788,11 @@ impl HostedViews {
                 let placed = ctx
                     .place(page, r#ref, points.clone(), *border, *frac, *scroll)
                     .await?;
+                // The pointer goes to the first point next.
+                if let Some(first) = placed.points.first() {
+                    let aim = Pointer::Aim(*first, placed.frame.rect);
+                    self.cursor.show(mark, &call.tab, page, aim);
+                }
                 // Labelled with the document the points came from, not one
                 // that committed before the metadata read.
                 captured = Some(placed.revision);
@@ -793,6 +807,7 @@ impl HostedViews {
                 // the check above. A release carries no revision and always goes.
                 let revision = call.revision.and_then(|r| r.checked_sub(tab.base));
                 ctx.mouse_in(page, mouse(*event), revision).await?;
+                self.cursor.show(mark, &call.tab, page, pointer(*event));
                 HostResult::Done
             }
             HostOp::OpenTab { .. }
@@ -932,6 +947,11 @@ impl HostedViews {
     ) -> clast_browser_sdk::Result<()> {
         let info = tab.info.clone();
         let (started, ended) = load_events(&tab, previous);
+        // The agent cursor belongs to the document it acted in: another
+        // one committed, or the page went to sleep.
+        if tab.page.is_none() || previous.is_some_and(|p| p.info.revision != info.revision) {
+            self.cursor.clear(id);
+        }
         self.tabs.lock().unwrap().insert(id.to_owned(), tab);
         if let Some(event) = started {
             sender.event(id, event).await?;
@@ -1089,6 +1109,18 @@ fn mouse(event: MouseEvent) -> Mouse {
             delta_x,
             delta_y,
         } => Mouse::Wheel([x, y], [delta_x, delta_y]),
+    }
+}
+
+/// A dispatched mouse event as the agent cursor shows it.
+fn pointer(event: MouseEvent) -> Pointer {
+    match event {
+        MouseEvent::Move { x, y, held: true } => Pointer::Drag([x, y]),
+        MouseEvent::Move { x, y, held: false } | MouseEvent::Wheel { x, y, .. } => {
+            Pointer::Move([x, y])
+        }
+        MouseEvent::Down { x, y } => Pointer::Press([x, y]),
+        MouseEvent::Up { x, y } => Pointer::Release([x, y]),
     }
 }
 
