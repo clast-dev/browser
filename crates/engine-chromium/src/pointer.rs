@@ -429,6 +429,16 @@ impl Shared {
                                 .into(),
                         ));
                     }
+                    // The guard moves first: a call dropped while this move
+                    // is in flight releases where the move lands. Dropping
+                    // the old guard would send its release.
+                    let moved_release = Undo::new(
+                        &self.cdp,
+                        tab,
+                        "Input.dispatchMouseEvent",
+                        at("mouseReleased", p, button.clone()),
+                    );
+                    std::mem::replace(&mut release, moved_release).disarm();
                     self.call(
                         tab,
                         "Input.dispatchMouseEvent",
@@ -436,14 +446,6 @@ impl Shared {
                     )
                     .await?;
                     last = p;
-                    // Dropping the old guard would send its release.
-                    let moved_release = Undo::new(
-                        &self.cdp,
-                        tab,
-                        "Input.dispatchMouseEvent",
-                        at("mouseReleased", last, button.clone()),
-                    );
-                    std::mem::replace(&mut release, moved_release).disarm();
                 }
                 release.disarm();
                 self.call(

@@ -343,9 +343,16 @@ points inside an element, named in the element's own frame (#817):
   be targeted.
 - Chromium only so far: hosts do not declare `pointer` and answer
   `unsupported`. Pointer input is lease-blocked and checked for holds and the
-  picker like `click`. A gesture still finishes once started, even across a
-  takeover; holds across calls (`down`, `move`, `up`), element screenshots at
-  CSS scale with observation ids, and hosted WebKit come in later #817 PRs.
+  picker like `click`.
+- A takeover or a `pick_start` on the tab stops a running drag after the
+  event in flight: the button goes up where the pointer is, before the
+  person's lease or the picker starts, the rest of the path never runs, and
+  the drag (or its workflow step) fails with `interrupted`. It may have had
+  partial effects; take a new look before retrying. A disconnect drops the
+  drag the same way. Click, hover, wheel and scroll are single actions and
+  still finish. Holds across calls (`down`, `move`, `up`), element
+  screenshots at CSS scale with observation ids, and hosted WebKit come in
+  later #817 PRs.
 
 ## Workflows
 
@@ -514,7 +521,8 @@ connection that took it. While it lasts:
   `type` and `close_tab` on the tab answer `under_human_control`. A workflow
   checks before each step and while a step waits, and stops at that step with
   the same error, also when the takeover already ended. A call already
-  running when the tab is taken finishes, and the hand-back waits for it.
+  running when the tab is taken finishes, and the hand-back waits for it;
+  only a drag stops early ([Pointer](#pointer), `interrupted`).
   A leased tab whose browser exited answers `unknown_tab` like any other.
 - Reads (snapshot, screenshot, tab info, console, network) still work.
 - The event stream says `taken_over`, then `handed_back` when the holder hands

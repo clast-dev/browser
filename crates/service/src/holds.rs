@@ -39,6 +39,8 @@ pub(crate) struct Holds {
     next_id: std::sync::atomic::AtomicU64,
     holds: std::sync::Mutex<HashMap<String, Hold>>,
     gates: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The drags running under the gates, for a takeover or pick to stop.
+    pub(crate) gestures: Gestures,
 }
 
 impl Holds {
@@ -190,6 +192,122 @@ impl Holds {
             .collect();
         tabs.sort();
         tabs
+    }
+}
+
+/// The gesture running in each tab (a drag: one call, many events), and the
+/// takeovers and picks waiting to stop it. A gesture runs under its tab's
+/// gate, so a tab has at most one; a takeover or pick stops it before it
+/// waits for the gate, so the person's lease or picker never waits for the
+/// rest of a long path.
+#[derive(Default)]
+pub(crate) struct Gestures(std::sync::Mutex<HashMap<String, Gesture>>);
+
+#[derive(Default)]
+struct Gesture {
+    /// Tells this gesture from a later one on the same tab.
+    next: u64,
+    /// The running gesture's id, and what tells it to stop.
+    running: Option<(u64, tokio::sync::watch::Sender<bool>)>,
+    /// Takeovers and picks between their stop and their lease or arm: a
+    /// gesture that starts meanwhile (it was ahead of them at the gate)
+    /// stops at once.
+    stopping: usize,
+}
+
+impl Gestures {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Gesture>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `work`, the gesture's engine call, in `tab` until it ends or a
+    /// [`Gestures::stop`] stops it: then `work` is dropped at its next
+    /// event and this is `None`. The engine releases what a dropped call
+    /// pressed before any later call reaches the page. The caller holds the
+    /// tab's gate.
+    pub(crate) async fn run<T>(&self, tab: &str, work: impl Future<Output = T>) -> Option<T> {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let id = {
+            let mut map = self.map();
+            let slot = map.entry(tab.to_owned()).or_default();
+            if slot.stopping > 0 {
+                return None;
+            }
+            slot.next += 1;
+            slot.running = Some((slot.next, stop));
+            slot.next
+        };
+        let _running = Running {
+            gestures: self,
+            tab,
+            id,
+        };
+        tokio::select! {
+            // A gesture that finished as the stop came is done, not stopped.
+            biased;
+            done = work => Some(done),
+            Ok(_) = stopped.wait_for(|s| *s) => None,
+        }
+    }
+
+    /// Stops the gesture running in `tab`, and any that starts there until
+    /// the guard drops. The caller then waits for the tab's gate.
+    pub(crate) fn stop<'a>(&'a self, tab: &'a str) -> Stopping<'a> {
+        let mut map = self.map();
+        let slot = map.entry(tab.to_owned()).or_default();
+        slot.stopping += 1;
+        if let Some((_, stop)) = &slot.running {
+            stop.send_replace(true);
+        }
+        Stopping {
+            gestures: self,
+            tab,
+        }
+    }
+
+    /// Drops the tab's record when nothing runs or waits there any more.
+    fn tidy(map: &mut HashMap<String, Gesture>, tab: &str) {
+        if map
+            .get(tab)
+            .is_some_and(|g| g.running.is_none() && g.stopping == 0)
+        {
+            map.remove(tab);
+        }
+    }
+}
+
+/// Clears its gesture from the record when the gesture ends.
+struct Running<'a> {
+    gestures: &'a Gestures,
+    tab: &'a str,
+    id: u64,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let mut map = self.gestures.map();
+        if let Some(slot) = map.get_mut(self.tab)
+            && slot.running.as_ref().is_some_and(|(id, _)| *id == self.id)
+        {
+            slot.running = None;
+        }
+        Gestures::tidy(&mut map, self.tab);
+    }
+}
+
+/// Keeps gestures in its tab stopped until it drops.
+pub(crate) struct Stopping<'a> {
+    gestures: &'a Gestures,
+    tab: &'a str,
+}
+
+impl Drop for Stopping<'_> {
+    fn drop(&mut self) {
+        let mut map = self.gestures.map();
+        if let Some(slot) = map.get_mut(self.tab) {
+            slot.stopping -= 1;
+        }
+        Gestures::tidy(&mut map, self.tab);
     }
 }
 
@@ -348,6 +466,18 @@ pub(crate) fn is_input(op: &Op) -> bool {
     )
 }
 
+/// A drag a takeover or pick stopped. Only Chromium sends pointer input.
+pub(crate) fn interrupted(tab: &str) -> ErrorBody {
+    ErrorBody {
+        code: ErrorCode::Interrupted,
+        message: format!(
+            "a person took tab {tab} or started a pick during the drag; it stopped after the \
+             event in flight and the button was released where the pointer was. Take a new \
+             look before retrying (input: cdp)"
+        ),
+    }
+}
+
 fn busy(tab: &str) -> ErrorBody {
     ErrorBody {
         code: ErrorCode::InputBusy,
@@ -468,6 +598,37 @@ mod tests {
             tab: tab(),
             scope: Default::default()
         }));
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_running_gesture_and_any_that_starts_before_it_lets_go() {
+        let gestures = Gestures::default();
+        assert_eq!(gestures.run("t1", async { 1 }).await, Some(1));
+        assert!(
+            gestures.map().is_empty(),
+            "a finished gesture leaves no record"
+        );
+
+        let running = gestures.run("t1", std::future::pending::<()>());
+        let stopping = async {
+            tokio::task::yield_now().await;
+            gestures.stop("t1")
+        };
+        let (stopped, guard) = tokio::join!(running, stopping);
+        assert_eq!(stopped, None);
+        // Ahead of the stop at the gate: stopped before its first event.
+        let mut started = false;
+        let queued = gestures.run("t1", async { started = true });
+        assert_eq!(queued.await, None);
+        assert!(!started);
+        assert_eq!(
+            gestures.run("t2", async { 2 }).await,
+            Some(2),
+            "other tabs run"
+        );
+        drop(guard);
+        assert!(gestures.map().is_empty());
+        assert_eq!(gestures.run("t1", async { 3 }).await, Some(3));
     }
 
     #[test]

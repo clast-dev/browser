@@ -3534,3 +3534,62 @@ async fn a_workflow_drags_on_a_canvas_by_selector() {
 
 #[path = "../../../fixtures/picker_cases.rs"]
 mod picker_cases;
+
+/// #817: a person's takeover stops an agent's drag on a real canvas after
+/// the event in flight. The page sees the button go up (the fixture draws
+/// the rectangle on `pointerup`) and the drag answers `interrupted`.
+#[tokio::test]
+async fn a_takeover_mid_drag_releases_the_button_and_interrupts_the_drag() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut person = Client::connect(&service.socket, &grant.host_token)
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent
+        .open_tab(Some(&format!("{base}/pointer.html")))
+        .await
+        .unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap().content.text;
+    let board = ref_of(&snap, r#"Canvas "Board""#);
+
+    // A zigzag long enough to run for seconds: 1024 moves, each checked.
+    let path = (0..256)
+        .map(|i| {
+            [
+                if i % 2 == 0 { 0.05 } else { 0.95 },
+                0.1 + 0.003 * f64::from(i),
+            ]
+        })
+        .collect();
+    let (drag_tab, drag_board) = (tab.clone(), board.clone());
+    let dragging = tokio::spawn(async move {
+        let drag = Gesture::Drag { path };
+        agent
+            .pointer(&drag_tab, &drag_board, drag, Origin::Content, Unit::Frac)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    person.take_over(&tab).await.unwrap();
+
+    let err = dragging
+        .await
+        .unwrap()
+        .expect_err("the takeover stopped the drag");
+    assert_eq!(err.code(), Some(ErrorCode::Interrupted), "{err}");
+    // The button went up before the person's lease: the page drew the
+    // rectangle the drag got to, from a trusted release.
+    let log = pointer_log(&mut person, &tab).await;
+    assert!(
+        log.starts_with("rect ") && log.contains(" trusted"),
+        "{log}"
+    );
+}

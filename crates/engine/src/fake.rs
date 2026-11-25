@@ -11,8 +11,8 @@ use tokio::sync::broadcast;
 
 use crate::{
     Area, Bounds, Capability, Chord, CloseReason, Context, EVENT_BUFFER, Engine, EngineError,
-    HeldKey, LoadState, PageSnapshot, Result, Screenshot, SelectedOption, TabEvent, TabEventKind,
-    TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver,
+    HeldKey, LoadState, PageSnapshot, PointFrame, Pointer, Result, Screenshot, SelectedOption,
+    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -51,6 +51,7 @@ impl Engine for LoggingEngine {
             Capability::Press,
             Capability::SelectOption,
             Capability::Paste,
+            Capability::Pointer,
         ]
     }
 
@@ -469,6 +470,39 @@ impl Context for FakeContext {
         }
         self.with_page(tab, |_| ())?;
         self.log(format!("paste {} {text}", tab.0));
+        Ok(())
+    }
+
+    /// Only a logging context points. A drag logs `pointer_down t1 <ref>
+    /// x,y` at its first point, then `pointer_move t1 x,y` for each later
+    /// point, 20 ms apart, and `pointer_up t1 x,y` where the pointer is,
+    /// also when the call is dropped midway. Any other gesture logs
+    /// `pointer t1 <ref>`.
+    async fn pointer(&self, tab: &TabId, r: &str, pointer: &Pointer, _: PointFrame) -> Result<()> {
+        let Some(log) = self.log.clone() else {
+            return Err(EngineError::Unsupported(Capability::Pointer));
+        };
+        self.with_page(tab, |_| ())?;
+        let Pointer::Drag(path) = pointer else {
+            self.log(format!("pointer {} {r}", tab.0));
+            return Ok(());
+        };
+        let at = |[x, y]: [f64; 2]| format!("{x},{y}");
+        self.log(format!("pointer_down {} {r} {}", tab.0, at(path[0])));
+        /// Logs the release where the pointer is, on the way out.
+        struct Up(KeyLog, String);
+        impl Drop for Up {
+            fn drop(&mut self) {
+                let line = std::mem::take(&mut self.1);
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+            }
+        }
+        let mut up = Up(log, format!("pointer_up {} {}", tab.0, at(path[0])));
+        for &p in &path[1..] {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            self.log(format!("pointer_move {} {}", tab.0, at(p)));
+            up.1 = format!("pointer_up {} {}", tab.0, at(p));
+        }
         Ok(())
     }
 

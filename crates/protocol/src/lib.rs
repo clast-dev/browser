@@ -851,7 +851,7 @@ pub enum Op {
     /// the result is one [`Event::Picked`] or [`Event::PickCancelled`] on a
     /// [`Op::Subscribe`] stream. One pick per tab: another start answers
     /// [`ErrorCode::Busy`]. The overlay leaves nothing in the page after
-    /// it.
+    /// it. A drag running in the tab stops first, as on [`Op::Takeover`].
     PickStart {
         tab: String,
     },
@@ -871,7 +871,9 @@ pub enum Op {
     /// mutations (navigate, history moves, stop, click, type, close) answer
     /// [`ErrorCode::UnderHumanControl`], and a running workflow stops at its
     /// next step with that error; reads still work. A call already running
-    /// when control is taken finishes. Taking a tab another connection holds
+    /// when control is taken finishes, except a drag: it stops after the
+    /// event in flight and releases the button before the lease starts
+    /// ([`ErrorCode::Interrupted`]). Taking a tab another connection holds
     /// answers [`ErrorCode::UnderHumanControl`]; taking it again is a no-op.
     Takeover {
         tab: String,
@@ -1369,6 +1371,8 @@ pub enum Gesture {
     /// [`MAX_DRAG_POINTS`] points; the service adds moves between them, at
     /// most 8 CSS pixels apart, unless the path would need more than 1024
     /// moves: then each segment gets its share of those and steps grow.
+    /// A takeover or a pick started meanwhile stops it after the event in
+    /// flight and releases the button first ([`ErrorCode::Interrupted`]).
     Drag { path: Vec<[f64; 2]> },
     /// Moves there, then scrolls the wheel by the deltas, in CSS pixels.
     Wheel {
@@ -1942,6 +1946,12 @@ pub enum ErrorCode {
     /// covered it (only the move ran; nothing was pressed). Take a new look
     /// before retrying.
     GeometryChanged,
+    /// A drag stopped partway: a person took the tab ([`Op::Takeover`]) or
+    /// armed the element picker while it ran. The event in flight finished,
+    /// the button was released where the pointer was, and the rest of the
+    /// path never ran. It may have had partial effects: take a new look
+    /// before retrying.
+    Interrupted,
     /// The note is not this workspace's, or it expired with the
     /// workspace's browser context.
     UnknownNote,
@@ -2302,6 +2312,7 @@ mod tests {
             (ErrorCode::InputBusy, "input_busy"),
             (ErrorCode::PickerActive, "picker_active"),
             (ErrorCode::ViewNotMounted, "view_not_mounted"),
+            (ErrorCode::Interrupted, "interrupted"),
         ] {
             let json = format!(r#""{name}""#);
             assert_eq!(serde_json::to_string(&code).unwrap(), json);

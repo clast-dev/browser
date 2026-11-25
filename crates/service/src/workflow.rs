@@ -57,21 +57,26 @@ pub(crate) fn check(steps: &[Step]) -> Result<(), ErrorBody> {
 pub(crate) type Held<'a> = dyn Fn(bool, Option<&Chord>) -> Result<(), ErrorBody> + Sync + 'a;
 
 /// Runs `steps` in order on `tab`: how many passed, and the first failure.
-/// `gate` is the tab's hold gate. `held` is checked before each step and while a step waits, so a
-/// takeover stops the workflow there.
+/// `holds` keeps `client`, the tab's id for clients: its gate, and its drags
+/// for a takeover to stop. `held` is checked before each step and while a
+/// step waits, so a takeover stops the workflow there.
 pub(crate) async fn run<C: Context>(
     ctx: &C,
     capabilities: &[Capability],
     tab: &TabId,
     held: &Held<'_>,
-    gate: &tokio::sync::Mutex<()>,
+    holds: &crate::holds::Holds,
+    client: &str,
     steps: Vec<Step>,
 ) -> (u32, Option<FailedStep>) {
+    let gate = holds.gate(client);
     let runner = Runner {
         ctx,
         capabilities,
         tab,
         held,
+        gestures: &holds.gestures,
+        client,
     };
     let total = steps.len() as u32;
     for (i, step) in (1..).zip(steps) {
@@ -108,6 +113,8 @@ struct Runner<'a, C> {
     capabilities: &'a [Capability],
     tab: &'a TabId,
     held: &'a Held<'a>,
+    gestures: &'a crate::holds::Gestures,
+    client: &'a str,
 }
 
 impl<C: Context> Runner<'_, C> {
@@ -181,10 +188,17 @@ impl<C: Context> Runner<'_, C> {
                 self.needs(Capability::Pointer)?;
                 let pointer = crate::pointer(&gesture)?;
                 let r = self.element(&target).await?;
-                self.ctx
-                    .pointer(self.tab, &r, &pointer, crate::point_frame(origin, unit))
-                    .await
-                    .map_err(crate::error)
+                let frame = crate::point_frame(origin, unit);
+                crate::point(
+                    self.ctx,
+                    self.gestures,
+                    self.client,
+                    self.tab,
+                    &r,
+                    &pointer,
+                    frame,
+                )
+                .await
             }
             Step::Wait { until, timeout_ms } => {
                 let limit = timeout_ms.map_or(DEFAULT_WAIT, Duration::from_millis);

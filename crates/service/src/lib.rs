@@ -1711,12 +1711,20 @@ impl<E: Engine> Service<E> {
                 unit,
             } => {
                 let pointer = pointer(&gesture)?;
-                let _gate = entry
-                    .input_gate(conn, &client_tab(tab.clone(), epoch))
-                    .await?;
-                ws.pointer(&TabId(tab), &r#ref, &pointer, point_frame(origin, unit))
-                    .await
-                    .map_err(error)?;
+                let client = client_tab(tab.clone(), epoch);
+                let _gate = entry.input_gate(conn, &client).await?;
+                let frame = point_frame(origin, unit);
+                let gestures = &entry.holds.gestures;
+                point(
+                    ws.as_ref(),
+                    gestures,
+                    &client,
+                    &TabId(tab),
+                    &r#ref,
+                    &pointer,
+                    frame,
+                )
+                .await?;
                 Ok(Reply::Pointed {
                     input: InputPath::Cdp,
                 })
@@ -1870,6 +1878,12 @@ impl<E: Engine> Service<E> {
                 // engine's start then did. A selection in flight finishes
                 // first; none starts until the picker is armed.
                 let _selecting = entry.selecting.lock().await;
+                // A drag stops after its event in flight, unless a start
+                // that is refused below would be what stopped it: a second
+                // pick, or one a takeover that finished meanwhile refuses.
+                let goes_ahead = entry.leases.check(conn, &client).is_ok()
+                    && !entry.events.pickers.is_armed(&client);
+                let _stopping = goes_ahead.then(|| entry.holds.gestures.stop(&client));
                 let gate = entry.holds.gate(&client);
                 let _gate = gate.lock().await;
                 // A takeover that finished while this waited.
@@ -1950,7 +1964,6 @@ impl<E: Engine> Service<E> {
             Op::Workflow { tab, steps } => {
                 workflow::check(&steps)?;
                 let client = client_tab(tab.clone(), epoch);
-                let gate = entry.holds.gate(&client);
                 let mark = entry.leases.mark(&client);
                 // Input steps also wait for a hold or a picker, as direct
                 // calls do; reads and navigation do not.
@@ -1965,8 +1978,17 @@ impl<E: Engine> Service<E> {
                     Ok(())
                 };
                 let tab = TabId(tab);
-                let (passed, failed) =
-                    workflow::run(ws.as_ref(), &self.caps(entry), &tab, &held, &gate, steps).await;
+                let caps = self.caps(entry);
+                let (passed, failed) = workflow::run(
+                    ws.as_ref(),
+                    &caps,
+                    &tab,
+                    &held,
+                    &entry.holds,
+                    &client,
+                    steps,
+                )
+                .await;
                 let info = ws.tab_info(&tab).await.ok();
                 let evidence = self.capture(entry, ws, epoch, &tab).await;
                 Ok(Reply::Workflow(WorkflowReport {
@@ -1992,6 +2014,14 @@ impl<E: Engine> Service<E> {
                 // A selection in flight finishes first; none starts until
                 // the lease is in place.
                 let _selecting = entry.selecting.lock().await;
+                // A drag stops after its event in flight instead of holding
+                // the gate for the rest of its path. A lease holder's own
+                // drag runs on: retaking is a no-op, another's is refused.
+                let _stopping = entry
+                    .leases
+                    .holder(&client)
+                    .is_none()
+                    .then(|| entry.holds.gestures.stop(&client));
                 let gate = entry.holds.gate(&client);
                 let _gate = gate.lock().await;
                 // Another person's lease refuses this before anything of
@@ -2868,6 +2898,28 @@ pub(crate) fn pointer(gesture: &Gesture) -> Result<Pointer, ErrorBody> {
         } => Pointer::Wheel([*x, *y], [*delta_x, *delta_y]),
         Gesture::ScrollIntoView {} => Pointer::ScrollIntoView,
     })
+}
+
+/// Sends `pointer` to the element behind `r` in `tab` (`client` to clients).
+/// A drag runs as a gesture that a takeover or pick stops after the event
+/// in flight. The caller holds the tab's gate.
+pub(crate) async fn point<C: Context>(
+    ctx: &C,
+    gestures: &holds::Gestures,
+    client: &str,
+    tab: &TabId,
+    r: &str,
+    pointer: &Pointer,
+    frame: PointFrame,
+) -> Result<(), ErrorBody> {
+    let call = ctx.pointer(tab, r, pointer, frame);
+    if !matches!(pointer, Pointer::Drag(_)) {
+        return call.await.map_err(error);
+    }
+    match gestures.run(client, call).await {
+        Some(done) => done.map_err(error),
+        None => Err(holds::interrupted(client)),
+    }
 }
 
 pub(crate) fn point_frame(origin: Origin, unit: Unit) -> PointFrame {

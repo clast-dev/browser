@@ -682,3 +682,125 @@ async fn a_refused_takeover_leaves_the_lease_holders_keys_down() {
     assert_eq!(env.log(), ["key_down t1 ShiftLeft"], "nothing was released");
     person.key_up(&env.tab, "Shift").await.unwrap();
 }
+
+/// A drag along `points` x positions (y 0) on `e1`, as a gesture.
+fn drag(points: impl IntoIterator<Item = f64>) -> clast_browser_sdk::Gesture {
+    clast_browser_sdk::Gesture::Drag {
+        path: points.into_iter().map(|x| [x, 0.0]).collect(),
+    }
+}
+
+/// The pointer lines of the engine's log, in order.
+fn pointer_lines(env: &Env) -> Vec<String> {
+    env.log()
+        .into_iter()
+        .filter(|l| l.starts_with("pointer"))
+        .collect()
+}
+
+/// #817: a takeover stops a drag after the event in flight, the button
+/// goes up before the person's lease starts, and the drag answers
+/// `interrupted`; the rest of its path never runs.
+#[tokio::test]
+async fn a_takeover_mid_drag_releases_the_button_before_the_lease() {
+    let env = start().await;
+    let mut events = env.client().await.subscribe().await.unwrap();
+    let (mut agent, mut person) = (env.client().await, env.host().await);
+    let tab = env.tab.clone();
+    let dragging = tokio::spawn(async move {
+        let gesture = drag((0..200).map(f64::from));
+        agent
+            .pointer(&tab, "e1", gesture, Default::default(), Default::default())
+            .await
+    });
+    env.saw("pointer_move t1 2,0").await;
+
+    person.take_over(&env.tab).await.unwrap();
+    // The event is sent once the lease starts: the release is logged by now.
+    event(&mut events, |e| matches!(e, Event::TakenOver { .. })).await;
+    let lines = pointer_lines(&env);
+    let up = lines
+        .iter()
+        .position(|l| l.starts_with("pointer_up"))
+        .unwrap();
+    assert_eq!(
+        up,
+        lines.len() - 1,
+        "nothing ran after the release: {lines:?}"
+    );
+    assert!(lines.len() < 100, "most of the path never ran: {lines:?}");
+    let moved = lines[up - 1].trim_start_matches("pointer_move t1 ");
+    assert_eq!(
+        lines[up],
+        format!("pointer_up t1 {moved}"),
+        "released where it was"
+    );
+
+    let err = dragging.await.unwrap().expect_err("the drag was stopped");
+    assert_eq!(err.code(), Some(ErrorCode::Interrupted), "{err}");
+}
+
+/// Arming the picker stops a drag the same way.
+#[tokio::test]
+async fn a_pick_mid_drag_stops_it_and_a_workflow_drag_too() {
+    let env = start().await;
+    let (mut agent, mut person) = (env.client().await, env.host().await);
+    let tab = env.pending.clone();
+    let path: Vec<[f64; 2]> = (0..200).map(|x| [f64::from(x), 0.0]).collect();
+    let workflow = steps(json!([
+        { "step": "pointer", "ref": "e1", "gesture": { "kind": "drag", "path": path } },
+        { "step": "type", "ref": "e1", "text": "never" },
+    ]));
+    let running = tokio::spawn(async move { agent.workflow(&tab, workflow).await });
+    env.saw("pointer_move t2 2,0").await;
+
+    person.pick_start(&env.pending).await.unwrap();
+    let report = running.await.unwrap().unwrap();
+    let failed = report.failed.expect("the drag step failed");
+    assert_eq!(
+        (failed.step, failed.error.code),
+        (1, ErrorCode::Interrupted)
+    );
+    let lines = pointer_lines(&env);
+    assert!(
+        lines.last().unwrap().starts_with("pointer_up t2"),
+        "{lines:?}"
+    );
+    assert!(lines.len() < 100, "{lines:?}");
+}
+
+/// A drag that a refused takeover or a second pick start would stop runs
+/// to its end, and a drag that ends on its own answers as it always did.
+#[tokio::test]
+async fn only_a_takeover_or_pick_that_goes_ahead_stops_a_drag() {
+    let env = start().await;
+    let (mut person, mut other) = (env.host().await, env.host().await);
+    person.take_over(&env.tab).await.unwrap();
+    let tab = env.tab.clone();
+    let dragging = tokio::spawn(async move {
+        let gesture = drag((0..20).map(|x| f64::from(x) * 10.0));
+        let done = person
+            .pointer(&tab, "e1", gesture, Default::default(), Default::default())
+            .await;
+        // The person stays connected: a disconnect would end the lease.
+        (done, person)
+    });
+    env.saw("pointer_move t1 10,0").await;
+    assert_eq!(
+        code(other.take_over(&env.tab).await),
+        Some(ErrorCode::UnderHumanControl)
+    );
+    // An agent's pick waits for the gate behind the drag, then is refused.
+    let tab = env.tab.clone();
+    let mut agent = env.client().await;
+    let picking = tokio::spawn(async move { agent.pick_start(&tab).await });
+    let (done, _person) = dragging.await.unwrap();
+    done.unwrap();
+    assert_eq!(
+        code(picking.await.unwrap()),
+        Some(ErrorCode::UnderHumanControl)
+    );
+    let lines = pointer_lines(&env);
+    assert_eq!(lines.len(), 21, "the whole path ran: {lines:?}");
+    assert_eq!(lines.last().unwrap(), "pointer_up t1 190,0");
+}
