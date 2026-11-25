@@ -3264,6 +3264,99 @@ mod tests {
         n
     }
 
+    /// #817: at a device pixel ratio of 2, an element screenshot is still
+    /// at CSS scale, and a pixel read off it, sent with its observation,
+    /// lands on that pixel.
+    #[tokio::test]
+    async fn an_element_screenshot_at_device_scale_2_maps_to_css_points() {
+        let (_chromium, context) = launched().await;
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/pointer.html");
+        let url = format!(
+            "file://{}",
+            std::fs::canonicalize(fixture).unwrap().display()
+        );
+        let tab = context.open_tab(Some(&url)).await.unwrap();
+        let session = context.tab(&tab).await.unwrap().session.clone();
+        let metrics =
+            json!({ "width": 800, "height": 600, "deviceScaleFactor": 2, "mobile": false });
+        context
+            .cdp
+            .call(
+                Some(&session),
+                "Emulation.setDeviceMetricsOverride",
+                metrics,
+            )
+            .await
+            .unwrap();
+        let eval = |expression: &'static str| {
+            let (cdp, session) = (context.cdp.clone(), session.clone());
+            async move {
+                let reply = cdp
+                    .call(
+                        Some(&session),
+                        "Runtime.evaluate",
+                        json!({ "expression": expression, "returnByValue": true }),
+                    )
+                    .await
+                    .unwrap();
+                reply["result"]["value"].clone()
+            }
+        };
+        assert_eq!(eval("devicePixelRatio").await, json!(2));
+
+        let page = context.snapshot(&tab).await.unwrap().text;
+        let line = page
+            .lines()
+            .find(|l| l.contains(r#"Canvas "Board""#))
+            .unwrap();
+        let start = line.find("[ref=").unwrap() + 5;
+        let board = line[start..].split(']').next().unwrap().to_owned();
+        let shot = context
+            .screenshot(&tab, &Area::Element(board.clone()))
+            .await
+            .unwrap();
+        let element = shot.element.expect("an untransformed element is measured");
+        assert_eq!(element.scale, 1.0);
+        assert_eq!(element.content, [15.0, 15.0, 300.0, 200.0]);
+
+        // The image is 330x230 CSS pixels, not 660x460 device pixels.
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&shot.png))
+            .read_info()
+            .unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height), (330, 230));
+        assert_eq!(info.bit_depth, png::BitDepth::Eight);
+        // The red 3x3 mark, downsampled: its reddest pixel.
+        let channels = info.color_type.samples();
+        let (index, _) = buf[..info.buffer_size()]
+            .chunks(channels)
+            .enumerate()
+            .max_by_key(|(_, p)| i32::from(p[0]) - i32::from(p[1]) - i32::from(p[2]))
+            .unwrap();
+        let (px, py) = (index as u32 % info.width, index as u32 / info.width);
+        let point = |p: u32, offset: f64| f64::from(p) + 0.5 - offset;
+        let frame = PointFrame {
+            observed: Some(element.observation),
+            ..PointFrame::default()
+        };
+        let click = Pointer::Click([point(px, 15.0), point(py, 15.0)]);
+        context.pointer(&tab, &board, &click, frame).await.unwrap();
+        let log = eval("document.getElementById('log').textContent").await;
+        let log = log.as_str().unwrap();
+        let click = log.rsplit(" | ").next().unwrap();
+        assert!(click.starts_with("click "), "{log}");
+        let got: Vec<f64> = click
+            .trim_start_matches("click ")
+            .split(',')
+            .map(|n| n.parse().unwrap())
+            .collect();
+        assert!(
+            (216.0..219.0).contains(&got[0]) && (132.0..135.0).contains(&got[1]),
+            "{log}; the mark is at 216..219, 132..135"
+        );
+    }
+
     /// #682: a page that closes itself sends one `Closed` and leaves the
     /// list without anyone listing first; its client's close still succeeds.
     #[tokio::test]
