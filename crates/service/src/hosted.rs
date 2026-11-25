@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use clast_browser_engine::{
     Area, Chord, ConsoleMessage, Context, HeldKey, MarkerPlacement, MarkerTarget, NetworkRequest,
-    PageSnapshot, Recorded, Recording, ResponseBody, Result, Screenshot, TabEvent, TabId, TabInfo,
-    TabObserver, TraceSummary, Usage,
+    PageSnapshot, Recorded, Recording, ResponseBody, Result, Screenshot, SelectedOption, TabEvent,
+    TabId, TabInfo, TabObserver, TraceSummary, Usage,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -61,6 +61,8 @@ impl<C: Context> Context for Ctx<C> {
         type_text(tab: &TabId, r: &str, text: &str) -> ();
         press(tab: &TabId, r: Option<&str>, key: &Chord) -> ();
         fill(tab: &TabId, r: &str, text: &str) -> String;
+        select_option(tab: &TabId, r: &str, option: &str) -> SelectedOption;
+        paste(tab: &TabId, r: Option<&str>, text: &str) -> ();
         key_down(tab: &TabId, key: &HeldKey) -> ();
         key_up(tab: &TabId, key: &HeldKey) -> ();
         release_keys(tab: &TabId) -> ();

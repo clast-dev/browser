@@ -1674,6 +1674,31 @@ impl<E: Engine> Service<E> {
                     value: self.untrusted(&url, value),
                 })
             }
+            Op::SelectOption { tab, r#ref, option } => {
+                let _gate = entry
+                    .input_gate(conn, &client_tab(tab.clone(), epoch))
+                    .await?;
+                let tab = TabId(tab);
+                // Read before the change, as for a fill.
+                let url = ws.tab_info(&tab).await.map_err(error)?.url;
+                let selected = ws
+                    .select_option(&tab, &r#ref, &option)
+                    .await
+                    .map_err(error)?;
+                Ok(Reply::Selected {
+                    value: self.untrusted(&url, selected.value),
+                    label: self.untrusted(&url, selected.label),
+                })
+            }
+            Op::Paste { tab, r#ref, text } => {
+                let _gate = entry
+                    .input_gate(conn, &client_tab(tab.clone(), epoch))
+                    .await?;
+                ws.paste(&TabId(tab), r#ref.as_deref(), &text)
+                    .await
+                    .map_err(error)?;
+                Ok(Reply::Done)
+            }
             Op::KeyDown { tab, key } => {
                 let client = client_tab(tab.clone(), epoch);
                 let gate = entry.holds.gate(&client);
@@ -3205,6 +3230,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
         | Op::Fill { tab, .. }
+        | Op::SelectOption { tab, .. }
+        | Op::Paste { tab, .. }
         | Op::KeyDown { tab, .. }
         | Op::KeyUp { tab, .. }
         | Op::Screenshot { tab, .. }
@@ -3260,6 +3287,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
         | Op::Fill { tab, .. }
+        | Op::SelectOption { tab, .. }
+        | Op::Paste { tab, .. }
         | Op::KeyDown { tab, .. }
         | Op::KeyUp { tab, .. }
         | Op::Screenshot { tab, .. }
@@ -3352,6 +3381,8 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Click { .. } | Op::Type { .. } => Capability::Input,
         Op::Press { .. } => Capability::Press,
         Op::Fill { .. } => Capability::Fill,
+        Op::SelectOption { .. } => Capability::SelectOption,
+        Op::Paste { .. } => Capability::Paste,
         Op::KeyDown { .. } | Op::KeyUp { .. } => Capability::KeyHold,
         Op::SelectTab { .. } => Capability::SelectTab,
         Op::Screenshot { .. } => Capability::Screenshot,

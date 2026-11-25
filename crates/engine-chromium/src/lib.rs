@@ -23,8 +23,8 @@ use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, Chord, CloseReason, ConsoleMessage, Context, Engine,
     EngineError, HeldKey, NetworkRequest, PageSnapshot, PickedRefs, Recorded, Recording,
-    ResponseBody, Result, Screenshot, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TraceSummary, Usage, anchor_expression,
+    ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo,
+    TabLifecycle, TabLifecycleEvent, TabObserver, TraceSummary, Usage, anchor_expression,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -101,6 +101,50 @@ const FILL_SELECT: &str = "function () {
 
 /// Run on the field [`FILL_SELECT`] selected: deletes the selection.
 const FILL_CLEAR: &str = "function () { document.execCommand('delete'); }";
+
+/// Run on an element in an isolated world with the wanted option: selects
+/// the first option whose value is it, or else the first whose label is,
+/// then sends `input` and `change` as a person's choice would. JSON: the
+/// option the select then shows, or `{"error": why}`.
+const SELECT_OPTION: &str = "function (wanted) {
+    const fail = (error) => JSON.stringify({ error });
+    if (!this.isConnected) return fail('detached');
+    if (!(this instanceof HTMLSelectElement)) return fail('not a select');
+    // Also disabled by an enclosing disabled fieldset.
+    if (this.matches(':disabled')) return fail('the select is disabled');
+    if (this.multiple) return fail('a multiple select takes no single option');
+    const options = Array.from(this.options);
+    const option = options.find((o) => o.value === wanted)
+        ?? options.find((o) => o.label === wanted);
+    if (!option) return fail('no option has that value or label');
+    const group = option.parentElement;
+    if (option.disabled || (group instanceof HTMLOptGroupElement && group.disabled)) {
+        return fail('the option is disabled');
+    }
+    if (this.selectedIndex !== option.index) {
+        this.selectedIndex = option.index;
+        this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        this.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    const shown = this.selectedOptions[0];
+    return JSON.stringify(shown
+        ? { value: shown.value, label: shown.label }
+        : { value: '', label: '' });
+}";
+
+/// Called in an isolated world with the payload: sends the focused element,
+/// inside open shadow roots too, a cancelable `paste` event that carries it
+/// as `text/plain`. `insert` unless the page cancelled it.
+const PASTE_EVENT: &str = "(text) => {
+    let target = document.activeElement ?? document.body ?? document.documentElement;
+    while (target.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', text);
+    const event = new ClipboardEvent('paste', {
+        clipboardData, bubbles: true, cancelable: true, composed: true,
+    });
+    return target.dispatchEvent(event) ? 'insert' : 'cancelled';
+}";
 
 /// Run on a field in an isolated world: the text it holds. An emptied
 /// editable element keeps a placeholder line break, which is no text.
@@ -218,6 +262,8 @@ impl Engine for Chromium {
             Capability::Input,
             Capability::Press,
             Capability::Fill,
+            Capability::SelectOption,
+            Capability::Paste,
             Capability::KeyHold,
             Capability::Locate,
             Capability::Screenshot,
@@ -2263,6 +2309,92 @@ impl Context for ChromiumContext {
             return Err(EngineError::StaleRef(r.to_owned()));
         }
         value
+    }
+
+    async fn select_option(&self, tab: &TabId, r: &str, option: &str) -> Result<SelectedOption> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.busy.lock().await;
+        let revision = tab.revision.get();
+        let node = self.element(&tab, r).await?;
+        self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
+            .await?;
+        let group = "clast-select";
+        let reply = async {
+            let object = self.isolated_element(&tab, r, node, group).await?;
+            self.on_isolated(&tab, &object, SELECT_OPTION, json!([{ "value": option }]))
+                .await
+        }
+        .await;
+        let _ = self
+            .call(
+                &tab,
+                "Runtime.releaseObjectGroup",
+                json!({ "objectGroup": group }),
+            )
+            .await;
+        let reply: Value = serde_json::from_str(&reply?)
+            .map_err(|_| EngineError::Engine("could not read the select".into()))?;
+        if tab.revision.get() != revision {
+            return Err(EngineError::StaleRef(r.to_owned()));
+        }
+        match (reply.get("error").and_then(Value::as_str), &reply) {
+            (Some("detached"), _) => Err(EngineError::StaleRef(r.to_owned())),
+            (Some(why), _) => Err(EngineError::NotInteractable(r.to_owned(), why.into())),
+            (None, shown) => Ok(SelectedOption {
+                value: str_field(shown, "value")?,
+                label: str_field(shown, "label")?,
+            }),
+        }
+    }
+
+    async fn paste(&self, tab: &TabId, r: Option<&str>, text: &str) -> Result<()> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.busy.lock().await;
+        let revision = tab.revision.get();
+        if let Some(r) = r {
+            let node = self.element(&tab, r).await?;
+            self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
+                .await?;
+            self.element(&tab, r).await?;
+        }
+        // The payload goes in as a JSON literal, which is valid JavaScript.
+        let payload = serde_json::to_string(text).expect("a string serializes");
+        let context = self.isolated_world(&tab).await?;
+        let reply = self
+            .call(
+                &tab,
+                "Runtime.evaluate",
+                json!({
+                    "expression": format!("({PASTE_EVENT})({payload})"),
+                    "contextId": context,
+                    "returnByValue": true,
+                }),
+            )
+            .await;
+        if reply.is_err() {
+            self.forget_world(&tab).await;
+        }
+        let reply = reply?;
+        if reply.get("exceptionDetails").is_some() {
+            return Err(EngineError::Engine("could not send the paste event".into()));
+        }
+        // A handler that replaced the document gets no text: it would land
+        // in a page the caller never saw.
+        if tab.revision.get() != revision {
+            return Err(match r {
+                Some(r) => EngineError::StaleRef(r.to_owned()),
+                None => EngineError::Engine("the page changed during the paste".into()),
+            });
+        }
+        // A paste the page handled itself inserts nothing more, as in a
+        // browser; neither does one with nothing in it.
+        if reply.pointer("/result/value").and_then(Value::as_str) == Some("insert")
+            && !text.is_empty()
+        {
+            self.call(&tab, "Input.insertText", json!({ "text": text }))
+                .await?;
+        }
+        Ok(())
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {

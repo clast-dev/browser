@@ -20,8 +20,8 @@ use base64::Engine as _;
 use clast_browser_engine::{
     Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, EVENT_BUFFER, Engine,
     EngineError, Level, LoadState, NetworkRequest, PageSnapshot, PickedRefs, Recorded, Result,
-    Screenshot, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver, Usage,
+    Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, Usage,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -36,6 +36,8 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Input,
     Capability::Press,
     Capability::Fill,
+    Capability::SelectOption,
+    Capability::Paste,
     Capability::Screenshot,
     Capability::Console,
     Capability::Network,
@@ -60,6 +62,8 @@ pub fn declared_capability(name: &str) -> Option<Capability> {
         "input" => Capability::Input,
         "press" => Capability::Press,
         "fill" => Capability::Fill,
+        "select_option" => Capability::SelectOption,
+        "paste" => Capability::Paste,
         "screenshot" => Capability::Screenshot,
         "console" => Capability::Console,
         "network" => Capability::Network,
@@ -625,6 +629,8 @@ impl HostedContext {
             wire::HostOp::FindAnchor { .. } => Some(Capability::Anchor),
             wire::HostOp::Press { .. } => Some(Capability::Press),
             wire::HostOp::Fill { .. } => Some(Capability::Fill),
+            wire::HostOp::SelectOption { .. } => Some(Capability::SelectOption),
+            wire::HostOp::Paste { .. } => Some(Capability::Paste),
             wire::HostOp::SelectTab => Some(Capability::SelectTab),
             _ => None,
         };
@@ -656,7 +662,11 @@ impl HostedContext {
             wire::HostOp::Click { r#ref }
             | wire::HostOp::Type { r#ref, .. }
             | wire::HostOp::Fill { r#ref, .. }
+            | wire::HostOp::SelectOption { r#ref, .. }
             | wire::HostOp::Press {
+                r#ref: Some(r#ref), ..
+            }
+            | wire::HostOp::Paste {
                 r#ref: Some(r#ref), ..
             }
             | wire::HostOp::Snapshot { root: Some(r#ref) }
@@ -1365,6 +1375,27 @@ impl Context for HostedContext {
             wire::HostResult::Filled { value } => Ok(value),
             other => Err(unexpected(&other)),
         }
+    }
+
+    async fn select_option(&self, tab: &TabId, r: &str, option: &str) -> Result<SelectedOption> {
+        self.lacks(Capability::SelectOption)?;
+        let op = wire::HostOp::SelectOption {
+            r#ref: r.to_owned(),
+            option: option.to_owned(),
+        };
+        match self.input_call(tab, op).await?.result {
+            wire::HostResult::Selected { value, label } => Ok(SelectedOption { value, label }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn paste(&self, tab: &TabId, r: Option<&str>, text: &str) -> Result<()> {
+        self.lacks(Capability::Paste)?;
+        let op = wire::HostOp::Paste {
+            r#ref: r.map(str::to_owned),
+            text: text.to_owned(),
+        };
+        self.input_call(tab, op).await.map(|_| ())
     }
 
     /// Wakes a sleeping view first, so the host has one to mount.

@@ -1015,6 +1015,96 @@ async fn key_holds_are_unsupported_on_a_host() {
     );
 }
 
+/// #820: `select_option` and `paste` reach only a host that declares them,
+/// with the host's own ref and the page the ref belongs to.
+#[tokio::test]
+async fn select_option_and_paste_reach_only_a_host_that_declares_them() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let plain = env.host(&token).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let calls = plain.log.lock().unwrap().len();
+    let error = agent.select_option(&tab, "e1", "m").await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
+    let error = agent.paste(&tab, None, "x").await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
+    assert_eq!(plain.log.lock().unwrap().len(), calls, "nothing reached it");
+    plain.quit().await;
+
+    let caps = ["open", "snapshot", "select_option", "paste"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    type Log = Arc<Mutex<Vec<(Option<u64>, HostOp)>>>;
+    let log: Log = Arc::default();
+    let seen = log.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            seen.lock()
+                .unwrap()
+                .push((call.revision, call.call.clone()));
+            let result = match &call.call {
+                HostOp::Snapshot { .. } => HostResult::Snapshot {
+                    url: "http://fixture.test/a".into(),
+                    content: "- combobox \"Size\" [ref=e1]".into(),
+                },
+                HostOp::SelectOption { option, .. } => HostResult::Selected {
+                    value: option.to_lowercase(),
+                    label: option.clone(),
+                },
+                _ => HostResult::Done,
+            };
+            sender.reply(call.id, 1, Ok(result)).await.unwrap();
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
+    let field = snapshot
+        .split_once("[ref=")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap();
+
+    let (value, label) = agent.select_option(&tab, &field, "Medium").await.unwrap();
+    assert_eq!(
+        (value.text.as_str(), label.text.as_str()),
+        ("medium", "Medium")
+    );
+    agent.paste(&tab, Some(&field), "hi").await.unwrap();
+    agent.paste(&tab, None, "there").await.unwrap();
+
+    let mut calls = log.lock().unwrap().clone();
+    calls.retain(|(_, op)| matches!(op, HostOp::SelectOption { .. } | HostOp::Paste { .. }));
+    assert_eq!(
+        calls,
+        [
+            (
+                Some(1),
+                HostOp::SelectOption {
+                    r#ref: "e1".into(),
+                    option: "Medium".into()
+                }
+            ),
+            (
+                Some(1),
+                HostOp::Paste {
+                    r#ref: Some("e1".into()),
+                    text: "hi".into()
+                }
+            ),
+            (
+                None,
+                HostOp::Paste {
+                    r#ref: None,
+                    text: "there".into()
+                }
+            ),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn press_and_fill_reach_a_host_that_declares_them() {
     let env = start().await;
@@ -1860,7 +1950,16 @@ async fn a_host_that_sends_but_never_reads_is_dropped() {
 async fn select_tab_shows_a_tab_and_input_needs_it_on_screen() {
     let env = start().await;
     let token = env.hosted_workspace().await;
-    let caps = ["open", "snapshot", "input", "press", "pick", "select_tab"];
+    let caps = [
+        "open",
+        "snapshot",
+        "input",
+        "press",
+        "select_option",
+        "paste",
+        "pick",
+        "select_tab",
+    ];
     let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
         .await
         .unwrap();
@@ -1940,6 +2039,10 @@ async fn select_tab_shows_a_tab_and_input_needs_it_on_screen() {
     );
     let before = host_ops(&other).len();
     let err = agent.press(&other, None, "Enter").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::ViewNotMounted), "{err}");
+    let err = agent.paste(&other, None, "x").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::ViewNotMounted), "{err}");
+    let err = agent.select_option(&other, "e1", "m").await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::ViewNotMounted), "{err}");
     assert_eq!(host_ops(&other).len(), before, "nothing reached the host");
     agent.select_tab(&other).await.unwrap();

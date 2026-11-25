@@ -11,8 +11,8 @@ use tokio::sync::broadcast;
 
 use crate::{
     Area, Bounds, Capability, Chord, CloseReason, Context, EVENT_BUFFER, Engine, EngineError,
-    HeldKey, LoadState, PageSnapshot, Result, Screenshot, TabEvent, TabEventKind, TabId, TabInfo,
-    TabLifecycle, TabLifecycleEvent, TabObserver,
+    HeldKey, LoadState, PageSnapshot, Result, Screenshot, SelectedOption, TabEvent, TabEventKind,
+    TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -49,6 +49,8 @@ impl Engine for LoggingEngine {
             Capability::Takeover,
             Capability::KeyHold,
             Capability::Press,
+            Capability::SelectOption,
+            Capability::Paste,
         ]
     }
 
@@ -443,6 +445,30 @@ impl Context for FakeContext {
         }
         self.with_page(tab, |_| ())?;
         self.log(format!("press {} {key}", tab.0));
+        Ok(())
+    }
+
+    /// Only a logging context selects: the line is `select_option t1 <ref>
+    /// <option>`, and the option's value and label are both `option`.
+    async fn select_option(&self, tab: &TabId, r: &str, option: &str) -> Result<SelectedOption> {
+        if self.log.is_none() {
+            return Err(EngineError::Unsupported(Capability::SelectOption));
+        }
+        self.with_page(tab, |_| ())?;
+        self.log(format!("select_option {} {r} {option}", tab.0));
+        Ok(SelectedOption {
+            value: option.into(),
+            label: option.into(),
+        })
+    }
+
+    /// Only a logging context pastes: the line is `paste t1 <text>`.
+    async fn paste(&self, tab: &TabId, _: Option<&str>, text: &str) -> Result<()> {
+        if self.log.is_none() {
+            return Err(EngineError::Unsupported(Capability::Paste));
+        }
+        self.with_page(tab, |_| ())?;
+        self.log(format!("paste {} {text}", tab.0));
         Ok(())
     }
 

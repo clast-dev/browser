@@ -119,7 +119,7 @@ Each MCP server process uses one workspace. Without a configured token, it
 asks to join the visible shell on its first browser tool call. If no shell
 is connected or the person denies the request, MCP creates its own headless
 workspace with `<state dir>/owner-token`. Its tools are `open`, `navigate`,
-`snapshot`, `click`, `type`, `press`, `key_down`, `key_up`, `select_tab`, `fill`, `screenshot` (viewport, full page
+`snapshot`, `click`, `type`, `press`, `key_down`, `key_up`, `select_tab`, `fill`, `select_option`, `paste`, `screenshot` (viewport, full page
 or one element), `tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
 ref. `workflow` runs several steps in one call and `evidence` fetches what it
 captured (see [Workflows](#workflows)). `notes`, `note_ack`, `note_answer`
@@ -222,6 +222,32 @@ character the person's layout would type. Hosted WebKit acts in the main
 frame only, like its snapshots. A host declares `press` and `fill`; one
 that doesn't answers `unsupported`.
 
+### Native controls and pasting
+
+`select_option` (SDK: `Client::select_option`, MCP: `select_option`, CLI:
+`select-option TAB REF OPTION`) chooses one option of a `<select>`: the
+first whose value is `option`, or else the first whose label is, so a value
+wins over another option's label. The page gets `input` and `change`, and
+the reply is the value and label the select then shows. No matching option,
+a disabled option or select (also one in a disabled fieldset), a `multiple`
+select and an element that is not a select are `not_interactable`.
+Choosing the option already shown sends no events.
+
+`paste` (SDK: `Client::paste`, MCP: `paste`, CLI: `paste TAB [REF] TEXT`)
+focuses the element by ref when given, then sends the focused element
+(inside open shadow roots too) a cancelable `paste` event whose
+`clipboardData` holds the text as `text/plain`. Unless the page cancels it,
+the text is inserted as typed text. The person's system clipboard is never
+read or written. The events are synthetic (`isTrusted` is false), and the
+insertion's `beforeinput` says `insertText`, not `insertFromPaste`. A page
+whose handler replaces the document gets no text, and the call fails
+(`stale_ref` with a ref). Pasting where nothing is editable inserts nothing
+and still succeeds, as in a browser. Main frame only: with focus inside an
+iframe, the `paste` event goes to the iframe element, not to the field in
+it. Chromium implements both; a host
+declares `select_option` and `paste`, and hosted WebKit doesn't yet, so it
+answers `unsupported`. Neither is a workflow step yet.
+
 ### Holding keys
 
 `key_down` presses one key and leaves it down; `key_up` releases it (SDK:
@@ -233,8 +259,8 @@ and a key that with the held modifiers makes a refused chord (copy, cut,
 paste, `Shift` with a digit) are `bad_request`.
 
 The connection that holds a key owns the tab's input until its last key goes
-up. Other connections' `click`, `type`, `press`, `fill`, `key_down` and
-`key_up` on the tab, also as workflow steps, answer `input_busy` before
+up. Other connections' `click`, `type`, `press`, `fill`, `select_option`,
+`paste`, `key_down` and `key_up` on the tab, and workflows' input steps, answer `input_busy` before
 anything runs; reads still work. A hold ends after 30 seconds without
 `key_down` or `key_up` from its holder, when the holder disconnects, and when
 a person takes the tab (the keys are released first, then the lease starts).
@@ -247,7 +273,7 @@ declare `key_hold` and answers `unsupported`. Workflows have no key hold step.
 
 The visible shell shows one tab at a time; the others' views are detached,
 and sleeping tabs have none. Input to a hosted tab that is not on screen
-(`click`, `type`, `press`, `fill`) answers `view_not_mounted`: no click,
+(`click`, `type`, `press`, `fill`, `select_option`, `paste`) answers `view_not_mounted`: no click,
 key or text reaches the page (a view that leaves mid-call may already have
 focused or selected the target), and a sleeping tab is not woken for it. `select_tab` (SDK:
 `Client::select_tab`, MCP: `select_tab`, CLI: `select TAB`) asks the shell

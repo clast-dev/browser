@@ -613,6 +613,104 @@ async fn fill_replaces_a_fields_whole_value_and_reads_it_back() {
     assert_eq!(err.code(), Some(ErrorCode::NotInteractable), "{err}");
 }
 
+// #820
+
+#[tokio::test]
+async fn select_option_chooses_by_value_or_label_with_change_events() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/controls.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    let size = ref_of(&snap, r#""Size""#);
+
+    let (value, label) = ws.select_option(&tab, &size, "Medium").await.unwrap();
+    assert_eq!((value.text.as_str(), label.text.as_str()), ("m", "Medium"));
+    // A value wins over another option's label.
+    let (value, label) = ws.select_option(&tab, &size, "Small").await.unwrap();
+    assert_eq!(
+        (value.text.as_str(), label.text.as_str()),
+        ("Small", "Tiny")
+    );
+    // The option already shown: no events.
+    ws.select_option(&tab, &size, "Small").await.unwrap();
+    let after = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        after.contains(r#"text "input m change m input Small change Small""#),
+        "{after}"
+    );
+
+    for (r, option) in [
+        (&size, "Large"),
+        (&size, "xl"),
+        (&size, "Nope"),
+        // In a disabled fieldset.
+        (&ref_of(&snap, r#""Locked""#), "b"),
+        (&ref_of(&snap, r#""Many""#), "b"),
+        (&ref_of(&snap, r#"textbox "Note""#), "Small"),
+    ] {
+        let err = ws.select_option(&tab, r, option).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            Some(ErrorCode::NotInteractable),
+            "{option}: {err}"
+        );
+    }
+    let unchanged = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        unchanged.contains("change Small") && !unchanged.contains("change l"),
+        "{unchanged}"
+    );
+}
+
+#[tokio::test]
+async fn paste_sends_a_paste_event_and_inserts_what_the_page_did_not_handle() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/controls.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    let note = ref_of(&snap, r#"textbox "Note""#);
+
+    ws.paste(&tab, Some(&note), "hello").await.unwrap();
+    // Without a ref, into the element that has focus.
+    ws.paste(&tab, None, " world").await.unwrap();
+    let after = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        after.contains(&format!(r#"textbox "Note" [ref={note}]: "hello world""#)),
+        "{after}"
+    );
+    // Synthetic events; the snapshot collapses the second payload's
+    // leading space.
+    assert!(
+        after.contains("synthetic paste hello insertText synthetic paste world insertText"),
+        "{after}"
+    );
+
+    // A page that handles the paste itself gets the payload and nothing
+    // more is inserted.
+    let rich = ref_of(&snap, r#"textbox "Rich""#);
+    ws.paste(&tab, Some(&rich), "data").await.unwrap();
+    let rich_after = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(rich_after.contains("handled data"), "{rich_after}");
+    assert!(!rich_after.contains("handled datadata"), "{rich_after}");
+
+    // The event reaches the focused input inside an open shadow root,
+    // which handles it, so nothing is inserted there.
+    let inner = ref_of(&rich_after, r#"textbox "Inner""#);
+    ws.paste(&tab, Some(&inner), "deep").await.unwrap();
+    let shadow = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(shadow.contains("inner deep"), "{shadow}");
+    assert!(
+        shadow.contains(&format!("textbox \"Inner\" [ref={inner}]\n")),
+        "{shadow}"
+    );
+}
+
 #[tokio::test]
 async fn press_edits_a_field_and_submits_with_trusted_keys() {
     let (service, base) = (Service::start().await, fixtures().await);

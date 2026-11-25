@@ -659,7 +659,9 @@ impl HostedViews {
             HostOp::Click { .. }
             | HostOp::Type { .. }
             | HostOp::Press { .. }
-            | HostOp::Fill { .. } => EngineError::ViewNotMounted(call.tab.clone()),
+            | HostOp::Fill { .. }
+            | HostOp::SelectOption { .. }
+            | HostOp::Paste { .. } => EngineError::ViewNotMounted(call.tab.clone()),
             _ => EngineError::HostUnavailable("view went to sleep before the call ran".into()),
         })?;
         if let Some(expected) = call.revision
@@ -705,6 +707,17 @@ impl HostedViews {
             HostOp::Fill { r#ref, text } => HostResult::Filled {
                 value: ctx.fill(page, r#ref, text).await?,
             },
+            HostOp::SelectOption { r#ref, option } => {
+                let selected = ctx.select_option(page, r#ref, option).await?;
+                HostResult::Selected {
+                    value: selected.value,
+                    label: selected.label,
+                }
+            }
+            HostOp::Paste { r#ref, text } => {
+                ctx.paste(page, r#ref.as_deref(), text).await?;
+                HostResult::Done
+            }
             HostOp::Screenshot { area } => {
                 let area = match area {
                     Area::Viewport => clast_browser_engine::Area::Viewport,

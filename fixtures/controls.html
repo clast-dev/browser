@@ -1,0 +1,53 @@
+<!doctype html>
+<title>Controls</title>
+<select id="size" aria-label="Size">
+	<option value="s">Small</option>
+	<option value="m">Medium</option>
+	<option value="l" disabled>Large</option>
+	<optgroup label="Rare" disabled>
+		<option value="xl">Huge</option>
+	</optgroup>
+	<option value="Small">Tiny</option>
+</select>
+<fieldset disabled>
+	<select aria-label="Locked">
+		<option value="a">A</option>
+		<option value="b">B</option>
+	</select>
+</fieldset>
+<select aria-label="Many" multiple>
+	<option value="a">A</option>
+	<option value="b">B</option>
+</select>
+<input id="note" aria-label="Note" />
+<div id="rich" aria-label="Rich" role="textbox" contenteditable="true"></div>
+<shadow-field></shadow-field>
+<p id="log"></p>
+<script>
+	const record = (line) => (log.textContent += ' ' + line);
+	size.oninput = () => record('input ' + size.value);
+	size.onchange = () => record('change ' + size.value);
+	note.onpaste = (e) =>
+		record(
+			(e.isTrusted ? 'trusted' : 'synthetic') + ' paste ' + e.clipboardData.getData('text/plain')
+		);
+	note.onbeforeinput = (e) => record(e.inputType);
+	rich.onpaste = (e) => {
+		e.preventDefault();
+		rich.textContent = 'handled ' + e.clipboardData.getData('text/plain');
+	};
+	customElements.define(
+		'shadow-field',
+		class extends HTMLElement {
+			connectedCallback() {
+				const input = document.createElement('input');
+				input.setAttribute('aria-label', 'Inner');
+				input.onpaste = (e) => {
+					e.preventDefault();
+					record('inner ' + e.clipboardData.getData('text/plain'));
+				};
+				this.attachShadow({ mode: 'open' }).append(input);
+			}
+		}
+	);
+</script>

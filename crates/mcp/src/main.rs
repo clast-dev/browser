@@ -364,6 +364,8 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         "click" => &[TAB, ("ref", Kind::Str, true)],
         "type" | "fill" => &[TAB, ("ref", Kind::Str, true), ("text", Kind::Str, true)],
         "press" => &[TAB, ("ref", Kind::Str, false), ("key", Kind::Str, true)],
+        "select_option" => &[TAB, ("ref", Kind::Str, true), ("option", Kind::Str, true)],
+        "paste" => &[TAB, ("ref", Kind::Str, false), ("text", Kind::Str, true)],
         "key_down" | "key_up" => &[TAB, ("key", Kind::Str, true)],
         "screenshot" => &[
             TAB,
@@ -1027,6 +1029,27 @@ impl Session {
                     state(c, &tab, &mut broken).await
                 ))]
             }
+            "select_option" => {
+                let selected = c.select_option(&tab, arg("ref"), arg("option")).await;
+                main.capture(c);
+                let (value, label) = selected?;
+                vec![text_item(format!(
+                    "selected; the select now shows the option with value\n{}\nand label\n{}\n{}",
+                    value.marked(),
+                    label.marked(),
+                    state(c, &tab, &mut broken).await
+                ))]
+            }
+            "paste" => {
+                let r = args.get("ref").and_then(Value::as_str);
+                let done = c.paste(&tab, r, arg("text")).await;
+                main.capture(c);
+                done?;
+                vec![text_item(format!(
+                    "pasted; take a snapshot to see how the page reacted\n{}",
+                    state(c, &tab, &mut broken).await
+                ))]
+            }
             "screenshot" => {
                 let area = match args.get("ref").and_then(Value::as_str) {
                     Some(r) => Area::Element(r.to_owned()),
@@ -1633,6 +1656,16 @@ fn tools() -> Value {
             "name": "fill",
             "description": format!("Replace a text field's whole value by ref, then read it back. Use it to correct a field; type only inserts at the caret. {UNTRUSTED_NOTE}"),
             "inputSchema": schema(json!({ "tab": tab, "ref": r#ref, "text": { "type": "string" } }), &["tab", "ref", "text"]),
+        },
+        {
+            "name": "select_option",
+            "description": format!("Choose an option of a <select> by ref: the first option whose value is `option`, or else the first whose label is. The page gets input and change events. Returns the option the select then shows. {UNTRUSTED_NOTE}"),
+            "inputSchema": schema(json!({ "tab": tab, "ref": r#ref, "option": { "type": "string", "description": "The option's value or its visible label." } }), &["tab", "ref", "option"]),
+        },
+        {
+            "name": "paste",
+            "description": "Paste text into the focused element, after focusing the element by ref when given. The page gets a paste event carrying the text, then the text is inserted unless the page handled the paste itself. The person's clipboard is never read or changed.",
+            "inputSchema": schema(json!({ "tab": tab, "ref": r#ref, "text": { "type": "string", "description": "The text to paste." } }), &["tab", "text"]),
         },
         {
             "name": "screenshot",

@@ -9,6 +9,8 @@
 //! clast-browser type TAB REF TEXT
 //! clast-browser press TAB [REF] KEY      # Enter, Mod+A, Shift+Tab
 //! clast-browser fill TAB REF TEXT        # prints the field's new value
+//! clast-browser select-option TAB REF OPTION  # by value or label; prints the value
+//! clast-browser paste TAB [REF] TEXT     # never uses the system clipboard
 //! clast-browser screenshot TAB FILE      # writes a PNG
 //! clast-browser tabs
 //! clast-browser close TAB
@@ -24,7 +26,7 @@ use std::process::ExitCode;
 
 use clast_browser_sdk::{Client, Endpoint, Error, SnapshotScope, Tab, Target, describe_notice};
 
-const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | screenshot TAB FILE | tabs | select TAB | close TAB";
+const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | screenshot TAB FILE | tabs | select TAB | close TAB";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -85,6 +87,9 @@ fn valid(args: &[&str]) -> bool {
             | ["press", _, _]
             | ["press", _, _, _]
             | ["fill", _, _, _]
+            | ["select-option", _, _, _]
+            | ["paste", _, _]
+            | ["paste", _, _, _]
             | ["screenshot", _, _]
             | ["tabs"]
             | ["close", _]
@@ -152,6 +157,12 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
             ["press", t, key] => c.press(&tab(t), None, key).await?,
             ["press", t, r, key] => c.press(&tab(t), Some(r), key).await?,
             ["fill", t, r, text] => println!("{}", c.fill(&tab(t), r, text).await?.marked()),
+            ["select-option", t, r, option] => {
+                let (value, _) = c.select_option(&tab(t), r, option).await?;
+                println!("{}", value.marked());
+            }
+            ["paste", t, text] => c.paste(&tab(t), None, text).await?,
+            ["paste", t, r, text] => c.paste(&tab(t), Some(r), text).await?,
             ["screenshot", t, _] => {
                 let shot = c.screenshot(&tab(t)).await?;
                 let file = file.expect("set for screenshot");

@@ -258,6 +258,20 @@ pub enum HostOp {
         r#ref: String,
         text: String,
     },
+    /// Selects the `<select>` option whose value, or else whose label, is
+    /// `option`; answers [`HostResult::Selected`]. Hosts that declare
+    /// `select_option`.
+    SelectOption {
+        r#ref: String,
+        option: String,
+    },
+    /// Pastes `text` into the focused element, after focusing `ref` when
+    /// given, without the system clipboard. Hosts that declare `paste`.
+    Paste {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        r#ref: Option<String>,
+        text: String,
+    },
     Screenshot {
         #[serde(default, skip_serializing_if = "Area::is_viewport")]
         area: Area,
@@ -297,6 +311,8 @@ impl HostOp {
                 | HostOp::Type { .. }
                 | HostOp::Press { .. }
                 | HostOp::Fill { .. }
+                | HostOp::SelectOption { .. }
+                | HostOp::Paste { .. }
         )
     }
 }
@@ -349,6 +365,11 @@ pub enum HostResult {
     /// Answers [`HostOp::Fill`]: the value the field then holds.
     Filled {
         value: String,
+    },
+    /// Answers [`HostOp::SelectOption`]: the option the select then shows.
+    Selected {
+        value: String,
+        label: String,
     },
 }
 
@@ -683,6 +704,26 @@ pub enum Op {
     Fill {
         tab: String,
         r#ref: String,
+        text: String,
+    },
+    /// Selects one option of a `<select>`: the first whose value is
+    /// `option`, or else the first whose label is. The page gets `input`
+    /// and `change` events. Answers [`Reply::Selected`]. No such option, a
+    /// disabled one, or an element that is not a select is
+    /// [`ErrorCode::NotInteractable`].
+    SelectOption {
+        tab: String,
+        r#ref: String,
+        option: String,
+    },
+    /// Pastes `text` into the focused element, after focusing `ref` when
+    /// given: the page gets a `paste` event carrying `text`, and unless it
+    /// cancels it, `text` is inserted as typed text. The person's system
+    /// clipboard is never read or written.
+    Paste {
+        tab: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        r#ref: Option<String>,
         text: String,
     },
     /// Presses one key and leaves it down (#813). `key` is a single key as
@@ -1343,6 +1384,12 @@ pub enum Reply {
     /// The field's value after [`Op::Fill`]; the page may have changed it.
     Filled {
         value: Untrusted,
+    },
+    /// The option a select shows after [`Op::SelectOption`]; the page may
+    /// have changed it.
+    Selected {
+        value: Untrusted,
+        label: Untrusted,
     },
     Screenshot {
         png_base64: String,

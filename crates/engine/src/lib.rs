@@ -109,6 +109,11 @@ pub enum Capability {
     Press,
     /// Replace a text field's value and read it back ([`Context::fill`]).
     Fill,
+    /// Choose an option of a `<select>` ([`Context::select_option`]).
+    SelectOption,
+    /// Paste a payload the client sends, without the system clipboard
+    /// ([`Context::paste`]).
+    Paste,
     /// Leave a key pressed across calls and release it later
     /// ([`Context::key_down`]).
     KeyHold,
@@ -299,6 +304,13 @@ pub struct PageSnapshot {
 }
 
 /// The PNG and the page revision captured in it.
+/// The option a `<select>` shows after [`Context::select_option`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedOption {
+    pub value: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Screenshot {
     pub png: Vec<u8>,
@@ -669,6 +681,35 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<String>> + Send {
         let _ = (tab, r, text);
         async { Err(EngineError::Unsupported(Capability::Fill)) }
+    }
+
+    /// Selects the option of the `<select>` behind `r` whose value is
+    /// `option`, or else the first whose label is, with the page's `input`
+    /// and `change` events; returns the option the select then shows. No
+    /// such option, a disabled one or another element fails with
+    /// [`EngineError::NotInteractable`].
+    fn select_option(
+        &self,
+        tab: &TabId,
+        r: &str,
+        option: &str,
+    ) -> impl Future<Output = Result<SelectedOption>> + Send {
+        let _ = (tab, r, option);
+        async { Err(EngineError::Unsupported(Capability::SelectOption)) }
+    }
+
+    /// Focuses `r` when given, then pastes `text` into the focused element:
+    /// a cancelable `paste` event carrying `text`, then the text as typed
+    /// input unless the page cancelled it. Never touches the system
+    /// clipboard.
+    fn paste(
+        &self,
+        tab: &TabId,
+        r: Option<&str>,
+        text: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, r, text);
+        async { Err(EngineError::Unsupported(Capability::Paste)) }
     }
 
     /// PNG of `area` of the tab, in CSS pixels at the device scale. Fails

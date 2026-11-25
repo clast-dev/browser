@@ -551,6 +551,8 @@ async fn lists_the_tools() {
             "key_up",
             "select_tab",
             "fill",
+            "select_option",
+            "paste",
             "screenshot",
             "tabs",
             "close",

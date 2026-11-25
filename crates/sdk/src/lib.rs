@@ -551,6 +551,40 @@ impl Client {
         }
     }
 
+    /// Selects the `<select>` option whose value is `option`, or else the
+    /// first whose label is, and returns the option's value and label as
+    /// the select then shows them.
+    pub async fn select_option(
+        &mut self,
+        tab: &Tab,
+        r: &str,
+        option: &str,
+    ) -> Result<(Untrusted, Untrusted)> {
+        match self
+            .request(Op::SelectOption {
+                tab: tab.0.clone(),
+                r#ref: r.to_owned(),
+                option: option.to_owned(),
+            })
+            .await?
+        {
+            Reply::Selected { value, label } => Ok((value, label)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Pastes `text` into the focused element, after focusing `r` when
+    /// given. The page sees a `paste` event carrying `text`; the person's
+    /// clipboard is never used.
+    pub async fn paste(&mut self, tab: &Tab, r: Option<&str>, text: &str) -> Result<()> {
+        self.done(Op::Paste {
+            tab: tab.0.clone(),
+            r#ref: r.map(str::to_owned),
+            text: text.to_owned(),
+        })
+        .await
+    }
+
     /// PNG of the tab's viewport and the revision it shows.
     pub async fn screenshot(&mut self, tab: &Tab) -> Result<Screenshot> {
         self.screenshot_of(tab, Area::Viewport).await

@@ -179,6 +179,37 @@ async fn a_hold_blocks_other_connections_input_but_not_reads_or_the_holders() {
     );
 }
 
+/// #820: choosing an option and pasting are input like any other.
+#[tokio::test]
+async fn a_hold_refuses_other_connections_select_option_and_paste() {
+    let env = start().await;
+    let (mut holder, mut other) = (env.client().await, env.client().await);
+    holder.key_down(&env.tab, "Shift").await.unwrap();
+    assert_eq!(
+        code(other.select_option(&env.tab, "e1", "m").await),
+        Some(ErrorCode::InputBusy)
+    );
+    assert_eq!(
+        code(other.paste(&env.tab, None, "x").await),
+        Some(ErrorCode::InputBusy)
+    );
+    holder.select_option(&env.tab, "e1", "m").await.unwrap();
+    holder.paste(&env.tab, None, "x").await.unwrap();
+    holder.key_up(&env.tab, "Shift").await.unwrap();
+    other.paste(&env.tab, Some("e1"), "y").await.unwrap();
+    let engine: Vec<_> = env.log().into_iter().filter(|l| l.contains("t1")).collect();
+    assert_eq!(
+        engine,
+        [
+            "key_down t1 ShiftLeft",
+            "select_option t1 e1 m",
+            "paste t1 x",
+            "key_up t1 ShiftLeft",
+            "paste t1 y",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_held_modifier_makes_a_clipboard_chord_a_bad_request() {
     let env = start().await;

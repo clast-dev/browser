@@ -336,14 +336,15 @@ operation to exercise.
   `committed.revision_hint`, `picked.revision`). The service reports it plus a
   per-tab base, which a reattaching host raises to the tab's last revision, so
   a tab's revision only grows. `HostCall.revision` uses the host's numbering.
-  The service sends it with `click`, `type`, `fill`, `press` with a ref,
+  The service sends it with `click`, `type`, `fill`, `select_option`, and
+  `press` and `paste` with a ref,
   rooted snapshots, element screenshots and `set_markers` with anchors.
 - `engine-hosted` depends on `protocol` as well as `engine` (the host call and
   event types are its interface); it does no I/O. The service owns the host
   connection, and its per-workspace choice is an enum context wrapper.
 - The first version forwards `open_tab`, `close_tab`, `navigate`, `back`,
   `forward`, `reload`, `stop`, `snapshot`, `click`, `type`, `press`, `fill`,
-  `screenshot`, `console`, `network`, `pick_start`, `pick_cancel`, `find_anchor`,
+  `select_option`, `paste`, `screenshot`, `console`, `network`, `pick_start`, `pick_cancel`, `find_anchor`,
   `set_markers` and `wake`. Takeover, `locate`, response bodies and the
   Chromium traces and recordings answer `unsupported` on a hosted workspace.
 - Hosted refs include a scope and document revision (`e1~0.2`). A ref from
@@ -406,7 +407,7 @@ service tab IDs to the in-process WebKit views.
   tab is still open. If the receiver reports `Lagged`, reconcile with the
   SDK's tab list and mount the live views the app wants to show.
 - `AppKitHost` declares `select_tab` (#813). Input (click, type, press,
-  fill) to a view in no window answers `view_not_mounted`, checked on
+  fill, select_option, paste) to a view in no window answers `view_not_mounted`, checked on
   AppKit right before the input, and the service refuses input to a
   sleeping tab the same way instead of waking it. An agent's `select_tab`
   arrives as `Select(tab)`: show the tab and mount its view without
