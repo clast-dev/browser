@@ -691,6 +691,12 @@ pub trait Engine: Send + Sync + 'static {
 
     fn capabilities(&self) -> &'static [Capability];
 
+    /// Engine-owned TCP listeners to hide from local dev-server discovery.
+    /// The bundled Chromium uses a pipe, and WebKit is embedded.
+    fn listening_ports(&self) -> &[u16] {
+        &[]
+    }
+
     /// A new isolated context in the running browser. Never starts another
     /// browser.
     fn create_context(&self) -> impl Future<Output = Result<Self::Context>> + Send;

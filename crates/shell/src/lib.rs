@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use clast_browser_sdk::{
-    Client, Endpoint, Error, ErrorCode, Event, LoadState, Notice, Result, Subscription, Tab,
-    TabSummary, Usage,
+    Client, DevServerProject, Endpoint, Error, ErrorCode, Event, LoadState, Notice, Result, Role,
+    Subscription, Tab, TabSummary, Usage,
 };
 
 mod notes;
@@ -86,6 +86,14 @@ impl From<TabSummary> for FrameTab {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DevServers {
+    #[default]
+    Loading,
+    Available(Vec<DevServerProject>),
+    Unavailable,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
     tabs: Vec<FrameTab>,
@@ -94,6 +102,7 @@ pub struct Frame {
     notes: NotesFrame,
     reloaded: Option<String>,
     usage: Option<Usage>,
+    dev_servers: DevServers,
     /// Holders of tabs whose claim arrived before their `tab_opened`: the
     /// service sends a claim directly, but tab events through the engine's
     /// forwarder (Codex on #839).
@@ -118,6 +127,27 @@ impl Frame {
         self.tabs
             .iter()
             .find(|tab| Some(&tab.tab) == self.active.as_ref())
+    }
+
+    pub fn shows_new_tab(&self) -> bool {
+        self.active()
+            .is_some_and(|tab| tab.url == "about:blank" && !tab.loading)
+    }
+
+    pub fn dev_servers(&self) -> &DevServers {
+        &self.dev_servers
+    }
+
+    pub fn dev_server_action(&self, url: &str) -> Option<Action> {
+        let tab = self.active().filter(|_| self.shows_new_tab())?;
+        let DevServers::Available(projects) = &self.dev_servers else {
+            return None;
+        };
+        let entry = projects
+            .iter()
+            .flat_map(|project| &project.servers)
+            .find(|entry| entry.url == url)?;
+        Some(Action::Submit(tab.tab.clone(), entry.url.clone()))
     }
 
     #[cfg(target_os = "macos")]
@@ -313,6 +343,7 @@ pub enum SessionEvent {
     NavigationFinished,
     NoteMarkersChanged,
     NoteImagesChanged,
+    DevServersChanged,
 }
 
 /// The window's request connection, subscription and in-flight navigation.
@@ -327,6 +358,7 @@ pub struct Session {
     load_handles: HashMap<String, AbortHandle>,
     markers: notes::MarkerSync,
     captures: notes::CaptureFetch,
+    dev_server_scan: JoinSet<Result<Vec<DevServerProject>>>,
     #[cfg(target_os = "macos")]
     host: Option<std::sync::Arc<clast_browser_view::AppKitHost>>,
 }
@@ -358,9 +390,13 @@ impl Session {
             load_handles: HashMap::new(),
             markers: notes::MarkerSync::new(),
             captures: notes::CaptureFetch::new(),
+            dev_server_scan: JoinSet::new(),
             #[cfg(target_os = "macos")]
             host: None,
         };
+        if session.frame.shows_new_tab() {
+            session.refresh_dev_servers();
+        }
         session.refresh_notes().await;
         Ok(session)
     }
@@ -384,6 +420,7 @@ impl Session {
                 };
                 self.frame.opened(tab.clone());
                 self.frame.active = Some(tab);
+                self.refresh_dev_servers();
             }
             Action::Select(tab) => {
                 // Selection is local to the window. Confirm the tab still
@@ -391,6 +428,9 @@ impl Session {
                 self.refresh_history(&tab).await?;
                 self.frame.reloaded = None;
                 self.frame.active = Some(tab);
+                if self.frame.shows_new_tab() && self.frame.dev_servers == DevServers::Loading {
+                    self.refresh_dev_servers();
+                }
             }
             Action::Wake(tab) => {
                 // `loading` clears on load events while the load task still
@@ -448,6 +488,21 @@ impl Session {
             self.start_markers();
         }
         Ok(())
+    }
+
+    fn refresh_dev_servers(&mut self) {
+        if !matches!(self.requests.role(), Role::Host { .. }) || !self.dev_server_scan.is_empty() {
+            return;
+        }
+        self.frame.dev_servers = DevServers::Loading;
+        let socket = self.endpoint.socket.clone();
+        let token = self.token.clone();
+        self.dev_server_scan.spawn(async move {
+            Client::connect(socket, &token)
+                .await?
+                .list_dev_servers()
+                .await
+        });
     }
 
     /// The window released or restored a tab's native view. A sleeping tab
@@ -603,6 +658,13 @@ impl Session {
                         return Ok(SessionEvent::NoteImagesChanged);
                     }
                 }
+                completed = self.dev_server_scan.join_next(), if !self.dev_server_scan.is_empty() => {
+                    self.frame.dev_servers = match completed {
+                        Some(Ok(Ok(projects))) => DevServers::Available(projects),
+                        _ => DevServers::Unavailable,
+                    };
+                    return Ok(SessionEvent::DevServersChanged);
+                }
             }
         }
     }
@@ -644,6 +706,11 @@ impl Session {
                 }
             }
             _ => {}
+        }
+        // An agent's open_tab, or a close that leaves a blank tab active,
+        // shows the new-tab page without any shell action.
+        if self.frame.shows_new_tab() && self.frame.dev_servers == DevServers::Loading {
+            self.refresh_dev_servers();
         }
         for tab in cancel {
             let _ = self.requests.pick_cancel(&tab).await;

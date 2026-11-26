@@ -45,6 +45,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
 mod claims;
+mod dev_servers;
 mod holds;
 mod hosted;
 mod install;
@@ -146,8 +147,7 @@ pub struct Config<E> {
     /// last ended. Without it, a service whose browser crashed answers
     /// every call with an error.
     pub relaunch: Option<Relaunch<E>>,
-    /// The effective settings, as [`Op::Settings`] reports them; the
-    /// service only reports them, its caller applies them.
+    /// The effective settings, as [`Op::Settings`] reports them.
     pub settings: Vec<Setting>,
 }
 
@@ -185,6 +185,7 @@ pub struct Service<E: Engine> {
     end_grace: std::sync::Mutex<Duration>,
     /// For the tasks that close a session after its grace.
     me: std::sync::Weak<Self>,
+    dev_servers: dev_servers::Discovery,
 }
 
 /// What a token grants in a service on engine `E`.
@@ -598,6 +599,7 @@ impl<E: Engine> Service<E> {
             next_grant: std::sync::atomic::AtomicU64::new(1),
             hold_timeout: std::sync::Mutex::new(holds::HOLD_TIMEOUT),
             receipt_limits: std::sync::Mutex::default(),
+            dev_servers: dev_servers::Discovery::new(&config.settings),
             settings: config.settings,
             end_grace: std::sync::Mutex::new(sessions::END_GRACE),
             me: me.clone(),
@@ -1575,6 +1577,23 @@ impl<E: Engine> Service<E> {
             (Grant::Workspace(w, _), _) if w.session.is_closed() => {
                 return (Err(err(ErrorCode::Unauthorized, "invalid token")), None);
             }
+            (Grant::Workspace(_, Access::Host), Op::ListDevServers) => {
+                // The service listens only on a Unix socket. Leave out any
+                // TCP listeners the current browser engine knows it owns.
+                let excluded = self
+                    .browser
+                    .lock()
+                    .await
+                    .running
+                    .as_ref()
+                    .map_or_else(Vec::new, |r| r.engine.listening_ports().to_vec());
+                let projects = self.dev_servers.list(&excluded).await;
+                return (Ok(Reply::DevServers { projects }), None);
+            }
+            (Grant::Workspace(..), Op::ListDevServers) => {
+                let denied = forbidden("only the host token lists local dev servers");
+                return (Err(denied), None);
+            }
             (Grant::Workspace(w, access), op) => (w, access, op),
         };
         let host_only = matches!(
@@ -1821,6 +1840,7 @@ impl<E: Engine> Service<E> {
             | Op::ListSessions
             | Op::EndSession { .. }
             | Op::CancelEnd { .. }
+            | Op::ListDevServers
             | Op::ListJoinable
             | Op::RequestJoin { .. }
             | Op::SetJoinable { .. }
@@ -4078,6 +4098,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::ListSessions
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
+        | Op::ListDevServers
         | Op::OpenTab { .. }
         | Op::ListTabs
         | Op::Usage
@@ -4148,6 +4169,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ListSessions
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
+        | Op::ListDevServers
         | Op::OpenTab { .. }
         | Op::TabInfo { .. }
         | Op::ListTabs
@@ -4199,6 +4221,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::ListSessions
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
+        | Op::ListDevServers
         | Op::Workflow { .. }
         | Op::Evidence { .. }
         | Op::NoteSend

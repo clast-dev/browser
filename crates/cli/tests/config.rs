@@ -35,7 +35,9 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
         "tabs.unload_idle_after\t10m\tdefault\n\
          tabs.exit_idle_after\t30m\tdefault\n\
          tabs.max_loaded\toff\tdefault\n\
-         sessions.reap_after\t24h\tdefault\n"
+         sessions.reap_after\t24h\tdefault\n\
+         newtab.scan_ports\ton\tdefault\n\
+         newtab.port_range\t3000-9999\tdefault\n"
     );
     assert!(err.contains("no service"), "{err}");
 

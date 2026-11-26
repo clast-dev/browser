@@ -95,15 +95,23 @@ max_loaded = 4            # --max-loaded-tabs, CLAST_BROWSER_MAX_LOADED_TABS; "o
 
 [sessions]
 reap_after = "24h"        # --session-reap-after, CLAST_BROWSER_SESSION_REAP_AFTER; "off" never
+
+[newtab]
+scan_ports = "on"         # --scan-ports, CLAST_BROWSER_SCAN_PORTS; "off" skips the scan
+port_range = "3000-9999"  # --port-range, CLAST_BROWSER_PORT_RANGE; inclusive TCP ports
 ```
 
 Times are a whole number with `ms`, `s`, `m` or `h`, or `off`.
 
 A flag wins over its variable, the variable over the file, and the file over
 the default. The file's sections are `sessions`, `tabs`, `journal`, `view`
-and `newtab`; only `sessions` and `tabs` have keys so far. An unknown section or key, or a bad
+and `newtab`. An unknown section or key, or a bad
 value in the file, a flag or a variable, refuses the start with
 `config_invalid: KEY: ...`.
+
+The shell's New Tab lists portless routes from `~/.portless/routes.json`
+(`PORTLESS_ROUTES` overrides the path) and adds listening loopback ports
+when scanning is on. Open a new tab to refresh the list.
 
 ```sh
 clast-browser config list                 # key, value, source (flag, env, file, default)

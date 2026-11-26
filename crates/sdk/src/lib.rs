@@ -37,6 +37,7 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{BrowserMode, CloseReason, ReplyIdentity};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
+pub use clast_browser_protocol::{DevServer, DevServerProject};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 pub use clast_browser_protocol::{
     MAX_ACTION_ID, MAX_RECEIPTS, RECEIPT_TTL_MS, Receipt, ReceiptState,
@@ -441,6 +442,14 @@ impl Client {
     pub async fn list_sessions(&mut self) -> Result<Vec<SessionInfo>> {
         match self.request(Op::ListSessions).await? {
             Reply::Sessions { sessions } => Ok(sessions),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Host only: the local dev servers to show on a new tab.
+    pub async fn list_dev_servers(&mut self) -> Result<Vec<DevServerProject>> {
+        match self.request(Op::ListDevServers).await? {
+            Reply::DevServers { projects } => Ok(projects),
             other => Err(unexpected(other)),
         }
     }

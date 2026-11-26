@@ -10,18 +10,16 @@
 //! call downloads again.
 //!
 //! ```text
-//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-reap-after TIME]
+//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-reap-after TIME] [--scan-ports on|off] [--port-range START-END]
 //! clast-browserd --install [--cache-dir DIR]
 //! clast-browserd --update MANIFEST-URL [--cache-dir DIR]
 //! ```
 //!
 //! `--install` only downloads the current Chromium build and prints its path.
-//! The four settings below also come from a variable
-//! (`CLAST_BROWSER_UNLOAD_IDLE_AFTER`, `CLAST_BROWSER_EXIT_IDLE_AFTER`,
-//! `CLAST_BROWSER_MAX_LOADED_TABS`, `CLAST_BROWSER_SESSION_REAP_AFTER`) or from
-//! `DIR/settings.toml` (`tabs.unload_idle_after`, `tabs.exit_idle_after`,
-//! `tabs.max_loaded`, `sessions.reap_after`): a flag wins over
-//! the variable, the variable over the file, the file over the default. A
+//! The tab, session and new-tab settings also come from environment
+//! variables or from `DIR/settings.toml` (see `browser/README.md`). A flag
+//! wins over the variable, the variable over the file, the file over the
+//! default. A
 //! bad value, or an unknown key in the file, refuses the start with
 //! `config_invalid` naming it. `clast-browser config` reads and writes the
 //! file.
@@ -86,7 +84,7 @@ struct Args {
     settings: Settings,
 }
 
-const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-reap-after TIME]
+const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-reap-after TIME] [--scan-ports on|off] [--port-range START-END]
        clast-browserd --install [--cache-dir DIR]
        clast-browserd --update MANIFEST-URL [--cache-dir DIR]";
 
@@ -103,7 +101,7 @@ struct Settings {
 
 fn resolve_settings(
     state_dir: &std::path::Path,
-    flags: [Option<String>; 4],
+    flags: [Option<String>; Key::ALL.len()],
 ) -> Result<Settings, String> {
     let file = settings::File::read(state_dir).map_err(|e| e.to_string())?;
     let mut out = Settings {
@@ -122,6 +120,8 @@ fn resolve_settings(
             (Key::ExitIdleAfter, Parsed::Time(t)) => out.exit_idle_after = t,
             (Key::MaxLoaded, Parsed::Count(n)) => out.max_loaded_tabs = n,
             (Key::ReapAfter, Parsed::Time(t)) => out.reap_sessions_after = t,
+            // The service uses these directly from the effective settings.
+            (Key::ScanPorts, Parsed::Switch(_)) | (Key::PortRange, Parsed::PortRange(..)) => {}
             _ => unreachable!("each key parses to its own kind"),
         }
         out.report.push(setting);
@@ -149,6 +149,8 @@ fn parse_args() -> Result<Mode, String> {
     let mut max_loaded_tabs = None;
     let mut exit_idle_after = None;
     let mut session_reap_after = None;
+    let mut scan_ports = None;
+    let mut port_range = None;
     let mut update = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
@@ -162,6 +164,8 @@ fn parse_args() -> Result<Mode, String> {
             Some("--max-loaded-tabs") => &mut max_loaded_tabs,
             Some("--exit-idle-after") => &mut exit_idle_after,
             Some("--session-reap-after") => &mut session_reap_after,
+            Some("--scan-ports") => &mut scan_ports,
+            Some("--port-range") => &mut port_range,
             Some("--update") => &mut update,
             Some("--install") => {
                 install = true;
@@ -202,6 +206,8 @@ fn parse_args() -> Result<Mode, String> {
             text(exit_idle_after),
             text(max_loaded_tabs),
             text(session_reap_after),
+            text(scan_ports),
+            text(port_range),
         ],
     )?;
     Ok(Mode::Serve(Args {
@@ -434,7 +440,7 @@ mod tests {
     #[test]
     fn no_file_and_no_flags_keep_the_old_defaults() {
         let dir = tempfile::tempdir().unwrap();
-        let tabs = resolve_settings(dir.path(), [None, None, None, None]).unwrap();
+        let tabs = resolve_settings(dir.path(), Default::default()).unwrap();
         assert_eq!(tabs.unload_idle_after, Some(Duration::from_secs(600)));
         assert_eq!(tabs.exit_idle_after, Some(Duration::from_secs(1800)));
         assert_eq!(tabs.max_loaded_tabs, None);
@@ -457,10 +463,15 @@ mod tests {
             "[tabs]\nmax_loaded = 2\nexit_idle_after = \"off\"\n",
         )
         .unwrap();
-        let tabs = resolve_settings(dir.path(), [None, None, Some("5".into()), None]).unwrap();
+        let mut flags: [Option<String>; Key::ALL.len()] = Default::default();
+        flags[2] = Some("5".into());
+        let tabs = resolve_settings(dir.path(), flags).unwrap();
         assert_eq!(tabs.max_loaded_tabs, Some(5));
         assert_eq!(tabs.exit_idle_after, None);
         let sources: Vec<_> = tabs.report.iter().map(|s| s.source.as_str()).collect();
-        assert_eq!(sources, ["default", "file", "flag", "default"]);
+        assert_eq!(
+            sources,
+            ["default", "file", "flag", "default", "default", "default"]
+        );
     }
 }

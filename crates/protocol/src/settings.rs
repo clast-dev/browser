@@ -9,10 +9,14 @@
 //!
 //! [sessions]
 //! reap_after = "24h"          # an idle mcp_auto session ends after this
+//!
+//! [newtab]
+//! scan_ports = "on"           # or "off"
+//! port_range = "3000-9999"    # inclusive
 //! ```
 //!
 //! The sections are `sessions`, `tabs`, `journal`, `view` and `newtab`;
-//! only `sessions` and `tabs` have keys so far. An unknown section or key,
+//! `sessions`, `tabs` and `newtab` have keys. An unknown section or key,
 //! or a bad value, is [`Invalid`], naming the key, and the service refuses to start. Each
 //! setting comes from its flag, else its environment variable, else the
 //! file, else its default ([`resolve`]).
@@ -34,14 +38,18 @@ pub enum Key {
     ExitIdleAfter,
     MaxLoaded,
     ReapAfter,
+    ScanPorts,
+    PortRange,
 }
 
 impl Key {
-    pub const ALL: [Key; 4] = [
+    pub const ALL: [Key; 6] = [
         Key::UnloadIdleAfter,
         Key::ExitIdleAfter,
         Key::MaxLoaded,
         Key::ReapAfter,
+        Key::ScanPorts,
+        Key::PortRange,
     ];
 
     /// `section.key`, as the file and `clast-browser config` name it.
@@ -51,6 +59,8 @@ impl Key {
             Key::ExitIdleAfter => "tabs.exit_idle_after",
             Key::MaxLoaded => "tabs.max_loaded",
             Key::ReapAfter => "sessions.reap_after",
+            Key::ScanPorts => "newtab.scan_ports",
+            Key::PortRange => "newtab.port_range",
         }
     }
 
@@ -61,6 +71,8 @@ impl Key {
             Key::ExitIdleAfter => "--exit-idle-after",
             Key::MaxLoaded => "--max-loaded-tabs",
             Key::ReapAfter => "--session-reap-after",
+            Key::ScanPorts => "--scan-ports",
+            Key::PortRange => "--port-range",
         }
     }
 
@@ -71,6 +83,8 @@ impl Key {
             Key::ExitIdleAfter => "CLAST_BROWSER_EXIT_IDLE_AFTER",
             Key::MaxLoaded => "CLAST_BROWSER_MAX_LOADED_TABS",
             Key::ReapAfter => "CLAST_BROWSER_SESSION_REAP_AFTER",
+            Key::ScanPorts => "CLAST_BROWSER_SCAN_PORTS",
+            Key::PortRange => "CLAST_BROWSER_PORT_RANGE",
         }
     }
 
@@ -80,6 +94,8 @@ impl Key {
             Key::ExitIdleAfter => "30m",
             Key::MaxLoaded => "off",
             Key::ReapAfter => "24h",
+            Key::ScanPorts => "on",
+            Key::PortRange => "3000-9999",
         }
     }
 
@@ -87,13 +103,21 @@ impl Key {
         Key::ALL.into_iter().find(|k| k.name() == name)
     }
 
-    /// Checks `text` for this key. `None` is `off`.
+    /// Checks `text` for this key.
     pub fn parse(self, text: &str) -> Result<Parsed, String> {
         match self {
             Key::UnloadIdleAfter | Key::ExitIdleAfter | Key::ReapAfter => {
                 parse_time(text).map(Parsed::Time)
             }
             Key::MaxLoaded => parse_count(text).map(Parsed::Count),
+            Key::ScanPorts => match text {
+                "on" => Ok(Parsed::Switch(true)),
+                "off" => Ok(Parsed::Switch(false)),
+                _ => Err(format!("wants on or off; got {text:?}")),
+            },
+            Key::PortRange => {
+                parse_port_range(text).map(|(start, end)| Parsed::PortRange(start, end))
+            }
         }
     }
 }
@@ -105,6 +129,16 @@ pub enum Parsed {
     Time(Option<Duration>),
     /// `None`: no cap.
     Count(Option<usize>),
+    Switch(bool),
+    /// Inclusive endpoints.
+    PortRange(u16, u16),
+}
+
+fn parse_port_range(text: &str) -> Result<(u16, u16), String> {
+    text.split_once('-')
+        .and_then(|(start, end)| Some((start.parse().ok()?, end.parse().ok()?)))
+        .filter(|&(start, end)| start > 0 && start <= end)
+        .ok_or_else(|| format!("wants an ascending TCP port range like 3000-9999; got {text:?}"))
 }
 
 /// `500ms`, `90s`, `10m`, `24h` → that duration; `off` → never.
@@ -435,6 +469,46 @@ mod tests {
         assert_eq!(flag.key, "--max-loaded-tabs");
         let env = resolve(Key::ExitIdleAfter, None, Some("soon"), &file).unwrap_err();
         assert_eq!(env.key, "CLAST_BROWSER_EXIT_IDLE_AFTER");
+    }
+
+    #[test]
+    fn newtab_settings_validate_and_resolve() {
+        let scan = Key::ScanPorts;
+        let range = Key::PortRange;
+        let file = File::parse("[newtab]\nscan_ports = \"off\"\nport_range = \"1-65535\"").unwrap();
+        let pick = |key, flag, env, file: &File| {
+            let (setting, parsed) = resolve(key, flag, env, file).unwrap();
+            (setting.source, parsed)
+        };
+        assert_eq!(
+            pick(scan, None, None, &File::default()),
+            (Source::Default, Parsed::Switch(true))
+        );
+        assert_eq!(
+            pick(scan, None, None, &file),
+            (Source::File, Parsed::Switch(false))
+        );
+        assert_eq!(
+            pick(scan, None, Some("on"), &file),
+            (Source::Env, Parsed::Switch(true))
+        );
+        assert_eq!(
+            pick(scan, Some("off"), Some("on"), &file),
+            (Source::Flag, Parsed::Switch(false))
+        );
+        assert_eq!(
+            pick(range, None, None, &File::default()),
+            (Source::Default, Parsed::PortRange(3000, 9999))
+        );
+        assert_eq!(
+            pick(range, None, None, &file),
+            (Source::File, Parsed::PortRange(1, 65535))
+        );
+        assert_eq!(range.parse("8080-8080"), Ok(Parsed::PortRange(8080, 8080)));
+        for bad in ["0-3000", "65536-65537", "9000-3000", "3000", "3-4-5"] {
+            assert!(range.parse(bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(scan.parse("true").is_err());
     }
 
     #[test]

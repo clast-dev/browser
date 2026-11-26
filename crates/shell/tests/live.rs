@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clast_browser_sdk::{Client, Endpoint, ErrorCode, Event, NoteStatus, Tab};
 use clast_browser_shell::{
-    Action, ActionError, Frame, NotesAction, PickerState, Session, SessionEvent,
+    Action, ActionError, DevServers, Frame, NotesAction, PickerState, Session, SessionEvent,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -88,7 +88,10 @@ async fn until(session: &mut Session, mut ready: impl FnMut(&Frame, &SessionEven
 }
 
 async fn start_daemon() -> (Daemon, Endpoint) {
-    let (daemon, mut endpoint) = daemon::start().await;
+    prepare_workspace(daemon::start().await).await
+}
+
+async fn prepare_workspace((daemon, mut endpoint): (Daemon, Endpoint)) -> (Daemon, Endpoint) {
     let state_dir = endpoint.state_dir.as_ref().unwrap();
     let owner = std::fs::read_to_string(state_dir.join("owner-token")).unwrap();
     let mut owner = Client::connect(&endpoint.socket, owner.trim())
@@ -99,6 +102,59 @@ async fn start_daemon() -> (Daemon, Endpoint) {
     endpoint.token = Some(grant.token);
     endpoint.host_token = Some(grant.host_token);
     (daemon, endpoint)
+}
+
+#[tokio::test]
+async fn clicking_a_dev_server_navigates_the_new_tab() {
+    let url = fixtures(Arc::new(SlowPage::default())).await;
+    let (_, port) = url.rsplit_once(':').unwrap();
+    let settings = format!("[newtab]\nport_range = \"{port}-{port}\"\n");
+    let (_daemon, endpoint) =
+        prepare_workspace(daemon::start_with_settings(Some(&settings)).await).await;
+    let mut session = Session::connect(&endpoint).await.unwrap();
+    session.act(Action::Open).await.unwrap();
+    assert!(session.frame().shows_new_tab());
+    let blank = session.frame().active().unwrap().tab.clone();
+    until(&mut session, |_, event| {
+        matches!(event, SessionEvent::DevServersChanged)
+    })
+    .await;
+    assert!(matches!(
+        session.frame().dev_servers(),
+        DevServers::Available(_)
+    ));
+    let click = session
+        .frame()
+        .dev_server_action(&url)
+        .expect("the listener is listed");
+    session.act(click).await.unwrap();
+    let expected = format!("{url}/");
+    until(&mut session, |frame, _| {
+        frame
+            .active()
+            .is_some_and(|tab| !tab.loading && tab.url == expected)
+    })
+    .await;
+    assert_eq!(session.frame().active().unwrap().tab, blank);
+    assert!(!session.frame().shows_new_tab());
+}
+
+#[tokio::test]
+async fn an_agent_opened_first_tab_starts_dev_server_discovery() {
+    let (_daemon, endpoint) = start_daemon().await;
+    let mut session = Session::connect(&endpoint).await.unwrap();
+    assert!(session.frame().active().is_none());
+    let token = endpoint.token.as_deref().unwrap();
+    let mut agent = Client::connect(&endpoint.socket, token).await.unwrap();
+    agent.open_tab(None).await.unwrap();
+    until(&mut session, |frame, event| {
+        frame.shows_new_tab() && matches!(event, SessionEvent::DevServersChanged)
+    })
+    .await;
+    assert!(matches!(
+        session.frame().dev_servers(),
+        DevServers::Available(_)
+    ));
 }
 
 #[tokio::test]

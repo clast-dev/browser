@@ -855,6 +855,8 @@ pub enum Op {
     CancelEnd {
         id: String,
     },
+    /// Host only. The session machine's local development servers.
+    ListDevServers,
     OpenTab {
         url: Option<String>,
     },
@@ -2185,6 +2187,26 @@ pub enum Reply {
     Sessions {
         sessions: Vec<SessionInfo>,
     },
+    DevServers {
+        projects: Vec<DevServerProject>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevServerProject {
+    /// The project from a portless hostname, or none for discovered ports.
+    pub project: Option<String>,
+    pub servers: Vec<DevServer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevServer {
+    pub label: String,
+    pub url: String,
+    pub up: bool,
+    /// Process-reported working directory, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_worktree: Option<String>,
 }
 
 /// The longest action id a request may carry.

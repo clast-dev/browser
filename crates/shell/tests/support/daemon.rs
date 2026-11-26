@@ -56,8 +56,15 @@ pub fn build_daemon() -> PathBuf {
 }
 
 pub async fn start() -> (Daemon, Endpoint) {
+    start_with_settings(None).await
+}
+
+pub async fn start_with_settings(settings: Option<&str>) -> (Daemon, Endpoint) {
     let daemon = build_daemon();
     let state = tempfile::tempdir().unwrap();
+    if let Some(settings) = settings {
+        std::fs::write(state.path().join("settings.toml"), settings).unwrap();
+    }
     let socket = state.path().join("browser.sock");
     let mut daemon = Daemon(
         Command::new(daemon)

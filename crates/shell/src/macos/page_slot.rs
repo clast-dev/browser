@@ -57,13 +57,15 @@ impl PageSlot {
         }
     }
 
-    /// Mount the active tab, or show its still while it sleeps. Fails only
+    /// Mount the active tab, or show its still while it sleeps; `covered`
+    /// keeps it mounted but hidden under a shell panel. Fails only
     /// when the saved inspection setting cannot be applied.
     pub(super) fn layout(
         &mut self,
         window: &Window,
         slot: gpui::Bounds<Pixels>,
         active: Option<&Tab>,
+        covered: bool,
     ) -> clast_browser_view::Result<()> {
         let Some((host, tab)) = self.host.clone().zip(active) else {
             return Ok(());
@@ -155,7 +157,7 @@ impl PageSlot {
         } else {
             Ok(())
         };
-        parent.setHidden(!shown && !still);
+        parent.setHidden(covered || (!shown && !still));
         self.mounted = shown.then(|| tab.clone());
         self.mounted_view = page;
         if inspection.is_err() {

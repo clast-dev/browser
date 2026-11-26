@@ -39,8 +39,8 @@ use self::{
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::sleep::IdleTabs;
 use crate::{
-    AGENT_CURSOR_FILE, Action, ActionError, Frame, FrameTab, PickerState, Session, SessionEvent,
-    navigation_url, sidebar_collapsed, sidebar_width,
+    AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, PickerState, Session,
+    SessionEvent, navigation_url, sidebar_collapsed, sidebar_width,
 };
 
 actions!(
@@ -790,7 +790,9 @@ impl Shell {
             && let Some(tab) = self.frame.active().map(|tab| tab.tab.clone())
             && self.tab_is_asleep(&tab)
         {
-            self.page.present_still(&tab);
+            if !self.frame.shows_new_tab() {
+                self.page.present_still(&tab);
+            }
             if self.send(Action::Wake(tab), cx) {
                 self.wake_on_selection = false;
             }
@@ -804,7 +806,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let active = self.frame.active().map(|tab| &tab.tab);
-        if let Err(error) = self.page.layout(window, bounds, active) {
+        let covered = self.frame.shows_new_tab();
+        if let Err(error) = self.page.layout(window, bounds, active, covered) {
             self.inspection_failed(&error);
             cx.notify();
         }
@@ -910,6 +913,69 @@ impl Shell {
                 )
             })
             .disabled(!self.connected || active.is_none())
+    }
+
+    fn new_tab_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let panel = div()
+            .id("new-tab-dev-servers")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_5()
+            .child(div().text_lg().child("Local dev servers"));
+        let projects = match self.frame.dev_servers() {
+            DevServers::Loading => return panel.child("Looking for local dev servers…"),
+            DevServers::Unavailable => return panel.child("Local dev servers are unavailable."),
+            DevServers::Available(projects) if projects.is_empty() => {
+                return panel.child("No local dev servers found.");
+            }
+            DevServers::Available(projects) => projects,
+        };
+        panel.children(projects.iter().enumerate().map(|(group, project)| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    project
+                        .project
+                        .clone()
+                        .unwrap_or_else(|| "Other ports".into()),
+                )
+                .children(project.servers.iter().enumerate().map(|(row, entry)| {
+                    let url = entry.url.clone();
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new(format!("dev-server-{group}-{row}"))
+                                .small()
+                                .label(entry.label.clone())
+                                .tooltip(entry.url.clone())
+                                .disabled(!self.can_act())
+                                .on_click(cx.listener(move |shell, _, window, cx| {
+                                    if let Some(action) = shell.frame.dev_server_action(&url)
+                                        && shell.send(action, cx)
+                                    {
+                                        shell.focus_page(window, cx);
+                                    }
+                                })),
+                        )
+                        .child(if entry.up { "Up" } else { "Down" })
+                        .when_some(entry.reported_worktree.clone(), |row, path| {
+                            row.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("Reported worktree: {path}")),
+                            )
+                        })
+                }))
+        }))
     }
 
     fn restore_page_after_click(
@@ -1295,6 +1361,9 @@ impl Render for Shell {
                                     .min_w_0()
                                     .rounded(theme::RADIUS_MD)
                                     .bg(theme::SURFACE)
+                                    .relative()
+                                    // The page stays mounted under the new-tab panel, hidden,
+                                    // so an agent's select_tab still sees it in the window.
                                     .child(
                                         canvas(
                                             |_, _, _| (),
@@ -1306,8 +1375,14 @@ impl Render for Shell {
                                                 });
                                             },
                                         )
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
                                         .size_full(),
-                                    ),
+                                    )
+                                    .when(self.frame.shows_new_tab(), |page| {
+                                        page.child(self.new_tab_page(cx))
+                                    }),
                             )
                             .when(self.notes.visible, |content| {
                                 content.child(self.notes_panel(cx))
