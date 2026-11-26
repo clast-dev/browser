@@ -27,6 +27,8 @@
 //! clast-browser sessions end ID          # ends it after 10 s, unless cancelled
 //! clast-browser sessions cancel-end ID   # restores a session that is ending
 //! clast-browser sessions revive ID       # a settled session is active again
+//! clast-browser notes watch [--tab TAB] [--once] [--json]
+//!     # a line per note sent or reopened; see watch.rs
 //! ```
 //!
 //! A change (open, navigate, click, type, press, fill, select-option,
@@ -56,6 +58,8 @@
 //! `color` a name from the session palette, and `-` for no agent call yet
 //! or nothing reported.
 
+mod watch;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -65,7 +69,7 @@ use clast_browser_sdk::{
     Target, Unit, describe_notice, describe_receipt, settings,
 };
 
-const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | config list | config get KEY | config set KEY VALUE | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID";
+const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | config list | config get KEY | config set KEY VALUE | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | notes watch [--tab TAB] [--once] [--json]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -162,6 +166,7 @@ fn valid(args: &[&str]) -> bool {
             | ["sessions", "revive", _]
     ) || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
+        || matches!(args, ["notes", "watch", options @ ..] if watch::options(options).is_some())
 }
 
 /// The verbs that change something and so may carry `--action ID`.
@@ -251,6 +256,11 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         .await?;
         println!("export CLAST_BROWSER_TOKEN={token}");
         return Ok(());
+    }
+    // It finds the agent's workspace itself, so it needs no token.
+    if let ["notes", "watch", options @ ..] = args {
+        let options = watch::options(options).expect("checked by valid()");
+        return Ok(watch::run(&endpoint, &options).await?);
     }
     let Some(token) = endpoint.token.clone() else {
         return Err(Failure::Sdk(Error::Protocol(

@@ -1016,6 +1016,65 @@ claude --dangerously-load-development-channels server:<name>
 claude.ai login or a Console key and is ignored with `-p`. Team and
 Enterprise organizations must also set `channelsEnabled`.
 
+### Waiting for notes in any harness
+
+Where channels are not available (T3 Code threads, Codex, the Agent SDK,
+scripts), `clast-browser notes watch` waits for notes instead:
+
+```sh
+clast-browser notes watch [--tab TAB] [--once] [--json]
+```
+
+It prints one line per note that becomes `open`, sent or reopened, starting
+with the notes already open: `note<TAB>ID<TAB>TAB<TAB>open`, or with
+`--json` `{"event":"note_changed","note":ID,"tab":TAB,"status":"open"}`. It
+keeps running and reconnects by itself after a restart of the service or the
+shell. Since it cannot know what changed while it was away, it then prints a
+`notes_missed` line (also after a lag); read `notes` then. `--once` exits 0
+after its first line. `--tab` watches one tab.
+
+It finds the agent's workspace the way the MCP server does:
+`CLAST_BROWSER_TOKEN`, else the harness session's workspace (#926), else a
+join of the visible shell, which the person allows in the window, as for the
+MCP server. It only reads the workspace's events, so the agent's `claim`
+stays as it is. Without a token, a harness session or a shell it exits 1.
+
+| Harness                      | Recipe                                                                                                                                               |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code with channels    | The channel event above; nothing to run.                                                                                                             |
+| Claude Code without channels | Run `clast-browser notes watch` with the `Monitor` tool: each line is a notification.                                                                |
+| T3 Code                      | Start `clast-browser notes watch --once` as a background command and wait for it with `t3_background_wait`. After handling the note, start it again. |
+| Codex                        | Run `clast-browser notes watch --once` as a background exec; it wakes the agent when it exits. Start it again after each note.                       |
+| A plain shell                | `clast-browser notes watch --once && <next step>`                                                                                                    |
+
+`--once` re-armed after each note misses nothing: a note sent while it was
+not running is still `open`, so the next run prints it at once. A note the
+agent leaves unacknowledged therefore wakes it again.
+
+A Claude Code `Stop` hook can keep the turn open while notes wait. The
+watch prints open notes at once, so a one-second run tells whether any are
+there. The turn then ends only once the agent has acknowledged every open
+note. The hook finds the workspace by `CLAUDE_CODE_SESSION_ID` or
+`CLAST_BROWSER_TOKEN`; in a joined visible shell each run would ask the
+person to allow a join, so use it there with a token only:
+
+```json
+{
+	"hooks": {
+		"Stop": [
+			{
+				"hooks": [
+					{
+						"type": "command",
+						"command": "timeout 1 clast-browser notes watch --once >/dev/null && echo '{\"decision\":\"block\",\"reason\":\"The person sent browser notes: read notes.\"}' || true"
+					}
+				]
+			}
+		]
+	}
+}
+```
+
 Notes belong to their workspace: another workspace's note id answers
 `unknown_note`. They expire with the workspace's browser context, like
 workflow evidence, because their tabs do. A workspace keeps at most 256

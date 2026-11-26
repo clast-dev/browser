@@ -13,6 +13,8 @@
 
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest as _, Sha256};
+
 use crate::{Client, Ensured, Error, Result, start};
 
 #[derive(Clone)]
@@ -231,4 +233,61 @@ fn default_state_dir() -> Option<PathBuf> {
     var("XDG_STATE_HOME")
         .map(|state| PathBuf::from(state).join("clast-browser"))
         .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".local/state/clast-browser")))
+}
+
+/// Where a harness names the session that started this process, in order:
+/// T3 Code's thread, then Claude Code's session, then Codex's thread. Each
+/// is inherited by the processes the harness starts (#926).
+const SESSION_KEY_VARS: [&str; 3] = [
+    "T3CODE_THREAD_ID",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+];
+
+/// The first harness session id `var` finds, hashed with its variable's
+/// name so the service never sees the raw id and two harnesses' ids never
+/// collide. `None` without one: the agent gets its own unlinked session.
+/// The MCP server and `clast-browser notes watch` use it, so both find the
+/// same session.
+pub fn session_key(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    SESSION_KEY_VARS.iter().find_map(|name| {
+        let value = var(name).filter(|v| !v.is_empty())?;
+        let mut hash = Sha256::new();
+        hash.update(b"clast-browser session key v1\0");
+        hash.update(name.as_bytes());
+        hash.update(b"\0");
+        hash.update(value.as_bytes());
+        Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_key;
+
+    fn key(vars: &[(&str, &str)]) -> Option<String> {
+        session_key(|name| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| (*v).to_owned())
+        })
+    }
+
+    /// #926: the first harness id set names the session, hashed with its
+    /// variable, so equal ids from two harnesses differ; empty is unset.
+    #[test]
+    fn the_session_key_comes_from_the_first_harness_id_set() {
+        assert_eq!(key(&[]), None);
+        assert_eq!(key(&[("T3CODE_THREAD_ID", "")]), None);
+        let claude = key(&[("CLAUDE_CODE_SESSION_ID", "abc")]).unwrap();
+        assert_eq!(claude.len(), 64);
+        assert!(!claude.contains("abc"));
+        assert_eq!(
+            key(&[("T3CODE_THREAD_ID", ""), ("CLAUDE_CODE_SESSION_ID", "abc")]),
+            Some(claude.clone())
+        );
+        let t3 = key(&[("T3CODE_THREAD_ID", "abc"), ("CLAUDE_CODE_SESSION_ID", "x")]);
+        assert_ne!(t3, Some(claude.clone()), "T3 Code's thread comes first");
+        assert_ne!(key(&[("CODEX_THREAD_ID", "abc")]), Some(claude));
+    }
 }

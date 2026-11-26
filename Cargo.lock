@@ -924,7 +924,6 @@ dependencies = [
  "clast-browser-sdk",
  "clast-browser-service",
  "serde_json",
- "sha2 0.11.1",
  "tempfile",
  "tokio",
 ]
@@ -949,6 +948,7 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

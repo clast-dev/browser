@@ -20,11 +20,10 @@ use clast_browser_sdk::{
     ErrorCode, Event, Evidence, EvidenceKind, Gesture, Level, MAX_SLEEP_MS, NetworkFilter,
     NetworkLog, Note, NoteClaims, NoteImage, Notice, Origin, ReplyIdentity, ResponseBody,
     SnapshotScope, Tab, Target, TraceSummary, Unit, WORKFLOW_DEADLINE_MS, WorkflowReport,
-    WorkflowStep, describe_notice, describe_receipt,
+    WorkflowStep, describe_notice, describe_receipt, session_key,
 };
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 /// MCP revisions this server answers to; the newest is offered when the
@@ -846,30 +845,6 @@ async fn run_claims(
             return;
         }
     }
-}
-
-/// Where a harness names the session that started this process, in order:
-/// T3 Code's thread, then Claude Code's session, then Codex's thread. Each
-/// is inherited by the MCP servers the harness starts (#926).
-const SESSION_KEY_VARS: [&str; 3] = [
-    "T3CODE_THREAD_ID",
-    "CLAUDE_CODE_SESSION_ID",
-    "CODEX_THREAD_ID",
-];
-
-/// The first harness session id `var` finds, hashed with its variable's
-/// name so the service never sees the raw id and two harnesses' ids never
-/// collide. `None` without one: the agent gets its own unlinked session.
-fn session_key(var: impl Fn(&str) -> Option<String>) -> Option<String> {
-    SESSION_KEY_VARS.iter().find_map(|name| {
-        let value = var(name).filter(|v| !v.is_empty())?;
-        let mut hash = Sha256::new();
-        hash.update(b"clast-browser session key v1\0");
-        hash.update(name.as_bytes());
-        hash.update(b"\0");
-        hash.update(value.as_bytes());
-        Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
-    })
 }
 
 struct Session {
@@ -2126,35 +2101,4 @@ fn tools() -> Value {
         }
     }
     tools
-}
-
-#[cfg(test)]
-mod tests {
-    use super::session_key;
-
-    fn key(vars: &[(&str, &str)]) -> Option<String> {
-        session_key(|name| {
-            vars.iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, v)| (*v).to_owned())
-        })
-    }
-
-    /// #926: the first harness id set names the session, hashed with its
-    /// variable, so equal ids from two harnesses differ; empty is unset.
-    #[test]
-    fn the_session_key_comes_from_the_first_harness_id_set() {
-        assert_eq!(key(&[]), None);
-        assert_eq!(key(&[("T3CODE_THREAD_ID", "")]), None);
-        let claude = key(&[("CLAUDE_CODE_SESSION_ID", "abc")]).unwrap();
-        assert_eq!(claude.len(), 64);
-        assert!(!claude.contains("abc"));
-        assert_eq!(
-            key(&[("T3CODE_THREAD_ID", ""), ("CLAUDE_CODE_SESSION_ID", "abc")]),
-            Some(claude.clone())
-        );
-        let t3 = key(&[("T3CODE_THREAD_ID", "abc"), ("CLAUDE_CODE_SESSION_ID", "x")]);
-        assert_ne!(t3, Some(claude.clone()), "T3 Code's thread comes first");
-        assert_ne!(key(&[("CODEX_THREAD_ID", "abc")]), Some(claude));
-    }
 }
