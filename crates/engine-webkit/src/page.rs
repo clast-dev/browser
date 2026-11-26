@@ -645,6 +645,89 @@ pub(crate) fn find_anchor(
     });
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum Located {
+    Ok { r#ref: Option<u64> },
+    Invalid,
+    Full,
+}
+
+/// The first element matching the CSS `selector`, as a ref in the snapshot
+/// series: an element a snapshot already named keeps its ref. A commit
+/// during the lookup fails it, so the ref never pairs with the wrong
+/// document.
+pub(crate) fn locate(
+    view: &WKWebView,
+    delegate: Retained<NavigationDelegate>,
+    selector: String,
+    reply: Sender<Result<Option<String>>>,
+) {
+    let revision = delegate.revision();
+    let candidate = match reserve_refs(1) {
+        Ok(candidate) => candidate,
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            return;
+        }
+    };
+    let argument = serde_json::json!([candidate, selector]).to_string();
+    let weak_view = Weak::new(view);
+    evaluate(view, "locate", argument, move |result| {
+        let result = result.and_then(|json| match parse(&json)? {
+            Located::Invalid => Err(EngineError::InvalidSelector(selector)),
+            _ if delegate.revision() != revision => {
+                // "navigated" is what a workflow wait retries on.
+                Err(engine("page navigated while locating; retry"))
+            }
+            Located::Full => Err(engine("too many element refs on this page")),
+            Located::Ok { r#ref: None } => Ok(None),
+            Located::Ok {
+                r#ref: Some(number),
+            } => {
+                if number == candidate {
+                    let view = weak_view.load().ok_or_else(|| engine("web view closed"))?;
+                    remember(&view, candidate..candidate + 1);
+                }
+                Ok(Some(format!("e{number}")))
+            }
+        });
+        let _ = reply.send(result);
+    });
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum Visibility {
+    Ok { visible: bool },
+    Stale,
+}
+
+/// Whether the element behind `reference` is attached, has a size and is
+/// not hidden by CSS.
+pub(crate) fn is_visible(
+    view: &WKWebView,
+    delegate: Retained<NavigationDelegate>,
+    reference: String,
+    reply: Sender<Result<bool>>,
+) {
+    let Some(number) = ref_number(&reference) else {
+        let _ = reply.send(Err(EngineError::UnknownRef(reference)));
+        return;
+    };
+    let revision = delegate.revision();
+    let previously_issued = was_issued(view, number);
+    evaluate(view, "visible", number.to_string(), move |result| {
+        let result = result.and_then(|json| match parse(&json)? {
+            _ if delegate.revision() != revision => Err(EngineError::StaleRef(reference)),
+            Visibility::Ok { visible } => Ok(visible),
+            Visibility::Stale if previously_issued => Err(EngineError::StaleRef(reference)),
+            Visibility::Stale => Err(EngineError::UnknownRef(reference)),
+        });
+        let _ = reply.send(result);
+    });
+}
+
 fn parse<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T> {
     serde_json::from_str(json)
         .map_err(|error| engine(format!("invalid WebKit page script result: {error}")))

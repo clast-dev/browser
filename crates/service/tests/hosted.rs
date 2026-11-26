@@ -15,7 +15,7 @@ use clast_browser_sdk::host::{
 };
 use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, DialogKind, Endpoint, Error, ErrorBody, ErrorCode,
-    Event, LoadState, MarkerOutline, Notice, SnapshotScope, Subscription, Tab, Target,
+    Event, LoadState, MarkerOutline, Notice, SnapshotScope, Step, Subscription, Tab, Target,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -911,7 +911,7 @@ async fn a_hosted_snapshot_scopes_to_a_root_after_a_host_change() {
     assert_eq!(
         err.code(),
         Some(ErrorCode::Unsupported),
-        "no hosted selectors"
+        "a host without `locate` takes no selectors"
     );
 
     client.close_tab(&tab).await.unwrap();
@@ -1676,6 +1676,113 @@ async fn a_dialog_opened_right_after_no_dialog_still_gates_the_tab() {
     }
     let round = ["first", "closed", "second", "closed"];
     assert_eq!(dialog_events, round.repeat(20));
+}
+
+/// #819: a host that declares `locate` resolves a workflow's selectors and
+/// answers its visibility waits, on its own refs and the page they name.
+#[tokio::test]
+async fn selector_steps_reach_a_host_that_declares_locate() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "input", "locate"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    type Log = Arc<Mutex<Vec<(Option<u64>, HostOp)>>>;
+    let log: Log = Arc::default();
+    let seen = log.clone();
+    let host_sender = sender.clone();
+    let serve = tokio::spawn(async move {
+        // The page navigates during the first `#done` lookup, and `#done`
+        // shows up on the second check.
+        let mut navigated = false;
+        let mut checks = 0;
+        while let Ok(Some(call)) = calls.next_call().await {
+            seen.lock()
+                .unwrap()
+                .push((call.revision, call.call.clone()));
+            let found = |r: Option<&str>| {
+                Ok(HostResult::Found {
+                    r#ref: r.map(str::to_owned),
+                })
+            };
+            let result = match &call.call {
+                HostOp::Locate { selector } => match selector.as_str() {
+                    "#save" => found(Some("e1")),
+                    "#done" if !navigated => {
+                        navigated = true;
+                        Err(ErrorBody {
+                            code: ErrorCode::StaleRevision,
+                            message: "the page changed".into(),
+                        })
+                    }
+                    "#done" => found(Some("e2")),
+                    "p[" => Err(ErrorBody {
+                        code: ErrorCode::BadRequest,
+                        message: "the selector does not parse".into(),
+                    }),
+                    _ => found(None),
+                },
+                HostOp::IsVisible { .. } => {
+                    checks += 1;
+                    Ok(HostResult::Visible {
+                        visible: checks > 1,
+                    })
+                }
+                HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                    url: "http://fixture.test/a".into(),
+                    content: "- paragraph: Saved".into(),
+                }),
+                _ => Ok(HostResult::Done),
+            };
+            host_sender.reply(call.id, 1, result).await.unwrap();
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "click", "selector": "#save" },
+        { "step": "wait", "visible": { "selector": "#done" }, "timeout_ms": 5000 },
+    ]))
+    .unwrap();
+    let report = agent.workflow(&tab, steps).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    assert_eq!(report.passed, 2);
+    let calls: Vec<_> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, op)| !matches!(op, HostOp::OpenTab { .. } | HostOp::Snapshot { .. }))
+        .cloned()
+        .collect();
+    let locate = |s: &str| (None, HostOp::Locate { selector: s.into() });
+    let visible = (Some(1), HostOp::IsVisible { r#ref: "e2".into() });
+    // The host gets its own refs back, a lookup the page navigated during
+    // is retried, and a visibility check names the page its ref belongs to.
+    assert_eq!(
+        calls[..6],
+        [
+            locate("#save"),
+            (Some(1), HostOp::Click { r#ref: "e1".into() }),
+            locate("#done"),
+            locate("#done"),
+            visible.clone(),
+            locate("#done"),
+        ]
+    );
+    assert_eq!(calls[6], visible);
+
+    let run = |selector: &str| {
+        serde_json::from_value::<Vec<Step>>(serde_json::json!([
+            { "step": "click", "selector": selector },
+        ]))
+        .unwrap()
+    };
+    let report = agent.workflow(&tab, run("#missing")).await.unwrap();
+    assert_eq!(report.failed.unwrap().error.code, ErrorCode::NoMatch);
+    let report = agent.workflow(&tab, run("p[")).await.unwrap();
+    assert_eq!(report.failed.unwrap().error.code, ErrorCode::BadRequest);
+    serve.abort();
 }
 
 #[tokio::test]

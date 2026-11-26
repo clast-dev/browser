@@ -87,6 +87,7 @@ impl AppKitHost {
                     "pick",
                     "markers",
                     "anchor",
+                    "locate",
                     "select_tab",
                 ],
             )

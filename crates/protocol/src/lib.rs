@@ -314,6 +314,19 @@ pub enum HostOp {
     FindAnchor {
         anchor: String,
     },
+    /// The first element in the page that matches the CSS `selector`;
+    /// answers [`HostResult::Found`], with none when nothing matches. A
+    /// selector that does not parse answers [`ErrorCode::BadRequest`].
+    /// Hosts that declare `locate`.
+    Locate {
+        selector: String,
+    },
+    /// Whether the element behind `ref` is visible: attached, with a size,
+    /// and not hidden by CSS; answers [`HostResult::Visible`]. Hosts that
+    /// declare `locate`.
+    IsVisible {
+        r#ref: String,
+    },
     Wake,
     /// Shows the tab in the host's window without activating the app or
     /// taking focus from the person's frontmost app; answers once the
@@ -443,11 +456,15 @@ pub enum HostResult {
     Reloaded {
         url: String,
     },
-    /// Answers [`HostOp::FindAnchor`]: the element's ref, or none when
-    /// nothing or several elements match.
+    /// Answers [`HostOp::FindAnchor`] and [`HostOp::Locate`]: the element's
+    /// ref, or none when nothing (for an anchor: or several elements) matches.
     Found {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         r#ref: Option<String>,
+    },
+    /// Answers [`HostOp::IsVisible`].
+    Visible {
+        visible: bool,
     },
     /// Answers [`HostOp::Fill`]: the value the field then holds.
     Filled {

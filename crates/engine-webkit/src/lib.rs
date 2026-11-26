@@ -72,6 +72,7 @@ impl Engine for WebKitEngine {
             Capability::Pick,
             Capability::Markers,
             Capability::Anchor,
+            Capability::Locate,
         ]
     }
 
@@ -513,6 +514,27 @@ impl Context for WebKitContext {
         lifecycle::with_tab(self.id, tab, "find anchor", move |view, delegate, reply| {
             page::find_anchor(view, delegate.clone(), &anchor, reply);
         })
+        .await
+    }
+
+    async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<String>> {
+        let selector = selector.to_owned();
+        lifecycle::with_tab(self.id, tab, "locate", move |view, delegate, reply| {
+            page::locate(view, delegate.clone(), selector, reply);
+        })
+        .await
+    }
+
+    async fn is_visible(&self, tab: &TabId, r: &str) -> Result<bool> {
+        let r = r.to_owned();
+        lifecycle::with_tab(
+            self.id,
+            tab,
+            "check visibility",
+            move |view, delegate, reply| {
+                page::is_visible(view, delegate.clone(), r, reply);
+            },
+        )
         .await
     }
 

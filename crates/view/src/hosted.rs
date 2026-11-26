@@ -774,6 +774,12 @@ impl HostedViews {
             HostOp::FindAnchor { anchor } => HostResult::Found {
                 r#ref: ctx.find_anchor(page, anchor).await?,
             },
+            HostOp::Locate { selector } => HostResult::Found {
+                r#ref: ctx.locate(page, selector).await?,
+            },
+            HostOp::IsVisible { r#ref } => HostResult::Visible {
+                visible: ctx.is_visible(page, r#ref).await?,
+            },
             HostOp::SelectTab => {
                 self.select(&call.tab, page, call).await?;
                 HostResult::Done
@@ -1154,6 +1160,7 @@ fn error_body(error: EngineError) -> ErrorBody {
         EngineError::DialogOpen(_) | EngineError::DialogOpened(_) => ErrorCode::DialogOpen,
         EngineError::NoDialog(_) => ErrorCode::NoDialog,
         EngineError::Interrupted(_) => ErrorCode::Interrupted,
+        EngineError::InvalidSelector(_) => ErrorCode::BadRequest,
         _ => ErrorCode::Engine,
     };
     ErrorBody {

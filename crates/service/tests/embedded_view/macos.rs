@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use clast_browser_sdk::{
-    Area, Client, ErrorCode, Event, Gesture, InputPath, LoadState, Notice, Origin, Snapshot,
+    Area, Client, ErrorCode, Event, Gesture, InputPath, LoadState, Notice, Origin, Snapshot, Step,
     Subscription, Tab, Unit, WorkspaceGrant,
 };
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
@@ -146,6 +146,17 @@ pub(super) fn run() {
         sdk_pointer_reaches_the_hosted_view(&mut clients, &tab),
     );
     println!("sdk_pointer_reaches_the_hosted_view passed");
+    let tab = drive(
+        &runtime,
+        clients.app.open_tab(Some(&fixture_page("workflow.html"))),
+    )
+    .unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(
+        &runtime,
+        sdk_selector_workflow_runs_on_the_hosted_view(&mut clients, &tab),
+    );
+    println!("sdk_selector_workflow_runs_on_the_hosted_view passed");
     let shot_window = test_window(mtm, NSWindowStyleMask::Titled);
     shot_window.center();
     if let Some(screen) = NSScreen::screens(mtm)
@@ -431,11 +442,51 @@ async fn sdk_press_and_fill_reach_the_hosted_view(clients: &mut Clients, tab: &T
 
 /// The shared pointer fixture page, as a file URL.
 fn pointer_page() -> String {
+    fixture_page("pointer.html")
+}
+
+/// A shared fixture page, as a file URL.
+fn fixture_page(name: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/pointer.html")
+        .join("../../fixtures")
+        .join(name)
         .canonicalize()
-        .expect("find the pointer fixture");
+        .unwrap_or_else(|e| panic!("find the {name} fixture: {e}"));
     format!("file://{}", path.display())
+}
+
+/// #819: the selector workflow Chromium's acceptance test runs passes on
+/// hosted WebKit too: type and click by selector, wait for a delayed
+/// element, assert its text, then wait across the navigation a click starts.
+async fn sdk_selector_workflow_runs_on_the_hosted_view(clients: &mut Clients, tab: &Tab) {
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "type", "selector": "#who", "text": "Ada" },
+        { "step": "click", "selector": "#save" },
+        { "step": "wait", "visible": { "selector": "#done" }, "timeout_ms": 5000 },
+        { "step": "assert", "text": "Saved Ada" },
+        { "step": "click", "selector": "a" },
+        { "step": "wait", "visible": { "selector": "#h" }, "timeout_ms": 5000 },
+        { "step": "assert", "text": "Count: 0" },
+    ]))
+    .unwrap();
+    let report = clients.agent.workflow(tab, steps).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    assert_eq!(report.passed, 7);
+    assert_eq!(report.url, Some(fixture_page("counter.html")));
+
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "click", "selector": "#missing" },
+    ]))
+    .unwrap();
+    let report = clients.agent.workflow(tab, steps).await.unwrap();
+    assert_eq!(report.failed.unwrap().error.code, ErrorCode::NoMatch);
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "assert", "visible": { "selector": "p[" } },
+    ]))
+    .unwrap();
+    let report = clients.agent.workflow(tab, steps).await.unwrap();
+    assert_eq!(report.failed.unwrap().error.code, ErrorCode::BadRequest);
+    clients.app.close_tab(tab).await.unwrap();
 }
 
 /// #817: the real host declares `pointer` and sends native mouse events

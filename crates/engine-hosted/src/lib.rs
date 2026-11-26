@@ -50,6 +50,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Pick,
     Capability::Markers,
     Capability::Anchor,
+    Capability::Locate,
     Capability::SelectTab,
     Capability::Budget,
     Capability::Takeover,
@@ -77,6 +78,7 @@ pub fn declared_capability(name: &str) -> Option<Capability> {
         "pick" => Capability::Pick,
         "markers" => Capability::Markers,
         "anchor" => Capability::Anchor,
+        "locate" => Capability::Locate,
         "select_tab" => Capability::SelectTab,
         _ => return None,
     })
@@ -697,6 +699,9 @@ impl HostedContext {
         // before a wake may have been replaced meanwhile.
         let declared = match op {
             wire::HostOp::FindAnchor { .. } => Some(Capability::Anchor),
+            wire::HostOp::Locate { .. } | wire::HostOp::IsVisible { .. } => {
+                Some(Capability::Locate)
+            }
             wire::HostOp::Press { .. } => Some(Capability::Press),
             wire::HostOp::Fill { .. } => Some(Capability::Fill),
             wire::HostOp::SelectOption { .. } => Some(Capability::SelectOption),
@@ -732,6 +737,7 @@ impl HostedContext {
                 None
             }
             wire::HostOp::Click { r#ref }
+            | wire::HostOp::IsVisible { r#ref }
             | wire::HostOp::Type { r#ref, .. }
             | wire::HostOp::Fill { r#ref, .. }
             | wire::HostOp::SelectOption { r#ref, .. }
@@ -1110,6 +1116,9 @@ fn host_error(e: wire::ErrorBody, tab: &str, reference: Option<&str>) -> EngineE
         C::UnknownRequest => EngineError::UnknownRequest(e.message),
         C::StaleRevision if reference.is_some() => EngineError::StaleRef(subject),
         C::StaleRevision => EngineError::StaleRevision(e.message),
+        // Only a selector the page could not parse; the service answers its
+        // client with the same code.
+        C::BadRequest => EngineError::InvalidSelector(e.message),
         C::HostUnavailable => EngineError::HostUnavailable(e.message),
         C::OutcomeUnknown => EngineError::OutcomeUnknown(e.message),
         C::BrowserCrashed => EngineError::Crashed(e.message),
@@ -1538,6 +1547,44 @@ impl Context for HostedContext {
 
     async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
         self.snapshot_of(tab, Some(r.to_owned())).await
+    }
+
+    async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<String>> {
+        self.lacks(Capability::Locate)?;
+        let op = wire::HostOp::Locate {
+            selector: selector.to_owned(),
+        };
+        // As on Chromium, a page that changed mid-lookup is an engine
+        // error saying "navigated", which a workflow wait treats as "not
+        // yet".
+        let answer = match self.page_call(tab, op).await {
+            Err(EngineError::InvalidSelector(_)) => {
+                return Err(EngineError::InvalidSelector(selector.to_owned()));
+            }
+            Err(EngineError::StaleRevision(_)) => {
+                return Err(EngineError::Engine(
+                    "page navigated while locating; retry".into(),
+                ));
+            }
+            answer => answer?,
+        };
+        match answer.result {
+            wire::HostResult::Found { r#ref } => {
+                Ok(r#ref.map(|r| format!("{r}{}", ref_suffix(answer.epoch, answer.revision))))
+            }
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn is_visible(&self, tab: &TabId, r: &str) -> Result<bool> {
+        self.lacks(Capability::Locate)?;
+        let op = wire::HostOp::IsVisible {
+            r#ref: r.to_owned(),
+        };
+        match self.page_call(tab, op).await?.result {
+            wire::HostResult::Visible { visible } => Ok(visible),
+            other => Err(unexpected(&other)),
+        }
     }
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {

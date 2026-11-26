@@ -447,6 +447,7 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         Capability::Pick,
         Capability::Markers,
         Capability::Anchor,
+        Capability::Locate,
     ];
     let advertised = engine.capabilities();
     assert!(
@@ -534,7 +535,8 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         .await
         .expect("capture fitting full page");
     assert_rendered_png("full page", &full.png);
-    assert_unsupported_operations(&context, &counter, reference).await;
+    assert_unsupported_operations(&context, &counter).await;
+    assert_locates(&context, &counter, reference).await;
 
     context
         .click(&counter, reference)
@@ -568,6 +570,8 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
     assert!(snapshot.text.contains("Elsewhere"), "{}", snapshot.text);
     assert!(!snapshot.text.contains("Add one"), "{}", snapshot.text);
     let stale = context.click(&counter, reference).await;
+    assert!(matches!(stale, Err(EngineError::StaleRef(_))), "{stale:?}");
+    let stale = context.is_visible(&counter, reference).await;
     assert!(matches!(stale, Err(EngineError::StaleRef(_))), "{stale:?}");
 
     context
@@ -614,6 +618,29 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
             .to_owned()
     };
     let (under, agree) = (line("\"Under\""), line("\"Agree\""));
+    // A covered element still counts as visible; one hidden by CSS does not.
+    let mask = context
+        .locate(&counter, "#under")
+        .await
+        .expect("locate Under");
+    assert_eq!(mask.as_deref(), Some(ref_of(&under)), "the snapshot's ref");
+    assert!(
+        context
+            .is_visible(&counter, ref_of(&under))
+            .await
+            .expect("check Under")
+    );
+    let hidden = context
+        .locate(&counter, "span[style]")
+        .await
+        .expect("locate the hidden span")
+        .expect("the hidden span exists");
+    assert!(
+        !context
+            .is_visible(&counter, &hidden)
+            .await
+            .expect("check the span")
+    );
     let covered = context.click(&counter, ref_of(&under)).await;
     assert!(
         matches!(covered, Err(EngineError::NotInteractable(..))),
@@ -757,8 +784,62 @@ fn assert_rendered_png(label: &str, bytes: &[u8]) {
     );
 }
 
-async fn assert_unsupported_operations(context: &impl Context, tab: &TabId, reference: &str) {
-    use Capability::{Budget, ChromiumRecord, ChromiumTrace, Console, Locate, Network};
+/// #819: CSS selectors resolve as on Chromium, in the snapshot's ref series.
+async fn assert_locates(context: &impl Context, tab: &TabId, reference: &str) {
+    let found = context.locate(tab, "button").await.expect("locate button");
+    assert_eq!(
+        found.as_deref(),
+        Some(reference),
+        "a snapshot's ref is kept"
+    );
+    let heading = context
+        .locate(tab, "#h")
+        .await
+        .expect("locate heading")
+        .expect("the heading exists");
+    assert_ne!(heading, reference);
+    let again = context
+        .locate(tab, "h1")
+        .await
+        .expect("locate heading again");
+    assert_eq!(
+        again.as_deref(),
+        Some(heading.as_str()),
+        "one element, one ref"
+    );
+    assert!(
+        context
+            .is_visible(tab, &heading)
+            .await
+            .expect("check heading")
+    );
+    let shown = context
+        .snapshot_root(tab, &heading)
+        .await
+        .expect("snapshot the located heading");
+    assert!(shown.text.contains("Count: 0"), "{}", shown.text);
+    assert_eq!(
+        context
+            .locate(tab, "#missing")
+            .await
+            .expect("locate nothing"),
+        None
+    );
+    assert!(
+        matches!(
+            context.locate(tab, "p[").await,
+            Err(EngineError::InvalidSelector(ref s)) if s == "p["
+        ),
+        "a selector that does not parse"
+    );
+    assert!(matches!(
+        context.is_visible(tab, "e999999").await,
+        Err(EngineError::UnknownRef(_))
+    ));
+}
+
+async fn assert_unsupported_operations(context: &impl Context, tab: &TabId) {
+    use Capability::{Budget, ChromiumRecord, ChromiumTrace, Console, Network};
 
     let artifacts = tempfile::tempdir().expect("create disposable artifact directory");
     let trace = artifacts.path().join("trace.json");
@@ -769,8 +850,6 @@ async fn assert_unsupported_operations(context: &impl Context, tab: &TabId, refe
     assert_unsupported(ChromiumRecord, context.record_stop(tab).await);
     assert!(!trace.exists() && !recording.exists());
 
-    assert_unsupported(Locate, context.locate(tab, "button").await);
-    assert_unsupported(Locate, context.is_visible(tab, reference).await);
     assert_unsupported(Console, context.console(tab).await);
     assert_unsupported(Network, context.network(tab).await);
     assert_unsupported(Network, context.response_body(tab, "request", 10).await);

@@ -149,6 +149,39 @@
 		return node?.isConnected ? register(node, candidate) : null;
 	}
 
+	if (operation === 'locate') {
+		const [candidate, selector] = argument;
+		let node;
+		try {
+			node = document.querySelector(selector);
+		} catch {
+			return JSON.stringify({ status: 'invalid' });
+		}
+		if (!node) return JSON.stringify({ status: 'ok', ref: null });
+		pruneRefs();
+		const ref = register(node, candidate);
+		return JSON.stringify(ref ? { status: 'ok', ref } : { status: 'full' });
+	}
+
+	// Covered or scrolled out of view still counts as visible, as on Chromium.
+	// macOS 13 WebKit before Safari 17.4 lacks checkVisibility; there a box
+	// of no size already covers display: none, and only the element's own
+	// opacity is read.
+	if (operation === 'visible') {
+		const node = state.nodes.get(argument);
+		if (!node) return JSON.stringify({ status: 'stale' });
+		const box = node.getBoundingClientRect();
+		const shown = () => {
+			if (node.checkVisibility) {
+				return node.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+			}
+			const style = getComputedStyle(node);
+			return style.visibility === 'visible' && style.opacity !== '0';
+		};
+		const visible = node.isConnected && box.width >= 1 && box.height >= 1 && shown();
+		return JSON.stringify({ status: 'ok', visible });
+	}
+
 	if (operation === 'markers') {
 		state.stopMarkers?.();
 		const [generation, targets] = argument;

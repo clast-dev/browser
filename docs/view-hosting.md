@@ -362,8 +362,8 @@ operation to exercise.
   `committed.revision_hint`, `picked.revision`). The service reports it plus a
   per-tab base, which a reattaching host raises to the tab's last revision, so
   a tab's revision only grows. `HostCall.revision` uses the host's numbering.
-  The service sends it with `click`, `type`, `fill`, `select_option`, and
-  `press` and `paste` with a ref,
+  The service sends it with `click`, `type`, `fill`, `select_option`,
+  `is_visible`, and `press` and `paste` with a ref,
   rooted snapshots, element screenshots and `set_markers` with anchors.
 - `engine-hosted` depends on `protocol` as well as `engine` (the host call and
   event types are its interface); it does no I/O. The service owns the host
@@ -371,11 +371,14 @@ operation to exercise.
 - The first version forwards `open_tab`, `close_tab`, `navigate`, `back`,
   `forward`, `reload`, `stop`, `snapshot`, `click`, `type`, `press`, `fill`,
   `select_option`, `paste`, `place` and `mouse` (for `pointer`), `answer_dialog`, `screenshot`, `console`, `network`, `pick_start`, `pick_cancel`, `find_anchor`,
-  `set_markers` and `wake`. An element `screenshot` reply can include
+  `set_markers` and `wake`. A host that declares `locate` also answers
+  `locate` (the first element a CSS selector matches, as `found`; a
+  selector that does not parse answers `bad_request`) and `is_visible`
+  (as `visible`), so workflow selectors and waits run as on Chromium. An element `screenshot` reply can include
   `element: { rect, style, content }`: the frame from the same geometry
   helpers as `place`, and the content box in the CSS-scale PNG. The
   service binds that frame to the tab, ref and revision to make the
-  observation. Older hosts omit the optional field. Takeover, `locate`,
+  observation. Older hosts omit the optional field. Takeover,
   response bodies and the Chromium traces and recordings answer
   `unsupported` on a hosted workspace.
 - Hosted refs include a scope and document revision (`e1~0.2`). A ref from
