@@ -8,12 +8,12 @@
 //! | workspace token| `CLAST_BROWSER_TOKEN`     | none: mint one with `<state dir>/owner-token` |
 //! | host token     | `CLAST_BROWSER_HOST_TOKEN`| none: an app that shows a workspace mints one |
 //!
-//! Start the daemon with the same paths:
-//! `clast-browserd --socket <state dir>/browser.sock --state-dir <state dir>`.
+//! [`Endpoint::ensure_service`] starts the daemon with the same paths when
+//! none answers: `clast-browserd --socket <socket> --state-dir <state dir>`.
 
 use std::path::{Path, PathBuf};
 
-use crate::{Client, Error, Result};
+use crate::{Client, Ensured, Error, Result, start};
 
 #[derive(Clone)]
 pub struct Endpoint {
@@ -79,6 +79,25 @@ impl Endpoint {
             host_token: token("CLAST_BROWSER_HOST_TOKEN"),
             state_dir,
         })
+    }
+
+    /// Starts the service when none answers on the socket, and replaces a
+    /// running one of another build that holds no session (how and where
+    /// it starts: `browser/README.md`, "Starting the service"). Without a state
+    /// dir there is nowhere to start one, so it only reports
+    /// [`Ensured::Off`]. A service that speaks no protocol of this client
+    /// and keeps sessions fails with [`crate::ErrorCode::ServiceOutdated`].
+    pub async fn ensure_service(&self) -> Result<Ensured> {
+        self.ensure_service_with(&start::daemon_path()).await
+    }
+
+    /// [`Endpoint::ensure_service`] starting `daemon` instead of the
+    /// resolved `clast-browserd`.
+    pub async fn ensure_service_with(&self, daemon: &Path) -> Result<Ensured> {
+        match &self.state_dir {
+            Some(state_dir) => start::ensure(&self.socket, state_dir, daemon).await,
+            None => Ok(Ensured::Off),
+        }
     }
 
     /// The configured workspace token, or a new workspace's token minted with

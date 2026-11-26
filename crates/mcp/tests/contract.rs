@@ -1841,3 +1841,35 @@ async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
         json!({ "tabs": claimed.0, "claims_lost": "true" })
     );
 }
+
+#[path = "../../../tests/support/build_daemon.rs"]
+mod build;
+
+/// #925: with no service running, the first tool call starts
+/// `clast-browserd` and succeeds; a call that needs no browser starts no
+/// Chromium.
+#[tokio::test]
+async fn the_first_call_starts_the_service() {
+    let daemon = build::build_daemon();
+    let state = tempfile::Builder::new()
+        .prefix("cb925")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = state.path().join("browser.sock");
+    let mut mcp = Mcp::start_with(|cmd| {
+        cmd.env_clear()
+            .env("CLAST_BROWSER_STATE_DIR", state.path())
+            .env("CLAST_BROWSERD", &daemon);
+    })
+    .await;
+    assert!(tokio::net::UnixStream::connect(&socket).await.is_err());
+    let tabs = mcp.ok("tabs", json!({})).await;
+    assert_eq!(tabs, "no open tabs");
+    assert!(tokio::net::UnixStream::connect(&socket).await.is_ok());
+    drop(mcp);
+    // Its session keeps the service running; stop it for the next test.
+    let _ = std::process::Command::new("pkill")
+        .args(["-TERM", "-f", "--"])
+        .arg(format!("--state-dir {}", state.path().display()))
+        .status();
+}

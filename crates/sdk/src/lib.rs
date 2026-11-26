@@ -18,8 +18,10 @@ use std::path::Path;
 
 mod endpoint;
 pub mod host;
+mod start;
 pub use clast_browser_protocol::settings;
 pub use endpoint::{Endpoint, HostedTokens};
+pub use start::Ensured;
 
 use base64::Engine as _;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

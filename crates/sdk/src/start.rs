@@ -1,0 +1,631 @@
+//! Starting the service when no one has (#925). [`Endpoint::ensure_service`]
+//! asks the socket for the service's [`ServerMessage::Status`]; when nothing
+//! answers, it takes `<state dir>/start.lock`, asks again, and starts
+//! `clast-browserd` outside the caller's process tree, then waits until it
+//! answers. Two clients starting at once start one service: the second
+//! finds the first one's service once it holds the lock.
+//!
+//! The service must outlive the agent that started it:
+//! - Linux: a transient user unit (`systemd-run --user`). On a host where
+//!   every agent runs in its own scope with `KillMode=control-group`, a
+//!   plain child dies with the agent. Without a user manager it falls back
+//!   to `setsid` and says so in `<state dir>/service.log`; that child still
+//!   dies with the agent's cgroup.
+//! - macOS: a launchd user agent (`launchctl bootstrap gui/<uid>`), else
+//!   `setsid`.
+//!
+//! A running service of another build is replaced only while it holds no
+//! session; with sessions the client uses it when their protocols overlap,
+//! and otherwise fails with [`ErrorCode::ServiceOutdated`] naming them.
+//!
+//! `CLAST_BROWSERD` names the daemon; by default it is `clast-browserd`
+//! next to the running executable, else on `PATH`.
+//! `CLAST_BROWSER_AUTOSTART=off` turns starting off.
+//!
+//! [`Endpoint::ensure_service`]: crate::Endpoint::ensure_service
+
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use clast_browser_protocol::{
+    BUILD_ID, ClientMessage, ErrorBody, ErrorCode, PROTOCOL_VERSION, ServerMessage, exe_build,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+use crate::{Error, Result};
+
+/// How long a started service gets to answer, and an old one to go.
+const START_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a status probe waits for its answer.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What [`crate::Endpoint::ensure_service`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ensured {
+    /// A service was already running, and this client can use it.
+    Running,
+    /// No service answered; this call started one.
+    Started,
+    /// A service of another build held no session; this call stopped it
+    /// and started its own.
+    Restarted,
+    /// Starting is off (`CLAST_BROWSER_AUTOSTART=off`).
+    Off,
+}
+
+/// What a running service said about itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Status {
+    pub protocol_min: u32,
+    pub protocol_max: u32,
+    pub build: String,
+    pub sessions: Vec<String>,
+}
+
+#[derive(Debug)]
+pub(crate) enum Probe {
+    /// Nothing listens: no socket file, or a dead service's.
+    Absent,
+    /// A service from before `status`: it refuses the probe. Used as is.
+    Legacy,
+    Running(Status),
+}
+
+/// What to do about a running service.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Plan {
+    Use,
+    /// Another build with no session: stop it and start this client's.
+    Restart,
+    /// No common protocol, and sessions keep it running.
+    Outdated(Vec<String>),
+}
+
+impl Status {
+    fn speaks_ours(&self) -> bool {
+        (self.protocol_min..=self.protocol_max).contains(&PROTOCOL_VERSION)
+    }
+
+    /// `daemon` is the [`exe_build`] of the daemon this client would start;
+    /// `None` when there is none, so nothing can replace the service.
+    /// "Another build" stands in for "newer": a service that speaks a newer
+    /// protocol than this client is never replaced by it, and no service
+    /// with sessions is.
+    pub(crate) fn plan(&self, daemon: Option<&str>) -> Plan {
+        let ours = self.speaks_ours();
+        let same = self.build == BUILD_ID || daemon.is_none_or(|d| d == self.build);
+        if ours && same {
+            return Plan::Use;
+        }
+        if self.sessions.is_empty() && self.protocol_max <= PROTOCOL_VERSION {
+            return Plan::Restart;
+        }
+        if ours {
+            Plan::Use
+        } else {
+            Plan::Outdated(self.sessions.clone())
+        }
+    }
+}
+
+fn outdated(status: &Status) -> Error {
+    let why = if status.sessions.is_empty() {
+        "and it is newer than this client".to_owned()
+    } else {
+        format!(
+            "and these sessions keep it from being restarted: {}",
+            status.sessions.join(", ")
+        )
+    };
+    Error::Service(ErrorBody {
+        code: ErrorCode::ServiceOutdated,
+        message: format!(
+            "the running clast-browserd ({}, protocol {}-{}) cannot serve this client (protocol {PROTOCOL_VERSION}), {why}",
+            status.build, status.protocol_min, status.protocol_max,
+        ),
+    })
+}
+
+/// One `status` round trip.
+pub(crate) async fn probe(socket: &Path) -> Result<Probe> {
+    let stream = match UnixStream::connect(socket).await {
+        Ok(stream) => stream,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(Probe::Absent);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    match round_trip(stream, &ClientMessage::Status).await? {
+        Some(ServerMessage::Status {
+            protocol_min,
+            protocol_max,
+            build,
+            sessions,
+        }) => Ok(Probe::Running(Status {
+            protocol_min,
+            protocol_max,
+            build,
+            sessions,
+        })),
+        _ => Ok(Probe::Legacy),
+    }
+}
+
+/// Sends `message` and reads one answer; `None` when the service closed
+/// without one or sent something this client cannot read.
+async fn round_trip(stream: UnixStream, message: &ClientMessage) -> Result<Option<ServerMessage>> {
+    let (read, mut write) = stream.into_split();
+    let mut line = serde_json::to_string(message).map_err(|e| Error::Protocol(e.to_string()))?;
+    line.push('\n');
+    write.write_all(line.as_bytes()).await?;
+    let mut answer = String::new();
+    let mut reader = BufReader::new(read);
+    let read = reader.read_line(&mut answer);
+    match tokio::time::timeout(PROBE_TIMEOUT, read).await {
+        Ok(Ok(_)) => Ok(serde_json::from_str(&answer).ok()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(Error::Protocol(
+            "the browser service did not answer a status request".into(),
+        )),
+    }
+}
+
+pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Result<Ensured> {
+    if autostart_off() {
+        return Ok(Ensured::Off);
+    }
+    // A service manager starts the daemon in another working directory.
+    let (socket, state_dir) = (
+        std::path::absolute(socket)?,
+        std::path::absolute(state_dir)?,
+    );
+    let (socket, state_dir) = (socket.as_path(), state_dir.as_path());
+    let build = resolve(daemon).and_then(|exe| exe_build(&exe));
+    let build = build.as_deref();
+    match probe(socket).await? {
+        Probe::Legacy => return Ok(Ensured::Running),
+        Probe::Running(status) => match status.plan(build) {
+            Plan::Use => return Ok(Ensured::Running),
+            Plan::Outdated(_) => return Err(outdated(&status)),
+            Plan::Restart => {}
+        },
+        Probe::Absent => {}
+    }
+    let _lock = StartLock::take(state_dir).await?;
+    // Someone may have started or replaced it while this call waited.
+    let restarted = match probe(socket).await? {
+        Probe::Legacy => return Ok(Ensured::Running),
+        Probe::Absent => false,
+        Probe::Running(status) => match status.plan(build) {
+            Plan::Use => return Ok(Ensured::Running),
+            Plan::Outdated(_) => return Err(outdated(&status)),
+            Plan::Restart => {
+                if !stop(socket, state_dir).await? {
+                    // A session appeared after the status: keep this one
+                    // if it can, as with sessions from the start.
+                    return match probe(socket).await? {
+                        Probe::Running(s) if !s.speaks_ours() => Err(outdated(&s)),
+                        _ => Ok(Ensured::Running),
+                    };
+                }
+                true
+            }
+        },
+    };
+    launch(daemon, socket, state_dir)?;
+    wait_until_running(socket, state_dir).await?;
+    Ok(if restarted {
+        Ensured::Restarted
+    } else {
+        Ensured::Started
+    })
+}
+
+fn autostart_off() -> bool {
+    std::env::var("CLAST_BROWSER_AUTOSTART").is_ok_and(|v| matches!(v.as_str(), "off" | "0"))
+}
+
+/// Asks the service to exit and waits until its socket stops answering.
+/// `false` when sessions keep it running.
+async fn stop(socket: &Path, state_dir: &Path) -> Result<bool> {
+    let token = tokio::fs::read_to_string(state_dir.join("owner-token")).await?;
+    let stream = UnixStream::connect(socket).await?;
+    let message = ClientMessage::Stop {
+        token: token.trim().to_owned(),
+    };
+    match round_trip(stream, &message).await? {
+        Some(ServerMessage::Stopping) => {}
+        Some(ServerMessage::Rejected { error }) if error.code == ErrorCode::ServiceBusy => {
+            return Ok(false);
+        }
+        Some(ServerMessage::Rejected { error }) => return Err(Error::Rejected(error)),
+        other => {
+            return Err(Error::Protocol(format!(
+                "expected the service to stop, got {other:?}"
+            )));
+        }
+    }
+    let deadline = Instant::now() + START_TIMEOUT;
+    // A probe that races the old listener's teardown can fail mid-exchange
+    // (reset, broken pipe); only a refused or missing socket means gone.
+    while !matches!(probe(socket).await, Ok(Probe::Absent)) {
+        if Instant::now() > deadline {
+            return Err(Error::Protocol(
+                "the old browser service did not exit after agreeing to stop".into(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(true)
+}
+
+async fn wait_until_running(socket: &Path, state_dir: &Path) -> Result<()> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        // The owner token is written before the socket accepts connections.
+        // Errors while the new daemon comes up are retried until the deadline.
+        if let Ok(Probe::Running(_) | Probe::Legacy) = probe(socket).await {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(Error::Protocol(format!(
+                "started clast-browserd, but it did not answer on {} within {}s; see {} or `journalctl --user -u {}`",
+                socket.display(),
+                START_TIMEOUT.as_secs(),
+                state_dir.join(LOG).display(),
+                unit_name(state_dir),
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Holds `<state dir>/start.lock` while it lives.
+struct StartLock {
+    _file: std::fs::File,
+}
+
+impl StartLock {
+    async fn take(state_dir: &Path) -> Result<Self> {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(state_dir)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(state_dir.join("start.lock"))?;
+        let deadline = Instant::now() + START_TIMEOUT * 2;
+        loop {
+            // SAFETY: flock on a descriptor this function owns.
+            let rc = unsafe {
+                libc::flock(
+                    std::os::fd::AsRawFd::as_raw_fd(&file),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(e.into());
+            }
+            if Instant::now() > deadline {
+                return Err(Error::Protocol(
+                    "another client has been starting the browser service for too long".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+/// The daemon to start: `CLAST_BROWSERD`, else `clast-browserd` next to
+/// this executable, else on `PATH`.
+pub(crate) fn daemon_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CLAST_BROWSERD").filter(|p| !p.is_empty()) {
+        return path.into();
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join("clast-browserd")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| "clast-browserd".into())
+}
+
+/// `daemon` as a file: itself when it names a path, else found on `PATH`.
+fn resolve(daemon: &Path) -> Option<PathBuf> {
+    if daemon.components().count() > 1 {
+        return Some(daemon.to_owned());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(daemon))
+        .find(|p| p.is_file())
+}
+
+const LOG: &str = "service.log";
+
+/// Unit (Linux) or launchd label suffix: one service per state dir.
+fn unit_name(state_dir: &Path) -> String {
+    // FNV-1a: stable across builds, unlike std's hasher.
+    let hash = state_dir
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("clast-browser-{:08x}", hash as u32)
+}
+
+/// The variables the daemon reads, minus the clients' credentials.
+fn daemon_env() -> Vec<(String, String)> {
+    std::env::vars()
+        .filter(|(k, _)| {
+            (k.starts_with("CLAST_BROWSER_")
+                && !matches!(
+                    k.as_str(),
+                    "CLAST_BROWSER_TOKEN"
+                        | "CLAST_BROWSER_HOST_TOKEN"
+                        | "CLAST_BROWSER_AGENT_LABEL"
+                ))
+                || matches!(k.as_str(), "XDG_CACHE_HOME" | "PORTLESS_ROUTES")
+        })
+        .collect()
+}
+
+fn launch(daemon: &Path, socket: &Path, state_dir: &Path) -> Result<()> {
+    let args = [
+        "--socket".as_ref(),
+        socket.as_os_str(),
+        "--state-dir".as_ref(),
+        state_dir.as_os_str(),
+    ];
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(state_dir.join(LOG))?;
+    match managed(daemon, &args, state_dir) {
+        Ok(how) => {
+            let line = format!("{STARTED} {} as {how}\n", daemon.display());
+            std::io::Write::write_all(&mut log, line.as_bytes())?;
+            Ok(())
+        }
+        Err(why) => detached(daemon, &args, log, &why),
+    }
+}
+
+/// Starts each line the client logs when it starts the daemon.
+const STARTED: &str = "clast-browser: started";
+
+#[cfg(target_os = "linux")]
+fn managed(
+    daemon: &Path,
+    args: &[&std::ffi::OsStr],
+    state_dir: &Path,
+) -> std::result::Result<&'static str, String> {
+    let mut cmd = std::process::Command::new("systemd-run");
+    cmd.args(["--user", "--quiet", "--collect", "--unit"])
+        .arg(unit_name(state_dir));
+    for (k, v) in daemon_env() {
+        cmd.arg(format!("--setenv={k}={v}"));
+    }
+    cmd.arg("--").arg(daemon).args(args);
+    run_quietly(cmd, "systemd-run --user")?;
+    Ok("a systemd user unit")
+}
+
+#[cfg(target_os = "macos")]
+fn managed(
+    daemon: &Path,
+    args: &[&std::ffi::OsStr],
+    state_dir: &Path,
+) -> std::result::Result<&'static str, String> {
+    let label = format!("dev.clast.browser.{}", unit_name(state_dir));
+    let domain = format!("gui/{}", unsafe { libc::getuid() });
+    let log = state_dir.join(LOG);
+    let mut argv = vec![daemon.as_os_str()];
+    argv.extend_from_slice(args);
+    let plist = launchd_plist(&label, &argv, &log, &daemon_env());
+    let path = state_dir.join("launchd.plist");
+    std::fs::write(&path, plist).map_err(|e| format!("{}: {e}", path.display()))?;
+    // A label stays loaded after its daemon exits; unload it first.
+    let mut bootout = std::process::Command::new("launchctl");
+    bootout.arg("bootout").arg(format!("{domain}/{label}"));
+    let _ = run_quietly(bootout, "launchctl bootout");
+    let mut bootstrap = std::process::Command::new("launchctl");
+    bootstrap.arg("bootstrap").arg(&domain).arg(&path);
+    run_quietly(bootstrap, "launchctl bootstrap")?;
+    Ok("a launchd user agent")
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_plist(
+    label: &str,
+    argv: &[&std::ffi::OsStr],
+    log: &Path,
+    env: &[(String, String)],
+) -> String {
+    fn esc(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+    let string = |s: &str| format!("<string>{}</string>", esc(s));
+    let args: String = argv.iter().map(|a| string(&a.to_string_lossy())).collect();
+    let vars: String = env
+        .iter()
+        .map(|(k, v)| format!("<key>{}</key>{}", esc(k), string(v)))
+        .collect();
+    let log = string(&log.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key>{label}
+<key>ProgramArguments</key><array>{args}</array>
+<key>EnvironmentVariables</key><dict>{vars}</dict>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><false/>
+<key>StandardOutPath</key>{log}
+<key>StandardErrorPath</key>{log}
+</dict></plist>
+"#,
+        label = string(label),
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn managed(
+    _: &Path,
+    _: &[&std::ffi::OsStr],
+    _: &Path,
+) -> std::result::Result<&'static str, String> {
+    Err("no service manager on this OS".into())
+}
+
+/// Runs `cmd` to completion; its output is the error when it fails.
+fn run_quietly(mut cmd: std::process::Command, what: &str) -> std::result::Result<(), String> {
+    let out = cmd
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("{what}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(format!("{what}: {}: {}", out.status, err.trim()))
+}
+
+/// The fallback: a child in its own session, so it leaves the caller's
+/// terminal and process group, logging to `<state dir>/service.log`.
+fn detached(
+    daemon: &Path,
+    args: &[&std::ffi::OsStr],
+    mut log: std::fs::File,
+    why: &str,
+) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    writeln!(
+        log,
+        "{STARTED} {} with setsid ({why}), so it ends with the caller's cgroup",
+        daemon.display()
+    )?;
+    let mut cmd = std::process::Command::new(daemon);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    // SAFETY: setsid is async-signal-safe and touches no memory.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Error::Protocol(format!("start {}: {e}", daemon.display())))?;
+    // Reaps it whenever it exits, so it never lingers as a zombie.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(min: u32, max: u32, build: &str, sessions: &[&str]) -> Status {
+        Status {
+            protocol_min: min,
+            protocol_max: max,
+            build: build.into(),
+            sessions: sessions.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn same_build_is_used() {
+        let v = PROTOCOL_VERSION;
+        assert_eq!(status(v, v, BUILD_ID, &[]).plan(Some("ours")), Plan::Use);
+        assert_eq!(
+            status(v, v, BUILD_ID, &["w1"]).plan(Some("ours")),
+            Plan::Use
+        );
+    }
+
+    #[test]
+    fn another_build_without_sessions_is_restarted() {
+        let v = PROTOCOL_VERSION;
+        assert_eq!(status(v, v, "old", &[]).plan(Some("ours")), Plan::Restart);
+        assert_eq!(
+            status(v - 1, v - 1, "old", &[]).plan(Some("ours")),
+            Plan::Restart
+        );
+    }
+
+    #[test]
+    fn sessions_keep_an_old_service_that_still_speaks_our_protocol() {
+        let v = PROTOCOL_VERSION;
+        assert_eq!(
+            status(v - 1, v, "old", &["w1"]).plan(Some("ours")),
+            Plan::Use
+        );
+    }
+
+    #[test]
+    fn sessions_keep_an_old_service_without_our_protocol_and_fail() {
+        let v = PROTOCOL_VERSION;
+        let plan = status(v - 1, v - 1, "old", &["w1", "w2"]).plan(Some("ours"));
+        assert_eq!(plan, Plan::Outdated(vec!["w1".into(), "w2".into()]));
+    }
+
+    #[test]
+    fn a_newer_service_is_never_replaced() {
+        let v = PROTOCOL_VERSION;
+        assert_eq!(status(v, v + 1, "new", &[]).plan(Some("ours")), Plan::Use);
+        assert!(matches!(
+            status(v + 1, v + 1, "new", &["w1"]).plan(Some("ours")),
+            Plan::Outdated(_)
+        ));
+    }
+
+    /// Daemons of one crate version tell their builds apart by executable.
+    #[test]
+    fn a_daemon_built_from_the_installed_file_is_used_and_another_is_replaced() {
+        let v = PROTOCOL_VERSION;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("clast-browserd");
+        std::fs::write(&exe, "old").unwrap();
+        let running = exe_build(&exe).unwrap();
+        let same = status(v, v, &running, &[]);
+        assert_eq!(same.plan(exe_build(&exe).as_deref()), Plan::Use);
+        // An update replaces the file the running daemon was started from.
+        std::fs::write(&exe, "newer build").unwrap();
+        assert_eq!(same.plan(exe_build(&exe).as_deref()), Plan::Restart);
+        // With no daemon to start, nothing replaces it.
+        assert_eq!(same.plan(None), Plan::Use);
+    }
+
+    #[test]
+    fn units_differ_by_state_dir() {
+        let a = unit_name(Path::new("/a"));
+        assert_eq!(a, unit_name(Path::new("/a")));
+        assert_ne!(a, unit_name(Path::new("/b")));
+        assert!(a.starts_with("clast-browser-"));
+    }
+}

@@ -25,6 +25,35 @@ pub mod settings;
 /// receives an [`ServerMessage::Event`].
 pub const PROTOCOL_VERSION: u32 = 3;
 
+/// The oldest protocol a service of this build still accepts in `hello`.
+/// A client whose [`PROTOCOL_VERSION`] lies in a running service's range
+/// can keep using it; [`ServerMessage::Status`] reports the range.
+pub const PROTOCOL_MIN: u32 = 3;
+
+/// Names the build: `CLAST_BROWSER_BUILD` at compile time, else the crate
+/// version. Builds of one crate version share it, so a daemon reports
+/// [`exe_build`] instead; a service run inside another program reports this.
+pub const BUILD_ID: &str = match option_env!("CLAST_BROWSER_BUILD") {
+    Some(build) => build,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+/// The build of the executable at `exe`: [`BUILD_ID`] plus the file's size
+/// and modification time, so a daemon rebuilt or reinstalled under one
+/// crate version reads as another build. A daemon records it for itself at
+/// start, before the file can be replaced; a client computes it for the
+/// daemon it would start and compares.
+pub fn exe_build(exe: &std::path::Path) -> Option<String> {
+    let meta = std::fs::metadata(exe).ok()?;
+    let modified = meta.modified().ok()?;
+    let modified = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!(
+        "{BUILD_ID}+{:x}.{:x}",
+        meta.len(),
+        modified.as_nanos()
+    ))
+}
+
 /// Milliseconds on the machine-wide clock that host and service share for
 /// [`ServerMessage::HostCall`]'s `deadline_mono_ms`: `CLOCK_UPTIME_RAW` on
 /// macOS, `CLOCK_MONOTONIC` on other Unix. Every process on the machine
@@ -115,6 +144,19 @@ pub enum ClientMessage {
         tab: String,
         event: HostEvent,
     },
+    /// Asks a service which protocols and build it runs and which sessions
+    /// it holds, before any `hello`; answered by [`ServerMessage::Status`].
+    /// Carries no protocol version and stays readable by every later
+    /// service, so a client can find out whether it can talk to one.
+    Status,
+    /// Asks the service to exit, with the owner token, so a client of a
+    /// different build can start its own. Answered by
+    /// [`ServerMessage::Stopping`], or rejected with
+    /// [`ErrorCode::ServiceBusy`] while any session, active or settled,
+    /// exists. Stable like [`ClientMessage::Status`].
+    Stop {
+        token: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -126,6 +168,19 @@ pub enum ServerMessage {
     Rejected {
         error: ErrorBody,
     },
+    /// The answer to [`ClientMessage::Status`]; the service then closes.
+    Status {
+        /// The `hello` protocols it accepts, `protocol_min..=protocol_max`.
+        protocol_min: u32,
+        protocol_max: u32,
+        /// Its [`exe_build`], or [`BUILD_ID`] when it runs inside another
+        /// program.
+        build: String,
+        /// Every session it holds, active or settled, by id.
+        sessions: Vec<String>,
+    },
+    /// The answer to [`ClientMessage::Stop`]: the service exits next.
+    Stopping,
     Response {
         id: u64,
         result: Outcome,
@@ -2726,6 +2781,12 @@ pub enum ErrorCode {
     /// The workspace holds [`MAX_RECEIPTS`] receipts, so it takes no new
     /// action id until some expire; nothing ran.
     ReceiptsFull,
+    /// [`ClientMessage::Stop`] while sessions exist; the message names them.
+    ServiceBusy,
+    /// The running service speaks no protocol this client does, and its
+    /// sessions keep it from being restarted; the message names them.
+    /// End them (`clast-browser sessions end`) or let them be reaped.
+    ServiceOutdated,
     Engine,
     /// A code this client does not know yet, from a newer service. New
     /// codes are added without a protocol version change; the message
@@ -3191,6 +3252,47 @@ mod tests {
             serde_json::to_string(&reply).unwrap(),
             r#"{"kind":"sessions","sessions":[{"id":"w1","created_ms":5,"agents":1,"tabs":2,"provenance":"explicit","state":"ending"}]}"#
         );
+    }
+
+    /// `status` and `stop` must stay readable by every later service: a
+    /// client probes with them before it knows the service's protocol.
+    #[test]
+    fn service_control_messages_on_the_wire() {
+        for (message, line) in [
+            (ClientMessage::Status, r#"{"type":"status"}"#),
+            (
+                ClientMessage::Stop { token: "o".into() },
+                r#"{"type":"stop","token":"o"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&message).unwrap(), line);
+            assert_eq!(
+                serde_json::from_str::<ClientMessage>(line).unwrap(),
+                message
+            );
+        }
+        let status: ServerMessage = serde_json::from_str(
+            r#"{"type":"status","protocol_min":3,"protocol_max":4,"build":"b","sessions":["w1"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            status,
+            ServerMessage::Status {
+                protocol_min: 3,
+                protocol_max: 4,
+                build: "b".into(),
+                sessions: vec!["w1".into()],
+            }
+        );
+        for (code, name) in [
+            (ErrorCode::ServiceBusy, "service_busy"),
+            (ErrorCode::ServiceOutdated, "service_outdated"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&code).unwrap(),
+                format!(r#""{name}""#)
+            );
+        }
     }
 
     #[test]

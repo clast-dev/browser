@@ -10,7 +10,7 @@
 //! call downloads again.
 //!
 //! ```text
-//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-reap-after TIME] [--scan-ports on|off] [--port-range START-END]
+//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-reap-after TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
 //! clast-browserd --install [--cache-dir DIR]
 //! clast-browserd --update MANIFEST-URL [--cache-dir DIR]
 //! ```
@@ -46,6 +46,10 @@
 //! (`mcp_auto`) once no agent has been connected for that long (default
 //! `24h`, `off` never); explicit sessions are never reaped. `clast-browser
 //! sessions` lists and ends sessions.
+//! `--service-exit-idle-after` stops the daemon itself once it has had no
+//! session and no connected client for that long (default `30m`, `off`
+//! never). Settled sessions keep it running. A client that finds no daemon
+//! starts one again (`Endpoint::ensure_service`).
 //!
 //! The owner token is written to `DIR/owner-token` (mode 0600) before the
 //! socket accepts connections. `CLAST_BROWSER_NO_SANDBOX=1` disables the
@@ -84,7 +88,7 @@ struct Args {
     settings: Settings,
 }
 
-const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-reap-after TIME] [--scan-ports on|off] [--port-range START-END]
+const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-reap-after TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
        clast-browserd --install [--cache-dir DIR]
        clast-browserd --update MANIFEST-URL [--cache-dir DIR]";
 
@@ -96,6 +100,7 @@ struct Settings {
     max_loaded_tabs: Option<usize>,
     exit_idle_after: Option<Duration>,
     reap_sessions_after: Option<Duration>,
+    service_exit_idle_after: Option<Duration>,
     report: Vec<Setting>,
 }
 
@@ -109,6 +114,7 @@ fn resolve_settings(
         max_loaded_tabs: None,
         exit_idle_after: None,
         reap_sessions_after: None,
+        service_exit_idle_after: None,
         report: Vec::new(),
     };
     for (key, flag) in Key::ALL.into_iter().zip(flags) {
@@ -120,6 +126,7 @@ fn resolve_settings(
             (Key::ExitIdleAfter, Parsed::Time(t)) => out.exit_idle_after = t,
             (Key::MaxLoaded, Parsed::Count(n)) => out.max_loaded_tabs = n,
             (Key::ReapAfter, Parsed::Time(t)) => out.reap_sessions_after = t,
+            (Key::ServiceExitIdleAfter, Parsed::Time(t)) => out.service_exit_idle_after = t,
             // The service uses these directly from the effective settings.
             (Key::ScanPorts, Parsed::Switch(_)) | (Key::PortRange, Parsed::PortRange(..)) => {}
             _ => unreachable!("each key parses to its own kind"),
@@ -151,6 +158,7 @@ fn parse_args() -> Result<Mode, String> {
     let mut session_reap_after = None;
     let mut scan_ports = None;
     let mut port_range = None;
+    let mut service_exit_idle_after = None;
     let mut update = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
@@ -166,6 +174,7 @@ fn parse_args() -> Result<Mode, String> {
             Some("--session-reap-after") => &mut session_reap_after,
             Some("--scan-ports") => &mut scan_ports,
             Some("--port-range") => &mut port_range,
+            Some("--service-exit-idle-after") => &mut service_exit_idle_after,
             Some("--update") => &mut update,
             Some("--install") => {
                 install = true;
@@ -208,6 +217,7 @@ fn parse_args() -> Result<Mode, String> {
             text(session_reap_after),
             text(scan_ports),
             text(port_range),
+            text(service_exit_idle_after),
         ],
     )?;
     Ok(Mode::Serve(Args {
@@ -381,6 +391,13 @@ async fn run(args: Args) -> Result<(), String> {
         settings: args.settings.report,
     };
     let (service, owner_token) = Service::unstarted(NAME, CAPABILITIES, config);
+    // Read now: an update may replace the file while this daemon runs.
+    if let Some(build) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| clast_browser_protocol::exe_build(&exe))
+    {
+        service.set_build(build);
+    }
 
     let token_path = args.state_dir.join("owner-token");
     let _ = std::fs::remove_file(&token_path);
@@ -422,8 +439,22 @@ async fn run(args: Args) -> Result<(), String> {
             None => std::future::pending().await,
         }
     };
+    let leaving = async {
+        match args.settings.service_exit_idle_after {
+            Some(idle) => service.clone().exit_when_unused(idle).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         r = service.clone().serve(listener) => r.map_err(|e| e.to_string()),
+        () = leaving => {
+            eprintln!("clast-browserd: no session or client, exiting");
+            Ok(())
+        }
+        () = service.stop_requested() => {
+            eprintln!("clast-browserd: stopped by a client of another build");
+            Ok(())
+        }
         () = unloading => Ok(()),
         () = exiting => Ok(()),
         () = reaping => Ok(()),
@@ -448,6 +479,10 @@ mod tests {
             tabs.reap_sessions_after,
             Some(Duration::from_secs(24 * 3600))
         );
+        assert_eq!(
+            tabs.service_exit_idle_after,
+            Some(Duration::from_secs(1800))
+        );
         assert!(
             tabs.report
                 .iter()
@@ -471,7 +506,9 @@ mod tests {
         let sources: Vec<_> = tabs.report.iter().map(|s| s.source.as_str()).collect();
         assert_eq!(
             sources,
-            ["default", "file", "flag", "default", "default", "default"]
+            [
+                "default", "file", "flag", "default", "default", "default", "default"
+            ]
         );
     }
 }

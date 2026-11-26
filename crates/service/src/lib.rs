@@ -26,10 +26,11 @@ use clast_browser_engine::{
 };
 use clast_browser_protocol::settings::Setting;
 use clast_browser_protocol::{
-    Area, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog, DialogKind,
-    ErrorBody, ErrorCode, Joinable, Level, NetworkLog, NetworkRequest, Notice, Op, Outcome,
-    PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity, ResponseBody, Role, ServerMessage,
-    SessionInfo, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine, monotonic_now_ms,
+    Area, BUILD_ID, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog,
+    DialogKind, ErrorBody, ErrorCode, Joinable, Level, NetworkLog, NetworkRequest, Notice, Op,
+    Outcome, PROTOCOL_MIN, PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity, ResponseBody, Role,
+    ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine,
+    monotonic_now_ms,
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
 use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
@@ -186,6 +187,12 @@ pub struct Service<E: Engine> {
     /// For the tasks that close a session after its grace.
     me: std::sync::Weak<Self>,
     dev_servers: dev_servers::Discovery,
+    /// Open connections of any kind, for [`Service::exit_when_unused`].
+    clients: Arc<std::sync::atomic::AtomicUsize>,
+    /// Set by an accepted [`ClientMessage::Stop`].
+    stop: tokio::sync::Notify,
+    /// What [`ClientMessage::Status`] reports as the build.
+    build: std::sync::Mutex<String>,
 }
 
 /// What a token grants in a service on engine `E`.
@@ -229,6 +236,13 @@ fn workspaces<W>(grants: &HashMap<[u8; 32], Grant<W>>) -> Vec<Arc<WorkspaceEntry
             _ => None,
         })
         .collect()
+}
+
+/// Every session's id, active or settled, in creation order.
+fn session_ids<W>(grants: &HashMap<[u8; 32], Grant<W>>) -> Vec<String> {
+    let mut ids: Vec<_> = workspaces(grants).iter().map(|w| w.id.clone()).collect();
+    ids.sort_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
+    ids
 }
 
 /// The running browser, if any, and the generation of the last one started.
@@ -603,6 +617,9 @@ impl<E: Engine> Service<E> {
             settings: config.settings,
             end_grace: std::sync::Mutex::new(sessions::END_GRACE),
             me: me.clone(),
+            clients: Arc::default(),
+            stop: tokio::sync::Notify::new(),
+            build: std::sync::Mutex::new(BUILD_ID.to_owned()),
         });
         (service, owner)
     }
@@ -640,6 +657,60 @@ impl<E: Engine> Service<E> {
             .as_ref()
             .filter(|r| !r.engine.exited())
             .map(|r| r.generation)
+    }
+
+    async fn session_ids(&self) -> Vec<String> {
+        session_ids(&*self.grants.read().await)
+    }
+
+    /// Answers [`ClientMessage::Stop`]: only the owner, and only while no
+    /// session exists. The grants stay read-locked until the stop is
+    /// signalled, so no session is created in between. The acknowledgement
+    /// is written first: once signalled, the daemon exits and may cancel
+    /// this connection.
+    async fn stop(
+        &self,
+        token: &str,
+        write: &mut tokio::net::unix::OwnedWriteHalf,
+    ) -> std::io::Result<()> {
+        let grants = self.grants.read().await;
+        if !matches!(grants.get(&digest(token)), Some(Grant::Owner)) {
+            return reject(write, ErrorCode::Unauthorized, "stop needs the owner token").await;
+        }
+        let ids = session_ids(&grants);
+        if !ids.is_empty() {
+            let message = format!("sessions keep the service running: {}", ids.join(", "));
+            return reject(write, ErrorCode::ServiceBusy, message).await;
+        }
+        send(write, &ServerMessage::Stopping).await?;
+        write.shutdown().await?;
+        self.stop.notify_one();
+        drop(grants);
+        Ok(())
+    }
+
+    /// Resolves once a client asked the service to stop
+    /// ([`ClientMessage::Stop`]); the daemon then exits.
+    pub async fn stop_requested(&self) {
+        self.stop.notified().await;
+    }
+
+    /// Resolves once the service has held no session and had no open
+    /// connection for `idle`; the daemon then exits. Settled sessions count
+    /// as sessions. Checks every quarter of `idle`, at least every minute.
+    pub async fn exit_when_unused(self: Arc<Self>, idle: Duration) {
+        let mut tick = tokio::time::interval(check_period(idle));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut since = Instant::now();
+        loop {
+            tick.tick().await;
+            let clients = self.clients.load(std::sync::atomic::Ordering::Relaxed);
+            if clients > 0 || !workspaces(&*self.grants.read().await).is_empty() {
+                since = Instant::now();
+            } else if since.elapsed() >= idle {
+                return;
+            }
+        }
     }
 
     /// Stops the browser after no workspace call has run for `idle`. The
@@ -1018,8 +1089,10 @@ impl<E: Engine> Service<E> {
                 continue; // too many unauthenticated peers: drop this one
             };
             let service = self.clone();
+            let client = Connected::count(&self.clients);
             tokio::spawn(async move {
                 let _ = service.connection(stream, permit).await;
+                drop(client);
             });
         }
     }
@@ -1041,12 +1114,12 @@ impl<E: Engine> Service<E> {
         };
         let grant = match hello? {
             Some(Ok(ClientMessage::Hello { protocol, token })) => {
-                if protocol != PROTOCOL_VERSION {
+                if !(PROTOCOL_MIN..=PROTOCOL_VERSION).contains(&protocol) {
                     return reject(
                         &mut write,
                         ErrorCode::BadRequest,
                         format!(
-                            "protocol {protocol} unsupported, service speaks {PROTOCOL_VERSION}"
+                            "protocol {protocol} unsupported, service speaks {PROTOCOL_MIN} to {PROTOCOL_VERSION}"
                         ),
                     )
                     .await;
@@ -1059,9 +1132,9 @@ impl<E: Engine> Service<E> {
                 }
             }
             Some(Ok(ClientMessage::Pair { protocol })) => {
-                if protocol != PROTOCOL_VERSION {
+                if !(PROTOCOL_MIN..=PROTOCOL_VERSION).contains(&protocol) {
                     let e = format!(
-                        "protocol {protocol} unsupported, service speaks {PROTOCOL_VERSION}"
+                        "protocol {protocol} unsupported, service speaks {PROTOCOL_MIN} to {PROTOCOL_VERSION}"
                     );
                     return reject(&mut write, ErrorCode::BadRequest, e).await;
                 }
@@ -1078,6 +1151,18 @@ impl<E: Engine> Service<E> {
                     .host_connection(protocol, &token, &engine, &capabilities, handshake, peer)
                     .await;
             }
+            Some(Ok(ClientMessage::Status)) => {
+                let sessions = self.session_ids().await;
+                let status = ServerMessage::Status {
+                    protocol_min: PROTOCOL_MIN,
+                    protocol_max: PROTOCOL_VERSION,
+                    build: lock(&self.build).clone(),
+                    sessions,
+                };
+                send(&mut write, &status).await?;
+                return write.shutdown().await;
+            }
+            Some(Ok(ClientMessage::Stop { token })) => return self.stop(&token, &mut write).await,
             Some(Ok(_)) => {
                 return reject(
                     &mut write,
@@ -1158,8 +1243,10 @@ impl<E: Engine> Service<E> {
             tokio::net::unix::OwnedWriteHalf,
         ),
     ) -> std::io::Result<()> {
-        if protocol != PROTOCOL_VERSION {
-            let e = format!("protocol {protocol} unsupported, service speaks {PROTOCOL_VERSION}");
+        if !(PROTOCOL_MIN..=PROTOCOL_VERSION).contains(&protocol) {
+            let e = format!(
+                "protocol {protocol} unsupported, service speaks {PROTOCOL_MIN} to {PROTOCOL_VERSION}"
+            );
             return reject(&mut write, ErrorCode::BadRequest, e).await;
         }
         let grant = self.grants.read().await.get(&digest(token)).cloned();
@@ -1301,7 +1388,9 @@ impl<E: Engine> Service<E> {
                 Ok(
                     ClientMessage::Hello { .. }
                     | ClientMessage::HostHello { .. }
-                    | ClientMessage::Pair { .. },
+                    | ClientMessage::Pair { .. }
+                    | ClientMessage::Status
+                    | ClientMessage::Stop { .. },
                 ) => {
                     return reject(&mut write, ErrorCode::BadRequest, "already authenticated")
                         .await;
@@ -2997,6 +3086,12 @@ impl<E: Engine> Service<E> {
     /// How long an ending session waits for [`Op::CancelEnd`] (10 s unless
     /// set), for sessions that start ending from now on.
     #[doc(hidden)]
+    /// The build `status` reports; the daemon sets its own
+    /// [`clast_browser_protocol::exe_build`].
+    pub fn set_build(&self, build: String) {
+        *lock(&self.build) = build;
+    }
+
     pub fn set_end_grace(&self, grace: Duration) {
         *lock(&self.end_grace) = grace;
     }
@@ -3366,6 +3461,22 @@ async fn send(
     let mut line = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
     line.push(b'\n');
     write.write_all(&line).await
+}
+
+/// Counts one open connection while it lives.
+struct Connected(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Connected {
+    fn count(clients: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        clients.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(clients.clone())
+    }
+}
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 async fn reject(

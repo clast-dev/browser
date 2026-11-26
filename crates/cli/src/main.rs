@@ -231,10 +231,14 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     if args.first() == Some(&"config") {
         return config(&endpoint, args).await;
     }
+    // Every other command talks to the service: start it if needed (#925),
+    // after the checks that need no service.
     if args.first() == Some(&"sessions") {
+        endpoint.ensure_service().await?;
         return sessions(&endpoint, args).await;
     }
     if args == ["workspace"] {
+        endpoint.ensure_service().await?;
         let token = Endpoint {
             token: None,
             ..endpoint
@@ -249,6 +253,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             "set CLAST_BROWSER_TOKEN first: eval \"$(clast-browser workspace)\"".into(),
         )));
     };
+    endpoint.ensure_service().await?;
     let mut c = Client::connect(&endpoint.socket, &token).await?;
     if let Some(action) = action {
         c.set_action(action);

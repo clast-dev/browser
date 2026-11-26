@@ -917,6 +917,8 @@ impl Session {
 
     async fn client(&mut self) -> Result<&mut Client, Error> {
         if self.client.is_none() {
+            // The first call of the first agent starts the service (#925).
+            self.endpoint.ensure_service().await?;
             let token = self.workspace_token().await?;
             match Client::connect(&self.endpoint.socket, &token).await {
                 Ok(client) => self.client = Some(client),

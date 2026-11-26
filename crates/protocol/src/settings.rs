@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 /// The file's name inside the state directory.
 pub const FILE_NAME: &str = "settings.toml";
 
-const SECTIONS: [&str; 5] = ["sessions", "tabs", "journal", "view", "newtab"];
+const SECTIONS: [&str; 6] = ["sessions", "tabs", "journal", "view", "newtab", "service"];
 
 /// One setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,16 +40,18 @@ pub enum Key {
     ReapAfter,
     ScanPorts,
     PortRange,
+    ServiceExitIdleAfter,
 }
 
 impl Key {
-    pub const ALL: [Key; 6] = [
+    pub const ALL: [Key; 7] = [
         Key::UnloadIdleAfter,
         Key::ExitIdleAfter,
         Key::MaxLoaded,
         Key::ReapAfter,
         Key::ScanPorts,
         Key::PortRange,
+        Key::ServiceExitIdleAfter,
     ];
 
     /// `section.key`, as the file and `clast-browser config` name it.
@@ -61,6 +63,7 @@ impl Key {
             Key::ReapAfter => "sessions.reap_after",
             Key::ScanPorts => "newtab.scan_ports",
             Key::PortRange => "newtab.port_range",
+            Key::ServiceExitIdleAfter => "service.exit_idle_after",
         }
     }
 
@@ -73,6 +76,7 @@ impl Key {
             Key::ReapAfter => "--session-reap-after",
             Key::ScanPorts => "--scan-ports",
             Key::PortRange => "--port-range",
+            Key::ServiceExitIdleAfter => "--service-exit-idle-after",
         }
     }
 
@@ -85,6 +89,7 @@ impl Key {
             Key::ReapAfter => "CLAST_BROWSER_SESSION_REAP_AFTER",
             Key::ScanPorts => "CLAST_BROWSER_SCAN_PORTS",
             Key::PortRange => "CLAST_BROWSER_PORT_RANGE",
+            Key::ServiceExitIdleAfter => "CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER",
         }
     }
 
@@ -96,6 +101,7 @@ impl Key {
             Key::ReapAfter => "24h",
             Key::ScanPorts => "on",
             Key::PortRange => "3000-9999",
+            Key::ServiceExitIdleAfter => "30m",
         }
     }
 
@@ -106,9 +112,10 @@ impl Key {
     /// Checks `text` for this key.
     pub fn parse(self, text: &str) -> Result<Parsed, String> {
         match self {
-            Key::UnloadIdleAfter | Key::ExitIdleAfter | Key::ReapAfter => {
-                parse_time(text).map(Parsed::Time)
-            }
+            Key::UnloadIdleAfter
+            | Key::ExitIdleAfter
+            | Key::ReapAfter
+            | Key::ServiceExitIdleAfter => parse_time(text).map(Parsed::Time),
             Key::MaxLoaded => parse_count(text).map(Parsed::Count),
             Key::ScanPorts => match text {
                 "on" => Ok(Parsed::Switch(true)),

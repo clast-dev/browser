@@ -1,0 +1,295 @@
+//! #925: a client that finds no service starts `clast-browserd` itself, and
+//! the started service outlives the client.
+
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+use tokio::time::{Instant, sleep};
+
+#[path = "../../../tests/support/build_daemon.rs"]
+mod build;
+
+/// Exits on its own soon after the test stops using it.
+const SETTINGS: &str = "[service]\nexit_idle_after = \"2s\"\n";
+
+fn state_dir() -> tempfile::TempDir {
+    // Unix socket paths are short; keep the temp dir out of long TMPDIRs.
+    let dir = tempfile::Builder::new()
+        .prefix("cb925")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::write(dir.path().join("settings.toml"), SETTINGS).unwrap();
+    dir
+}
+
+fn cli(state: &Path, daemon: &Path, args: &[&str]) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_clast-browser"));
+    cmd.args(args)
+        .env_clear()
+        .env("CLAST_BROWSER_STATE_DIR", state)
+        .env("CLAST_BROWSERD", daemon);
+    cmd
+}
+
+async fn run(state: &Path, daemon: &Path, args: &[&str]) -> Output {
+    cli(state, daemon, args).output().await.unwrap()
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "status {:?}\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+async fn answers(socket: &Path) -> bool {
+    tokio::net::UnixStream::connect(socket).await.is_ok()
+}
+
+async fn wait_for(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done().await {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Stops any daemon serving `state`, for tests whose sessions keep it up.
+fn stop_daemons(state: &Path) {
+    let _ = std::process::Command::new("pkill")
+        .args(["-TERM", "-f", "--"])
+        .arg(format!("--state-dir {}", state.display()))
+        .status();
+}
+
+/// The starts the clients logged, by how (`setsid`, `systemd user unit`).
+fn starts(state: &Path, how: &str) -> usize {
+    std::fs::read_to_string(state.join("service.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with("clast-browser: started") && l.contains(how))
+        .count()
+}
+
+#[tokio::test]
+async fn a_cli_call_starts_the_service_over_a_stale_socket_and_it_exits_when_unused() {
+    let daemon = build::build_daemon();
+    let dir = state_dir();
+    let state = dir.path();
+    let socket = state.join("browser.sock");
+    // A dead daemon's socket file: present, with no listener.
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    assert!(socket.exists() && !answers(&socket).await);
+
+    let out = run(state, &daemon, &["sessions", "list"]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(answers(&socket).await, "the service keeps running");
+    assert_eq!(starts(state, ""), 1);
+
+    let out = run(state, &daemon, &["sessions", "list"]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(starts(state, ""), 1, "the running service is reused");
+
+    // No session and no client: it exits after `service.exit_idle_after`.
+    wait_for("the idle service to exit", async || !answers(&socket).await).await;
+}
+
+#[tokio::test]
+async fn simultaneous_starts_give_one_service() {
+    let daemon = build::build_daemon();
+    let dir = state_dir();
+    let state = dir.path();
+    let runs: Vec<_> = (0..4)
+        .map(|_| cli(state, &daemon, &["sessions", "list"]).output())
+        .collect();
+    for out in futures_join(runs).await {
+        assert!(out.status.success(), "{}", text(&out));
+    }
+    assert_eq!(starts(state, ""), 1, "exactly one client started it");
+    stop_daemons(state);
+}
+
+async fn futures_join<F: Future<Output = std::io::Result<Output>> + Send + 'static>(
+    runs: Vec<F>,
+) -> Vec<Output> {
+    let tasks: Vec<_> = runs.into_iter().map(tokio::spawn).collect();
+    let mut outs = Vec::new();
+    for task in tasks {
+        outs.push(task.await.unwrap().unwrap());
+    }
+    outs
+}
+
+/// A stand-in for an older service: answers `status` with `status`, and
+/// `stop` with `stop` (then goes away), recording every message.
+fn old_service(socket: &Path, status: Value, stop: Value) -> Arc<Mutex<Vec<Value>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let listener = UnixListener::bind(socket).unwrap();
+    let (log, socket) = (seen.clone(), socket.to_owned());
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+            let message: Value = serde_json::from_str(&line).unwrap();
+            log.lock().unwrap().push(message.clone());
+            let (answer, stopping) = match message["type"].as_str() {
+                Some("status") => (status.clone(), false),
+                Some("stop") => (stop.clone(), stop["type"] == "stopping"),
+                _ => (
+                    json!({ "type": "rejected", "error": { "code": "bad_request", "message": "no" } }),
+                    false,
+                ),
+            };
+            let mut text = answer.to_string();
+            text.push('\n');
+            write.write_all(text.as_bytes()).await.unwrap();
+            if stopping {
+                drop(listener);
+                let _ = std::fs::remove_file(&socket);
+                return;
+            }
+        }
+    });
+    seen
+}
+
+fn types(seen: &Mutex<Vec<Value>>) -> Vec<String> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .map(|m| m["type"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_old_service_with_sessions_is_not_restarted_and_the_client_hears_why() {
+    let daemon = PathBuf::from("/nonexistent/clast-browserd");
+    let dir = state_dir();
+    let state = dir.path();
+    std::fs::write(state.join("owner-token"), "owner").unwrap();
+    let seen = old_service(
+        &state.join("browser.sock"),
+        json!({ "type": "status", "protocol_min": 1, "protocol_max": 1, "build": "old", "sessions": ["w1", "w2"] }),
+        json!({ "type": "stopping" }),
+    );
+    let out = run(state, &daemon, &["sessions", "list"]).await;
+    assert!(!out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("ServiceOutdated") && err.contains("w1, w2"),
+        "{err}"
+    );
+    assert!(
+        !types(&seen).contains(&"stop".to_owned()),
+        "never asked to stop"
+    );
+}
+
+#[tokio::test]
+async fn an_old_service_without_sessions_is_replaced() {
+    let daemon = build::build_daemon();
+    let dir = state_dir();
+    let state = dir.path();
+    std::fs::write(state.join("owner-token"), "old-owner\n").unwrap();
+    let socket = state.join("browser.sock");
+    let seen = old_service(
+        &socket,
+        json!({ "type": "status", "protocol_min": 1, "protocol_max": 1, "build": "old", "sessions": [] }),
+        json!({ "type": "stopping" }),
+    );
+    let out = run(state, &daemon, &["sessions", "list"]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    let stop = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|m| m["type"] == "stop")
+        .cloned()
+        .expect("asked the old service to stop");
+    assert_eq!(stop["token"], "old-owner");
+    assert_eq!(starts(state, ""), 1, "started its own");
+    wait_for("the idle service to exit", async || !answers(&socket).await).await;
+}
+
+/// The agent that starts the service runs in a transient scope with
+/// `KillMode=control-group`, as agents do on the VM. Ending the scope kills
+/// every process in it; the service, a transient unit of its own, stays,
+/// and so does another agent's session. Needs a user systemd.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_service_outlives_the_agent_scope_that_started_it() {
+    let user_systemd = std::process::Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !user_systemd {
+        eprintln!("skipped: no user systemd here");
+        return;
+    }
+    let daemon = build::build_daemon();
+    let dir = state_dir();
+    let state = dir.path();
+    let socket = state.join("browser.sock");
+    let scope = format!("clast-browser-test-agent-{}", std::process::id());
+    let cli_bin = env!("CARGO_BIN_EXE_clast-browser");
+    let mut agent = tokio::process::Command::new("systemd-run");
+    agent
+        .args(["--user", "--scope", "--quiet", "--unit", &scope])
+        .args(["-p", "KillMode=control-group", "--", "sh", "-c"])
+        .arg(format!("'{cli_bin}' sessions list && exec sleep 600"))
+        .env_clear()
+        .env("CLAST_BROWSER_STATE_DIR", state)
+        .env("CLAST_BROWSERD", &daemon)
+        .kill_on_drop(true);
+    for var in [
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "PATH",
+        "HOME",
+    ] {
+        if let Some(value) = std::env::var_os(var) {
+            agent.env(var, value);
+        }
+    }
+    let mut agent = agent.spawn().unwrap();
+    wait_for("the agent to start the service", async || {
+        answers(&socket).await
+    })
+    .await;
+    assert_eq!(
+        starts(state, "systemd user unit"),
+        1,
+        "{:?}",
+        std::fs::read_to_string(state.join("service.log"))
+    );
+
+    // Another agent's session on the same service.
+    let out = run(state, &daemon, &["workspace"]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    let stop = std::process::Command::new("systemctl")
+        .args(["--user", "stop", &format!("{scope}.scope")])
+        .status()
+        .unwrap();
+    assert!(stop.success());
+    let _ = agent.wait().await;
+
+    sleep(Duration::from_millis(500)).await;
+    assert!(answers(&socket).await, "the service survived the agent");
+    let out = run(state, &daemon, &["sessions", "list"]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("w1"),
+        "the other agent's session is still there: {}",
+        text(&out)
+    );
+    stop_daemons(state);
+}

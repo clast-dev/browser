@@ -40,6 +40,35 @@ over and admits agents ([Joining by approval](#joining-by-approval)). Set
 `CLAST_BROWSER_NO_SANDBOX=1` where the kernel blocks Chromium's sandbox, such as
 Ubuntu 24.04 CI runners.
 
+### Starting the service
+
+You rarely start it by hand: the MCP server's first tool call and every
+`clast-browser` command except `config` start `clast-browserd` when nothing
+answers on the socket (`Endpoint::ensure_service`). The service keeps
+running for other agents when the one that started it ends:
+
+- On Linux it runs as a transient user unit, `clast-browser-<hash of the
+state dir>` (`systemd-run --user`), so ending the agent's scope or process
+  group does not stop it. Without a user systemd it starts with `setsid`
+  and says so in `<state-dir>/service.log`; it then still ends with the
+  agent's cgroup.
+- On macOS it runs as a launchd user agent from
+  `<state-dir>/launchd.plist`, logging to `<state-dir>/service.log`.
+- Two clients starting at once start one service (`<state-dir>/start.lock`).
+  A socket file a dead service left behind is replaced.
+- The daemon is `CLAST_BROWSERD`, else `clast-browserd` next to the client,
+  else on `PATH`. `CLAST_BROWSER_AUTOSTART=off` turns starting off. A client
+  with no state dir (only `CLAST_BROWSER_SOCKET` and a token) never starts
+  one.
+- Before connecting, a client asks the socket for the service's protocol
+  range and build. A service of another build that holds no session is
+  stopped and replaced. One with sessions, active or settled, keeps running:
+  the client uses it while their protocols overlap, and otherwise fails
+  with `service_outdated` naming the sessions. A service that speaks a
+  newer protocol than the client is never replaced by it.
+- The service exits on its own after `service.exit_idle_after` (default
+  30 minutes, `off` never) with no session and no connected client.
+
 Limits:
 
 - One daemon per state directory. A second start on the same state directory
@@ -95,6 +124,9 @@ max_loaded = 4            # --max-loaded-tabs, CLAST_BROWSER_MAX_LOADED_TABS; "o
 
 [sessions]
 reap_after = "24h"        # --session-reap-after, CLAST_BROWSER_SESSION_REAP_AFTER; "off" never
+
+[service]
+exit_idle_after = "30m"   # --service-exit-idle-after, CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER; "off" never
 
 [newtab]
 scan_ports = "on"         # --scan-ports, CLAST_BROWSER_SCAN_PORTS; "off" skips the scan

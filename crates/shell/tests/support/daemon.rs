@@ -1,9 +1,12 @@
-use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::Duration;
 
 use clast_browser_sdk::Endpoint;
 use tokio::time::{sleep, timeout};
+
+#[path = "../../../../tests/support/build_daemon.rs"]
+mod build;
+pub use build::build_daemon;
 
 pub struct Daemon(pub Child, tempfile::TempDir);
 
@@ -20,39 +23,6 @@ impl Drop for Daemon {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-pub fn build_daemon() -> PathBuf {
-    // Cargo does not expose CARGO_BIN_EXE for a sibling package. Build the
-    // real binary from this checkout, even for `cargo test -p clast-browser-shell`.
-    let output = Command::new(env!("CARGO"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "build",
-            "--locked",
-            "-p",
-            "clast-browser-service",
-            "--bin",
-            "clast-browserd",
-            "--message-format=json-render-diagnostics",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "daemon build failed: {}\n{}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout),
-    );
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find_map(|message| {
-            (message["target"]["name"] == "clast-browserd")
-                .then(|| message["executable"].as_str().map(PathBuf::from))
-                .flatten()
-        })
-        .expect("Cargo reports the daemon executable")
 }
 
 pub async fn start() -> (Daemon, Endpoint) {
