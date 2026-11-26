@@ -28,6 +28,9 @@ pub(crate) const UNLOAD_WITHIN: Duration = Duration::from_secs(5);
 pub(crate) struct Session {
     pub(crate) created_ms: u64,
     pub(crate) provenance: Provenance,
+    /// SHA-256 of the harness session key it was made for (#926), until a
+    /// newer session for that key takes it over.
+    key: Mutex<Option<[u8; 32]>>,
     /// Turns true once the session is closed; its connections watch it.
     closed: watch::Sender<bool>,
     state: Mutex<State>,
@@ -64,10 +67,11 @@ pub(crate) struct NotSettled;
 pub(crate) struct Connected(Arc<Session>);
 
 impl Session {
-    pub(crate) fn new(provenance: Provenance) -> Arc<Self> {
+    pub(crate) fn new(provenance: Provenance, key: Option<[u8; 32]>) -> Arc<Self> {
         Arc::new(Self {
             created_ms: unix_ms(),
             provenance,
+            key: Mutex::new(key),
             closed: watch::channel(false).0,
             settling: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
@@ -178,6 +182,22 @@ impl Session {
             st.life = Life::Closed;
         }
         ending
+    }
+
+    /// Whether a harness reconnecting with key digest `key` gets this
+    /// session back: made for it, and active or settled (#926).
+    pub(crate) fn resumable(&self, key: &[u8; 32]) -> bool {
+        self.holds_key(key) && matches!(self.state().life, Life::Active | Life::Settled(_))
+    }
+
+    pub(crate) fn holds_key(&self, key: &[u8; 32]) -> bool {
+        self.key.lock().unwrap_or_else(|e| e.into_inner()).as_ref() == Some(key)
+    }
+
+    /// A newer session took the key over: one whose end is cancelled later
+    /// stays reachable by its token only, so a key has one session.
+    pub(crate) fn drop_key(&self) {
+        *self.key.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub(crate) fn is_closed(&self) -> bool {

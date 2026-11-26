@@ -24,6 +24,7 @@ use clast_browser_sdk::{
 };
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 /// MCP revisions this server answers to; the newest is offered when the
@@ -847,12 +848,38 @@ async fn run_claims(
     }
 }
 
+/// Where a harness names the session that started this process, in order:
+/// T3 Code's thread, then Claude Code's session, then Codex's thread. Each
+/// is inherited by the MCP servers the harness starts (#926).
+const SESSION_KEY_VARS: [&str; 3] = [
+    "T3CODE_THREAD_ID",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+];
+
+/// The first harness session id `var` finds, hashed with its variable's
+/// name so the service never sees the raw id and two harnesses' ids never
+/// collide. `None` without one: the agent gets its own unlinked session.
+fn session_key(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    SESSION_KEY_VARS.iter().find_map(|name| {
+        let value = var(name).filter(|v| !v.is_empty())?;
+        let mut hash = Sha256::new();
+        hash.update(b"clast-browser session key v1\0");
+        hash.update(name.as_bytes());
+        hash.update(b"\0");
+        hash.update(value.as_bytes());
+        Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    })
+}
+
 struct Session {
     endpoint: Endpoint,
     token: Token,
     claimed: Arc<Claimed>,
     requester: String,
     client: Option<Client>,
+    /// The harness session this process serves, hashed ([`session_key`]).
+    session_key: Option<Arc<str>>,
 }
 
 impl Session {
@@ -863,6 +890,7 @@ impl Session {
             claimed: Arc::clone(claimed),
             requester: String::new(),
             client: None,
+            session_key: session_key(|name| std::env::var(name).ok()).map(Arc::from),
         }
     }
 
@@ -943,6 +971,17 @@ impl Session {
             return Ok(token.clone());
         }
 
+        // A restarted MCP server of the same harness session gets its
+        // session back (#926). Not resuming is never fatal: without the
+        // owner token (an agent that may only join) or with a service from
+        // before resume_session, it joins or mints as before.
+        if let Some(key) = &self.session_key
+            && let Ok(Some(token)) = self.endpoint.resume_session_token(key).await
+        {
+            *slot = Some(token.clone());
+            return Ok(token);
+        }
+
         // Keep the pairing socket in this call so cancellation withdraws the request.
         let mut pairing = Client::pair(&self.endpoint.socket).await?;
         let discovery = pairing.list_joinable().await?;
@@ -968,8 +1007,9 @@ impl Session {
 
         // Let a headless mint finish even if the caller is cancelled after dispatch.
         let endpoint = self.endpoint.clone();
+        let key = self.session_key.clone();
         tokio::spawn(async move {
-            let minted = endpoint.auto_workspace_token().await?;
+            let minted = endpoint.auto_workspace_token(key.as_deref()).await?;
             *slot = Some(minted.clone());
             Ok(minted)
         })
@@ -2084,4 +2124,35 @@ fn tools() -> Value {
         }
     }
     tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_key;
+
+    fn key(vars: &[(&str, &str)]) -> Option<String> {
+        session_key(|name| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| (*v).to_owned())
+        })
+    }
+
+    /// #926: the first harness id set names the session, hashed with its
+    /// variable, so equal ids from two harnesses differ; empty is unset.
+    #[test]
+    fn the_session_key_comes_from_the_first_harness_id_set() {
+        assert_eq!(key(&[]), None);
+        assert_eq!(key(&[("T3CODE_THREAD_ID", "")]), None);
+        let claude = key(&[("CLAUDE_CODE_SESSION_ID", "abc")]).unwrap();
+        assert_eq!(claude.len(), 64);
+        assert!(!claude.contains("abc"));
+        assert_eq!(
+            key(&[("T3CODE_THREAD_ID", ""), ("CLAUDE_CODE_SESSION_ID", "abc")]),
+            Some(claude.clone())
+        );
+        let t3 = key(&[("T3CODE_THREAD_ID", "abc"), ("CLAUDE_CODE_SESSION_ID", "x")]);
+        assert_ne!(t3, Some(claude.clone()), "T3 Code's thread comes first");
+        assert_ne!(key(&[("CODEX_THREAD_ID", "abc")]), Some(claude));
+    }
 }

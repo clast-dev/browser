@@ -192,6 +192,23 @@ impl std::fmt::Debug for WorkspaceGrant {
     }
 }
 
+/// A keyed workspace's agent token ([`Client::create_keyed_workspace`],
+/// [`Client::resume_session`]).
+#[derive(Clone)]
+pub struct AgentGrant {
+    pub workspace: String,
+    pub token: String,
+}
+
+/// Leaves the token out: it is a credential.
+impl std::fmt::Debug for AgentGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentGrant")
+            .field("workspace", &self.workspace)
+            .finish_non_exhaustive()
+    }
+}
+
 /// From [`Client::list_joinable`].
 #[derive(Debug, Clone)]
 pub struct JoinableList {
@@ -402,6 +419,39 @@ impl Client {
         self.new_workspace(None, Provenance::McpAuto).await
     }
 
+    /// Owner only: [`Client::create_auto_workspace`] for harness session
+    /// `session_key` (#926). While one made with that key is active or
+    /// settled, this resumes it instead, like [`Client::resume_session`].
+    pub async fn create_keyed_workspace(&mut self, session_key: &str) -> Result<AgentGrant> {
+        let op = Op::CreateWorkspace {
+            engine: None,
+            provenance: Some(Provenance::McpAuto),
+            session_key: Some(session_key.to_owned()),
+        };
+        match self.request(op).await? {
+            Reply::Workspace {
+                workspace, token, ..
+            }
+            | Reply::Resumed { workspace, token } => Ok(AgentGrant { workspace, token }),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: the active or settled workspace made for `session_key`,
+    /// with one more agent token (earlier ones keep working); `None` when
+    /// there is none (#926).
+    pub async fn resume_session(&mut self, session_key: &str) -> Result<Option<AgentGrant>> {
+        let op = Op::ResumeSession {
+            session_key: session_key.to_owned(),
+        };
+        match self.request(op).await {
+            Ok(Reply::Resumed { workspace, token }) => Ok(Some(AgentGrant { workspace, token })),
+            Ok(other) => Err(unexpected(other)),
+            Err(e) if e.code() == Some(ErrorCode::UnknownSession) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Owner only: a new workspace whose tabs live in an app that connects
     /// as its host ([`host::Host::connect`]) with the grant's host token.
     /// Calls answer [`ErrorCode::HostUnavailable`] until one does.
@@ -417,7 +467,11 @@ impl Client {
     ) -> Result<WorkspaceGrant> {
         // Absent on the wire means explicit, as for clients before sessions.
         let provenance = (provenance != Provenance::Explicit).then_some(provenance);
-        let op = Op::CreateWorkspace { engine, provenance };
+        let op = Op::CreateWorkspace {
+            engine,
+            provenance,
+            session_key: None,
+        };
         match self.request(op).await? {
             Reply::Workspace {
                 workspace,

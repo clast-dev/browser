@@ -208,10 +208,14 @@ enum Grant<W> {
 }
 
 /// How a token reaches its workspace. Every workspace has exactly one
-/// agent and one host token, and any number of approved grants.
+/// agent and one host token, and any number of approved grants and
+/// resumed tokens.
 #[derive(Clone, PartialEq)]
 enum Access {
     Agent,
+    /// An agent token handed to a harness session resuming its workspace
+    /// ([`Op::ResumeSession`]); the same rights as [`Access::Agent`].
+    Resumed,
     /// The person's app: attaches as host, takes tabs over, admits agents.
     Host,
     /// An agent the person approved, by grant id.
@@ -1251,7 +1255,9 @@ impl<E: Engine> Service<E> {
             _ => None,
         };
         let _agent = match &grant {
-            Grant::Workspace(w, Access::Agent | Access::Paired(_)) => Some(w.session.connected()),
+            Grant::Workspace(w, Access::Agent | Access::Resumed | Access::Paired(_)) => {
+                Some(w.session.connected())
+            }
             _ => None,
         };
         send(&mut write, &ServerMessage::Welcome { role }).await?;
@@ -1682,8 +1688,21 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("only a connection that sent pair asks to join");
                 return (Err(denied), None);
             }
-            (Grant::Owner, Op::CreateWorkspace { engine, provenance }) => {
-                return (self.create_workspace(engine, provenance).await, None);
+            (
+                Grant::Owner,
+                Op::CreateWorkspace {
+                    engine,
+                    provenance,
+                    session_key,
+                },
+            ) => {
+                let created = self.create_keyed_workspace(engine, provenance, session_key);
+                return (created.await, None);
+            }
+            (Grant::Owner, Op::ResumeSession { session_key }) => {
+                let resumed = resume(&mut *self.grants.write().await, &digest(&session_key));
+                let unknown = || err(ErrorCode::UnknownSession, "no session has that key");
+                return (resumed.ok_or_else(unknown), None);
             }
             (Grant::Owner, Op::ListSessions) => return (Ok(self.list_sessions().await), None),
             (Grant::Owner, Op::EndSession { id }) => {
@@ -1713,7 +1732,8 @@ impl<E: Engine> Service<E> {
                 Op::ListSessions
                 | Op::EndSession { .. }
                 | Op::CancelEnd { .. }
-                | Op::ReviveSession { .. },
+                | Op::ReviveSession { .. }
+                | Op::ResumeSession { .. },
             ) => {
                 let denied = forbidden("only the owner token manages sessions");
                 return (Err(denied), None);
@@ -1990,6 +2010,7 @@ impl<E: Engine> Service<E> {
             | Op::CancelEnd { .. }
             | Op::ListDevServers
             | Op::ReviveSession { .. }
+            | Op::ResumeSession { .. }
             | Op::ListJoinable
             | Op::RequestJoin { .. }
             | Op::SetJoinable { .. }
@@ -3072,12 +3093,45 @@ impl<E: Engine> Service<E> {
         }
     }
 
+    #[cfg(test)]
     async fn create_workspace(
         &self,
         engine: Option<WorkspaceEngine>,
         provenance: Option<Provenance>,
     ) -> Result<Reply, ErrorBody> {
+        self.create_keyed_workspace(engine, provenance, None).await
+    }
+
+    async fn create_keyed_workspace(
+        &self,
+        engine: Option<WorkspaceEngine>,
+        provenance: Option<Provenance>,
+        session_key: Option<String>,
+    ) -> Result<Reply, ErrorBody> {
         let _active = Active::enter(&self.activity);
+        let key = session_key.as_deref().map(digest);
+        // A keyed workspace is looked up and made under one write lock, so
+        // two harness processes with the same key share one session.
+        let mut keyed = None;
+        if let Some(key) = &key {
+            if engine.is_some() {
+                let refused = "a session key names an agent's own workspace, which is not hosted";
+                return Err(err(ErrorCode::BadRequest, refused));
+            }
+            let mut grants = self.grants.write().await;
+            if let Some(resumed) = resume(&mut grants, key) {
+                return Ok(resumed);
+            }
+            // An ending session keeps no claim on the key: if its end is
+            // cancelled, the new one still answers for it (codex review on
+            // d943b04a).
+            for w in workspaces(&grants) {
+                if w.session.holds_key(key) {
+                    w.session.drop_key();
+                }
+            }
+            keyed = Some(grants);
+        }
         let events = Stream::new();
         let tabs = Arc::new(std::sync::Mutex::new(tab_lifecycle::Tabs::default()));
         let (binding, hosted) = match engine {
@@ -3127,10 +3181,13 @@ impl<E: Engine> Service<E> {
             pairing: pairing::Pairing::default(),
             uploads: uploads::Uploads::default(),
             receipts: receipts::Receipts::default(),
-            session: sessions::Session::new(provenance.unwrap_or(Provenance::Explicit)),
+            session: sessions::Session::new(provenance.unwrap_or(Provenance::Explicit), key),
         });
         let (token, host_token) = (random_hex(), random_hex());
-        let mut grants = self.grants.write().await;
+        let mut grants = match keyed {
+            Some(grants) => grants,
+            None => self.grants.write().await,
+        };
         grants.insert(
             digest(&token),
             Grant::Workspace(entry.clone(), Access::Agent),
@@ -3473,7 +3530,7 @@ impl<E: Engine> Service<E> {
 
 /// Records a request from an agent's connection as its session's last call.
 fn agent_called<C>(grant: &Grant<C>) {
-    if let Grant::Workspace(w, Access::Agent | Access::Paired(_)) = grant {
+    if let Grant::Workspace(w, Access::Agent | Access::Resumed | Access::Paired(_)) = grant {
         w.session.called();
     }
 }
@@ -4315,6 +4372,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::CancelEnd { .. }
         | Op::ListDevServers
         | Op::ReviveSession { .. }
+        | Op::ResumeSession { .. }
         | Op::OpenTab { .. }
         | Op::ListTabs
         | Op::Usage
@@ -4387,6 +4445,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::CancelEnd { .. }
         | Op::ListDevServers
         | Op::ReviveSession { .. }
+        | Op::ResumeSession { .. }
         | Op::OpenTab { .. }
         | Op::TabInfo { .. }
         | Op::ListTabs
@@ -4440,6 +4499,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::CancelEnd { .. }
         | Op::ListDevServers
         | Op::ReviveSession { .. }
+        | Op::ResumeSession { .. }
         | Op::Workflow { .. }
         | Op::Evidence { .. }
         | Op::NoteSend
@@ -4595,6 +4655,20 @@ fn random_hex() -> String {
 
 fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
+}
+
+/// The active or settled workspace made for session key digest `key`, with
+/// one more agent token (#926); `None` when there is none. Earlier tokens
+/// keep working, so a process of the same harness session that is still
+/// running keeps opening connections; all of them end with the session.
+fn resume<W>(grants: &mut HashMap<[u8; 32], Grant<W>>, key: &[u8; 32]) -> Option<Reply> {
+    let entry = workspaces(grants)
+        .into_iter()
+        .find(|w| w.session.resumable(key))?;
+    let token = random_hex();
+    let workspace = entry.id.clone();
+    grants.insert(digest(&token), Grant::Workspace(entry, Access::Resumed));
+    Some(Reply::Resumed { workspace, token })
 }
 
 #[cfg(test)]

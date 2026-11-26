@@ -312,3 +312,87 @@ async fn claim_requests_count_as_agent_calls() {
     let after = env.session(id).await.unwrap().last_call_ms.unwrap();
     assert!(after > before, "{after} <= {before}");
 }
+
+/// #926: a harness session key gets its workspace back with a new agent
+/// token while the workspace is active or settled; another key never
+/// reaches it, and once it ends the key gets a new one.
+#[tokio::test]
+async fn a_session_key_resumes_only_its_own_live_session() {
+    let mut env = start().await;
+    let made = env.owner.create_keyed_workspace("key-a").await.unwrap();
+    let id = made.workspace.clone();
+    let mut first = Client::connect(&env.socket, &made.token).await.unwrap();
+    let tab = first.open_tab(None).await.unwrap();
+
+    let again = env.owner.create_keyed_workspace("key-a").await.unwrap();
+    assert_eq!(again.workspace, id, "the same key gets the same session");
+    assert_ne!(again.token, made.token, "with a new agent token");
+    // A process of the same harness session still running keeps opening
+    // connections with its token (codex review on 446ffe41).
+    let mut still = Client::connect(&env.socket, &made.token).await.unwrap();
+    assert_eq!(still.list_tabs().await.unwrap().len(), 1);
+    drop(still);
+    let mut resumed = Client::connect(&env.socket, &again.token).await.unwrap();
+    let tabs = resumed.list_tabs().await.unwrap();
+    assert_eq!(tabs.iter().map(|t| &t.tab).collect::<Vec<_>>(), [&tab]);
+    assert!(
+        first.list_tabs().await.is_ok(),
+        "an open connection stays up"
+    );
+
+    let other = env.owner.create_keyed_workspace("key-b").await.unwrap();
+    assert_ne!(other.workspace, id);
+    let mut other = Client::connect(&env.socket, &other.token).await.unwrap();
+    assert!(other.list_tabs().await.unwrap().is_empty());
+    assert!(env.owner.resume_session("key-c").await.unwrap().is_none());
+
+    // A settled session resumes, and connecting revives it.
+    drop((first, resumed));
+    env.agents(&id, 0).await;
+    env.service
+        .settle_once(Duration::ZERO, Duration::from_secs(3600))
+        .await;
+    assert_eq!(env.session(&id).await.unwrap().state, SessionState::Settled);
+    let woke = env.owner.resume_session("key-a").await.unwrap().unwrap();
+    assert_eq!(woke.workspace, id);
+    let mut woke = Client::connect(&env.socket, &woke.token).await.unwrap();
+    assert_eq!(env.session(&id).await.unwrap().state, SessionState::Active);
+    assert_eq!(woke.list_tabs().await.unwrap().len(), 1);
+
+    // An ending session is not resumed; after it closes the key starts over.
+    env.owner.end_session(&id).await.unwrap();
+    assert!(env.owner.resume_session("key-a").await.unwrap().is_none());
+    env.gone(&id).await;
+    for token in [&made.token, &again.token] {
+        let refused = Client::connect(&env.socket, token).await;
+        assert_eq!(code(refused.map(|_| ())), ErrorCode::Unauthorized);
+    }
+    let fresh = env.owner.create_keyed_workspace("key-a").await.unwrap();
+    assert_ne!(fresh.workspace, id);
+    let mut fresh = Client::connect(&env.socket, &fresh.token).await.unwrap();
+    assert!(fresh.list_tabs().await.unwrap().is_empty());
+
+    assert_eq!(
+        code(other.resume_session("key-a").await),
+        ErrorCode::Forbidden,
+        "only the owner resumes"
+    );
+}
+
+/// A key made a new session while its old one was ending; cancelling the
+/// old end leaves the key with the new one (codex review on d943b04a).
+#[tokio::test]
+async fn a_cancelled_end_does_not_take_the_key_back() {
+    let mut env = start().await;
+    let old = env.owner.create_keyed_workspace("key-a").await.unwrap();
+    env.owner.end_session(&old.workspace).await.unwrap();
+    let new = env.owner.create_keyed_workspace("key-a").await.unwrap();
+    assert_ne!(new.workspace, old.workspace);
+    env.owner.cancel_end(&old.workspace).await.unwrap();
+    for _ in 0..3 {
+        let resumed = env.owner.resume_session("key-a").await.unwrap().unwrap();
+        assert_eq!(resumed.workspace, new.workspace);
+    }
+    let kept = env.session(&old.workspace).await.unwrap();
+    assert_eq!(kept.state, SessionState::Active, "reachable by its token");
+}

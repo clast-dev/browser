@@ -894,6 +894,17 @@ pub enum Op {
         /// Who made it; absent: [`Provenance::Explicit`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provenance: Option<Provenance>,
+        /// The harness session this workspace belongs to (#926), as the MCP
+        /// server derives it. While a workspace with this key is active or
+        /// settled, creating another answers [`Reply::Resumed`] for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_key: Option<String>,
+    },
+    /// Owner only: the active or settled workspace made with `session_key`,
+    /// with one more agent token; earlier ones keep working (#926). An unknown,
+    /// ending or closed one is `unknown_session`.
+    ResumeSession {
+        session_key: String,
     },
     /// Owner only. The service's effective settings and where each came
     /// from ([`settings`]).
@@ -2168,6 +2179,12 @@ pub enum Reply {
         token: String,
         host_token: String,
     },
+    /// An existing workspace's new agent token ([`Op::ResumeSession`]);
+    /// its earlier agent tokens keep working until it ends.
+    Resumed {
+        workspace: String,
+        token: String,
+    },
     Joinable {
         host_connected: bool,
         workspaces: Vec<Joinable>,
@@ -3082,13 +3099,15 @@ mod tests {
             op,
             Op::CreateWorkspace {
                 engine: None,
-                provenance: None
+                provenance: None,
+                session_key: None,
             }
         );
         assert_eq!(serde_json::to_string(&op).unwrap(), plain);
         let hosted = Op::CreateWorkspace {
             engine: Some(WorkspaceEngine::Hosted),
             provenance: None,
+            session_key: None,
         };
         let line = serde_json::to_string(&hosted).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"hosted"}"#);
@@ -3241,10 +3260,34 @@ mod tests {
         let auto = Op::CreateWorkspace {
             engine: None,
             provenance: Some(Provenance::McpAuto),
+            session_key: None,
         };
         let line = serde_json::to_string(&auto).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","provenance":"mcp_auto"}"#);
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), auto);
+        let keyed = Op::CreateWorkspace {
+            engine: None,
+            provenance: Some(Provenance::McpAuto),
+            session_key: Some("k1".into()),
+        };
+        let line = serde_json::to_string(&keyed).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"create_workspace","provenance":"mcp_auto","session_key":"k1"}"#
+        );
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), keyed);
+        let resume = Op::ResumeSession {
+            session_key: "k1".into(),
+        };
+        let line = serde_json::to_string(&resume).unwrap();
+        assert_eq!(line, r#"{"op":"resume_session","session_key":"k1"}"#);
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), resume);
+        let resumed = Reply::Resumed {
+            workspace: "w1".into(),
+            token: "t".into(),
+        };
+        let line = serde_json::to_string(&resumed).unwrap();
+        assert_eq!(line, r#"{"kind":"resumed","workspace":"w1","token":"t"}"#);
         let end = Op::EndSession { id: "w1".into() };
         assert_eq!(
             serde_json::to_string(&end).unwrap(),

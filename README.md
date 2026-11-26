@@ -197,6 +197,31 @@ the same way as `end_session`. Explicit sessions settle but end only by
 `end_session`. Sessions live in the daemon's memory: a restart ends every
 session, settled ones included.
 
+### Reconnecting after an MCP restart
+
+The MCP server keys the session it makes on the harness session that
+started it, so a restarted or resumed MCP server gets the same session,
+tabs, color and glyph back. At start it reads the first set of
+`T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID` and `CODEX_THREAD_ID` from
+its inherited environment and sends a hash of the variable name and value
+as `session_key`; the service never sees the raw id. Before asking to join
+the visible window it calls `resume_session{session_key}` (owner only):
+an `active` or `settled` session made with that key answers `resumed` with
+one more agent token. Earlier tokens keep working, so a process of the same
+harness session that is still running is not cut off; all of them end with
+the session. An unknown, `ending` or closed one is
+`unknown_session`, and the server goes on to join or mint as before;
+`create_workspace{session_key}` resumes instead of minting a second
+session for the same key. Without any of the variables the agent gets its
+own session that no other process reaches. A joined window's grant is not
+keyed: after a restart the agent asks to join again.
+
+Claude Code passes its environment, `T3CODE_THREAD_ID` and
+`CLAUDE_CODE_SESSION_ID` included, to stdio MCP servers. Codex starts MCP
+servers with a reduced environment; to key Codex sessions, list
+`CODEX_THREAD_ID` (or, under T3 Code, `T3CODE_THREAD_ID`) in the server's
+`env_vars` in `~/.codex/config.toml`.
+
 ## Reply identity
 
 Workspace replies and errors include `identity` with the engine and the

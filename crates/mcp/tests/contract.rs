@@ -96,11 +96,24 @@ struct Mcp {
 }
 
 impl Mcp {
+    /// An MCP process outside any harness session: the test runner's own
+    /// harness ids would otherwise make every process share one session.
     async fn start(state_dir: &Path) -> Self {
+        Self::start_keyed(state_dir, None).await
+    }
+
+    /// An MCP process a harness started in session `key`, as T3 Code does.
+    async fn start_keyed(state_dir: &Path, key: Option<&str>) -> Self {
         Self::start_with(|cmd| {
             cmd.env_remove("CLAST_BROWSER_TOKEN")
                 .env_remove("CLAST_BROWSER_SOCKET")
+                .env_remove("T3CODE_THREAD_ID")
+                .env_remove("CLAUDE_CODE_SESSION_ID")
+                .env_remove("CODEX_THREAD_ID")
                 .env("CLAST_BROWSER_STATE_DIR", state_dir);
+            if let Some(key) = key {
+                cmd.env("T3CODE_THREAD_ID", key);
+            }
         })
         .await
     }
@@ -322,9 +335,11 @@ async fn mcp_joins_the_focused_host_and_reuses_its_grant_on_reconnect() {
     let mut focused = fixture.hosted(Some("Focused")).await;
     let mut other = fixture.hosted(Some("Other")).await;
     focused.requests.focused().await.unwrap();
-    // The agent can join without access to the owner credential.
+    // The agent can join without access to the owner credential, also
+    // when a harness started it and it cannot resume (codex review on
+    // d943b04a).
     std::fs::remove_file(fixture.state.path().join("owner-token")).unwrap();
-    let mut mcp = Mcp::start(fixture.state.path()).await;
+    let mut mcp = Mcp::start_keyed(fixture.state.path(), Some("thread-a")).await;
 
     let open = start_tool(&mut mcp, "open").await;
     let request = focused.request().await;
@@ -421,6 +436,53 @@ async fn mcp_falls_back_to_its_headless_workspace_on_denial() {
     assert!(mcp.ok("tabs", json!({})).await.contains("tab t1 at "));
     assert!(shown.requests.list_tabs().await.unwrap().is_empty());
     assert!(shown.requests.list_grants().await.unwrap().is_empty());
+}
+
+/// #926: an MCP server restarted in the same harness session gets its tabs
+/// back; another session's server gets its own and cannot act in them; once
+/// the session ends, the same harness session starts a new one.
+#[tokio::test]
+async fn a_restarted_mcp_server_keeps_its_harness_session() {
+    let mut fixture = PairingFixture::start().await;
+    fixture.service.set_end_grace(Duration::ZERO);
+    let state = fixture.state.path().to_owned();
+
+    let mut first = Mcp::start_keyed(&state, Some("thread-a")).await;
+    first.ok("open", json!({})).await;
+    first.ok("open", json!({})).await;
+    drop(first);
+
+    let mut restarted = Mcp::start_keyed(&state, Some("thread-a")).await;
+    let tabs = restarted.ok("tabs", json!({})).await;
+    assert!(
+        tabs.contains("tab t1 at ") && tabs.contains("tab t2 at "),
+        "{tabs}"
+    );
+
+    let mut other = Mcp::start_keyed(&state, Some("thread-b")).await;
+    assert_eq!(other.ok("tabs", json!({})).await, "no open tabs");
+    let refused = other.err("close", json!({ "tab": "t2" })).await;
+    assert!(refused.starts_with("unknown_tab: "), "{refused}");
+    assert!(restarted.ok("tabs", json!({})).await.contains("tab t2 at "));
+
+    let sessions = fixture.owner.list_sessions().await.unwrap();
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
+    let ended = &sessions.iter().find(|s| s.tabs == 2).unwrap().id;
+    fixture.owner.end_session(ended).await.unwrap();
+    drop(restarted);
+    for _ in 0..200 {
+        let live = fixture.owner.list_sessions().await.unwrap();
+        if live.iter().all(|s| &s.id != ended) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut fresh = Mcp::start_keyed(&state, Some("thread-a")).await;
+    assert_eq!(fresh.ok("tabs", json!({})).await, "no open tabs");
+    let sessions = fixture.owner.list_sessions().await.unwrap();
+    assert!(sessions.iter().all(|s| &s.id != ended), "{sessions:?}");
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
 }
 
 #[tokio::test]

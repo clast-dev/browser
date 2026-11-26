@@ -113,11 +113,28 @@ impl Endpoint {
     /// [`Endpoint::workspace_token`] for the MCP server: a workspace it
     /// mints is marked `mcp_auto`, so the service ends it once no agent has
     /// been connected for a while.
-    pub async fn auto_workspace_token(&self) -> Result<String> {
+    /// With `session_key` it is that harness session's workspace, made or
+    /// resumed (#926).
+    pub async fn auto_workspace_token(&self, session_key: Option<&str>) -> Result<String> {
         if let Some(token) = &self.token {
             return Ok(token.clone());
         }
-        Ok(self.owner().await?.create_auto_workspace().await?.token)
+        let mut owner = self.owner().await?;
+        Ok(match session_key {
+            Some(key) => owner.create_keyed_workspace(key).await?.token,
+            None => owner.create_auto_workspace().await?.token,
+        })
+    }
+
+    /// A new agent token for the workspace made for harness session
+    /// `session_key`, if one is active or settled (#926); the configured
+    /// token when there is one.
+    pub async fn resume_session_token(&self, session_key: &str) -> Result<Option<String>> {
+        if let Some(token) = &self.token {
+            return Ok(Some(token.clone()));
+        }
+        let grant = self.owner().await?.resume_session(session_key).await?;
+        Ok(grant.map(|g| g.token))
     }
 
     /// The token an app acting for the person uses: the configured host
