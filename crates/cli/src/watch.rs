@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use clast_browser_sdk::{
-    Client, Endpoint, Error, ErrorBody, ErrorCode, Event, NoteStatus, Subscription, session_key,
+    Client, Endpoint, Error, ErrorCode, Event, NoteStatus, Subscription, session_key,
 };
 use serde_json::json;
 
@@ -188,22 +188,11 @@ async fn workspace(endpoint: &Endpoint, key: Option<&str>) -> Result<String, Err
     {
         return Ok(token);
     }
-    let mut pairing = Client::pair(&endpoint.socket).await?;
-    let discovery = pairing.list_joinable().await?;
-    if discovery.host_connected {
-        let shell = discovery.workspaces.first().ok_or_else(|| {
-            Error::Service(ErrorBody {
-                code: ErrorCode::NotJoinable,
-                message: "The Clast Browser window is open but not accepting agents".into(),
-            })
-        })?;
-        eprintln!("clast-browser: asking to join the Clast Browser window; allow it there");
-        let name = format!("clast-browser notes watch (pid {})", std::process::id());
-        match pairing.request_join(&shell.workspace, &name).await {
-            Ok(grant) => return Ok(grant.token),
-            Err(e) if e.code() == Some(ErrorCode::JoinDenied) => {}
-            Err(e) => return Err(e),
-        }
+    match crate::join::shell_token(endpoint, "clast-browser notes watch").await {
+        Ok(Some(token)) => return Ok(token),
+        Ok(None) => {}
+        Err(e) if e.code() == Some(ErrorCode::JoinDenied) => {}
+        Err(e) => return Err(e),
     }
     match key {
         Some(key) => endpoint.auto_workspace_token(Some(key)).await,

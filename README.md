@@ -292,11 +292,11 @@ addresses answer `unknown_tab`.
 
 The MCP server and the CLI find the daemon through the same settings:
 
-| Variable                  | Default                                                              |
-| ------------------------- | -------------------------------------------------------------------- |
-| `CLAST_BROWSER_STATE_DIR` | `$XDG_STATE_HOME/clast-browser`, else `~/.local/state/clast-browser` |
-| `CLAST_BROWSER_SOCKET`    | `<state dir>/browser.sock`                                           |
-| `CLAST_BROWSER_TOKEN`     | Unset. MCP asks to [join the visible shell](#joining-by-approval)    |
+| Variable                  | Default                                                                      |
+| ------------------------- | ---------------------------------------------------------------------------- |
+| `CLAST_BROWSER_STATE_DIR` | `$XDG_STATE_HOME/clast-browser`, else `~/.local/state/clast-browser`         |
+| `CLAST_BROWSER_SOCKET`    | `<state dir>/browser.sock`                                                   |
+| `CLAST_BROWSER_TOKEN`     | Unset. MCP and the CLI ask to [join the visible shell](#joining-by-approval) |
 
 With `CLAST_BROWSER_SOCKET` and `CLAST_BROWSER_TOKEN` both set, no state dir is needed.
 
@@ -332,7 +332,13 @@ between untrusted-page-content markers.
 - Claude Code: `claude mcp add browser -- clast-browser-mcp`
 - Codex: `codex mcp add browser -- clast-browser-mcp`
 
-The CLI keeps no state between runs, so it needs a workspace token:
+With the Clast Browser window open, the CLI needs no token: its first run
+asks to join the window, and after **Allow** it acts there. It keeps the
+grant in `<state dir>/cli-grant` (readable by you only), so later runs do
+not ask again. A grant revoked in **File → Manage Approved Agents**, or one
+of a window that is gone, is forgotten and the next run asks again. With no
+window open, a run without a token fails instead of using a new, empty
+workspace. For a headless workspace of its own, export a token:
 
 ```sh
 eval "$(clast-browser workspace)"   # exports CLAST_BROWSER_TOKEN
@@ -1076,8 +1082,7 @@ A Claude Code `Stop` hook can keep the turn open while notes wait. The
 watch prints open notes at once, so a one-second run tells whether any are
 there. The turn then ends only once the agent has acknowledged every open
 note. The hook finds the workspace by `CLAUDE_CODE_SESSION_ID` or
-`CLAST_BROWSER_TOKEN`; in a joined visible shell each run would ask the
-person to allow a join, so use it there with a token only:
+`CLAST_BROWSER_TOKEN`, else the CLI's kept grant for the visible shell:
 
 ```json
 {
@@ -1122,7 +1127,8 @@ An agent with no token asks to join the window a person is looking at (#814).
 When several windows are accepting requests, MCP picks the one that was
 focused most recently. The person sees the request above the page and can
 click **Allow** or **Deny**. If a shell is connected and no window accepts
-requests, MCP returns `not_joinable`.
+requests, MCP returns `not_joinable`. The CLI joins the same way and keeps
+its grant for later runs (see [Use it from an agent](#use-it-from-an-agent)).
 **File → Manage Approved Agents** lists and revokes grants, and **File →
 Copy Workspace Token** provides a token for manual configuration.
 

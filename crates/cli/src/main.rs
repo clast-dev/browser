@@ -43,9 +43,12 @@
 //! beforeunload) succeeds at once and prints `dialog_open: KIND` and the
 //! dialog's message; answer it with `answer-dialog`.
 //!
-//! Each run is one connection, so every verb except `workspace` and
-//! `config` needs `CLAST_BROWSER_TOKEN`: without it each run would land in a
-//! new, empty workspace. Paths come from `clast_browser_sdk::Endpoint`.
+//! Each run is one connection, so it acts in the workspace
+//! `CLAST_BROWSER_TOKEN` names. Without one, it joins the visible Clast
+//! Browser window once the person allows it there, and keeps that grant for
+//! later runs (see join.rs); with no window open it fails rather than act in
+//! a new, empty workspace. `workspace` and `config` need neither. Paths come
+//! from `clast_browser_sdk::Endpoint`.
 //!
 //! `config` reads the running service's settings with the owner token; with
 //! no service running it shows `settings.toml` in the state directory and
@@ -61,6 +64,7 @@
 //! the person as `TAB:REASON` joined by commas, and `-` for no agent call
 //! yet or nothing reported.
 
+mod join;
 mod watch;
 
 use std::ffi::OsString;
@@ -278,12 +282,26 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         let options = watch::options(options).expect("checked by valid()");
         return Ok(watch::run(&endpoint, &options).await?);
     }
-    let Some(token) = endpoint.token.clone() else {
-        return Err(Failure::Sdk(Error::Protocol(
-            "set CLAST_BROWSER_TOKEN first: eval \"$(clast-browser workspace)\"".into(),
-        )));
+    // Without a token, the visible shell's workspace by the person's
+    // approval (#952); never a new, empty headless one. A service that
+    // cannot start has no shell to join either.
+    let token = match endpoint.token.clone() {
+        Some(token) => {
+            endpoint.ensure_service().await?;
+            token
+        }
+        None => {
+            let joined = match endpoint.ensure_service().await {
+                Ok(_) => join::shell_token(&endpoint, "clast-browser").await?,
+                Err(_) => None,
+            };
+            joined.ok_or_else(|| {
+                Error::Protocol(
+                    "set CLAST_BROWSER_TOKEN first (eval \"$(clast-browser workspace)\"), or open the Clast Browser window to join it".into(),
+                )
+            })?
+        }
     };
-    endpoint.ensure_service().await?;
     // Says who this agent is (#907).
     let context = clast_browser_sdk::agent_context("clast-browser");
     let mut c = Client::connect_reporting(&endpoint.socket, &token, context).await?;
