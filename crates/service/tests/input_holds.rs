@@ -262,7 +262,22 @@ async fn a_hold_refuses_other_connections_upload_and_chunks_arrive_whole() {
         .unwrap();
     holder.key_up(&env.tab, "Shift").await.unwrap();
     let two = [file("a.txt", "a"), file("b.txt", "b")];
+    // The action id goes with the commit, not the staging calls before it.
+    let action = clast_browser_sdk::new_action_id();
+    other.set_action(action.clone());
     other.upload(&env.tab, "e1", &two).await.unwrap();
+    let receipt = holder.receipt(&action).await.unwrap();
+    assert_eq!(receipt.state, clast_browser_sdk::ReceiptState::Done);
+    // An upload refused locally sends nothing, and its id goes with it
+    // instead of riding on the next request.
+    let refused = clast_browser_sdk::new_action_id();
+    other.set_action(refused.clone());
+    let many: Vec<_> = (0..=clast_browser_protocol::MAX_UPLOAD_FILES)
+        .map(|i| file(&format!("{i}.txt"), "x"))
+        .collect();
+    assert!(other.upload(&env.tab, "e1", &many).await.is_err());
+    let receipt = other.receipt(&refused).await.unwrap();
+    assert_eq!(receipt.state, clast_browser_sdk::ReceiptState::NotFound);
     let engine: Vec<_> = env.log().into_iter().filter(|l| l.contains("t1")).collect();
     assert_eq!(
         engine,
@@ -469,6 +484,8 @@ async fn a_workflow_never_shows_its_secrets() {
         .open_tab(Some("http://fixture.test/dialog"))
         .await
         .unwrap();
+    let action = clast_browser_sdk::new_action_id();
+    ws.set_action(action.clone());
     let report = ws
         .workflow_with_secrets(
             &tab,
@@ -484,6 +501,15 @@ async fn a_workflow_never_shows_its_secrets() {
         "{}",
         failed.error.message
     );
+    // Its receipt keeps the step's error as redacted, and a step that
+    // opened a dialog is no refusal before dispatch.
+    let receipt = env.client().await.receipt(&action).await.unwrap();
+    assert_eq!(receipt.state, clast_browser_sdk::ReceiptState::Failed);
+    assert!(
+        receipt.dialog_open && !receipt.before_dispatch,
+        "{receipt:?}"
+    );
+    assert_eq!(receipt.error.as_ref(), Some(&failed.error));
     let Event::DialogOpened { dialog, .. } =
         event(&mut events, |e| matches!(e, Event::DialogOpened { .. })).await
     else {

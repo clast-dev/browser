@@ -59,8 +59,22 @@ pub enum ClientMessage {
         protocol: u32,
         token: String,
     },
+    /// `action` is the caller's id for a change (#819): with it, the
+    /// service keeps a [`Receipt`] of what became of the call, which
+    /// [`Op::Receipt`] looks up from any connection of the workspace even
+    /// after the reply was lost. Only changes take one: the ops that need a
+    /// lease ([`Op::Navigate`], [`Op::Click`], [`Op::Type`]...), plus
+    /// [`Op::OpenTab`] and [`Op::Workflow`]; others are
+    /// [`ErrorCode::BadRequest`]. It is 1 to [`MAX_ACTION_ID`] bytes of
+    /// ASCII letters, digits, `-` and `_`, unique in the workspace: pick it
+    /// at random (128 bits). A held id answers
+    /// [`ErrorCode::DuplicateAction`], and a workspace holding
+    /// [`MAX_RECEIPTS`] receipts answers [`ErrorCode::ReceiptsFull`]; in
+    /// both cases nothing ran and the held receipt is unchanged.
     Request {
         id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
         op: Op,
     },
     /// Opens a pairing connection: a client with no token asks to join a
@@ -1061,6 +1075,14 @@ pub enum Op {
         steps: Vec<WorkflowStep>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         secrets: BTreeMap<String, SecretValue>,
+    },
+    /// What became of the change the caller sent with `action` (see
+    /// [`ClientMessage::Request`]) in the last [`RECEIPT_TTL_MS`]: answers
+    /// [`Reply::Receipt`], with [`ReceiptState::NotFound`] for an id this
+    /// workspace never received in that time. Any connection of the
+    /// workspace may ask.
+    Receipt {
+        action: String,
     },
     /// Evidence a [`Op::Workflow`] of this workspace captured: a
     /// [`Reply::Snapshot`] or a [`Reply::Screenshot`]. Handles expire with
@@ -2075,6 +2097,73 @@ pub enum Reply {
         notes: Vec<Note>,
     },
     NoteMarkers(NoteMarkers),
+    Receipt(Receipt),
+}
+
+/// The longest action id a request may carry.
+pub const MAX_ACTION_ID: usize = 64;
+/// How many receipts a workspace holds at most, running ones included.
+pub const MAX_RECEIPTS: usize = 4096;
+/// How long a receipt is kept from when its request arrived. A running
+/// call's receipt is kept until it ends, and for this long from its start.
+pub const RECEIPT_TTL_MS: u64 = 10 * 60 * 1000;
+
+/// What became of one change sent with an action id ([`Op::Receipt`]).
+/// Repeating the change without looking at the page first is safe only
+/// after a [`ReceiptState::Failed`] with `before_dispatch`, or after
+/// [`ReceiptState::NotFound`] within [`RECEIPT_TTL_MS`] of the first try
+/// and with the same action id: a first request that was only slow to
+/// arrive then makes the repeat answer [`ErrorCode::DuplicateAction`]
+/// instead of running twice. After any other state, or once
+/// [`RECEIPT_TTL_MS`] passed, take a new look before repeating anything.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Receipt {
+    pub action: String,
+    pub state: ReceiptState,
+    /// The error of a [`ReceiptState::Failed`], [`ReceiptState::Interrupted`]
+    /// or [`ReceiptState::Unknown`] call, as its reply carried it; a failed
+    /// workflow's is its failed step's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorBody>,
+    /// A failed call was refused by the service before it reached the
+    /// engine (busy input, a person's lease, an open dialog, a closed
+    /// tab...), so it had no effect. An error the engine answered never
+    /// sets it, whatever its code: an engine call may be several (a
+    /// pointer's events, a fill and its check), and an error after the
+    /// first does not say whether the others ran. Unset is no claim that
+    /// the call ran: checks the service repeats once the call is under way
+    /// (a workflow's steps, a key name, the tab's input gate) leave it
+    /// unset too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub before_dispatch: bool,
+    /// A done call opened a modal dialog ([`Reply::DialogOpen`]). What
+    /// answering it causes belongs to the [`Op::AnswerDialog`]'s receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dialog_open: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptState {
+    /// The call is still running.
+    Running,
+    /// It ran and answered.
+    Done,
+    /// It answered an error; see `before_dispatch`.
+    Failed,
+    /// It stopped partway ([`ErrorCode::Interrupted`]) and may have had
+    /// partial effects.
+    Interrupted,
+    /// It was dispatched and no confirmation came: the caller hung up
+    /// before it ended, or the host never answered
+    /// ([`ErrorCode::OutcomeUnknown`]). It may have run. This is final: the
+    /// service never learns more and never retries it.
+    Unknown,
+    /// No request with this id arrived in the last [`RECEIPT_TTL_MS`].
+    NotFound,
+    /// A state this client does not know yet, from a newer service.
+    #[serde(other)]
+    Other,
 }
 
 /// The outcome of a workflow in one reply. Evidence comes as handles, so a
@@ -2506,6 +2595,12 @@ pub enum ErrorCode {
     NotJoinable,
     /// No pending join request, or no grant, has that id.
     UnknownJoin,
+    /// The request's action id names a receipt the workspace still holds
+    /// ([`Op::Receipt`]): nothing ran. Look the receipt up instead.
+    DuplicateAction,
+    /// The workspace holds [`MAX_RECEIPTS`] receipts, so it takes no new
+    /// action id until some expire; nothing ran.
+    ReceiptsFull,
     Engine,
     /// A code this client does not know yet, from a newer service. New
     /// codes are added without a protocol version change; the message
@@ -2547,9 +2642,61 @@ mod tests {
     }
 
     #[test]
+    fn receipts_have_stable_names() {
+        let receipt = Reply::Receipt(Receipt {
+            action: "a1".into(),
+            state: ReceiptState::Failed,
+            error: Some(ErrorBody {
+                code: ErrorCode::StaleRef,
+                message: "gone".into(),
+            }),
+            before_dispatch: true,
+            dialog_open: false,
+        });
+        let json = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "receipt", "action": "a1", "state": "failed",
+                "error": {"code": "stale_ref", "message": "gone"},
+                "before_dispatch": true,
+            })
+        );
+        assert_eq!(serde_json::from_value::<Reply>(json).unwrap(), receipt);
+        for (state, name) in [
+            (ReceiptState::Running, "running"),
+            (ReceiptState::Done, "done"),
+            (ReceiptState::Interrupted, "interrupted"),
+            (ReceiptState::Unknown, "unknown"),
+            (ReceiptState::NotFound, "not_found"),
+        ] {
+            let json = format!(r#""{name}""#);
+            assert_eq!(serde_json::to_string(&state).unwrap(), json);
+            assert_eq!(serde_json::from_str::<ReceiptState>(&json).unwrap(), state);
+        }
+        let later = serde_json::from_str::<ReceiptState>(r#""later""#).unwrap();
+        assert_eq!(later, ReceiptState::Other);
+        for (code, name) in [
+            (ErrorCode::DuplicateAction, "duplicate_action"),
+            (ErrorCode::ReceiptsFull, "receipts_full"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&code).unwrap(),
+                format!(r#""{name}""#)
+            );
+        }
+        let op = Op::Receipt {
+            action: "a1".into(),
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(json, r#"{"op":"receipt","action":"a1"}"#);
+    }
+
+    #[test]
     fn messages_round_trip_as_tagged_json() {
-        let msg = ClientMessage::Request {
+        let mut msg = ClientMessage::Request {
             id: 7,
+            action: None,
             op: Op::Click {
                 tab: "t1".into(),
                 r#ref: "e3".into(),
@@ -2559,6 +2706,15 @@ mod tests {
         assert_eq!(
             line,
             r#"{"type":"request","id":7,"op":{"op":"click","tab":"t1","ref":"e3"}}"#
+        );
+        assert_eq!(serde_json::from_str::<ClientMessage>(&line).unwrap(), msg);
+        if let ClientMessage::Request { action, .. } = &mut msg {
+            *action = Some("a1".into());
+        }
+        let line = serde_json::to_string(&msg).unwrap();
+        assert_eq!(
+            line,
+            r#"{"type":"request","id":7,"action":"a1","op":{"op":"click","tab":"t1","ref":"e3"}}"#
         );
         assert_eq!(serde_json::from_str::<ClientMessage>(&line).unwrap(), msg);
 

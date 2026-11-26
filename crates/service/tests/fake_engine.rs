@@ -10,7 +10,7 @@ use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, F
 use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{
     Bounds, BrowserMode, Client, CloseReason, ErrorCode, Event, Evidence, EvidenceKind, LoadState,
-    NoteStatus, Notice, Role, Subscription, Tab, Untrusted, WorkflowStep,
+    NoteStatus, Notice, ReceiptState, Role, Subscription, Tab, Untrusted, WorkflowStep,
 };
 use clast_browser_service::Service;
 use serde_json::json;
@@ -1366,4 +1366,124 @@ async fn a_change_before_a_close_reaches_the_claimant_before_the_close() {
         "{heard:?}"
     );
     assert_eq!(heard[1], Some(Event::TabClosed { tab: tab.0.clone() }));
+}
+
+/// #819 (#812 R17): a client that lost a reply asks the receipt of the
+/// action id it chose, from another connection, instead of guessing.
+#[tokio::test]
+async fn a_lost_reply_is_answered_by_its_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
+    tokio::spawn(service.clone().serve(listener));
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut ws = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut other = Client::connect(&socket, &grant.token).await.unwrap();
+
+    // A change that answers is done, and its id stays held.
+    let opened = clast_browser_sdk::new_action_id();
+    ws.set_action(opened.clone());
+    let tab = ws.open_tab(None).await.unwrap();
+    let receipt = other.receipt(&opened).await.unwrap();
+    assert_eq!(receipt.state, ReceiptState::Done);
+    ws.set_action(opened.clone());
+    let err = ws
+        .navigate(&tab, "http://fixture.test/b")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::DuplicateAction), "{err}");
+    assert_eq!(ws.tab_info(&tab).await.unwrap().url, "about:blank");
+
+    // The service's own refusal says so: retrying it blind is safe. The
+    // engine's answer never is, whatever its code: it may follow input.
+    let closed = ws.open_tab(None).await.unwrap();
+    ws.close_tab(&closed).await.unwrap();
+    let refused = clast_browser_sdk::new_action_id();
+    ws.set_action(refused.clone());
+    let err = ws
+        .navigate(&closed, "http://fixture.test/b")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
+    let receipt = other.receipt(&refused).await.unwrap();
+    assert_eq!(receipt.state, ReceiptState::Failed);
+    assert!(receipt.before_dispatch);
+    let engine = clast_browser_sdk::new_action_id();
+    ws.set_action(engine.clone());
+    let err = ws
+        .navigate(&Tab("t99".into()), "http://fixture.test/b")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
+    let receipt = other.receipt(&engine).await.unwrap();
+    assert_eq!(receipt.state, ReceiptState::Failed);
+    assert!(!receipt.before_dispatch);
+
+    // The reply never comes: the call is running, then unknown once its
+    // client is gone, because it may have run.
+    let lost = clast_browser_sdk::new_action_id();
+    ws.set_action(lost.clone());
+    let stuck = tokio::time::timeout(
+        Duration::from_millis(100),
+        ws.navigate(&tab, FAKE_BLOCKING_URL),
+    )
+    .await;
+    assert!(stuck.is_err());
+    assert_eq!(
+        other.receipt(&lost).await.unwrap().state,
+        ReceiptState::Running
+    );
+    drop(ws);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let receipt = other.receipt(&lost).await.unwrap();
+        if receipt.state != ReceiptState::Running {
+            assert_eq!(receipt.state, ReceiptState::Unknown);
+            assert!(!receipt.before_dispatch);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "still running");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // An id never sent is not found; a read takes no id.
+    let never = clast_browser_sdk::new_action_id();
+    assert_eq!(
+        other.receipt(&never).await.unwrap().state,
+        ReceiptState::NotFound
+    );
+    other.set_action(never.clone());
+    let err = other.snapshot(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
+    assert_eq!(
+        other.receipt(&never).await.unwrap().state,
+        ReceiptState::NotFound
+    );
+
+    // Nor does a subscribe, though it turns the connection into a stream.
+    let mut stream = Client::connect(&socket, &grant.token).await.unwrap();
+    stream.set_action(clast_browser_sdk::new_action_id());
+    let err = stream.subscribe().await.err().unwrap();
+    assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
+
+    // A full workspace refuses new ids and evicts none.
+    service.set_receipt_limits(Duration::from_secs(600), 3);
+    let fresh = clast_browser_sdk::new_action_id();
+    other.set_action(fresh.clone());
+    let err = other.reload(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::ReceiptsFull), "{err}");
+    assert_eq!(
+        other.receipt(&opened).await.unwrap().state,
+        ReceiptState::Done
+    );
+    assert_eq!(
+        other.receipt(&fresh).await.unwrap().state,
+        ReceiptState::NotFound
+    );
 }

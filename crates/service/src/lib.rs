@@ -14,6 +14,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -46,6 +47,7 @@ mod hosted;
 mod lease;
 mod notes;
 mod pairing;
+mod receipts;
 mod scope;
 mod secrets;
 mod tab_lifecycle;
@@ -165,6 +167,7 @@ pub struct Service<E: Engine> {
     next_grant: std::sync::atomic::AtomicU64,
     /// How long a key hold lasts without key input.
     hold_timeout: std::sync::Mutex<Duration>,
+    receipt_limits: std::sync::Mutex<receipts::Limits>,
 }
 
 /// What a token grants in a service on engine `E`.
@@ -271,6 +274,8 @@ struct WorkspaceEntry<C> {
     pairing: pairing::Pairing,
     /// File contents staged for `upload`.
     uploads: uploads::Uploads,
+    /// What became of the changes its clients sent with action ids.
+    receipts: receipts::Receipts,
 }
 
 /// An event as a workspace's stream records it. A browser's exit carries
@@ -552,6 +557,7 @@ impl<E: Engine> Service<E> {
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
             next_grant: std::sync::atomic::AtomicU64::new(1),
             hold_timeout: std::sync::Mutex::new(holds::HOLD_TIMEOUT),
+            receipt_limits: std::sync::Mutex::default(),
         };
         (Arc::new(service), owner)
     }
@@ -828,7 +834,17 @@ impl<E: Engine> Service<E> {
                     return Ok(());
                 };
                 let (id, op) = match msg {
-                    Ok(ClientMessage::Request { id, op }) => (id, op),
+                    Ok(ClientMessage::Request {
+                        id,
+                        op,
+                        action: None,
+                    }) => (id, op),
+                    Ok(ClientMessage::Request {
+                        action: Some(_), ..
+                    }) => {
+                        let e = "a note_claims connection takes no action ids";
+                        return reject(write, ErrorCode::BadRequest, e).await;
+                    }
                     Ok(_) => {
                         let e = "a note_claims connection takes only requests";
                         return reject(write, ErrorCode::BadRequest, e).await;
@@ -843,7 +859,8 @@ impl<E: Engine> Service<E> {
                     Op::NoteClaim { .. } | Op::NoteRelease { .. } => {
                         // A client that hangs up gives up on the reply: its
                         // claims end now, not when a slow check finishes.
-                        let run = self.run(grant, conn, op);
+                        let dispatched = AtomicBool::new(false);
+                        let run = self.run(grant, conn, op, &dispatched);
                         tokio::pin!(run);
                         loop {
                             tokio::select! {
@@ -1220,8 +1237,8 @@ impl<E: Engine> Service<E> {
         mut write: tokio::net::unix::OwnedWriteHalf,
     ) -> std::io::Result<()> {
         while let Some(msg) = read_message(&mut reader, &mut ahead, MAX_LINE).await? {
-            let (id, mut op) = match msg {
-                Ok(ClientMessage::Request { id, op }) => (id, op),
+            let (id, mut op, action) = match msg {
+                Ok(ClientMessage::Request { id, op, action }) => (id, op, action),
                 Ok(
                     ClientMessage::Hello { .. }
                     | ClientMessage::HostHello { .. }
@@ -1236,7 +1253,9 @@ impl<E: Engine> Service<E> {
                 }
                 Err(e) => return reject(&mut write, ErrorCode::BadRequest, e).await,
             };
+            // With an action id these fall through to its refusal below.
             if let (Op::Subscribe, Grant::Workspace(w, access)) = (&op, grant)
+                && action.is_none()
                 && self.caps(w).contains(&Capability::Events)
             {
                 // Subscribed before the reply, so no event after it is lost.
@@ -1257,6 +1276,7 @@ impl<E: Engine> Service<E> {
                     .await;
             }
             if let (Op::NoteClaims { holder }, Grant::Workspace(w, _)) = (&op, grant)
+                && action.is_none()
                 && self.caps(w).contains(&Capability::Events)
             {
                 let result = if holder.trim().is_empty() || holder.len() > claims::MAX_HOLDER {
@@ -1296,19 +1316,41 @@ impl<E: Engine> Service<E> {
                 Op::CreateWorkspace { engine } => Some(self.initial_identity(engine.is_some())),
                 _ => None,
             };
-            let run = self.run(grant, conn, op);
-            tokio::pin!(run);
-            let (mut result, notice) = loop {
-                tokio::select! {
-                    done = &mut run => break done,
-                    read = reader.read_buf(&mut ahead) => match read {
-                        Ok(0) | Err(_) => return Ok(()),
-                        Ok(_) if ahead.len() as u64 > MAX_LINE => {
-                            let e = format!("more than {MAX_LINE} bytes sent ahead of a reply");
-                            return reject(&mut write, ErrorCode::BadRequest, e).await;
+            // The receipt starts before the call and, should the client hang
+            // up, records it as unknown wherever it stood.
+            let receipt = match (action, grant) {
+                (None, _) => Ok(None),
+                (Some(action), Grant::Workspace(w, _)) => w
+                    .receipts
+                    .begin(action, &op, *lock(&self.receipt_limits))
+                    .map(Some),
+                (Some(_), _) => Err(err(
+                    ErrorCode::BadRequest,
+                    "action ids name a workspace's changes",
+                )),
+            };
+            // Set once the call reaches the engine: a refusal before then
+            // ran nothing, whatever its code.
+            let dispatched = AtomicBool::new(false);
+            let (mut result, notice, pending) = match receipt {
+                Err(refused) => (Err(refused), None, None),
+                Ok(pending) => {
+                    let run = self.run(grant, conn, op, &dispatched);
+                    tokio::pin!(run);
+                    let (result, notice) = loop {
+                        tokio::select! {
+                            done = &mut run => break done,
+                            read = reader.read_buf(&mut ahead) => match read {
+                                Ok(0) | Err(_) => return Ok(()),
+                                Ok(_) if ahead.len() as u64 > MAX_LINE => {
+                                    let e = format!("more than {MAX_LINE} bytes sent ahead of a reply");
+                                    return reject(&mut write, ErrorCode::BadRequest, e).await;
+                                }
+                                Ok(_) => {}
+                            },
                         }
-                        Ok(_) => {}
-                    },
+                    };
+                    (result, notice, pending)
                 }
             };
             let (identity, close_reason) = match grant {
@@ -1319,6 +1361,9 @@ impl<E: Engine> Service<E> {
                 Grant::Owner => (creating, None),
                 Grant::Pairing => (None, None),
             };
+            if let Some(pending) = pending {
+                pending.finish(&result, dispatched.load(Ordering::Relaxed));
+            }
             let result = match result {
                 Ok(reply) => Outcome::Ok(reply),
                 Err(body) => Outcome::Err(body),
@@ -1396,19 +1441,21 @@ impl<E: Engine> Service<E> {
     /// [`Service::run_op`], with a workflow's secrets redacted from every
     /// way it can answer, including the refusals before any step runs; and
     /// any call on a tab a secret workflow typed in with those values
-    /// redacted from its errors, dialogs and logs.
+    /// redacted from its errors, dialogs and logs. `dispatched` is set once
+    /// the call reaches the engine.
     async fn run(
         &self,
         grant: &Grant<Ctx<E::Context>>,
         conn: u64,
         mut op: Op,
+        dispatched: &AtomicBool,
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
         let workflow = match &op {
             Op::Workflow { secrets, .. } => secrets::Redactor::new(secrets),
             _ => None,
         };
         let tab = tab_of(&mut op).map(|t| canonical_tab(t));
-        let (mut result, mut notice) = self.run_op(grant, conn, op).await;
+        let (mut result, mut notice) = self.run_op(grant, conn, op, dispatched).await;
         // The tab's retained values as of the answer, with the workflow's:
         // matched together, so overlapping values leave nothing of either.
         let retained = match (grant, &tab) {
@@ -1427,6 +1474,7 @@ impl<E: Engine> Service<E> {
         grant: &Grant<Ctx<E::Context>>,
         conn: u64,
         op: Op,
+        dispatched: &AtomicBool,
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
         let (ws, access, mut op) = match (grant, op) {
             (Grant::Pairing, op) => return (self.pair(op).await, None),
@@ -1493,6 +1541,10 @@ impl<E: Engine> Service<E> {
             Op::UploadDiscard { uploads } => {
                 ws.uploads.discard(conn, &uploads);
                 return (Ok(Reply::Done), None);
+            }
+            Op::Receipt { action } => {
+                let limits = *lock(&self.receipt_limits);
+                return (ws.receipts.lookup(&action, limits), None);
             }
             other => op = other,
         }
@@ -1584,6 +1636,7 @@ impl<E: Engine> Service<E> {
         };
         // The operation itself reloads an unloaded tab; tell the client
         // that its page state is gone.
+        dispatched.store(true, Ordering::Relaxed);
         let (result, reload) =
             clast_browser_engine::reporting_reload(self.executing(ws, &context, epoch, conn, op))
                 .await;
@@ -1852,7 +1905,10 @@ impl<E: Engine> Service<E> {
                 entry.uploads.remove(&uploads);
                 Ok(Reply::Done)
             }
-            Op::UploadStart { .. } | Op::UploadChunk { .. } | Op::UploadDiscard { .. } => {
+            Op::UploadStart { .. }
+            | Op::UploadChunk { .. }
+            | Op::UploadDiscard { .. }
+            | Op::Receipt { .. } => {
                 unreachable!("handled in run")
             }
             Op::AnswerDialog { tab, accept, text } => {
@@ -2686,6 +2742,13 @@ impl<E: Engine> Service<E> {
 
     /// How long a held key stays down without key input from its holder
     /// (30 seconds by default), for key presses from now on.
+    /// How long receipts are kept and how many a workspace holds, instead
+    /// of [`clast_browser_protocol::RECEIPT_TTL_MS`] and
+    /// [`clast_browser_protocol::MAX_RECEIPTS`]; for tests.
+    pub fn set_receipt_limits(&self, ttl: Duration, cap: usize) {
+        *lock(&self.receipt_limits) = receipts::Limits { ttl, cap };
+    }
+
     pub fn set_hold_timeout(&self, timeout: Duration) {
         *lock(&self.hold_timeout) = timeout;
     }
@@ -2787,6 +2850,7 @@ impl<E: Engine> Service<E> {
             hosted,
             pairing: pairing::Pairing::default(),
             uploads: uploads::Uploads::default(),
+            receipts: receipts::Receipts::default(),
         });
         let (token, host_token) = (random_hex(), random_hex());
         let mut grants = self.grants.write().await;
@@ -3777,6 +3841,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::AnswerJoin { .. }
         | Op::ListGrants
         | Op::RevokeGrant { .. }
+        | Op::Receipt { .. }
         | Op::UploadStart { .. }
         | Op::UploadChunk { .. }
         | Op::UploadDiscard { .. } => None,
@@ -3849,6 +3914,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::AnswerJoin { .. }
         | Op::ListGrants
         | Op::RevokeGrant { .. }
+        | Op::Receipt { .. }
         | Op::UploadStart { .. }
         | Op::UploadChunk { .. }
         | Op::UploadDiscard { .. } => None,
@@ -3865,7 +3931,8 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Focused
         | Op::AnswerJoin { .. }
         | Op::ListGrants
-        | Op::RevokeGrant { .. } => return None,
+        | Op::RevokeGrant { .. }
+        | Op::Receipt { .. } => return None,
         Op::CreateWorkspace { .. }
         | Op::Workflow { .. }
         | Op::Evidence { .. }

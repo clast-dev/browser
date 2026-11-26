@@ -37,7 +37,17 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{BrowserMode, CloseReason, ReplyIdentity};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
+pub use clast_browser_protocol::{
+    MAX_ACTION_ID, MAX_RECEIPTS, RECEIPT_TTL_MS, Receipt, ReceiptState,
+};
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
+
+/// A fresh action id for [`Client::set_action`]: 128 random bits as hex.
+pub fn new_action_id() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("system randomness");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -285,9 +295,34 @@ pub struct Client {
     notice: Option<Notice>,
     identity: Option<ReplyIdentity>,
     close_reason: Option<CloseReason>,
+    /// The action id the next request carries ([`Client::set_action`]).
+    action: Option<String>,
 }
 
 impl Client {
+    /// Sends `action` with the next request, which must be a change
+    /// (navigate, click, type, open_tab, workflow...), so the service keeps
+    /// a receipt of what became of it. Should the reply be lost, ask any
+    /// connection of the workspace with [`Client::receipt`]. Use a fresh
+    /// [`new_action_id`] per change, and the same id to repeat one after
+    /// [`ReceiptState::NotFound`] (see [`Receipt`]).
+    pub fn set_action(&mut self, action: impl Into<String>) {
+        self.action = Some(action.into());
+    }
+
+    /// What became of the change sent with `action`
+    /// ([`ReceiptState::NotFound`] when the workspace never received it in
+    /// the last [`RECEIPT_TTL_MS`]).
+    pub async fn receipt(&mut self, action: &str) -> Result<Receipt> {
+        let op = Op::Receipt {
+            action: action.to_owned(),
+        };
+        match self.request(op).await? {
+            Reply::Receipt(receipt) => Ok(receipt),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub async fn connect(socket: impl AsRef<Path>, token: &str) -> Result<Self> {
         let hello = ClientMessage::Hello {
             protocol: PROTOCOL_VERSION,
@@ -317,6 +352,7 @@ impl Client {
             notice: None,
             identity: None,
             close_reason: None,
+            action: None,
         };
         client.send(&hello).await?;
         match client.recv().await? {
@@ -684,6 +720,9 @@ impl Client {
     /// file's contents in chunks, then commits them in one call. A failed
     /// commit consumes the staged files; calling this again sends them again.
     pub async fn upload(&mut self, tab: &Tab, r: &str, files: &[UploadSource]) -> Result<()> {
+        // The action id is the commit's: staging is no change, and a call
+        // that fails before the commit must not leave it to the next one.
+        let action = self.action.take();
         let total: u64 = files.iter().map(|f| f.bytes.len() as u64).sum();
         check_upload_size(files.len(), total)?;
         let mut uploads = Vec::with_capacity(files.len());
@@ -691,6 +730,7 @@ impl Client {
             for file in files {
                 uploads.push(self.stage(file).await?);
             }
+            self.action = action;
             self.done(Op::Upload {
                 tab: tab.0.clone(),
                 r#ref: r.to_owned(),
@@ -757,6 +797,7 @@ impl Client {
     /// its file name, and its type follows its extension. The count and
     /// sizes are checked before any file is read whole.
     pub async fn upload_paths(&mut self, tab: &Tab, r: &str, paths: &[&Path]) -> Result<()> {
+        let action = self.action.take();
         let mut total = 0;
         for path in paths {
             let meta = tokio::fs::metadata(path).await?;
@@ -779,6 +820,7 @@ impl Client {
             left -= file.bytes.len() as u64;
             files.push(file);
         }
+        self.action = action;
         self.upload(tab, r, &files).await
     }
 
@@ -1177,6 +1219,7 @@ impl Client {
         self.identity = None;
         self.close_reason = None;
         if self.in_flight {
+            self.action = None;
             return Err(Error::Protocol(
                 "an earlier request on this connection was cancelled before its reply; connect again"
                     .into(),
@@ -1192,7 +1235,9 @@ impl Client {
     async fn exchange(&mut self, op: Op) -> Result<Reply> {
         let id = self.next_id;
         self.next_id += 1;
-        self.send(&ClientMessage::Request { id, op }).await?;
+        let action = self.action.take();
+        self.send(&ClientMessage::Request { id, action, op })
+            .await?;
         match self.recv().await? {
             ServerMessage::Response {
                 id: got,
@@ -1333,8 +1378,12 @@ impl NoteClaims {
         self.close_reason = None;
         let id = self.next_id;
         self.next_id += 1;
-        let mut line = serde_json::to_vec(&ClientMessage::Request { id, op })
-            .map_err(|e| Error::Protocol(e.to_string()))?;
+        let request = ClientMessage::Request {
+            id,
+            action: None,
+            op,
+        };
+        let mut line = serde_json::to_vec(&request).map_err(|e| Error::Protocol(e.to_string()))?;
         line.push(b'\n');
         self.writer.write_all(&line).await?;
         loop {

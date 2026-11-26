@@ -585,6 +585,45 @@ belong to the workspace: another workspace's fetch answers
 was replaced (idle exit or crash). Each workspace keeps its newest 16 items,
 at most 32 MiB in all.
 
+## Action receipts
+
+A change can carry an action id the client picks, so a lost reply does not
+leave it guessing whether the change ran. The request's `action` field holds
+it (SDK: `Client::set_action(new_action_id())` before the call); `receipt`
+(SDK: `Client::receipt`) looks it up from any connection of the workspace.
+Changes are the ops that need a lease (navigate, history moves, stop, click,
+type, press, fill, select, paste, upload, pointer, keys, dialog answers,
+pick start and cancel), plus `open_tab` and `workflow`. Any other op with an
+id is a `bad_request`. An id is 1 to 64 ASCII letters, digits, `-` or `_`;
+use 128 random bits.
+
+The workspace keeps each receipt for 10 minutes from its request, and a
+running one until it ends. It evicts none early: holding 4096, it refuses new
+ids with `receipts_full` until some expire. An id it still holds is refused
+with `duplicate_action`. Neither refusal runs anything.
+
+A receipt is `running`, `done` (`dialog_open` when the change opened one),
+`failed` with its error, `interrupted` (a gesture stopped partway),
+`unknown` (the client hung up mid-call, or the host never answered; it may
+have run, and the service never learns more) or `not_found`. A workflow is
+`unknown` or `interrupted` when an optional step it skipped was, even if
+the rest passed. A `failed` receipt says `before_dispatch` when the service
+refused it before handing it on: a person's lease, held keys or an armed
+picker found at the door, an open dialog, a closed tab. Checks made once
+the call is under way (a workflow's step decoding, a key's name, the same
+lease and hold checks repeated at the tab's input gate) leave it unset, and
+so does any error the engine answers, whatever its code: one engine call
+can be several (a pointer's events, a fill and its check), and a
+`stale_ref`, `geometry_changed` or `host_unavailable` after the first does
+not say whether the rest ran.
+
+Repeat a change without looking at the page only after such a refusal, or
+after `not_found` within 10 minutes of the first try, and then with the
+same action id: if the first request was only slow to arrive, the repeat
+answers `duplicate_action` instead of running twice; look the receipt up
+again. A receipt keeps an error's code and at most 1 KiB of its message,
+redacted as the reply was for a workflow with secrets.
+
 ## Performance traces
 
 `chromium.trace_start` and `chromium.trace_stop` (SDK: `chromium_trace_start`,
