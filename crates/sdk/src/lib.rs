@@ -46,6 +46,39 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
 
+pub use clast_browser_protocol::{
+    AgentContext, AgentInfo, PeerProcess, PidCheck, SESSION_COLORS, SessionIdentity,
+};
+
+/// This process as [`Client::report_context`] reports it: `client`, its
+/// pid and working directory, the git worktree and branch it runs in, and
+/// `CLAST_BROWSER_AGENT_LABEL`.
+pub fn agent_context(client: &str) -> AgentContext {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        let text = text.trim();
+        (out.status.success() && !text.is_empty()).then(|| text.to_owned())
+    };
+    let label = std::env::var("CLAST_BROWSER_AGENT_LABEL")
+        .ok()
+        .filter(|l| !l.trim().is_empty());
+    AgentContext {
+        client: Some(client.to_owned()),
+        pid: Some(std::process::id()),
+        cwd: std::env::current_dir()
+            .ok()
+            .and_then(|d| d.into_os_string().into_string().ok()),
+        worktree: git(&["rev-parse", "--show-toplevel"]),
+        branch: git(&["symbolic-ref", "--short", "-q", "HEAD"]),
+        label,
+    }
+}
+
 /// A fresh action id for [`Client::set_action`]: 128 random bits as hex.
 pub fn new_action_id() -> String {
     let mut bytes = [0u8; 16];
@@ -352,6 +385,22 @@ impl Client {
         Self::open(socket, hello).await
     }
 
+    /// [`Client::connect`], then [`Client::report_context`]. A service from
+    /// before #907 cannot read the report and closes the connection, so a
+    /// failed report connects again without one.
+    pub async fn connect_reporting(
+        socket: impl AsRef<Path>,
+        token: &str,
+        context: AgentContext,
+    ) -> Result<Self> {
+        let socket = socket.as_ref();
+        let mut client = Self::connect(socket, token).await?;
+        match client.report_context(context).await {
+            Ok(()) => Ok(client),
+            Err(_) => Self::connect(socket, token).await,
+        }
+    }
+
     /// A connection with no token that may only list joinable workspaces
     /// ([`Client::list_joinable`]) and ask to join one
     /// ([`Client::request_join`]).
@@ -495,6 +544,16 @@ impl Client {
     }
 
     /// Owner only: every workspace.
+    /// Tells the service who this agent is (#907); [`agent_context`] gathers
+    /// it. The service checks the pid against this connection's peer and
+    /// picks the session's color and glyph itself.
+    pub async fn report_context(&mut self, context: AgentContext) -> Result<()> {
+        match self.request(Op::ReportContext { context }).await? {
+            Reply::Done => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub async fn list_sessions(&mut self) -> Result<Vec<SessionInfo>> {
         match self.request(Op::ListSessions).await? {
             Reply::Sessions { sessions } => Ok(sessions),
@@ -1630,6 +1689,55 @@ mod tests {
             describe_receipt(&r),
             "receipt a1: done: the change ran\ntab: t2"
         );
+    }
+
+    /// A service from before #907 closes the connection on `report_context`
+    /// (codex review on e9cf2740): the client connects again and works.
+    #[tokio::test]
+    async fn a_service_that_cannot_read_the_report_still_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("old.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let _hello = lines.next_line().await.unwrap();
+                let welcome = ServerMessage::Welcome {
+                    role: Role::Workspace {
+                        workspace: "w1".into(),
+                    },
+                };
+                let send = |m: &ServerMessage| format!("{}\n", serde_json::to_string(m).unwrap());
+                write.write_all(send(&welcome).as_bytes()).await.unwrap();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    if request["op"]["op"] == "report_context" {
+                        let error = ErrorBody {
+                            code: ErrorCode::BadRequest,
+                            message: "unknown variant `report_context`".into(),
+                        };
+                        let rejected = ServerMessage::Rejected { error };
+                        let _ = write.write_all(send(&rejected).as_bytes()).await;
+                        let _ = write.shutdown().await;
+                        break;
+                    }
+                    let response = ServerMessage::Response {
+                        id: request["id"].as_u64().unwrap(),
+                        result: Outcome::Ok(Reply::Sessions { sessions: vec![] }),
+                        identity: None,
+                        close_reason: None,
+                        notice: None,
+                    };
+                    write.write_all(send(&response).as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let mut client = Client::connect_reporting(&socket, "t", agent_context("test"))
+            .await
+            .unwrap();
+        assert!(client.list_sessions().await.unwrap().is_empty());
     }
 
     /// #820: only a regular file is read, and never past the limit.

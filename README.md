@@ -169,7 +169,7 @@ token was configured, else `explicit`. Connected agents are open connections
 holding the agent token or a join grant; the person's app does not count.
 
 ```sh
-clast-browser sessions list             # id state provenance agents tabs created last_call
+clast-browser sessions list             # id state provenance agents tabs created last_call glyph color worktree branch
 clast-browser sessions end w2
 clast-browser sessions cancel-end w2
 clast-browser sessions revive w2
@@ -196,6 +196,32 @@ An `mcp_auto` session settled for `sessions.keep_settled` (24 h) is ended
 the same way as `end_session`. Explicit sessions settle but end only by
 `end_session`. Sessions live in the daemon's memory: a restart ends every
 session, settled ones included.
+
+### Who each session is
+
+Each session gets an `identity` the service picks; a client cannot choose
+any of it (#907). `list_sessions` and every `tab_opened` event carry it, and
+every tab of a session shows the same one.
+
+- `color`: an index into `SESSION_COLORS`, 8 colorblind-safe colors (Okabe-Ito
+  based). Live sessions have different colors while 8 or fewer are live. A
+  session's color is freed when it closes; the next session with the same
+  session key within 2 min gets it back.
+- `glyph`: two characters from the agent's label, else its worktree's
+  name (`board-drag` → `BD`), unique among live sessions: a clash adds a
+  digit (`B2`). Before the agent reports it is `AG`, with a digit as needed.
+- `silhouette` (0–11, unique among live sessions of one color),
+  `avatar_seed` and `recipe`, for avatars. The seed comes from the session
+  key when there is one, so a harness session keeps its avatar.
+
+After connecting, the MCP server and CLI send `report_context` with their
+client name, pid, cwd, git worktree, branch and `CLAST_BROWSER_AGENT_LABEL`.
+`list_sessions` shows the last report as `agent.reported`, unverified.
+Next to it, `agent.peer` is what the service itself read of the connection's
+peer process: its pid (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS), its
+parent's pid (for the MCP server: the agent) and its cwd, from `/proc` or
+`proc_pidinfo`. `agent.pid` is `verified` when the reported pid is the
+peer's, `mismatched` when not, and `unknown` where the OS does not tell.
 
 ### Reconnecting after an MCP restart
 

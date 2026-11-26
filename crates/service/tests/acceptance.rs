@@ -2933,9 +2933,10 @@ async fn a_call_in_flight_when_the_browser_dies_is_its_crash_report() {
     events_until(&mut others, exited).await;
     // Heard once already: the next call runs, and nobody hears it again.
     let new = ws.open_tab(None).await.unwrap();
-    let seen = events_until(&mut events, |e| {
-        *e == Event::TabOpened { tab: new.0.clone() }
-    })
+    let seen = events_until(
+        &mut events,
+        |e| matches!(e, Event::TabOpened { tab, .. } if *tab == new.0),
+    )
     .await;
     assert!(!seen.iter().any(exited), "{seen:#?}");
 }
@@ -3261,7 +3262,10 @@ async fn a_subscriber_sees_navigation_title_and_load_events_in_order() {
     if !seen.iter().any(committed(&url)) {
         seen.extend(events_until(&mut events, |e| complete(e)).await);
     }
-    let opened = position(&seen, |e| *e == Event::TabOpened { tab: t.clone() });
+    let opened = position(
+        &seen,
+        |e| matches!(e, Event::TabOpened { tab, .. } if *tab == t),
+    );
     assert_eq!(opened, 0, "a tab's first event is its opening: {seen:#?}");
     let started = position(
         &seen,
@@ -3355,7 +3359,10 @@ async fn a_subscriber_sees_navigation_title_and_load_events_in_order() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(first, Some(Event::TabOpened { tab: mine.0 }));
+    assert!(
+        matches!(&first, Some(Event::TabOpened { tab, .. }) if *tab == mine.0),
+        "{first:?}"
+    );
 }
 
 /// A tab announced as opened can be listed and closed while its first page
@@ -3376,7 +3383,7 @@ async fn an_opened_tab_is_usable_while_its_first_page_loads() {
     let opening = tokio::spawn(async move { opener.open_tab(Some(&hang)).await });
 
     let seen = events_until(&mut events, |e| matches!(e, Event::TabOpened { .. })).await;
-    let Some(Event::TabOpened { tab }) = seen.last().cloned() else {
+    let Some(Event::TabOpened { tab, .. }) = seen.last().cloned() else {
         unreachable!()
     };
     let mut ws = connect().await.unwrap();
@@ -3473,7 +3480,7 @@ async fn a_tab_closed_during_its_reload_stays_quiet() {
     let names_a = |e: &Event| {
         matches!(
             e,
-            Event::TabOpened { tab } | Event::TabClosed { tab }
+            Event::TabOpened { tab, .. } | Event::TabClosed { tab }
                 | Event::NavigationStarted { tab, .. } | Event::NavigationCommitted { tab, .. }
                 | Event::NavigationFailed { tab, .. } | Event::UrlChanged { tab, .. }
                 | Event::TitleChanged { tab, .. } | Event::LoadState { tab, .. }

@@ -231,7 +231,7 @@ impl Frame {
 
     fn apply(&mut self, event: &Event) {
         match event {
-            Event::TabOpened { tab } => self.opened(Tab(tab.clone())),
+            Event::TabOpened { tab, .. } => self.opened(Tab(tab.clone())),
             Event::TabClosed { tab } => self.closed(tab),
             Event::NavigationStarted { tab, .. } => {
                 if self.reloaded.as_ref() == Some(tab) {
@@ -959,6 +959,7 @@ mod tests {
         assert_eq!(frame.tabs().len(), 2, "a claim never opens a tab");
         frame.apply(&Event::TabOpened {
             tab: "early".into(),
+            identity: None,
         });
         assert_eq!(frame.tabs()[2].notes_holder.as_deref(), Some("agent"));
         // One that ends, or whose tab closes, before the open is dropped.
@@ -974,7 +975,10 @@ mod tests {
                 holder: Some("agent".into()),
             });
             frame.apply(&end);
-            frame.apply(&Event::TabOpened { tab: "gone".into() });
+            frame.apply(&Event::TabOpened {
+                tab: "gone".into(),
+                identity: None,
+            });
             assert_eq!(frame.tabs()[3].notes_holder, None, "{end:?}");
             frame.apply(&Event::TabClosed { tab: "gone".into() });
         }
@@ -1038,6 +1042,7 @@ mod tests {
             let new_tab = Tab("new".into());
             frame.apply(&Event::TabOpened {
                 tab: new_tab.0.clone(),
+                identity: None,
             });
             assert_eq!(frame.active().unwrap().tab, new_tab);
             assert!(frame.browser_exit_message().is_none());

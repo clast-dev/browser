@@ -50,6 +50,7 @@ mod claims;
 mod dev_servers;
 mod holds;
 mod hosted;
+mod identity;
 mod install;
 mod lease;
 
@@ -166,6 +167,11 @@ pub struct Service<E: Engine> {
     /// Marks page text in this process's replies; pages cannot predict it.
     nonce: String,
     next_workspace: std::sync::atomic::AtomicU64,
+    /// Colors of sessions that ended lately, kept for their keys (#907).
+    recent_colors: std::sync::Mutex<identity::Recent>,
+    /// The peer process of each authenticated connection, for
+    /// [`Op::ReportContext`].
+    peers: std::sync::Mutex<HashMap<u64, clast_browser_protocol::PeerProcess>>,
     /// Names each authenticated connection, for the tab leases it holds.
     next_connection: std::sync::atomic::AtomicU64,
     handshakes: Arc<Semaphore>,
@@ -390,6 +396,8 @@ struct Stream {
     /// What its tabs hold of secret workflows. Here so a tab's close, or
     /// its browser's exit, releases them as the stream records it.
     tab_secrets: secrets::Tabs,
+    /// Its session's identity, which each tab open carries (#907).
+    identity: std::sync::OnceLock<Arc<std::sync::Mutex<clast_browser_protocol::SessionIdentity>>>,
 }
 
 impl Stream {
@@ -401,11 +409,17 @@ impl Stream {
             pickers: holds::Pickers::default(),
             secrets: secrets::Live::default(),
             tab_secrets: secrets::Tabs::default(),
+            identity: std::sync::OnceLock::new(),
         })
     }
 
     fn send(&self, mut event: Event) {
         self.secrets.event(&mut event);
+        if let Event::TabOpened { identity, .. } = &mut event
+            && let Some(cell) = self.identity.get()
+        {
+            *identity = Some(lock(cell).clone());
+        }
         if let Event::TabClosed { tab } = &event {
             self.tab_secrets.close(tab);
         }
@@ -617,6 +631,8 @@ impl<E: Engine> Service<E> {
             grants: RwLock::new(HashMap::from([(digest(&owner), Grant::Owner)])),
             nonce: random_hex()[..16].to_owned(),
             next_workspace: 1.into(),
+            recent_colors: std::sync::Mutex::default(),
+            peers: std::sync::Mutex::default(),
             next_connection: 1.into(),
             handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
             files_dir: config.files_dir,
@@ -1157,6 +1173,7 @@ impl<E: Engine> Service<E> {
         stream: UnixStream,
         handshake: OwnedSemaphorePermit,
     ) -> std::io::Result<()> {
+        let peer = identity::peer(&stream);
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read);
 
@@ -1264,6 +1281,7 @@ impl<E: Engine> Service<E> {
         let conn = self
             .next_connection
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        lock(&self.peers).insert(conn, peer);
         let requests = self.requests(&grant, conn, reader, ahead, write);
         // Revoking a grant, or closing the workspace, closes its
         // connections: dropping the requests drops the socket.
@@ -1272,6 +1290,7 @@ impl<E: Engine> Service<E> {
             () = flagged(revoked) => Ok(()),
             () = flagged(closed) => Ok(()),
         };
+        lock(&self.peers).remove(&conn);
         if let Grant::Workspace(w, _) = &grant {
             w.events.claims.release_all(conn, |e| w.events.send(e));
             w.pairing.closed(conn, &|e| w.events.send(e));
@@ -1760,6 +1779,14 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("only the host token lists local dev servers");
                 return (Err(denied), None);
             }
+            (Grant::Workspace(_, Access::Host), Op::ReportContext { .. }) => {
+                let denied = forbidden("only an agent's connection reports its context");
+                return (Err(denied), None);
+            }
+            (Grant::Workspace(w, _), Op::ReportContext { context }) => {
+                self.report_context(w, conn, context).await;
+                return (Ok(Reply::Done), None);
+            }
             (Grant::Workspace(w, access), op) => (w, access, op),
         };
         // A settling pass that is unloading the tabs finishes first.
@@ -2006,6 +2033,7 @@ impl<E: Engine> Service<E> {
             Op::CreateWorkspace { .. }
             | Op::Settings
             | Op::ListSessions
+            | Op::ReportContext { .. }
             | Op::EndSession { .. }
             | Op::CancelEnd { .. }
             | Op::ListDevServers
@@ -3163,6 +3191,19 @@ impl<E: Engine> Service<E> {
                 (binding, Some(context))
             }
         };
+        let mut grants = match keyed {
+            Some(grants) => grants,
+            None => self.grants.write().await,
+        };
+        // Assigned under the write lock, so two new sessions never pick the
+        // same glyph.
+        let live: Vec<_> = workspaces(&grants)
+            .iter()
+            .map(|w| w.session.identity())
+            .collect();
+        let identity = identity::assign(&live, key.as_ref(), None, &mut lock(&self.recent_colors));
+        let identity = Arc::new(std::sync::Mutex::new(identity));
+        let _ = events.identity.set(identity.clone());
         let n = self
             .next_workspace
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3181,13 +3222,13 @@ impl<E: Engine> Service<E> {
             pairing: pairing::Pairing::default(),
             uploads: uploads::Uploads::default(),
             receipts: receipts::Receipts::default(),
-            session: sessions::Session::new(provenance.unwrap_or(Provenance::Explicit), key),
+            session: sessions::Session::new(
+                provenance.unwrap_or(Provenance::Explicit),
+                key,
+                identity,
+            ),
         });
         let (token, host_token) = (random_hex(), random_hex());
-        let mut grants = match keyed {
-            Some(grants) => grants,
-            None => self.grants.write().await,
-        };
         grants.insert(
             digest(&token),
             Grant::Workspace(entry.clone(), Access::Agent),
@@ -3238,10 +3279,35 @@ impl<E: Engine> Service<E> {
                     tabs: lock(&w.tabs).count() as u64,
                     provenance: w.session.provenance,
                     state,
+                    identity: Some(w.session.identity()),
+                    agent: w.session.agent(),
                 }
             })
             .collect();
         Reply::Sessions { sessions }
+    }
+
+    /// Stores what an agent says of itself, checked against its
+    /// connection's peer, and names the session's glyph after its label or
+    /// worktree. Under the write lock, so glyphs stay unique.
+    async fn report_context(
+        &self,
+        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        conn: u64,
+        context: clast_browser_protocol::AgentContext,
+    ) {
+        let peer = lock(&self.peers).get(&conn).cloned().unwrap_or_default();
+        let source = identity::glyph_source(&context);
+        let grants = self.grants.write().await;
+        let glyph = source.map(|source| {
+            let others: Vec<_> = workspaces(&grants)
+                .iter()
+                .filter(|w| !Arc::ptr_eq(w, ws))
+                .map(|w| w.session.identity().glyph)
+                .collect();
+            identity::glyph(others.iter().map(String::as_str), Some(&source))
+        });
+        ws.session.reported(identity::check(context, peer), glyph);
     }
 
     async fn end_session(&self, id: &str) -> Result<(), ErrorBody> {
@@ -3289,6 +3355,10 @@ impl<E: Engine> Service<E> {
             .write()
             .await
             .retain(|_, g| !matches!(g, Grant::Workspace(w, _) if Arc::ptr_eq(w, ws)));
+        // Its color is free now, and kept a while for its key's next session.
+        if let Some(key) = ws.session.key() {
+            lock(&self.recent_colors).freed(key, ws.session.identity().color);
+        }
         let context = {
             let mut b = ws.binding.lock().await;
             b.forwarder = None;
@@ -4255,7 +4325,10 @@ fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> E
     use clast_browser_protocol::LoadState;
     let tab = client_tab(e.tab.0, epoch);
     match e.kind {
-        K::Opened => Event::TabOpened { tab },
+        K::Opened => Event::TabOpened {
+            tab,
+            identity: None,
+        },
         K::Closed => Event::TabClosed { tab },
         K::NavigationStarted { url } => Event::NavigationStarted { tab, url },
         K::NavigationCommitted { url } => Event::NavigationCommitted { tab, url },
@@ -4368,6 +4441,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         Op::CreateWorkspace { .. }
         | Op::Settings
         | Op::ListSessions
+        | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
         | Op::ListDevServers
@@ -4441,6 +4515,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         Op::CreateWorkspace { .. }
         | Op::Settings
         | Op::ListSessions
+        | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
         | Op::ListDevServers
@@ -4495,6 +4570,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::CreateWorkspace { .. }
         | Op::Settings
         | Op::ListSessions
+        | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
         | Op::ListDevServers
@@ -4699,7 +4775,10 @@ mod tests {
     fn a_late_exit_of_an_old_browser_leaves_the_new_one_alone() {
         let stream = Stream::new();
         let mut events = stream.sender.subscribe();
-        let opened = |tab: &str| Event::TabOpened { tab: tab.into() };
+        let opened = |tab: &str| Event::TabOpened {
+            tab: tab.into(),
+            identity: None,
+        };
         let exited = Event::BrowserExited { crashed: true };
 
         stream.start_feed(1);

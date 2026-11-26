@@ -948,7 +948,9 @@ impl Session {
             // The first call of the first agent starts the service (#925).
             self.endpoint.ensure_service().await?;
             let token = self.workspace_token().await?;
-            match Client::connect(&self.endpoint.socket, &token).await {
+            // Says who this agent is (#907).
+            let context = clast_browser_sdk::agent_context("clast-browser-mcp");
+            match Client::connect_reporting(&self.endpoint.socket, &token, context).await {
                 Ok(client) => self.client = Some(client),
                 // A token this process got itself (a grant the person since
                 // revoked) is forgotten, so the next call asks again.

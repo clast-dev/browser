@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clast_browser_protocol::{Provenance, SessionState};
+use clast_browser_protocol::{AgentInfo, Provenance, SessionIdentity, SessionState};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
@@ -31,6 +31,10 @@ pub(crate) struct Session {
     /// SHA-256 of the harness session key it was made for (#926), until a
     /// newer session for that key takes it over.
     key: Mutex<Option<[u8; 32]>>,
+    /// Its color, glyph and avatar (#907), shared with its event stream.
+    pub(crate) identity: Arc<Mutex<SessionIdentity>>,
+    /// What its last reporting agent said and what was checked of it.
+    agent: Mutex<Option<AgentInfo>>,
     /// Turns true once the session is closed; its connections watch it.
     closed: watch::Sender<bool>,
     state: Mutex<State>,
@@ -67,11 +71,17 @@ pub(crate) struct NotSettled;
 pub(crate) struct Connected(Arc<Session>);
 
 impl Session {
-    pub(crate) fn new(provenance: Provenance, key: Option<[u8; 32]>) -> Arc<Self> {
+    pub(crate) fn new(
+        provenance: Provenance,
+        key: Option<[u8; 32]>,
+        identity: Arc<Mutex<SessionIdentity>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             created_ms: unix_ms(),
             provenance,
             key: Mutex::new(key),
+            identity,
+            agent: Mutex::new(None),
             closed: watch::channel(false).0,
             settling: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
@@ -198,6 +208,33 @@ impl Session {
     /// stays reachable by its token only, so a key has one session.
     pub(crate) fn drop_key(&self) {
         *self.key.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn key(&self) -> Option<[u8; 32]> {
+        *self.key.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn identity(&self) -> SessionIdentity {
+        self.identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn agent(&self) -> Option<AgentInfo> {
+        self.agent.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Stores an agent's checked report; `glyph` is the glyph it names, when
+    /// that changes the session's.
+    pub(crate) fn reported(&self, info: AgentInfo, glyph: Option<String>) {
+        *self.agent.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+        if let Some(glyph) = glyph {
+            self.identity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .glyph = glyph;
+        }
     }
 
     pub(crate) fn is_closed(&self) -> bool {

@@ -50,9 +50,11 @@
 //!
 //! `sessions` uses the owner token from the state directory, so it needs
 //! no `CLAST_BROWSER_TOKEN`. `list` prints one tab-separated line per
-//! workspace: `id state provenance agents tabs created last_call`, with
-//! `state` `active`, `settled` or `ending`, `provenance` `mcp_auto` or `explicit`, the
-//! times in Unix milliseconds and `-` for no agent call yet.
+//! workspace: `id state provenance agents tabs created last_call glyph
+//! color worktree branch`, with `state` `active`, `settled` or `ending`,
+//! `provenance` `mcp_auto` or `explicit`, the times in Unix milliseconds,
+//! `color` a name from the session palette, and `-` for no agent call yet
+//! or nothing reported.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -256,7 +258,9 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         )));
     };
     endpoint.ensure_service().await?;
-    let mut c = Client::connect(&endpoint.socket, &token).await?;
+    // Says who this agent is (#907).
+    let context = clast_browser_sdk::agent_context("clast-browser");
+    let mut c = Client::connect_reporting(&endpoint.socket, &token, context).await?;
     if let Some(action) = action {
         c.set_action(action);
     }
@@ -375,8 +379,17 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
                 };
                 let (agents, tabs) = (s.agents, s.tabs);
                 let (created, last) = (time(Some(s.created_ms)), time(s.last_call_ms));
+                let (glyph, color) = s.identity.as_ref().map_or(("-", "-"), |i| {
+                    let color = clast_browser_sdk::SESSION_COLORS
+                        .get(usize::from(i.color))
+                        .map_or("-", |c| c.0);
+                    (i.glyph.as_str(), color)
+                });
+                let reported = s.agent.as_ref().map(|a| &a.reported);
+                let worktree = reported.and_then(|r| r.worktree.as_deref()).unwrap_or("-");
+                let branch = reported.and_then(|r| r.branch.as_deref()).unwrap_or("-");
                 println!(
-                    "{}\t{state}\t{provenance}\t{agents}\t{tabs}\t{created}\t{last}",
+                    "{}\t{state}\t{provenance}\t{agents}\t{tabs}\t{created}\t{last}\t{glyph}\t{color}\t{worktree}\t{branch}",
                     s.id
                 );
             }

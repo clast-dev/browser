@@ -388,8 +388,8 @@ async fn join_requests_reach_host_subscribers_only() {
     // The agents' stream skips the request and its end.
     let mut agent = env.client(&shown.grant.token).await;
     let tab: Tab = agent.open_tab(None).await.unwrap();
-    let opened = Event::TabOpened { tab: tab.0 };
-    assert_eq!(next(&mut agent_events).await, opened);
+    let opened = next(&mut agent_events).await;
+    assert!(matches!(opened, Event::TabOpened { tab: t, .. } if t == tab.0));
 }
 
 #[tokio::test]

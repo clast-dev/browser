@@ -681,6 +681,9 @@ pub enum Event {
     /// Comes before the tab's first navigation event.
     TabOpened {
         tab: String,
+        /// The session's identity when the tab opened (#907).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<SessionIdentity>,
     },
     TabClosed {
         tab: String,
@@ -913,6 +916,14 @@ pub enum Op {
     /// sessions live in the service's memory only: a restart of the
     /// service ends them, with their cookies and storage.
     ListSessions,
+    /// A workspace connection says who it is (#907): its fields are stored
+    /// on the session as reported, and the pid is checked against the
+    /// socket peer. Any other field, such as a color or glyph, is ignored.
+    /// Answers [`Reply::Done`].
+    ReportContext {
+        #[serde(flatten)]
+        context: AgentContext,
+    },
     /// Owner only: puts the session in [`SessionState::Ending`]. Ten seconds
     /// later its tabs and context close, its tokens stop working and its
     /// open connections close, unless [`Op::CancelEnd`] came first.
@@ -1401,6 +1412,102 @@ pub struct SessionInfo {
     pub tabs: u64,
     pub provenance: Provenance,
     pub state: SessionState,
+    /// Absent from a service before #907.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SessionIdentity>,
+    /// What the last agent to report sent ([`Op::ReportContext`]), and what
+    /// the service checked of it; absent until one reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentInfo>,
+}
+
+/// The colors the service gives sessions (#907): Okabe-Ito based, so they
+/// stay apart for colorblind people, tuned for 18 px chips. Name and hex.
+pub const SESSION_COLORS: [(&str, &str); 8] = [
+    ("orange", "#E69F00"),
+    ("sky", "#56B4E9"),
+    ("green", "#009E73"),
+    ("yellow", "#F0E442"),
+    ("blue", "#0072B2"),
+    ("vermillion", "#D55E00"),
+    ("purple", "#CC79A7"),
+    ("grey", "#8C8C8C"),
+];
+
+/// How many silhouettes an avatar recipe has; [`SessionIdentity::silhouette`]
+/// is below it.
+pub const SILHOUETTES: u8 = 12;
+
+/// How a session looks to the person (#907). The service assigns all of
+/// it; a client cannot choose any of it. It belongs to the session, so
+/// every tab of the session shows the same one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionIdentity {
+    /// An index into [`SESSION_COLORS`]. Unique among live sessions while 8
+    /// or fewer are live.
+    pub color: u8,
+    /// Two characters, unique among live sessions; always shown with its
+    /// color.
+    pub glyph: String,
+    /// Below [`SILHOUETTES`], unique among live sessions of one color.
+    pub silhouette: u8,
+    /// Hex. From the session key when the session has one, so a harness
+    /// session keeps its avatar across sessions; random otherwise.
+    pub avatar_seed: String,
+    /// The avatar recipe the seed is for.
+    pub recipe: u32,
+}
+
+/// What an agent says about itself ([`Op::ReportContext`]). Nothing here is
+/// trusted; [`AgentInfo`] says what the service could check.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentContext {
+    /// The client program, such as `clast-browser-mcp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The top of the git worktree the client runs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// `CLAST_BROWSER_AGENT_LABEL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// A reported pid against the socket peer's.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PidCheck {
+    Verified,
+    Mismatched,
+    /// The peer's pid could not be read on this OS, or none was reported.
+    Unknown,
+}
+
+/// What the service read of the connection's peer process itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerProcess {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// The process that started the peer: for the MCP server, the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+/// An agent's report and what the service checked of it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentInfo {
+    pub reported: AgentContext,
+    pub pid: PidCheck,
+    /// Verified: read from the operating system, not the client.
+    pub peer: PeerProcess,
 }
 
 /// A workspace agents may ask to join ([`Op::ListJoinable`]).
@@ -3310,6 +3417,8 @@ mod tests {
             tabs: 2,
             provenance: Provenance::Explicit,
             state: SessionState::Ending,
+            identity: None,
+            agent: None,
         };
         let reply = Reply::Sessions {
             sessions: vec![info],
@@ -3317,6 +3426,25 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&reply).unwrap(),
             r#"{"kind":"sessions","sessions":[{"id":"w1","created_ms":5,"agents":1,"tabs":2,"provenance":"explicit","state":"ending"}]}"#
+        );
+    }
+
+    /// A client's own color or glyph is not part of what it reports (#907).
+    #[test]
+    fn report_context_on_the_wire_drops_a_chosen_look() {
+        let line =
+            r#"{"op":"report_context","client":"c","pid":7,"label":"x","color":3,"glyph":"ZZ"}"#;
+        let op: Op = serde_json::from_str(line).unwrap();
+        let context = AgentContext {
+            client: Some("c".into()),
+            pid: Some(7),
+            label: Some("x".into()),
+            ..AgentContext::default()
+        };
+        assert_eq!(op, Op::ReportContext { context });
+        assert_eq!(
+            serde_json::to_string(&op).unwrap(),
+            r#"{"op":"report_context","client":"c","pid":7,"label":"x"}"#
         );
     }
 

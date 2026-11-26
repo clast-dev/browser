@@ -823,10 +823,14 @@ fn load(tab: &str, url: &str) -> Vec<Event> {
 }
 
 /// The nonce is the service's own; everything else is compared.
+/// Also drops a tab open's session identity (#907), which every one carries.
 fn without_nonce(mut e: Event) -> Event {
     if let Event::TitleChanged { title, .. } = &mut e {
         assert!(!title.nonce.is_empty());
         title.nonce.clear();
+    }
+    if let Event::TabOpened { identity, .. } = &mut e {
+        assert!(identity.take().is_some(), "a tab open names its session");
     }
     e
 }
@@ -841,7 +845,10 @@ async fn a_subscriber_gets_its_tabs_events_in_order() {
     ws.close_tab(&tab).await.unwrap();
 
     let t = tab.0.as_str();
-    let mut want = vec![Event::TabOpened { tab: t.into() }];
+    let mut want = vec![Event::TabOpened {
+        tab: t.into(),
+        identity: None,
+    }];
     want.extend(load(t, "http://fixture.test/a"));
     want.extend(load(t, "http://fixture.test/b"));
     want.push(Event::TabClosed { tab: t.into() });
@@ -925,7 +932,10 @@ async fn history_moves_send_load_or_url_events() {
     ws.reload(&tab).await.unwrap();
 
     let t = tab.0.as_str();
-    let mut want = vec![Event::TabOpened { tab: t.into() }];
+    let mut want = vec![Event::TabOpened {
+        tab: t.into(),
+        identity: None,
+    }];
     want.extend(load(t, a));
     for url in [format!("{a}#x"), a.to_owned()] {
         want.push(Event::UrlChanged { tab: t.into(), url });
@@ -946,8 +956,11 @@ async fn events_never_cross_workspaces() {
     let mine = second.open_tab(None).await.unwrap();
     // The second stream's first event is its own tab, not the first's.
     assert_eq!(
-        next(&mut second_events).await,
-        Event::TabOpened { tab: mine.0 }
+        without_nonce(next(&mut second_events).await),
+        Event::TabOpened {
+            tab: mine.0,
+            identity: None
+        }
     );
     assert!(matches!(
         next(&mut first_events).await,
@@ -1028,8 +1041,14 @@ async fn notices_reach_the_stream_too() {
     assert!(tab.0.ends_with("@1"), "{tab:?}");
     // The new browser's events carry the new ids. The notice is sent with
     // the response, so it may come before or after the tab's own event.
-    let got = [next(&mut events).await, next(&mut events).await];
-    let opened = Event::TabOpened { tab: tab.0 };
+    let got = [
+        without_nonce(next(&mut events).await),
+        without_nonce(next(&mut events).await),
+    ];
+    let opened = Event::TabOpened {
+        tab: tab.0,
+        identity: None,
+    };
     let notice = Event::Notice {
         notice: Notice::Restarted,
     };
