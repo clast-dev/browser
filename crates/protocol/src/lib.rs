@@ -2140,6 +2140,10 @@ pub struct Receipt {
     /// answering it causes belongs to the [`Op::AnswerDialog`]'s receipt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dialog_open: bool,
+    /// The tab a done [`Op::OpenTab`] opened, so a caller that lost the
+    /// reply tells its tab from tabs others opened meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2652,6 +2656,7 @@ mod tests {
             }),
             before_dispatch: true,
             dialog_open: false,
+            tab: None,
         });
         let json = serde_json::to_value(&receipt).unwrap();
         assert_eq!(

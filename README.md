@@ -595,14 +595,18 @@ Changes are the ops that need a lease (navigate, history moves, stop, click,
 type, press, fill, select, paste, upload, pointer, keys, dialog answers,
 pick start and cancel), plus `open_tab` and `workflow`. Any other op with an
 id is a `bad_request`. An id is 1 to 64 ASCII letters, digits, `-` or `_`;
-use 128 random bits.
+use 128 random bits. The MCP server's change tools take an optional
+`action` argument and its `receipt` tool looks one up; the CLI takes a
+leading `--action ID` on a change and `clast-browser receipt ID`. Both
+reconnect after a lost reply, so the lookup works where the reply did not.
 
 The workspace keeps each receipt for 10 minutes from its request, and a
 running one until it ends. It evicts none early: holding 4096, it refuses new
 ids with `receipts_full` until some expire. An id it still holds is refused
 with `duplicate_action`. Neither refusal runs anything.
 
-A receipt is `running`, `done` (`dialog_open` when the change opened one),
+A receipt is `running`, `done` (`dialog_open` when the change opened one;
+`tab` names the tab a done `open_tab` opened),
 `failed` with its error, `interrupted` (a gesture stopped partway),
 `unknown` (the client hung up mid-call, or the host never answered; it may
 have run, and the service never learns more) or `not_found`. A workflow is
@@ -615,7 +619,9 @@ lease and hold checks repeated at the tab's input gate) leave it unset, and
 so does any error the engine answers, whatever its code: one engine call
 can be several (a pointer's events, a fill and its check), and a
 `stale_ref`, `geometry_changed` or `host_unavailable` after the first does
-not say whether the rest ran.
+not say whether the rest ran. A hosted pointer gesture whose host goes away
+after one of its events reached the page answers `outcome_unknown`, so its
+receipt is `unknown`.
 
 Repeat a change without looking at the page only after such a refusal, or
 after `not_found` within 10 minutes of the first try, and then with the

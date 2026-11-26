@@ -1392,6 +1392,14 @@ async fn a_lost_reply_is_answered_by_its_receipt() {
     let tab = ws.open_tab(None).await.unwrap();
     let receipt = other.receipt(&opened).await.unwrap();
     assert_eq!(receipt.state, ReceiptState::Done);
+    // It names its tab, apart from one another client opened.
+    let theirs = clast_browser_sdk::new_action_id();
+    other.set_action(theirs.clone());
+    let their_tab = other.open_tab(None).await.unwrap();
+    assert_eq!(receipt.tab.as_deref(), Some(tab.0.as_str()));
+    let receipt = ws.receipt(&theirs).await.unwrap();
+    assert_eq!(receipt.tab.as_deref(), Some(their_tab.0.as_str()));
+    assert_ne!(their_tab, tab);
     ws.set_action(opened.clone());
     let err = ws
         .navigate(&tab, "http://fixture.test/b")

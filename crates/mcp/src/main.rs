@@ -20,7 +20,7 @@ use clast_browser_sdk::{
     ErrorCode, Event, Evidence, EvidenceKind, Gesture, Level, MAX_SLEEP_MS, NetworkFilter,
     NetworkLog, Note, NoteClaims, NoteImage, Notice, Origin, ReplyIdentity, ResponseBody,
     SnapshotScope, Tab, Target, TraceSummary, Unit, WORKFLOW_DEADLINE_MS, WorkflowReport,
-    WorkflowStep, describe_notice,
+    WorkflowStep, describe_notice, describe_receipt,
 };
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use serde_json::{Value, json};
@@ -318,7 +318,17 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
         Some(a @ Value::Object(_)) => a.clone(),
         Some(_) => return Incoming::Reply(rpc_error(id, -32602, "arguments must be an object")),
     };
-    if let Err(why) = check_args(&args, spec) {
+    // A change also takes the caller's action id; check the rest without it.
+    let mut rest = args.clone();
+    let action = CHANGE_TOOLS
+        .contains(&name)
+        .then(|| rest.as_object_mut()?.remove("action"))
+        .flatten();
+    let checked = match action {
+        Some(a) if !a.is_string() => Err("argument action must be a string".to_owned()),
+        _ => check_args(&rest, spec),
+    };
+    if let Err(why) = checked {
         let result =
             json!({ "content": [text_item(format!("bad_request: {why}"))], "isError": true });
         return Incoming::Reply(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
@@ -354,9 +364,30 @@ const LEVELS: &[&str] = &["debug", "info", "warning", "error"];
 const ORIGINS: &[&str] = &["content", "border"];
 const UNITS: &[&str] = &["px", "frac"];
 
-/// The arguments of each tool.
+/// The tools that change something, so each takes an optional `action` id
+/// whose receipt the `receipt` tool looks up.
+const CHANGE_TOOLS: &[&str] = &[
+    "open",
+    "navigate",
+    "click",
+    "type",
+    "press",
+    "key_down",
+    "key_up",
+    "pointer",
+    "fill",
+    "select_option",
+    "paste",
+    "upload",
+    "answer_dialog",
+    "close",
+    "workflow",
+];
+
+/// The arguments of each tool, besides a change's `action`.
 fn signature(tool: &str) -> Option<&'static [Arg]> {
     Some(match tool {
+        "receipt" => &[("action", Kind::Str, true)],
         "open" => &[("url", Kind::Str, false)],
         "navigate" => &[TAB, ("url", Kind::Str, true)],
         "snapshot" => &[
@@ -960,6 +991,11 @@ impl Session {
             Arc::clone(&self.token),
         );
         let c = self.client().await?;
+        if CHANGE_TOOLS.contains(&name)
+            && let Some(action) = args.get("action").and_then(Value::as_str)
+        {
+            c.set_action(action);
+        }
         // Set when the follow-up state lookup lost the connection: the
         // action's result stands, but the connection is retired.
         let mut broken = false;
@@ -1264,6 +1300,11 @@ impl Session {
                 let report = c.workflow_with_secrets(&tab, steps, secrets).await;
                 main.capture(c);
                 vec![text_item(workflow_text(&tab, total, &report?))]
+            }
+            "receipt" => {
+                let receipt = c.receipt(arg("action")).await;
+                main.capture(c);
+                vec![text_item(describe_receipt(&receipt?))]
             }
             "evidence" => {
                 let evidence = c.evidence(arg("handle")).await;
@@ -1814,7 +1855,7 @@ fn tools() -> Value {
     let tab = json!({ "type": "string", "description": "Tab id, such as t1." });
     let r#ref = json!({ "type": "string", "description": "Element ref, such as e3, from the latest snapshot of this tab." });
     let schema = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false });
-    json!([
+    let mut tools = json!([
         {
             "name": "open",
             "description": "Open a new tab, optionally at a URL. Returns its tab id, URL and title.",
@@ -1969,6 +2010,11 @@ fn tools() -> Value {
             "inputSchema": schema(json!({ "handle": { "type": "string" } }), &["handle"]),
         },
         {
+            "name": "receipt",
+            "description": "What became of a change you sent with an action id in the last 10 minutes, should its reply have been lost (a dropped connection, a timeout): running, done, failed (saying whether it was refused before it reached the page, so repeating it is safe), interrupted, unknown or not_found. A done open names the tab it opened. Any session of the workspace can ask.",
+            "inputSchema": schema(json!({ "action": { "type": "string", "description": "The action id the change was sent with." } }), &["action"]),
+        },
+        {
             "name": "notes",
             "description": format!("Notes the person sent you, pinned on page elements, oldest first: id, status, tab, the element, what the person wrote, and your last answer. Take one on with note_ack, fix it, reload the page, then note_answer. {UNTRUSTED_NOTE}"),
             "inputSchema": schema(json!({}), &[]),
@@ -2024,5 +2070,16 @@ fn tools() -> Value {
             "description": "Chromium only: stop the tab's recording. Returns its duration, frame count and the .mov file's path on the browser's machine.",
             "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
         },
-    ])
+    ]);
+    let action = json!({
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,64}$",
+        "description": "Your own id for this change, fresh for each one. Should its reply be lost, receipt tells what became of it. To repeat a change whose receipt is not_found, send the same id again.",
+    });
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        if CHANGE_TOOLS.contains(&tool["name"].as_str().unwrap_or_default()) {
+            tool["inputSchema"]["properties"]["action"] = action.clone();
+        }
+    }
+    tools
 }

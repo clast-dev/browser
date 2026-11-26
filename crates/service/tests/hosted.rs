@@ -1000,6 +1000,78 @@ async fn pointer_input_is_unsupported_on_a_host() {
     host.quit().await;
 }
 
+/// #812 "Host loss": a drag whose host quits after its press reached the
+/// page may have changed it, so its receipt says `unknown`, not `failed`.
+#[tokio::test]
+async fn a_drag_whose_host_quits_after_the_press_is_unknown() {
+    use clast_browser_sdk::host::MouseEvent;
+    use clast_browser_sdk::{Gesture, Origin, ReceiptState, Unit};
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "pointer"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    let log: Arc<Mutex<Vec<HostOp>>> = Arc::default();
+    let seen = log.clone();
+    // Answers until the press, then quits.
+    let host = tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            seen.lock().unwrap().push(call.call.clone());
+            let result = match &call.call {
+                HostOp::Snapshot { .. } => HostResult::Snapshot {
+                    url: "http://fixture.test/a".into(),
+                    content: "- slider \"Volume\" [ref=e1]".into(),
+                },
+                HostOp::Place { points, .. } => HostResult::Placed {
+                    points: points.clone(),
+                    rect: [0.0, 0.0, 100.0, 20.0],
+                    style: "0px".into(),
+                },
+                _ => HostResult::Done,
+            };
+            sender.reply(call.id, 1, Ok(result)).await.unwrap();
+            if matches!(
+                call.call,
+                HostOp::Mouse {
+                    event: MouseEvent::Down { .. }
+                }
+            ) {
+                break;
+            }
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let slider = ref_of(&agent.snapshot(&tab).await.unwrap().content.text);
+
+    let action = clast_browser_sdk::new_action_id();
+    agent.set_action(action.clone());
+    let drag = Gesture::Drag {
+        path: vec![[10.0, 10.0], [80.0, 10.0]],
+    };
+    let err = within(
+        "the drag",
+        agent.pointer(&tab, &slider, drag, Origin::Content, Unit::Px),
+    )
+    .await
+    .unwrap_err();
+    host.await.unwrap();
+    assert!(
+        log.lock().unwrap().iter().any(|op| matches!(
+            op,
+            HostOp::Mouse {
+                event: MouseEvent::Down { .. }
+            }
+        )),
+        "the press reached the page"
+    );
+    assert_eq!(err.code(), Some(ErrorCode::OutcomeUnknown), "{err}");
+    let receipt = env.client(&token).await.receipt(&action).await.unwrap();
+    assert_eq!(receipt.state, ReceiptState::Unknown, "{receipt:?}");
+    assert!(!receipt.before_dispatch);
+}
+
 /// #813: hosted WebKit cannot hold keys, so no host declares `key_hold`.
 #[tokio::test]
 async fn key_holds_are_unsupported_on_a_host() {

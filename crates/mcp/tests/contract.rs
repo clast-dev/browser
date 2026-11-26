@@ -564,6 +564,7 @@ async fn lists_the_tools() {
             "response_body",
             "workflow",
             "evidence",
+            "receipt",
             "notes",
             "claim",
             "release",
@@ -1004,6 +1005,56 @@ async fn an_explicit_socket_and_token_need_no_home() {
     })
     .await;
     assert_eq!(mcp.ok("tabs", json!({})).await, "no open tabs");
+}
+
+/// #898: a change carries the caller's action id, and `receipt` answers
+/// what became of it, from this session or another one.
+#[tokio::test]
+async fn a_change_with_an_action_id_has_a_receipt() {
+    let mut fixture = PairingFixture::start().await;
+    let grant = fixture.owner.create_workspace().await.unwrap();
+    let start = || {
+        Mcp::start_with(|cmd| {
+            cmd.env_clear()
+                .env("CLAST_BROWSER_SOCKET", &fixture.socket)
+                .env("CLAST_BROWSER_TOKEN", &grant.token);
+        })
+    };
+    let (mut mcp, mut other) = (start().await, start().await);
+
+    let tools = mcp.rpc("tools/list", json!({})).await;
+    let props = |name: &str| {
+        let tools = tools["result"]["tools"].as_array().unwrap();
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        tool["inputSchema"]["properties"].clone()
+    };
+    assert_eq!(props("click")["action"]["type"], "string");
+    assert!(props("tabs").get("action").is_none());
+
+    mcp.ok("open", json!({ "action": "open-1" })).await;
+    let receipt = other.ok("receipt", json!({ "action": "open-1" })).await;
+    assert_eq!(receipt, "receipt open-1: done: the change ran\ntab: t1");
+    let err = mcp
+        .err(
+            "navigate",
+            json!({ "tab": "t1", "url": "about:blank", "action": "open-1" }),
+        )
+        .await;
+    assert!(err.starts_with("duplicate_action"), "{err}");
+    let receipt = mcp.ok("receipt", json!({ "action": "never-sent" })).await;
+    assert!(
+        receipt.starts_with("receipt never-sent: not_found: "),
+        "{receipt}"
+    );
+
+    let err = mcp.err("tabs", json!({ "action": "a1" })).await;
+    assert_eq!(err, "bad_request: unknown argument action");
+    let err = mcp
+        .err("click", json!({ "tab": "t1", "ref": "e1", "action": 7 }))
+        .await;
+    assert_eq!(err, "bad_request: argument action must be a string");
+    let err = mcp.err("receipt", json!({})).await;
+    assert_eq!(err, "bad_request: missing argument action");
 }
 
 #[tokio::test]

@@ -1442,9 +1442,80 @@ pub fn describe_notice(notice: &Notice) -> String {
     }
 }
 
+/// A receipt as text for an agent or a person: what became of the change
+/// and whether repeating it blind is safe. The MCP adapter and the CLI both
+/// print it.
+pub fn describe_receipt(r: &Receipt) -> String {
+    let state = match r.state {
+        ReceiptState::Running => "running: the change has not ended yet; ask again later",
+        ReceiptState::Done if r.dialog_open => {
+            "done: the change ran and opened a dialog; answer it with answer_dialog"
+        }
+        ReceiptState::Done => "done: the change ran",
+        ReceiptState::Failed if r.before_dispatch => {
+            "failed: refused before it reached the page, so it had no effect; repeating it is safe"
+        }
+        ReceiptState::Failed => {
+            "failed: it may have reached the page; take a snapshot before repeating it"
+        }
+        ReceiptState::Interrupted => {
+            "interrupted: it stopped partway and may have had partial effects; take a snapshot before repeating it"
+        }
+        ReceiptState::Unknown => {
+            "unknown: it may have run and the service will never know; take a snapshot before repeating it"
+        }
+        ReceiptState::NotFound => {
+            "not_found: no change with this id arrived in the last 10 minutes; repeat it with the same id, within 10 minutes of the first try, and a first try that was only slow is refused as duplicate_action instead of running twice"
+        }
+        ReceiptState::Other => {
+            "a state this version does not know; take a snapshot before repeating it"
+        }
+    };
+    let mut text = format!("receipt {}: {state}", r.action);
+    if let Some(tab) = &r.tab {
+        text.push_str(&format!("\ntab: {tab}"));
+    }
+    if let Some(e) = &r.error {
+        let code = serde_json::to_value(e.code).unwrap_or_default();
+        let code = code.as_str().unwrap_or("unknown");
+        text.push_str(&format!("\nerror: {code}: {}", e.message));
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_receipt_says_whether_repeating_is_safe() {
+        let mut r = Receipt {
+            action: "a1".into(),
+            state: ReceiptState::Failed,
+            error: Some(ErrorBody {
+                code: ErrorCode::InputBusy,
+                message: "busy".into(),
+            }),
+            before_dispatch: true,
+            dialog_open: false,
+            tab: None,
+        };
+        let text = describe_receipt(&r);
+        assert!(
+            text.starts_with("receipt a1: failed: refused before"),
+            "{text}"
+        );
+        assert!(text.ends_with("\nerror: input_busy: busy"), "{text}");
+        r.before_dispatch = false;
+        assert!(describe_receipt(&r).contains("take a snapshot"));
+        r.state = ReceiptState::Done;
+        r.error = None;
+        r.tab = Some("t2".into());
+        assert_eq!(
+            describe_receipt(&r),
+            "receipt a1: done: the change ran\ntab: t2"
+        );
+    }
 
     /// #820: only a regular file is read, and never past the limit.
     #[tokio::test]

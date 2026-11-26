@@ -19,7 +19,14 @@
 //!     # element, prints its observation, scale and content box
 //! clast-browser tabs
 //! clast-browser close TAB
+//! clast-browser receipt ID               # what became of a change sent with --action ID
 //! ```
+//!
+//! A change (open, navigate, click, type, press, fill, select-option,
+//! paste, upload, pointer, answer-dialog, close) takes a leading
+//! `--action ID` of your choosing: 1 to 64 letters, digits, `-` or `_`.
+//! Should the command die before it prints its answer, `receipt ID` tells
+//! whether the change ran and whether repeating it is safe.
 //!
 //! A command whose action opens a JavaScript dialog (alert, confirm, prompt,
 //! beforeunload) succeeds at once and prints `dialog_open: KIND` and the
@@ -35,14 +42,22 @@ use std::process::ExitCode;
 
 use clast_browser_sdk::{
     Area, Client, Endpoint, Error, Gesture, Origin, SnapshotScope, Tab, Target, Unit,
-    describe_notice,
+    describe_notice, describe_receipt,
 };
 
-const USAGE: &str = "usage: clast-browser workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB";
+const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB";
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let action = match raw.as_slice() {
+        [flag, id, ..] if flag == "--action" => {
+            let id = id.to_str().map(str::to_owned);
+            raw.drain(..2);
+            Some(id)
+        }
+        _ => None,
+    };
     // The screenshot destination is a path and may be any bytes; every other
     // argument must be text, or the command is malformed.
     let file = (raw.len() >= 3 && raw[0] == "screenshot").then(|| PathBuf::from(&raw[2]));
@@ -57,9 +72,10 @@ async fn main() -> ExitCode {
             }
         })
         .collect();
-    let result = match args {
-        Some(args) => run(&args, file.as_deref()).await,
-        None => Err(Failure::Usage),
+    let result = match (args, action) {
+        (Some(args), None) => run(&args, None, file.as_deref()).await,
+        (Some(args), Some(Some(id))) => run(&args, Some(&id), file.as_deref()).await,
+        _ => Err(Failure::Usage),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -110,8 +126,30 @@ fn valid(args: &[&str]) -> bool {
             | ["tabs"]
             | ["close", _]
             | ["select", _]
+            | ["receipt", _]
     ) || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
+}
+
+/// The verbs that change something and so may carry `--action ID`.
+fn takes_action(args: &[&str]) -> bool {
+    matches!(
+        args.first(),
+        Some(
+            &("open"
+                | "navigate"
+                | "click"
+                | "type"
+                | "press"
+                | "fill"
+                | "select-option"
+                | "paste"
+                | "upload"
+                | "pointer"
+                | "answer-dialog"
+                | "close")
+        )
+    )
 }
 
 /// `pointer`'s gesture (JSON) and options: `--border`, `--frac`,
@@ -156,8 +194,8 @@ fn scope(options: &[&str]) -> Option<SnapshotScope> {
     Some(scope)
 }
 
-async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
-    if !valid(args) {
+async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result<(), Failure> {
+    if !valid(args) || (action.is_some() && !takes_action(args)) {
         return Err(Failure::Usage);
     }
     let endpoint = Endpoint::from_env()?;
@@ -177,6 +215,9 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
         )));
     };
     let mut c = Client::connect(&endpoint.socket, &token).await?;
+    if let Some(action) = action {
+        c.set_action(action);
+    }
     let tab = |t: &str| Tab(t.to_owned());
     // One SDK call per command; its notice is printed whether it succeeded.
     let result: Result<(), Error> = async {
@@ -244,6 +285,7 @@ async fn run(args: &[&str], file: Option<&Path>) -> Result<(), Failure> {
             }
             ["close", t] => c.close_tab(&tab(t)).await?,
             ["select", t] => c.select_tab(&tab(t)).await?,
+            ["receipt", id] => println!("{}", describe_receipt(&c.receipt(id).await?)),
             _ => unreachable!("checked by valid()"),
         }
         Ok(())

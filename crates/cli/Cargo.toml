@@ -16,5 +16,10 @@ clast-browser-sdk.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+clast-browser-engine = { workspace = true, features = ["fake"] }
+clast-browser-service.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

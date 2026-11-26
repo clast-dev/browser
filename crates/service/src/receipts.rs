@@ -87,6 +87,7 @@ impl Receipts {
             error: None,
             before_dispatch: false,
             dialog_open: false,
+            tab: None,
         };
         held.insert(
             action.clone(),
@@ -117,6 +118,7 @@ impl Receipts {
                 error: None,
                 before_dispatch: false,
                 dialog_open: false,
+                tab: None,
             });
         Ok(Reply::Receipt(receipt))
     }
@@ -139,7 +141,13 @@ impl Pending {
     pub(crate) fn finish(mut self, result: &Result<Reply, ErrorBody>, dispatched: bool) {
         let (state, error, dialog_open) = outcome(result);
         let before_dispatch = state == ReceiptState::Failed && !dispatched;
-        self.record(state, error, before_dispatch, dialog_open);
+        // The tab an open_tab opened, so a caller that lost the reply can
+        // tell it from tabs opened concurrently.
+        let tab = match result {
+            Ok(Reply::Tab { tab }) => Some(tab.clone()),
+            _ => None,
+        };
+        self.record(state, error, before_dispatch, dialog_open, tab);
     }
 
     fn record(
@@ -148,6 +156,7 @@ impl Pending {
         error: Option<ErrorBody>,
         before_dispatch: bool,
         dialog_open: bool,
+        tab: Option<String>,
     ) {
         let Some(action) = self.action.take() else {
             return;
@@ -170,6 +179,7 @@ impl Pending {
             h.receipt.error = error;
             h.receipt.before_dispatch = before_dispatch;
             h.receipt.dialog_open = dialog_open;
+            h.receipt.tab = tab;
         }
     }
 }
@@ -180,7 +190,7 @@ impl Drop for Pending {
             code: ErrorCode::OutcomeUnknown,
             message: "the client hung up before the call ended; it may have run".into(),
         };
-        self.record(ReceiptState::Unknown, Some(lost), false, false);
+        self.record(ReceiptState::Unknown, Some(lost), false, false, None);
     }
 }
 

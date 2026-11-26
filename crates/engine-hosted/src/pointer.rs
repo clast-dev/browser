@@ -163,61 +163,72 @@ impl HostedContext {
             }
             return Err(error);
         }
-        match pointer {
-            Pointer::Hover(_) | Pointer::Move(_) => return Ok(()),
-            Pointer::Up(_) => {
-                let [x, y] = first;
-                self.input_call(tab, mouse(MouseEvent::Up { x, y })).await?;
-                self.shared.lock().tab(tab)?.pointer_held = false;
-                return Ok(());
-            }
-            _ => {}
-        }
-        let placed = self.settle(tab, r, &points, frame, first).await?;
-        if stale(&placed) {
-            return Err(unobserved("only the move ran, nothing was pressed"));
-        }
-        let [x, y] = placed.points[0];
-        match pointer {
-            Pointer::Wheel(_, [delta_x, delta_y]) => {
-                let wheel = MouseEvent::Wheel {
-                    x,
-                    y,
-                    delta_x: *delta_x,
-                    delta_y: *delta_y,
-                };
-                self.input_call(tab, mouse(wheel)).await.map(drop)
-            }
-            Pointer::Click(_) | Pointer::Down(_) => {
-                let release = Release {
-                    ctx: self,
-                    tab,
-                    cleanup: Some(Cleanup::Gesture([x, y])),
-                };
-                let press = self
-                    .input_call(tab, mouse(MouseEvent::Down { x, y }))
-                    .await?;
-                if matches!(pointer, Pointer::Down(_)) {
-                    let mut st = self.shared.lock();
-                    let tab = st.tab(tab)?;
-                    if tab.ref_epoch != press.epoch {
-                        return Err(reattached());
-                    }
-                    tab.pointer_held = true;
-                    release.disarm();
+        // The move ran: a host lost from here on leaves the gesture partly
+        // done, which is no refusal (#812 "Host loss").
+        let rest: Result<()> = async {
+            match pointer {
+                Pointer::Hover(_) | Pointer::Move(_) => return Ok(()),
+                Pointer::Up(_) => {
+                    let [x, y] = first;
+                    self.input_call(tab, mouse(MouseEvent::Up { x, y })).await?;
+                    self.shared.lock().tab(tab)?.pointer_held = false;
                     return Ok(());
                 }
-                // Armed until the release is through: one dropped before it
-                // left is taken back, and the guard queues another.
-                let up = self.input_call(tab, mouse(MouseEvent::Up { x, y })).await;
-                if up.is_ok() {
-                    release.disarm();
-                }
-                up.map(drop)
+                _ => {}
             }
-            Pointer::Drag(_) => self.drag(tab, r, frame, placed).await,
-            _ => Ok(()),
+            let placed = self.settle(tab, r, &points, frame, first).await?;
+            if stale(&placed) {
+                return Err(unobserved("only the move ran, nothing was pressed"));
+            }
+            let [x, y] = placed.points[0];
+            match pointer {
+                Pointer::Wheel(_, [delta_x, delta_y]) => {
+                    let wheel = MouseEvent::Wheel {
+                        x,
+                        y,
+                        delta_x: *delta_x,
+                        delta_y: *delta_y,
+                    };
+                    self.input_call(tab, mouse(wheel)).await.map(drop)
+                }
+                Pointer::Click(_) | Pointer::Down(_) => {
+                    let release = Release {
+                        ctx: self,
+                        tab,
+                        cleanup: Some(Cleanup::Gesture([x, y])),
+                    };
+                    let press = self
+                        .input_call(tab, mouse(MouseEvent::Down { x, y }))
+                        .await?;
+                    if matches!(pointer, Pointer::Down(_)) {
+                        let mut st = self.shared.lock();
+                        let tab = st.tab(tab)?;
+                        if tab.ref_epoch != press.epoch {
+                            return Err(reattached());
+                        }
+                        tab.pointer_held = true;
+                        release.disarm();
+                        return Ok(());
+                    }
+                    // Armed until the release is through: one dropped before it
+                    // left is taken back, and the guard queues another.
+                    let up = self.input_call(tab, mouse(MouseEvent::Up { x, y })).await;
+                    if up.is_ok() {
+                        release.disarm();
+                    }
+                    up.map(drop)
+                }
+                Pointer::Drag(_) => self.drag(tab, r, frame, placed).await,
+                _ => Ok(()),
+            }
         }
+        .await;
+        rest.map_err(|e| match e {
+            EngineError::HostUnavailable(why) => EngineError::OutcomeUnknown(format!(
+                "{why}; an earlier event of this gesture reached the page"
+            )),
+            e => e,
+        })
     }
 
     /// The pointer moved to `hovered`, which may have changed the page (a
