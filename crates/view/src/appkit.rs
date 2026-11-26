@@ -51,6 +51,20 @@ pub struct AppKitHost {
     task: tokio::task::JoinHandle<clast_browser_sdk::Result<()>>,
 }
 
+/// What the views send themselves rather than through the engine: pointer
+/// input and holds, and showing a tab.
+const HOST_PROVIDED: &[&str] = &["pointer", "pointer_hold", "select_tab"];
+
+/// The hello's capabilities: every operation the WebKit engine implements,
+/// since the views forward those to it, plus [`HOST_PROVIDED`].
+fn declared_capabilities() -> Vec<&'static str> {
+    WebKitEngine::CAPABILITIES
+        .iter()
+        .map(|c| c.name())
+        .chain(HOST_PROVIDED.iter().copied())
+        .collect()
+}
+
 impl AppKitHost {
     /// Start the workspace's host connection. Await the result on a Tokio
     /// runtime while the main thread pumps AppKit. Use a separate ordinary
@@ -68,30 +82,8 @@ impl AppKitHost {
             // The app shows one tab at a time; input to the others, which
             // are detached, would change a page the person cannot see.
             context.require_window_for_input();
-            let (calls, sender) = Host::connect(
-                socket,
-                &token,
-                "webkit",
-                &[
-                    "open",
-                    "navigate",
-                    "history",
-                    "snapshot",
-                    "snapshot_root",
-                    "input",
-                    "press",
-                    "fill",
-                    "pointer",
-                    "pointer_hold",
-                    "screenshot",
-                    "pick",
-                    "markers",
-                    "anchor",
-                    "locate",
-                    "select_tab",
-                ],
-            )
-            .await?;
+            let (calls, sender) =
+                Host::connect(socket, &token, "webkit", &declared_capabilities()).await?;
             let (events, receiver) = broadcast::channel(64);
             let _ = events.send(ViewEvent::Attached);
             let views = Arc::new(HostedViews::new(context, events));
@@ -343,4 +335,36 @@ fn set_inspectable(view: &WKWebView, enabled: bool) -> bool {
     // SAFETY: the view is main-thread-only and supports this selector.
     unsafe { view.setInspectable(enabled) };
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use clast_browser_engine::Capability;
+    use clast_browser_engine_hosted::declared_capability;
+
+    use super::*;
+
+    /// The shell declares exactly what its engine implements (#947): an
+    /// engine capability no host can declare would be silently dropped, and
+    /// a declared one the engine lacks would fail as `Unsupported`.
+    #[test]
+    fn the_hello_declares_what_the_webkit_engine_implements() {
+        for capability in WebKitEngine::CAPABILITIES {
+            assert!(
+                declared_capability(capability.name()).is_some(),
+                "a host cannot declare {capability:?}"
+            );
+        }
+        let declared = declared_capabilities();
+        let from_engine: Vec<Capability> = declared
+            .iter()
+            .filter(|n| !HOST_PROVIDED.contains(n))
+            .map(|n| declared_capability(n).unwrap())
+            .collect();
+        assert_eq!(from_engine, WebKitEngine::CAPABILITIES);
+        for name in HOST_PROVIDED.iter().filter(|n| **n != "pointer_hold") {
+            assert!(declared_capability(name).is_some(), "{name}");
+        }
+        assert!(declared.contains(&"select_option"), "{declared:?}");
+    }
 }

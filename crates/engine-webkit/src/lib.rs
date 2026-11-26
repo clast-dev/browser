@@ -15,7 +15,7 @@ mod pointer;
 
 use clast_browser_engine::{
     Area, Capability, Chord, Context, Engine, EngineError, Located, MarkerPlacement, MarkerTarget,
-    PageSnapshot, Result, Screenshot, TabEvent, TabId, TabInfo,
+    PageSnapshot, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -49,31 +49,36 @@ impl WebKitEngine {
     pub fn new(_mtm: MainThreadMarker) -> Self {
         Self { _private: () }
     }
+
+    /// What [`Engine::capabilities`] returns, readable without an engine.
+    /// `Events` is not advertised: [`Context::events`] carries only pick
+    /// events, not the navigation and title events that capability promises.
+    /// The service never runs this engine directly; a WebKit tab reaches it
+    /// through `engine-hosted`, whose host forwards these pick events.
+    pub const CAPABILITIES: &'static [Capability] = &[
+        Capability::Open,
+        Capability::Navigate,
+        Capability::History,
+        Capability::Snapshot,
+        Capability::SnapshotRoot,
+        Capability::Input,
+        Capability::Press,
+        Capability::Fill,
+        Capability::SelectOption,
+        Capability::Paste,
+        Capability::Screenshot,
+        Capability::Pick,
+        Capability::Markers,
+        Capability::Anchor,
+        Capability::Locate,
+    ];
 }
 
 impl Engine for WebKitEngine {
     type Context = WebKitContext;
 
-    /// `Events` is not advertised: [`Context::events`] carries only pick
-    /// events, not the navigation and title events that capability promises.
-    /// The service never runs this engine directly; a WebKit tab reaches it
-    /// through `engine-hosted`, whose host forwards these pick events.
     fn capabilities(&self) -> &'static [Capability] {
-        &[
-            Capability::Open,
-            Capability::Navigate,
-            Capability::History,
-            Capability::Snapshot,
-            Capability::SnapshotRoot,
-            Capability::Input,
-            Capability::Press,
-            Capability::Fill,
-            Capability::Screenshot,
-            Capability::Pick,
-            Capability::Markers,
-            Capability::Anchor,
-            Capability::Locate,
-        ]
+        Self::CAPABILITIES
     }
 
     async fn create_context(&self) -> Result<WebKitContext> {
@@ -88,6 +93,14 @@ pub struct WebKitContext {
     metadata: broadcast::Sender<(TabId, TabMetadata)>,
     /// Input to a view outside any window fails with `ViewNotMounted`.
     input_needs_window: AtomicBool,
+}
+
+/// A paste whose page changed under it, with or without a target ref.
+fn paste_page_changed(r: Option<String>) -> EngineError {
+    match r {
+        Some(r) => EngineError::StaleRef(r),
+        None => EngineError::Engine("the page changed during the paste".into()),
+    }
 }
 
 /// Fails input to a view that is in no window, when the context asks for
@@ -451,6 +464,90 @@ impl Context for WebKitContext {
                     keys::insert_text(view.clone(), &text, move |r| read_back(view, r));
                 }
             });
+        })
+        .await
+    }
+
+    /// Sets the option from the isolated world and fires synthetic `input`
+    /// and `change` events, as the Chromium engine does.
+    async fn select_option(&self, tab: &TabId, r: &str, option: &str) -> Result<SelectedOption> {
+        let (r, option) = (r.to_owned(), option.to_owned());
+        let (windowed, id) = (self.windowed(), tab.clone());
+        lifecycle::with_tab(
+            self.id,
+            tab,
+            "select option",
+            move |view, delegate, reply| {
+                if let Err(e) = require_window(windowed, view, &id) {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                let (delegate, revision) = (delegate.clone(), delegate.revision());
+                page::select_option(view, r.clone(), &option, move |selected| {
+                    // A change handler that replaced the document leaves no
+                    // select to report.
+                    let selected = match selected {
+                        Ok(_) if delegate.revision() != revision => Err(EngineError::StaleRef(r)),
+                        other => other,
+                    };
+                    let _ = reply.send(selected);
+                });
+            },
+        )
+        .await
+    }
+
+    /// A synthetic `paste` event from the isolated world, then native text
+    /// input unless the page cancelled it, as the Chromium engine does.
+    async fn paste(&self, tab: &TabId, r: Option<&str>, text: &str) -> Result<()> {
+        let (r, text) = (r.map(str::to_owned), text.to_owned());
+        let (windowed, id) = (self.windowed(), tab.clone());
+        lifecycle::with_tab(self.id, tab, "paste", move |view, delegate, reply| {
+            if let Err(e) = require_window(windowed, view, &id) {
+                let _ = reply.send(Err(e));
+                return;
+            }
+            let (view, delegate) = (view.retain(), delegate.clone());
+            let revision = delegate.revision();
+            let (target, focus) = (r.clone(), view.clone());
+            let send = move |focused: Result<()>| {
+                // Focusing ran page script: the event must not carry the
+                // text into a page the caller never saw, or out of the window.
+                let focused = match focused {
+                    Ok(()) if delegate.revision() != revision => Err(paste_page_changed(r.clone())),
+                    Ok(()) => require_window(windowed, &view, &id),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = focused {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                let payload = text.clone();
+                page::paste_event(&view.clone(), &payload, move |insert| {
+                    // A handler that replaced the document gets no text: it
+                    // would land in a page the caller never saw.
+                    let insert = match insert {
+                        Ok(_) if delegate.revision() != revision => Err(paste_page_changed(r)),
+                        // The handler may have moved the view out of its window.
+                        Ok(insert) => require_window(windowed, &view, &id).map(|()| insert),
+                        Err(e) => Err(e),
+                    };
+                    match insert {
+                        // A paste the page handled itself inserts nothing
+                        // more, as in a browser; neither does an empty one.
+                        Ok(true) if !text.is_empty() => keys::insert_text(view, &text, move |r| {
+                            let _ = reply.send(r);
+                        }),
+                        other => {
+                            let _ = reply.send(other.map(drop));
+                        }
+                    }
+                });
+            };
+            match target {
+                None => send(Ok(())),
+                Some(target) => page::input(&focus, target, Action::Focus, send),
+            }
         })
         .await
     }

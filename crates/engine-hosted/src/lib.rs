@@ -60,30 +60,32 @@ pub const CAPABILITIES: &[Capability] = &[
 /// The capability a host names in its hello, if it is one a host can
 /// declare.
 pub fn declared_capability(name: &str) -> Option<Capability> {
-    Some(match name {
-        "open" => Capability::Open,
-        "navigate" => Capability::Navigate,
-        "history" => Capability::History,
-        "snapshot" => Capability::Snapshot,
-        "snapshot_root" => Capability::SnapshotRoot,
-        "input" => Capability::Input,
-        "press" => Capability::Press,
-        "fill" => Capability::Fill,
-        "select_option" => Capability::SelectOption,
-        "paste" => Capability::Paste,
-        "pointer" => Capability::Pointer,
-        "dialogs" => Capability::Dialogs,
-        "screenshot" => Capability::Screenshot,
-        "console" => Capability::Console,
-        "network" => Capability::Network,
-        "pick" => Capability::Pick,
-        "markers" => Capability::Markers,
-        "anchor" => Capability::Anchor,
-        "locate" => Capability::Locate,
-        "select_tab" => Capability::SelectTab,
-        _ => return None,
-    })
+    DECLARABLE.iter().copied().find(|c| c.name() == name)
 }
+
+/// What a host can declare, by [`Capability::name`].
+const DECLARABLE: &[Capability] = &[
+    Capability::Open,
+    Capability::Navigate,
+    Capability::History,
+    Capability::Snapshot,
+    Capability::SnapshotRoot,
+    Capability::Input,
+    Capability::Press,
+    Capability::Fill,
+    Capability::SelectOption,
+    Capability::Paste,
+    Capability::Pointer,
+    Capability::Dialogs,
+    Capability::Screenshot,
+    Capability::Console,
+    Capability::Network,
+    Capability::Pick,
+    Capability::Markers,
+    Capability::Anchor,
+    Capability::Locate,
+    Capability::SelectTab,
+];
 
 /// How long a host gets to answer a call, and how long a host that missed
 /// a deadline may stay silent before it counts as gone.

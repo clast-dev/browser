@@ -56,8 +56,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
 
 /// Extra workspace crates allowed as dev-dependencies only: the service's
 /// tests drive it through the SDK, fake engine and native view host. The MCP
-/// adapter's and the CLI's tests run a real service in-process.
+/// adapter's and the CLI's tests run a real service in-process. The view's
+/// tests check its host hello against what the hosted backend accepts (#947).
 const DEV_ONLY: &[(&str, &[&str])] = &[
+    ("clast-browser-view", &["clast-browser-engine-hosted"]),
     (
         "clast-browser-service",
         &["clast-browser-sdk", "clast-browser-view"],

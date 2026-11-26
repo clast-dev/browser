@@ -393,9 +393,10 @@ whose handler replaces the document gets no text, and the call fails
 (`stale_ref` with a ref). Pasting where nothing is editable inserts nothing
 and still succeeds, as in a browser. Main frame only: with focus inside an
 iframe, the `paste` event goes to the iframe element, not to the field in
-it. Chromium implements both; a host
-declares `select_option` and `paste`, and hosted WebKit doesn't yet, so it
-answers `unsupported`. Neither is a workflow step yet.
+it. Chromium and hosted WebKit implement both; the visible shell declares
+them because it declares every operation its WebKit engine implements. On
+hosted WebKit, `paste` with a ref also needs the element visible and
+uncovered, as `click` does. Neither is a workflow step yet.
 
 `upload` (SDK: `Client::upload` or `Client::upload_paths`, MCP: `upload`
 with `paths`, CLI: `upload TAB REF FILE...`) sets a file input to files the

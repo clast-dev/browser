@@ -25,6 +25,7 @@ objc2-web-kit = { workspace = true, features = ["block2", "objc2-app-kit", "WKSn
 tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+clast-browser-engine-hosted.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSApplication", "NSEvent", "NSGraphics", "NSRunningApplication"] }
 objc2-foundation = { workspace = true, features = ["NSDate", "NSRunLoop", "NSString"] }
 

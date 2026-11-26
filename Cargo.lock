@@ -1012,6 +1012,7 @@ dependencies = [
  "block2 0.6.2",
  "clast-browser-cursor",
  "clast-browser-engine",
+ "clast-browser-engine-hosted",
  "clast-browser-engine-webkit",
  "clast-browser-sdk",
  "dispatch2",

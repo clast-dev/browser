@@ -665,6 +665,20 @@ async fn select_option_chooses_by_value_or_label_with_change_events() {
         unchanged.contains("change Small") && !unchanged.contains("change l"),
         "{unchanged}"
     );
+    // A focus handler that replaced the select leaves nothing to change:
+    // the page's new select is not reported as chosen.
+    let err = ws
+        .select_option(&tab, &ref_of(&snap, r#""Swap""#), "b")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    // An option the focus handler adds is there to choose.
+    let lazy = ref_of(&snap, r#""Lazy""#);
+    let (value, label) = ws.select_option(&tab, &lazy, "Later").await.unwrap();
+    assert_eq!(
+        (value.text.as_str(), label.text.as_str()),
+        ("later", "Later")
+    );
 }
 
 #[tokio::test]

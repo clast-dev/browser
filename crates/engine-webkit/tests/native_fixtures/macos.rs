@@ -59,6 +59,7 @@ pub(super) fn run() {
             back_forward_and_reload_move_through_the_tabs_history(&engine).await;
             fragment_history_preserves_the_document(&engine).await;
             stop_interrupts_a_held_load(&engine).await;
+            select_option_chooses_by_value_or_label_with_change_events(&engine).await;
         });
         run_on_worker(
             &runtime,
@@ -196,6 +197,82 @@ async fn stop_interrupts_a_held_load(engine: &WebKitEngine) {
     assert_eq!((after.url, after.revision), (initial, before.revision));
     context.reload(&tab).await.unwrap();
     println!("stop_interrupts_a_held_load passed");
+}
+
+/// The Chromium engine's semantics (service acceptance test of the same
+/// name): a value first, then a label; `input` and `change` only when the
+/// shown option changes.
+async fn select_option_chooses_by_value_or_label_with_change_events(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let tab = context
+        .open_tab(Some(&fixture_url("controls.html")))
+        .await
+        .unwrap();
+    let snap = context.snapshot(&tab).await.unwrap().text;
+    let line_ref = |needle: &str| {
+        let line = snap
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("snapshot has no {needle}: {snap}"));
+        ref_of(line).to_owned()
+    };
+    let size = line_ref("\"Size\"");
+
+    let chosen = context.select_option(&tab, &size, "Medium").await.unwrap();
+    assert_eq!(
+        (chosen.value.as_str(), chosen.label.as_str()),
+        ("m", "Medium")
+    );
+    // A value wins over another option's label.
+    let chosen = context.select_option(&tab, &size, "Small").await.unwrap();
+    assert_eq!(
+        (chosen.value.as_str(), chosen.label.as_str()),
+        ("Small", "Tiny")
+    );
+    // The option already shown: no events.
+    context.select_option(&tab, &size, "Small").await.unwrap();
+    let after = context.snapshot(&tab).await.unwrap().text;
+    assert!(
+        after.contains("input m change m input Small change Small\""),
+        "{after}"
+    );
+
+    for (r, option) in [
+        (size.clone(), "Large"),
+        (size.clone(), "xl"),
+        (size.clone(), "Nope"),
+        // The select in a disabled fieldset is not here: this engine's
+        // snapshot gives a disabled control no ref.
+        (line_ref("\"Many\""), "b"),
+        (line_ref("textbox \"Note\""), "Small"),
+    ] {
+        let result = context.select_option(&tab, &r, option).await;
+        assert!(
+            matches!(result, Err(EngineError::NotInteractable(..))),
+            "{option}: {result:?}"
+        );
+    }
+    let unchanged = context.snapshot(&tab).await.unwrap().text;
+    assert!(
+        unchanged.contains("change Small\"") && !unchanged.contains("change l"),
+        "{unchanged}"
+    );
+    assert!(matches!(
+        context.select_option(&tab, "e999999", "s").await,
+        Err(EngineError::UnknownRef(_))
+    ));
+    // The select that replaces itself on focus is not tried here: this
+    // view is in no key window, so WebKit fires no focus handler. The
+    // service acceptance test covers it on Chromium.
+
+    context
+        .navigate(&tab, &fixture_url("other.html"))
+        .await
+        .unwrap();
+    let stale = context.select_option(&tab, &size, "s").await;
+    assert!(matches!(stale, Err(EngineError::StaleRef(_))), "{stale:?}");
+    context.close_tab(&tab).await.unwrap();
+    println!("select_option_chooses_by_value_or_label_with_change_events passed");
 }
 
 async fn picker_cancels_once(engine: WebKitEngine) {
@@ -448,6 +525,8 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         Input,
         Capability::Press,
         Capability::Fill,
+        Capability::SelectOption,
+        Capability::Paste,
         Screenshot,
         Capability::Pick,
         Capability::Markers,

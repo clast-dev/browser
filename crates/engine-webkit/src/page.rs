@@ -9,7 +9,9 @@ use std::ptr;
 
 use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
-use clast_browser_engine::{Area, Capability, EngineError, Located, PageSnapshot, Result};
+use clast_browser_engine::{
+    Area, Capability, EngineError, Located, PageSnapshot, Result, SelectedOption,
+};
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly};
 
@@ -389,6 +391,58 @@ pub(crate) fn input(
             }
         });
         reply(result);
+    });
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum SelectResult {
+    Ok { value: String, label: String },
+    Stale,
+    Rejected { reason: String },
+}
+
+/// Chooses the option of the `<select>` behind `reference` whose value, or
+/// else label, is `option`, firing `input` and `change` when it changes.
+pub(crate) fn select_option(
+    view: &WKWebView,
+    reference: String,
+    option: &str,
+    finish: impl FnOnce(Result<SelectedOption>) + 'static,
+) {
+    let Some(number) = ref_number(&reference) else {
+        finish(Err(EngineError::UnknownRef(reference)));
+        return;
+    };
+    let previously_issued = was_issued(view, number);
+    let argument = serde_json::json!([number, option]).to_string();
+    evaluate(view, "select_option", argument, move |result| {
+        finish(result.and_then(|json| match parse(&json)? {
+            SelectResult::Ok { value, label } => Ok(SelectedOption { value, label }),
+            SelectResult::Stale if previously_issued => Err(EngineError::StaleRef(reference)),
+            SelectResult::Stale => Err(EngineError::UnknownRef(reference)),
+            SelectResult::Rejected { reason } => {
+                Err(EngineError::NotInteractable(reference, reason))
+            }
+        }));
+    });
+}
+
+#[derive(Deserialize)]
+struct PasteResult {
+    insert: bool,
+}
+
+/// Sends the focused element a cancelable `paste` event carrying `text`;
+/// whether the page left the insertion to the browser.
+pub(crate) fn paste_event(
+    view: &WKWebView,
+    text: &str,
+    finish: impl FnOnce(Result<bool>) + 'static,
+) {
+    let argument = serde_json::to_string(text).expect("a string serializes");
+    evaluate(view, "paste", argument, move |result| {
+        finish(result.and_then(|json| Ok(parse::<PasteResult>(&json)?.insert)));
     });
 }
 

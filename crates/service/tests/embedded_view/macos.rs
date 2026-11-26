@@ -157,6 +157,17 @@ pub(super) fn run() {
         sdk_selector_workflow_runs_on_the_hosted_view(&mut clients, &tab),
     );
     println!("sdk_selector_workflow_runs_on_the_hosted_view passed");
+    let tab = drive(
+        &runtime,
+        clients.app.open_tab(Some(&fixture_page("controls.html"))),
+    )
+    .unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(
+        &runtime,
+        sdk_select_option_reaches_the_hosted_view(&mut clients, &tab),
+    );
+    println!("sdk_select_option_reaches_the_hosted_view passed");
     let shot_window = test_window(mtm, NSWindowStyleMask::Titled);
     shot_window.center();
     if let Some(screen) = NSScreen::screens(mtm)
@@ -438,6 +449,51 @@ async fn sdk_press_and_fill_reach_the_hosted_view(clients: &mut Clients, tab: &T
         after.content.text
     );
     clients.app.close_tab(&tab).await.unwrap();
+}
+
+/// #947: the real host declares `select_option` and `paste`, so they reach
+/// the view instead of failing as unsupported.
+async fn sdk_select_option_reaches_the_hosted_view(clients: &mut Clients, tab: &Tab) {
+    let snapshot = clients.agent.snapshot(tab).await.unwrap().content.text;
+    let size = snapshot
+        .lines()
+        .find(|line| line.contains("\"Size\""))
+        .and_then(|line| line.split_once("[ref="))
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap_or_else(|| panic!("no Size select: {snapshot}"));
+    let (value, label) = clients
+        .agent
+        .select_option(tab, &size, "Medium")
+        .await
+        .unwrap();
+    assert_eq!((value.text.as_str(), label.text.as_str()), ("m", "Medium"));
+    let (value, label) = clients.agent.select_option(tab, &size, "s").await.unwrap();
+    assert_eq!((value.text.as_str(), label.text.as_str()), ("s", "Small"));
+    let error = clients
+        .agent
+        .select_option(tab, &size, "Nope")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NotInteractable), "{error}");
+    let note = snapshot
+        .lines()
+        .find(|line| line.contains("textbox \"Note\""))
+        .and_then(|line| line.split_once("[ref="))
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap_or_else(|| panic!("no Note field: {snapshot}"));
+    clients.agent.paste(tab, Some(&note), "hi").await.unwrap();
+    let after = clients.agent.snapshot(tab).await.unwrap().content.text;
+    assert!(
+        after.contains("input m change m input s change s synthetic paste hi insertText"),
+        "{after}"
+    );
+    assert!(
+        after.contains(&format!("textbox \"Note\" [ref={note}]: \"hi\"")),
+        "{after}"
+    );
+    clients.app.close_tab(tab).await.unwrap();
 }
 
 /// The shared pointer fixture page, as a file URL.

@@ -293,6 +293,14 @@ pub(super) fn exercise_keys(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
         detached(shared.press(&tab_id, None, &chord("x")).await);
         detached(shared.press(&tab_id, Some(&refs.name), &chord("x")).await);
         detached(shared.fill(&tab_id, &refs.name, "nope").await.map(drop));
+        detached(shared.paste(&tab_id, Some(&refs.name), "nope").await);
+        detached(shared.paste(&tab_id, None, "nope").await);
+        detached(
+            shared
+                .select_option(&tab_id, &refs.name, "nope")
+                .await
+                .map(drop),
+        );
         detached(shared.type_text(&tab_id, &refs.name, "nope").await);
         detached(shared.click(&tab_id, &refs.agree).await);
     });
@@ -355,6 +363,7 @@ pub(super) fn exercise_keys(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
         shared.press(&tab_id, None, &chord("Mod+A")).await.unwrap();
     });
     assert_eq!(eval(run_loop, &view, selection), "0-4");
+    paste_matches_the_chromium_engine(runtime, run_loop, &context, &tab, &view);
 
     let after = desktop(mtm);
     assert!(!after.active && !after.key_window, "{after:?}");
@@ -397,6 +406,76 @@ pub(super) fn exercise_keys(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
     }
     window.close();
     println!("press_and_fill_send_trusted_input_without_focus passed");
+}
+
+/// The service acceptance test `paste_sends_a_paste_event_and_inserts_what_the_page_did_not_handle`,
+/// on this engine: a synthetic `paste` event, then trusted native text
+/// unless the page handled it.
+fn paste_matches_the_chromium_engine(
+    runtime: &Runtime,
+    run_loop: &NSRunLoop,
+    context: &Arc<WebKitContext>,
+    tab: &TabId,
+    view: &objc2_web_kit::WKWebView,
+) {
+    let (shared, tab_id) = (context.clone(), tab.clone());
+    run_on_worker(runtime, run_loop, async move {
+        let controls = fixture_url("controls.html");
+        shared.navigate(&tab_id, &controls).await.unwrap();
+        let text = shared.snapshot(&tab_id).await.unwrap().text;
+        let note = line_ref(&text, "textbox \"Note\"").to_owned();
+        shared.paste(&tab_id, Some(&note), "hello").await.unwrap();
+        // Without a ref, into the element that has focus.
+        shared.paste(&tab_id, None, " world").await.unwrap();
+        // Nothing to insert, but the page still hears the event.
+        shared.paste(&tab_id, None, "").await.unwrap();
+        // A page that handles the paste itself gets the payload, and
+        // nothing more is inserted.
+        let rich = line_ref(&text, "textbox \"Rich\"").to_owned();
+        shared.paste(&tab_id, Some(&rich), "data").await.unwrap();
+        assert!(matches!(
+            shared.paste(&tab_id, Some("e999999"), "x").await,
+            Err(EngineError::UnknownRef(_))
+        ));
+    });
+    // The event reaches the focused input inside an open shadow root. This
+    // engine's snapshot gives that input no ref, so focus it by script.
+    let inner = "document.querySelector('shadow-field').shadowRoot.querySelector('input')";
+    eval(run_loop, view, &format!("{inner}.focus(); ''"));
+    let (shared, tab_id) = (context.clone(), tab.clone());
+    run_on_worker(runtime, run_loop, async move {
+        shared.paste(&tab_id, None, "deep").await.unwrap();
+    });
+    assert_eq!(eval(run_loop, view, "note.value"), "hello world");
+    assert_eq!(
+        eval(run_loop, view, "log.textContent"),
+        " synthetic paste hello insertText synthetic paste  world insertText synthetic paste  inner deep"
+    );
+    assert_eq!(eval(run_loop, view, "rich.textContent"), "handled data");
+    assert_eq!(eval(run_loop, view, &format!("{inner}.value")), "");
+
+    // A select hidden after its ref was issued takes no focus, so nothing
+    // is chosen: Chromium's DOM.focus refuses it the same way.
+    let (shared, tab_id) = (context.clone(), tab.clone());
+    let size = run_on_worker(runtime, run_loop, async move {
+        let text = shared.snapshot(&tab_id).await.unwrap().text;
+        line_ref(&text, "\"Size\"").to_owned()
+    });
+    eval(
+        run_loop,
+        view,
+        "size.value = 's'; size.style.display = 'none'; ''",
+    );
+    let (shared, tab_id) = (context.clone(), tab.clone());
+    let hidden = run_on_worker(runtime, run_loop, async move {
+        shared.select_option(&tab_id, &size, "m").await
+    });
+    assert!(
+        matches!(hidden, Err(EngineError::NotInteractable(..))),
+        "{hidden:?}"
+    );
+    assert_eq!(eval(run_loop, view, "size.value"), "s");
+    println!("paste_matches_the_chromium_engine passed");
 }
 
 /// WebKit re-sends a keydown the page did not handle through

@@ -321,6 +321,59 @@
 		const text = placeholder ? '' : node.innerText;
 		return JSON.stringify({ status: 'ok', value: text });
 	}
+	if (operation === 'paste') {
+		// As the Chromium engine's PASTE_EVENT: a cancelable `paste` event
+		// carrying the text, sent to the focused element, inside open shadow
+		// roots too. page.rs inserts the text natively unless it is cancelled.
+		let target = document.activeElement ?? document.body ?? document.documentElement;
+		while (target.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
+		const clipboardData = new DataTransfer();
+		clipboardData.setData('text/plain', argument);
+		const event = new ClipboardEvent('paste', {
+			clipboardData,
+			bubbles: true,
+			cancelable: true,
+			composed: true
+		});
+		return JSON.stringify({ insert: target.dispatchEvent(event) });
+	}
+	if (operation === 'select_option') {
+		// The same checks and events as the Chromium engine's SELECT_OPTION:
+		// a value matches first, then a label.
+		const [ref, wanted] = argument;
+		const node = state.nodes.get(ref);
+		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
+		// Focus first, as Chromium does: a focus handler may replace the select
+		// or repopulate its options, so everything below sees the result.
+		node.focus({ preventScroll: true });
+		if (!node.isConnected) return JSON.stringify({ status: 'stale' });
+		const fail = (reason) => JSON.stringify({ status: 'rejected', reason });
+		if (!(node instanceof HTMLSelectElement)) return fail('not a select');
+		// Also disabled by an enclosing disabled fieldset.
+		if (node.matches(':disabled')) return fail('the select is disabled');
+		if (node.multiple) return fail('a multiple select takes no single option');
+		// A hidden select takes no focus; Chromium's DOM.focus refuses it too.
+		if (document.activeElement !== node) return fail('the select cannot take focus');
+		const options = Array.from(node.options);
+		const option =
+			options.find((o) => o.value === wanted) ?? options.find((o) => o.label === wanted);
+		if (!option) return fail('no option has that value or label');
+		const group = option.parentElement;
+		if (option.disabled || (group instanceof HTMLOptGroupElement && group.disabled)) {
+			return fail('the option is disabled');
+		}
+		if (node.selectedIndex !== option.index) {
+			node.selectedIndex = option.index;
+			node.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+			node.dispatchEvent(new Event('change', { bubbles: true }));
+		}
+		const shown = node.selectedOptions[0];
+		return JSON.stringify({
+			status: 'ok',
+			value: shown ? shown.value : '',
+			label: shown ? shown.label : ''
+		});
+	}
 	if (
 		operation === 'click' ||
 		operation === 'type' ||

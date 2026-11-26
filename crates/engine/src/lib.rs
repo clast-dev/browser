@@ -165,6 +165,41 @@ pub enum Capability {
     Pointer,
 }
 
+impl Capability {
+    /// The snake_case name a hosted app declares this capability by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Capability::Open => "open",
+            Capability::Navigate => "navigate",
+            Capability::History => "history",
+            Capability::Snapshot => "snapshot",
+            Capability::SnapshotRoot => "snapshot_root",
+            Capability::Input => "input",
+            Capability::Press => "press",
+            Capability::Fill => "fill",
+            Capability::SelectOption => "select_option",
+            Capability::Paste => "paste",
+            Capability::Upload => "upload",
+            Capability::Dialogs => "dialogs",
+            Capability::KeyHold => "key_hold",
+            Capability::Locate => "locate",
+            Capability::Screenshot => "screenshot",
+            Capability::Console => "console",
+            Capability::Network => "network",
+            Capability::ChromiumTrace => "chromium_trace",
+            Capability::ChromiumRecord => "chromium_record",
+            Capability::Budget => "budget",
+            Capability::Events => "events",
+            Capability::Takeover => "takeover",
+            Capability::Pick => "pick",
+            Capability::Markers => "markers",
+            Capability::Anchor => "anchor",
+            Capability::SelectTab => "select_tab",
+            Capability::Pointer => "pointer",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MarkerTarget {
     /// The badge's text; empty for an outline without a badge.
