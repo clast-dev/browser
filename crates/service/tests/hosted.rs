@@ -404,7 +404,10 @@ async fn run(
                 ctx.locate(&tab, "button").await
             };
             found
-                .map(|r#ref| HostResult::Found { r#ref })
+                .map(|found| HostResult::Found {
+                    r#ref: found.map(|found| found.r#ref),
+                    more: false,
+                })
                 .map_err(failed)
         }
         HostOp::Wake => ctx
@@ -1704,6 +1707,7 @@ async fn selector_steps_reach_a_host_that_declares_locate() {
             let found = |r: Option<&str>| {
                 Ok(HostResult::Found {
                     r#ref: r.map(str::to_owned),
+                    more: false,
                 })
             };
             let result = match &call.call {
@@ -1717,6 +1721,10 @@ async fn selector_steps_reach_a_host_that_declares_locate() {
                         })
                     }
                     "#done" => found(Some("e2")),
+                    "button" => Ok(HostResult::Found {
+                        r#ref: Some("e3".into()),
+                        more: true,
+                    }),
                     "p[" => Err(ErrorBody {
                         code: ErrorCode::BadRequest,
                         message: "the selector does not parse".into(),
@@ -1782,6 +1790,15 @@ async fn selector_steps_reach_a_host_that_declares_locate() {
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::NoMatch);
     let report = agent.workflow(&tab, run("p[")).await.unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::BadRequest);
+    // A selector more than one element matches clicks nothing.
+    let report = agent.workflow(&tab, run("button")).await.unwrap();
+    assert_eq!(report.failed.unwrap().error.code, ErrorCode::AmbiguousMatch);
+    let clicked = log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, op)| *op == HostOp::Click { r#ref: "e3".into() });
+    assert!(!clicked);
     serve.abort();
 }
 

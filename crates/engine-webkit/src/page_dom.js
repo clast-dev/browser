@@ -151,16 +151,18 @@
 
 	if (operation === 'locate') {
 		const [candidate, selector] = argument;
-		let node;
+		let matches;
 		try {
-			node = document.querySelector(selector);
+			matches = document.querySelectorAll(selector);
 		} catch {
 			return JSON.stringify({ status: 'invalid' });
 		}
+		const node = matches[0];
 		if (!node) return JSON.stringify({ status: 'ok', ref: null });
 		pruneRefs();
 		const ref = register(node, candidate);
-		return JSON.stringify(ref ? { status: 'ok', ref } : { status: 'full' });
+		const more = matches.length > 1;
+		return JSON.stringify(ref ? { status: 'ok', ref, more } : { status: 'full' });
 	}
 
 	// Covered or scrolled out of view still counts as visible, as on Chromium.

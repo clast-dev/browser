@@ -514,10 +514,12 @@ request and stops at the first that fails, unless that step has
 
 - `click`, `type`, `fill`, `press`, `paste`, `select_option` (with `option`,
   a value or label), `pointer` and `extract` take a `ref` from the tab's latest
-  snapshot or a CSS `selector`, which names the first matching element when
-  the step runs (and gets a ref in the same series as snapshot refs). No
-  match fails the step with `no_match`; a selector that does not parse fails
-  it with `bad_request`. `press` and `paste` may omit both to act in the
+  snapshot or a CSS `selector`, which must match exactly one element when
+  the step runs (it gets a ref in the same series as snapshot refs). No
+  match fails the step with `no_match`, several fail it with
+  `ambiguous_match` before any input; a selector that does not parse fails
+  it with `bad_request`. Conditions (`visible`, `gone`) check the first
+  matching element. `press` and `paste` may omit both to act in the
   focused element.
 - `type`, `fill` and `paste` send `"secret": name` in place of `"text"` to
   type a value from the workflow's `secrets` (SDK:

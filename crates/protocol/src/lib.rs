@@ -315,7 +315,8 @@ pub enum HostOp {
         anchor: String,
     },
     /// The first element in the page that matches the CSS `selector`;
-    /// answers [`HostResult::Found`], with none when nothing matches. A
+    /// answers [`HostResult::Found`], with none when nothing matches and
+    /// `more` when another element matches too. A
     /// selector that does not parse answers [`ErrorCode::BadRequest`].
     /// Hosts that declare `locate`.
     Locate {
@@ -461,6 +462,11 @@ pub enum HostResult {
     Found {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         r#ref: Option<String>,
+        /// For [`HostOp::Locate`]: another element matches too. A host
+        /// from before this field leaves it out, and the service then
+        /// acts on the first match as before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
     },
     /// Answers [`HostOp::IsVisible`].
     Visible {
@@ -2506,6 +2512,9 @@ pub enum ErrorCode {
     NotInteractable,
     /// No element matches the step's selector.
     NoMatch,
+    /// More than one element matches the selector of a step that acts on
+    /// one element. Nothing ran; make the selector name one element.
+    AmbiguousMatch,
     /// A workflow's assert step found its condition false.
     AssertionFailed,
     /// The evidence handle is not this workspace's, or it expired with the

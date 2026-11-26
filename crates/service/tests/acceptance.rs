@@ -3038,6 +3038,27 @@ async fn a_workflow_types_clicks_waits_and_asserts_in_one_call() {
     .unwrap();
     let report = ws.workflow(&tab, steps).await.unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::BadRequest);
+
+    // A step that acts on one element refuses a selector several elements
+    // match, before any input; a condition checks the first match.
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "assert", "visible": { "selector": "h1, button" } },
+        { "step": "click", "selector": "h1, button" },
+    ]))
+    .unwrap();
+    let report = ws.workflow(&tab, steps).await.unwrap();
+    let failed = report.failed.unwrap();
+    assert_eq!(
+        (failed.step, failed.error.code),
+        (2, ErrorCode::AmbiguousMatch)
+    );
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "click", "selector": "button" },
+        { "step": "assert", "text": "Count: 1" },
+    ]))
+    .unwrap();
+    let report = ws.workflow(&tab, steps).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
 }
 
 // #658: event subscription

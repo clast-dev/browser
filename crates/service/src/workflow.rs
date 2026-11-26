@@ -465,26 +465,36 @@ impl<C: Context> Runner<'_, C> {
         }
     }
 
-    /// The ref of the element a step acts on.
+    /// The ref of the element a step acts on. A selector must match exactly
+    /// one element: acting on the first of several could hit the wrong one.
     async fn element(&self, target: &Target) -> Result<String, Failure> {
-        match target {
-            Target::Ref(r) => Ok(r.clone()),
-            Target::Selector(s) => self.locate(s).await?.ok_or_else(|| {
-                ErrorBody {
-                    code: ErrorCode::NoMatch,
-                    message: format!("no element matches the selector {s}"),
-                }
-                .into()
-            }),
+        let s = match target {
+            Target::Ref(r) => return Ok(r.clone()),
+            Target::Selector(s) => s,
+        };
+        self.needs(Capability::Locate)?;
+        let found = self.ctx.locate(self.tab, s).await.map_err(crate::fail)?;
+        match found {
+            Some(found) if !found.more => Ok(found.r#ref),
+            Some(_) => Err(ErrorBody {
+                code: ErrorCode::AmbiguousMatch,
+                message: format!("more than one element matches the selector {s}"),
+            }
+            .into()),
+            None => Err(ErrorBody {
+                code: ErrorCode::NoMatch,
+                message: format!("no element matches the selector {s}"),
+            }
+            .into()),
         }
     }
 
+    /// The first element matching `selector`, which is what a condition
+    /// checks.
     async fn locate(&self, selector: &str) -> Result<Option<String>, Failure> {
         self.needs(Capability::Locate)?;
-        self.ctx
-            .locate(self.tab, selector)
-            .await
-            .map_err(crate::fail)
+        let found = self.ctx.locate(self.tab, selector).await;
+        Ok(found.map_err(crate::fail)?.map(|found| found.r#ref))
     }
 
     /// Whether the condition holds now. A missing element is not visible;

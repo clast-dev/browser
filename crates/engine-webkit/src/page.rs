@@ -9,7 +9,7 @@ use std::ptr;
 
 use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
-use clast_browser_engine::{Area, Capability, EngineError, PageSnapshot, Result};
+use clast_browser_engine::{Area, Capability, EngineError, Located, PageSnapshot, Result};
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly};
 
@@ -647,21 +647,26 @@ pub(crate) fn find_anchor(
 
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
-enum Located {
-    Ok { r#ref: Option<u64> },
+enum Found {
+    Ok {
+        r#ref: Option<u64>,
+        #[serde(default)]
+        more: bool,
+    },
     Invalid,
     Full,
 }
 
 /// The first element matching the CSS `selector`, as a ref in the snapshot
-/// series: an element a snapshot already named keeps its ref. A commit
+/// series (an element a snapshot already named keeps its ref), and whether
+/// another element matches too. A commit
 /// during the lookup fails it, so the ref never pairs with the wrong
 /// document.
 pub(crate) fn locate(
     view: &WKWebView,
     delegate: Retained<NavigationDelegate>,
     selector: String,
-    reply: Sender<Result<Option<String>>>,
+    reply: Sender<Result<Option<Located>>>,
 ) {
     let revision = delegate.revision();
     let candidate = match reserve_refs(1) {
@@ -675,21 +680,25 @@ pub(crate) fn locate(
     let weak_view = Weak::new(view);
     evaluate(view, "locate", argument, move |result| {
         let result = result.and_then(|json| match parse(&json)? {
-            Located::Invalid => Err(EngineError::InvalidSelector(selector)),
+            Found::Invalid => Err(EngineError::InvalidSelector(selector)),
             _ if delegate.revision() != revision => {
                 // "navigated" is what a workflow wait retries on.
                 Err(engine("page navigated while locating; retry"))
             }
-            Located::Full => Err(engine("too many element refs on this page")),
-            Located::Ok { r#ref: None } => Ok(None),
-            Located::Ok {
+            Found::Full => Err(engine("too many element refs on this page")),
+            Found::Ok { r#ref: None, .. } => Ok(None),
+            Found::Ok {
                 r#ref: Some(number),
+                more,
             } => {
                 if number == candidate {
                     let view = weak_view.load().ok_or_else(|| engine("web view closed"))?;
                     remember(&view, candidate..candidate + 1);
                 }
-                Ok(Some(format!("e{number}")))
+                Ok(Some(Located {
+                    r#ref: format!("e{number}"),
+                    more,
+                }))
             }
         });
         let _ = reply.send(result);

@@ -11,9 +11,9 @@ use tokio::sync::broadcast;
 
 use crate::{
     Area, Bounds, Capability, Chord, CloseReason, Context, Dialog, DialogKind, EVENT_BUFFER,
-    Engine, EngineError, HeldKey, LoadState, PageSnapshot, PointFrame, Pointer, Result, Screenshot,
-    SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver, UploadFile,
+    Engine, EngineError, HeldKey, LoadState, Located, PageSnapshot, PointFrame, Pointer, Result,
+    Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, UploadFile,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -373,14 +373,17 @@ impl Context for FakeContext {
         })
     }
 
-    async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<String>> {
+    async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<Located>> {
         // A tab whose URL contains `slowlocate` resolves selectors only once
         // it navigates away, so tests can hold a workflow step midway.
         while self.with_page(tab, |p| p.history[p.index].0.contains("slowlocate"))? {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         self.with_page(tab, |page| match selector {
-            "button" => Ok(Some(page.button_ref())),
+            "button" => Ok(Some(Located {
+                r#ref: page.button_ref(),
+                more: false,
+            })),
             s if s.contains("((") => Err(EngineError::InvalidSelector(s.into())),
             _ => Ok(None),
         })?

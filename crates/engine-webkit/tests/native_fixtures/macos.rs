@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use clast_browser_engine::{
-    Area, Capability, Context, Engine, EngineError, Result, TabEventKind, TabId,
+    Area, Capability, Context, Engine, EngineError, Located, Result, TabEventKind, TabId,
 };
 use clast_browser_engine_webkit::WebKitEngine;
 use objc2::rc::{Retained, autoreleasepool};
@@ -623,7 +623,11 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         .locate(&counter, "#under")
         .await
         .expect("locate Under");
-    assert_eq!(mask.as_deref(), Some(ref_of(&under)), "the snapshot's ref");
+    assert_eq!(
+        mask.as_ref().map(|m| m.r#ref.as_str()),
+        Some(ref_of(&under)),
+        "the snapshot's ref"
+    );
     assert!(
         context
             .is_visible(&counter, ref_of(&under))
@@ -634,7 +638,8 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         .locate(&counter, "span[style]")
         .await
         .expect("locate the hidden span")
-        .expect("the hidden span exists");
+        .expect("the hidden span exists")
+        .r#ref;
     assert!(
         !context
             .is_visible(&counter, &hidden)
@@ -788,22 +793,28 @@ fn assert_rendered_png(label: &str, bytes: &[u8]) {
 async fn assert_locates(context: &impl Context, tab: &TabId, reference: &str) {
     let found = context.locate(tab, "button").await.expect("locate button");
     assert_eq!(
-        found.as_deref(),
-        Some(reference),
-        "a snapshot's ref is kept"
+        found,
+        Some(Located {
+            r#ref: reference.to_owned(),
+            more: false
+        }),
+        "a snapshot's ref is kept, and the button is the one match"
     );
+    let several = context.locate(tab, "body *").await.expect("locate several");
+    assert!(several.is_some_and(|s| s.more), "several elements match");
     let heading = context
         .locate(tab, "#h")
         .await
         .expect("locate heading")
-        .expect("the heading exists");
+        .expect("the heading exists")
+        .r#ref;
     assert_ne!(heading, reference);
     let again = context
         .locate(tab, "h1")
         .await
         .expect("locate heading again");
     assert_eq!(
-        again.as_deref(),
+        again.as_ref().map(|a| a.r#ref.as_str()),
         Some(heading.as_str()),
         "one element, one ref"
     );

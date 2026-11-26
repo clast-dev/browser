@@ -412,6 +412,14 @@ pub struct SelectedOption {
     pub label: String,
 }
 
+/// The element [`Context::locate`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Located {
+    pub r#ref: String,
+    /// Whether another element also matches the selector.
+    pub more: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Screenshot {
     pub png: Vec<u8>,
@@ -1053,13 +1061,14 @@ pub trait Context: Send + Sync + 'static {
 
     /// The first element in the tab's current document that matches the CSS
     /// `selector`, as a ref in the same series as snapshot refs (an element
-    /// a snapshot already named keeps its ref). `None` when nothing matches;
+    /// a snapshot already named keeps its ref), and whether another element
+    /// matches too. `None` when nothing matches;
     /// [`EngineError::InvalidSelector`] when the selector does not parse.
     fn locate(
         &self,
         tab: &TabId,
         selector: &str,
-    ) -> impl Future<Output = Result<Option<String>>> + Send {
+    ) -> impl Future<Output = Result<Option<Located>>> + Send {
         let _ = (tab, selector);
         async { Err(EngineError::Unsupported(Capability::Locate)) }
     }

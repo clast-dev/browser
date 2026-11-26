@@ -20,9 +20,10 @@ use base64::Engine as _;
 use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
     Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Dialog, DialogKind,
-    EVENT_BUFFER, ElementShot, Engine, EngineError, Level, LoadState, NetworkRequest, PageSnapshot,
-    PickedRefs, PointFrame, Pointer, Recorded, Refusal, Result, Screenshot, SelectedOption,
-    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, Usage,
+    EVENT_BUFFER, ElementShot, Engine, EngineError, Level, LoadState, Located, NetworkRequest,
+    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal, Result, Screenshot,
+    SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver, Usage,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -1549,7 +1550,7 @@ impl Context for HostedContext {
         self.snapshot_of(tab, Some(r.to_owned())).await
     }
 
-    async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<String>> {
+    async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<Located>> {
         self.lacks(Capability::Locate)?;
         let op = wire::HostOp::Locate {
             selector: selector.to_owned(),
@@ -1569,9 +1570,10 @@ impl Context for HostedContext {
             answer => answer?,
         };
         match answer.result {
-            wire::HostResult::Found { r#ref } => {
-                Ok(r#ref.map(|r| format!("{r}{}", ref_suffix(answer.epoch, answer.revision))))
-            }
+            wire::HostResult::Found { r#ref, more } => Ok(r#ref.map(|r| Located {
+                r#ref: format!("{r}{}", ref_suffix(answer.epoch, answer.revision)),
+                more,
+            })),
             other => Err(unexpected(&other)),
         }
     }
@@ -1841,7 +1843,7 @@ impl Context for HostedContext {
         };
         let answer = self.page_call(tab, op).await?;
         match answer.result {
-            wire::HostResult::Found { r#ref } => {
+            wire::HostResult::Found { r#ref, .. } => {
                 Ok(r#ref.map(|r| format!("{r}{}", ref_suffix(answer.epoch, answer.revision))))
             }
             other => Err(unexpected(&other)),

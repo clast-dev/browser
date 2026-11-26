@@ -773,10 +773,15 @@ impl HostedViews {
             HostOp::PickCancel => ctx.pick_cancel(page).await.map(|()| HostResult::Done)?,
             HostOp::FindAnchor { anchor } => HostResult::Found {
                 r#ref: ctx.find_anchor(page, anchor).await?,
+                more: false,
             },
-            HostOp::Locate { selector } => HostResult::Found {
-                r#ref: ctx.locate(page, selector).await?,
-            },
+            HostOp::Locate { selector } => {
+                let found = ctx.locate(page, selector).await?;
+                HostResult::Found {
+                    more: found.as_ref().is_some_and(|found| found.more),
+                    r#ref: found.map(|found| found.r#ref),
+                }
+            }
             HostOp::IsVisible { r#ref } => HostResult::Visible {
                 visible: ctx.is_visible(page, r#ref).await?,
             },

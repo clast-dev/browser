@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, Chord, CloseReason, ConsoleMessage, Context, Dialog, DialogKind,
-    ElementShot, Engine, EngineError, HeldKey, NetworkRequest, PageSnapshot, PickedRefs,
+    ElementShot, Engine, EngineError, HeldKey, Located, NetworkRequest, PageSnapshot, PickedRefs,
     PointFrame, Pointer, Recorded, Recording, ResponseBody, Result, Screenshot, SelectedOption,
     TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver,
     TraceSummary, UploadFile, Usage, anchor_expression,
@@ -1743,14 +1743,17 @@ impl Shared {
     }
 
     /// The element `expression` evaluates to in the isolated world, as a
-    /// ref; `None` when it evaluates to no element. A thrown expression
-    /// fails with `thrown()`.
+    /// ref; `None` when it evaluates to no element. Once it found one, the
+    /// boolean expression `more`, evaluated in the same world, says whether
+    /// another element matches too. A thrown expression fails with
+    /// `thrown()`.
     async fn locate_by(
         self: &Arc<Self>,
         tab: &TabId,
         expression: &str,
+        more: Option<&str>,
         thrown: impl FnOnce() -> EngineError,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Located>> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
@@ -1781,10 +1784,23 @@ impl Shared {
             let node = self
                 .call(&tab, "DOM.describeNode", json!({ "objectId": object }))
                 .await?;
-            node.pointer("/node/backendNodeId")
+            let node = node
+                .pointer("/node/backendNodeId")
                 .and_then(Value::as_i64)
-                .map(Some)
-                .ok_or_else(|| EngineError::Engine("node without a backend id".into()))
+                .ok_or_else(|| EngineError::Engine("node without a backend id".into()))?;
+            let Some(more) = more else {
+                return Ok(Some((node, false)));
+            };
+            let counted = self
+                .call(
+                    &tab,
+                    "Runtime.evaluate",
+                    json!({ "expression": more, "contextId": context, "returnByValue": true }),
+                )
+                .await?;
+            let more = counted.pointer("/result/value").and_then(Value::as_bool);
+            more.map(|more| Some((node, more)))
+                .ok_or_else(|| EngineError::Engine("could not count the matches".into()))
         }
         .await;
         let _ = self
@@ -1802,12 +1818,15 @@ impl Shared {
                 "page navigated while locating; retry".into(),
             ));
         }
-        let Some(node) = node? else {
+        let Some((node, more)) = node? else {
             return Ok(None);
         };
         let mut refs = tab.refs.lock().await;
         refs.enter(revision);
-        Ok(Some(refs.assign(node)))
+        Ok(Some(Located {
+            r#ref: refs.assign(node),
+            more,
+        }))
     }
 
     /// The element as an object in the isolated world of the main frame.
@@ -2406,9 +2425,10 @@ impl Context for ChromiumContext {
         }))
     }
 
-    async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<String>> {
+    async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<Located>> {
         let expression = format!("document.querySelector({})", json!(selector));
-        let found = self.locate_by(tab, &expression, || {
+        let more = format!("document.querySelectorAll({}).length > 1", json!(selector));
+        let found = self.locate_by(tab, &expression, Some(&more), || {
             EngineError::InvalidSelector(selector.to_owned())
         });
         match found.await {
@@ -2433,10 +2453,10 @@ impl Context for ChromiumContext {
 
     async fn find_anchor(&self, tab: &TabId, anchor: &str) -> Result<Option<String>> {
         let expression = format!("({})('find', {})", anchor_expression(), json!(anchor));
-        self.locate_by(tab, &expression, || {
+        let found = self.locate_by(tab, &expression, None, || {
             EngineError::Engine("the anchor script failed".into())
-        })
-        .await
+        });
+        Ok(found.await?.map(|found| found.r#ref))
     }
 
     async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {

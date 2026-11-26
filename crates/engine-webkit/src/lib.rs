@@ -14,7 +14,7 @@ mod picker;
 mod pointer;
 
 use clast_browser_engine::{
-    Area, Capability, Chord, Context, Engine, EngineError, MarkerPlacement, MarkerTarget,
+    Area, Capability, Chord, Context, Engine, EngineError, Located, MarkerPlacement, MarkerTarget,
     PageSnapshot, Result, Screenshot, TabEvent, TabId, TabInfo,
 };
 use objc2::rc::Retained;
@@ -517,7 +517,7 @@ impl Context for WebKitContext {
         .await
     }
 
-    async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<String>> {
+    async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<Located>> {
         let selector = selector.to_owned();
         lifecycle::with_tab(self.id, tab, "locate", move |view, delegate, reply| {
             page::locate(view, delegate.clone(), selector, reply);

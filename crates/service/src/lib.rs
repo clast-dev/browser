@@ -1805,7 +1805,7 @@ impl<E: Engine> Service<E> {
                             return Err(error(EngineError::Unsupported(Capability::Locate)).into());
                         }
                         let found = ws.locate(&tab, s).await.map_err(fail)?;
-                        Some(found.ok_or_else(|| ErrorBody {
+                        Some(found.map(|found| found.r#ref).ok_or_else(|| ErrorBody {
                             code: ErrorCode::NoMatch,
                             message: format!("no element matches the selector {s}"),
                         })?)
