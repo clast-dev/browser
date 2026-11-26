@@ -21,7 +21,7 @@ tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-app-kit = { workspace = true, features = ["NSApplication", "NSColor", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSWindow", "NSWorkspace", "libc"] }
-objc2-foundation = { workspace = true, features = ["NSDate", "NSObjCRuntime", "NSRunLoop"] }
+objc2-foundation = { workspace = true, features = ["block2", "NSDate", "NSNotification", "NSObjCRuntime", "NSOperation", "NSRunLoop"] }
 objc2-web-kit = { workspace = true, features = ["WKUIDelegate"] }
 png.workspace = true
 tempfile.workspace = true

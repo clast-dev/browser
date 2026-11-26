@@ -77,7 +77,11 @@ fn click(view: &NSView, x: f64, y: f64) {
             kind, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 1, 1, 1.,
         )
         .unwrap();
-        app.sendEvent(&event);
+        match (view.downcast_ref::<WKWebView>().is_some(), kind) {
+            (true, NSEventType::LeftMouseDown) => view.mouseDown(&event),
+            (true, _) => view.mouseUp(&event),
+            (false, _) => app.sendEvent(&event),
+        }
     }
 }
 
@@ -340,7 +344,7 @@ async fn idle_tab_keeps_still_and_metadata_and_wakes_on_click(
     })
     .await;
     let chrome = app.chrome(cx);
-    chrome.window().unwrap().makeKeyAndOrderFront(None);
+    assert!(!chrome.window().unwrap().isKeyWindow());
     let (drawn, mut frame) = oneshot::channel();
     app.window
         .update(cx, |_, window, _| {
@@ -545,6 +549,8 @@ fn sample(label: &str) {
 }
 
 pub(crate) fn run() {
+    let activation_watch = (!crate::native_focus::focus_tests_enabled())
+        .then(crate::native_focus::ActivationWatch::start);
     let benchmark = std::env::args().any(|arg| arg == "--memory");
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
@@ -558,13 +564,13 @@ pub(crate) fn run() {
             } else {
                 Duration::from_secs(2)
             };
-            let window = open_shell_with_idle_timeout(cx, runtime.handle(), Ok(endpoint), timeout);
+            let window =
+                open_shell_with_idle_timeout(cx, runtime.handle(), Ok(endpoint), timeout, false);
             let shell = window
                 .update(cx, |root, _, _| {
                     root.view().clone().downcast().ok().unwrap()
                 })
                 .unwrap();
-            cx.activate(true);
             cx.spawn(async move |cx| {
                 let result = {
                     let app = App {
@@ -573,6 +579,8 @@ pub(crate) fn run() {
                         runtime: &runtime,
                     };
                     let mut test = std::pin::pin!(async {
+                        // GPUI must draw while another app is active.
+                        app.chrome(cx).window().unwrap().orderFrontRegardless();
                         let (token, first) =
                             wait_for(cx, "shell connected", Duration::from_secs(10), |cx| {
                                 cx.read_entity(&app.shell, |shell, _| {
@@ -608,6 +616,9 @@ pub(crate) fn run() {
                                 (port, hold),
                             )
                             .await;
+                        }
+                        if let Some(watch) = &activation_watch {
+                            watch.assert_inactive();
                         }
                     });
                     std::future::poll_fn(|cx| {

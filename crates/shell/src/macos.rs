@@ -1322,8 +1322,9 @@ pub fn open_shell(
     cx: &mut gpui::App,
     runtime: &tokio::runtime::Handle,
     endpoint: Result<Endpoint, Error>,
+    focus: bool,
 ) -> gpui::WindowHandle<Root> {
-    open_shell_with_idle_timeout(cx, runtime, endpoint, idle::timeout())
+    open_shell_with_idle_timeout(cx, runtime, endpoint, idle::timeout(), focus)
 }
 
 /// Open the native shell with a specific background tab idle timeout.
@@ -1332,6 +1333,7 @@ pub fn open_shell_with_idle_timeout(
     runtime: &tokio::runtime::Handle,
     endpoint: Result<Endpoint, Error>,
     timeout: Duration,
+    focus: bool,
 ) -> gpui::WindowHandle<Root> {
     let (actions, commands) = mpsc::channel(32);
     let (updates, changes) = mpsc::channel(32);
@@ -1371,6 +1373,7 @@ pub fn open_shell_with_idle_timeout(
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.open_window(
         WindowOptions {
+            focus,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 size(px(960.), px(640.)),

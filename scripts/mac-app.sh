@@ -7,8 +7,8 @@
 #   scripts/mac-app.sh --no-install  only builds
 #
 # `make browser-mac [install=1|0]` from the repository root runs this.
-# The bundle holds the shell as its executable and clast-browserd beside it in
-# Contents/MacOS, where the shell's auto-start finds the daemon. The
+# The bundle launcher starts the shell with --activate. The shell finds
+# clast-browserd beside itself in Contents/MacOS for auto-start. The
 # third-party notices go to Contents/Resources. The app is ad-hoc signed for
 # local use only; see the shell README for what distribution would need.
 set -euo pipefail
@@ -49,6 +49,11 @@ app="target/release/Clast Browser.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin/clast-browser-shell" "$bin/clast-browserd" "$app/Contents/MacOS/"
+cat >"$app/Contents/MacOS/launch-clast-browser" <<'EOF'
+#!/bin/sh
+exec "${0%/*}/clast-browser-shell" --activate "$@"
+EOF
+chmod +x "$app/Contents/MacOS/launch-clast-browser"
 cp target/THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
 cat >"$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -60,7 +65,7 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>CFBundleDisplayName</key>
   <string>Clast Browser</string>
   <key>CFBundleExecutable</key>
-  <string>clast-browser-shell</string>
+  <string>launch-clast-browser</string>
   <key>CFBundleIdentifier</key>
   <string>dev.clast.browser</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -90,8 +95,9 @@ cat >"$app/Contents/Info.plist" <<EOF
 EOF
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
-# Sign the nested daemon before the bundle that seals it.
+# Sign the nested executables before the bundle that seals them.
 codesign --force --sign - "$app/Contents/MacOS/clast-browserd"
+codesign --force --sign - "$app/Contents/MacOS/clast-browser-shell"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 echo "wrote $PWD/$app"

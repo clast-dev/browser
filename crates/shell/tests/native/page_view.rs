@@ -1,7 +1,5 @@
-use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,8 +10,8 @@ use clast_browser_sdk::{
 use clast_browser_shell::{PickerState, Shell, open_shell};
 use clast_browser_view::AgentCursorState;
 use gpui::{
-    AppContext as _, AsyncApp, Entity, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
-    Window, WindowHandle, point, px,
+    AppContext as _, AsyncApp, Entity, MouseButton, MouseDownEvent, MouseUpEvent, OwnedMenuItem,
+    PlatformInput, Window, WindowHandle, point, px,
 };
 use gpui_component::Root;
 use objc2::{
@@ -165,7 +163,6 @@ async fn javascript(page: &WKWebView, script: &str) -> String {
 }
 
 fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
-    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     let chars = NSString::from_str(c);
     let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
         NSEventType::KeyDown,
@@ -180,7 +177,17 @@ fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
         code,
     )
     .unwrap();
-    app.sendEvent(&event);
+    if crate::native_focus::focus_tests_enabled() {
+        NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
+    } else {
+        // NSApplication routes key events through the key window. Use this
+        // window's responder chain when the fixture is running in the background.
+        if !(modifiers.contains(NSEventModifierFlags::Command)
+            && window.performKeyEquivalent(&event))
+        {
+            window.firstResponder().unwrap().keyDown(&event);
+        }
+    }
 }
 
 fn view_menu() -> Retained<NSMenu> {
@@ -201,7 +208,30 @@ fn view_menu_item(title: &str) -> Retained<NSMenuItem> {
         .expect(title)
 }
 
-async fn choose_view_menu_item(cx: &mut AsyncApp, title: &str) {
+async fn choose_view_menu_item(cx: &mut AsyncApp, window: ShellWindow, title: &str) {
+    if !crate::native_focus::focus_tests_enabled() {
+        // GPUI's native menu dispatch needs an AppKit main window. Exercise
+        // the same actions in the fixture window without making it key.
+        wait_for(cx, &format!("{title} action to enable"), |cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    let view = cx
+                        .get_menus()?
+                        .into_iter()
+                        .find(|menu| menu.name == "View")?;
+                    let action = view.items.into_iter().find_map(|item| match item {
+                        OwnedMenuItem::Action { name, action, .. } if name == title => Some(action),
+                        _ => None,
+                    })?;
+                    window.is_action_available(action.as_ref(), cx).then(|| {
+                        window.dispatch_action(action, cx);
+                    })
+                })
+                .unwrap()
+        })
+        .await;
+        return;
+    }
     // GPUI validates actions against its rendered dispatch tree. Mounting
     // or detaching the NSView alone does not establish menu readiness.
     let (menu, item) = wait_for(cx, &format!("{title} to enable"), |_| {
@@ -227,12 +257,27 @@ fn click(view: &NSView, x: f64, y: f64) {
         view.bounds().size.height - y
     };
     let point = view.convertPoint_toView(NSPoint::new(x, y), None);
+    // AppKit can consume the first click on WebKit in a non-key window.
+    // Preserve the window's hit testing for overlays before sending the click.
+    let background_target = (view.downcast_ref::<WKWebView>().is_some() && !window.isKeyWindow())
+        .then(|| {
+            let content = window.contentView().unwrap();
+            // SAFETY: AppKit owns the live view hierarchy on this thread.
+            let parent = unsafe { content.superview() }.unwrap();
+            content
+                .hitTest(parent.convertPoint_fromView(point, None))
+                .unwrap()
+        });
     for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
         let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
             kind, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 1, 1, 1.,
         )
         .unwrap();
-        app.sendEvent(&event);
+        match (&background_target, kind) {
+            (Some(target), NSEventType::LeftMouseDown) => target.mouseDown(&event),
+            (Some(target), _) => target.mouseUp(&event),
+            (None, _) => app.sendEvent(&event),
+        }
     }
 }
 
@@ -347,8 +392,6 @@ async fn page_click_routes_edit_shortcuts(
 async fn page_editing_keys_reach_the_field(cx: &mut AsyncApp, page: &WKWebView) {
     let native = page.window().unwrap();
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-    cx.update(|cx| cx.activate(true));
-    native.makeKeyAndOrderFront(None);
     wait_for(
         cx,
         "the shell to become the key window for Edit menu actions",
@@ -1788,12 +1831,18 @@ async fn check_shell_page(
     let native = window
         .update(cx, |_, window, _| chrome(window).window().unwrap())
         .unwrap();
-    native.makeKeyAndOrderFront(None);
-    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-    wait_for(cx, "default shell window to become key", |_| {
-        (app.isActive() && native.isKeyWindow()).then_some(())
-    })
-    .await;
+    let focus_tests = crate::native_focus::focus_tests_enabled();
+    if focus_tests {
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        wait_for(cx, "shell window to become key", |_| {
+            (app.isActive() && native.isKeyWindow()).then_some(())
+        })
+        .await;
+    } else {
+        // An occluded GPUI window does not draw the frame that mounts WebKit.
+        native.orderFrontRegardless();
+        assert!(!native.isKeyWindow());
+    }
     wait_for(cx, "default shell to connect to a hosted workspace", |cx| {
         cx.read_entity(&shell, |shell, _| shell.workspace_token().map(|_| ()))
     })
@@ -1965,8 +2014,15 @@ async fn check_shell_page(
             .as_deref(),
     );
     println!("ok native_focus_keyboard_resize_and_backing_scale ({scale}x)");
-    page_click_routes_edit_shortcuts(cx, window, &shell, &page).await;
-    page_editing_keys_reach_the_field(cx, &page).await;
+    if focus_tests {
+        page_click_routes_edit_shortcuts(cx, window, &shell, &page).await;
+        page_editing_keys_reach_the_field(cx, &page).await;
+    } else {
+        // Keep the tab persistence check independent of the Edit-menu scenario.
+        javascript(&page, "document.querySelector('#draft').value = 'ac'").await;
+        println!("skipped page_click_routes_edit_shortcuts (set CLAST_NATIVE_FOCUS_TESTS=1)");
+        println!("skipped page_editing_keys_reach_the_field (set CLAST_NATIVE_FOCUS_TESTS=1)");
+    }
 
     let chrome = window
         .update(cx, |_, window, _| Retained::from(chrome(window)))
@@ -1990,7 +2046,11 @@ async fn check_shell_page(
             NSString::from_str("__WebInspectorPageGroupLevel1__.WebKit2InspectorStartsAttached");
         let _: () = objc2::msg_send![&*defaults, setBool: false, forKey: &*key];
     }
-    inspect(&native_window);
+    if focus_tests {
+        inspect(&native_window);
+    } else {
+        choose_view_menu_item(cx, window, "Developer Tools").await;
+    }
     wait_for_docked_inspector(cx, &page).await;
     assert!(
         !inspectable(&page),
@@ -2011,7 +2071,7 @@ async fn check_shell_page(
     })
     .await;
     wait_for_docked_inspector(cx, &page).await;
-    choose_view_menu_item(cx, "Developer Tools").await;
+    choose_view_menu_item(cx, window, "Developer Tools").await;
     assert!(
         docked_inspector(&page).is_none(),
         "Developer Tools closes it"
@@ -2023,7 +2083,7 @@ async fn check_shell_page(
         view_menu_item("Allow Safari Inspection").state(),
         NSControlStateValueOff
     );
-    choose_view_menu_item(cx, "Allow Safari Inspection").await;
+    choose_view_menu_item(cx, window, "Allow Safari Inspection").await;
     assert!(
         inspectable(&page),
         "the menu makes the active tab inspectable"
@@ -2055,7 +2115,7 @@ async fn check_shell_page(
         view_menu_item("Allow Safari Inspection").state(),
         NSControlStateValueOn
     );
-    choose_view_menu_item(cx, "Allow Safari Inspection").await;
+    choose_view_menu_item(cx, window, "Allow Safari Inspection").await;
     assert!(!inspectable(&page), "Allow Safari Inspection turns it off");
     assert_eq!(
         view_menu_item("Allow Safari Inspection").state(),
@@ -2105,7 +2165,7 @@ async fn check_shell_page(
     println!("ok closing_a_tab_detaches_its_view");
 
     let tab = tabs[0].tab.clone();
-    choose_view_menu_item(cx, "Allow Safari Inspection").await;
+    choose_view_menu_item(cx, window, "Allow Safari Inspection").await;
     assert!(inspectable(&second));
     let sleep = cx.update(|cx| runtime.spawn(shell.read(cx).sleep_tab(&tab).unwrap()));
     sleep.await.unwrap().unwrap();
@@ -2142,7 +2202,11 @@ async fn check_shell_page(
     assert!(inspectable(&rebuilt), "a woken tab keeps its inspection");
     println!("ok ready_event_remounts_a_woken_tab");
 
-    inspect(&native_window);
+    if focus_tests {
+        inspect(&native_window);
+    } else {
+        choose_view_menu_item(cx, window, "Developer Tools").await;
+    }
     wait_for_docked_inspector(cx, &rebuilt).await;
     let sleep = cx.update(|cx| runtime.spawn(shell.read(cx).sleep_tab(&tab).unwrap()));
     sleep.await.unwrap().unwrap();
@@ -2205,14 +2269,18 @@ async fn check_shell_page(
         "closing a tab closes its docked inspector"
     );
     println!("ok closing_the_last_tab_detaches_its_view");
-    wait_for(cx, "inspection commands to disable without tabs", |_| {
-        ["Developer Tools", "Allow Safari Inspection"]
-            .into_iter()
-            .all(|title| !view_menu_item(title).isEnabled())
-            .then_some(())
-    })
-    .await;
-    println!("ok inspection_menu_items_need_a_tab");
+    if focus_tests {
+        wait_for(cx, "inspection commands to disable without tabs", |_| {
+            ["Developer Tools", "Allow Safari Inspection"]
+                .into_iter()
+                .all(|title| !view_menu_item(title).isEnabled())
+                .then_some(())
+        })
+        .await;
+        println!("ok inspection_menu_items_need_a_tab");
+    } else {
+        println!("skipped inspection_menu_items_need_a_tab (set CLAST_NATIVE_FOCUS_TESTS=1)");
+    }
     hosted_toolbar_controls_the_mounted_page(
         cx,
         window,
@@ -2239,6 +2307,7 @@ async fn check_join_prompt(
     runtime: &tokio::runtime::Runtime,
 ) {
     let socket = socket.to_owned();
+    let focus_tests = crate::native_focus::focus_tests_enabled();
     let pending = runtime.spawn(async move {
         let mut pairing = Client::pair(&socket).await.unwrap();
         let workspace = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2247,7 +2316,7 @@ async fn check_join_prompt(
                 assert!(discovery.host_connected);
                 assert_eq!(discovery.workspaces.len(), 1);
                 let workspace = discovery.workspaces.into_iter().next().unwrap();
-                if workspace.focused_unix_ms.is_some() {
+                if !focus_tests || workspace.focused_unix_ms.is_some() {
                     break workspace;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -2293,6 +2362,8 @@ async fn check_join_prompt(
 }
 
 pub(crate) fn shell_mounts_the_default_workspace() {
+    let focus_tests = crate::native_focus::focus_tests_enabled();
+    let activation_watch = (!focus_tests).then(crate::native_focus::ActivationWatch::start);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
     let fixtures = runtime.block_on(serve_fixtures());
@@ -2302,24 +2373,23 @@ pub(crate) fn shell_mounts_the_default_workspace() {
     gpui_platform::application()
         .with_assets(clast_browser_shell::ShellAssets)
         .run(move |cx| {
-            let window = open_shell(cx, runtime.handle(), Ok(endpoint));
+            let window = open_shell(cx, runtime.handle(), Ok(endpoint), focus_tests);
             let shell = window
                 .update(cx, |root, _, _| {
                     root.view().clone().downcast().ok().unwrap()
                 })
                 .unwrap();
-            cx.activate(true);
-            let focus_lost = Rc::new(Cell::new(false));
-            cx.spawn({
-                let focus_lost = focus_lost.clone();
-                async move |cx| watch_focus(cx, &focus_lost).await
-            })
-            .detach();
+            if focus_tests {
+                cx.activate(true);
+            }
             cx.spawn(async move |cx| {
                 let result = {
-                    let mut test = std::pin::pin!(check_shell_page(
-                        cx, window, shell, socket, fixtures, &runtime
-                    ));
+                    let mut test = std::pin::pin!(async {
+                        check_shell_page(cx, window, shell, socket, fixtures, &runtime).await;
+                        if let Some(watch) = &activation_watch {
+                            watch.assert_inactive();
+                        }
+                    });
                     std::future::poll_fn(|cx| {
                         catch_unwind(AssertUnwindSafe(|| test.as_mut().poll(cx))).map_or_else(
                             |panic| std::task::Poll::Ready(Err(panic)),
@@ -2330,32 +2400,10 @@ pub(crate) fn shell_mounts_the_default_workspace() {
                 };
                 drop(daemon);
                 if result.is_err() {
-                    if focus_lost.get() {
-                        eprintln!(
-                            "SKIP page_view: another app took focus during the run. Its focus and \
-                             keyboard checks need this window frontmost; rerun on an idle desktop."
-                        );
-                        std::process::exit(0);
-                    }
                     std::process::exit(1);
                 }
                 cx.update(|cx| cx.quit());
             })
             .detach();
         });
-}
-
-/// Records whether the app lost activation after first gaining it. The
-/// checks never deactivate the app, so a loss means someone else took focus.
-async fn watch_focus(cx: &mut AsyncApp, lost: &Cell<bool>) {
-    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-    let mut was_active = false;
-    while !lost.get() {
-        let active = app.isActive();
-        lost.set(was_active && !active);
-        was_active |= active;
-        cx.background_executor()
-            .timer(Duration::from_millis(25))
-            .await;
-    }
 }

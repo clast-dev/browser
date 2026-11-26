@@ -28,11 +28,16 @@ the previous view and keeps its document alive.
 
 ## Run on macOS
 
-From `browser/`, build the service and open the shell.
+From `browser/`, build the service and open the shell. Agents can use this
+command to start it in the background without taking keyboard focus.
 
 ```sh
 cargo build --locked --bin clast-browserd && cargo run --locked --bin clast-browser-shell
 ```
+
+Open `Clast Browser.app` to bring it to the foreground, or pass
+`--activate` when launching the binary (`cargo run --locked --bin
+clast-browser-shell -- --activate`).
 
 When no service answers on its socket, the shell starts `clast-browserd`
 itself, on the same default socket and state directory the CLI and MCP server
@@ -173,13 +178,23 @@ binary would also need the `x86_64-apple-darwin` target.
 
 ## Native page acceptance
 
-From `browser/` in a logged-in macOS desktop session, run the native shell
-test against an isolated `clast-browserd`.
+From `browser/` in a logged-in macOS desktop session, agents can run these
+suites without taking focus. The shell fixtures use an isolated
+`clast-browserd`.
 
 ```sh
 BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
   cargo test --locked -p clast-browser-shell --test page_view
+BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
+  cargo test --locked -p clast-browser-shell --test tab_sleep
+BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
+  cargo test --locked -p clast-browser-engine-webkit --test native_fixtures
 ```
+
+Leave `CLAST_NATIVE_FOCUS_TESTS` unset for agent runs. Each suite watches
+workspace activation notifications and fails if its own process becomes
+frontmost. For a hands-on check, set `CLAST_NATIVE_FOCUS_TESTS=1` to also run
+the key-window and menu checks on an idle desktop.
 
 The test launches the shell's GPUI window with no workspace token. A second
 SDK client navigates and clicks in the visible tab, and the test checks the
@@ -214,7 +229,7 @@ and verifies that the page keeps its logical dimensions.
 
 ## Real-keyboard IME check
 
-1. Start the shell and service as above. In a third terminal, from `browser/`,
+1. Start the shell with `--activate` and the service as above. In a third terminal, from `browser/`,
    run `python3 -m http.server 8765 --bind 127.0.0.1 --directory fixtures`.
 2. Set the macOS input source to **Japanese – Romaji** in Hiragana mode.
    Refocus the shell, open a new tab, and paste

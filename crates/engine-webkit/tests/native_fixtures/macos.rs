@@ -37,6 +37,8 @@ pub(super) fn run() {
     });
 
     autoreleasepool(|_| {
+        let activation_watch = (!crate::native_focus::focus_tests_enabled())
+            .then(crate::native_focus::ActivationWatch::start);
         let mtm =
             MainThreadMarker::new().expect("WKWebView test must run on the process main thread");
         let app = NSApplication::sharedApplication(mtm);
@@ -75,6 +77,9 @@ pub(super) fn run() {
                 [counter, other, form, covered, tall],
             ),
         );
+        if let Some(watch) = activation_watch {
+            watch.assert_inactive();
+        }
     });
     finished.send(()).expect("fixture watchdog");
     watchdog.join().expect("join fixture watchdog");

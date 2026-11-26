@@ -388,7 +388,13 @@ pub(super) fn exercise_keys(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
         let counter = fixture_url("counter.html");
         shared.navigate(&tab_id, &counter).await.unwrap();
     });
-    unhandled_shortcuts_never_reach_the_apps_menu(mtm, runtime, run_loop, &context, &tab);
+    if crate::native_focus::focus_tests_enabled() {
+        unhandled_shortcuts_never_reach_the_apps_menu(mtm, runtime, run_loop, &context, &tab);
+    } else {
+        println!(
+            "skipped unhandled_shortcuts_never_reach_the_apps_menu (set CLAST_NATIVE_FOCUS_TESTS=1)"
+        );
+    }
     window.close();
     println!("press_and_fill_send_trusted_input_without_focus passed");
 }
@@ -450,9 +456,8 @@ fn unhandled_shortcuts_never_reach_the_apps_menu(
         }
     };
     if !activate() {
-        println!("note: the fixture could not become active; menu shortcut check skipped");
         restore();
-        return;
+        panic!("the fixture could not become active for the menu shortcut check");
     }
     // The same ⌘H sent through the app hides it: the menu is live.
     let command_h = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
@@ -473,9 +478,8 @@ fn unhandled_shortcuts_never_reach_the_apps_menu(
     let live = app.isHidden();
     app.unhide(None);
     if !live || !activate() {
-        println!("note: the menu did not take ⌘H here; menu shortcut check skipped");
         restore();
-        return;
+        panic!("the fixture could not verify that the menu handles ⌘H");
     }
     let shared = context.clone();
     let tab_id = tab.clone();
