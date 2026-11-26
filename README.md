@@ -169,7 +169,7 @@ token was configured, else `explicit`. Connected agents are open connections
 holding the agent token or a join grant; the person's app does not count.
 
 ```sh
-clast-browser sessions list             # id state provenance agents tabs created last_call glyph color worktree branch
+clast-browser sessions list             # id state provenance agents tabs created last_call glyph color worktree branch needs
 clast-browser sessions end w2
 clast-browser sessions cancel-end w2
 clast-browser sessions revive w2
@@ -186,11 +186,30 @@ is `bad_request`.
 A session with no connected agent for `sessions.settle_after` (60 min)
 becomes `settled`: its tabs that no call used for that long unload (others
 follow with the idle unloader), and its cookies and storage stay in the
-running browser. It does not settle while a person controls one of its tabs
-or one of its tabs is being recorded. `revive_session` (owner only), or an
+running browser. It does not settle while a person controls one of its tabs,
+one of its tabs is being recorded, or its agent waits for the person. `revive_session` (owner only), or an
 agent connecting with its token, makes it `active` again: its tabs load their
 last URLs on their next use, still signed in; unsaved form input is lost.
 `revive_session` on a session that is not settled is `bad_request`.
+
+### Asking for the person
+
+An agent stuck on a login, CAPTCHA or confirmation calls
+`request_human{tab, reason, detail?}` instead of guessing (MCP tool
+`request_human`, CLI `clast-browser request-human TAB REASON [DETAIL]`).
+`reason` is `login`, `captcha`, `confirm` or `other`; `detail` is at most
+200 characters. The call answers at once with a request id (`h1`); asking
+again for a tab whose request is open answers the same id and changes
+nothing. Asking on a tab the person has taken over is
+`under_human_control`.
+
+The request ends when its agent calls `request_human{tab, resolved: true}`
+(CLI `request-human TAB --resolved`), when the person takes the tab over, or
+when the tab closes or its browser exits. The workspace's events carry
+`human_requested` and `human_request_ended` (`resolved` or `taken_over`); a
+close or a browser exit sends no event of its own. `list_sessions` lists each
+open request under `human_requests` (the CLI's `needs` column, `TAB:REASON`),
+and an open request keeps the session from settling.
 
 An `mcp_auto` session settled for `sessions.keep_settled` (24 h) is ended
 the same way as `end_session`. Explicit sessions settle but end only by
@@ -299,7 +318,9 @@ or one element), `tabs` and `close`; refs are per tab, so pass the tab whose sna
 ref. `workflow` runs several steps in one call and `evidence` fetches what it
 captured (see [Workflows](#workflows)). `notes`, `note_ack`, `note_answer`
 and `note_image` work the person's notes, and `claim` and `release` take a
-tab's notes so they arrive without polling (see [Notes](#notes)). The evidence
+tab's notes so they arrive without polling (see [Notes](#notes)).
+`request_human` asks the person to come to a tab (see [Asking for the
+person](#asking-for-the-person)). The evidence
 tools are `console`,
 `network` and `response_body`, plus
 `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start` and

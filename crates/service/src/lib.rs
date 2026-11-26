@@ -50,6 +50,7 @@ mod claims;
 mod dev_servers;
 mod holds;
 mod hosted;
+mod human;
 mod identity;
 mod install;
 mod lease;
@@ -343,11 +344,13 @@ impl Recorded {
 
 impl<C> WorkspaceEntry<C> {
     /// Whether the session must not settle now: a person controls one of
-    /// its tabs, or one of its tabs is being recorded. Later tickets add
-    /// watching and waiting for the person here.
+    /// its tabs, one of its tabs is being recorded, or its agent waits for
+    /// the person (#911). Watching (#909) goes here later.
     fn held(&self) -> bool {
         let tabs = lock(&self.tabs);
-        self.leases.any_held(|t| tabs.is_open(t)) || self.events.tab_secrets.any_recording()
+        self.leases.any_held(|t| tabs.is_open(t))
+            || self.events.tab_secrets.any_recording()
+            || self.events.human.any(|t| tabs.is_open(t))
     }
 
     /// Takes the tab's gate and checks `conn`'s lease and input under it, so
@@ -391,6 +394,9 @@ struct Stream {
     /// Tabs with a running element pick; its end event, which comes
     /// through here, disarms the tab.
     pickers: holds::Pickers,
+    /// Tabs whose agent asked for the person (#911). Here so a tab's close
+    /// or its browser's exit ends the request as the stream records it.
+    human: human::Requests,
     /// Values of running workflows that its events must not show.
     secrets: secrets::Live,
     /// What its tabs hold of secret workflows. Here so a tab's close, or
@@ -407,6 +413,7 @@ impl Stream {
             feeding: std::sync::Mutex::new(None),
             claims: claims::Claims::default(),
             pickers: holds::Pickers::default(),
+            human: human::Requests::default(),
             secrets: secrets::Live::default(),
             tab_secrets: secrets::Tabs::default(),
             identity: std::sync::OnceLock::new(),
@@ -422,6 +429,7 @@ impl Stream {
         }
         if let Event::TabClosed { tab } = &event {
             self.tab_secrets.close(tab);
+            self.human.close_tab(tab);
         }
         let _ = self.sender.send(Recorded { event, exit: None });
     }
@@ -459,6 +467,7 @@ impl Stream {
         // would feed the stream already.
         self.pickers.clear();
         self.tab_secrets.clear();
+        self.human.clear();
         let exit = Some(self.claims.end_browser());
         let _ = self.sender.send(Recorded { event: last, exit });
     }
@@ -2679,6 +2688,9 @@ impl<E: Engine> Service<E> {
                 entry
                     .leases
                     .take(conn, &client, || entry.events.send(taken))?;
+                let events = &entry.events;
+                let taken_over = clast_browser_protocol::HumanRequestEnd::TakenOver;
+                events.human.end(&client, taken_over, |e| events.send(e));
                 Ok(Reply::Done)
             }
             Op::HandBack { tab } => {
@@ -2795,6 +2807,42 @@ impl<E: Engine> Service<E> {
                         Ok(Reply::Done)
                     }
                 }
+            }
+            // Like a note claim, it needs the tab open, not loaded.
+            Op::RequestHuman {
+                tab,
+                reason,
+                detail,
+                resolved,
+            } => {
+                let tab_id = tab.clone();
+                ws.tab_info(&TabId(tab.clone())).await.map_err(fail)?;
+                let client = client_tab(tab, epoch);
+                let events = &entry.events;
+                if resolved {
+                    let end = clast_browser_protocol::HumanRequestEnd::Resolved;
+                    events.human.end(&client, end, |e| events.send(e));
+                    return Ok(Reply::Done);
+                }
+                // Under the tab's gate, which a takeover holds until it has
+                // ended the tab's request: none starts between the check and
+                // the open.
+                let gate = entry.holds.gate(&client);
+                let _gate = gate.lock().await;
+                // The person has the tab already.
+                entry.leases.check(conn, &client)?;
+                let request = events
+                    .human
+                    .open(&client, reason, detail, |e| events.send(e))?;
+                // A close recorded between the check and the open found no
+                // request to end: look again, as a note claim does.
+                if let Err(e @ (EngineError::UnknownTab(_) | EngineError::Crashed(_))) =
+                    ws.tab_info(&TabId(tab_id)).await
+                {
+                    events.human.close_tab(&client);
+                    return Err(fail(e));
+                }
+                Ok(Reply::HumanRequest { request })
             }
             Op::NoteRelease { tab } => {
                 let events = &entry.events;
@@ -3271,16 +3319,20 @@ impl<E: Engine> Service<E> {
             .iter()
             .map(|w| {
                 let (agents, last_call_ms, state) = w.session.report();
+                // Tabs before requests, the order `held` takes them in.
+                let tabs = lock(&w.tabs);
+                let human_requests = w.events.human.list(|t| tabs.is_open(t));
                 SessionInfo {
                     id: w.id.clone(),
                     created_ms: w.session.created_ms,
                     last_call_ms,
                     agents,
-                    tabs: lock(&w.tabs).count() as u64,
+                    tabs: tabs.count() as u64,
                     provenance: w.session.provenance,
                     state,
                     identity: Some(w.session.identity()),
                     agent: w.session.agent(),
+                    human_requests,
                 }
             })
             .collect();
@@ -4437,6 +4489,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::SetNoteMarkers { tab, .. }
         | Op::NoteClaim { tab, .. }
         | Op::NoteRelease { tab }
+        | Op::RequestHuman { tab, .. }
         | Op::SelectTab { tab } => Some(tab),
         Op::CreateWorkspace { .. }
         | Op::Settings
@@ -4541,6 +4594,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::HandBack { .. }
         | Op::NoteClaim { .. }
         | Op::NoteRelease { .. }
+        | Op::RequestHuman { .. }
         | Op::ListJoinable
         | Op::RequestJoin { .. }
         | Op::SetJoinable { .. }
@@ -4592,7 +4646,8 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::ListTabs
         | Op::CloseTab { .. }
         | Op::NoteClaim { .. }
-        | Op::NoteRelease { .. } => Capability::Open,
+        | Op::NoteRelease { .. }
+        | Op::RequestHuman { .. } => Capability::Open,
         Op::Usage => Capability::Budget,
         Op::Subscribe | Op::NoteClaims { .. } => Capability::Events,
         Op::Takeover { .. } | Op::HandBack { .. } => Capability::Takeover,

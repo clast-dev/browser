@@ -88,3 +88,53 @@ async fn revive_makes_a_settled_session_active() {
     assert_eq!(code, 1);
     assert!(err.contains("not settled"), "{err}");
 }
+
+/// #911: `request-human` prints the request id, `sessions list` shows it in
+/// its last column until `request-human TAB --resolved`.
+#[tokio::test]
+async fn request_human_shows_in_the_session_list_until_resolved() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (service, owner) = Service::new(FakeEngine, state.join("files"));
+    std::fs::write(state.join("owner-token"), &owner).unwrap();
+    let socket = state.join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(service.serve(listener));
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let mut agent = Client::connect(&socket, &grant.token).await.unwrap();
+    let tab = agent.open_tab(None).await.unwrap();
+
+    let as_agent = |args: &'static [&'static str]| {
+        let (state, token) = (state.to_owned(), grant.token.clone());
+        async move {
+            let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_clast-browser"))
+                .args(args)
+                .env_clear()
+                .env("CLAST_BROWSER_STATE_DIR", state)
+                .env("CLAST_BROWSER_TOKEN", token)
+                .output()
+                .await
+                .unwrap();
+            let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+            (
+                out.status.code().unwrap(),
+                text(out.stdout),
+                text(out.stderr),
+            )
+        }
+    };
+    assert_eq!(tab.0, "t1");
+    let (code, out, err) = as_agent(&["request-human", "t1", "login", "sign in"]).await;
+    assert_eq!((code, out.as_str()), (0, "h1\n"), "{err}");
+    let (_, out, _) = run(state, &["sessions", "list"]).await;
+    assert!(out.trim_end().ends_with("\tt1:login"), "{out}");
+
+    let (code, _, err) = as_agent(&["request-human", "t1", "--resolved"]).await;
+    assert_eq!(code, 0, "{err}");
+    let (_, out, _) = run(state, &["sessions", "list"]).await;
+    assert!(out.trim_end().ends_with("\t-"), "{out}");
+
+    let (code, _, _) = as_agent(&["request-human", "t1", "payment"]).await;
+    assert_eq!(code, 2, "an unknown reason prints usage");
+}

@@ -22,6 +22,7 @@ use clast_browser_sdk::{
     SnapshotScope, Tab, Target, TraceSummary, Unit, WORKFLOW_DEADLINE_MS, WorkflowReport,
     WorkflowStep, describe_notice, describe_receipt, session_key,
 };
+use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -363,6 +364,7 @@ const NOTE: Arg = ("note", Kind::Str, true);
 const LEVELS: &[&str] = &["debug", "info", "warning", "error"];
 const ORIGINS: &[&str] = &["content", "border"];
 const UNITS: &[&str] = &["px", "frac"];
+const HUMAN_REASONS: &[&str] = &["login", "captcha", "confirm", "other"];
 
 /// The tools that change something, so each takes an optional `action` id
 /// whose receipt the `receipt` tool looks up.
@@ -452,6 +454,12 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         "note_answer" => &[NOTE, ("text", Kind::Str, true)],
         "note_image" => &[NOTE, ("image", Kind::OneOf(&["pinned", "answer"]), true)],
         "claim" | "release" => &[TAB],
+        "request_human" => &[
+            TAB,
+            ("reason", Kind::OneOf(HUMAN_REASONS), false),
+            ("detail", Kind::Str, false),
+            ("resolved", Kind::Bool, false),
+        ],
         _ => return None,
     })
 }
@@ -1390,6 +1398,31 @@ impl Session {
                 let tab = done?;
                 vec![text_item(format!("released the notes of tab {tab}"))]
             }
+            "request_human" => {
+                let done = if args.get("resolved") == Some(&Value::Bool(true)) {
+                    c.resolve_human(&tab).await.map(|()| None)
+                } else {
+                    let reason = args
+                        .get("reason")
+                        .and_then(|r| serde_json::from_value::<HumanReason>(r.clone()).ok());
+                    let detail = args.get("detail").and_then(Value::as_str);
+                    match reason {
+                        Some(reason) => c.request_human(&tab, reason, detail).await.map(Some),
+                        None => Err(Error::Service(ErrorBody {
+                            code: ErrorCode::BadRequest,
+                            message: "missing argument reason".into(),
+                        })),
+                    }
+                };
+                main.capture(c);
+                vec![text_item(match done? {
+                    Some(request) => format!(
+                        "asked the person to come to tab {}: request {request}. It stays open until you call request_human with resolved, the person takes the tab over, or the tab closes. Do not act in the tab for the person meanwhile.",
+                        tab.0
+                    ),
+                    None => format!("the request for the person on tab {} is resolved", tab.0),
+                })]
+            }
             other => unreachable!("parse_call admits only known tools, not {other}"),
         };
         if broken {
@@ -2068,6 +2101,16 @@ fn tools() -> Value {
                 "note": { "type": "string", "description": "Note id, such as n1." },
                 "image": { "type": "string", "enum": ["pinned", "answer"] },
             }), &["note", "image"]),
+        },
+        {
+            "name": "request_human",
+            "description": "Ask the person to come to a tab when a login, CAPTCHA or confirmation needs them; don't guess. Returns a request id at once; asking again for the tab returns the same id. Call with resolved: true once the person is done. A takeover by the person or the tab's close also ends it.",
+            "inputSchema": schema(json!({
+                "tab": tab,
+                "reason": { "type": "string", "enum": HUMAN_REASONS },
+                "detail": { "type": "string", "maxLength": HUMAN_DETAIL_MAX, "description": "What the person should do." },
+                "resolved": { "type": "boolean", "description": "End the tab's request instead." },
+            }), &["tab"]),
         },
         {
             "name": "chromium_trace_start",

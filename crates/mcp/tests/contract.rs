@@ -634,6 +634,7 @@ async fn lists_the_tools() {
             "note_ack",
             "note_answer",
             "note_image",
+            "request_human",
             "chromium_trace_start",
             "chromium_trace_stop",
             "chromium_record_start",
@@ -1068,6 +1069,61 @@ async fn an_explicit_socket_and_token_need_no_home() {
     })
     .await;
     assert_eq!(mcp.ok("tabs", json!({})).await, "no open tabs");
+}
+
+/// #911: `request_human` is listed with its schema, sets a request the
+/// owner sees, repeats it by id, and resolves it.
+#[tokio::test]
+async fn request_human_asks_for_the_person_and_resolves() {
+    let mut fixture = PairingFixture::start().await;
+    let grant = fixture.owner.create_workspace().await.unwrap();
+    let mut mcp = Mcp::start_with(|cmd| {
+        cmd.env_clear()
+            .env("CLAST_BROWSER_SOCKET", &fixture.socket)
+            .env("CLAST_BROWSER_TOKEN", &grant.token);
+    })
+    .await;
+    let tools = mcp.rpc("tools/list", json!({})).await;
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "request_human")
+        .unwrap()
+        .clone();
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["required"], json!(["tab"]));
+    assert_eq!(
+        schema["properties"]["reason"]["enum"],
+        json!(["login", "captcha", "confirm", "other"])
+    );
+    assert_eq!(schema["properties"]["detail"]["maxLength"], 200);
+    assert!(schema["properties"].get("action").is_none());
+
+    mcp.ok("open", json!({})).await;
+    let ask = json!({ "tab": "t1", "reason": "captcha", "detail": "solve the puzzle" });
+    let first = mcp.ok("request_human", ask.clone()).await;
+    assert!(first.contains("request h1"), "{first}");
+    let again = mcp.ok("request_human", ask).await;
+    assert!(again.contains("request h1"), "{again}");
+    let sessions = fixture.owner.list_sessions().await.unwrap();
+    let open = &sessions[0].human_requests;
+    assert_eq!(open.len(), 1, "{sessions:?}");
+    assert_eq!(open[0].detail.as_deref(), Some("solve the puzzle"));
+
+    let done = mcp
+        .ok("request_human", json!({ "tab": "t1", "resolved": true }))
+        .await;
+    assert!(done.contains("resolved"), "{done}");
+    let sessions = fixture.owner.list_sessions().await.unwrap();
+    assert!(sessions[0].human_requests.is_empty());
+
+    let err = mcp.err("request_human", json!({ "tab": "t1" })).await;
+    assert_eq!(err, "bad_request: missing argument reason");
+    let err = mcp
+        .err("request_human", json!({ "tab": "t1", "reason": "payment" }))
+        .await;
+    assert!(err.starts_with("bad_request"), "{err}");
 }
 
 /// #898: a change carries the caller's action id, and `receipt` answers

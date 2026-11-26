@@ -816,9 +816,66 @@ pub enum Event {
     DialogClosed {
         tab: String,
     },
+    /// An agent asked for the person on the tab ([`Op::RequestHuman`]).
+    /// `detail` is the agent's text.
+    HumanRequested {
+        tab: String,
+        request: String,
+        reason: HumanReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// The tab's request for the person ended: its agent resolved it, or
+    /// the person took the tab over. A tab's close or its browser's exit
+    /// ends a request with no event of this kind.
+    HumanRequestEnded {
+        tab: String,
+        request: String,
+        reason: HumanRequestEnd,
+    },
     /// An event this client does not know yet, from a newer service.
     #[serde(other)]
     Unknown,
+}
+
+/// The most characters [`Op::RequestHuman`]'s `detail` may have.
+pub const HUMAN_DETAIL_MAX: usize = 200;
+
+/// Why an agent asks for the person ([`Op::RequestHuman`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanReason {
+    Login,
+    Captcha,
+    Confirm,
+    Other,
+    /// A reason this client does not know yet, from a newer service.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a request for the person ended ([`Event::HumanRequestEnded`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanRequestEnd {
+    /// Its agent called [`Op::RequestHuman`] with `resolved`.
+    Resolved,
+    /// The person took the tab over ([`Op::Takeover`]).
+    TakenOver,
+    #[serde(other)]
+    Unknown,
+}
+
+/// An open request for the person, as [`SessionInfo`] lists it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HumanRequestInfo {
+    pub tab: String,
+    pub request: String,
+    pub reason: HumanReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Unix milliseconds.
+    pub since_ms: u64,
 }
 
 /// A modal dialog the page opened. `message` and `default_prompt` are the
@@ -1338,6 +1395,28 @@ pub enum Op {
     NoteRelease {
         tab: String,
     },
+    /// Asks the person to come to the tab (#911): a login, CAPTCHA or
+    /// confirmation the agent should not guess at. Answers
+    /// [`Reply::HumanRequest`] at once, without waiting for the person,
+    /// and sends [`Event::HumanRequested`]. Asking again while the tab's
+    /// request is open answers the same id and changes nothing. `reason`
+    /// is required unless `resolved`; `detail` is at most
+    /// [`HUMAN_DETAIL_MAX`] characters.
+    ///
+    /// With `resolved`, the agent ends the tab's open request ([`Reply::Done`],
+    /// also when none is open). A takeover of the tab ends it too, and both
+    /// send [`Event::HumanRequestEnded`]; the tab's close or its browser's
+    /// exit ends it with no event of this kind. An open request shows in
+    /// [`SessionInfo::human_requests`] and keeps its session from settling.
+    RequestHuman {
+        tab: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<HumanReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resolved: bool,
+    },
     /// Pairing only: the workspaces a person lets agents ask to join, most
     /// recently focused first, and whether any host app is connected.
     ListJoinable,
@@ -1419,6 +1498,10 @@ pub struct SessionInfo {
     /// the service checked of it; absent until one reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentInfo>,
+    /// Its tabs' open requests for the person ([`Op::RequestHuman`]), in
+    /// the order they were made. While any is open the session is held.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub human_requests: Vec<HumanRequestInfo>,
 }
 
 /// The colors the service gives sessions (#907): Okabe-Ito based, so they
@@ -2279,6 +2362,10 @@ pub enum Outcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
     Done,
+    /// The tab's open request for the person ([`Op::RequestHuman`]).
+    HumanRequest {
+        request: String,
+    },
     /// `token` is for agents; `host_token` is the person's app's
     /// ([`Role::Host`]). Keep the host token out of agents' reach.
     Workspace {
@@ -3419,6 +3506,7 @@ mod tests {
             state: SessionState::Ending,
             identity: None,
             agent: None,
+            human_requests: Vec::new(),
         };
         let reply = Reply::Sessions {
             sessions: vec![info],
@@ -3427,6 +3515,41 @@ mod tests {
             serde_json::to_string(&reply).unwrap(),
             r#"{"kind":"sessions","sessions":[{"id":"w1","created_ms":5,"agents":1,"tabs":2,"provenance":"explicit","state":"ending"}]}"#
         );
+    }
+
+    /// `request_human` sends only what it sets; a resolve needs no reason.
+    #[test]
+    fn request_human_on_the_wire() {
+        let ask = Op::RequestHuman {
+            tab: "t1".into(),
+            reason: Some(HumanReason::Captcha),
+            detail: Some("solve it".into()),
+            resolved: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&ask).unwrap(),
+            r#"{"op":"request_human","tab":"t1","reason":"captcha","detail":"solve it"}"#
+        );
+        let done: Op =
+            serde_json::from_str(r#"{"op":"request_human","tab":"t1","resolved":true}"#).unwrap();
+        assert_eq!(
+            done,
+            Op::RequestHuman {
+                tab: "t1".into(),
+                reason: None,
+                detail: None,
+                resolved: true,
+            }
+        );
+        let reply = Reply::HumanRequest {
+            request: "h1".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&reply).unwrap(),
+            r#"{"kind":"human_request","request":"h1"}"#
+        );
+        let newer: HumanReason = serde_json::from_str(r#""payment""#).unwrap();
+        assert_eq!(newer, HumanReason::Unknown);
     }
 
     /// A client's own color or glyph is not part of what it reports (#907).

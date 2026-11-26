@@ -49,6 +49,9 @@ pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, Sec
 pub use clast_browser_protocol::{
     AgentContext, AgentInfo, PeerProcess, PidCheck, SESSION_COLORS, SessionIdentity,
 };
+pub use clast_browser_protocol::{
+    HUMAN_DETAIL_MAX, HumanReason, HumanRequestEnd, HumanRequestInfo,
+};
 
 /// This process as [`Client::report_context`] reports it: `client`, its
 /// pid and working directory, the git worktree and branch it runs in, and
@@ -715,6 +718,38 @@ impl Client {
             Reply::Usage(usage) => Ok(usage),
             other => Err(unexpected(other)),
         }
+    }
+
+    /// Asks the person to come to the tab (#911) and returns the request's
+    /// id at once; asking again while it is open returns the same id.
+    /// `detail` is at most [`HUMAN_DETAIL_MAX`] characters.
+    pub async fn request_human(
+        &mut self,
+        tab: &Tab,
+        reason: HumanReason,
+        detail: Option<&str>,
+    ) -> Result<String> {
+        let op = Op::RequestHuman {
+            tab: tab.0.clone(),
+            reason: Some(reason),
+            detail: detail.map(str::to_owned),
+            resolved: false,
+        };
+        match self.request(op).await? {
+            Reply::HumanRequest { request } => Ok(request),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Ends the tab's open request for the person, if any.
+    pub async fn resolve_human(&mut self, tab: &Tab) -> Result<()> {
+        self.done(Op::RequestHuman {
+            tab: tab.0.clone(),
+            reason: None,
+            detail: None,
+            resolved: true,
+        })
+        .await
     }
 
     /// Closes the tab; its id then fails with [`ErrorCode::UnknownTab`].

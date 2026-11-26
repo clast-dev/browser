@@ -19,6 +19,8 @@
 //!     # element, prints its observation, scale and content box
 //! clast-browser tabs
 //! clast-browser close TAB
+//! clast-browser request-human TAB login|captcha|confirm|other [DETAIL]  # prints the request id
+//! clast-browser request-human TAB --resolved  # ends the tab's request
 //! clast-browser receipt ID               # what became of a change sent with --action ID
 //! clast-browser config list              # each setting, its value and its source
 //! clast-browser config get KEY           # tabs.max_loaded
@@ -53,10 +55,11 @@
 //! `sessions` uses the owner token from the state directory, so it needs
 //! no `CLAST_BROWSER_TOKEN`. `list` prints one tab-separated line per
 //! workspace: `id state provenance agents tabs created last_call glyph
-//! color worktree branch`, with `state` `active`, `settled` or `ending`,
+//! color worktree branch needs`, with `state` `active`, `settled` or `ending`,
 //! `provenance` `mcp_auto` or `explicit`, the times in Unix milliseconds,
-//! `color` a name from the session palette, and `-` for no agent call yet
-//! or nothing reported.
+//! `color` a name from the session palette, `needs` the open requests for
+//! the person as `TAB:REASON` joined by commas, and `-` for no agent call
+//! yet or nothing reported.
 
 mod watch;
 
@@ -65,11 +68,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clast_browser_sdk::{
-    Area, Client, Endpoint, Error, Gesture, Origin, Provenance, SessionState, SnapshotScope, Tab,
-    Target, Unit, describe_notice, describe_receipt, settings,
+    Area, Client, Endpoint, Error, Gesture, HumanReason, Origin, Provenance, SessionState,
+    SnapshotScope, Tab, Target, Unit, describe_notice, describe_receipt, settings,
 };
 
-const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | config list | config get KEY | config set KEY VALUE | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | notes watch [--tab TAB] [--once] [--json]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -155,6 +158,7 @@ fn valid(args: &[&str]) -> bool {
             | ["screenshot", _, _, "--ref", _]
             | ["tabs"]
             | ["close", _]
+            | ["request-human", _, "--resolved"]
             | ["select", _]
             | ["receipt", _]
             | ["config", "list"]
@@ -165,8 +169,20 @@ fn valid(args: &[&str]) -> bool {
             | ["sessions", "cancel-end", _]
             | ["sessions", "revive", _]
     ) || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
+        || matches!(args, ["request-human", _, reason] | ["request-human", _, reason, _] if human_reason(reason).is_some())
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
         || matches!(args, ["notes", "watch", options @ ..] if watch::options(options).is_some())
+}
+
+/// `request-human`'s reason.
+fn human_reason(reason: &str) -> Option<HumanReason> {
+    Some(match reason {
+        "login" => HumanReason::Login,
+        "captcha" => HumanReason::Captcha,
+        "confirm" => HumanReason::Confirm,
+        "other" => HumanReason::Other,
+        _ => return None,
+    })
 }
 
 /// The verbs that change something and so may carry `--action ID`.
@@ -340,6 +356,14 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 }
             }
             ["close", t] => c.close_tab(&tab(t)).await?,
+            ["request-human", t, "--resolved"] => c.resolve_human(&tab(t)).await?,
+            ["request-human", t, reason, detail @ ..] => {
+                let reason = human_reason(reason).expect("checked by valid()");
+                let request = c
+                    .request_human(&tab(t), reason, detail.first().copied())
+                    .await?;
+                println!("{request}");
+            }
             ["select", t] => c.select_tab(&tab(t)).await?,
             ["receipt", id] => println!("{}", describe_receipt(&c.receipt(id).await?)),
             _ => unreachable!("checked by valid()"),
@@ -398,8 +422,22 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
                 let reported = s.agent.as_ref().map(|a| &a.reported);
                 let worktree = reported.and_then(|r| r.worktree.as_deref()).unwrap_or("-");
                 let branch = reported.and_then(|r| r.branch.as_deref()).unwrap_or("-");
+                let needs = if s.human_requests.is_empty() {
+                    "-".to_owned()
+                } else {
+                    let reason = |r: HumanReason| match r {
+                        HumanReason::Login => "login",
+                        HumanReason::Captcha => "captcha",
+                        HumanReason::Confirm => "confirm",
+                        HumanReason::Other => "other",
+                        HumanReason::Unknown => "unknown",
+                    };
+                    let each = s.human_requests.iter();
+                    let each = each.map(|r| format!("{}:{}", r.tab, reason(r.reason)));
+                    each.collect::<Vec<_>>().join(",")
+                };
                 println!(
-                    "{}\t{state}\t{provenance}\t{agents}\t{tabs}\t{created}\t{last}\t{glyph}\t{color}\t{worktree}\t{branch}",
+                    "{}\t{state}\t{provenance}\t{agents}\t{tabs}\t{created}\t{last}\t{glyph}\t{color}\t{worktree}\t{branch}\t{needs}",
                     s.id
                 );
             }
