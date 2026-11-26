@@ -1,7 +1,8 @@
 //! Installs the browser in the background (#924). The first call that needs
-//! it starts the install and waits a moment, long enough for one that only
-//! finds the browser in its cache; while a download runs, every call answers
-//! [`EngineError::Installing`] with its progress at once. A failed install
+//! it starts the install. Until the install reports progress it is only
+//! checking the cache, and every call waits for it (#944). Once a download
+//! has started, the first call waits a moment more and then every call
+//! answers [`EngineError::Installing`] with its progress at once. A failed install
 //! answers [`EngineError::InstallFailed`] once, and the next call starts it
 //! again.
 
@@ -16,15 +17,21 @@ use tokio::sync::watch;
 /// Called with the bytes downloaded so far and the total, when known.
 pub type Progress<'a> = &'a dyn Fn(u64, Option<u64>);
 
-/// Installs the browser, blocking; runs on a blocking thread.
+/// Installs the browser, blocking; runs on a blocking thread. It reports
+/// progress, `(0, None)` included, only once it downloads.
 type Fetch<T> = dyn Fn(Progress) -> io::Result<T> + Send + Sync;
 
-/// How long the call that starts an install waits for it.
+/// How long the call that starts an install waits for its download.
 const GRACE: Duration = Duration::from_millis(500);
 
 enum Status<T> {
     Idle,
-    Running { done: u64, total: Option<u64> },
+    /// Started, with no progress reported: looking in the cache.
+    Checking,
+    Running {
+        done: u64,
+        total: Option<u64>,
+    },
     Ready(Arc<T>),
     Failed(String),
 }
@@ -69,15 +76,16 @@ impl<T: Send + Sync + 'static> Installer<T> {
         let start = self.status.send_if_modified(|s| {
             let idle = matches!(s, Status::Idle);
             if idle {
-                *s = Status::Running {
-                    done: 0,
-                    total: None,
-                };
+                *s = Status::Checking;
             }
             idle
         });
         if start {
             self.spawn();
+        }
+        // The sender lives as long as `self`, so this cannot fail.
+        let _ = changes.wait_for(|s| !matches!(s, Status::Checking)).await;
+        if start {
             let finished = changes.wait_for(|s| !matches!(s, Status::Running { .. }));
             let _ = tokio::time::timeout(self.grace, finished).await;
         }
@@ -99,8 +107,9 @@ impl<T: Send + Sync + 'static> Installer<T> {
                 *s = Status::Idle;
                 true
             }
-            // Another call reported the failure just now.
-            Status::Idle => false,
+            // Another call reported the failure just now; `Checking` was
+            // waited out above.
+            Status::Idle | Status::Checking => false,
         });
         out
     }
@@ -110,7 +119,7 @@ impl<T: Send + Sync + 'static> Installer<T> {
         tokio::task::spawn_blocking(move || {
             let report = |done, total| {
                 status.send_modify(|s| {
-                    if let Status::Running { .. } = s {
+                    if let Status::Checking | Status::Running { .. } = s {
                         *s = Status::Running { done, total };
                     }
                 });
@@ -159,5 +168,44 @@ mod tests {
     async fn a_quick_install_answers_within_the_grace() {
         let installer = Installer::new(|_| Ok(7));
         assert_eq!(*installer.get().await.unwrap(), 7);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_cache_check_is_waited_for_by_every_call() {
+        // A cached build: no progress, and slower than the grace.
+        let installer = Arc::new(
+            Installer::new(|_| {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(7)
+            })
+            .with_grace(Duration::from_millis(20)),
+        );
+        let (a, b) = tokio::join!(installer.get(), installer.get());
+        assert_eq!((*a.unwrap(), *b.unwrap()), (7, 7));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_download_answers_installing_after_the_grace() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        let installer = Installer::new(move |progress| {
+            progress(0, None);
+            progress(42_500_000, Some(129_100_000));
+            wait.lock().unwrap().recv().ok();
+            Ok(7)
+        })
+        .with_grace(Duration::from_millis(20));
+        for _ in 0..2 {
+            match installer.get().await {
+                Err(EngineError::Installing(msg)) => assert!(msg.contains("42 of 130 MB"), "{msg}"),
+                other => panic!("{:?}", other.map(|v| *v)),
+            }
+        }
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while installer.get().await.is_err() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }

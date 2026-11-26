@@ -527,6 +527,8 @@ fn download_reporting(
     out: &mut File,
     progress: &dyn Fn(u64, Option<u64>),
 ) -> io::Result<String> {
+    // Tells the caller a download started, before the connection does.
+    progress(0, None);
     let response = agent().get(url).call().map_err(io::Error::other)?;
     let body = response.into_body();
     let total = body.content_length();
