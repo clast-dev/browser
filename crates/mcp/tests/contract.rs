@@ -639,8 +639,45 @@ async fn lists_the_tools() {
             "chromium_trace_stop",
             "chromium_record_start",
             "chromium_record_stop",
+            "browser_help",
         ]
     );
+}
+
+/// An agent that only lists the tools and reads their reference never wakes
+/// the service, and the idle process keeps to a few threads (#927).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_idle_server_answers_from_itself_with_few_threads() {
+    let state = tempfile::tempdir().unwrap();
+    let mut mcp = Mcp::start(state.path()).await;
+    let tools = mcp.rpc("tools/list", json!({})).await;
+    assert!(tools["result"]["tools"].as_array().unwrap().len() > 30);
+    let help = mcp.ok("browser_help", json!({ "topic": "workflow" })).await;
+    assert!(help.contains("\"step\":\"navigate\""), "{help}");
+    let err = mcp.err("browser_help", json!({ "topic": "nope" })).await;
+    assert!(err.starts_with("bad_request: argument topic"), "{err}");
+    assert!(
+        std::fs::read_dir(state.path()).unwrap().next().is_none(),
+        "the service was started or its state touched"
+    );
+
+    let pid = mcp.child.id().unwrap();
+    let threads = || {
+        std::fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .count()
+    };
+    // tokio's blocking thread that wrote the replies retires after 10 s idle.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while threads() > 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} threads while idle",
+            threads()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 #[tokio::test]

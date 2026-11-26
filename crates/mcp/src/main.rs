@@ -72,8 +72,9 @@ enum Line {
 
 /// Tool calls run one at a time, in order, because one SDK connection runs
 /// one request at a time. Other messages (ping, tools/list, cancellation)
-/// are answered while a call runs.
-#[tokio::main]
+/// are answered while a call runs. That needs no worker threads: one thread
+/// runs everything, plus tokio's blocking threads for stdin and stdout (#927).
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
     let endpoint = match Endpoint::from_env() {
         Ok(e) => e,
@@ -334,6 +335,12 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
             json!({ "content": [text_item(format!("bad_request: {why}"))], "isError": true });
         return Incoming::Reply(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
     }
+    // Answered here, like tools/list: reading the reference never connects.
+    if name == "browser_help" {
+        let topic = args["topic"].as_str().and_then(help).unwrap_or_default();
+        let result = json!({ "content": [text_item(topic)] });
+        return Incoming::Reply(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+    }
     Incoming::Call(id, name.to_owned(), args)
 }
 
@@ -460,6 +467,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("detail", Kind::Str, false),
             ("resolved", Kind::Bool, false),
         ],
+        "browser_help" => &[("topic", Kind::OneOf(HELP_TOPICS), true)],
         _ => return None,
     })
 }
@@ -1794,354 +1802,156 @@ fn initialize(params: &Value) -> Value {
         "capabilities": { "tools": {}, "experimental": { "claude/channel": {} } },
         "serverInfo": { "name": "clast-browser", "version": env!("CARGO_PKG_VERSION") },
         "instructions": format!(
-            "A shared browser. Open a tab, take a snapshot, then act on elements by the ref the snapshot printed for that tab. On a tab you claim, a note the person sends arrives as <channel source=\"...\" note=\"n1\" tab=\"t1\" status=\"open\">: read it with notes, then note_ack; no reply goes through the channel. An action that opens a JavaScript dialog returns at once with dialog_open; answer it with answer_dialog. {UNTRUSTED_NOTE}"
+            "A shared browser. Open a tab, take a snapshot, then act on elements by the ref the snapshot printed for that tab (tab ids look like t1, refs like e3). A change tool takes an optional action id that receipt looks up. browser_help has the reference for workflow steps, pointer gestures, keys, notes and action ids. On a tab you claim, a note the person sends arrives as <channel source=\"...\" note=\"n1\" tab=\"t1\" status=\"open\">: read it with notes, then note_ack; no reply goes through the channel. An action that opens a JavaScript dialog returns at once with dialog_open; answer it with answer_dialog. {UNTRUSTED_NOTE}"
         ),
     })
 }
 
-/// JSON Schema of a pointer gesture: one shape per kind `Gesture` decodes.
-fn gesture_schema() -> Value {
-    let number = json!({ "type": "number" });
-    let shape = |kind: &str, props: Value, required: &[&str]| {
-        let mut props = props;
-        props["kind"] = json!({ "const": kind });
-        let mut required = required.to_vec();
-        required.insert(0, "kind");
-        json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
-    };
-    let point = json!({ "x": number, "y": number });
-    let mut wheel = point.clone();
-    wheel["delta_x"] = number.clone();
-    wheel["delta_y"] = json!({ "type": "number", "description": "Positive scrolls down." });
-    json!({ "oneOf": [
-        shape("click", point.clone(), &["x", "y"]),
-        shape("hover", point.clone(), &["x", "y"]),
-        shape("drag", json!({ "path": {
-            "type": "array", "minItems": 2, "maxItems": 256,
-            "items": { "type": "array", "items": number, "minItems": 2, "maxItems": 2 },
-            "description": "Points [x, y]: press at the first, move through the rest, release at the last.",
-        } }), &["path"]),
-        shape("wheel", wheel, &["x", "y"]),
-        shape("scroll_into_view", json!({}), &[]),
-        shape("down", point.clone(), &["x", "y"]),
-        shape("move", point.clone(), &["x", "y"]),
-        shape("up", point, &["x", "y"]),
-    ] })
-}
+/// Topics of `browser_help`: the long reference text that used to sit in
+/// tool descriptions, which every agent paid for in each `tools/list` (#927).
+const HELP_TOPICS: &[&str] = &["workflow", "pointer", "keys", "notes", "actions"];
 
-/// JSON Schema of one workflow step: one shape per form `Step` decodes,
-/// each with exactly its fields.
-fn step_schema() -> Value {
-    let string = json!({ "type": "string" });
-    let target = json!({
-        "oneOf": [
-            { "type": "object", "properties": { "ref": string }, "required": ["ref"], "additionalProperties": false },
-            { "type": "object", "properties": { "selector": string }, "required": ["selector"], "additionalProperties": false },
-        ],
-    });
-    let wait = json!({ "type": "integer", "minimum": 0, "maximum": 60000 });
-    let mut shapes = vec![
-        ("navigate", json!({ "url": string }), vec!["url"]),
-        ("press", json!({ "key": string }), vec!["key"]),
-        ("paste", json!({ "text": string }), vec!["text"]),
-        ("paste", json!({ "secret": string }), vec!["secret"]),
-        (
-            "sleep",
-            json!({ "ms": { "type": "integer", "minimum": 0, "maximum": MAX_SLEEP_MS } }),
-            vec!["ms"],
+/// Most `tools/list` may weigh, as the compact JSON this server sends.
+/// `tools_list_stays_within_its_budget` holds it there.
+#[cfg(test)]
+const TOOLS_BUDGET: usize = 12 * 1024;
+
+/// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
+fn help(topic: &str) -> Option<String> {
+    Some(match topic {
+        "workflow" => format!(
+            "workflow runs steps on a tab in one call, in order, stopping at the first that fails unless it has \"optional\":true (then it is reported as skipped and the rest run). It returns which step failed and why and which steps did not run (or that all passed), the text extract steps read, the tab's final URL and title, and handles to a snapshot and screenshot taken at the end; fetch those with evidence only if you need them. The whole workflow has {WORKFLOW_DEADLINE_MS} ms and at most 64 steps.\n\nSteps: {{\"step\":\"navigate\",\"url\":U}}, {{\"step\":\"click\",\"ref\":R}} or {{\"step\":\"click\",\"selector\":CSS}}, {{\"step\":\"type\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"fill\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"press\",\"key\":K}} and {{\"step\":\"paste\",\"text\":T}} with an optional \"ref\" or \"selector\" to focus first, {{\"step\":\"select_option\",\"ref\" or \"selector\",\"option\":value or label}}, {{\"step\":\"pointer\",\"ref\" or \"selector\",\"gesture\":G}} with optional \"origin\" and \"unit\" as the pointer tool takes them (but not its down, move and up gestures, which hold the button across calls), {{\"step\":\"sleep\",\"ms\":N}} (at most {MAX_SLEEP_MS}), {{\"step\":\"extract\",\"ref\" or \"selector\"}} (the names and values in the element, as untrusted page text), {{\"step\":\"wait\",\"text\":T or \"visible\":{{\"ref\" or \"selector\"}} or \"gone\":{{...}} or \"url\":part,\"timeout_ms\":N}} (default 5000, at most 60000), {{\"step\":\"assert\",\"text\":T or \"visible\":{{...}} or \"gone\":{{...}} or \"url\":part}}. Text conditions match the tab's snapshot text; url conditions match part of the tab's URL. A step that acts on an element needs its selector to match exactly one element when it runs (several fail with ambiguous_match, before any input); a condition checks the first match.\n\nSecrets: secrets is an object of at most {MAX_SECRETS} values by name. A type, fill or paste step sends \"secret\":name in place of \"text\". Once a workflow has secrets, its result and evidence show each value as {SECRET_MARK} and it captures no screenshot. {UNTRUSTED_NOTE}"
         ),
-    ];
-    for (key, kind) in [("ref", &string), ("selector", &string)] {
-        shapes.push(("click", json!({ key: kind }), vec![key]));
-        shapes.push(("extract", json!({ key: kind }), vec![key]));
-        shapes.push((
-            "select_option",
-            json!({ key: kind, "option": string }),
-            vec![key, "option"],
-        ));
-        for step in ["type", "fill", "paste"] {
-            for text in ["text", "secret"] {
-                shapes.push((step, json!({ key: kind, text: string }), vec![key, text]));
-            }
-        }
-        shapes.push((
-            "press",
-            json!({ key: kind, "key": string }),
-            vec![key, "key"],
-        ));
-    }
-    for key in ["ref", "selector"] {
-        shapes.push((
-            "pointer",
-            json!({
-                key: string,
-                "gesture": gesture_schema(),
-                "origin": { "type": "string", "enum": ORIGINS },
-                "unit": { "type": "string", "enum": UNITS },
-            }),
-            vec![key, "gesture"],
-        ));
-    }
-    for (key, kind) in [
-        ("text", &string),
-        ("visible", &target),
-        ("url", &string),
-        ("gone", &target),
-    ] {
-        shapes.push(("wait", json!({ key: kind, "timeout_ms": wait }), vec![key]));
-        shapes.push(("assert", json!({ key: kind }), vec![key]));
-    }
-    let one_of: Vec<Value> = shapes
-        .into_iter()
-        .map(|(step, mut props, mut required)| {
-            props["step"] = json!({ "const": step });
-            props["optional"] = json!({ "type": "boolean" });
-            required.insert(0, "step");
-            json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
-        })
-        .collect();
-    json!({ "oneOf": one_of })
+        "pointer" => format!(
+            "Gestures: {{\"kind\":\"click\",\"x\":X,\"y\":Y}}, and the same with kind hover, down, move or up; {{\"kind\":\"drag\",\"path\":[[x,y],...]}} with 2 to 256 points (press at the first, move through the rest, release at the last); {{\"kind\":\"wheel\",\"x\":X,\"y\":Y,\"delta_x\":DX,\"delta_y\":DY}} (positive delta_y scrolls down); {{\"kind\":\"scroll_into_view\"}}.\n\norigin: content (default; a canvas's drawing area) or border (the border box, what an element screenshot shows). unit: px (CSS pixels, default) or frac (fractions 0 to 1 of the box). observation: the observation an element screenshot of this ref returned, when the points come from that image; if the element was resized or changed since, the call fails with geometry_changed and sends nothing. On Chromium an element screenshot is at CSS scale and comes with its scale and its content box inside the image.\n\n{POINT_NOTE}"
+        ),
+        "keys" => format!(
+            "{KEY_NOTE}\n\nkey_down takes one key: a letter, a digit, a named key or a modifier (Alt, Control, Meta, Shift). Until the last held key goes up with key_up, this session owns the tab's input and other sessions' input answers input_busy; reads still work. Held keys are released after 30 seconds without key input, when the session ends, or when a person takes the tab. A held modifier applies to the keys pressed after it."
+        ),
+        "notes" => format!(
+            "notes lists the notes the person sent you, pinned on page elements, oldest first: id, status, tab, the element, what the person wrote, and your last answer. Take one on with note_ack, fix it, reload or navigate the tab, then note_answer: the service captures the note's element at the tab's current revision, found again by its role and name, for the person to check; if the element is gone, the answer says so and captures the viewport. note_image returns the element as pinned (pinned) or your answer's capture (answer).\n\nclaim takes a tab's notes: the person sees you hold them, and each note sent or changed on the tab reaches you as a {NOTE_CHANGED} notification (note id, tab, status), so you need not poll notes. In Claude Code with channels on, a note the person sends also starts your turn. One agent holds a tab at a time; a held tab answers claimed with the holder's name. A claim ends with release or when this server stops. {UNTRUSTED_NOTE}"
+        ),
+        "actions" => "Each change tool takes an optional action: your own id for that change, fresh for each one (1 to 64 letters, digits, _ or -). Should its reply be lost (a dropped connection, a timeout), receipt tells what became of it within 10 minutes: running, done, failed (saying whether it was refused before it reached the page, so repeating it is safe), interrupted, unknown or not_found. A done open names the tab it opened. Any session of the workspace can ask. To repeat a change whose receipt is not_found, send the same id again; reusing an id for another change answers duplicate_action.".to_owned(),
+        _ => return None,
+    })
 }
 
 fn tools() -> Value {
-    let tab = json!({ "type": "string", "description": "Tab id, such as t1." });
-    let r#ref = json!({ "type": "string", "description": "Element ref, such as e3, from the latest snapshot of this tab." });
+    // What a tab id and a ref are, the instructions say once.
+    let string = json!({ "type": "string" });
+    let tab = string.clone();
+    let r#ref = json!({ "type": "string", "description": "From the tab's latest snapshot." });
     let schema = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false });
+    let on_tab = schema(json!({ "tab": tab }), &["tab"]);
+    let tab_ref = |extra: Value, required: &[&str]| {
+        let mut props = json!({ "tab": tab, "ref": r#ref });
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            props[key] = value.clone();
+        }
+        schema(props, required)
+    };
+    // Shapes are checked by the server, which names what is wrong; the
+    // reference lives in browser_help.
+    let gesture = json!({ "type": "object", "properties": { "kind": { "enum": ["click", "hover", "drag", "wheel", "scroll_into_view", "down", "move", "up"] } }, "required": ["kind"] });
     let mut tools = json!([
-        {
-            "name": "open",
-            "description": "Open a new tab, optionally at a URL. Returns its tab id, URL and title.",
-            "inputSchema": schema(json!({ "url": { "type": "string" } }), &[]),
-        },
-        {
-            "name": "navigate",
-            "description": "Load a URL in a tab and wait for it. Refs from earlier snapshots of the tab go stale.",
-            "inputSchema": schema(json!({ "tab": tab, "url": { "type": "string" } }), &["tab", "url"]),
-        },
+        { "name": "open", "description": "Open a tab, optionally at a URL. Returns its id, URL and title.", "inputSchema": schema(json!({ "url": string }), &[]) },
+        { "name": "navigate", "description": "Load a URL in a tab and wait for it. The tab's earlier refs go stale.", "inputSchema": schema(json!({ "tab": tab, "url": string }), &["tab", "url"]) },
         {
             "name": "snapshot",
-            "description": format!("The tab's accessibility tree; elements you can act on carry [ref=eN] (a hosted workspace may add a suffix, [ref=eN~n]: use the ref as written). {UNTRUSTED_NOTE}"),
+            "description": "The tab's accessibility tree; elements you can act on carry [ref=eN] or [ref=eN~n] (use it as written). Scope it to a ref or a CSS selector, not both.",
             "inputSchema": schema(json!({
-                "tab": tab,
-                "ref": { "type": "string", "description": "Only this element and what it contains: a ref from a snapshot or pick of this tab." },
-                "selector": { "type": "string", "description": "Only the first element matching this CSS selector and what it contains. Not with ref." },
-                "depth": { "type": "integer", "minimum": 0, "description": "Only lines this many levels below the top one." },
-                "interactive": { "type": "boolean", "description": "Only elements you can act on (the ones with a ref)." },
-                "max_items": { "type": "integer", "minimum": 0, "description": "At most this many lines." },
+                "tab": tab, "ref": string, "selector": string,
+                "depth": { "type": "integer", "minimum": 0 },
+                "interactive": { "type": "boolean", "description": "Only elements with a ref." },
+                "max_items": { "type": "integer", "minimum": 0 },
             }), &["tab"]),
         },
-        {
-            "name": "click",
-            "description": "Click an element by ref, like a person: only if it is attached and is what the pointer hits. The page's reaction shows in the next snapshot.",
-            "inputSchema": schema(json!({ "tab": tab, "ref": r#ref }), &["tab", "ref"]),
-        },
-        {
-            "name": "type",
-            "description": "Focus an element by ref and type text into it.",
-            "inputSchema": schema(json!({ "tab": tab, "ref": r#ref, "text": { "type": "string" } }), &["tab", "ref", "text"]),
-        },
-        {
-            "name": "press",
-            "description": format!("Press a key or chord in the focused element, after focusing the element by ref when given. {KEY_NOTE}"),
-            "inputSchema": schema(json!({ "tab": tab, "ref": r#ref, "key": { "type": "string", "description": "Such as Enter, Tab, Delete, ArrowDown, Shift+Tab or Mod+A." } }), &["tab", "key"]),
-        },
-        {
-            "name": "key_down",
-            "description": "Press one key and leave it down: a letter, a digit, a named key or a modifier (Alt, Control, Meta, Shift). Until the last held key goes up with key_up, this session owns the tab's input and other sessions' input answers input_busy; reads still work. Held keys are released after 30 seconds without key input, when the session ends, or when a person takes the tab. A held modifier applies to the keys pressed after it.",
-            "inputSchema": schema(json!({ "tab": tab, "key": { "type": "string", "description": "One key, such as Shift, a or ArrowDown." } }), &["tab", "key"]),
-        },
-        {
-            "name": "key_up",
-            "description": "Release a key this session holds with key_down.",
-            "inputSchema": schema(json!({ "tab": tab, "key": { "type": "string", "description": "The key to release, as key_down named it." } }), &["tab", "key"]),
-        },
-        {
-            "name": "select_tab",
-            "description": "Show a tab in the visible browser's window, without bringing the app to the front. Input to a tab that is not on screen answers view_not_mounted; select it first. Refused with under_human_control while the person controls a tab, and with picker_active while they pick an element. Only the visible browser shows tabs; others answer unsupported.",
-            "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
-        },
+        { "name": "click", "description": "Click an element like a person: only if it is attached and is what the pointer hits.", "inputSchema": tab_ref(json!({}), &["tab", "ref"]) },
+        { "name": "type", "description": "Focus an element and type text at the caret.", "inputSchema": tab_ref(json!({ "text": string }), &["tab", "ref", "text"]) },
+        { "name": "press", "description": "Press a key or chord, such as Enter or Mod+A, in the focused element, focusing ref first if given. See browser_help keys.", "inputSchema": tab_ref(json!({ "key": string }), &["tab", "key"]) },
+        { "name": "key_down", "description": "Hold one key down until key_up; meanwhile other sessions' input to the tab answers input_busy. See browser_help keys.", "inputSchema": schema(json!({ "tab": tab, "key": string }), &["tab", "key"]) },
+        { "name": "key_up", "description": "Release a key held with key_down.", "inputSchema": schema(json!({ "tab": tab, "key": string }), &["tab", "key"]) },
+        { "name": "select_tab", "description": "Show a tab in the visible browser's window. Input to a tab not on screen answers view_not_mounted.", "inputSchema": on_tab.clone() },
         {
             "name": "pointer",
-            "description": format!("Mouse input at points inside an element, by ref: click, hover, drag along a path, wheel, scroll it into view, or hold the button across calls with down, move and up. Use it for canvases and custom widgets. {POINT_NOTE}"),
-            "inputSchema": schema(json!({
-                "tab": tab,
-                "ref": r#ref,
-                "gesture": gesture_schema(),
-                "origin": { "type": "string", "enum": ORIGINS, "description": "Measure from the content box (default; a canvas's drawing area) or the border box (what an element screenshot shows)." },
-                "unit": { "type": "string", "enum": UNITS, "description": "CSS pixels (default) or fractions 0 to 1 of the box." },
-                "observation": { "type": "string", "description": "The observation an element screenshot of this ref returned, when the points come from that image. If the element was resized or changed since, the call fails with geometry_changed and sends nothing." },
+            "description": "Mouse input at points in an element, for canvases and custom widgets: click, hover, drag, wheel, scroll_into_view, or down, move and up across calls. Points are CSS px from the box's top left. See browser_help pointer.",
+            "inputSchema": tab_ref(json!({
+                "gesture": gesture,
+                "origin": { "enum": ORIGINS },
+                "unit": { "enum": UNITS },
+                "observation": string,
             }), &["tab", "ref", "gesture"]),
         },
-        {
-            "name": "fill",
-            "description": format!("Replace a text field's whole value by ref, then read it back. Use it to correct a field; type only inserts at the caret. {UNTRUSTED_NOTE}"),
-            "inputSchema": schema(json!({ "tab": tab, "ref": r#ref, "text": { "type": "string" } }), &["tab", "ref", "text"]),
-        },
-        {
-            "name": "select_option",
-            "description": format!("Choose an option of a <select> by ref: the first option whose value is `option`, or else the first whose label is. The page gets input and change events. Returns the option the select then shows. {UNTRUSTED_NOTE}"),
-            "inputSchema": schema(json!({ "tab": tab, "ref": r#ref, "option": { "type": "string", "description": "The option's value or its visible label." } }), &["tab", "ref", "option"]),
-        },
-        {
-            "name": "paste",
-            "description": "Paste text into the focused element, after focusing the element by ref when given. The page gets a paste event carrying the text, then the text is inserted unless the page handled the paste itself. The person's clipboard is never read or changed.",
-            "inputSchema": schema(json!({ "tab": tab, "ref": r#ref, "text": { "type": "string", "description": "The text to paste." } }), &["tab", "text"]),
-        },
-        {
-            "name": "upload",
-            "description": "Set a file input by ref to local files. This MCP server reads them and sends their contents; the browser never opens the paths. Each file is at most 50 MB; more than one needs an input that accepts multiple files. The page gets input and change events.",
-            "inputSchema": schema(json!({ "tab": tab, "ref": r#ref, "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Local file paths, in order." } }), &["tab", "ref", "paths"]),
-        },
-        {
-            "name": "answer_dialog",
-            "description": format!("Accept or dismiss the JavaScript dialog (alert, confirm, prompt or beforeunload) a click, navigation or workflow step opened. Those return at once with dialog_open and the dialog's message, and while it is open every change to the tab fails with dialog_open. `text` is the answer to a prompt. {UNTRUSTED_NOTE}"),
-            "inputSchema": schema(json!({ "tab": tab, "accept": { "type": "boolean", "description": "true accepts (OK); false dismisses (Cancel)." }, "text": { "type": "string", "description": "A prompt's answer; ignored by other dialogs." } }), &["tab", "accept"]),
-        },
-        {
-            "name": "screenshot",
-            "description": "PNG of the tab's viewport, or of the full page, or of one element by ref. Full-page and element shots are cut at 16384 CSS px per side. On Chromium an element shot is at CSS scale and comes with its scale, its content box inside the image and an observation: read points off the image and pass the observation to pointer.",
-            "inputSchema": schema(json!({
-                "tab": tab,
-                "ref": { "type": "string", "description": "Shoot only this element (its border box). Excludes full_page." },
-                "full_page": { "type": "boolean", "description": "Shoot the whole document, not just the viewport." },
-            }), &["tab"]),
-        },
-        {
-            "name": "tabs",
-            "description": "List this session's open tabs with URL and title.",
-            "inputSchema": schema(json!({}), &[]),
-        },
-        {
-            "name": "close",
-            "description": "Close a tab. Its id stops working.",
-            "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
-        },
-        {
-            "name": "console",
-            "description": format!("The tab's console messages and uncaught exceptions, oldest first. {UNTRUSTED_NOTE}"),
-            "inputSchema": schema(json!({
-                "tab": tab,
-                "min_level": { "type": "string", "enum": LEVELS, "description": "Only this level and above." },
-            }), &["tab"]),
-        },
-        {
-            "name": "network",
-            "description": "The tab's requests in the order they started: id, method, status or failure, type, MIME type and URL. URLs are page-controlled data.",
-            "inputSchema": schema(json!({
-                "tab": tab,
-                "url_contains": { "type": "string", "description": "Only requests whose URL contains this text." },
-                "failed_only": { "type": "boolean", "description": "Only requests that got no response or a status of 400 or more." },
-            }), &["tab"]),
-        },
-        {
-            "name": "response_body",
-            "description": format!("The body of one request from network, cut at max_bytes (default 64 KiB, at most 1 MiB). Binary bodies come as base64. {UNTRUSTED_NOTE}"),
-            "inputSchema": schema(json!({
-                "tab": tab,
-                "request": { "type": "string", "description": "Request id from network." },
-                "max_bytes": { "type": "integer", "minimum": 0 },
-            }), &["tab", "request"]),
-        },
+        { "name": "fill", "description": "Replace a text field's whole value and read it back.", "inputSchema": tab_ref(json!({ "text": string }), &["tab", "ref", "text"]) },
+        { "name": "select_option", "description": "Choose a <select> option by value, else by label. Returns the option it then shows.", "inputSchema": tab_ref(json!({ "option": string }), &["tab", "ref", "option"]) },
+        { "name": "paste", "description": "Paste text into the focused element, focusing ref first if given. The person's clipboard is untouched.", "inputSchema": tab_ref(json!({ "text": string }), &["tab", "text"]) },
+        { "name": "upload", "description": "Set a file input to local files, at most 50 MB each; this server reads them.", "inputSchema": tab_ref(json!({ "paths": { "type": "array", "items": string, "minItems": 1 } }), &["tab", "ref", "paths"]) },
+        { "name": "answer_dialog", "description": "Accept or dismiss the tab's open JavaScript dialog; text answers a prompt. While one is open, changes answer dialog_open.", "inputSchema": schema(json!({ "tab": tab, "accept": { "type": "boolean" }, "text": string }), &["tab", "accept"]) },
+        { "name": "screenshot", "description": "PNG of the viewport, the full page, or one element by ref. A Chromium element shot carries an observation for pointer.", "inputSchema": tab_ref(json!({ "full_page": { "type": "boolean" } }), &["tab"]) },
+        { "name": "tabs", "description": "This session's tabs with URL and title.", "inputSchema": schema(json!({}), &[]) },
+        { "name": "close", "description": "Close a tab.", "inputSchema": on_tab.clone() },
+        { "name": "console", "description": "The tab's console messages and uncaught exceptions, oldest first.", "inputSchema": schema(json!({ "tab": tab, "min_level": { "enum": LEVELS } }), &["tab"]) },
+        { "name": "network", "description": "The tab's requests in order: id, method, status, type, MIME type, URL.", "inputSchema": schema(json!({ "tab": tab, "url_contains": string, "failed_only": { "type": "boolean" } }), &["tab"]) },
+        { "name": "response_body", "description": "A request's body by its network id, cut at max_bytes (default 64 KiB, at most 1 MiB).", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
         {
             "name": "workflow",
-            "description": format!("Run several steps on a tab in one call, in order, stopping at the first that fails unless it has \"optional\":true (then it is reported as skipped and the rest run). Returns which step failed and why and which steps did not run (or that all passed), the text extract steps read, the tab's final URL and title, and handles to a snapshot and screenshot taken at the end; fetch those with evidence only if you need them. The whole workflow has {WORKFLOW_DEADLINE_MS} ms. Steps: {{\"step\":\"navigate\",\"url\":U}}, {{\"step\":\"click\",\"ref\":R}} or {{\"step\":\"click\",\"selector\":CSS}}, {{\"step\":\"type\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"fill\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"press\",\"key\":K}} and {{\"step\":\"paste\",\"text\":T}} with an optional \"ref\" or \"selector\" to focus first, {{\"step\":\"select_option\",\"ref\" or \"selector\",\"option\":value or label}}, {{\"step\":\"pointer\",\"ref\" or \"selector\",\"gesture\":G}} with optional \"origin\" and \"unit\" as the pointer tool takes them (but not its down, move and up gestures, which hold the button across calls), {{\"step\":\"sleep\",\"ms\":N}} (at most {MAX_SLEEP_MS}), {{\"step\":\"extract\",\"ref\" or \"selector\"}} (the names and values in the element, as untrusted page text), {{\"step\":\"wait\",\"text\":T or \"visible\":{{\"ref\" or \"selector\"}} or \"gone\":{{...}} or \"url\":part,\"timeout_ms\":N}} (default 5000, at most 60000), {{\"step\":\"assert\",\"text\":T or \"visible\":{{...}} or \"gone\":{{...}} or \"url\":part}}. Text conditions match the tab's snapshot text; url conditions match part of the tab's URL. A type, fill or paste step can send \"secret\":name in place of \"text\", naming a value in secrets. A step that acts on an element needs its selector to match exactly one element when it runs (several fail with ambiguous_match, before any input); a condition checks the first match. {UNTRUSTED_NOTE}"),
+            "description": "Run steps on a tab in one call, such as [{\"step\":\"click\",\"ref\":\"e3\"}]. Stops at the first failure; returns the outcome and evidence handles. Steps and secrets: browser_help workflow.",
             "inputSchema": schema(json!({
                 "tab": tab,
-                "steps": { "type": "array", "minItems": 1, "maxItems": 64, "items": step_schema() },
-                "secrets": {
-                    "type": "object",
-                    "maxProperties": MAX_SECRETS,
-                    "additionalProperties": { "type": "string", "minLength": 1 },
-                    "description": format!("Values by name that type, fill and paste steps send with \"secret\":name instead of \"text\". Once a workflow has secrets, its result and evidence show each value as {SECRET_MARK} and it captures no screenshot."),
-                },
+                "steps": { "type": "array", "minItems": 1, "maxItems": 64, "items": { "type": "object", "required": ["step"] } },
+                "secrets": { "type": "object", "maxProperties": MAX_SECRETS, "additionalProperties": { "type": "string", "minLength": 1 } },
             }), &["tab", "steps"]),
         },
-        {
-            "name": "evidence",
-            "description": format!("Fetch a snapshot or screenshot a workflow captured, by the handle it printed. Handles belong to this session's workspace and expire when its browser restarts or newer evidence pushes them out. {UNTRUSTED_NOTE}"),
-            "inputSchema": schema(json!({ "handle": { "type": "string" } }), &["handle"]),
-        },
-        {
-            "name": "receipt",
-            "description": "What became of a change you sent with an action id in the last 10 minutes, should its reply have been lost (a dropped connection, a timeout): running, done, failed (saying whether it was refused before it reached the page, so repeating it is safe), interrupted, unknown or not_found. A done open names the tab it opened. Any session of the workspace can ask.",
-            "inputSchema": schema(json!({ "action": { "type": "string", "description": "The action id the change was sent with." } }), &["action"]),
-        },
-        {
-            "name": "notes",
-            "description": format!("Notes the person sent you, pinned on page elements, oldest first: id, status, tab, the element, what the person wrote, and your last answer. Take one on with note_ack, fix it, reload the page, then note_answer. {UNTRUSTED_NOTE}"),
-            "inputSchema": schema(json!({}), &[]),
-        },
-        {
-            "name": "claim",
-            "description": "Take a tab's notes: the person sees you hold them, and each note sent or changed on the tab reaches you as a notifications/clast/note_changed notification (note id, tab, status), so you need not poll notes. In Claude Code with channels on, a note the person sends also starts your turn. One agent holds a tab at a time; a held tab answers claimed with the holder's name. Ends with release or when this server stops.",
-            "inputSchema": schema(json!({ "tab": { "type": "string" } }), &["tab"]),
-        },
-        {
-            "name": "release",
-            "description": "Give up a tab's notes taken with claim.",
-            "inputSchema": schema(json!({ "tab": { "type": "string" } }), &["tab"]),
-        },
-        {
-            "name": "note_ack",
-            "description": "Tell the person you took a note on.",
-            "inputSchema": schema(json!({ "note": { "type": "string", "description": "Note id, such as n1." } }), &["note"]),
-        },
-        {
-            "name": "note_answer",
-            "description": "Answer a note once the fix shows in its tab (reload or navigate first). The service captures the note's element at the tab's current revision, found again by its role and name, for the person to check. If the element is gone, the answer says so and captures the viewport.",
-            "inputSchema": schema(json!({
-                "note": { "type": "string", "description": "Note id, such as n1." },
-                "text": { "type": "string", "description": "What you changed, for the person." },
-            }), &["note", "text"]),
-        },
-        {
-            "name": "note_image",
-            "description": "PNG of a note's element: as pinned by the person (pinned), or your answer's capture (answer).",
-            "inputSchema": schema(json!({
-                "note": { "type": "string", "description": "Note id, such as n1." },
-                "image": { "type": "string", "enum": ["pinned", "answer"] },
-            }), &["note", "image"]),
-        },
+        { "name": "evidence", "description": "A snapshot or screenshot a workflow captured, by its handle.", "inputSchema": schema(json!({ "handle": string }), &["handle"]) },
+        { "name": "receipt", "description": "What became of a change sent with this action id, should its reply be lost. See browser_help actions.", "inputSchema": schema(json!({ "action": string }), &["action"]) },
+        { "name": "notes", "description": "Notes the person pinned on page elements for you. See browser_help notes.", "inputSchema": schema(json!({}), &[]) },
+        { "name": "claim", "description": "Hold a tab's notes; their changes then arrive as notifications.", "inputSchema": on_tab.clone() },
+        { "name": "release", "description": "Give up a tab's notes taken with claim.", "inputSchema": on_tab.clone() },
+        { "name": "note_ack", "description": "Tell the person you took a note on.", "inputSchema": schema(json!({ "note": string }), &["note"]) },
+        { "name": "note_answer", "description": "Answer a note once the fix shows in its tab; the service captures its element.", "inputSchema": schema(json!({ "note": string, "text": string }), &["note", "text"]) },
+        { "name": "note_image", "description": "PNG of a note's element as pinned, or your answer's capture.", "inputSchema": schema(json!({ "note": string, "image": { "enum": ["pinned", "answer"] } }), &["note", "image"]) },
         {
             "name": "request_human",
-            "description": "Ask the person to come to a tab when a login, CAPTCHA or confirmation needs them; don't guess. Returns a request id at once; asking again for the tab returns the same id. Call with resolved: true once the person is done. A takeover by the person or the tab's close also ends it.",
+            "description": "Ask the person to come to a tab for a login, CAPTCHA or confirmation; don't guess. Call again with resolved: true once they are done.",
             "inputSchema": schema(json!({
                 "tab": tab,
-                "reason": { "type": "string", "enum": HUMAN_REASONS },
-                "detail": { "type": "string", "maxLength": HUMAN_DETAIL_MAX, "description": "What the person should do." },
-                "resolved": { "type": "boolean", "description": "End the tab's request instead." },
+                "reason": { "enum": HUMAN_REASONS },
+                "detail": { "type": "string", "maxLength": HUMAN_DETAIL_MAX },
+                "resolved": { "type": "boolean" },
             }), &["tab"]),
         },
-        {
-            "name": "chromium_trace_start",
-            "description": "Chromium only: start a performance trace of the tab. One trace runs in the whole browser at a time; others answer busy. Other engines answer unsupported.",
-            "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
-        },
-        {
-            "name": "chromium_trace_stop",
-            "description": "Chromium only: stop the tab's trace. Returns load timings, long tasks over 50 ms with their function, the largest kinds of main-thread work, and the raw trace's path on the browser's machine.",
-            "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
-        },
-        {
-            "name": "chromium_record_start",
-            "description": "Chromium only: start recording the tab as a video. One recording per tab; closing the tab discards it. Other engines answer unsupported.",
-            "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
-        },
-        {
-            "name": "chromium_record_stop",
-            "description": "Chromium only: stop the tab's recording. Returns its duration, frame count and the .mov file's path on the browser's machine.",
-            "inputSchema": schema(json!({ "tab": tab }), &["tab"]),
-        },
+        { "name": "chromium_trace_start", "description": "Chromium only: start a performance trace of the tab.", "inputSchema": on_tab.clone() },
+        { "name": "chromium_trace_stop", "description": "Chromium only: stop the trace; returns load timings, long tasks and the trace's path.", "inputSchema": on_tab.clone() },
+        { "name": "chromium_record_start", "description": "Chromium only: start recording the tab as a video.", "inputSchema": on_tab.clone() },
+        { "name": "chromium_record_stop", "description": "Chromium only: stop recording; returns the .mov file's path.", "inputSchema": on_tab },
+        { "name": "browser_help", "description": "Reference text for a topic.", "inputSchema": schema(json!({ "topic": { "enum": HELP_TOPICS } }), &["topic"]) },
     ]);
-    let action = json!({
-        "type": "string",
-        "pattern": "^[A-Za-z0-9_-]{1,64}$",
-        "description": "Your own id for this change, fresh for each one. Should its reply be lost, receipt tells what became of it. To repeat a change whose receipt is not_found, send the same id again.",
-    });
+    // The service checks its form; browser_help actions describes it.
+    let action = json!({ "type": "string", "description": "Fresh id for receipt." });
     for tool in tools.as_array_mut().into_iter().flatten() {
         if CHANGE_TOOLS.contains(&tool["name"].as_str().unwrap_or_default()) {
             tool["inputSchema"]["properties"]["action"] = action.clone();
         }
     }
     tools
+}
+
+#[test]
+fn tools_list_stays_within_its_budget() {
+    let size = json!({ "tools": tools() }).to_string().len();
+    assert!(
+        size <= TOOLS_BUDGET,
+        "tools/list is {size} bytes, over {TOOLS_BUDGET}"
+    );
+}
+
+#[test]
+fn every_listed_tool_is_callable_and_every_help_topic_answers() {
+    for tool in tools().as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        assert!(signature(name).is_some(), "{name} has no signature");
+    }
+    for topic in HELP_TOPICS {
+        assert!(help(topic).is_some_and(|t| !t.is_empty()), "{topic}");
+    }
 }
