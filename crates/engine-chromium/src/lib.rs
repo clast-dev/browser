@@ -34,8 +34,40 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub use download::{
     CHROME_VERSION, HeldChrome, UpdateOutcome, default_cache_dir, ensure_chrome, hold_chrome,
-    hold_chrome_at, update_chrome,
+    hold_chrome_at, hold_chrome_reporting, update_chrome,
 };
+
+/// What [`Engine::name`] reports for Chromium, before one runs.
+pub const NAME: &str = "chromium";
+
+/// What [`Engine::capabilities`] reports for Chromium, before one runs.
+pub const CAPABILITIES: &[Capability] = &[
+    Capability::Open,
+    Capability::Navigate,
+    Capability::History,
+    Capability::Snapshot,
+    Capability::SnapshotRoot,
+    Capability::Input,
+    Capability::Press,
+    Capability::Fill,
+    Capability::SelectOption,
+    Capability::Paste,
+    Capability::Upload,
+    Capability::Dialogs,
+    Capability::KeyHold,
+    Capability::Pointer,
+    Capability::Locate,
+    Capability::Screenshot,
+    Capability::Console,
+    Capability::Network,
+    Capability::ChromiumTrace,
+    Capability::ChromiumRecord,
+    Capability::Budget,
+    Capability::Events,
+    Capability::Pick,
+    Capability::Anchor,
+    Capability::Takeover,
+];
 
 use cdp::{Browser, Cdp, CdpError, Routed};
 
@@ -308,37 +340,11 @@ impl Engine for Chromium {
     type Context = ChromiumContext;
 
     fn name(&self) -> &'static str {
-        "chromium"
+        NAME
     }
 
     fn capabilities(&self) -> &'static [Capability] {
-        &[
-            Capability::Open,
-            Capability::Navigate,
-            Capability::History,
-            Capability::Snapshot,
-            Capability::SnapshotRoot,
-            Capability::Input,
-            Capability::Press,
-            Capability::Fill,
-            Capability::SelectOption,
-            Capability::Paste,
-            Capability::Upload,
-            Capability::Dialogs,
-            Capability::KeyHold,
-            Capability::Pointer,
-            Capability::Locate,
-            Capability::Screenshot,
-            Capability::Console,
-            Capability::Network,
-            Capability::ChromiumTrace,
-            Capability::ChromiumRecord,
-            Capability::Budget,
-            Capability::Events,
-            Capability::Pick,
-            Capability::Anchor,
-            Capability::Takeover,
-        ]
+        CAPABILITIES
     }
 
     async fn create_context(&self) -> Result<ChromiumContext> {

@@ -1,5 +1,13 @@
-//! `clast-browserd`: starts the pinned Chromium (downloading it if missing)
-//! and serves workspaces on a local socket.
+//! `clast-browserd`: serves workspaces on a local socket and starts the
+//! pinned Chromium on the first call that needs it.
+//!
+//! The socket answers `hello` as soon as the daemon starts; calls that need
+//! no browser (sessions, settings, a new workspace's tabs and usage) never
+//! start one. When Chromium is not installed, the first call that needs it
+//! starts the download in the background, and calls that need it answer
+//! `browser_installing` with the progress until it is done. A failed
+//! download answers `browser_install_failed` with the reason once; the next
+//! call downloads again.
 //!
 //! ```text
 //! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-reap-after TIME]
@@ -54,12 +62,14 @@ use std::process::ExitCode;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
+use std::sync::Arc;
+
 use clast_browser_engine_chromium::{
-    CALL_TIMEOUT, Chromium, HeldChrome, LaunchOptions, UpdateOutcome, default_cache_dir,
-    hold_chrome, hold_chrome_at, update_chrome,
+    CALL_TIMEOUT, CAPABILITIES, Chromium, HeldChrome, LaunchOptions, NAME, UpdateOutcome,
+    default_cache_dir, hold_chrome, hold_chrome_at, hold_chrome_reporting, update_chrome,
 };
 use clast_browser_protocol::settings::{self, Key, Parsed, Setting};
-use clast_browser_service::{Config, Service};
+use clast_browser_service::{Config, Installer, Service};
 
 enum Mode {
     Install { cache_dir: PathBuf },
@@ -204,8 +214,25 @@ fn parse_args() -> Result<Mode, String> {
     }))
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("clast-browserd: runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = runtime.block_on(start());
+    // A browser download still running on a blocking thread must not keep
+    // a stopped daemon alive; Chromium itself was stopped before this.
+    runtime.shutdown_background();
+    code
+}
+
+async fn start() -> ExitCode {
     let result = match parse_args() {
         Ok(Mode::Install { cache_dir }) => install(cache_dir).await.map(|held| {
             println!("{}", held.exe.display());
@@ -307,15 +334,23 @@ async fn run(args: Args) -> Result<(), String> {
             args.socket.display()
         ));
     }
-    // Held for the whole run: relaunches reuse this build, so `--update`
-    // must not prune it while the daemon lives.
-    let held = match args.chrome {
+    // The build is held for the whole run once installed: relaunches reuse
+    // it, so `--update` must not prune it while the daemon lives. Nothing
+    // is downloaded or launched until a call needs the browser.
+    let installer = Arc::new(match args.chrome {
         // Also the path `--install` printed, which lives in the cache.
-        Some(path) => hold_chrome_at(&args.cache_dir, &path)
-            .map_err(|e| format!("{}: {e}", path.display()))?,
-        None => install(args.cache_dir).await?,
-    };
-    let chrome = held.exe.clone();
+        Some(path) => Installer::ready(
+            hold_chrome_at(&args.cache_dir, &path)
+                .map_err(|e| format!("{}: {e}", path.display()))?,
+        ),
+        None => {
+            let cache_dir = args.cache_dir;
+            Installer::new(move |progress| {
+                hold_chrome_reporting(&cache_dir, progress)
+                    .map_err(|e| std::io::Error::other(format!("chrome-headless-shell: {e}")))
+            })
+        }
+    });
     let opts = LaunchOptions {
         no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
         call_timeout: std::env::var("CLAST_BROWSER_CDP_TIMEOUT_MS")
@@ -324,18 +359,12 @@ async fn run(args: Args) -> Result<(), String> {
             .map_or(CALL_TIMEOUT, Duration::from_millis),
         window_size: args.window_size,
     };
-    let engine = Chromium::launch(&chrome, &opts)
-        .await
-        .map_err(|e| e.to_string())?;
-    let browser_pid = engine.pid();
     let relaunch = move || {
-        let (chrome, opts) = (chrome.clone(), opts.clone());
+        let (installer, opts) = (installer.clone(), opts.clone());
         Box::pin(async move {
-            let engine = Chromium::launch(&chrome, &opts).await?;
-            eprintln!(
-                "clast-browserd: started chromium again (pid {})",
-                engine.pid()
-            );
+            let held = installer.get().await?;
+            let engine = Chromium::launch(&held.exe, &opts).await?;
+            eprintln!("clast-browserd: started chromium (pid {})", engine.pid());
             Ok(engine)
         }) as _
     };
@@ -345,7 +374,7 @@ async fn run(args: Args) -> Result<(), String> {
         relaunch: Some(Box::new(relaunch)),
         settings: args.settings.report,
     };
-    let (service, owner_token) = Service::with_config(engine, config);
+    let (service, owner_token) = Service::unstarted(NAME, CAPABILITIES, config);
 
     let token_path = args.state_dir.join("owner-token");
     let _ = std::fs::remove_file(&token_path);
@@ -363,10 +392,7 @@ async fn run(args: Args) -> Result<(), String> {
         .map_err(|e| format!("bind {}: {e}", args.socket.display()))?;
     std::fs::set_permissions(&args.socket, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("socket mode: {e}"))?;
-    eprintln!(
-        "clast-browserd: listening on {} (chromium pid {browser_pid})",
-        args.socket.display()
-    );
+    eprintln!("clast-browserd: listening on {}", args.socket.display());
 
     // Returning drops the engine, which stops Chromium and removes its
     // temporary profile; SIGKILL leaves the profile behind.

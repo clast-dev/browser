@@ -646,6 +646,14 @@ pub enum EngineError {
     /// [`Context::answer_dialog`] on a tab with no dialog open.
     #[error("tab {0} has no open dialog")]
     NoDialog(String),
+    /// The browser is still being downloaded; the text says how far. The
+    /// call did not run.
+    #[error("{0}")]
+    Installing(String),
+    /// Downloading the browser failed, for the reason given. The call did
+    /// not run; the next one tries the download again.
+    #[error("installing the browser failed: {0}")]
+    InstallFailed(String),
     #[error("engine: {0}")]
     Engine(String),
 }

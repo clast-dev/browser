@@ -279,7 +279,8 @@ async fn opens_a_fixture_page_and_reads_its_url_and_title() {
 #[tokio::test]
 async fn a_second_client_shares_the_one_browser() {
     let (service, base) = (Service::start().await, fixtures().await);
-    assert_eq!(service.browsers().len(), 1);
+    // No call needed the browser yet (#924).
+    assert!(service.browsers().is_empty());
 
     let mut first = service.workspace().await;
     first
@@ -2153,6 +2154,8 @@ async fn a_page_stuck_in_script_times_out_instead_of_hanging() {
 async fn a_second_daemon_leaves_the_running_one_alone() {
     let service = Service::start().await;
     let token = service.owner_token();
+    let mut ws = service.workspace().await;
+    ws.open_tab(None).await.unwrap();
 
     // Reaped even if the assertion below fires (the regression it catches).
     let mut second = Reap(vec![

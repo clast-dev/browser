@@ -65,6 +65,13 @@ Limits:
   `over_budget`. `Client::usage` reports loaded and unloaded tabs and the
   cap. The cap counts tabs, not bytes: an unloaded tab holds no page in the
   browser, while the memory of a loaded one depends on its page.
+- The daemon starts without Chromium and answers at once. The first call
+  that needs a page starts it; sessions, settings, and a new workspace's
+  tabs and usage never do. When Chromium is not installed yet, that call
+  starts the download in the background, and calls that need the browser
+  answer `browser_installing` with the progress until it is done. A failed
+  download answers `browser_install_failed` with the reason once, and the
+  next call downloads again.
 - Chromium exits once no workspace has made a call for 30 minutes
   (`--exit-idle-after 10m`, or `off`). The next call starts it again and
   carries a `restarted` notice: each workspace keeps its token but gets a

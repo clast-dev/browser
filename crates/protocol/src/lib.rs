@@ -2600,6 +2600,13 @@ pub enum ErrorCode {
     /// and their recent ids answer `tab_closed`. The call after it runs in a new
     /// browser.
     BrowserCrashed,
+    /// The service is downloading its browser, which it does on the first
+    /// call that needs one. The message says how far it got; the call did
+    /// not run. Retry in a few seconds.
+    BrowserInstalling,
+    /// Downloading the browser failed; the message says why. The call did
+    /// not run, and the next call starts the download again.
+    BrowserInstallFailed,
     /// Another connection, a person's, controls the tab ([`Op::Takeover`]).
     /// Retry after [`Event::HandedBack`]; take a new snapshot first.
     UnderHumanControl,
@@ -3168,6 +3175,8 @@ mod tests {
     fn key_holds_and_input_refusals_have_stable_names() {
         for (code, name) in [
             (ErrorCode::InputBusy, "input_busy"),
+            (ErrorCode::BrowserInstalling, "browser_installing"),
+            (ErrorCode::BrowserInstallFailed, "browser_install_failed"),
             (ErrorCode::PickerActive, "picker_active"),
             (ErrorCode::ViewNotMounted, "view_not_mounted"),
             (ErrorCode::Interrupted, "interrupted"),

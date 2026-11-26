@@ -3,22 +3,25 @@
 
 use std::process::Command;
 
-fn start(state_dir: &std::path::Path, env: &[(&str, &str)]) -> (i32, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_clast-browserd"))
+fn command(state_dir: &std::path::Path, env: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_clast-browserd"));
+    command
         .arg("--socket")
         .arg(state_dir.join("browser.sock"))
         .arg("--state-dir")
         .arg(state_dir)
-        // A start that got past the settings would fail here, not hang.
         .arg("--chrome")
         .arg(state_dir.join("no-chrome"))
         .env_remove("CLAST_BROWSER_UNLOAD_IDLE_AFTER")
         .env_remove("CLAST_BROWSER_EXIT_IDLE_AFTER")
         .env_remove("CLAST_BROWSER_MAX_LOADED_TABS")
         .env_remove("CLAST_BROWSER_SESSION_REAP_AFTER")
-        .envs(env.iter().copied())
-        .output()
-        .unwrap();
+        .envs(env.iter().copied());
+    command
+}
+
+fn start(state_dir: &std::path::Path, env: &[(&str, &str)]) -> (i32, String) {
+    let out = command(state_dir, env).output().unwrap();
     (
         out.status.code().unwrap(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -50,8 +53,16 @@ fn a_bad_file_or_variable_refuses_the_start_naming_the_key() {
         "{stderr}"
     );
 
-    // A good file gets past the settings to the missing Chromium.
-    let (code, stderr) = start(dir.path(), &[]);
-    assert_eq!(code, 1, "{stderr}");
-    assert!(!stderr.contains("config_invalid"), "{stderr}");
+    // A good file gets past the settings: the daemon listens, even with no
+    // Chromium, which it only needs for a call (#924).
+    let socket = dir.path().join("browser.sock");
+    let mut daemon = command(dir.path(), &[]).spawn().unwrap();
+    let started = std::time::Instant::now();
+    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+        assert!(daemon.try_wait().unwrap().is_none(), "the daemon exited");
+        assert!(started.elapsed().as_secs() < 5, "the daemon never listened");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
 }

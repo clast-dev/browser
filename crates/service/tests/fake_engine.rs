@@ -1010,13 +1010,12 @@ async fn notices_reach_the_stream_too() {
         _dir: dir,
     };
     let (mut ws, mut events) = subscribed(&running).await;
+    // Only a workspace that used the browser has something to lose (#924).
+    ws.open_tab(None).await.unwrap();
 
     // A subscriber hears of the exit when it happens, not at the next call.
     assert!(service.exit_if_idle(Duration::ZERO).await);
-    assert_eq!(
-        next(&mut events).await,
-        Event::BrowserExited { crashed: false }
-    );
+    while next(&mut events).await != (Event::BrowserExited { crashed: false }) {}
     let tab = ws.open_tab(None).await.unwrap();
     assert_eq!(ws.take_notice(), Some(Notice::Restarted));
     assert!(tab.0.ends_with("@1"), "{tab:?}");

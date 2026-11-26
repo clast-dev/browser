@@ -161,7 +161,17 @@ pub fn hold_chrome_at(cache_dir: &Path, exe: &Path) -> io::Result<HeldChrome> {
 /// value is dropped. A daemon that may relaunch Chromium later holds it for
 /// its whole run.
 pub fn hold_chrome(cache_dir: &Path) -> io::Result<HeldChrome> {
-    let (held, warning) = ensure(cache_dir, RELEASE_KEYS, &download, now_unix())?;
+    hold_chrome_reporting(cache_dir, &|_, _| {})
+}
+
+/// [`hold_chrome`], calling `progress` with the bytes downloaded so far and
+/// the download's size when the server sent one.
+pub fn hold_chrome_reporting(
+    cache_dir: &Path,
+    progress: &dyn Fn(u64, Option<u64>),
+) -> io::Result<HeldChrome> {
+    let fetch = |url: &str, out: &mut File| download_reporting(url, out, progress);
+    let (held, warning) = ensure(cache_dir, RELEASE_KEYS, &fetch, now_unix())?;
     if let Some(warning) = warning {
         eprintln!("{warning}");
     }
@@ -509,10 +519,21 @@ fn fetch_small(url: &str) -> io::Result<Vec<u8>> {
 }
 
 fn download(url: &str, out: &mut File) -> io::Result<String> {
+    download_reporting(url, out, &|_, _| {})
+}
+
+fn download_reporting(
+    url: &str,
+    out: &mut File,
+    progress: &dyn Fn(u64, Option<u64>),
+) -> io::Result<String> {
     let response = agent().get(url).call().map_err(io::Error::other)?;
-    let mut body = response.into_body().into_reader();
+    let body = response.into_body();
+    let total = body.content_length();
+    let mut body = body.into_reader();
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
+    let mut done = 0;
     loop {
         let n = body.read(&mut buf)?;
         if n == 0 {
@@ -520,6 +541,8 @@ fn download(url: &str, out: &mut File) -> io::Result<String> {
         }
         hasher.update(&buf[..n]);
         out.write_all(&buf[..n])?;
+        done += n as u64;
+        progress(done, total);
     }
     out.flush()?;
     Ok(hex_digest(hasher))

@@ -3,7 +3,9 @@
 //! is one engine context with its own state and lock; the owner token only
 //! creates workspaces. No engine protocol is ever exposed.
 //!
-//! The browser can end and come back: when it crashes, or exits after every
+//! A service made [unstarted](Service::unstarted) starts its browser on the
+//! first call that needs one; creating a workspace does not. The browser can
+//! end and come back: when it crashes, or exits after every
 //! workspace was idle ([`Service::exit_idle_browser`]), the next call starts
 //! another through [`Config::relaunch`] and gives each workspace a new
 //! context there. Tab ids of a workspace's earlier browsers stay retired.
@@ -45,7 +47,10 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 mod claims;
 mod holds;
 mod hosted;
+mod install;
 mod lease;
+
+pub use install::{Installer, Progress};
 mod notes;
 mod pairing;
 mod receipts;
@@ -126,7 +131,7 @@ impl Kind {
     }
 }
 
-/// Starts a new browser after the last one ended.
+/// Starts a browser: the first one, or a new one after the last ended.
 pub type Relaunch<E> = Box<
     dyn Fn() -> Pin<Box<dyn Future<Output = clast_browser_engine::Result<E>> + Send>> + Send + Sync,
 >;
@@ -136,8 +141,10 @@ pub struct Config<E> {
     pub files_dir: PathBuf,
     /// Cap on loaded tabs for each workspace ([`Context::set_max_loaded_tabs`]).
     pub max_loaded_tabs: Option<usize>,
-    /// Starts a new browser when the running one has ended. Without it, a
-    /// service whose browser crashed answers every call with an error.
+    /// Starts a browser when none runs: the first one of an
+    /// [unstarted](Service::unstarted) service, and a new one after the
+    /// last ended. Without it, a service whose browser crashed answers
+    /// every call with an error.
     pub relaunch: Option<Relaunch<E>>,
     /// The effective settings, as [`Op::Settings`] reports them; the
     /// service only reports them, its caller applies them.
@@ -542,16 +549,36 @@ impl<E: Engine> Service<E> {
 
     /// A service around a running engine. Returns it with the owner token.
     pub fn with_config(engine: E, config: Config<E>) -> (Arc<Self>, String) {
+        let (name, capabilities) = (engine.name(), engine.capabilities());
+        Self::build(Some(engine), name, capabilities, config)
+    }
+
+    /// A service with no browser yet: the first call that needs one starts
+    /// it through [`Config::relaunch`], so a service no agent uses never
+    /// starts a browser. `name` and `capabilities` are what that engine
+    /// will report. Returns it with the owner token.
+    pub fn unstarted(
+        name: &'static str,
+        capabilities: &'static [Capability],
+        config: Config<E>,
+    ) -> (Arc<Self>, String) {
+        Self::build(None, name, capabilities, config)
+    }
+
+    fn build(
+        engine: Option<E>,
+        engine_name: &'static str,
+        capabilities: &'static [Capability],
+        config: Config<E>,
+    ) -> (Arc<Self>, String) {
         let owner = random_hex();
+        let generation = u64::from(engine.is_some());
         let service = Arc::new_cyclic(|me| Self {
-            capabilities: engine.capabilities(),
-            engine_name: engine.name(),
+            capabilities,
+            engine_name,
             browser: tokio::sync::Mutex::new(Slot {
-                running: Some(Arc::new(Running {
-                    engine,
-                    generation: 1,
-                })),
-                generation: 1,
+                running: engine.map(|engine| Arc::new(Running { engine, generation })),
+                generation,
             }),
             relaunch: config.relaunch,
             crashed: std::sync::Mutex::default(),
@@ -1605,6 +1632,22 @@ impl<E: Engine> Service<E> {
                 return (ws.receipts.lookup(&action, limits), None);
             }
             other => op = other,
+        }
+        // A workspace that never reached a browser has no tabs, so these
+        // answer without starting one.
+        if ws.hosted.is_none()
+            && matches!(op, Op::ListTabs | Op::Usage)
+            && ws.binding.lock().await.context.is_none()
+        {
+            let reply = match op {
+                Op::ListTabs => Reply::Tabs { tabs: Vec::new() },
+                _ => Reply::Usage(Usage {
+                    loaded_tabs: 0,
+                    unloaded_tabs: 0,
+                    max_loaded_tabs: self.max_loaded_tabs.map(|m| m as u64),
+                }),
+            };
+            return (Ok(reply), None);
         }
         let _active = Active::enter(&self.activity);
         let closed = tab_of(&mut op)
@@ -2869,16 +2912,14 @@ impl<E: Engine> Service<E> {
         let events = Stream::new();
         let tabs = Arc::new(std::sync::Mutex::new(tab_lifecycle::Tabs::default()));
         let (binding, hosted) = match engine {
+            // Its context is made by its first call that needs the browser
+            // ([`Service::context`]), which starts one if none runs.
             None => {
-                let browser = self.browser().await?;
-                let context = Arc::new(self.new_context(&browser.engine).await?);
-                tab_lifecycle::Tabs::observe(&tabs, context.as_ref(), browser.generation, 0);
-                let forwarder = self.forward(&context, &events, (browser.generation, 0));
                 let binding = Binding {
-                    context: Some((browser.generation, context)),
+                    context: None,
                     epoch: 0,
                     restart_owed: false,
-                    forwarder,
+                    forwarder: None,
                 };
                 (binding, None)
             }
@@ -3592,6 +3633,8 @@ fn error(e: EngineError) -> ErrorBody {
         EngineError::DialogOpen(_) | EngineError::DialogOpened(_) => ErrorCode::DialogOpen,
         EngineError::NoDialog(_) => ErrorCode::NoDialog,
         EngineError::Interrupted(_) => ErrorCode::Interrupted,
+        EngineError::Installing(_) => ErrorCode::BrowserInstalling,
+        EngineError::InstallFailed(_) => ErrorCode::BrowserInstallFailed,
         EngineError::Engine(_) => ErrorCode::Engine,
     };
     ErrorBody {
