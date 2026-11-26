@@ -1,8 +1,9 @@
-//! #905: the owner sees every workspace as a session and can end it. Ending
-//! waits out a grace period the owner can cancel in; after it the session's
-//! tokens stop working and its open connections close. A session the MCP
-//! server made for itself is ended once no agent has been connected for a
-//! while; an explicit one never is.
+//! #905, #906: the owner sees every workspace as a session and can end it.
+//! Ending waits out a grace period the owner can cancel in; after it the
+//! session's tokens stop working and its open connections close. A session
+//! no agent has been connected to for a while settles and can be revived;
+//! one the MCP server made for itself is ended after it has been settled
+//! for a while, an explicit one never is.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -181,8 +182,19 @@ async fn an_ended_session_refuses_its_token_and_closes_its_connections() {
     );
 }
 
+impl Env {
+    async fn state(&mut self, id: &str) -> SessionState {
+        self.session(id).await.unwrap().state
+    }
+}
+
+const KEEP: Duration = Duration::from_millis(200);
+
+/// #906: a session settles once no agent has been connected for
+/// `settle_after`; an `mcp_auto` one is ended `keep_settled` later, an
+/// explicit one never is.
 #[tokio::test]
-async fn only_an_idle_mcp_auto_session_is_reaped() {
+async fn sessions_settle_once_their_agents_leave_and_mcp_auto_ones_end_later() {
     let mut env = start().await;
     let explicit = env.owner.create_workspace().await.unwrap();
     let idle = env.owner.create_auto_workspace().await.unwrap();
@@ -191,26 +203,96 @@ async fn only_an_idle_mcp_auto_session_is_reaped() {
 
     let after = Duration::from_millis(100);
     tokio::time::sleep(after * 2).await;
-    env.service.reap_once(after).await;
-
-    env.gone(&idle.workspace).await;
-    for kept in [&explicit, &busy] {
-        let s = env.session(&kept.workspace).await.unwrap();
-        assert_eq!(s.state, SessionState::Active);
+    env.service.settle_once(after, KEEP).await;
+    for settled in [&explicit, &idle] {
+        assert_eq!(env.state(&settled.workspace).await, SessionState::Settled);
     }
+    assert_eq!(env.state(&busy.workspace).await, SessionState::Active);
+
+    tokio::time::sleep(KEEP).await;
+    env.service.settle_once(after, KEEP).await;
+    env.gone(&idle.workspace).await;
+    assert_eq!(env.state(&explicit.workspace).await, SessionState::Settled);
 
     // The busy one counts from when its agent left.
     drop(agent);
     env.agents(&busy.workspace, 0).await;
-    env.service.reap_once(after).await;
-    assert_eq!(
-        env.session(&busy.workspace).await.unwrap().state,
-        SessionState::Active
-    );
+    env.service.settle_once(after, KEEP).await;
+    assert_eq!(env.state(&busy.workspace).await, SessionState::Active);
     tokio::time::sleep(after * 2).await;
-    env.service.reap_once(after).await;
+    env.service.settle_once(after, KEEP).await;
+    assert_eq!(env.state(&busy.workspace).await, SessionState::Settled);
+
+    // Long after, the explicit one is still there, settled.
+    tokio::time::sleep(KEEP).await;
+    env.service.settle_once(after, KEEP).await;
     env.gone(&busy.workspace).await;
-    assert!(env.session(&explicit.workspace).await.is_some());
+    assert_eq!(env.state(&explicit.workspace).await, SessionState::Settled);
+}
+
+/// Revive, and an agent connecting again, make a settled session active
+/// with its tabs; only the owner revives, and only a settled session.
+#[tokio::test]
+async fn a_settled_session_is_revived_by_the_owner_or_its_agent() {
+    let mut env = start().await;
+    let grant = env.owner.create_workspace().await.unwrap();
+    let id = grant.workspace.as_str();
+    let mut agent = env.agent(&grant).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    assert_eq!(code(agent.revive_session(id).await), ErrorCode::Forbidden);
+    assert_eq!(
+        code(env.owner.revive_session(id).await),
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        code(env.owner.revive_session("w99").await),
+        ErrorCode::UnknownSession
+    );
+    drop(agent);
+    env.agents(id, 0).await;
+
+    env.service.settle_once(Duration::ZERO, KEEP).await;
+    assert_eq!(env.state(id).await, SessionState::Settled);
+    env.owner.revive_session(id).await.unwrap();
+    assert_eq!(env.state(id).await, SessionState::Active);
+    // Its settle clock starts again at the revive.
+    env.service.settle_once(Duration::from_secs(60), KEEP).await;
+    assert_eq!(env.state(id).await, SessionState::Active);
+
+    env.service.settle_once(Duration::ZERO, KEEP).await;
+    assert_eq!(env.state(id).await, SessionState::Settled);
+    let mut agent = env.agent(&grant).await;
+    assert_eq!(env.state(id).await, SessionState::Active);
+    let tabs = agent.list_tabs().await.unwrap();
+    assert_eq!(tabs.iter().map(|t| &t.tab).collect::<Vec<_>>(), [&tab]);
+
+    // Ending a settled session ends it.
+    drop(agent);
+    env.agents(id, 0).await;
+    env.service.settle_once(Duration::ZERO, KEEP).await;
+    env.owner.end_session(id).await.unwrap();
+    assert_eq!(env.state(id).await, SessionState::Ending);
+    env.gone(id).await;
+}
+
+/// The browser's idle exit waits for every session with a context in it
+/// to end, settled or not: it would lose their cookies and storage.
+#[tokio::test]
+async fn only_ended_sessions_let_the_idle_browser_exit() {
+    let mut env = start().await;
+    let grant = env.owner.create_workspace().await.unwrap();
+    let id = grant.workspace.as_str();
+    env.agent(&grant).await.open_tab(None).await.unwrap();
+    env.agents(id, 0).await;
+
+    assert!(!env.service.exit_if_idle(Duration::ZERO).await, "active");
+    env.service.settle_once(Duration::ZERO, KEEP).await;
+    assert_eq!(env.state(id).await, SessionState::Settled);
+    assert!(!env.service.exit_if_idle(Duration::ZERO).await, "settled");
+
+    env.owner.end_session(id).await.unwrap();
+    env.gone(id).await;
+    assert!(env.service.exit_if_idle(Duration::ZERO).await);
 }
 
 /// Claims made on a note_claims connection count as the agent's calls

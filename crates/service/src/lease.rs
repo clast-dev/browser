@@ -116,6 +116,14 @@ impl Leases {
         }
     }
 
+    /// Whether any connection holds a tab `live` accepts. A lease on a tab
+    /// that closed meanwhile does not count.
+    pub(crate) fn any_held(&self, live: impl Fn(&str) -> bool) -> bool {
+        self.map()
+            .iter()
+            .any(|(tab, t)| t.holder.is_some() && live(tab))
+    }
+
     /// The tabs `conn` holds, in id order.
     pub(crate) fn held_by(&self, conn: u64) -> Vec<String> {
         let mut tabs: Vec<String> = self

@@ -6,7 +6,8 @@
 //! A service made [unstarted](Service::unstarted) starts its browser on the
 //! first call that needs one; creating a workspace does not. The browser can
 //! end and come back: when it crashes, or exits after every
-//! workspace was idle ([`Service::exit_idle_browser`]), the next call starts
+//! workspace was idle and no open session has a context in it
+//! ([`Service::exit_idle_browser`]), the next call starts
 //! another through [`Config::relaunch`] and gives each workspace a new
 //! context there. Tab ids of a workspace's earlier browsers stay retired.
 
@@ -331,6 +332,14 @@ impl Recorded {
 }
 
 impl<C> WorkspaceEntry<C> {
+    /// Whether the session must not settle now: a person controls one of
+    /// its tabs, or one of its tabs is being recorded. Later tickets add
+    /// watching and waiting for the person here.
+    fn held(&self) -> bool {
+        let tabs = lock(&self.tabs);
+        self.leases.any_held(|t| tabs.is_open(t)) || self.events.tab_secrets.any_recording()
+    }
+
     /// Takes the tab's gate and checks `conn`'s lease and input under it, so
     /// a takeover, hold or picker cannot start between the check and the
     /// dispatch the guard covers.
@@ -713,8 +722,10 @@ impl<E: Engine> Service<E> {
         }
     }
 
-    /// Stops the browser after no workspace call has run for `idle`. The
-    /// next call starts a new one ([`Notice::Restarted`]). Checks every
+    /// Stops the browser after no workspace call has run for `idle`, once
+    /// no session that is not closed has a context in it: active, settled
+    /// or ending sessions keep their cookies and storage (#906). The next
+    /// call starts a new one. Checks every
     /// quarter of `idle`, at least every minute; runs until dropped.
     pub async fn exit_idle_browser(self: Arc<Self>, idle: Duration) {
         let mut tick = tokio::time::interval(check_period(idle));
@@ -728,12 +739,32 @@ impl<E: Engine> Service<E> {
     /// One pass of [`Service::exit_idle_browser`]: whether it stopped the
     /// browser.
     pub async fn exit_if_idle(&self, idle: Duration) -> bool {
+        self.exit_idle(idle, true).await
+    }
+
+    /// [`Service::exit_if_idle`] even while sessions have contexts in the
+    /// browser: for tests of what a browser's end does to them, as a crash
+    /// still does.
+    #[doc(hidden)]
+    pub async fn exit_ignoring_sessions(&self, idle: Duration) -> bool {
+        self.exit_idle(idle, false).await
+    }
+
+    async fn exit_idle(&self, idle: Duration, keep_sessions: bool) -> bool {
         let mut slot = self.browser.lock().await;
         let idle_for = {
             let a = lock(&self.activity);
             (a.in_flight == 0).then(|| a.last.elapsed())
         };
         if slot.running.is_none() || idle_for.is_none_or(|t| t < idle) {
+            return false;
+        }
+        // A crashed browser keeps nothing for anyone: it is noticed below.
+        if keep_sessions
+            && let Some(r) = &slot.running
+            && !r.engine.exited()
+            && self.needed(r.generation).await
+        {
             return false;
         }
         // A call starting now waits for this lock, then starts a new browser.
@@ -746,6 +777,26 @@ impl<E: Engine> Service<E> {
             }
         }
         true
+    }
+
+    /// Whether a session that is not closed has a context in browser
+    /// `generation`: stopping it would lose that session's cookies and
+    /// storage, settled or not (#906).
+    async fn needed(&self, generation: u64) -> bool {
+        let all = workspaces(&*self.grants.read().await);
+        for w in all {
+            if w.session.is_closed() {
+                continue;
+            }
+            // A binding in use is making or using a context: needed.
+            let Ok(b) = w.binding.try_lock() else {
+                return true;
+            };
+            if b.context.as_ref().is_some_and(|(g, _)| *g == generation) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Records that the browser of `generation` crashed and, the first
@@ -1641,6 +1692,9 @@ impl<E: Engine> Service<E> {
             (Grant::Owner, Op::CancelEnd { id }) => {
                 return (self.cancel_end(&id).await.map(|()| Reply::Done), None);
             }
+            (Grant::Owner, Op::ReviveSession { id }) => {
+                return (self.revive_session(&id).await.map(|()| Reply::Done), None);
+            }
             (Grant::Owner, Op::Settings) => {
                 let settings = self.settings.clone();
                 return (Ok(Reply::Settings { settings }), None);
@@ -1656,7 +1710,10 @@ impl<E: Engine> Service<E> {
             }
             (
                 Grant::Workspace(..),
-                Op::ListSessions | Op::EndSession { .. } | Op::CancelEnd { .. },
+                Op::ListSessions
+                | Op::EndSession { .. }
+                | Op::CancelEnd { .. }
+                | Op::ReviveSession { .. },
             ) => {
                 let denied = forbidden("only the owner token manages sessions");
                 return (Err(denied), None);
@@ -1685,6 +1742,8 @@ impl<E: Engine> Service<E> {
             }
             (Grant::Workspace(w, access), op) => (w, access, op),
         };
+        // A settling pass that is unloading the tabs finishes first.
+        drop(ws.session.settling.lock().await);
         let host_only = matches!(
             op,
             Op::Takeover { .. }
@@ -1930,6 +1989,7 @@ impl<E: Engine> Service<E> {
             | Op::EndSession { .. }
             | Op::CancelEnd { .. }
             | Op::ListDevServers
+            | Op::ReviveSession { .. }
             | Op::ListJoinable
             | Op::RequestJoin { .. }
             | Op::SetJoinable { .. }
@@ -3139,6 +3199,13 @@ impl<E: Engine> Service<E> {
             .map_err(|_| err(ErrorCode::BadRequest, "that session is not ending"))
     }
 
+    async fn revive_session(&self, id: &str) -> Result<(), ErrorBody> {
+        let ws = self.find_session(id).await?;
+        ws.session
+            .revive()
+            .map_err(|_| err(ErrorCode::BadRequest, "that session is not settled"))
+    }
+
     /// Puts an active session in `ending`; [`Service::close_session`] closes
     /// it after the grace unless the owner cancels.
     fn begin_end(&self, ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>) {
@@ -3193,24 +3260,61 @@ impl<E: Engine> Service<E> {
         ws.session.hang_up();
     }
 
-    /// Ends every `mcp_auto` session that has had no agent connected for
-    /// `after`. Checks every quarter of `after`, at least every minute; runs
-    /// until dropped.
-    pub async fn reap_sessions(self: Arc<Self>, after: Duration) {
-        let mut tick = tokio::time::interval(check_period(after));
+    /// Settles every session no agent has been connected to for `after`,
+    /// unless it is [held](WorkspaceEntry::held), and ends every `mcp_auto`
+    /// session settled for `keep`. Checks every quarter of the shorter,
+    /// at least every minute; runs until dropped.
+    pub async fn settle_sessions(self: Arc<Self>, after: Duration, keep: Duration) {
+        let mut tick = tokio::time::interval(check_period(after.min(keep)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            self.reap_once(after).await;
+            self.settle_once(after, keep).await;
         }
     }
 
-    /// One pass of [`Service::reap_sessions`].
-    pub async fn reap_once(&self, after: Duration) {
-        for w in workspaces(&*self.grants.read().await) {
-            let idle = w.session.idle_for();
-            if w.session.provenance == Provenance::McpAuto && idle.is_some_and(|d| d >= after) {
-                self.begin_end(&w);
+    /// One pass of [`Service::settle_sessions`]. A settled session's tabs
+    /// unload; its context, and so its cookies and storage, stays.
+    /// Explicit sessions settle but end only by [`Op::EndSession`].
+    pub async fn settle_once(&self, after: Duration, keep: Duration) {
+        // Not under the grants lock: a slow unload must not hold up token
+        // lookups or a session closing.
+        let all = workspaces(&*self.grants.read().await);
+        for w in all {
+            if let Some(settled) = w.session.settled_for() {
+                // A person driving a settled session's tab keeps it.
+                let expired = settled >= keep && !w.held();
+                if w.session.provenance == Provenance::McpAuto && expired {
+                    self.begin_end(&w);
+                }
+                continue;
+            }
+            let idle = w.session.idle_for().is_some_and(|d| d >= after);
+            if !idle || w.held() {
+                continue;
+            }
+            let _settling = w.session.settling.lock().await;
+            // Checked again under the lock: a takeover that ran meanwhile
+            // holds it.
+            if w.held() || !w.session.settle() {
+                continue;
+            }
+            let context = w
+                .binding
+                .lock()
+                .await
+                .context
+                .as_ref()
+                .map(|(_, c)| c.clone());
+            // Only tabs no call used for `after`: no agent was connected
+            // that long, and a tab an agent that revived the session uses
+            // is fresh, so an unload that outlives the bound below (the
+            // engine finishes one it started) still leaves it alone.
+            // Bounded: requests wait for this lock. Tabs it misses unload
+            // with the idle unloader (`tabs.unload_idle_after`).
+            if let Some(context) = context {
+                let unload = context.unload_idle(after);
+                let _ = tokio::time::timeout(sessions::UNLOAD_WITHIN, unload).await;
             }
         }
     }
@@ -4210,6 +4314,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
         | Op::ListDevServers
+        | Op::ReviveSession { .. }
         | Op::OpenTab { .. }
         | Op::ListTabs
         | Op::Usage
@@ -4281,6 +4386,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
         | Op::ListDevServers
+        | Op::ReviveSession { .. }
         | Op::OpenTab { .. }
         | Op::TabInfo { .. }
         | Op::ListTabs
@@ -4333,6 +4439,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
         | Op::ListDevServers
+        | Op::ReviveSession { .. }
         | Op::Workflow { .. }
         | Op::Evidence { .. }
         | Op::NoteSend

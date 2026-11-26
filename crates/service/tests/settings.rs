@@ -15,7 +15,8 @@ fn command(state_dir: &std::path::Path, env: &[(&str, &str)]) -> Command {
         .env_remove("CLAST_BROWSER_UNLOAD_IDLE_AFTER")
         .env_remove("CLAST_BROWSER_EXIT_IDLE_AFTER")
         .env_remove("CLAST_BROWSER_MAX_LOADED_TABS")
-        .env_remove("CLAST_BROWSER_SESSION_REAP_AFTER")
+        .env_remove("CLAST_BROWSER_SESSION_SETTLE_AFTER")
+        .env_remove("CLAST_BROWSER_SESSION_KEEP_SETTLED")
         .envs(env.iter().copied());
     command
 }
@@ -46,7 +47,7 @@ fn a_bad_file_or_variable_refuses_the_start_naming_the_key() {
     }
 
     std::fs::write(&file, "[tabs]\nmax_loaded = 3\n").unwrap();
-    let (code, stderr) = start(dir.path(), &[("CLAST_BROWSER_EXIT_IDLE_AFTER", "1d")]);
+    let (code, stderr) = start(dir.path(), &[("CLAST_BROWSER_EXIT_IDLE_AFTER", "1w")]);
     assert_eq!(code, 2, "{stderr}");
     assert!(
         stderr.starts_with("config_invalid: CLAST_BROWSER_EXIT_IDLE_AFTER: "),

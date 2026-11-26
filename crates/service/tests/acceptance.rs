@@ -1,4 +1,4 @@
-//! Acceptance for #619, #610, #615, #612 and #614: the public SDK against a running
+//! Acceptance for #619, #610, #615, #612, #614 and #906: the public SDK against a running
 //! `clast-browserd` with real Chromium and the pages in `browser/fixtures/`,
 //! served from the test. Assertions are what a client observes, plus the
 //! process and port checks the tickets ask for.
@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, Dialog, DialogKind, Error, ErrorCode, Event, Evidence,
-    EvidenceKind, Level, LoadState, NetworkFilter, Notice, Role, SnapshotScope, Step, Subscription,
-    Tab, Target, UploadSource, Usage,
+    EvidenceKind, Level, LoadState, NetworkFilter, Notice, Role, SessionState, SnapshotScope, Step,
+    Subscription, Tab, Target, UploadSource, Usage,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2926,35 +2926,171 @@ async fn a_call_in_flight_when_the_browser_dies_is_its_crash_report() {
     assert!(!seen.iter().any(exited), "{seen:#?}");
 }
 
+/// #906: an open session keeps the idle browser running; once the last
+/// one has ended it exits, and the next call starts a new one.
 #[tokio::test]
-async fn an_idle_browser_exits_and_the_next_call_starts_a_new_one() {
+async fn an_idle_browser_exits_once_no_session_needs_it() {
     let base = fixtures().await;
     let service = Service::launch(|cmd| {
         cmd.args(["--exit-idle-after", "1s"]);
     })
     .await;
-    let mut ws = service.workspace().await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let mut ws = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
     let url = format!("{base}/counter.html");
-    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    ws.open_tab(Some(&url)).await.unwrap();
     assert_eq!(service.browsers().len(), 1);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(service.browsers().len(), 1, "an open session keeps it");
+
+    owner.end_session(&grant.workspace).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !service.browsers().is_empty() {
         assert!(Instant::now() < deadline, "the idle browser never exited");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // The next call starts a browser, runs, and says the tabs are gone.
-    assert!(ws.list_tabs().await.unwrap().is_empty());
-    assert_eq!(ws.take_notice(), Some(Notice::Restarted));
+    let mut next = service.workspace().await;
+    let tab = next.open_tab(Some(&url)).await.unwrap();
     assert_eq!(service.browsers().len(), 1);
-    let err = ws.tab_info(&tab).await.unwrap_err();
-    assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
-    assert_eq!(ws.last_close_reason(), Some(CloseReason::BrowserExit));
-    let fresh = ws.open_tab(Some(&url)).await.unwrap();
-    assert_ne!(fresh, tab);
-    assert_eq!(ws.tab_info(&fresh).await.unwrap().url, url);
-    assert_eq!(ws.take_notice(), None);
+    assert_eq!(next.tab_info(&tab).await.unwrap().url, url);
+}
+
+/// #906: a session whose agent left settles, unloading its tabs, and keeps
+/// the browser past its idle exit. Revived, its tab is at its last URL and
+/// its cookie and localStorage value are still there.
+#[tokio::test]
+async fn a_settled_session_outlives_the_idle_exit_and_revives_signed_in() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--exit-idle-after", "1s", "--session-settle-after", "500ms"]);
+    })
+    .await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let id = grant.workspace.clone();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let url = format!("{base}/storage.html?set=kept");
+    let tab = agent.open_tab(Some(&url)).await.unwrap();
+    let kept = "cookies: [probe=kept] storage: [kept]";
+    let page = agent.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains(kept), "{page}");
+    drop(agent);
+
+    // The person's app is no agent: its calls neither revive nor count.
+    let mut host = Client::connect(&service.socket, &grant.host_token)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let sessions = owner.list_sessions().await.unwrap();
+        let state = sessions.iter().find(|s| s.id == id).unwrap().state;
+        if state == SessionState::Settled && host.usage().await.unwrap().unloaded_tabs == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never settled: {state:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(service.browsers().len(), 1, "the settled session keeps it");
+
+    owner.revive_session(&id).await.unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let sessions = owner.list_sessions().await.unwrap();
+    let state = sessions.iter().find(|s| s.id == id).unwrap().state;
+    assert_eq!(state, SessionState::Active);
+    let tabs = agent.list_tabs().await.unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!((&tabs[0].tab, tabs[0].url.as_str()), (&tab, url.as_str()));
+    // A page that sets nothing reads both back.
+    let fresh = agent
+        .open_tab(Some(&format!("{base}/storage.html")))
+        .await
+        .unwrap();
+    let page = agent.snapshot(&fresh).await.unwrap().content.text;
+    assert!(page.contains(kept), "{page}");
+    // The old tab loads its last URL again on its next use.
+    agent.snapshot(&tab).await.unwrap();
+    assert_eq!(agent.usage().await.unwrap().loaded_tabs, 2);
+}
+
+/// Settling unloads only tabs no call used for `settle_after`: a tab used
+/// since, as by an agent that revived the session, stays loaded (codex
+/// review on 3f82443a).
+#[tokio::test]
+async fn settling_leaves_a_recently_used_tab_loaded() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--session-settle-after", "2s"]);
+    })
+    .await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let url = format!("{base}/counter.html");
+    agent.open_tab(Some(&url)).await.unwrap();
+    let used = agent.open_tab(Some(&url)).await.unwrap();
+    drop(agent);
+
+    // The person's app keeps one tab in use; it is no agent.
+    let mut host = Client::connect(&service.socket, &grant.host_token)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        host.snapshot(&used).await.unwrap();
+        assert_eq!(host.take_notice(), None, "the used tab was unloaded");
+        let sessions = owner.list_sessions().await.unwrap();
+        let state = sessions
+            .iter()
+            .find(|s| s.id == grant.workspace)
+            .unwrap()
+            .state;
+        if state == SessionState::Settled && host.usage().await.unwrap().unloaded_tabs == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never settled: {state:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let usage = host.usage().await.unwrap();
+    assert_eq!((usage.loaded_tabs, usage.unloaded_tabs), (1, 1));
+}
+
+/// An open session keeps the idle browser, but not a crashed one: with no
+/// call after the crash, the idle pass still tells the stream (codex
+/// review on 7a1de0b1).
+#[tokio::test]
+async fn a_crash_with_no_call_after_it_is_still_announced() {
+    let service = Service::launch(|cmd| {
+        cmd.args(["--exit-idle-after", "1s"]);
+    })
+    .await;
+    let (mut ws, mut events) = service.subscribed().await;
+    ws.open_tab(None).await.unwrap();
+    let [pid] = service.browsers()[..] else {
+        panic!("one browser")
+    };
+    kill(pid);
+    events_until(&mut events, |e| {
+        *e == Event::BrowserExited { crashed: true }
+    })
+    .await;
 }
 
 fn kill(pid: u32) {

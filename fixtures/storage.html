@@ -1,0 +1,12 @@
+<!doctype html>
+<title>Storage</title>
+<p id="kept"></p>
+<script>
+	const set = new URLSearchParams(location.search).get('set');
+	if (set) {
+		document.cookie = 'probe=' + set + '; path=/';
+		localStorage.setItem('probe', set);
+	}
+	kept.textContent =
+		'cookies: [' + document.cookie + '] storage: [' + (localStorage.getItem('probe') ?? '') + ']';
+</script>

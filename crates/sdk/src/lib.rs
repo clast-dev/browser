@@ -397,7 +397,7 @@ impl Client {
 
     /// Owner only: [`Client::create_workspace`] for a workspace the MCP
     /// server makes because no token was configured: the service ends it
-    /// once no agent has been connected for `sessions.reap_after`.
+    /// once it has been settled for `sessions.keep_settled`.
     pub async fn create_auto_workspace(&mut self) -> Result<WorkspaceGrant> {
         self.new_workspace(None, Provenance::McpAuto).await
     }
@@ -466,6 +466,12 @@ impl Client {
     /// Owner only: restores a session that is `ending`.
     pub async fn cancel_end(&mut self, id: &str) -> Result<()> {
         self.done(Op::CancelEnd { id: id.to_owned() }).await
+    }
+
+    /// Owner only: a `settled` session is active again; its tabs load
+    /// their last URLs on their next use, still signed in.
+    pub async fn revive_session(&mut self, id: &str) -> Result<()> {
+        self.done(Op::ReviveSession { id: id.to_owned() }).await
     }
 
     /// Pairing only: workspaces open to join requests, most recently

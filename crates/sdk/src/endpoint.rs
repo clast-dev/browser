@@ -176,6 +176,11 @@ impl Endpoint {
         self.owner().await?.cancel_end(id).await
     }
 
+    /// Revives the settled session `id`, with the owner token.
+    pub async fn revive_session(&self, id: &str) -> Result<()> {
+        self.owner().await?.revive_session(id).await
+    }
+
     async fn owner(&self) -> Result<Client> {
         let state_dir = self.state_dir.as_deref().ok_or_else(no_state_dir)?;
         let owner = owner_token(state_dir).await?;

@@ -419,6 +419,11 @@ impl Tabs {
         lock(&self.state).recording.insert(tab.to_owned());
     }
 
+    /// Whether any tab is being recorded.
+    pub(crate) fn any_recording(&self) -> bool {
+        !lock(&self.state).recording.is_empty()
+    }
+
     /// The engine ended `tab`'s recording, saved or not.
     pub(crate) fn stopped(&self, tab: &str) {
         lock(&self.state).recording.remove(tab);

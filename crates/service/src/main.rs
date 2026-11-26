@@ -10,7 +10,7 @@
 //! call downloads again.
 //!
 //! ```text
-//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-reap-after TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
+//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
 //! clast-browserd --install [--cache-dir DIR]
 //! clast-browserd --update MANIFEST-URL [--cache-dir DIR]
 //! ```
@@ -37,15 +37,21 @@
 //! used idle tab first, and fails with `over_budget` when every loaded tab
 //! is in use.
 //! `--exit-idle-after` stops Chromium once no workspace has made a call for
-//! that long (default `30m`, `off` never). The next call starts it again in
-//! fresh contexts: the workspaces keep their tokens but lose their tabs,
-//! cookies and storage, and that call says so. A crashed Chromium is started
-//! again the same way; each workspace hears of the crash once, as a
-//! `browser_crashed` error.
-//! `--session-reap-after` ends a session the MCP server made for itself
-//! (`mcp_auto`) once no agent has been connected for that long (default
-//! `24h`, `off` never); explicit sessions are never reaped. `clast-browser
-//! sessions` lists and ends sessions.
+//! that long (default `30m`, `off` never) and no session that has not
+//! ended has a context in it: an active, settled or ending session keeps
+//! it running, so it never loses their cookies and storage. The next call
+//! starts it again. A crashed Chromium is started again in fresh contexts:
+//! the workspaces keep their tokens but lose their tabs, cookies and
+//! storage, and each hears of the crash once, as a `browser_crashed` error.
+//! `--session-settle-after` settles a session once no agent has been
+//! connected for that long (default `60m`, `off` never), unless a person
+//! controls one of its tabs or one is being recorded: its tabs unload, its
+//! cookies and storage stay. `clast-browser sessions revive`, or an agent
+//! connecting with its token, makes it active again.
+//! `--session-keep-settled` ends a session the MCP server made for itself
+//! (`mcp_auto`) once it has been settled that long (default `24h`, `1h` to
+//! `30d`); explicit sessions end only by `clast-browser sessions end`. A
+//! restart of the service ends every session.
 //! `--service-exit-idle-after` stops the daemon itself once it has had no
 //! session and no connected client for that long (default `30m`, `off`
 //! never). Settled sessions keep it running. A client that finds no daemon
@@ -88,7 +94,7 @@ struct Args {
     settings: Settings,
 }
 
-const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-reap-after TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
+const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
        clast-browserd --install [--cache-dir DIR]
        clast-browserd --update MANIFEST-URL [--cache-dir DIR]";
 
@@ -99,7 +105,8 @@ struct Settings {
     unload_idle_after: Option<Duration>,
     max_loaded_tabs: Option<usize>,
     exit_idle_after: Option<Duration>,
-    reap_sessions_after: Option<Duration>,
+    settle_sessions_after: Option<Duration>,
+    keep_settled: Duration,
     service_exit_idle_after: Option<Duration>,
     report: Vec<Setting>,
 }
@@ -113,7 +120,8 @@ fn resolve_settings(
         unload_idle_after: None,
         max_loaded_tabs: None,
         exit_idle_after: None,
-        reap_sessions_after: None,
+        settle_sessions_after: None,
+        keep_settled: Duration::ZERO,
         service_exit_idle_after: None,
         report: Vec::new(),
     };
@@ -125,7 +133,8 @@ fn resolve_settings(
             (Key::UnloadIdleAfter, Parsed::Time(t)) => out.unload_idle_after = t,
             (Key::ExitIdleAfter, Parsed::Time(t)) => out.exit_idle_after = t,
             (Key::MaxLoaded, Parsed::Count(n)) => out.max_loaded_tabs = n,
-            (Key::ReapAfter, Parsed::Time(t)) => out.reap_sessions_after = t,
+            (Key::SettleAfter, Parsed::Time(t)) => out.settle_sessions_after = t,
+            (Key::KeepSettled, Parsed::Time(Some(t))) => out.keep_settled = t,
             (Key::ServiceExitIdleAfter, Parsed::Time(t)) => out.service_exit_idle_after = t,
             // The service uses these directly from the effective settings.
             (Key::ScanPorts, Parsed::Switch(_)) | (Key::PortRange, Parsed::PortRange(..)) => {}
@@ -155,7 +164,8 @@ fn parse_args() -> Result<Mode, String> {
     let mut unload_idle_after = None;
     let mut max_loaded_tabs = None;
     let mut exit_idle_after = None;
-    let mut session_reap_after = None;
+    let mut session_settle_after = None;
+    let mut session_keep_settled = None;
     let mut scan_ports = None;
     let mut port_range = None;
     let mut service_exit_idle_after = None;
@@ -171,7 +181,8 @@ fn parse_args() -> Result<Mode, String> {
             Some("--unload-idle-after") => &mut unload_idle_after,
             Some("--max-loaded-tabs") => &mut max_loaded_tabs,
             Some("--exit-idle-after") => &mut exit_idle_after,
-            Some("--session-reap-after") => &mut session_reap_after,
+            Some("--session-settle-after") => &mut session_settle_after,
+            Some("--session-keep-settled") => &mut session_keep_settled,
             Some("--scan-ports") => &mut scan_ports,
             Some("--port-range") => &mut port_range,
             Some("--service-exit-idle-after") => &mut service_exit_idle_after,
@@ -214,7 +225,8 @@ fn parse_args() -> Result<Mode, String> {
             text(unload_idle_after),
             text(exit_idle_after),
             text(max_loaded_tabs),
-            text(session_reap_after),
+            text(session_settle_after),
+            text(session_keep_settled),
             text(scan_ports),
             text(port_range),
             text(service_exit_idle_after),
@@ -433,9 +445,10 @@ async fn run(args: Args) -> Result<(), String> {
             None => std::future::pending().await,
         }
     };
-    let reaping = async {
-        match args.settings.reap_sessions_after {
-            Some(after) => service.clone().reap_sessions(after).await,
+    let settling = async {
+        let keep = args.settings.keep_settled;
+        match args.settings.settle_sessions_after {
+            Some(after) => service.clone().settle_sessions(after, keep).await,
             None => std::future::pending().await,
         }
     };
@@ -457,7 +470,7 @@ async fn run(args: Args) -> Result<(), String> {
         }
         () = unloading => Ok(()),
         () = exiting => Ok(()),
-        () = reaping => Ok(()),
+        () = settling => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = term.recv() => Ok(()),
     }
@@ -475,10 +488,8 @@ mod tests {
         assert_eq!(tabs.unload_idle_after, Some(Duration::from_secs(600)));
         assert_eq!(tabs.exit_idle_after, Some(Duration::from_secs(1800)));
         assert_eq!(tabs.max_loaded_tabs, None);
-        assert_eq!(
-            tabs.reap_sessions_after,
-            Some(Duration::from_secs(24 * 3600))
-        );
+        assert_eq!(tabs.settle_sessions_after, Some(Duration::from_secs(3600)));
+        assert_eq!(tabs.keep_settled, Duration::from_secs(24 * 3600));
         assert_eq!(
             tabs.service_exit_idle_after,
             Some(Duration::from_secs(1800))
@@ -507,7 +518,7 @@ mod tests {
         assert_eq!(
             sources,
             [
-                "default", "file", "flag", "default", "default", "default", "default"
+                "default", "file", "flag", "default", "default", "default", "default", "default"
             ]
         );
     }

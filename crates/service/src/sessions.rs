@@ -1,8 +1,10 @@
 //! A workspace as the owner sees it: when it was made and by whom, which
-//! agents are connected, and whether it is ending (#905). Ending takes a
-//! grace period the owner can cancel in; after it the service closes the
-//! workspace's tabs and context, removes its tokens and closes its open
-//! connections.
+//! agents are connected, and whether it is settled or ending (#905, #906).
+//! A session no agent has been connected to for a while settles: its tabs
+//! unload, its cookies and storage stay, and reviving it (or an agent
+//! connecting again) makes it active. Ending takes a grace period the
+//! owner can cancel in; after it the service closes the workspace's tabs
+//! and context, removes its tokens and closes its open connections.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,12 +21,20 @@ pub(crate) const END_GRACE: Duration = Duration::from_secs(10);
 /// up its connections anyway.
 pub(crate) const CLOSE_TABS_WITHIN: Duration = Duration::from_secs(5);
 
+/// How long settling a session waits for its tabs to unload before it
+/// lets requests through anyway.
+pub(crate) const UNLOAD_WITHIN: Duration = Duration::from_secs(5);
+
 pub(crate) struct Session {
     pub(crate) created_ms: u64,
     pub(crate) provenance: Provenance,
     /// Turns true once the session is closed; its connections watch it.
     closed: watch::Sender<bool>,
     state: Mutex<State>,
+    /// Held by a settling pass from settling the session until its tabs
+    /// have unloaded. Requests wait for it, so an agent that revives the
+    /// session meanwhile never has a tab unloaded under it.
+    pub(crate) settling: tokio::sync::Mutex<()>,
 }
 
 struct State {
@@ -37,6 +47,8 @@ struct State {
 
 enum Life {
     Active,
+    /// Since when; its tabs were unloaded then.
+    Settled(Instant),
     /// The task that closes the session when the grace ends.
     Ending(AbortHandle),
     Closed,
@@ -44,6 +56,9 @@ enum Life {
 
 /// Why [`Session::cancel_end`] did nothing.
 pub(crate) struct NotEnding;
+
+/// Why [`Session::revive`] did nothing.
+pub(crate) struct NotSettled;
 
 /// Counts one agent connection for as long as it lives.
 pub(crate) struct Connected(Arc<Session>);
@@ -54,6 +69,7 @@ impl Session {
             created_ms: unix_ms(),
             provenance,
             closed: watch::channel(false).0,
+            settling: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
                 agents: 0,
                 last_call_ms: None,
@@ -67,8 +83,14 @@ impl Session {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// An agent connecting to a settled session revives it.
     pub(crate) fn connected(self: &Arc<Self>) -> Connected {
-        self.state().agents += 1;
+        let mut st = self.state();
+        st.agents += 1;
+        if matches!(st.life, Life::Settled(_)) {
+            st.life = Life::Active;
+        }
+        drop(st);
         Connected(self.clone())
     }
 
@@ -82,6 +104,7 @@ impl Session {
         let st = self.state();
         let state = match st.life {
             Life::Ending(_) => SessionState::Ending,
+            Life::Settled(_) => SessionState::Settled,
             Life::Active | Life::Closed => SessionState::Active,
         };
         (st.agents, st.last_call_ms, state)
@@ -93,11 +116,41 @@ impl Session {
         (st.agents == 0 && matches!(st.life, Life::Active)).then(|| st.idle_since.elapsed())
     }
 
-    /// Starts ending an active session with the task `start` makes; one
-    /// that is ending or closed is left alone.
+    /// How long a settled session has been settled.
+    pub(crate) fn settled_for(&self) -> Option<Duration> {
+        match self.state().life {
+            Life::Settled(since) => Some(since.elapsed()),
+            _ => None,
+        }
+    }
+
+    /// Settles an active session no agent is connected to; false when it
+    /// was not one.
+    pub(crate) fn settle(&self) -> bool {
+        let mut st = self.state();
+        let idle = st.agents == 0 && matches!(st.life, Life::Active);
+        if idle {
+            st.life = Life::Settled(Instant::now());
+        }
+        idle
+    }
+
+    /// Makes a settled session active; its settle clock starts again.
+    pub(crate) fn revive(&self) -> Result<(), NotSettled> {
+        let mut st = self.state();
+        if !matches!(st.life, Life::Settled(_)) {
+            return Err(NotSettled);
+        }
+        st.life = Life::Active;
+        st.idle_since = Instant::now();
+        Ok(())
+    }
+
+    /// Starts ending an active or settled session with the task `start`
+    /// makes; one that is ending or closed is left alone.
     pub(crate) fn begin_end(&self, start: impl FnOnce() -> AbortHandle) {
         let mut st = self.state();
-        if matches!(st.life, Life::Active) {
+        if matches!(st.life, Life::Active | Life::Settled(_)) {
             st.life = Life::Ending(start());
         }
     }
@@ -107,6 +160,7 @@ impl Session {
         match std::mem::replace(&mut st.life, Life::Active) {
             Life::Ending(task) => {
                 task.abort();
+                st.idle_since = Instant::now();
                 Ok(())
             }
             other => {
@@ -164,7 +218,7 @@ mod tests {
 
     use clast_browser_engine::Context as _;
     use clast_browser_engine::fake::FakeEngine;
-    use clast_browser_protocol::{ErrorCode, Op, Reply, WorkspaceEngine};
+    use clast_browser_protocol::{ErrorCode, Op, Reply, SessionState, WorkspaceEngine};
 
     use crate::{Access, Grant, Service};
 
@@ -199,6 +253,113 @@ mod tests {
         assert!(context.list_tabs().await.unwrap().is_empty());
         assert!(ws.session.is_closed());
         assert!(ws.binding.lock().await.context.is_none());
+    }
+
+    async fn open_tab(
+        service: &Service<FakeEngine>,
+        ws: &std::sync::Arc<
+            crate::WorkspaceEntry<
+                crate::Ctx<<FakeEngine as clast_browser_engine::Engine>::Context>,
+            >,
+        >,
+    ) -> String {
+        let grant = Grant::Workspace(ws.clone(), Access::Agent);
+        let dispatched = AtomicBool::new(false);
+        let op = Op::OpenTab { url: None };
+        match service.run_op(&grant, 1, op, &dispatched).await.0 {
+            Ok(Reply::Tab { tab }) => tab,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A lease left on a tab that closed itself does not hold the session
+    /// (codex review on 7a1de0b1).
+    #[tokio::test]
+    async fn a_lease_on_a_closed_tab_does_not_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _) = Service::new(FakeEngine, dir.path().to_path_buf());
+        service.create_workspace(None, None).await.unwrap();
+        let ws = service.find_session("w1").await.unwrap();
+        let tab = open_tab(&service, &ws).await;
+        ws.leases.take(7, &tab, || {}).unwrap();
+        assert!(ws.held());
+        let context = ws.binding.lock().await.context.as_ref().unwrap().1.clone();
+        let (engine_tab, _) = context.list_tabs().await.unwrap().remove(0);
+        context.close_tab(&engine_tab).await.unwrap();
+        assert!(!ws.held());
+    }
+
+    /// A held session does not settle until it is no longer held (#906):
+    /// a person controlling a tab holds it, and so does a recording.
+    #[tokio::test]
+    async fn a_held_session_does_not_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _) = Service::new(FakeEngine, dir.path().to_path_buf());
+        service.create_workspace(None, None).await.unwrap();
+        let ws = service.find_session("w1").await.unwrap();
+        let tab = open_tab(&service, &ws).await;
+        let hour = Duration::from_secs(3600);
+
+        ws.leases.take(7, &tab, || {}).unwrap();
+        assert!(ws.held());
+        service.settle_once(Duration::ZERO, hour).await;
+        assert!(ws.session.settled_for().is_none());
+        ws.leases.release(&tab, || {});
+
+        ws.events.tab_secrets.started(&tab);
+        assert!(ws.held());
+        service.settle_once(Duration::ZERO, hour).await;
+        assert!(ws.session.settled_for().is_none());
+        ws.events.tab_secrets.stopped(&tab);
+
+        assert!(!ws.held());
+        service.settle_once(Duration::ZERO, hour).await;
+        assert!(ws.session.settled_for().is_some());
+    }
+
+    /// A settled `mcp_auto` session a person took a tab of is not ended
+    /// past `keep_settled` while they hold it (critics panel on 9577aad5).
+    #[tokio::test]
+    async fn a_held_settled_session_is_not_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _) = Service::new(FakeEngine, dir.path().to_path_buf());
+        service.set_end_grace(Duration::from_secs(60));
+        service
+            .create_workspace(None, Some(clast_browser_protocol::Provenance::McpAuto))
+            .await
+            .unwrap();
+        let ws = service.find_session("w1").await.unwrap();
+        let tab = open_tab(&service, &ws).await;
+        service.settle_once(Duration::ZERO, Duration::ZERO).await;
+        assert!(ws.session.settled_for().is_some());
+
+        ws.leases.take(7, &tab, || {}).unwrap();
+        service.settle_once(Duration::ZERO, Duration::ZERO).await;
+        assert_eq!(ws.session.report().2, SessionState::Settled);
+        ws.leases.release(&tab, || {});
+        service.settle_once(Duration::ZERO, Duration::ZERO).await;
+        assert_eq!(ws.session.report().2, SessionState::Ending);
+    }
+
+    /// A request waits for a settling pass to finish unloading the tabs
+    /// (codex review on c4596432): an agent that revived the session
+    /// meanwhile never has a tab unloaded under its call.
+    #[tokio::test]
+    async fn a_request_waits_for_the_settling_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _) = Service::new(FakeEngine, dir.path().to_path_buf());
+        service.create_workspace(None, None).await.unwrap();
+        let ws = service.find_session("w1").await.unwrap();
+        let grant = Grant::Workspace(ws.clone(), Access::Agent);
+        let settling = ws.session.settling.lock().await;
+        let dispatched = AtomicBool::new(false);
+        let list = service.run_op(&grant, 1, Op::ListTabs, &dispatched);
+        tokio::pin!(list);
+        let waited = tokio::time::timeout(Duration::from_millis(50), &mut list).await;
+        assert!(waited.is_err(), "ran during the settling pass");
+        drop(settling);
+        let listed = tokio::time::timeout(Duration::from_secs(1), list).await;
+        assert!(matches!(listed.unwrap().0, Ok(Reply::Tabs { .. })));
     }
 
     /// A connection still open while a closed session's tabs close runs

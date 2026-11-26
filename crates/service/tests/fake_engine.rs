@@ -345,13 +345,13 @@ async fn a_request_ends_when_its_client_disconnects() {
     .await;
     assert!(stuck.is_err());
     assert!(
-        !service.exit_if_idle(Duration::ZERO).await,
+        !service.exit_ignoring_sessions(Duration::ZERO).await,
         "call in flight"
     );
 
     drop(ws);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    while !service.exit_if_idle(Duration::ZERO).await {
+    while !service.exit_ignoring_sessions(Duration::ZERO).await {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the call outlived its client"
@@ -454,13 +454,13 @@ async fn a_hang_up_after_pipelined_bytes_still_ends_the_request() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
-        !service.exit_if_idle(Duration::ZERO).await,
+        !service.exit_ignoring_sessions(Duration::ZERO).await,
         "call in flight"
     );
 
     drop(raw);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    while !service.exit_if_idle(Duration::ZERO).await {
+    while !service.exit_ignoring_sessions(Duration::ZERO).await {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the call outlived its client"
@@ -571,9 +571,16 @@ async fn after_an_idle_exit_old_tab_ids_stay_retired() {
     let mut ws = service_dir.workspace().await;
     let old = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
 
-    assert!(!service.exit_if_idle(Duration::from_secs(60)).await);
-    assert!(service.exit_if_idle(Duration::ZERO).await);
-    assert!(!service.exit_if_idle(Duration::ZERO).await, "already gone");
+    assert!(
+        !service
+            .exit_ignoring_sessions(Duration::from_secs(60))
+            .await
+    );
+    assert!(service.exit_ignoring_sessions(Duration::ZERO).await);
+    assert!(
+        !service.exit_ignoring_sessions(Duration::ZERO).await,
+        "already gone"
+    );
 
     let new = ws.open_tab(Some("http://fixture.test/b")).await.unwrap();
     assert_eq!(ws.take_notice(), Some(clast_browser_sdk::Notice::Restarted));
@@ -587,7 +594,7 @@ async fn after_an_idle_exit_old_tab_ids_stay_retired() {
     );
 
     // A second exit retires the second browser's ids too.
-    assert!(service.exit_if_idle(Duration::ZERO).await);
+    assert!(service.exit_ignoring_sessions(Duration::ZERO).await);
     let err = ws.snapshot(&new).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
     assert_eq!(ws.last_close_reason(), Some(CloseReason::BrowserExit));
@@ -743,7 +750,7 @@ async fn evidence_stays_in_its_workspace_and_expires_with_its_context() {
     assert_eq!(err.code(), Some(ErrorCode::UnknownEvidence), "{err}");
     assert!(ws.evidence(&handle).await.is_ok(), "the owner still has it");
 
-    assert!(service.exit_if_idle(Duration::ZERO).await);
+    assert!(service.exit_ignoring_sessions(Duration::ZERO).await);
     let err = ws.evidence(&handle).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownEvidence), "{err}");
     assert_eq!(ws.take_notice(), Some(clast_browser_sdk::Notice::Restarted));
@@ -1014,7 +1021,7 @@ async fn notices_reach_the_stream_too() {
     ws.open_tab(None).await.unwrap();
 
     // A subscriber hears of the exit when it happens, not at the next call.
-    assert!(service.exit_if_idle(Duration::ZERO).await);
+    assert!(service.exit_ignoring_sessions(Duration::ZERO).await);
     while next(&mut events).await != (Event::BrowserExited { crashed: false }) {}
     let tab = ws.open_tab(None).await.unwrap();
     assert_eq!(ws.take_notice(), Some(Notice::Restarted));
@@ -1132,7 +1139,7 @@ async fn notes_stay_in_their_workspace_and_expire_with_its_context() {
         "still the owner's"
     );
 
-    assert!(service.exit_if_idle(Duration::ZERO).await);
+    assert!(service.exit_ignoring_sessions(Duration::ZERO).await);
     assert_eq!(ws.list_notes(true).await.unwrap(), []);
     assert_eq!(ws.take_notice(), Some(Notice::Restarted));
     let err = ws.acknowledge_note(&note.note).await.unwrap_err();
@@ -1310,7 +1317,7 @@ async fn a_browser_exit_closes_each_claimed_tab_for_its_claimant() {
         .unwrap();
     claims.claim(&tab).await.unwrap();
 
-    assert!(service.exit_if_idle(Duration::ZERO).await);
+    assert!(service.exit_ignoring_sessions(Duration::ZERO).await);
     let heard = tokio::time::timeout(Duration::from_secs(5), claims.next())
         .await
         .unwrap()

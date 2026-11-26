@@ -1,5 +1,5 @@
-//! #905: `sessions list|end|cancel-end` use the owner token from the state
-//! directory, against a running service.
+//! #905, #906: `sessions list|end|cancel-end|revive` use the owner token
+//! from the state directory, against a running service.
 
 use clast_browser_engine::fake::FakeEngine;
 use clast_browser_sdk::Client;
@@ -62,4 +62,29 @@ async fn list_end_and_cancel_end_reach_the_running_service() {
     assert!(err.contains("no workspace has that id"), "{err}");
     let (code, _, err) = run(state, &["sessions", "end"]).await;
     assert_eq!(code, 2, "{err}");
+}
+
+#[tokio::test]
+async fn revive_makes_a_settled_session_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (service, owner) = Service::new(FakeEngine, state.join("files"));
+    std::fs::write(state.join("owner-token"), &owner).unwrap();
+    let socket = state.join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(service.clone().serve(listener));
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    owner.create_workspace().await.unwrap();
+
+    let hour = std::time::Duration::from_secs(3600);
+    service.settle_once(std::time::Duration::ZERO, hour).await;
+    let (_, out, _) = run(state, &["sessions", "list"]).await;
+    assert!(out.starts_with("w1\tsettled\t"), "{out}");
+    let (code, _, err) = run(state, &["sessions", "revive", "w1"]).await;
+    assert_eq!(code, 0, "{err}");
+    let (_, out, _) = run(state, &["sessions", "list"]).await;
+    assert!(out.starts_with("w1\tactive\t"), "{out}");
+    let (code, _, err) = run(state, &["sessions", "revive", "w1"]).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("not settled"), "{err}");
 }

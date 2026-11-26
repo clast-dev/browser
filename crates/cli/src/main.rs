@@ -26,6 +26,7 @@
 //! clast-browser sessions list            # one line per workspace, see below
 //! clast-browser sessions end ID          # ends it after 10 s, unless cancelled
 //! clast-browser sessions cancel-end ID   # restores a session that is ending
+//! clast-browser sessions revive ID       # a settled session is active again
 //! ```
 //!
 //! A change (open, navigate, click, type, press, fill, select-option,
@@ -50,7 +51,7 @@
 //! `sessions` uses the owner token from the state directory, so it needs
 //! no `CLAST_BROWSER_TOKEN`. `list` prints one tab-separated line per
 //! workspace: `id state provenance agents tabs created last_call`, with
-//! `state` `active` or `ending`, `provenance` `mcp_auto` or `explicit`, the
+//! `state` `active`, `settled` or `ending`, `provenance` `mcp_auto` or `explicit`, the
 //! times in Unix milliseconds and `-` for no agent call yet.
 
 use std::ffi::OsString;
@@ -62,7 +63,7 @@ use clast_browser_sdk::{
     Target, Unit, describe_notice, describe_receipt, settings,
 };
 
-const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | config list | config get KEY | config set KEY VALUE | sessions list | sessions end ID | sessions cancel-end ID";
+const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | config list | config get KEY | config set KEY VALUE | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -156,6 +157,7 @@ fn valid(args: &[&str]) -> bool {
             | ["sessions", "list"]
             | ["sessions", "end", _]
             | ["sessions", "cancel-end", _]
+            | ["sessions", "revive", _]
     ) || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
 }
@@ -358,11 +360,13 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     match args {
         ["sessions", "end", id] => endpoint.end_session(id).await?,
         ["sessions", "cancel-end", id] => endpoint.cancel_end(id).await?,
+        ["sessions", "revive", id] => endpoint.revive_session(id).await?,
         _ => {
             let time = |ms: Option<u64>| ms.map_or("-".to_owned(), |ms| ms.to_string());
             for s in endpoint.list_sessions().await? {
                 let state = match s.state {
                     SessionState::Active => "active",
+                    SessionState::Settled => "settled",
                     SessionState::Ending => "ending",
                 };
                 let provenance = match s.provenance {

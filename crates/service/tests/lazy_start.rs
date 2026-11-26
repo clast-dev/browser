@@ -220,7 +220,8 @@ impl Daemon {
             .env_remove("CLAST_BROWSER_UNLOAD_IDLE_AFTER")
             .env_remove("CLAST_BROWSER_EXIT_IDLE_AFTER")
             .env_remove("CLAST_BROWSER_MAX_LOADED_TABS")
-            .env_remove("CLAST_BROWSER_SESSION_REAP_AFTER")
+            .env_remove("CLAST_BROWSER_SESSION_SETTLE_AFTER")
+            .env_remove("CLAST_BROWSER_SESSION_KEEP_SETTLED")
             .stderr(Stdio::null())
             .spawn()
             .unwrap();

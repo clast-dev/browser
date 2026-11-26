@@ -35,7 +35,8 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
         "tabs.unload_idle_after\t10m\tdefault\n\
          tabs.exit_idle_after\t30m\tdefault\n\
          tabs.max_loaded\toff\tdefault\n\
-         sessions.reap_after\t24h\tdefault\n\
+         sessions.settle_after\t60m\tdefault\n\
+         sessions.keep_settled\t24h\tdefault\n\
          newtab.scan_ports\ton\tdefault\n\
          newtab.port_range\t3000-9999\tdefault\n\
          service.exit_idle_after\t30m\tdefault\n"
@@ -87,7 +88,8 @@ async fn list_asks_a_running_service_for_its_effective_values() {
             setting("tabs.unload_idle_after", "90s", Source::Env),
             setting("tabs.exit_idle_after", "30m", Source::Default),
             setting("tabs.max_loaded", "2", Source::Flag),
-            setting("sessions.reap_after", "24h", Source::Default),
+            setting("sessions.settle_after", "60m", Source::Default),
+            setting("sessions.keep_settled", "24h", Source::Default),
         ],
     };
     let (service, owner) = Service::with_config(FakeEngine, config);
@@ -102,7 +104,8 @@ async fn list_asks_a_running_service_for_its_effective_values() {
         "tabs.unload_idle_after\t90s\tenv\n\
          tabs.exit_idle_after\t30m\tdefault\n\
          tabs.max_loaded\t2\tflag\n\
-         sessions.reap_after\t24h\tdefault\n"
+         sessions.settle_after\t60m\tdefault\n\
+         sessions.keep_settled\t24h\tdefault\n"
     );
     assert!(err.is_empty(), "{err}");
     let (code, out, _) = run(state, &["config", "get", "tabs.max_loaded"]).await;

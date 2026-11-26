@@ -898,7 +898,9 @@ pub enum Op {
     /// Owner only. The service's effective settings and where each came
     /// from ([`settings`]).
     Settings,
-    /// Owner only: every workspace, as a [`SessionInfo`].
+    /// Owner only: every workspace, as a [`SessionInfo`]. Settled
+    /// sessions live in the service's memory only: a restart of the
+    /// service ends them, with their cookies and storage.
     ListSessions,
     /// Owner only: puts the session in [`SessionState::Ending`]. Ten seconds
     /// later its tabs and context close, its tokens stop working and its
@@ -912,6 +914,13 @@ pub enum Op {
     },
     /// Host only. The session machine's local development servers.
     ListDevServers,
+    /// Owner only: a [`SessionState::Settled`] session is active again. Its
+    /// tabs load their last URLs on their next use, with the cookies and
+    /// storage they had; unsaved form input is gone. An agent connecting
+    /// with the session's token revives it too.
+    ReviveSession {
+        id: String,
+    },
     OpenTab {
         url: Option<String>,
     },
@@ -1356,6 +1365,10 @@ pub enum Provenance {
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {
     Active,
+    /// No agent has been connected for `sessions.settle_after`: its tabs
+    /// are unloaded and its cookies and storage kept until
+    /// [`Op::ReviveSession`], an agent connects, or it ends.
+    Settled,
     /// [`Op::EndSession`] came and [`Op::CancelEnd`] has not; calls still work.
     Ending,
 }
@@ -2773,7 +2786,8 @@ pub enum ErrorCode {
     NotJoinable,
     /// No pending join request, or no grant, has that id.
     UnknownJoin,
-    /// No workspace has that id ([`Op::EndSession`], [`Op::CancelEnd`]).
+    /// No workspace has that id ([`Op::EndSession`], [`Op::CancelEnd`],
+    /// [`Op::ReviveSession`]).
     UnknownSession,
     /// The request's action id names a receipt the workspace still holds
     /// ([`Op::Receipt`]): nothing ran. Look the receipt up instead.
@@ -3235,6 +3249,15 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&end).unwrap(),
             r#"{"op":"end_session","id":"w1"}"#
+        );
+        let revive = Op::ReviveSession { id: "w1".into() };
+        assert_eq!(
+            serde_json::to_string(&revive).unwrap(),
+            r#"{"op":"revive_session","id":"w1"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&SessionState::Settled).unwrap(),
+            r#""settled""#
         );
         let info = SessionInfo {
             id: "w1".into(),

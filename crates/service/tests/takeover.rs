@@ -302,7 +302,7 @@ async fn a_lease_ends_with_its_browser() {
         ..
     } = shared().await;
     person.take_over(&tab).await.unwrap();
-    assert!(service.exit_if_idle(Duration::ZERO).await);
+    assert!(service.exit_ignoring_sessions(Duration::ZERO).await);
 
     let err = agent
         .navigate(&tab, "http://fixture.test/b")

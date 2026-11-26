@@ -3,12 +3,13 @@
 //!
 //! ```toml
 //! [tabs]
-//! unload_idle_after = "10m"   # 500ms, 90s, 10m, 24h, or "off"
+//! unload_idle_after = "10m"   # 500ms, 90s, 10m, 24h, 2d, or "off"
 //! exit_idle_after = "30m"
 //! max_loaded = 4              # or "off": no cap
 //!
 //! [sessions]
-//! reap_after = "24h"          # an idle mcp_auto session ends after this
+//! settle_after = "60m"        # a session no agent is connected to settles
+//! keep_settled = "24h"        # a settled mcp_auto session ends; 1h to 30d
 //!
 //! [newtab]
 //! scan_ports = "on"           # or "off"
@@ -37,18 +38,20 @@ pub enum Key {
     UnloadIdleAfter,
     ExitIdleAfter,
     MaxLoaded,
-    ReapAfter,
+    SettleAfter,
+    KeepSettled,
     ScanPorts,
     PortRange,
     ServiceExitIdleAfter,
 }
 
 impl Key {
-    pub const ALL: [Key; 7] = [
+    pub const ALL: [Key; 8] = [
         Key::UnloadIdleAfter,
         Key::ExitIdleAfter,
         Key::MaxLoaded,
-        Key::ReapAfter,
+        Key::SettleAfter,
+        Key::KeepSettled,
         Key::ScanPorts,
         Key::PortRange,
         Key::ServiceExitIdleAfter,
@@ -60,7 +63,8 @@ impl Key {
             Key::UnloadIdleAfter => "tabs.unload_idle_after",
             Key::ExitIdleAfter => "tabs.exit_idle_after",
             Key::MaxLoaded => "tabs.max_loaded",
-            Key::ReapAfter => "sessions.reap_after",
+            Key::SettleAfter => "sessions.settle_after",
+            Key::KeepSettled => "sessions.keep_settled",
             Key::ScanPorts => "newtab.scan_ports",
             Key::PortRange => "newtab.port_range",
             Key::ServiceExitIdleAfter => "service.exit_idle_after",
@@ -73,7 +77,8 @@ impl Key {
             Key::UnloadIdleAfter => "--unload-idle-after",
             Key::ExitIdleAfter => "--exit-idle-after",
             Key::MaxLoaded => "--max-loaded-tabs",
-            Key::ReapAfter => "--session-reap-after",
+            Key::SettleAfter => "--session-settle-after",
+            Key::KeepSettled => "--session-keep-settled",
             Key::ScanPorts => "--scan-ports",
             Key::PortRange => "--port-range",
             Key::ServiceExitIdleAfter => "--service-exit-idle-after",
@@ -86,7 +91,8 @@ impl Key {
             Key::UnloadIdleAfter => "CLAST_BROWSER_UNLOAD_IDLE_AFTER",
             Key::ExitIdleAfter => "CLAST_BROWSER_EXIT_IDLE_AFTER",
             Key::MaxLoaded => "CLAST_BROWSER_MAX_LOADED_TABS",
-            Key::ReapAfter => "CLAST_BROWSER_SESSION_REAP_AFTER",
+            Key::SettleAfter => "CLAST_BROWSER_SESSION_SETTLE_AFTER",
+            Key::KeepSettled => "CLAST_BROWSER_SESSION_KEEP_SETTLED",
             Key::ScanPorts => "CLAST_BROWSER_SCAN_PORTS",
             Key::PortRange => "CLAST_BROWSER_PORT_RANGE",
             Key::ServiceExitIdleAfter => "CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER",
@@ -98,7 +104,8 @@ impl Key {
             Key::UnloadIdleAfter => "10m",
             Key::ExitIdleAfter => "30m",
             Key::MaxLoaded => "off",
-            Key::ReapAfter => "24h",
+            Key::SettleAfter => "60m",
+            Key::KeepSettled => "24h",
             Key::ScanPorts => "on",
             Key::PortRange => "3000-9999",
             Key::ServiceExitIdleAfter => "30m",
@@ -114,8 +121,14 @@ impl Key {
         match self {
             Key::UnloadIdleAfter
             | Key::ExitIdleAfter
-            | Key::ReapAfter
+            | Key::SettleAfter
             | Key::ServiceExitIdleAfter => parse_time(text).map(Parsed::Time),
+            Key::KeepSettled => match parse_time(text) {
+                Ok(Some(d)) if (KEEP_SETTLED_MIN..=KEEP_SETTLED_MAX).contains(&d) => {
+                    Ok(Parsed::Time(Some(d)))
+                }
+                _ => Err(format!("wants a time from 1h to 30d; got {text:?}")),
+            },
             Key::MaxLoaded => parse_count(text).map(Parsed::Count),
             Key::ScanPorts => match text {
                 "on" => Ok(Parsed::Switch(true)),
@@ -128,6 +141,9 @@ impl Key {
         }
     }
 }
+
+const KEEP_SETTLED_MIN: Duration = Duration::from_secs(3600);
+const KEEP_SETTLED_MAX: Duration = Duration::from_secs(30 * 86400);
 
 /// A checked value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,9 +164,9 @@ fn parse_port_range(text: &str) -> Result<(u16, u16), String> {
         .ok_or_else(|| format!("wants an ascending TCP port range like 3000-9999; got {text:?}"))
 }
 
-/// `500ms`, `90s`, `10m`, `24h` → that duration; `off` → never.
+/// `500ms`, `90s`, `10m`, `24h`, `2d` → that duration; `off` → never.
 fn parse_time(text: &str) -> Result<Option<Duration>, String> {
-    let bad = || format!("wants a time like 500ms, 90s, 10m or 24h, or off; got {text:?}");
+    let bad = || format!("wants a time like 500ms, 90s, 10m, 24h or 2d, or off; got {text:?}");
     if text == "off" {
         return Ok(None);
     }
@@ -164,6 +180,7 @@ fn parse_time(text: &str) -> Result<Option<Duration>, String> {
         "s" => Duration::from_secs(n),
         "m" => Duration::from_secs(n.checked_mul(60).ok_or_else(bad)?),
         "h" => Duration::from_secs(n.checked_mul(3600).ok_or_else(bad)?),
+        "d" => Duration::from_secs(n.checked_mul(86400).ok_or_else(bad)?),
         _ => return Err(bad()),
     };
     if d.is_zero() {
@@ -415,19 +432,31 @@ mod tests {
         assert_eq!(parse("90s"), Ok(Some(Duration::from_secs(90))));
         assert_eq!(parse("10m"), Ok(Some(Duration::from_secs(600))));
         assert_eq!(parse("24h"), Ok(Some(Duration::from_secs(86400))));
+        assert_eq!(parse("2d"), Ok(Some(Duration::from_secs(2 * 86400))));
         assert_eq!(parse("off"), Ok(None));
         for bad in [
             "",
             "10",
             "0s",
             "0h",
-            "1d",
+            "1w",
             "s",
             "-1s",
             "307445734561825861m",
             "5124095576030432h",
+            "213503982334602d",
         ] {
             assert!(parse(bad).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn settled_sessions_are_kept_from_an_hour_to_thirty_days() {
+        let keep = |s: &str| Key::KeepSettled.parse(s);
+        assert_eq!(keep("1h"), Ok(Parsed::Time(Some(KEEP_SETTLED_MIN))));
+        assert_eq!(keep("30d"), Ok(Parsed::Time(Some(KEEP_SETTLED_MAX))));
+        for bad in ["59m", "31d", "off", "soon"] {
+            assert!(keep(bad).is_err(), "{bad:?} accepted");
         }
     }
 
@@ -561,7 +590,7 @@ mod tests {
         let before = read();
         for (key, value, named) in [
             ("tabs.max_loaded", "0", "tabs.max_loaded"),
-            ("tabs.exit_idle_after", "1d", "tabs.exit_idle_after"),
+            ("tabs.exit_idle_after", "1w", "tabs.exit_idle_after"),
             ("tabs.nope", "1", "tabs.nope"),
         ] {
             match set(&state, key, value) {

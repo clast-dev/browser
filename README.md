@@ -102,18 +102,20 @@ Limits:
   download answers `browser_install_failed` with the reason once, and the
   next call downloads again.
 - Chromium exits once no workspace has made a call for 30 minutes
-  (`--exit-idle-after 10m`, or `off`). The next call starts it again and
-  carries a `restarted` notice: each workspace keeps its token but gets a
-  fresh context, so its tabs, cookies and storage are gone. Tabs in the
-  new browser get ids like `t1@1`, which never repeat an old one.
+  (`--exit-idle-after 10m`, or `off`) and no session that has not ended
+  has a context in it: an active, settled or ending session keeps it
+  running, so its cookies and storage are never lost to an idle exit. The
+  next call starts it again.
 - If Chromium crashes, each workspace hears of it once as `browser_crashed`:
   from a call in flight at the crash, or else from its next call, which does
-  not run. The call after that runs in a new browser, with the same fresh
-  context and tab ids as after an idle exit.
+  not run. The call after that runs in a new browser: the workspace keeps
+  its token but gets a fresh context, so its tabs, cookies and storage are
+  gone. Tabs in the new browser get ids like `t1@1`, which never repeat an
+  old one.
 
 ### Settings
 
-The tab limits above and the session reaper can also live in
+The tab limits above and the session timings can also live in
 `<state-dir>/settings.toml`, which the daemon reads at start:
 
 ```toml
@@ -123,7 +125,8 @@ exit_idle_after = "off"   # --exit-idle-after, CLAST_BROWSER_EXIT_IDLE_AFTER
 max_loaded = 4            # --max-loaded-tabs, CLAST_BROWSER_MAX_LOADED_TABS; "off" for no cap
 
 [sessions]
-reap_after = "24h"        # --session-reap-after, CLAST_BROWSER_SESSION_REAP_AFTER; "off" never
+settle_after = "60m"      # --session-settle-after, CLAST_BROWSER_SESSION_SETTLE_AFTER; "off" never
+keep_settled = "24h"      # --session-keep-settled, CLAST_BROWSER_SESSION_KEEP_SETTLED; 1h to 30d
 
 [service]
 exit_idle_after = "30m"   # --service-exit-idle-after, CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER; "off" never
@@ -133,7 +136,7 @@ scan_ports = "on"         # --scan-ports, CLAST_BROWSER_SCAN_PORTS; "off" skips 
 port_range = "3000-9999"  # --port-range, CLAST_BROWSER_PORT_RANGE; inclusive TCP ports
 ```
 
-Times are a whole number with `ms`, `s`, `m` or `h`, or `off`.
+Times are a whole number with `ms`, `s`, `m`, `h` or `d`, or `off`.
 
 A flag wins over its variable, the variable over the file, and the file over
 the default. The file's sections are `sessions`, `tabs`, `journal`, `view`
@@ -169,6 +172,7 @@ holding the agent token or a join grant; the person's app does not count.
 clast-browser sessions list             # id state provenance agents tabs created last_call
 clast-browser sessions end w2
 clast-browser sessions cancel-end w2
+clast-browser sessions revive w2
 ```
 
 Times are Unix milliseconds, `-` for no agent call yet. `end_session` puts
@@ -179,8 +183,19 @@ next `hello` with one of those tokens is `unauthorized`, "invalid token". An
 unknown id is `unknown_session`; `cancel_end` on a session that is not ending
 is `bad_request`.
 
-An `mcp_auto` session with no connected agent for `sessions.reap_after`
-(24 h) is ended the same way. Explicit sessions are never reaped.
+A session with no connected agent for `sessions.settle_after` (60 min)
+becomes `settled`: its tabs that no call used for that long unload (others
+follow with the idle unloader), and its cookies and storage stay in the
+running browser. It does not settle while a person controls one of its tabs
+or one of its tabs is being recorded. `revive_session` (owner only), or an
+agent connecting with its token, makes it `active` again: its tabs load their
+last URLs on their next use, still signed in; unsaved form input is lost.
+`revive_session` on a session that is not settled is `bad_request`.
+
+An `mcp_auto` session settled for `sessions.keep_settled` (24 h) is ended
+the same way as `end_session`. Explicit sessions settle but end only by
+`end_session`. Sessions live in the daemon's memory: a restart ends every
+session, settled ones included.
 
 ## Reply identity
 

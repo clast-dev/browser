@@ -88,6 +88,10 @@ impl Tabs {
         self.open.len()
     }
 
+    pub(crate) fn is_open(&self, tab: &str) -> bool {
+        self.open.iter().any(|id| id == tab)
+    }
+
     pub(crate) fn contains(&self, tab: &str) -> bool {
         self.open.iter().any(|id| id == tab) || self.reason(tab).is_some()
     }
