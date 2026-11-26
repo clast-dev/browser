@@ -123,6 +123,34 @@ async fn endpoint_mints_a_hosted_workspace_and_reuses_an_explicit_token() {
     assert_eq!(owner.create_workspace().await.unwrap().workspace, "w2");
 }
 
+/// Ending a hosted session closes its tabs in the host app before the
+/// host's connection goes (#905, codex review on 10832f00).
+#[tokio::test]
+async fn ending_a_hosted_session_closes_its_tabs_in_the_host() {
+    let env = start().await;
+    env.service.set_end_grace(Duration::ZERO);
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut agent = env.client(&token).await;
+    agent.open_tab(None).await.unwrap();
+
+    let mut owner = env.client(&env.owner).await;
+    let id = owner.list_sessions().await.unwrap()[0].id.clone();
+    owner.end_session(&id).await.unwrap();
+    within("the host closes the tab", async {
+        while !host.calls().contains(&HostOp::CloseTab) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    within("the session closes", async {
+        while !owner.list_sessions().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
 /// The app side: a fake context behind a host connection.
 struct FakeHost {
     ctx: Arc<FakeContext>,

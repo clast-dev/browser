@@ -91,6 +91,16 @@ impl Endpoint {
         Ok(self.owner().await?.create_workspace().await?.token)
     }
 
+    /// [`Endpoint::workspace_token`] for the MCP server: a workspace it
+    /// mints is marked `mcp_auto`, so the service ends it once no agent has
+    /// been connected for a while.
+    pub async fn auto_workspace_token(&self) -> Result<String> {
+        if let Some(token) = &self.token {
+            return Ok(token.clone());
+        }
+        Ok(self.owner().await?.create_auto_workspace().await?.token)
+    }
+
     /// The token an app acting for the person uses: the configured host
     /// token, else the configured workspace token, else a new workspace's
     /// host token (which alone may take tabs over).
@@ -130,6 +140,21 @@ impl Endpoint {
     /// The running service's effective settings, read with the owner token.
     pub async fn settings(&self) -> Result<Vec<crate::settings::Setting>> {
         self.owner().await?.settings().await
+    }
+
+    /// Every workspace, read with the owner token.
+    pub async fn list_sessions(&self) -> Result<Vec<crate::SessionInfo>> {
+        self.owner().await?.list_sessions().await
+    }
+
+    /// Starts ending session `id`, with the owner token.
+    pub async fn end_session(&self, id: &str) -> Result<()> {
+        self.owner().await?.end_session(id).await
+    }
+
+    /// Restores the ending session `id`, with the owner token.
+    pub async fn cancel_end(&self, id: &str) -> Result<()> {
+        self.owner().await?.cancel_end(id).await
     }
 
     async fn owner(&self) -> Result<Client> {

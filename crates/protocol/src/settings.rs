@@ -3,14 +3,17 @@
 //!
 //! ```toml
 //! [tabs]
-//! unload_idle_after = "10m"   # 500ms, 90s, 10m, or "off"
+//! unload_idle_after = "10m"   # 500ms, 90s, 10m, 24h, or "off"
 //! exit_idle_after = "30m"
 //! max_loaded = 4              # or "off": no cap
+//!
+//! [sessions]
+//! reap_after = "24h"          # an idle mcp_auto session ends after this
 //! ```
 //!
 //! The sections are `sessions`, `tabs`, `journal`, `view` and `newtab`;
-//! only `tabs` has keys so far. An unknown section or key, or a bad value,
-//! is [`Invalid`], naming the key, and the service refuses to start. Each
+//! only `sessions` and `tabs` have keys so far. An unknown section or key,
+//! or a bad value, is [`Invalid`], naming the key, and the service refuses to start. Each
 //! setting comes from its flag, else its environment variable, else the
 //! file, else its default ([`resolve`]).
 
@@ -30,10 +33,16 @@ pub enum Key {
     UnloadIdleAfter,
     ExitIdleAfter,
     MaxLoaded,
+    ReapAfter,
 }
 
 impl Key {
-    pub const ALL: [Key; 3] = [Key::UnloadIdleAfter, Key::ExitIdleAfter, Key::MaxLoaded];
+    pub const ALL: [Key; 4] = [
+        Key::UnloadIdleAfter,
+        Key::ExitIdleAfter,
+        Key::MaxLoaded,
+        Key::ReapAfter,
+    ];
 
     /// `section.key`, as the file and `clast-browser config` name it.
     pub fn name(self) -> &'static str {
@@ -41,6 +50,7 @@ impl Key {
             Key::UnloadIdleAfter => "tabs.unload_idle_after",
             Key::ExitIdleAfter => "tabs.exit_idle_after",
             Key::MaxLoaded => "tabs.max_loaded",
+            Key::ReapAfter => "sessions.reap_after",
         }
     }
 
@@ -50,6 +60,7 @@ impl Key {
             Key::UnloadIdleAfter => "--unload-idle-after",
             Key::ExitIdleAfter => "--exit-idle-after",
             Key::MaxLoaded => "--max-loaded-tabs",
+            Key::ReapAfter => "--session-reap-after",
         }
     }
 
@@ -59,6 +70,7 @@ impl Key {
             Key::UnloadIdleAfter => "CLAST_BROWSER_UNLOAD_IDLE_AFTER",
             Key::ExitIdleAfter => "CLAST_BROWSER_EXIT_IDLE_AFTER",
             Key::MaxLoaded => "CLAST_BROWSER_MAX_LOADED_TABS",
+            Key::ReapAfter => "CLAST_BROWSER_SESSION_REAP_AFTER",
         }
     }
 
@@ -67,6 +79,7 @@ impl Key {
             Key::UnloadIdleAfter => "10m",
             Key::ExitIdleAfter => "30m",
             Key::MaxLoaded => "off",
+            Key::ReapAfter => "24h",
         }
     }
 
@@ -77,7 +90,9 @@ impl Key {
     /// Checks `text` for this key. `None` is `off`.
     pub fn parse(self, text: &str) -> Result<Parsed, String> {
         match self {
-            Key::UnloadIdleAfter | Key::ExitIdleAfter => parse_time(text).map(Parsed::Time),
+            Key::UnloadIdleAfter | Key::ExitIdleAfter | Key::ReapAfter => {
+                parse_time(text).map(Parsed::Time)
+            }
             Key::MaxLoaded => parse_count(text).map(Parsed::Count),
         }
     }
@@ -92,9 +107,9 @@ pub enum Parsed {
     Count(Option<usize>),
 }
 
-/// `500ms`, `90s`, `10m` → that duration; `off` → never.
+/// `500ms`, `90s`, `10m`, `24h` → that duration; `off` → never.
 fn parse_time(text: &str) -> Result<Option<Duration>, String> {
-    let bad = || format!("wants a time like 500ms, 90s or 10m, or off; got {text:?}");
+    let bad = || format!("wants a time like 500ms, 90s, 10m or 24h, or off; got {text:?}");
     if text == "off" {
         return Ok(None);
     }
@@ -107,6 +122,7 @@ fn parse_time(text: &str) -> Result<Option<Duration>, String> {
         "ms" => Duration::from_millis(n),
         "s" => Duration::from_secs(n),
         "m" => Duration::from_secs(n.checked_mul(60).ok_or_else(bad)?),
+        "h" => Duration::from_secs(n.checked_mul(3600).ok_or_else(bad)?),
         _ => return Err(bad()),
     };
     if d.is_zero() {
@@ -357,8 +373,19 @@ mod tests {
         assert_eq!(parse("500ms"), Ok(Some(Duration::from_millis(500))));
         assert_eq!(parse("90s"), Ok(Some(Duration::from_secs(90))));
         assert_eq!(parse("10m"), Ok(Some(Duration::from_secs(600))));
+        assert_eq!(parse("24h"), Ok(Some(Duration::from_secs(86400))));
         assert_eq!(parse("off"), Ok(None));
-        for bad in ["", "10", "0s", "1h", "s", "-1s", "307445734561825861m"] {
+        for bad in [
+            "",
+            "10",
+            "0s",
+            "0h",
+            "1d",
+            "s",
+            "-1s",
+            "307445734561825861m",
+            "5124095576030432h",
+        ] {
             assert!(parse(bad).is_err(), "{bad:?} accepted");
         }
     }
@@ -453,7 +480,7 @@ mod tests {
         let before = read();
         for (key, value, named) in [
             ("tabs.max_loaded", "0", "tabs.max_loaded"),
-            ("tabs.exit_idle_after", "1h", "tabs.exit_idle_after"),
+            ("tabs.exit_idle_after", "1d", "tabs.exit_idle_after"),
             ("tabs.nope", "1", "tabs.nope"),
         ] {
             match set(&state, key, value) {

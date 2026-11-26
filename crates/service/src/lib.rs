@@ -26,8 +26,8 @@ use clast_browser_protocol::settings::Setting;
 use clast_browser_protocol::{
     Area, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog, DialogKind,
     ErrorBody, ErrorCode, Joinable, Level, NetworkLog, NetworkRequest, Notice, Op, Outcome,
-    PROTOCOL_VERSION, Reply, ReplyIdentity, ResponseBody, Role, ServerMessage, Snapshot, TabEntry,
-    Untrusted, Usage, WorkspaceEngine, monotonic_now_ms,
+    PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity, ResponseBody, Role, ServerMessage,
+    SessionInfo, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine, monotonic_now_ms,
 };
 use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
 use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
@@ -51,6 +51,7 @@ mod pairing;
 mod receipts;
 mod scope;
 mod secrets;
+mod sessions;
 mod tab_lifecycle;
 mod uploads;
 mod workflow;
@@ -173,6 +174,10 @@ pub struct Service<E: Engine> {
     hold_timeout: std::sync::Mutex<Duration>,
     receipt_limits: std::sync::Mutex<receipts::Limits>,
     settings: Vec<Setting>,
+    /// How long an ending session waits before it closes.
+    end_grace: std::sync::Mutex<Duration>,
+    /// For the tasks that close a session after its grace.
+    me: std::sync::Weak<Self>,
 }
 
 /// What a token grants in a service on engine `E`.
@@ -281,6 +286,8 @@ struct WorkspaceEntry<C> {
     uploads: uploads::Uploads,
     /// What became of the changes its clients sent with action ids.
     receipts: receipts::Receipts,
+    /// Its provenance, agents and whether it is ending.
+    session: Arc<sessions::Session>,
 }
 
 /// An event as a workspace's stream records it. A browser's exit carries
@@ -536,7 +543,7 @@ impl<E: Engine> Service<E> {
     /// A service around a running engine. Returns it with the owner token.
     pub fn with_config(engine: E, config: Config<E>) -> (Arc<Self>, String) {
         let owner = random_hex();
-        let service = Self {
+        let service = Arc::new_cyclic(|me| Self {
             capabilities: engine.capabilities(),
             engine_name: engine.name(),
             browser: tokio::sync::Mutex::new(Slot {
@@ -565,8 +572,10 @@ impl<E: Engine> Service<E> {
             hold_timeout: std::sync::Mutex::new(holds::HOLD_TIMEOUT),
             receipt_limits: std::sync::Mutex::default(),
             settings: config.settings,
-        };
-        (Arc::new(service), owner)
+            end_grace: std::sync::Mutex::new(sessions::END_GRACE),
+            me: me.clone(),
+        });
+        (service, owner)
     }
 
     /// The running browser, started again if the last one ended. A crashed
@@ -675,6 +684,10 @@ impl<E: Engine> Service<E> {
         browser: &Running<E>,
     ) -> Result<(Arc<Ctx<E::Context>>, u32, Option<Notice>), ErrorBody> {
         let mut b = ws.binding.lock().await;
+        // A call that was running when its session closed gets no new context.
+        if ws.session.is_closed() {
+            return Err(err(ErrorCode::Unauthorized, "invalid token"));
+        }
         if let Some((generation, context)) = &b.context
             && *generation == browser.generation
         {
@@ -858,6 +871,7 @@ impl<E: Engine> Service<E> {
                     }
                     Err(e) => return reject(write, ErrorCode::BadRequest, e).await,
                 };
+                agent_called(grant);
                 let tab = match &op {
                     Op::NoteClaim { tab } | Op::NoteRelease { tab } => Some(canonical_tab(tab)),
                     _ => None,
@@ -1065,19 +1079,27 @@ impl<E: Engine> Service<E> {
                 workspace: w.id.clone(),
             },
         };
+        // Counted before the welcome, so a client that has connected is
+        // already listed.
+        let closed = match &grant {
+            Grant::Workspace(w, _) => Some(w.session.watch()),
+            _ => None,
+        };
+        let _agent = match &grant {
+            Grant::Workspace(w, Access::Agent | Access::Paired(_)) => Some(w.session.connected()),
+            _ => None,
+        };
         send(&mut write, &ServerMessage::Welcome { role }).await?;
         let conn = self
             .next_connection
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let requests = self.requests(&grant, conn, reader, ahead, write);
-        // Revoking a grant closes its connections: dropping the requests
-        // drops the socket.
-        let served = match revoked {
-            Some(mut revoked) => tokio::select! {
-                served = requests => served,
-                _ = revoked.wait_for(|r| *r) => Ok(()),
-            },
-            None => requests.await,
+        // Revoking a grant, or closing the workspace, closes its
+        // connections: dropping the requests drops the socket.
+        let served = tokio::select! {
+            served = requests => served,
+            () = flagged(revoked) => Ok(()),
+            () = flagged(closed) => Ok(()),
         };
         if let Grant::Workspace(w, _) = &grant {
             w.events.claims.release_all(conn, |e| w.events.send(e));
@@ -1112,9 +1134,9 @@ impl<E: Engine> Service<E> {
             return reject(&mut write, ErrorCode::BadRequest, e).await;
         }
         let grant = self.grants.read().await.get(&digest(token)).cloned();
-        let (workspace, hosted) = match grant {
+        let (workspace, hosted, closed) = match grant {
             Some(Grant::Workspace(w, Access::Host)) => match &w.hosted {
-                Some(h) => (w.id.clone(), h.clone()),
+                Some(h) => (w.id.clone(), h.clone(), w.session.watch()),
                 None => {
                     let e = "this workspace is not hosted";
                     return reject(&mut write, ErrorCode::Forbidden, e).await;
@@ -1227,6 +1249,7 @@ impl<E: Engine> Service<E> {
                     }
                 }
             } => return written,
+            () = flagged(Some(closed)) => None,
         };
         match refused {
             Some((code, message)) => reject(&mut write, code, message).await,
@@ -1260,6 +1283,7 @@ impl<E: Engine> Service<E> {
                 }
                 Err(e) => return reject(&mut write, ErrorCode::BadRequest, e).await,
             };
+            agent_called(grant);
             // With an action id these fall through to its refusal below.
             if let (Op::Subscribe, Grant::Workspace(w, access)) = (&op, grant)
                 && action.is_none()
@@ -1320,7 +1344,7 @@ impl<E: Engine> Service<E> {
             // for the next message, so the watch never stops.
             let tab = tab_of(&mut op).map(|t| canonical_tab(t));
             let creating = match &op {
-                Op::CreateWorkspace { engine } => Some(self.initial_identity(engine.is_some())),
+                Op::CreateWorkspace { engine, .. } => Some(self.initial_identity(engine.is_some())),
                 _ => None,
             };
             // The receipt starts before the call and, should the client hang
@@ -1489,8 +1513,15 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("only a connection that sent pair asks to join");
                 return (Err(denied), None);
             }
-            (Grant::Owner, Op::CreateWorkspace { engine }) => {
-                return (self.create_workspace(engine).await, None);
+            (Grant::Owner, Op::CreateWorkspace { engine, provenance }) => {
+                return (self.create_workspace(engine, provenance).await, None);
+            }
+            (Grant::Owner, Op::ListSessions) => return (Ok(self.list_sessions().await), None),
+            (Grant::Owner, Op::EndSession { id }) => {
+                return (self.end_session(&id).await.map(|()| Reply::Done), None);
+            }
+            (Grant::Owner, Op::CancelEnd { id }) => {
+                return (self.cancel_end(&id).await.map(|()| Reply::Done), None);
             }
             (Grant::Owner, Op::Settings) => {
                 let settings = self.settings.clone();
@@ -1504,6 +1535,18 @@ impl<E: Engine> Service<E> {
             (Grant::Workspace(..), Op::Settings) => {
                 let denied = forbidden("only the owner token reads the service's settings");
                 return (Err(denied), None);
+            }
+            (
+                Grant::Workspace(..),
+                Op::ListSessions | Op::EndSession { .. } | Op::CancelEnd { .. },
+            ) => {
+                let denied = forbidden("only the owner token manages sessions");
+                return (Err(denied), None);
+            }
+            // A closed session's connections stay up only while its tabs
+            // close; they run nothing more.
+            (Grant::Workspace(w, _), _) if w.session.is_closed() => {
+                return (Err(err(ErrorCode::Unauthorized, "invalid token")), None);
             }
             (Grant::Workspace(w, access), op) => (w, access, op),
         };
@@ -1732,6 +1775,9 @@ impl<E: Engine> Service<E> {
         match op {
             Op::CreateWorkspace { .. }
             | Op::Settings
+            | Op::ListSessions
+            | Op::EndSession { .. }
+            | Op::CancelEnd { .. }
             | Op::ListJoinable
             | Op::RequestJoin { .. }
             | Op::SetJoinable { .. }
@@ -2814,7 +2860,11 @@ impl<E: Engine> Service<E> {
         }
     }
 
-    async fn create_workspace(&self, engine: Option<WorkspaceEngine>) -> Result<Reply, ErrorBody> {
+    async fn create_workspace(
+        &self,
+        engine: Option<WorkspaceEngine>,
+        provenance: Option<Provenance>,
+    ) -> Result<Reply, ErrorBody> {
         let _active = Active::enter(&self.activity);
         let events = Stream::new();
         let tabs = Arc::new(std::sync::Mutex::new(tab_lifecycle::Tabs::default()));
@@ -2867,6 +2917,7 @@ impl<E: Engine> Service<E> {
             pairing: pairing::Pairing::default(),
             uploads: uploads::Uploads::default(),
             receipts: receipts::Receipts::default(),
+            session: sessions::Session::new(provenance.unwrap_or(Provenance::Explicit)),
         });
         let (token, host_token) = (random_hex(), random_hex());
         let mut grants = self.grants.write().await;
@@ -2880,6 +2931,132 @@ impl<E: Engine> Service<E> {
             token,
             host_token,
         })
+    }
+
+    /// How long an ending session waits for [`Op::CancelEnd`] (10 s unless
+    /// set), for sessions that start ending from now on.
+    #[doc(hidden)]
+    pub fn set_end_grace(&self, grace: Duration) {
+        *lock(&self.end_grace) = grace;
+    }
+
+    async fn find_session(
+        &self,
+        id: &str,
+    ) -> Result<Arc<WorkspaceEntry<Ctx<E::Context>>>, ErrorBody> {
+        let found = workspaces(&*self.grants.read().await)
+            .into_iter()
+            .find(|w| w.id == id);
+        found.ok_or_else(|| err(ErrorCode::UnknownSession, "no workspace has that id"))
+    }
+
+    async fn list_sessions(&self) -> Reply {
+        let mut all = workspaces(&*self.grants.read().await);
+        all.sort_by(|a, b| (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id)));
+        let sessions = all
+            .iter()
+            .map(|w| {
+                let (agents, last_call_ms, state) = w.session.report();
+                SessionInfo {
+                    id: w.id.clone(),
+                    created_ms: w.session.created_ms,
+                    last_call_ms,
+                    agents,
+                    tabs: lock(&w.tabs).count() as u64,
+                    provenance: w.session.provenance,
+                    state,
+                }
+            })
+            .collect();
+        Reply::Sessions { sessions }
+    }
+
+    async fn end_session(&self, id: &str) -> Result<(), ErrorBody> {
+        self.begin_end(&self.find_session(id).await?);
+        Ok(())
+    }
+
+    async fn cancel_end(&self, id: &str) -> Result<(), ErrorBody> {
+        let ws = self.find_session(id).await?;
+        ws.session
+            .cancel_end()
+            .map_err(|_| err(ErrorCode::BadRequest, "that session is not ending"))
+    }
+
+    /// Puts an active session in `ending`; [`Service::close_session`] closes
+    /// it after the grace unless the owner cancels.
+    fn begin_end(&self, ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>) {
+        let grace = *lock(&self.end_grace);
+        let (service, ws2) = (self.me.clone(), ws.clone());
+        ws.session.begin_end(|| {
+            tokio::spawn(async move {
+                tokio::time::sleep(grace).await;
+                if let Some(service) = service.upgrade() {
+                    service.close_session(&ws2).await;
+                }
+            })
+            .abort_handle()
+        });
+    }
+
+    /// The end of an `ending` session: its tokens go, its open connections
+    /// close, then its tabs and context.
+    async fn close_session(&self, ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>) {
+        if !ws.session.close() {
+            return;
+        }
+        self.grants
+            .write()
+            .await
+            .retain(|_, g| !matches!(g, Grant::Workspace(w, _) if Arc::ptr_eq(w, ws)));
+        let context = {
+            let mut b = ws.binding.lock().await;
+            b.forwarder = None;
+            b.context.take().map(|(_, c)| c)
+        };
+        let context = context.or_else(|| ws.hosted.clone().map(|h| Arc::new(Ctx::Hosted(h))));
+        // Tabs close before the hang-up: a hosted tab closes only over its
+        // host's connection. Bounded, so a stuck close cannot keep the
+        // session's sockets open.
+        // New requests are refused once closed; a few passes catch a tab an
+        // open already under way added after the first list.
+        let close_tabs = async {
+            let Some(context) = &context else { return };
+            for _ in 0..3 {
+                match context.list_tabs().await {
+                    Ok(tabs) if !tabs.is_empty() => {
+                        for (tab, _) in tabs {
+                            let _ = context.close_tab(&tab).await;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(sessions::CLOSE_TABS_WITHIN, close_tabs).await;
+        ws.session.hang_up();
+    }
+
+    /// Ends every `mcp_auto` session that has had no agent connected for
+    /// `after`. Checks every quarter of `after`, at least every minute; runs
+    /// until dropped.
+    pub async fn reap_sessions(self: Arc<Self>, after: Duration) {
+        let mut tick = tokio::time::interval(check_period(after));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.reap_once(after).await;
+        }
+    }
+
+    /// One pass of [`Service::reap_sessions`].
+    pub async fn reap_once(&self, after: Duration) {
+        for w in workspaces(&*self.grants.read().await) {
+            let idle = w.session.idle_for();
+            if w.session.provenance == Provenance::McpAuto && idle.is_some_and(|d| d >= after) {
+                self.begin_end(&w);
+            }
+        }
     }
 
     /// How long a join request waits for the person (60 s unless set).
@@ -3031,6 +3208,23 @@ impl<E: Engine> Service<E> {
             _ => return None,
         };
         Some(reply)
+    }
+}
+
+/// Records a request from an agent's connection as its session's last call.
+fn agent_called<C>(grant: &Grant<C>) {
+    if let Grant::Workspace(w, Access::Agent | Access::Paired(_)) = grant {
+        w.session.called();
+    }
+}
+
+/// Completes when `watch` turns true; never without one.
+async fn flagged(watch: Option<tokio::sync::watch::Receiver<bool>>) {
+    match watch {
+        Some(mut watch) => {
+            let _ = watch.wait_for(|v| *v).await;
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -3838,6 +4032,9 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::SelectTab { tab } => Some(tab),
         Op::CreateWorkspace { .. }
         | Op::Settings
+        | Op::ListSessions
+        | Op::EndSession { .. }
+        | Op::CancelEnd { .. }
         | Op::OpenTab { .. }
         | Op::ListTabs
         | Op::Usage
@@ -3905,6 +4102,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteClaims { .. } => None,
         Op::CreateWorkspace { .. }
         | Op::Settings
+        | Op::ListSessions
+        | Op::EndSession { .. }
+        | Op::CancelEnd { .. }
         | Op::OpenTab { .. }
         | Op::TabInfo { .. }
         | Op::ListTabs
@@ -3953,6 +4153,9 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Receipt { .. } => return None,
         Op::CreateWorkspace { .. }
         | Op::Settings
+        | Op::ListSessions
+        | Op::EndSession { .. }
+        | Op::CancelEnd { .. }
         | Op::Workflow { .. }
         | Op::Evidence { .. }
         | Op::NoteSend

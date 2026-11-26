@@ -1,0 +1,65 @@
+//! #905: `sessions list|end|cancel-end` use the owner token from the state
+//! directory, against a running service.
+
+use clast_browser_engine::fake::FakeEngine;
+use clast_browser_sdk::Client;
+use clast_browser_service::Service;
+
+/// Runs the CLI against `state_dir`: exit code, stdout, stderr.
+async fn run(state_dir: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_clast-browser"))
+        .args(args)
+        .env_clear()
+        .env("CLAST_BROWSER_STATE_DIR", state_dir)
+        .output()
+        .await
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn list_end_and_cancel_end_reach_the_running_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (service, owner) = Service::new(FakeEngine, state.join("files"));
+    service.set_end_grace(std::time::Duration::from_secs(60));
+    std::fs::write(state.join("owner-token"), &owner).unwrap();
+    let socket = state.join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(service.serve(listener));
+
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    owner.create_workspace().await.unwrap();
+    let auto = owner.create_auto_workspace().await.unwrap();
+    let mut agent = Client::connect(&socket, &auto.token).await.unwrap();
+    agent.open_tab(None).await.unwrap();
+
+    let (code, out, err) = run(state, &["sessions", "list"]).await;
+    assert_eq!(code, 0, "{err}");
+    let rows: Vec<Vec<&str>> = out.lines().map(|l| l.split('\t').collect()).collect();
+    assert_eq!(rows.len(), 2, "{out}");
+    assert_eq!(rows[0][..5], ["w1", "active", "explicit", "0", "0"]);
+    assert_eq!(rows[0][6], "-", "no agent call yet");
+    assert_eq!(rows[1][..5], ["w2", "active", "mcp_auto", "1", "1"]);
+    assert!(rows[1][5].parse::<u64>().is_ok(), "{out}");
+    assert!(rows[1][6].parse::<u64>().is_ok(), "{out}");
+
+    let (code, _, err) = run(state, &["sessions", "end", "w2"]).await;
+    assert_eq!(code, 0, "{err}");
+    let (_, out, _) = run(state, &["sessions", "list"]).await;
+    assert!(out.contains("w2\tending\t"), "{out}");
+    let (code, _, err) = run(state, &["sessions", "cancel-end", "w2"]).await;
+    assert_eq!(code, 0, "{err}");
+    let (_, out, _) = run(state, &["sessions", "list"]).await;
+    assert!(out.contains("w2\tactive\t"), "{out}");
+
+    let (code, _, err) = run(state, &["sessions", "end", "w9"]).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("no workspace has that id"), "{err}");
+    let (code, _, err) = run(state, &["sessions", "end"]).await;
+    assert_eq!(code, 2, "{err}");
+}

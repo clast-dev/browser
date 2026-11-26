@@ -84,6 +84,10 @@ impl Tabs {
             .find_map(|(id, reason)| (id == tab).then_some(*reason))
     }
 
+    pub(crate) fn count(&self) -> usize {
+        self.open.len()
+    }
+
     pub(crate) fn contains(&self, tab: &str) -> bool {
         self.open.iter().any(|id| id == tab) || self.reason(tab).is_some()
     }

@@ -33,7 +33,8 @@ The first start downloads the pinned Chromium ([docs/chromium.md](docs/chromium.
 into the user cache directory. Override the location with `--cache-dir` or
 `CLAST_BROWSER_CACHE`; `--chrome PATH` uses another build.
 The owner token is in `<state-dir>/owner-token`. An owner connection can only
-create workspaces and read the daemon's [settings](#settings). Each workspace comes with two tokens: `token` for agents and
+create workspaces, read the daemon's [settings](#settings) and list and end
+[sessions](#sessions). Each workspace comes with two tokens: `token` for agents and
 `host_token` for the person's app, which alone attaches as host, takes tabs
 over and admits agents ([Joining by approval](#joining-by-approval)). Set
 `CLAST_BROWSER_NO_SANDBOX=1` where the kernel blocks Chromium's sandbox, such as
@@ -76,19 +77,24 @@ Limits:
 
 ### Settings
 
-The tab limits above can also live in `<state-dir>/settings.toml`, which the
-daemon reads at start:
+The tab limits above and the session reaper can also live in
+`<state-dir>/settings.toml`, which the daemon reads at start:
 
 ```toml
 [tabs]
 unload_idle_after = "90s" # --unload-idle-after, CLAST_BROWSER_UNLOAD_IDLE_AFTER
 exit_idle_after = "off"   # --exit-idle-after, CLAST_BROWSER_EXIT_IDLE_AFTER
 max_loaded = 4            # --max-loaded-tabs, CLAST_BROWSER_MAX_LOADED_TABS; "off" for no cap
+
+[sessions]
+reap_after = "24h"        # --session-reap-after, CLAST_BROWSER_SESSION_REAP_AFTER; "off" never
 ```
+
+Times are a whole number with `ms`, `s`, `m` or `h`, or `off`.
 
 A flag wins over its variable, the variable over the file, and the file over
 the default. The file's sections are `sessions`, `tabs`, `journal`, `view`
-and `newtab`; only `tabs` has keys so far. An unknown section or key, or a bad
+and `newtab`; only `sessions` and `tabs` have keys so far. An unknown section or key, or a bad
 value in the file, a flag or a variable, refuses the start with
 `config_invalid: KEY: ...`.
 
@@ -103,6 +109,31 @@ it started with. With no daemon running they show the file and the defaults.
 `set` checks the value and replaces the file in one rename, keeping its other
 keys and comments; a bad value leaves the file as it was. The daemon picks the
 change up at its next start.
+
+## Sessions
+
+Every workspace is a session. `list_sessions` (owner only) shows each one's
+id, created time, last agent call, connected agents, open tabs, `state` and
+provenance: `mcp_auto` for a workspace the MCP server made itself because no
+token was configured, else `explicit`. Connected agents are open connections
+holding the agent token or a join grant; the person's app does not count.
+
+```sh
+clast-browser sessions list             # id state provenance agents tabs created last_call
+clast-browser sessions end w2
+clast-browser sessions cancel-end w2
+```
+
+Times are Unix milliseconds, `-` for no agent call yet. `end_session` puts
+the session in `ending` for 10 s; calls keep working and `cancel_end`
+restores it. After that the service closes its tabs and context, removes its
+tokens (agent, host and join grants) and closes its open connections. The
+next `hello` with one of those tokens is `unauthorized`, "invalid token". An
+unknown id is `unknown_session`; `cancel_end` on a session that is not ending
+is `bad_request`.
+
+An `mcp_auto` session with no connected agent for `sessions.reap_after`
+(24 h) is ended the same way. Explicit sessions are never reaped.
 
 ## Reply identity
 

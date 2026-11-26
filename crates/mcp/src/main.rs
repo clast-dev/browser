@@ -967,7 +967,7 @@ impl Session {
         // Let a headless mint finish even if the caller is cancelled after dispatch.
         let endpoint = self.endpoint.clone();
         tokio::spawn(async move {
-            let minted = endpoint.workspace_token().await?;
+            let minted = endpoint.auto_workspace_token().await?;
             *slot = Some(minted.clone());
             Ok(minted)
         })

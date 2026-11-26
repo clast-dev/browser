@@ -836,10 +836,25 @@ pub enum Op {
     CreateWorkspace {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         engine: Option<WorkspaceEngine>,
+        /// Who made it; absent: [`Provenance::Explicit`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provenance: Option<Provenance>,
     },
     /// Owner only. The service's effective settings and where each came
     /// from ([`settings`]).
     Settings,
+    /// Owner only: every workspace, as a [`SessionInfo`].
+    ListSessions,
+    /// Owner only: puts the session in [`SessionState::Ending`]. Ten seconds
+    /// later its tabs and context close, its tokens stop working and its
+    /// open connections close, unless [`Op::CancelEnd`] came first.
+    EndSession {
+        id: String,
+    },
+    /// Owner only: a session that is ending works on as before.
+    CancelEnd {
+        id: String,
+    },
     OpenTab {
         url: Option<String>,
     },
@@ -1267,6 +1282,44 @@ pub enum Op {
     RevokeGrant {
         grant: String,
     },
+}
+
+/// How a workspace came to be.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Provenance {
+    /// The MCP server made it because no token was configured. Such a
+    /// session with no connected agent for long enough is ended.
+    McpAuto,
+    /// Anyone else asked for it; never ended for being idle.
+    Explicit,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Active,
+    /// [`Op::EndSession`] came and [`Op::CancelEnd`] has not; calls still work.
+    Ending,
+}
+
+/// A workspace as [`Op::ListSessions`] reports it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionInfo {
+    /// The workspace's id.
+    pub id: String,
+    /// Unix milliseconds.
+    pub created_ms: u64,
+    /// When a connection holding an agent token (or a join grant) last sent
+    /// a request, in Unix milliseconds; none yet when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_call_ms: Option<u64>,
+    /// Open connections holding an agent token or a join grant. The host
+    /// app's do not count.
+    pub agents: u64,
+    pub tabs: u64,
+    pub provenance: Provenance,
+    pub state: SessionState,
 }
 
 /// A workspace agents may ask to join ([`Op::ListJoinable`]).
@@ -2129,6 +2182,9 @@ pub enum Reply {
     Settings {
         settings: Vec<settings::Setting>,
     },
+    Sessions {
+        sessions: Vec<SessionInfo>,
+    },
 }
 
 /// The longest action id a request may carry.
@@ -2633,6 +2689,8 @@ pub enum ErrorCode {
     NotJoinable,
     /// No pending join request, or no grant, has that id.
     UnknownJoin,
+    /// No workspace has that id ([`Op::EndSession`], [`Op::CancelEnd`]).
+    UnknownSession,
     /// The request's action id names a receipt the workspace still holds
     /// ([`Op::Receipt`]): nothing ran. Look the receipt up instead.
     DuplicateAction,
@@ -2916,10 +2974,17 @@ mod tests {
     fn host_messages_on_the_wire() {
         let plain = r#"{"op":"create_workspace"}"#;
         let op = serde_json::from_str::<Op>(plain).unwrap();
-        assert_eq!(op, Op::CreateWorkspace { engine: None });
+        assert_eq!(
+            op,
+            Op::CreateWorkspace {
+                engine: None,
+                provenance: None
+            }
+        );
         assert_eq!(serde_json::to_string(&op).unwrap(), plain);
         let hosted = Op::CreateWorkspace {
             engine: Some(WorkspaceEngine::Hosted),
+            provenance: None,
         };
         let line = serde_json::to_string(&hosted).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"hosted"}"#);
@@ -3061,9 +3126,42 @@ mod tests {
             (ErrorCode::HostGone, "host_gone"),
             (ErrorCode::NotJoinable, "not_joinable"),
             (ErrorCode::UnknownJoin, "unknown_join"),
+            (ErrorCode::UnknownSession, "unknown_session"),
         ] {
             assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{wire}\""));
         }
+    }
+
+    #[test]
+    fn session_messages_on_the_wire() {
+        let auto = Op::CreateWorkspace {
+            engine: None,
+            provenance: Some(Provenance::McpAuto),
+        };
+        let line = serde_json::to_string(&auto).unwrap();
+        assert_eq!(line, r#"{"op":"create_workspace","provenance":"mcp_auto"}"#);
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), auto);
+        let end = Op::EndSession { id: "w1".into() };
+        assert_eq!(
+            serde_json::to_string(&end).unwrap(),
+            r#"{"op":"end_session","id":"w1"}"#
+        );
+        let info = SessionInfo {
+            id: "w1".into(),
+            created_ms: 5,
+            last_call_ms: None,
+            agents: 1,
+            tabs: 2,
+            provenance: Provenance::Explicit,
+            state: SessionState::Ending,
+        };
+        let reply = Reply::Sessions {
+            sessions: vec![info],
+        };
+        assert_eq!(
+            serde_json::to_string(&reply).unwrap(),
+            r#"{"kind":"sessions","sessions":[{"id":"w1","created_ms":5,"agents":1,"tabs":2,"provenance":"explicit","state":"ending"}]}"#
+        );
     }
 
     #[test]

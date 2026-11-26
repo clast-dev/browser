@@ -31,9 +31,9 @@ pub use clast_browser_protocol::{
     ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep, GrantEntry,
     JoinEnd, Joinable, Level, LoadState, LoadTimings, LongTask, MAX_EXTRACT_BYTES, MAX_SLEEP_MS,
     MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer, NoteImage, NoteMarkers,
-    NoteStatus, Notice, Recording, ResponseBody, Role, Snapshot, SnapshotScope, Step, Target,
-    TraceSummary, Untrusted, Usage, WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep,
-    WorkspaceEngine,
+    NoteStatus, Notice, Provenance, Recording, ResponseBody, Role, SessionInfo, SessionState,
+    Snapshot, SnapshotScope, Step, Target, TraceSummary, Untrusted, Usage, WORKFLOW_DEADLINE_MS,
+    WorkflowReport, WorkflowStep, WorkspaceEngine,
 };
 pub use clast_browser_protocol::{BrowserMode, CloseReason, ReplyIdentity};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
@@ -389,18 +389,33 @@ impl Client {
 
     /// Owner only: a new isolated workspace in the shared browser.
     pub async fn create_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(None).await
+        self.new_workspace(None, Provenance::Explicit).await
+    }
+
+    /// Owner only: [`Client::create_workspace`] for a workspace the MCP
+    /// server makes because no token was configured: the service ends it
+    /// once no agent has been connected for `sessions.reap_after`.
+    pub async fn create_auto_workspace(&mut self) -> Result<WorkspaceGrant> {
+        self.new_workspace(None, Provenance::McpAuto).await
     }
 
     /// Owner only: a new workspace whose tabs live in an app that connects
     /// as its host ([`host::Host::connect`]) with the grant's host token.
     /// Calls answer [`ErrorCode::HostUnavailable`] until one does.
     pub async fn create_hosted_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(Some(WorkspaceEngine::Hosted)).await
+        self.new_workspace(Some(WorkspaceEngine::Hosted), Provenance::Explicit)
+            .await
     }
 
-    async fn new_workspace(&mut self, engine: Option<WorkspaceEngine>) -> Result<WorkspaceGrant> {
-        match self.request(Op::CreateWorkspace { engine }).await? {
+    async fn new_workspace(
+        &mut self,
+        engine: Option<WorkspaceEngine>,
+        provenance: Provenance,
+    ) -> Result<WorkspaceGrant> {
+        // Absent on the wire means explicit, as for clients before sessions.
+        let provenance = (provenance != Provenance::Explicit).then_some(provenance);
+        let op = Op::CreateWorkspace { engine, provenance };
+        match self.request(op).await? {
             Reply::Workspace {
                 workspace,
                 token,
@@ -420,6 +435,26 @@ impl Client {
             Reply::Settings { settings } => Ok(settings),
             other => Err(unexpected(other)),
         }
+    }
+
+    /// Owner only: every workspace.
+    pub async fn list_sessions(&mut self) -> Result<Vec<SessionInfo>> {
+        match self.request(Op::ListSessions).await? {
+            Reply::Sessions { sessions } => Ok(sessions),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: puts the session in `ending`; ten seconds later its tabs
+    /// close and its tokens and connections end, unless
+    /// [`Client::cancel_end`] comes first.
+    pub async fn end_session(&mut self, id: &str) -> Result<()> {
+        self.done(Op::EndSession { id: id.to_owned() }).await
+    }
+
+    /// Owner only: restores a session that is `ending`.
+    pub async fn cancel_end(&mut self, id: &str) -> Result<()> {
+        self.done(Op::CancelEnd { id: id.to_owned() }).await
     }
 
     /// Pairing only: workspaces open to join requests, most recently

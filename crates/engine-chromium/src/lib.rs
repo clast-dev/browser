@@ -418,6 +418,19 @@ mod shared {
         pub(crate) events: tokio::sync::broadcast::Sender<TabEvent>,
         pub(crate) lifecycle: TabLifecycle,
     }
+
+    /// Created with `disposeOnDetach: false`, a context outlives its
+    /// handle unless disposed: its cookies and storage would stay in the
+    /// browser until it exits (#905: ended sessions).
+    impl Drop for Shared {
+        fn drop(&mut self) {
+            self.cdp.send_and_forget(
+                None,
+                "Target.disposeBrowserContext",
+                json!({ "browserContextId": self.context }),
+            );
+        }
+    }
 }
 use shared::Shared;
 
@@ -3964,6 +3977,38 @@ mod tests {
         let context = Arc::new(chromium.create_context().await.unwrap());
         context.set_max_loaded_tabs(Some(max)).unwrap();
         (chromium, context)
+    }
+
+    /// Dropping the last handle disposes the context in the browser, so an
+    /// ended session leaves no cookies or storage behind (#905).
+    #[tokio::test]
+    async fn dropping_a_context_disposes_it_in_the_browser() {
+        let (chromium, context) = capped_context(4).await;
+        context.open_tab(None).await.unwrap();
+        let id = context.context.clone();
+        let contexts = || async {
+            let reply = chromium
+                .browser
+                .cdp
+                .call(None, "Target.getBrowserContexts", json!({}))
+                .await
+                .unwrap();
+            reply["browserContextIds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        assert!(contexts().await.contains(&id));
+        drop(context);
+        for _ in 0..100 {
+            if !contexts().await.contains(&id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("context {id} is still in the browser");
     }
 
     /// A tab with a key held down is never evicted for another: its page and

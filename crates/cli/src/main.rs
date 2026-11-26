@@ -23,6 +23,9 @@
 //! clast-browser config list              # each setting, its value and its source
 //! clast-browser config get KEY           # tabs.max_loaded
 //! clast-browser config set KEY VALUE     # writes settings.toml for the next start
+//! clast-browser sessions list            # one line per workspace, see below
+//! clast-browser sessions end ID          # ends it after 10 s, unless cancelled
+//! clast-browser sessions cancel-end ID   # restores a session that is ending
 //! ```
 //!
 //! A change (open, navigate, click, type, press, fill, select-option,
@@ -43,17 +46,23 @@
 //! no service running it shows `settings.toml` in the state directory and
 //! the defaults. `config set` checks the value and rewrites that file in one
 //! rename; the service reads it at its next start.
+//!
+//! `sessions` uses the owner token from the state directory, so it needs
+//! no `CLAST_BROWSER_TOKEN`. `list` prints one tab-separated line per
+//! workspace: `id state provenance agents tabs created last_call`, with
+//! `state` `active` or `ending`, `provenance` `mcp_auto` or `explicit`, the
+//! times in Unix milliseconds and `-` for no agent call yet.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clast_browser_sdk::{
-    Area, Client, Endpoint, Error, Gesture, Origin, SnapshotScope, Tab, Target, Unit,
-    describe_notice, describe_receipt, settings,
+    Area, Client, Endpoint, Error, Gesture, Origin, Provenance, SessionState, SnapshotScope, Tab,
+    Target, Unit, describe_notice, describe_receipt, settings,
 };
 
-const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | config list | config get KEY | config set KEY VALUE";
+const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | config list | config get KEY | config set KEY VALUE | sessions list | sessions end ID | sessions cancel-end ID";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -144,6 +153,9 @@ fn valid(args: &[&str]) -> bool {
             | ["config", "list"]
             | ["config", "get", _]
             | ["config", "set", _, _]
+            | ["sessions", "list"]
+            | ["sessions", "end", _]
+            | ["sessions", "cancel-end", _]
     ) || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
 }
@@ -218,6 +230,9 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     let endpoint = Endpoint::from_env()?;
     if args.first() == Some(&"config") {
         return config(&endpoint, args).await;
+    }
+    if args.first() == Some(&"sessions") {
+        return sessions(&endpoint, args).await;
     }
     if args == ["workspace"] {
         let token = Endpoint {
@@ -330,6 +345,34 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         return Ok(());
     }
     result?;
+    Ok(())
+}
+
+/// `sessions list|end|cancel-end`, with the owner token.
+async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
+    match args {
+        ["sessions", "end", id] => endpoint.end_session(id).await?,
+        ["sessions", "cancel-end", id] => endpoint.cancel_end(id).await?,
+        _ => {
+            let time = |ms: Option<u64>| ms.map_or("-".to_owned(), |ms| ms.to_string());
+            for s in endpoint.list_sessions().await? {
+                let state = match s.state {
+                    SessionState::Active => "active",
+                    SessionState::Ending => "ending",
+                };
+                let provenance = match s.provenance {
+                    Provenance::McpAuto => "mcp_auto",
+                    Provenance::Explicit => "explicit",
+                };
+                let (agents, tabs) = (s.agents, s.tabs);
+                let (created, last) = (time(Some(s.created_ms)), time(s.last_call_ms));
+                println!(
+                    "{}\t{state}\t{provenance}\t{agents}\t{tabs}\t{created}\t{last}",
+                    s.id
+                );
+            }
+        }
+    }
     Ok(())
 }
 

@@ -2,16 +2,17 @@
 //! and serves workspaces on a local socket.
 //!
 //! ```text
-//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME]
+//! clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-reap-after TIME]
 //! clast-browserd --install [--cache-dir DIR]
 //! clast-browserd --update MANIFEST-URL [--cache-dir DIR]
 //! ```
 //!
 //! `--install` only downloads the current Chromium build and prints its path.
-//! The three tab settings below also come from a variable
+//! The four settings below also come from a variable
 //! (`CLAST_BROWSER_UNLOAD_IDLE_AFTER`, `CLAST_BROWSER_EXIT_IDLE_AFTER`,
-//! `CLAST_BROWSER_MAX_LOADED_TABS`) or from `[tabs]` in `DIR/settings.toml`
-//! (`unload_idle_after`, `exit_idle_after`, `max_loaded`): a flag wins over
+//! `CLAST_BROWSER_MAX_LOADED_TABS`, `CLAST_BROWSER_SESSION_REAP_AFTER`) or from
+//! `DIR/settings.toml` (`tabs.unload_idle_after`, `tabs.exit_idle_after`,
+//! `tabs.max_loaded`, `sessions.reap_after`): a flag wins over
 //! the variable, the variable over the file, the file over the default. A
 //! bad value, or an unknown key in the file, refuses the start with
 //! `config_invalid` naming it. `clast-browser config` reads and writes the
@@ -35,6 +36,10 @@
 //! cookies and storage, and that call says so. A crashed Chromium is started
 //! again the same way; each workspace hears of the crash once, as a
 //! `browser_crashed` error.
+//! `--session-reap-after` ends a session the MCP server made for itself
+//! (`mcp_auto`) once no agent has been connected for that long (default
+//! `24h`, `off` never); explicit sessions are never reaped. `clast-browser
+//! sessions` lists and ends sessions.
 //!
 //! The owner token is written to `DIR/owner-token` (mode 0600) before the
 //! socket accepts connections. `CLAST_BROWSER_NO_SANDBOX=1` disables the
@@ -68,29 +73,34 @@ struct Args {
     chrome: Option<PathBuf>,
     cache_dir: PathBuf,
     window_size: Option<(u32, u32)>,
-    tabs: Tabs,
+    settings: Settings,
 }
 
-const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME]
+const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-reap-after TIME]
        clast-browserd --install [--cache-dir DIR]
        clast-browserd --update MANIFEST-URL [--cache-dir DIR]";
 
-/// The tab settings: each from its flag, else its variable, else
+/// The settings: each from its flag, else its variable, else
 /// `settings.toml` in the state directory, else its default. A bad value
 /// anywhere refuses the start with `config_invalid`, naming it.
-struct Tabs {
+struct Settings {
     unload_idle_after: Option<Duration>,
     max_loaded_tabs: Option<usize>,
     exit_idle_after: Option<Duration>,
+    reap_sessions_after: Option<Duration>,
     report: Vec<Setting>,
 }
 
-fn resolve_tabs(state_dir: &std::path::Path, flags: [Option<String>; 3]) -> Result<Tabs, String> {
+fn resolve_settings(
+    state_dir: &std::path::Path,
+    flags: [Option<String>; 4],
+) -> Result<Settings, String> {
     let file = settings::File::read(state_dir).map_err(|e| e.to_string())?;
-    let mut tabs = Tabs {
+    let mut out = Settings {
         unload_idle_after: None,
         max_loaded_tabs: None,
         exit_idle_after: None,
+        reap_sessions_after: None,
         report: Vec::new(),
     };
     for (key, flag) in Key::ALL.into_iter().zip(flags) {
@@ -98,14 +108,15 @@ fn resolve_tabs(state_dir: &std::path::Path, flags: [Option<String>; 3]) -> Resu
         let (setting, parsed) = settings::resolve(key, flag.as_deref(), env.as_deref(), &file)
             .map_err(|e| e.to_string())?;
         match (key, parsed) {
-            (Key::UnloadIdleAfter, Parsed::Time(t)) => tabs.unload_idle_after = t,
-            (Key::ExitIdleAfter, Parsed::Time(t)) => tabs.exit_idle_after = t,
-            (Key::MaxLoaded, Parsed::Count(n)) => tabs.max_loaded_tabs = n,
+            (Key::UnloadIdleAfter, Parsed::Time(t)) => out.unload_idle_after = t,
+            (Key::ExitIdleAfter, Parsed::Time(t)) => out.exit_idle_after = t,
+            (Key::MaxLoaded, Parsed::Count(n)) => out.max_loaded_tabs = n,
+            (Key::ReapAfter, Parsed::Time(t)) => out.reap_sessions_after = t,
             _ => unreachable!("each key parses to its own kind"),
         }
-        tabs.report.push(setting);
+        out.report.push(setting);
     }
-    Ok(tabs)
+    Ok(out)
 }
 
 /// `1280x720` → (1280, 720).
@@ -127,6 +138,7 @@ fn parse_args() -> Result<Mode, String> {
     let mut unload_idle_after = None;
     let mut max_loaded_tabs = None;
     let mut exit_idle_after = None;
+    let mut session_reap_after = None;
     let mut update = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
@@ -139,6 +151,7 @@ fn parse_args() -> Result<Mode, String> {
             Some("--unload-idle-after") => &mut unload_idle_after,
             Some("--max-loaded-tabs") => &mut max_loaded_tabs,
             Some("--exit-idle-after") => &mut exit_idle_after,
+            Some("--session-reap-after") => &mut session_reap_after,
             Some("--update") => &mut update,
             Some("--install") => {
                 install = true;
@@ -172,12 +185,13 @@ fn parse_args() -> Result<Mode, String> {
     let state_dir = state_dir.ok_or(USAGE)?;
     let window_size = window_size.map(|s| parse_size(s.as_os_str())).transpose()?;
     let text = |s: Option<PathBuf>| s.map(|s| s.to_string_lossy().into_owned());
-    let tabs = resolve_tabs(
+    let settings = resolve_settings(
         &state_dir,
         [
             text(unload_idle_after),
             text(exit_idle_after),
             text(max_loaded_tabs),
+            text(session_reap_after),
         ],
     )?;
     Ok(Mode::Serve(Args {
@@ -186,7 +200,7 @@ fn parse_args() -> Result<Mode, String> {
         chrome,
         cache_dir,
         window_size,
-        tabs,
+        settings,
     }))
 }
 
@@ -327,9 +341,9 @@ async fn run(args: Args) -> Result<(), String> {
     };
     let config = Config {
         files_dir: args.state_dir.clone(),
-        max_loaded_tabs: args.tabs.max_loaded_tabs,
+        max_loaded_tabs: args.settings.max_loaded_tabs,
         relaunch: Some(Box::new(relaunch)),
-        settings: args.tabs.report,
+        settings: args.settings.report,
     };
     let (service, owner_token) = Service::with_config(engine, config);
 
@@ -359,14 +373,20 @@ async fn run(args: Args) -> Result<(), String> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("signal handler: {e}"))?;
     let unloading = async {
-        match args.tabs.unload_idle_after {
+        match args.settings.unload_idle_after {
             Some(idle) => service.clone().unload_idle_tabs(idle).await,
             None => std::future::pending().await,
         }
     };
     let exiting = async {
-        match args.tabs.exit_idle_after {
+        match args.settings.exit_idle_after {
             Some(idle) => service.clone().exit_idle_browser(idle).await,
+            None => std::future::pending().await,
+        }
+    };
+    let reaping = async {
+        match args.settings.reap_sessions_after {
+            Some(after) => service.clone().reap_sessions(after).await,
             None => std::future::pending().await,
         }
     };
@@ -374,6 +394,7 @@ async fn run(args: Args) -> Result<(), String> {
         r = service.clone().serve(listener) => r.map_err(|e| e.to_string()),
         () = unloading => Ok(()),
         () = exiting => Ok(()),
+        () = reaping => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = term.recv() => Ok(()),
     }
@@ -387,10 +408,14 @@ mod tests {
     #[test]
     fn no_file_and_no_flags_keep_the_old_defaults() {
         let dir = tempfile::tempdir().unwrap();
-        let tabs = resolve_tabs(dir.path(), [None, None, None]).unwrap();
+        let tabs = resolve_settings(dir.path(), [None, None, None, None]).unwrap();
         assert_eq!(tabs.unload_idle_after, Some(Duration::from_secs(600)));
         assert_eq!(tabs.exit_idle_after, Some(Duration::from_secs(1800)));
         assert_eq!(tabs.max_loaded_tabs, None);
+        assert_eq!(
+            tabs.reap_sessions_after,
+            Some(Duration::from_secs(24 * 3600))
+        );
         assert!(
             tabs.report
                 .iter()
@@ -406,10 +431,10 @@ mod tests {
             "[tabs]\nmax_loaded = 2\nexit_idle_after = \"off\"\n",
         )
         .unwrap();
-        let tabs = resolve_tabs(dir.path(), [None, None, Some("5".into())]).unwrap();
+        let tabs = resolve_settings(dir.path(), [None, None, Some("5".into()), None]).unwrap();
         assert_eq!(tabs.max_loaded_tabs, Some(5));
         assert_eq!(tabs.exit_idle_after, None);
         let sources: Vec<_> = tabs.report.iter().map(|s| s.source.as_str()).collect();
-        assert_eq!(sources, ["default", "file", "flag"]);
+        assert_eq!(sources, ["default", "file", "flag", "default"]);
     }
 }
