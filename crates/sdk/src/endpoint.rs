@@ -127,6 +127,11 @@ impl Endpoint {
         })
     }
 
+    /// The running service's effective settings, read with the owner token.
+    pub async fn settings(&self) -> Result<Vec<crate::settings::Setting>> {
+        self.owner().await?.settings().await
+    }
+
     async fn owner(&self) -> Result<Client> {
         let state_dir = self.state_dir.as_deref().ok_or_else(no_state_dir)?;
         let owner = owner_token(state_dir).await?;

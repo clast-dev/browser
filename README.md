@@ -33,7 +33,7 @@ The first start downloads the pinned Chromium ([docs/chromium.md](docs/chromium.
 into the user cache directory. Override the location with `--cache-dir` or
 `CLAST_BROWSER_CACHE`; `--chrome PATH` uses another build.
 The owner token is in `<state-dir>/owner-token`. An owner connection can only
-create workspaces. Each workspace comes with two tokens: `token` for agents and
+create workspaces and read the daemon's [settings](#settings). Each workspace comes with two tokens: `token` for agents and
 `host_token` for the person's app, which alone attaches as host, takes tabs
 over and admits agents ([Joining by approval](#joining-by-approval)). Set
 `CLAST_BROWSER_NO_SANDBOX=1` where the kernel blocks Chromium's sandbox, such as
@@ -73,6 +73,36 @@ Limits:
   from a call in flight at the crash, or else from its next call, which does
   not run. The call after that runs in a new browser, with the same fresh
   context and tab ids as after an idle exit.
+
+### Settings
+
+The tab limits above can also live in `<state-dir>/settings.toml`, which the
+daemon reads at start:
+
+```toml
+[tabs]
+unload_idle_after = "90s" # --unload-idle-after, CLAST_BROWSER_UNLOAD_IDLE_AFTER
+exit_idle_after = "off"   # --exit-idle-after, CLAST_BROWSER_EXIT_IDLE_AFTER
+max_loaded = 4            # --max-loaded-tabs, CLAST_BROWSER_MAX_LOADED_TABS; "off" for no cap
+```
+
+A flag wins over its variable, the variable over the file, and the file over
+the default. The file's sections are `sessions`, `tabs`, `journal`, `view`
+and `newtab`; only `tabs` has keys so far. An unknown section or key, or a bad
+value in the file, a flag or a variable, refuses the start with
+`config_invalid: KEY: ...`.
+
+```sh
+clast-browser config list                 # key, value, source (flag, env, file, default)
+clast-browser config get tabs.max_loaded
+clast-browser config set tabs.max_loaded 4
+```
+
+`list` and `get` ask the running daemon, with the owner token, for the values
+it started with. With no daemon running they show the file and the defaults.
+`set` checks the value and replaces the file in one rename, keeping its other
+keys and comments; a bad value leaves the file as it was. The daemon picks the
+change up at its next start.
 
 ## Reply identity
 

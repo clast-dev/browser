@@ -18,6 +18,7 @@ use std::path::Path;
 
 mod endpoint;
 pub mod host;
+pub use clast_browser_protocol::settings;
 pub use endpoint::{Endpoint, HostedTokens};
 
 use base64::Engine as _;
@@ -409,6 +410,14 @@ impl Client {
                 token,
                 host_token,
             }),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: the service's effective settings and the source of each.
+    pub async fn settings(&mut self) -> Result<Vec<settings::Setting>> {
+        match self.request(Op::Settings).await? {
+            Reply::Settings { settings } => Ok(settings),
             other => Err(unexpected(other)),
         }
     }

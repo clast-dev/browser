@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub mod settings;
+
 /// Bumped on any incompatible change to the messages below. Version 3 adds
 /// required revision fields to page replies. Version 2 added the
 /// `restarted` notice, which a version 1 client cannot decode. Since 2,
@@ -835,6 +837,9 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         engine: Option<WorkspaceEngine>,
     },
+    /// Owner only. The service's effective settings and where each came
+    /// from ([`settings`]).
+    Settings,
     OpenTab {
         url: Option<String>,
     },
@@ -2121,6 +2126,9 @@ pub enum Reply {
     },
     NoteMarkers(NoteMarkers),
     Receipt(Receipt),
+    Settings {
+        settings: Vec<settings::Setting>,
+    },
 }
 
 /// The longest action id a request may carry.

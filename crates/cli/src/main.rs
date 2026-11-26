@@ -20,6 +20,9 @@
 //! clast-browser tabs
 //! clast-browser close TAB
 //! clast-browser receipt ID               # what became of a change sent with --action ID
+//! clast-browser config list              # each setting, its value and its source
+//! clast-browser config get KEY           # tabs.max_loaded
+//! clast-browser config set KEY VALUE     # writes settings.toml for the next start
 //! ```
 //!
 //! A change (open, navigate, click, type, press, fill, select-option,
@@ -32,9 +35,14 @@
 //! beforeunload) succeeds at once and prints `dialog_open: KIND` and the
 //! dialog's message; answer it with `answer-dialog`.
 //!
-//! Each run is one connection, so every verb except `workspace` needs
-//! `CLAST_BROWSER_TOKEN`: without it each run would land in a new, empty
-//! workspace. Paths come from `clast_browser_sdk::Endpoint`.
+//! Each run is one connection, so every verb except `workspace` and
+//! `config` needs `CLAST_BROWSER_TOKEN`: without it each run would land in a
+//! new, empty workspace. Paths come from `clast_browser_sdk::Endpoint`.
+//!
+//! `config` reads the running service's settings with the owner token; with
+//! no service running it shows `settings.toml` in the state directory and
+//! the defaults. `config set` checks the value and rewrites that file in one
+//! rename; the service reads it at its next start.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -42,10 +50,10 @@ use std::process::ExitCode;
 
 use clast_browser_sdk::{
     Area, Client, Endpoint, Error, Gesture, Origin, SnapshotScope, Tab, Target, Unit,
-    describe_notice, describe_receipt,
+    describe_notice, describe_receipt, settings,
 };
 
-const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB";
+const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | config list | config get KEY | config set KEY VALUE";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -87,12 +95,18 @@ async fn main() -> ExitCode {
             eprintln!("clast-browser: {e}");
             ExitCode::FAILURE
         }
+        Err(Failure::Config(e)) => {
+            eprintln!("clast-browser: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
 enum Failure {
     Usage,
     Sdk(Error),
+    /// A bad setting (`config_invalid: KEY: ...`) or settings file.
+    Config(String),
 }
 
 impl From<Error> for Failure {
@@ -127,6 +141,9 @@ fn valid(args: &[&str]) -> bool {
             | ["close", _]
             | ["select", _]
             | ["receipt", _]
+            | ["config", "list"]
+            | ["config", "get", _]
+            | ["config", "set", _, _]
     ) || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
 }
@@ -199,6 +216,9 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         return Err(Failure::Usage);
     }
     let endpoint = Endpoint::from_env()?;
+    if args.first() == Some(&"config") {
+        return config(&endpoint, args).await;
+    }
     if args == ["workspace"] {
         let token = Endpoint {
             token: None,
@@ -310,6 +330,49 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         return Ok(());
     }
     result?;
+    Ok(())
+}
+
+/// `config list|get|set`. `list` and `get` ask the running service, which
+/// knows its flags and variables; with none running they show the file
+/// and the defaults. `set` writes the file for the next start.
+async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
+    let failed = |e: &dyn std::fmt::Display| Failure::Config(e.to_string());
+    let state_dir = endpoint
+        .state_dir
+        .as_deref()
+        .ok_or_else(|| Failure::Config("set CLAST_BROWSER_STATE_DIR or HOME".into()));
+    if let ["config", "set", key, value] = args {
+        settings::set(state_dir?, key, value).map_err(|e| failed(&e))?;
+        println!("{key} = {value}; takes effect on the next clast-browserd start");
+        return Ok(());
+    }
+    if let ["config", "get", key] = args
+        && settings::Key::from_name(key).is_none()
+    {
+        return Err(Failure::Config(format!(
+            "config_invalid: {key}: unknown key"
+        )));
+    }
+    let shown = if std::os::unix::net::UnixStream::connect(&endpoint.socket).is_ok() {
+        endpoint.settings().await?
+    } else {
+        let file = settings::File::read(state_dir?).map_err(|e| failed(&e))?;
+        eprintln!(
+            "clast-browser: no service at {}; showing the file and defaults",
+            endpoint.socket.display()
+        );
+        settings::from_file(&file)
+    };
+    for s in shown {
+        match args {
+            ["config", "list"] => println!("{}\t{}\t{}", s.key, s.value, s.source.as_str()),
+            ["config", "get", key] if s.key == *key => {
+                println!("{}\t{}", s.value, s.source.as_str());
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 

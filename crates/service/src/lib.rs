@@ -22,6 +22,7 @@ use clast_browser_engine::{
     BodyContent, Capability, Chord, Context, Engine, EngineError, PointFrame, Pointer, Refusal,
     TabId,
 };
+use clast_browser_protocol::settings::Setting;
 use clast_browser_protocol::{
     Area, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog, DialogKind,
     ErrorBody, ErrorCode, Joinable, Level, NetworkLog, NetworkRequest, Notice, Op, Outcome,
@@ -137,6 +138,9 @@ pub struct Config<E> {
     /// Starts a new browser when the running one has ended. Without it, a
     /// service whose browser crashed answers every call with an error.
     pub relaunch: Option<Relaunch<E>>,
+    /// The effective settings, as [`Op::Settings`] reports them; the
+    /// service only reports them, its caller applies them.
+    pub settings: Vec<Setting>,
 }
 
 pub struct Service<E: Engine> {
@@ -168,6 +172,7 @@ pub struct Service<E: Engine> {
     /// How long a key hold lasts without key input.
     hold_timeout: std::sync::Mutex<Duration>,
     receipt_limits: std::sync::Mutex<receipts::Limits>,
+    settings: Vec<Setting>,
 }
 
 /// What a token grants in a service on engine `E`.
@@ -523,6 +528,7 @@ impl<E: Engine> Service<E> {
             files_dir,
             max_loaded_tabs: None,
             relaunch: None,
+            settings: Vec::new(),
         };
         Self::with_config(engine, config)
     }
@@ -558,6 +564,7 @@ impl<E: Engine> Service<E> {
             next_grant: std::sync::atomic::AtomicU64::new(1),
             hold_timeout: std::sync::Mutex::new(holds::HOLD_TIMEOUT),
             receipt_limits: std::sync::Mutex::default(),
+            settings: config.settings,
         };
         (Arc::new(service), owner)
     }
@@ -1485,9 +1492,17 @@ impl<E: Engine> Service<E> {
             (Grant::Owner, Op::CreateWorkspace { engine }) => {
                 return (self.create_workspace(engine).await, None);
             }
+            (Grant::Owner, Op::Settings) => {
+                let settings = self.settings.clone();
+                return (Ok(Reply::Settings { settings }), None);
+            }
             (Grant::Owner, _) => return (Err(forbidden("an owner token cannot use pages")), None),
             (Grant::Workspace(..), Op::CreateWorkspace { .. }) => {
                 let denied = forbidden("a workspace token cannot create workspaces");
+                return (Err(denied), None);
+            }
+            (Grant::Workspace(..), Op::Settings) => {
+                let denied = forbidden("only the owner token reads the service's settings");
                 return (Err(denied), None);
             }
             (Grant::Workspace(w, access), op) => (w, access, op),
@@ -1716,6 +1731,7 @@ impl<E: Engine> Service<E> {
         let workspace = entry.id.as_str();
         match op {
             Op::CreateWorkspace { .. }
+            | Op::Settings
             | Op::ListJoinable
             | Op::RequestJoin { .. }
             | Op::SetJoinable { .. }
@@ -3821,6 +3837,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::NoteRelease { tab }
         | Op::SelectTab { tab } => Some(tab),
         Op::CreateWorkspace { .. }
+        | Op::Settings
         | Op::OpenTab { .. }
         | Op::ListTabs
         | Op::Usage
@@ -3887,6 +3904,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteImage { .. }
         | Op::NoteClaims { .. } => None,
         Op::CreateWorkspace { .. }
+        | Op::Settings
         | Op::OpenTab { .. }
         | Op::TabInfo { .. }
         | Op::ListTabs
@@ -3934,6 +3952,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::RevokeGrant { .. }
         | Op::Receipt { .. } => return None,
         Op::CreateWorkspace { .. }
+        | Op::Settings
         | Op::Workflow { .. }
         | Op::Evidence { .. }
         | Op::NoteSend

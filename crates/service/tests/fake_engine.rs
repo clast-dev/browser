@@ -559,6 +559,7 @@ async fn after_an_idle_exit_old_tab_ids_stay_retired() {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
         relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+        settings: Vec::new(),
     };
     let (service, owner) = Service::with_config(FakeEngine, config);
     tokio::spawn(service.clone().serve(listener));
@@ -722,6 +723,7 @@ async fn evidence_stays_in_its_workspace_and_expires_with_its_context() {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
         relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+        settings: Vec::new(),
     };
     let (service, owner) = Service::with_config(FakeEngine, config);
     tokio::spawn(service.clone().serve(listener));
@@ -998,6 +1000,7 @@ async fn notices_reach_the_stream_too() {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
         relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+        settings: Vec::new(),
     };
     let (service, owner) = Service::with_config(FakeEngine, config);
     tokio::spawn(service.clone().serve(listener));
@@ -1102,6 +1105,7 @@ async fn notes_stay_in_their_workspace_and_expire_with_its_context() {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
         relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+        settings: Vec::new(),
     };
     let (service, owner) = Service::with_config(FakeEngine, config);
     tokio::spawn(service.clone().serve(listener));
@@ -1287,6 +1291,7 @@ async fn a_browser_exit_closes_each_claimed_tab_for_its_claimant() {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
         relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+        settings: Vec::new(),
     };
     let (service, owner) = Service::with_config(FakeEngine, config);
     tokio::spawn(service.clone().serve(listener));

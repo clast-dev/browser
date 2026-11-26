@@ -29,6 +29,7 @@ async fn shared() -> Shared {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
         relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+        settings: Vec::new(),
     };
     let (service, owner) = Service::with_config(FakeEngine, config);
     tokio::spawn(service.clone().serve(listener));

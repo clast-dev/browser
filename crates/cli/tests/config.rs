@@ -1,0 +1,112 @@
+//! #904: `config list|get|set` show each setting's effective value and its
+//! source, with and without a running service, and `set` leaves the file
+//! unchanged on a bad value.
+
+use clast_browser_engine::fake::FakeEngine;
+use clast_browser_sdk::Client;
+use clast_browser_sdk::settings::{Setting, Source};
+use clast_browser_service::{Config, Service};
+
+/// Runs the CLI against `state_dir`: exit code, stdout, stderr.
+async fn run(state_dir: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_clast-browser"))
+        .args(args)
+        .env_clear()
+        .env("CLAST_BROWSER_STATE_DIR", state_dir)
+        .output()
+        .await
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn list_shows_the_file_and_defaults_without_a_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+
+    let (code, out, err) = run(state, &["config", "list"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "tabs.unload_idle_after\t10m\tdefault\n\
+         tabs.exit_idle_after\t30m\tdefault\n\
+         tabs.max_loaded\toff\tdefault\n"
+    );
+    assert!(err.contains("no service"), "{err}");
+
+    let (code, out, err) = run(state, &["config", "set", "tabs.max_loaded", "4"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("next clast-browserd start"), "{out}");
+    let (code, out, _) = run(state, &["config", "get", "tabs.max_loaded"]).await;
+    assert_eq!((code, out.as_str()), (0, "4\tfile\n"));
+
+    let before = std::fs::read(state.join("settings.toml")).unwrap();
+    for (args, named) in [
+        (
+            &["config", "set", "tabs.max_loaded", "0"][..],
+            "tabs.max_loaded",
+        ),
+        (&["config", "set", "tabs.colour", "red"], "tabs.colour"),
+        (&["config", "get", "tabs.colour"], "tabs.colour"),
+    ] {
+        let (code, _, err) = run(state, args).await;
+        assert_eq!(code, 1, "{args:?}: {err}");
+        assert!(
+            err.starts_with(&format!("clast-browser: config_invalid: {named}: ")),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!(std::fs::read(state.join("settings.toml")).unwrap(), before);
+}
+
+#[tokio::test]
+async fn list_asks_a_running_service_for_its_effective_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    // The file says 4, but the service started with a flag that says 2.
+    std::fs::write(state.join("settings.toml"), "[tabs]\nmax_loaded = 4\n").unwrap();
+    let setting = |key: &str, value: &str, source| Setting {
+        key: key.into(),
+        value: value.into(),
+        source,
+    };
+    let config = Config {
+        files_dir: state.join("files"),
+        // The fake engine has no tab cap; the service only reports these.
+        max_loaded_tabs: None,
+        relaunch: None,
+        settings: vec![
+            setting("tabs.unload_idle_after", "90s", Source::Env),
+            setting("tabs.exit_idle_after", "30m", Source::Default),
+            setting("tabs.max_loaded", "2", Source::Flag),
+        ],
+    };
+    let (service, owner) = Service::with_config(FakeEngine, config);
+    std::fs::write(state.join("owner-token"), owner).unwrap();
+    let listener = tokio::net::UnixListener::bind(state.join("browser.sock")).unwrap();
+    tokio::spawn(service.serve(listener));
+
+    let (code, out, err) = run(state, &["config", "list"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "tabs.unload_idle_after\t90s\tenv\n\
+         tabs.exit_idle_after\t30m\tdefault\n\
+         tabs.max_loaded\t2\tflag\n"
+    );
+    assert!(err.is_empty(), "{err}");
+    let (code, out, _) = run(state, &["config", "get", "tabs.max_loaded"]).await;
+    assert_eq!((code, out.as_str()), (0, "2\tflag\n"));
+
+    // Only the owner reads them; an agent's workspace token cannot.
+    let socket = state.join("browser.sock");
+    let owner = std::fs::read_to_string(state.join("owner-token")).unwrap();
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let token = owner.create_workspace().await.unwrap().token;
+    let mut agent = Client::connect(&socket, &token).await.unwrap();
+    assert!(agent.settings().await.is_err());
+}

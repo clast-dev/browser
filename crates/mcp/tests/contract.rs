@@ -78,6 +78,7 @@ async fn browser_with(max_loaded_tabs: Option<usize>) -> Browser {
         files_dir: state.path().join("files"),
         max_loaded_tabs,
         relaunch: None,
+        settings: Vec::new(),
     };
     let (service, owner) = Service::with_config(Shared(Arc::clone(&chromium)), config);
     std::fs::write(state.path().join("owner-token"), owner).unwrap();

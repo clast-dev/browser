@@ -8,6 +8,15 @@
 //! ```
 //!
 //! `--install` only downloads the current Chromium build and prints its path.
+//! The three tab settings below also come from a variable
+//! (`CLAST_BROWSER_UNLOAD_IDLE_AFTER`, `CLAST_BROWSER_EXIT_IDLE_AFTER`,
+//! `CLAST_BROWSER_MAX_LOADED_TABS`) or from `[tabs]` in `DIR/settings.toml`
+//! (`unload_idle_after`, `exit_idle_after`, `max_loaded`): a flag wins over
+//! the variable, the variable over the file, the file over the default. A
+//! bad value, or an unknown key in the file, refuses the start with
+//! `config_invalid` naming it. `clast-browser config` reads and writes the
+//! file.
+//!
 //! `--update` fetches a signed release manifest (signature at `URL.sig`) and
 //! installs its build when it is newer; see `docs/chromium.md`. Starting
 //! never fetches a manifest, and a build past its update window only warns.
@@ -15,7 +24,8 @@
 //! `--unload-idle-after` unloads a tab no call has used for that long
 //! (`500ms`, `90s`, `10m`; default `10m`, `off` never); its next call
 //! reloads it and says so.
-//! `--max-loaded-tabs` caps each workspace's loaded tabs (default: no cap).
+//! `--max-loaded-tabs` caps each workspace's loaded tabs (default `off`:
+//! no cap).
 //! Opening or reloading a tab past it unloads the workspace's least recently
 //! used idle tab first, and fails with `over_budget` when every loaded tab
 //! is in use.
@@ -43,6 +53,7 @@ use clast_browser_engine_chromium::{
     CALL_TIMEOUT, Chromium, HeldChrome, LaunchOptions, UpdateOutcome, default_cache_dir,
     hold_chrome, hold_chrome_at, update_chrome,
 };
+use clast_browser_protocol::settings::{self, Key, Parsed, Setting};
 use clast_browser_service::{Config, Service};
 
 enum Mode {
@@ -57,54 +68,44 @@ struct Args {
     chrome: Option<PathBuf>,
     cache_dir: PathBuf,
     window_size: Option<(u32, u32)>,
-    unload_idle_after: Option<Duration>,
-    max_loaded_tabs: Option<usize>,
-    exit_idle_after: Option<Duration>,
+    tabs: Tabs,
 }
 
 const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME]
        clast-browserd --install [--cache-dir DIR]
        clast-browserd --update MANIFEST-URL [--cache-dir DIR]";
 
-const DEFAULT_UNLOAD_IDLE_AFTER: Duration = Duration::from_secs(600);
-const DEFAULT_EXIT_IDLE_AFTER: Duration = Duration::from_secs(1800);
+/// The tab settings: each from its flag, else its variable, else
+/// `settings.toml` in the state directory, else its default. A bad value
+/// anywhere refuses the start with `config_invalid`, naming it.
+struct Tabs {
+    unload_idle_after: Option<Duration>,
+    max_loaded_tabs: Option<usize>,
+    exit_idle_after: Option<Duration>,
+    report: Vec<Setting>,
+}
 
-/// `500ms`, `90s`, `10m` → that duration; `off` → never. `flag` names the
-/// option in the error.
-fn parse_idle(flag: &str, s: &std::ffi::OsStr) -> Result<Option<Duration>, String> {
-    let bad_idle = |text: &str| bad_idle(flag, text);
-    let text = s.to_string_lossy();
-    if text == "off" {
-        return Ok(None);
-    }
-    let split = text
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(text.len());
-    let (n, unit) = text.split_at(split);
-    let n: u64 = n.parse().map_err(|_| bad_idle(&text))?;
-    let d = match unit {
-        "ms" => Duration::from_millis(n),
-        "s" => Duration::from_secs(n),
-        "m" => Duration::from_secs(n.checked_mul(60).ok_or_else(|| bad_idle(&text))?),
-        _ => return Err(bad_idle(&text)),
+fn resolve_tabs(state_dir: &std::path::Path, flags: [Option<String>; 3]) -> Result<Tabs, String> {
+    let file = settings::File::read(state_dir).map_err(|e| e.to_string())?;
+    let mut tabs = Tabs {
+        unload_idle_after: None,
+        max_loaded_tabs: None,
+        exit_idle_after: None,
+        report: Vec::new(),
     };
-    if d.is_zero() {
-        return Err(bad_idle(&text));
+    for (key, flag) in Key::ALL.into_iter().zip(flags) {
+        let env = std::env::var(key.env()).ok().filter(|v| !v.is_empty());
+        let (setting, parsed) = settings::resolve(key, flag.as_deref(), env.as_deref(), &file)
+            .map_err(|e| e.to_string())?;
+        match (key, parsed) {
+            (Key::UnloadIdleAfter, Parsed::Time(t)) => tabs.unload_idle_after = t,
+            (Key::ExitIdleAfter, Parsed::Time(t)) => tabs.exit_idle_after = t,
+            (Key::MaxLoaded, Parsed::Count(n)) => tabs.max_loaded_tabs = n,
+            _ => unreachable!("each key parses to its own kind"),
+        }
+        tabs.report.push(setting);
     }
-    Ok(Some(d))
-}
-
-fn bad_idle(flag: &str, text: &str) -> String {
-    format!("{flag} wants a time like 500ms, 90s or 10m, or off; got {text}")
-}
-
-/// A whole number of tabs, at least 1.
-fn parse_max_tabs(s: &std::ffi::OsStr) -> Result<usize, String> {
-    let text = s.to_string_lossy();
-    text.parse()
-        .ok()
-        .filter(|&n: &usize| n > 0)
-        .ok_or_else(|| format!("--max-loaded-tabs wants a whole number of at least 1, got {text}"))
+    Ok(tabs)
 }
 
 /// `1280x720` → (1280, 720).
@@ -167,23 +168,25 @@ fn parse_args() -> Result<Mode, String> {
             .map_err(|url| format!("--update wants a URL, got {url:?}"))?;
         return Ok(Mode::Update { cache_dir, url });
     }
+    let socket = socket.ok_or(USAGE)?;
+    let state_dir = state_dir.ok_or(USAGE)?;
+    let window_size = window_size.map(|s| parse_size(s.as_os_str())).transpose()?;
+    let text = |s: Option<PathBuf>| s.map(|s| s.to_string_lossy().into_owned());
+    let tabs = resolve_tabs(
+        &state_dir,
+        [
+            text(unload_idle_after),
+            text(exit_idle_after),
+            text(max_loaded_tabs),
+        ],
+    )?;
     Ok(Mode::Serve(Args {
-        socket: socket.ok_or(USAGE)?,
-        state_dir: state_dir.ok_or(USAGE)?,
+        socket,
+        state_dir,
         chrome,
         cache_dir,
-        window_size: window_size.map(|s| parse_size(s.as_os_str())).transpose()?,
-        unload_idle_after: match unload_idle_after {
-            Some(s) => parse_idle("--unload-idle-after", s.as_os_str())?,
-            None => Some(DEFAULT_UNLOAD_IDLE_AFTER),
-        },
-        exit_idle_after: match exit_idle_after {
-            Some(s) => parse_idle("--exit-idle-after", s.as_os_str())?,
-            None => Some(DEFAULT_EXIT_IDLE_AFTER),
-        },
-        max_loaded_tabs: max_loaded_tabs
-            .map(|s| parse_max_tabs(s.as_os_str()))
-            .transpose()?,
+        window_size,
+        tabs,
     }))
 }
 
@@ -324,8 +327,9 @@ async fn run(args: Args) -> Result<(), String> {
     };
     let config = Config {
         files_dir: args.state_dir.clone(),
-        max_loaded_tabs: args.max_loaded_tabs,
+        max_loaded_tabs: args.tabs.max_loaded_tabs,
         relaunch: Some(Box::new(relaunch)),
+        settings: args.tabs.report,
     };
     let (service, owner_token) = Service::with_config(engine, config);
 
@@ -355,13 +359,13 @@ async fn run(args: Args) -> Result<(), String> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("signal handler: {e}"))?;
     let unloading = async {
-        match args.unload_idle_after {
+        match args.tabs.unload_idle_after {
             Some(idle) => service.clone().unload_idle_tabs(idle).await,
             None => std::future::pending().await,
         }
     };
     let exiting = async {
-        match args.exit_idle_after {
+        match args.tabs.exit_idle_after {
             Some(idle) => service.clone().exit_idle_browser(idle).await,
             None => std::future::pending().await,
         }
@@ -379,25 +383,33 @@ async fn run(args: Args) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// No file keeps the behavior from before the file existed.
     #[test]
-    fn idle_times_take_a_unit_or_off() {
-        let parse = |s: &str| parse_idle("--unload-idle-after", std::ffi::OsStr::new(s));
-        assert_eq!(parse("500ms"), Ok(Some(Duration::from_millis(500))));
-        assert_eq!(parse("90s"), Ok(Some(Duration::from_secs(90))));
-        assert_eq!(parse("10m"), Ok(Some(Duration::from_secs(600))));
-        assert_eq!(parse("off"), Ok(None));
-        for bad in ["", "10", "0s", "1h", "s", "-1s", "307445734561825861m"] {
-            assert!(parse(bad).is_err(), "{bad:?} accepted");
-        }
+    fn no_file_and_no_flags_keep_the_old_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let tabs = resolve_tabs(dir.path(), [None, None, None]).unwrap();
+        assert_eq!(tabs.unload_idle_after, Some(Duration::from_secs(600)));
+        assert_eq!(tabs.exit_idle_after, Some(Duration::from_secs(1800)));
+        assert_eq!(tabs.max_loaded_tabs, None);
+        assert!(
+            tabs.report
+                .iter()
+                .all(|s| s.source == settings::Source::Default)
+        );
     }
 
     #[test]
-    fn a_tab_cap_is_a_whole_number_of_at_least_one() {
-        let parse = |s: &str| parse_max_tabs(std::ffi::OsStr::new(s));
-        assert_eq!(parse("1"), Ok(1));
-        assert_eq!(parse("12"), Ok(12));
-        for bad in ["", "0", "-1", "2.5", "two", "off"] {
-            assert!(parse(bad).is_err(), "{bad:?} accepted");
-        }
+    fn flags_win_over_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            settings::path(dir.path()),
+            "[tabs]\nmax_loaded = 2\nexit_idle_after = \"off\"\n",
+        )
+        .unwrap();
+        let tabs = resolve_tabs(dir.path(), [None, None, Some("5".into())]).unwrap();
+        assert_eq!(tabs.max_loaded_tabs, Some(5));
+        assert_eq!(tabs.exit_idle_after, None);
+        let sources: Vec<_> = tabs.report.iter().map(|s| s.source.as_str()).collect();
+        assert_eq!(sources, ["default", "file", "flag"]);
     }
 }

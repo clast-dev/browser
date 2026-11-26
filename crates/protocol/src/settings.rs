@@ -1,0 +1,471 @@
+//! `settings.toml` in the service's state directory: the settings
+//! `clast-browserd` reads at start and `clast-browser config` edits.
+//!
+//! ```toml
+//! [tabs]
+//! unload_idle_after = "10m"   # 500ms, 90s, 10m, or "off"
+//! exit_idle_after = "30m"
+//! max_loaded = 4              # or "off": no cap
+//! ```
+//!
+//! The sections are `sessions`, `tabs`, `journal`, `view` and `newtab`;
+//! only `tabs` has keys so far. An unknown section or key, or a bad value,
+//! is [`Invalid`], naming the key, and the service refuses to start. Each
+//! setting comes from its flag, else its environment variable, else the
+//! file, else its default ([`resolve`]).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// The file's name inside the state directory.
+pub const FILE_NAME: &str = "settings.toml";
+
+const SECTIONS: [&str; 5] = ["sessions", "tabs", "journal", "view", "newtab"];
+
+/// One setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    UnloadIdleAfter,
+    ExitIdleAfter,
+    MaxLoaded,
+}
+
+impl Key {
+    pub const ALL: [Key; 3] = [Key::UnloadIdleAfter, Key::ExitIdleAfter, Key::MaxLoaded];
+
+    /// `section.key`, as the file and `clast-browser config` name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Key::UnloadIdleAfter => "tabs.unload_idle_after",
+            Key::ExitIdleAfter => "tabs.exit_idle_after",
+            Key::MaxLoaded => "tabs.max_loaded",
+        }
+    }
+
+    /// The `clast-browserd` flag that sets it.
+    pub fn flag(self) -> &'static str {
+        match self {
+            Key::UnloadIdleAfter => "--unload-idle-after",
+            Key::ExitIdleAfter => "--exit-idle-after",
+            Key::MaxLoaded => "--max-loaded-tabs",
+        }
+    }
+
+    /// The environment variable that sets it.
+    pub fn env(self) -> &'static str {
+        match self {
+            Key::UnloadIdleAfter => "CLAST_BROWSER_UNLOAD_IDLE_AFTER",
+            Key::ExitIdleAfter => "CLAST_BROWSER_EXIT_IDLE_AFTER",
+            Key::MaxLoaded => "CLAST_BROWSER_MAX_LOADED_TABS",
+        }
+    }
+
+    pub fn default_text(self) -> &'static str {
+        match self {
+            Key::UnloadIdleAfter => "10m",
+            Key::ExitIdleAfter => "30m",
+            Key::MaxLoaded => "off",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Key> {
+        Key::ALL.into_iter().find(|k| k.name() == name)
+    }
+
+    /// Checks `text` for this key. `None` is `off`.
+    pub fn parse(self, text: &str) -> Result<Parsed, String> {
+        match self {
+            Key::UnloadIdleAfter | Key::ExitIdleAfter => parse_time(text).map(Parsed::Time),
+            Key::MaxLoaded => parse_count(text).map(Parsed::Count),
+        }
+    }
+}
+
+/// A checked value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parsed {
+    /// `None`: never.
+    Time(Option<Duration>),
+    /// `None`: no cap.
+    Count(Option<usize>),
+}
+
+/// `500ms`, `90s`, `10m` → that duration; `off` → never.
+fn parse_time(text: &str) -> Result<Option<Duration>, String> {
+    let bad = || format!("wants a time like 500ms, 90s or 10m, or off; got {text:?}");
+    if text == "off" {
+        return Ok(None);
+    }
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (n, unit) = text.split_at(split);
+    let n: u64 = n.parse().map_err(|_| bad())?;
+    let d = match unit {
+        "ms" => Duration::from_millis(n),
+        "s" => Duration::from_secs(n),
+        "m" => Duration::from_secs(n.checked_mul(60).ok_or_else(bad)?),
+        _ => return Err(bad()),
+    };
+    if d.is_zero() {
+        return Err(bad());
+    }
+    Ok(Some(d))
+}
+
+/// A whole number of at least 1, or `off`.
+fn parse_count(text: &str) -> Result<Option<usize>, String> {
+    if text == "off" {
+        return Ok(None);
+    }
+    text.parse()
+        .ok()
+        .filter(|&n: &usize| n > 0)
+        .map(Some)
+        .ok_or_else(|| format!("wants a whole number of at least 1, or off; got {text:?}"))
+}
+
+/// Where an effective value came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Flag,
+    Env,
+    File,
+    Default,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Source::Flag => "flag",
+            Source::Env => "env",
+            Source::File => "file",
+            Source::Default => "default",
+        }
+    }
+}
+
+/// A setting's effective value and its source, as the service reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setting {
+    pub key: String,
+    pub value: String,
+    pub source: Source,
+}
+
+/// `config_invalid`: `key` is the setting, flag or variable at fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invalid {
+    pub key: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "config_invalid: {}: {}", self.key, self.reason)
+    }
+}
+
+impl std::error::Error for Invalid {}
+
+fn invalid(key: impl Into<String>, reason: impl Into<String>) -> Invalid {
+    Invalid {
+        key: key.into(),
+        reason: reason.into(),
+    }
+}
+
+/// The checked values a settings file holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct File {
+    values: Vec<(Key, String)>,
+}
+
+impl File {
+    pub fn get(&self, key: Key) -> Option<&str> {
+        self.values
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Checks a file's text: TOML, known sections and keys, good values.
+    pub fn parse(text: &str) -> Result<File, Invalid> {
+        let doc: toml_edit::DocumentMut = text
+            .parse()
+            .map_err(|e: toml_edit::TomlError| invalid(FILE_NAME, e.message()))?;
+        let mut values = Vec::new();
+        for (section, item) in doc.iter() {
+            if !SECTIONS.contains(&section) {
+                return Err(invalid(section, "unknown section"));
+            }
+            let table = item
+                .as_table_like()
+                .ok_or_else(|| invalid(section, "wants a table, like [tabs]"))?;
+            for (name, item) in table.iter() {
+                let full = format!("{section}.{name}");
+                let key = Key::from_name(&full).ok_or_else(|| invalid(&full, "unknown key"))?;
+                let text = match item.as_value() {
+                    Some(toml_edit::Value::String(s)) => s.value().clone(),
+                    Some(toml_edit::Value::Integer(n)) => n.value().to_string(),
+                    _ => return Err(invalid(&full, "wants a string or a whole number")),
+                };
+                key.parse(&text).map_err(|reason| invalid(&full, reason))?;
+                values.push((key, text));
+            }
+        }
+        Ok(File { values })
+    }
+
+    /// `state_dir`'s file; none is an empty file.
+    pub fn read(state_dir: &Path) -> Result<File, Invalid> {
+        let path = path(state_dir);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => File::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(File::default()),
+            Err(e) => Err(invalid(path.display().to_string(), e.to_string())),
+        }
+    }
+}
+
+pub fn path(state_dir: &Path) -> PathBuf {
+    state_dir.join(FILE_NAME)
+}
+
+/// The effective value of `key`: the flag's text, else the variable's,
+/// else the file's, else the default. A bad flag or variable is
+/// [`Invalid`] under its own name.
+pub fn resolve(
+    key: Key,
+    flag: Option<&str>,
+    env: Option<&str>,
+    file: &File,
+) -> Result<(Setting, Parsed), Invalid> {
+    let (text, source, named) = if let Some(text) = flag {
+        (text, Source::Flag, key.flag())
+    } else if let Some(text) = env {
+        (text, Source::Env, key.env())
+    } else if let Some(text) = file.get(key) {
+        (text, Source::File, key.name())
+    } else {
+        (key.default_text(), Source::Default, key.name())
+    };
+    let parsed = key.parse(text).map_err(|reason| invalid(named, reason))?;
+    let setting = Setting {
+        key: key.name().to_owned(),
+        value: text.to_owned(),
+        source,
+    };
+    Ok((setting, parsed))
+}
+
+/// What a file and the defaults give, without flags or variables: what
+/// `clast-browser config` shows when no service runs.
+pub fn from_file(file: &File) -> Vec<Setting> {
+    Key::ALL
+        .into_iter()
+        .map(|key| match resolve(key, None, None, file) {
+            Ok((setting, _)) => setting,
+            Err(_) => unreachable!("File::parse checked every value"),
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+pub enum SetError {
+    Invalid(Invalid),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for SetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SetError::Invalid(e) => e.fmt(f),
+            SetError::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SetError {}
+
+/// Sets `name` to `text` in `state_dir`'s file, keeping its other keys and
+/// comments. The file is replaced in one rename, and only when the value
+/// and the rest of the file are valid; otherwise it is left as it was.
+pub fn set(state_dir: &Path, name: &str, text: &str) -> Result<(), SetError> {
+    let key =
+        Key::from_name(name).ok_or_else(|| SetError::Invalid(invalid(name, "unknown key")))?;
+    let parsed = key
+        .parse(text)
+        .map_err(|reason| SetError::Invalid(invalid(name, reason)))?;
+    let path = path(state_dir);
+    let old = match std::fs::read_to_string(&path) {
+        Ok(old) => old,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(SetError::Io(e)),
+    };
+    File::parse(&old).map_err(SetError::Invalid)?;
+    let mut doc: toml_edit::DocumentMut = old.parse().expect("checked by File::parse");
+    let (section, field) = name.split_once('.').expect("every key has a section");
+    if !doc.contains_key(section) {
+        doc.insert(section, toml_edit::table());
+    }
+    doc[section][field] = match parsed {
+        Parsed::Count(Some(n)) => toml_edit::value(i64::try_from(n).unwrap_or(i64::MAX)),
+        _ => toml_edit::value(text),
+    };
+    let new = doc.to_string();
+    File::parse(&new).map_err(SetError::Invalid)?;
+    write_atomically(state_dir, &path, &new).map_err(SetError::Io)
+}
+
+fn write_atomically(state_dir: &Path, path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(state_dir)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(state_dir)?;
+    let tmp = state_dir.join(format!(".{FILE_NAME}.{}.tmp", std::process::id()));
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    match written.and_then(|()| std::fs::rename(&tmp, path)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_take_a_unit_or_off() {
+        let parse = |s: &str| parse_time(s);
+        assert_eq!(parse("500ms"), Ok(Some(Duration::from_millis(500))));
+        assert_eq!(parse("90s"), Ok(Some(Duration::from_secs(90))));
+        assert_eq!(parse("10m"), Ok(Some(Duration::from_secs(600))));
+        assert_eq!(parse("off"), Ok(None));
+        for bad in ["", "10", "0s", "1h", "s", "-1s", "307445734561825861m"] {
+            assert!(parse(bad).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn a_tab_cap_is_a_whole_number_of_at_least_one_or_off() {
+        assert_eq!(parse_count("1"), Ok(Some(1)));
+        assert_eq!(parse_count("12"), Ok(Some(12)));
+        assert_eq!(parse_count("off"), Ok(None));
+        for bad in ["", "0", "-1", "2.5", "two"] {
+            assert!(parse_count(bad).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn each_level_wins_over_the_levels_below_it() {
+        let key = Key::UnloadIdleAfter;
+        let file = File::parse("[tabs]\nunload_idle_after = \"3m\"\n").unwrap();
+        let empty = File::default();
+        let pick = |flag, env, file: &File| {
+            let (setting, parsed) = resolve(key, flag, env, file).unwrap();
+            (setting.value, setting.source, parsed)
+        };
+        let secs = |n| Parsed::Time(Some(Duration::from_secs(n)));
+        assert_eq!(
+            pick(Some("1s"), Some("2s"), &file),
+            ("1s".into(), Source::Flag, secs(1))
+        );
+        assert_eq!(
+            pick(None, Some("2s"), &file),
+            ("2s".into(), Source::Env, secs(2))
+        );
+        assert_eq!(
+            pick(None, None, &file),
+            ("3m".into(), Source::File, secs(180))
+        );
+        assert_eq!(
+            pick(None, None, &empty),
+            ("10m".into(), Source::Default, secs(600))
+        );
+    }
+
+    #[test]
+    fn a_bad_flag_or_variable_is_named() {
+        let file = File::default();
+        let flag = resolve(Key::MaxLoaded, Some("0"), None, &file).unwrap_err();
+        assert_eq!(flag.key, "--max-loaded-tabs");
+        let env = resolve(Key::ExitIdleAfter, None, Some("soon"), &file).unwrap_err();
+        assert_eq!(env.key, "CLAST_BROWSER_EXIT_IDLE_AFTER");
+    }
+
+    #[test]
+    fn a_file_names_the_key_it_cannot_take() {
+        for (text, key) in [
+            (
+                "[tabs]\nunload_idle_atfer = \"1m\"\n",
+                "tabs.unload_idle_atfer",
+            ),
+            ("[tabs]\nmax_loaded = 0\n", "tabs.max_loaded"),
+            ("[tabs]\nexit_idle_after = 5\n", "tabs.exit_idle_after"),
+            ("[tabs]\nexit_idle_after = true\n", "tabs.exit_idle_after"),
+            ("[sessions]\nanything = 1\n", "sessions.anything"),
+            ("[colors]\n", "colors"),
+            ("tabs = 1\n", "tabs"),
+            ("[tabs\n", FILE_NAME),
+        ] {
+            let e = File::parse(text).unwrap_err();
+            assert_eq!(e.key, key, "{text:?}: {e}");
+            assert!(e.to_string().starts_with("config_invalid: "), "{e}");
+        }
+        let file = File::parse("[sessions]\n[tabs]\nmax_loaded = 4\n[view]\n").unwrap();
+        assert_eq!(file.get(Key::MaxLoaded), Some("4"));
+        assert_eq!(File::parse("").unwrap(), File::default());
+    }
+
+    #[test]
+    fn set_keeps_the_rest_of_the_file_and_refuses_bad_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        set(&state, "tabs.max_loaded", "4").unwrap();
+        let read = || std::fs::read_to_string(path(&state)).unwrap();
+        assert_eq!(read(), "[tabs]\nmax_loaded = 4\n");
+
+        std::fs::write(path(&state), "# mine\n[tabs]\nmax_loaded = 4 # cap\n").unwrap();
+        set(&state, "tabs.unload_idle_after", "90s").unwrap();
+        let text = read();
+        assert!(text.contains("# mine") && text.contains("# cap"), "{text}");
+        let file = File::parse(&text).unwrap();
+        assert_eq!(file.get(Key::UnloadIdleAfter), Some("90s"));
+        assert_eq!(file.get(Key::MaxLoaded), Some("4"));
+
+        let before = read();
+        for (key, value, named) in [
+            ("tabs.max_loaded", "0", "tabs.max_loaded"),
+            ("tabs.exit_idle_after", "1h", "tabs.exit_idle_after"),
+            ("tabs.nope", "1", "tabs.nope"),
+        ] {
+            match set(&state, key, value) {
+                Err(SetError::Invalid(e)) => assert_eq!(e.key, named),
+                other => panic!("{key} = {value}: {other:?}"),
+            }
+            assert_eq!(read(), before);
+        }
+        let names: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [FILE_NAME], "no temporary file left");
+    }
+}
