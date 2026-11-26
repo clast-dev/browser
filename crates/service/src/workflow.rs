@@ -2,13 +2,13 @@
 //! at the first failure, so an agent pays for one call and one compact
 //! result instead of a call and a snapshot per action.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use clast_browser_engine::{Capability, Chord, Context, EngineError, TabId};
 use clast_browser_protocol::{
-    Condition, ErrorBody, ErrorCode, Gesture, MAX_EXTRACT_BYTES, MAX_SLEEP_MS, Reply, Step, Target,
-    WORKFLOW_DEADLINE_MS, WorkflowStep,
+    Condition, ErrorBody, ErrorCode, Gesture, MAX_EXTRACT_BYTES, MAX_SECRET_BYTES, MAX_SECRETS,
+    MAX_SLEEP_MS, Reply, SecretValue, Step, Target, Text, WORKFLOW_DEADLINE_MS, WorkflowStep,
 };
 use tokio::time::Instant;
 
@@ -27,8 +27,12 @@ const POLL: Duration = Duration::from_millis(100);
 const KEPT_EVIDENCE: usize = 16;
 const KEPT_EVIDENCE_BYTES: usize = 32 << 20;
 
-/// The workflow is malformed: no step runs.
-pub(crate) fn check(steps: &[WorkflowStep]) -> Result<(), ErrorBody> {
+/// The workflow is malformed: no step runs. Messages name secrets, never
+/// their values.
+pub(crate) fn check(
+    steps: &[WorkflowStep],
+    secrets: &BTreeMap<String, SecretValue>,
+) -> Result<(), ErrorBody> {
     let bad = |message: String| ErrorBody {
         code: ErrorCode::BadRequest,
         message,
@@ -39,7 +43,26 @@ pub(crate) fn check(steps: &[WorkflowStep]) -> Result<(), ErrorBody> {
     if steps.len() > MAX_STEPS {
         return Err(bad(format!("a workflow has at most {MAX_STEPS} steps")));
     }
+    if secrets.len() > MAX_SECRETS {
+        return Err(bad(format!("a workflow has at most {MAX_SECRETS} secrets")));
+    }
+    for (name, SecretValue(value)) in secrets {
+        if value.is_empty() || value.len() > MAX_SECRET_BYTES {
+            return Err(bad(format!(
+                "secret {name:?}: a value has 1 to {MAX_SECRET_BYTES} bytes"
+            )));
+        }
+    }
     for (i, WorkflowStep { step, .. }) in steps.iter().enumerate() {
+        if let Step::Type { text, .. } | Step::Fill { text, .. } | Step::Paste { text, .. } = step
+            && let Text::Secret(name) = text
+            && !secrets.contains_key(name)
+        {
+            return Err(bad(format!(
+                "step {}: no secret {name:?} in the workflow's secrets",
+                i + 1
+            )));
+        }
         if let Step::Sleep { ms } = step
             && *ms > MAX_SLEEP_MS
         {
@@ -103,7 +126,9 @@ pub(crate) struct Read {
 /// the first failure of a step that is not optional. `holds` keeps
 /// `client`, the tab's id for clients: its gate, and its drags for a
 /// takeover to stop. `held` is checked before each step and while a step
-/// waits, so a takeover stops the workflow there.
+/// waits, so a takeover stops the workflow there. Steps that name a secret
+/// send its value from `secrets`, which [`check`] has matched to them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run<C: Context>(
     ctx: &C,
     capabilities: &[Capability],
@@ -112,6 +137,7 @@ pub(crate) async fn run<C: Context>(
     holds: &crate::holds::Holds,
     client: &str,
     steps: Vec<WorkflowStep>,
+    secrets: &BTreeMap<String, SecretValue>,
 ) -> Ran {
     let gate = holds.gate(client);
     let runner = Runner {
@@ -122,10 +148,13 @@ pub(crate) async fn run<C: Context>(
         gestures: &holds.gestures,
         client,
         deadline: Instant::now() + Duration::from_millis(WORKFLOW_DEADLINE_MS),
+        secrets,
     };
     let total = steps.len() as u32;
     let mut ran = Ran::default();
     let mut extract_budget = MAX_EXTRACT_BYTES;
+    // Redacted before the budget cuts it, which could leave part of a value.
+    let redactor = crate::secrets::Redactor::new(secrets);
     for (i, WorkflowStep { step, optional }) in (1..).zip(steps) {
         let done = async {
             // A key that does not parse fails in its step, as it always did.
@@ -170,7 +199,11 @@ pub(crate) async fn run<C: Context>(
         match done {
             Ok(read) => {
                 ran.passed += 1;
-                if let Some((url, mut text)) = read {
+                if let Some((mut url, mut text)) = read {
+                    if let Some(r) = &redactor {
+                        r.str(&mut url);
+                        r.str(&mut text);
+                    }
                     let truncated = text.len() > extract_budget;
                     if truncated {
                         let end = (0..=extract_budget)
@@ -228,9 +261,18 @@ struct Runner<'a, C> {
     gestures: &'a crate::holds::Gestures,
     client: &'a str,
     deadline: Instant,
+    secrets: &'a BTreeMap<String, SecretValue>,
 }
 
 impl<C: Context> Runner<'_, C> {
+    /// The text a step sends.
+    fn text<'t>(&'t self, text: &'t Text) -> &'t str {
+        match text {
+            Text::Plain(t) => t,
+            Text::Secret(name) => self.secrets.get(name).map_or("", |v| v.0.as_str()),
+        }
+    }
+
     /// Resolves with the lease error once a person takes the tab.
     async fn taken(&self) -> ErrorBody {
         loop {
@@ -282,7 +324,7 @@ impl<C: Context> Runner<'_, C> {
                 self.needs(Capability::Input)?;
                 let r = self.element(&target).await?;
                 self.ctx
-                    .type_text(self.tab, &r, &text)
+                    .type_text(self.tab, &r, self.text(&text))
                     .await
                     .map_err(crate::fail)
             }
@@ -302,7 +344,7 @@ impl<C: Context> Runner<'_, C> {
                 self.needs(Capability::Fill)?;
                 let r = self.element(&target).await?;
                 self.ctx
-                    .fill(self.tab, &r, &text)
+                    .fill(self.tab, &r, self.text(&text))
                     .await
                     .map(drop)
                     .map_err(crate::fail)
@@ -344,7 +386,7 @@ impl<C: Context> Runner<'_, C> {
                     None => None,
                 };
                 self.ctx
-                    .paste(self.tab, r.as_deref(), &text)
+                    .paste(self.tab, r.as_deref(), self.text(&text))
                     .await
                     .map_err(crate::fail)
             }
@@ -648,6 +690,7 @@ mod tests {
             &holds,
             "t1",
             steps,
+            &BTreeMap::new(),
         )
         .await;
         let skipped: Vec<u32> = ran.skipped.iter().map(|(i, _)| *i).collect();
@@ -685,7 +728,8 @@ mod tests {
         };
         let held = |_: bool, _: Option<&Chord>| Ok(());
         let caps = engine.capabilities();
-        let run = run(&ctx, caps, &tab, &held, &holds, "t1", steps);
+        let none = BTreeMap::new();
+        let run = run(&ctx, caps, &tab, &held, &holds, "t1", steps, &none);
         let (ran, ()) = tokio::join!(run, close);
         let Some((1, Failure::Error(e))) = &ran.failed else {
             panic!("the first sleep should fail")

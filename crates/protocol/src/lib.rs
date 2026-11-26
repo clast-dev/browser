@@ -8,6 +8,8 @@
 //! turns the connection into an event stream. The SDK is the only intended
 //! client; nothing in here exposes the engine's own protocol (no raw CDP).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any incompatible change to the messages below. Version 3 adds
@@ -1048,9 +1050,17 @@ pub enum Op {
     /// which did not run, or that all passed, with the tab's final state,
     /// the text extract steps read, and handles to evidence captured at the
     /// end. A workflow has [`WORKFLOW_DEADLINE_MS`] in all.
+    ///
+    /// `secrets` names values a `type`, `fill` or `paste` step sends with
+    /// `"secret": name` instead of `"text"`. The service substitutes them
+    /// itself and, once a workflow names any, replaces each value with
+    /// [`SECRET_MARK`] in its report, its evidence, and the workspace's
+    /// events while it runs; it then captures no screenshot.
     Workflow {
         tab: String,
         steps: Vec<WorkflowStep>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        secrets: BTreeMap<String, SecretValue>,
     },
     /// Evidence a [`Op::Workflow`] of this workspace captured: a
     /// [`Reply::Snapshot`] or a [`Reply::Screenshot`]. Handles expire with
@@ -1365,7 +1375,8 @@ pub enum Step {
     Type {
         #[serde(flatten)]
         target: Target,
-        text: String,
+        #[serde(flatten)]
+        text: Text,
     },
     /// Presses a key or chord, after focusing the target when given, like
     /// [`Op::Press`].
@@ -1378,7 +1389,8 @@ pub enum Step {
     Fill {
         #[serde(flatten)]
         target: Target,
-        text: String,
+        #[serde(flatten)]
+        text: Text,
     },
     /// Mouse input at points inside the target, like [`Op::Pointer`]. A
     /// workflow refuses the `down`, `move` and `up` gestures before any
@@ -1405,7 +1417,8 @@ pub enum Step {
     Paste {
         #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
         target: Option<Target>,
-        text: String,
+        #[serde(flatten)]
+        text: Text,
     },
     /// Waits `ms` milliseconds, at most [`MAX_SLEEP_MS`].
     Sleep { ms: u64 },
@@ -1457,6 +1470,47 @@ pub enum Condition {
     Gone(Target),
 }
 
+/// What a typed, filled or pasted step sends: literal text, or the value of
+/// one of its workflow's `secrets` by name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Text {
+    #[serde(rename = "text")]
+    Plain(String),
+    Secret(String),
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self::Plain(text.to_owned())
+    }
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Self::Plain(text)
+    }
+}
+
+/// A secret's value. Its `Debug` never shows it, so a logged request does
+/// not either.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(transparent)]
+pub struct SecretValue(pub String);
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(SECRET_MARK)
+    }
+}
+
+/// What a secret's value becomes in everything a workflow that names
+/// secrets returns or emits.
+pub const SECRET_MARK: &str = "[secret]";
+/// Most secrets one workflow names, and the longest value of one, in bytes.
+pub const MAX_SECRETS: usize = 16;
+pub const MAX_SECRET_BYTES: usize = 4096;
+
 /// Longest [`Step::Sleep`].
 pub const MAX_SLEEP_MS: u64 = 5_000;
 /// Time a whole [`Op::Workflow`] may take. It is checked before each step,
@@ -1507,6 +1561,7 @@ struct RawStep {
     r#ref: Option<String>,
     selector: Option<String>,
     text: Option<String>,
+    secret: Option<String>,
     visible: Option<Target>,
     gone: Option<Target>,
     key: Option<String>,
@@ -1547,6 +1602,7 @@ impl TryFrom<RawStep> for Step {
             r#ref,
             selector,
             text,
+            secret,
             visible,
             gone,
             key,
@@ -1577,6 +1633,13 @@ impl TryFrom<RawStep> for Step {
             (None, Some(s)) => Ok(Target::Selector(s)),
             _ => Err(format!(
                 "a {name} step takes exactly one of ref and selector"
+            )),
+        };
+        let input = |t: Option<String>, s: Option<String>| match (t, s) {
+            (Some(t), None) => Ok(Text::Plain(t)),
+            (None, Some(s)) => Ok(Text::Secret(s)),
+            _ => Err(format!(
+                "a {name} step takes exactly one of text and secret"
             )),
         };
         let maybe_target = |r: Option<String>, s: Option<String>| match (r, s) {
@@ -1620,6 +1683,11 @@ impl TryFrom<RawStep> for Step {
             ("ref", r#ref.is_some() && !targeted),
             ("selector", selector.is_some() && !targeted),
             ("text", text.is_some() && !texts),
+            (
+                "secret",
+                secret.is_some()
+                    && !matches!(step, StepKind::Type | StepKind::Fill | StepKind::Paste),
+            ),
             ("key", key.is_some() && step != StepKind::Press),
             ("gesture", gesture.is_some() && step != StepKind::Pointer),
             ("origin", origin.is_some() && step != StepKind::Pointer),
@@ -1649,7 +1717,7 @@ impl TryFrom<RawStep> for Step {
             },
             StepKind::Type => Step::Type {
                 target: target(r#ref, selector)?,
-                text: text.ok_or("a type step needs text")?,
+                text: input(text, secret)?,
             },
             StepKind::Press => Step::Press {
                 target: maybe_target(r#ref, selector)?,
@@ -1657,7 +1725,7 @@ impl TryFrom<RawStep> for Step {
             },
             StepKind::Fill => Step::Fill {
                 target: target(r#ref, selector)?,
-                text: text.ok_or("a fill step needs text")?,
+                text: input(text, secret)?,
             },
             StepKind::Pointer => Step::Pointer {
                 target: target(r#ref, selector)?,
@@ -1671,7 +1739,7 @@ impl TryFrom<RawStep> for Step {
             },
             StepKind::Paste => Step::Paste {
                 target: maybe_target(r#ref, selector)?,
-                text: text.ok_or("a paste step needs text")?,
+                text: input(text, secret)?,
             },
             StepKind::Sleep => Step::Sleep {
                 ms: ms.ok_or("a sleep step needs ms")?,
@@ -3025,6 +3093,42 @@ mod tests {
         }
         let bare = serde_json::from_str::<Step>(r#"{"step":"paste","text":"x","optional":true}"#);
         assert!(bare.unwrap_err().to_string().contains("optional"));
+    }
+
+    /// #819: type, fill and paste send `text` or a `secret` by name, and a
+    /// workflow's secrets never show in its `Debug`.
+    #[test]
+    fn steps_name_secrets_and_ops_hide_their_values() {
+        let line = r##"{"op":"workflow","tab":"t1","steps":[{"step":"fill","selector":"#pw","secret":"pw"}],"secrets":{"pw":"hunter2"}}"##;
+        let op: Op = serde_json::from_str(line).unwrap();
+        let Op::Workflow { steps, secrets, .. } = &op else {
+            panic!("{op:?}")
+        };
+        assert_eq!(
+            steps[0].step,
+            Step::Fill {
+                target: Target::Selector("#pw".into()),
+                text: Text::Secret("pw".into()),
+            }
+        );
+        assert_eq!(secrets["pw"], SecretValue("hunter2".into()));
+        assert!(!format!("{op:?}").contains("hunter2"), "{op:?}");
+        assert_eq!(serde_json::to_string(&op).unwrap(), line);
+        let plain = serde_json::to_string(&Op::Workflow {
+            tab: "t1".into(),
+            steps: vec![],
+            secrets: BTreeMap::new(),
+        })
+        .unwrap();
+        assert!(!plain.contains("secrets"), "{plain}");
+        for bad in [
+            r#"{"step":"type","ref":"e1","text":"a","secret":"b"}"#,
+            r#"{"step":"paste"}"#,
+            r#"{"step":"click","ref":"e1","secret":"b"}"#,
+            r#"{"step":"wait","secret":"b"}"#,
+        ] {
+            assert!(serde_json::from_str::<Step>(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

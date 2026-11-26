@@ -47,6 +47,7 @@ mod lease;
 mod notes;
 mod pairing;
 mod scope;
+mod secrets;
 mod tab_lifecycle;
 mod uploads;
 mod workflow;
@@ -332,6 +333,11 @@ struct Stream {
     /// Tabs with a running element pick; its end event, which comes
     /// through here, disarms the tab.
     pickers: holds::Pickers,
+    /// Values of running workflows that its events must not show.
+    secrets: secrets::Live,
+    /// What its tabs hold of secret workflows. Here so a tab's close, or
+    /// its browser's exit, releases them as the stream records it.
+    tab_secrets: secrets::Tabs,
 }
 
 impl Stream {
@@ -341,10 +347,16 @@ impl Stream {
             feeding: std::sync::Mutex::new(None),
             claims: claims::Claims::default(),
             pickers: holds::Pickers::default(),
+            secrets: secrets::Live::default(),
+            tab_secrets: secrets::Tabs::default(),
         })
     }
 
-    fn send(&self, event: Event) {
+    fn send(&self, mut event: Event) {
+        self.secrets.event(&mut event);
+        if let Event::TabClosed { tab } = &event {
+            self.tab_secrets.close(tab);
+        }
         let _ = self.sender.send(Recorded { event, exit: None });
     }
 
@@ -380,6 +392,7 @@ impl Stream {
         // Only this browser's tabs exist to be claimed: a newer browser
         // would feed the stream already.
         self.pickers.clear();
+        self.tab_secrets.clear();
         let exit = Some(self.claims.end_browser());
         let _ = self.sender.send(Recorded { event: last, exit });
     }
@@ -1380,7 +1393,36 @@ impl<E: Engine> Service<E> {
         identity
     }
 
+    /// [`Service::run_op`], with a workflow's secrets redacted from every
+    /// way it can answer, including the refusals before any step runs; and
+    /// any call on a tab a secret workflow typed in with those values
+    /// redacted from its errors, dialogs and logs.
     async fn run(
+        &self,
+        grant: &Grant<Ctx<E::Context>>,
+        conn: u64,
+        mut op: Op,
+    ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
+        let workflow = match &op {
+            Op::Workflow { secrets, .. } => secrets::Redactor::new(secrets),
+            _ => None,
+        };
+        let tab = tab_of(&mut op).map(|t| canonical_tab(t));
+        let (mut result, mut notice) = self.run_op(grant, conn, op).await;
+        // The tab's retained values as of the answer, with the workflow's:
+        // matched together, so overlapping values leave nothing of either.
+        let retained = match (grant, &tab) {
+            (Grant::Workspace(entry, _), Some(tab)) => entry.events.tab_secrets.typed(tab),
+            _ => None,
+        };
+        if let Some(r) = secrets::Redactor::combined(workflow.iter().chain(&retained).map(|r| &**r))
+        {
+            r.answer(&mut result, &mut notice);
+        }
+        (result, notice)
+    }
+
+    async fn run_op(
         &self,
         grant: &Grant<Ctx<E::Context>>,
         conn: u64,
@@ -1673,6 +1715,7 @@ impl<E: Engine> Service<E> {
             Op::CloseTab { tab } => {
                 ws.close_tab(&TabId(tab.clone())).await.map_err(fail)?;
                 let client = client_tab(tab, epoch);
+                entry.events.tab_secrets.close(&client);
                 entry.leases.remove(&client);
                 entry.holds.remove(&client);
                 entry.holds.drop_gate(&client);
@@ -2088,14 +2131,34 @@ impl<E: Engine> Service<E> {
             Op::ChromiumRecordStart { tab } => {
                 let dir = self.files_dir.join(Kind::Recording.dir());
                 let file = new_file(&dir, Kind::Recording, workspace).map_err(dir_error(&dir))?;
-                ws.record_start(&TabId(tab), &file).await.map_err(fail)?;
+                // In order with the tab's other recording steps and secret
+                // workflows, and to the end even when the caller leaves: the
+                // tab is marked recorded exactly when the engine records it.
+                let client = client_tab(tab.clone(), epoch);
+                let (ws, events) = (ws.clone(), entry.events.clone());
+                finish(&self.activity, async move {
+                    let _ordered = events.tab_secrets.recording.lock().await;
+                    events.tab_secrets.may_record(&client)?;
+                    ws.record_start(&TabId(tab), &file).await.map_err(error)?;
+                    events.tab_secrets.started(&client);
+                    Ok(())
+                })
+                .await?;
                 Ok(Reply::Done)
             }
             Op::ChromiumRecordStop { tab } => {
                 let dir = self.files_dir.join(Kind::Recording.dir());
-                let (ws, workspace) = (ws.clone(), workspace.to_owned());
+                let client = client_tab(tab.clone(), epoch);
+                let (ws, events) = (ws.clone(), entry.events.clone());
+                let workspace = workspace.to_owned();
                 let r = finish(&self.activity, async move {
-                    let r = ws.record_stop(&TabId(tab)).await.map_err(error)?;
+                    let ordered = events.tab_secrets.recording.lock().await;
+                    let r = ws.record_stop(&TabId(tab)).await;
+                    // The engine ends the recording even when it fails to
+                    // save it.
+                    events.tab_secrets.stopped(&client);
+                    drop(ordered);
+                    let r = r.map_err(error)?;
                     prune(&dir, Kind::Recording, &workspace).map_err(dir_error(&dir))?;
                     Ok(r)
                 })
@@ -2107,9 +2170,26 @@ impl<E: Engine> Service<E> {
                     file: r.file.display().to_string(),
                 }))
             }
-            Op::Workflow { tab, steps } => {
-                workflow::check(&steps)?;
+            Op::Workflow {
+                tab,
+                steps,
+                secrets,
+            } => {
+                workflow::check(&steps, &secrets)?;
+                let redactor = secrets::Redactor::new(&secrets);
+                // Held until the report is built: events meanwhile, and a
+                // moment after, are redacted too.
+                let _redacting = redactor.clone().map(|r| entry.events.secrets.hold(r));
                 let client = client_tab(tab.clone(), epoch);
+                // Not while the tab is recorded, nor while a recording starts
+                // or stops; and its logs stay redacted.
+                let _running = match &redactor {
+                    None => None,
+                    Some(r) => {
+                        let _ordered = entry.events.tab_secrets.recording.lock().await;
+                        Some(entry.events.tab_secrets.run(&client, r)?)
+                    }
+                };
                 let mark = entry.leases.mark(&client);
                 // Input steps also wait for a hold or a picker, as direct
                 // calls do; reads and navigation do not.
@@ -2133,6 +2213,7 @@ impl<E: Engine> Service<E> {
                     &entry.holds,
                     &client,
                     steps,
+                    &secrets,
                 ))
                 .await;
                 let failed = ran.failed.map(|(step, failure)| FailedStep {
@@ -2154,8 +2235,8 @@ impl<E: Engine> Service<E> {
                     })
                     .collect();
                 let info = ws.tab_info(&tab).await.ok();
-                let evidence = self.capture(entry, ws, epoch, &tab).await;
-                Ok(Reply::Workflow(Box::new(WorkflowReport {
+                let evidence = self.capture(entry, ws, epoch, &tab, redactor.clone()).await;
+                let report = WorkflowReport {
                     passed: ran.passed,
                     failed,
                     skipped,
@@ -2166,7 +2247,9 @@ impl<E: Engine> Service<E> {
                         .map(|i| self.untrusted(&i.url, i.title.clone())),
                     url: info.map(|i| i.url),
                     evidence,
-                })))
+                };
+                // Service::run redacts the report.
+                Ok(Reply::Workflow(Box::new(report)))
             }
             Op::Evidence { handle } => lock(&entry.evidence)
                 .get(epoch, &handle)
@@ -2443,13 +2526,15 @@ impl<E: Engine> Service<E> {
     }
 
     /// The tab's snapshot and viewport screenshot, kept as the workspace's
-    /// evidence, as far as the engine can take them.
+    /// evidence, as far as the engine can take them. With a workflow's
+    /// secrets, only the snapshot, redacted: a screenshot could show them.
     async fn capture(
         &self,
         entry: &WorkspaceEntry<Ctx<E::Context>>,
         ws: &Ctx<E::Context>,
         epoch: u32,
         tab: &TabId,
+        redactor: Option<Arc<secrets::Redactor>>,
     ) -> Vec<EvidenceHandle> {
         let mut captured = Vec::new();
         let caps = self.caps(entry);
@@ -2464,9 +2549,26 @@ impl<E: Engine> Service<E> {
                 revision: snap.revision,
                 omitted: 0,
             });
-            captured.push((EvidenceKind::Snapshot, reply));
+            // Redacting a large snapshot takes a while: off the runtime's
+            // threads and within the deadline, or the snapshot is not kept.
+            let reply = match redactor.clone() {
+                None => Some(reply),
+                Some(r) => {
+                    let redacting = tokio::task::spawn_blocking(move || {
+                        let mut reply = reply;
+                        r.evidence(&mut reply);
+                        reply
+                    });
+                    tokio::time::timeout_at(deadline, redacting)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                }
+            };
+            captured.extend(reply.map(|reply| (EvidenceKind::Snapshot, reply)));
         }
-        if caps.contains(&Capability::Screenshot)
+        if redactor.is_none()
+            && caps.contains(&Capability::Screenshot)
             && let Ok(Ok(shot)) = tokio::time::timeout_at(
                 deadline,
                 ws.screenshot(tab, &clast_browser_engine::Area::Viewport),

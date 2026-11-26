@@ -519,6 +519,32 @@ request and stops at the first that fails, unless that step has
   match fails the step with `no_match`; a selector that does not parse fails
   it with `bad_request`. `press` and `paste` may omit both to act in the
   focused element.
+- `type`, `fill` and `paste` send `"secret": name` in place of `"text"` to
+  type a value from the workflow's `secrets` (SDK:
+  `Client::workflow_with_secrets`, MCP: the `secrets` argument; at most 16,
+  each 1 to 4096 bytes). A step naming a secret the workflow lacks is a
+  `bad_request` before any step runs. Once a workflow has secrets, the
+  service replaces each value with `[secret]` in its reply (errors, extracted
+  text, URL and title), in its snapshot evidence (also when fetched later),
+  and in the workspace's events (URLs, titles, dialog messages) while it runs
+  and for 2 s after. It captures no screenshot. Conditions still check the
+  page itself, so `wait` and `assert` can test for an echoed value.
+- The tab's `console`, `network` and `response_body` replies redact the
+  values until the tab closes, as its logs keep them. A workflow with
+  secrets on a tab being recorded answers `busy`, and so does
+  `chromium_record_start` while one runs there. Direct calls such as
+  `snapshot` and `screenshot` show the page as it is: a filled text field
+  shows its value.
+- A value is found as typed, with whitespace runs collapsed, JSON-escaped
+  (as snapshots quote it), percent- or form-encoded (as a GET form puts it
+  in a URL), and where a snapshot or the engine cuts it off: a start of it,
+  4 characters or more, that ends a quoted string or a line, or that the
+  engine's ` …` clip mark follows. Text that keeps repeating a value's start,
+  past a fixed amount of matching, is replaced whole by `[secret]`. Collapsed
+  whitespace is JavaScript's `\s`, as WebKit's snapshots use it. A start of 1
+  to 3 characters stays, and
+  so does a value the page shows any other way (HTML entities, base64,
+  another case) or in a binary response body.
 - `sleep` waits `ms` (at most 5000). `extract` reads the names and values in
   the element and what it contains, one per line, into the reply's
   `extracted` as untrusted page text; one workflow's extracts return at most

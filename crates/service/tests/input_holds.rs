@@ -415,6 +415,110 @@ async fn a_workflow_skips_optional_steps_and_names_the_ones_it_never_ran() {
     assert!(!env.log().iter().any(|l| l.ends_with(" x")));
 }
 
+/// #819, #812 R18: a step sends a secret's value to the engine, and the
+/// report, the dialog it opened, its event and the evidence fetched later
+/// show `[secret]` where the page echoed it.
+#[tokio::test]
+async fn a_workflow_never_shows_its_secrets() {
+    use clast_browser_sdk::{Evidence, EvidenceKind, SecretValue};
+    let env = start().await;
+    let mut events = env.client().await.subscribe().await.unwrap();
+    let mut ws = env.client().await;
+    let secrets = |value: &str| {
+        [("pw".to_owned(), SecretValue(value.to_owned()))]
+            .into_iter()
+            .collect()
+    };
+    // The fake page shows "Fake button" and its dialog says "pressed Enter":
+    // with those as the secrets, the page echoes them.
+    let report = ws
+        .workflow_with_secrets(
+            &env.tab,
+            steps(json!([
+                { "step": "paste", "secret": "pw" },
+                { "step": "extract", "selector": "button" },
+                { "step": "assert", "text": "nowhere" },
+            ])),
+            secrets("Fake button"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        env.log()
+            .contains(&format!("paste {} Fake button", env.tab.0))
+    );
+    assert_eq!(report.extracted[0].text.text, "[secret]");
+    assert!(
+        report
+            .evidence
+            .iter()
+            .all(|e| e.kind == EvidenceKind::Snapshot),
+        "no screenshot: {report:?}"
+    );
+    let Evidence::Snapshot(snap) = ws.evidence(&report.evidence[0].handle).await.unwrap() else {
+        panic!("a snapshot")
+    };
+    assert!(
+        snap.content.text.contains("[secret]") && !snap.content.text.contains("Fake button"),
+        "{}",
+        snap.content.text
+    );
+    assert!(!format!("{report:?}").contains("Fake button"), "{report:?}");
+
+    let tab = ws
+        .open_tab(Some("http://fixture.test/dialog"))
+        .await
+        .unwrap();
+    let report = ws
+        .workflow_with_secrets(
+            &tab,
+            steps(json!([{ "step": "press", "key": "Enter" }])),
+            secrets("pressed Enter"),
+        )
+        .await
+        .unwrap();
+    let failed = report.failed.expect("stopped at the dialog");
+    assert_eq!(failed.error.code, ErrorCode::DialogOpen);
+    assert!(
+        failed.error.message.contains("[secret]") && !failed.error.message.contains("pressed"),
+        "{}",
+        failed.error.message
+    );
+    let Event::DialogOpened { dialog, .. } =
+        event(&mut events, |e| matches!(e, Event::DialogOpened { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(dialog.message.text, "[secret]");
+    // A retry while the dialog is open is refused before any step runs,
+    // and the refusal names the dialog without the value.
+    let err = ws
+        .workflow_with_secrets(
+            &tab,
+            steps(json!([{ "step": "press", "key": "a" }])),
+            secrets("pressed Enter"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::DialogOpen), "{err}");
+    let message = err.to_string();
+    assert!(
+        message.contains("[secret]") && !message.contains("pressed Enter"),
+        "{message}"
+    );
+
+    // A step naming a secret the workflow lacks runs nothing.
+    let err = ws
+        .workflow_with_secrets(
+            &env.tab,
+            steps(json!([{ "step": "fill", "selector": "button", "secret": "other" }])),
+            secrets("x"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
+}
+
 /// #820: a workflow stops at the step that opens a dialog and reports it.
 #[tokio::test]
 async fn a_workflow_stops_at_a_step_that_opens_a_dialog() {

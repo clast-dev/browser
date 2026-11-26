@@ -1394,6 +1394,91 @@ async fn a_workflow_runs_in_one_call_and_its_evidence_is_fetched_by_handle() {
     );
     let err = mcp.err("evidence", json!({ "handle": "ev-nope" })).await;
     assert!(err.starts_with("unknown_evidence: "), "{err}");
+
+    // #819: the page echoes a secret; the result and the snapshot show
+    // [secret] in its place, and no screenshot is taken.
+    let out = mcp
+        .ok(
+            "workflow",
+            json!({ "tab": "t1", "secrets": { "who": "Grace Hopper" }, "steps": [
+                { "step": "navigate", "url": url },
+                { "step": "fill", "selector": "#who", "secret": "who" },
+                { "step": "click", "selector": "#save" },
+                { "step": "wait", "text": "Saved " },
+                { "step": "extract", "selector": "#done" },
+                { "step": "assert", "text": "Grace" },
+            ] }),
+        )
+        .await;
+    // Conditions still read the page itself.
+    assert!(out.starts_with("all 6 steps passed"), "{out}");
+    assert!(
+        out.contains("Saved [secret]")
+            && !out.contains("Grace Hopper")
+            && !out.contains("screenshot:"),
+        "{out}"
+    );
+    let snapshot = out
+        .lines()
+        .find_map(|l| l.strip_prefix("snapshot: "))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no snapshot handle in {out}"));
+    let snap = mcp.ok("evidence", json!({ "handle": snapshot })).await;
+    assert!(
+        snap.contains("Saved [secret]") && !snap.contains("Grace Hopper"),
+        "{snap}"
+    );
+    // The URL a GET form would send the value in.
+    let out = mcp
+        .ok(
+            "workflow",
+            json!({ "tab": "t1", "secrets": { "who": "Grace Hopper" }, "steps": [
+                { "step": "navigate", "url": format!("{url}?who=Grace+Hopper") },
+            ] }),
+        )
+        .await;
+    assert!(
+        out.contains("workflow.html?who=[secret]") && !out.contains("Grace+Hopper"),
+        "{out}"
+    );
+    // The tab's network log keeps the request; a later read redacts it.
+    let log = mcp.ok("network", json!({ "tab": "t1" })).await;
+    assert!(
+        log.contains("?who=[secret]") && !log.contains("Grace+Hopper"),
+        "{log}"
+    );
+    // A recording would show what is typed: no secret workflow meanwhile.
+    mcp.ok("chromium_record_start", json!({ "tab": "t1" }))
+        .await;
+    // A second start fails and leaves the first one's guard in place.
+    mcp.err("chromium_record_start", json!({ "tab": "t1" }))
+        .await;
+    let err = mcp
+        .err(
+            "workflow",
+            json!({ "tab": "t1", "secrets": { "who": "Grace Hopper" }, "steps": [
+                { "step": "fill", "selector": "#who", "secret": "who" },
+            ] }),
+        )
+        .await;
+    assert!(err.starts_with("busy: "), "{err}");
+    // A static page may give no frame to save; the recording ends either way.
+    mcp.tool("chromium_record_stop", json!({ "tab": "t1" }))
+        .await;
+    mcp.ok(
+        "workflow",
+        json!({ "tab": "t1", "secrets": { "who": "Grace Hopper" }, "steps": [
+            { "step": "fill", "selector": "#who", "secret": "who" },
+        ] }),
+    )
+    .await;
+    let err = mcp
+        .err(
+            "workflow",
+            json!({ "tab": "t1", "steps": [{ "step": "paste", "secret": "nope" }] }),
+        )
+        .await;
+    assert!(err.starts_with("bad_request: "), "{err}");
     for steps in [
         json!([]),
         json!([{ "step": "jump" }]),

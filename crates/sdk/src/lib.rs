@@ -13,6 +13,7 @@
 //! # Ok(()) }
 //! ```
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 mod endpoint;
@@ -36,6 +37,7 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{BrowserMode, CloseReason, ReplyIdentity};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
+pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -977,10 +979,25 @@ impl Client {
         tab: &Tab,
         steps: impl IntoIterator<Item = impl Into<WorkflowStep>>,
     ) -> Result<WorkflowReport> {
+        self.workflow_with_secrets(tab, steps, BTreeMap::new())
+            .await
+    }
+
+    /// [`Client::workflow`] with `secrets` that its type, fill and paste
+    /// steps name with [`Text::Secret`]. The report, its evidence, and the
+    /// workspace's events while it runs show each value as `[secret]`, and
+    /// it captures no screenshot.
+    pub async fn workflow_with_secrets(
+        &mut self,
+        tab: &Tab,
+        steps: impl IntoIterator<Item = impl Into<WorkflowStep>>,
+        secrets: BTreeMap<String, SecretValue>,
+    ) -> Result<WorkflowReport> {
         match self
             .request(Op::Workflow {
                 tab: tab.0.clone(),
                 steps: steps.into_iter().map(Into::into).collect(),
+                secrets,
             })
             .await?
         {

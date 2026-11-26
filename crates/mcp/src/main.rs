@@ -22,6 +22,7 @@ use clast_browser_sdk::{
     SnapshotScope, Tab, Target, TraceSummary, Unit, WORKFLOW_DEADLINE_MS, WorkflowReport,
     WorkflowStep, describe_notice,
 };
+use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -336,6 +337,8 @@ enum Kind {
     OneOf(&'static [&'static str]),
     /// A list of workflow steps.
     Steps,
+    /// Workflow secrets: an object of strings.
+    Secrets,
     /// A pointer gesture.
     Gesture,
     /// A non-empty list of strings.
@@ -407,7 +410,11 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("max_bytes", Kind::Count, false),
         ],
         "tabs" => &[],
-        "workflow" => &[TAB, ("steps", Kind::Steps, true)],
+        "workflow" => &[
+            TAB,
+            ("steps", Kind::Steps, true),
+            ("secrets", Kind::Secrets, false),
+        ],
         "evidence" => &[("handle", Kind::Str, true)],
         "notes" => &[],
         "note_ack" => &[NOTE],
@@ -433,6 +440,9 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
             Kind::Strs => value
                 .as_array()
                 .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string)),
+            Kind::Secrets => value
+                .as_object()
+                .is_some_and(|o| o.values().all(Value::is_string)),
             Kind::Steps => {
                 if let Err(e) = serde_json::from_value::<Vec<WorkflowStep>>(value.clone()) {
                     return Err(format!("argument {key}: {e}"));
@@ -453,6 +463,7 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
                 Kind::Count => "a whole number from 0".to_owned(),
                 Kind::OneOf(allowed) => format!("one of {}", allowed.join(", ")),
                 Kind::Strs => "a non-empty list of strings".to_owned(),
+                Kind::Secrets => "an object of strings".to_owned(),
                 Kind::Steps | Kind::Gesture => unreachable!("reported above"),
             };
             return Err(format!("argument {key} must be {wanted}"));
@@ -1243,8 +1254,14 @@ impl Session {
             "workflow" => {
                 let steps: Vec<WorkflowStep> = serde_json::from_value(args["steps"].clone())
                     .expect("parse_call checked the steps");
+                let secrets = args["secrets"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(k, v)| Some((k.clone(), SecretValue(v.as_str()?.to_owned()))))
+                    .collect();
                 let total = steps.len();
-                let report = c.workflow(&tab, steps).await;
+                let report = c.workflow_with_secrets(&tab, steps, secrets).await;
                 main.capture(c);
                 vec![text_item(workflow_text(&tab, total, &report?))]
             }
@@ -1734,6 +1751,7 @@ fn step_schema() -> Value {
         ("navigate", json!({ "url": string }), vec!["url"]),
         ("press", json!({ "key": string }), vec!["key"]),
         ("paste", json!({ "text": string }), vec!["text"]),
+        ("paste", json!({ "secret": string }), vec!["secret"]),
         (
             "sleep",
             json!({ "ms": { "type": "integer", "minimum": 0, "maximum": MAX_SLEEP_MS } }),
@@ -1749,11 +1767,9 @@ fn step_schema() -> Value {
             vec![key, "option"],
         ));
         for step in ["type", "fill", "paste"] {
-            shapes.push((
-                step,
-                json!({ key: kind, "text": string }),
-                vec![key, "text"],
-            ));
+            for text in ["text", "secret"] {
+                shapes.push((step, json!({ key: kind, text: string }), vec![key, text]));
+            }
         }
         shapes.push((
             "press",
@@ -1935,10 +1951,16 @@ fn tools() -> Value {
         },
         {
             "name": "workflow",
-            "description": format!("Run several steps on a tab in one call, in order, stopping at the first that fails unless it has \"optional\":true (then it is reported as skipped and the rest run). Returns which step failed and why and which steps did not run (or that all passed), the text extract steps read, the tab's final URL and title, and handles to a snapshot and screenshot taken at the end; fetch those with evidence only if you need them. The whole workflow has {WORKFLOW_DEADLINE_MS} ms. Steps: {{\"step\":\"navigate\",\"url\":U}}, {{\"step\":\"click\",\"ref\":R}} or {{\"step\":\"click\",\"selector\":CSS}}, {{\"step\":\"type\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"fill\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"press\",\"key\":K}} and {{\"step\":\"paste\",\"text\":T}} with an optional \"ref\" or \"selector\" to focus first, {{\"step\":\"select_option\",\"ref\" or \"selector\",\"option\":value or label}}, {{\"step\":\"pointer\",\"ref\" or \"selector\",\"gesture\":G}} with optional \"origin\" and \"unit\" as the pointer tool takes them (but not its down, move and up gestures, which hold the button across calls), {{\"step\":\"sleep\",\"ms\":N}} (at most {MAX_SLEEP_MS}), {{\"step\":\"extract\",\"ref\" or \"selector\"}} (the names and values in the element, as untrusted page text), {{\"step\":\"wait\",\"text\":T or \"visible\":{{\"ref\" or \"selector\"}} or \"gone\":{{...}} or \"url\":part,\"timeout_ms\":N}} (default 5000, at most 60000), {{\"step\":\"assert\",\"text\":T or \"visible\":{{...}} or \"gone\":{{...}} or \"url\":part}}. Text conditions match the tab's snapshot text; url conditions match part of the tab's URL. A selector names the first matching element when the step runs. {UNTRUSTED_NOTE}"),
+            "description": format!("Run several steps on a tab in one call, in order, stopping at the first that fails unless it has \"optional\":true (then it is reported as skipped and the rest run). Returns which step failed and why and which steps did not run (or that all passed), the text extract steps read, the tab's final URL and title, and handles to a snapshot and screenshot taken at the end; fetch those with evidence only if you need them. The whole workflow has {WORKFLOW_DEADLINE_MS} ms. Steps: {{\"step\":\"navigate\",\"url\":U}}, {{\"step\":\"click\",\"ref\":R}} or {{\"step\":\"click\",\"selector\":CSS}}, {{\"step\":\"type\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"fill\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"press\",\"key\":K}} and {{\"step\":\"paste\",\"text\":T}} with an optional \"ref\" or \"selector\" to focus first, {{\"step\":\"select_option\",\"ref\" or \"selector\",\"option\":value or label}}, {{\"step\":\"pointer\",\"ref\" or \"selector\",\"gesture\":G}} with optional \"origin\" and \"unit\" as the pointer tool takes them (but not its down, move and up gestures, which hold the button across calls), {{\"step\":\"sleep\",\"ms\":N}} (at most {MAX_SLEEP_MS}), {{\"step\":\"extract\",\"ref\" or \"selector\"}} (the names and values in the element, as untrusted page text), {{\"step\":\"wait\",\"text\":T or \"visible\":{{\"ref\" or \"selector\"}} or \"gone\":{{...}} or \"url\":part,\"timeout_ms\":N}} (default 5000, at most 60000), {{\"step\":\"assert\",\"text\":T or \"visible\":{{...}} or \"gone\":{{...}} or \"url\":part}}. Text conditions match the tab's snapshot text; url conditions match part of the tab's URL. A type, fill or paste step can send \"secret\":name in place of \"text\", naming a value in secrets. A selector names the first matching element when the step runs. {UNTRUSTED_NOTE}"),
             "inputSchema": schema(json!({
                 "tab": tab,
                 "steps": { "type": "array", "minItems": 1, "maxItems": 64, "items": step_schema() },
+                "secrets": {
+                    "type": "object",
+                    "maxProperties": MAX_SECRETS,
+                    "additionalProperties": { "type": "string", "minLength": 1 },
+                    "description": format!("Values by name that type, fill and paste steps send with \"secret\":name instead of \"text\". Once a workflow has secrets, its result and evidence show each value as {SECRET_MARK} and it captures no screenshot."),
+                },
             }), &["tab", "steps"]),
         },
         {
