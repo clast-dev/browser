@@ -2702,7 +2702,9 @@ pub(crate) fn shell_mounts_the_default_workspace() {
     let focus_tests = crate::native_focus::focus_tests_enabled();
     let activation_watch = (!focus_tests).then(crate::native_focus::ActivationWatch::start);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
+    // `check_join_prompt` clicks Allow, so joins ask (#953).
+    let prompt = "[sessions]\nauto_allow_join = \"off\"\n";
+    let (daemon, endpoint) = runtime.block_on(crate::daemon::start_with_settings(Some(prompt)));
     let fixtures = runtime.block_on(serve_fixtures());
     assert!(endpoint.token.is_none());
     let socket = endpoint.socket.clone();

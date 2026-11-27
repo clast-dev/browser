@@ -841,6 +841,12 @@ pub enum Event {
         request: u64,
         reason: JoinEnd,
     },
+    /// Host subscribers only: an agent joined under `name` with no prompt
+    /// (`sessions.auto_allow_join`). Revoke `grant` to end it.
+    Joined {
+        grant: String,
+        name: String,
+    },
     /// An agent claimed the tab's notes ([`Op::NoteClaim`]), under the
     /// `holder` name its claims connection gave (client-chosen text), or
     /// the claim ended without the tab (`holder` absent): a release, or its

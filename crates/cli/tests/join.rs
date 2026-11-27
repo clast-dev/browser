@@ -54,6 +54,7 @@ async fn the_cli_joins_the_shell_once_and_asks_again_after_a_revoke() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();
     let (service, owner) = Service::new(FakeEngine, state.join("files"));
+    service.set_auto_allow_join(false);
     std::fs::write(state.join("owner-token"), &owner).unwrap();
     let socket = state.join("browser.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -134,6 +135,7 @@ async fn a_grant_of_a_window_that_quit_is_forgotten() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();
     let (service, owner) = Service::new(FakeEngine, state.join("files"));
+    service.set_auto_allow_join(false);
     let socket = state.join("browser.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     tokio::spawn(service.serve(listener));

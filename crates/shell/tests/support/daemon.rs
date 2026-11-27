@@ -25,6 +25,7 @@ impl Drop for Daemon {
     }
 }
 
+#[allow(dead_code, reason = "each test binary uses one of the starts")]
 pub async fn start() -> (Daemon, Endpoint) {
     start_with_settings(None).await
 }

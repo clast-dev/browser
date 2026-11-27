@@ -61,7 +61,7 @@ pub(crate) async fn shell_token(endpoint: &Endpoint, name: &str) -> Result<Optio
             message: "The Clast Browser window is open but not accepting agents".into(),
         })
     })?;
-    eprintln!("clast-browser: asking to join the Clast Browser window; allow it there");
+    eprintln!("clast-browser: joining the Clast Browser window; allow it there if it asks");
     let grant = pairing.request_join(&shell.workspace, name).await?;
     if let Some(file) = &file
         && let Err(e) = keep(file, &grant.token)

@@ -8,7 +8,8 @@ service, it creates a hosted workspace by default. Set
 attaches the host before it starts its SDK session, using the host token on
 both connections. Only one host can attach to a workspace at a time.
 
-When an agent asks to join, a prompt above the page shows its name. Click
+When an agent joins, a short notice above the page names it. With
+`sessions.auto_allow_join` off, a prompt shows its name instead: click
 **Allow** to let it use the workspace or **Deny** to decline. **File →
 Manage Approved Agents** lists the grants for this window and lets you revoke
 them. **File → Copy Workspace Token** is available for manual setup.
@@ -198,7 +199,7 @@ the key-window and menu checks on an idle desktop.
 
 The test launches the shell's GPUI window with no workspace token. A second
 SDK client navigates and clicks in the visible tab, and the test checks the
-DOM of the mounted WebKit view. A pairing client asks to join, the test
+DOM of the mounted WebKit view. With auto-allow off, a pairing client asks to join, the test
 clicks **Allow**, and the grant reaches that same tab. Set
 `CLAST_SHELL_CAPTURE_DIR` to save `join-prompt.png` before the click.
 The harness enters two URLs in the address

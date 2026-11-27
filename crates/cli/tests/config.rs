@@ -44,9 +44,18 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
          journal.record\tall\tdefault\n\
          journal.retention\t7d\tdefault\n\
          journal.max_size\t512MiB\tdefault\n\
-         journal.full_urls\toff\tdefault\n"
+         journal.full_urls\toff\tdefault\n\
+         sessions.auto_allow_join\ton\tdefault\n"
     );
     assert!(err.contains("no service"), "{err}");
+
+    let key = "sessions.auto_allow_join";
+    let (code, out, _) = run(state, &["config", "get", key]).await;
+    assert_eq!((code, out.as_str()), (0, "on\tdefault\n"));
+    let (code, _, err) = run(state, &["config", "set", key, "off"]).await;
+    assert_eq!(code, 0, "{err}");
+    let (code, out, _) = run(state, &["config", "get", key]).await;
+    assert_eq!((code, out.as_str()), (0, "off\tfile\n"));
 
     let (code, out, err) = run(state, &["config", "set", "tabs.max_loaded", "4"]).await;
     assert_eq!(code, 0, "{err}");

@@ -176,6 +176,7 @@ max_loaded = 4            # --max-loaded-tabs, CLAST_BROWSER_MAX_LOADED_TABS; "o
 [sessions]
 settle_after = "60m"      # --session-settle-after, CLAST_BROWSER_SESSION_SETTLE_AFTER; "off" never
 keep_settled = "24h"      # --session-keep-settled, CLAST_BROWSER_SESSION_KEEP_SETTLED; 1h to 30d
+auto_allow_join = "on"    # --auto-allow-join, CLAST_BROWSER_AUTO_ALLOW_JOIN; "off" asks Allow/Deny
 
 [service]
 exit_idle_after = "30m"   # --service-exit-idle-after, CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER; "off" never
@@ -426,7 +427,8 @@ between untrusted-page-content markers.
 - Codex: `codex mcp add browser -- clast-browser mcp`
 
 With the Clast Browser window open, the CLI needs no token: its first run
-asks to join the window, and after **Allow** it acts there. It keeps the
+joins the window and acts there (see [Joining](#joining-by-approval) for
+the Allow prompt you can turn on). It keeps the
 grant in `<state dir>/cli-grant` (readable by you only), so later runs do
 not ask again. A grant revoked in **File → Manage Approved Agents**, or one
 of a window that is gone, is forgotten and the next run asks again. With no
@@ -1223,8 +1225,16 @@ use the workspace token or a grant. One host per workspace: a second gets
 
 An agent with no token asks to join the window a person is looking at (#814).
 When several windows are accepting requests, MCP picks the one that was
-focused most recently. The person sees the request above the page and can
-click **Allow** or **Deny**. If a shell is connected and no window accepts
+focused most recently.
+
+By default (`sessions.auto_allow_join = "on"`) the join is granted at once
+and the window shows a short notice naming the agent. The prompt protects
+nothing: the socket and `owner-token` are readable only by your macOS user,
+so any process running as you could skip it. With
+`clast-browser config set sessions.auto_allow_join off` (applies at the
+next daemon start) the person sees the request above the page and clicks
+**Allow** or **Deny**, and an unanswered request ends `join_timeout`.
+Either way the grant is listed and revoked like any other. If a shell is connected and no window accepts
 requests, MCP returns `not_joinable`. The CLI joins the same way and keeps
 its grant for later runs (see [Use it from an agent](#use-it-from-an-agent)).
 **File → Manage Approved Agents** lists and revokes grants, and **File →
@@ -1237,14 +1247,16 @@ two calls only:
   last focus time), most recently focused first, and whether any host app is
   connected. A connected host that lists nothing means the person has not
   allowed joining.
-- `request_join{workspace, name}`: waits for the person's answer. Approval
-  returns a grant token on that connection only; otherwise `join_denied`,
-  `join_timeout` (60 s), `host_gone` or `not_joinable`.
+- `request_join{workspace, name}`: with auto-allow, returns a grant token at
+  once; otherwise waits for the person's answer. A grant token comes on that
+  connection only; otherwise `join_denied`, `join_timeout` (60 s, prompt
+  only), `host_gone` or `not_joinable`.
 
 The person's app holds the host token. It makes the workspace joinable with
 `set_joinable{title}` for as long as that connection lasts, reports focus with
-`focused`, sees `join_requested` and `join_ended` events on its subscription
-(agents' subscriptions never do), and answers with `answer_join`. A request
+`focused`, sees `join_requested`, `join_ended` and (auto-allowed) `joined`
+events on its subscription (agents' subscriptions never do), and answers
+with `answer_join`. A request
 ends `host_gone` when no host subscription is left or the advertising
 connection closes, and ends when its asker hangs up. `list_grants` and
 `revoke_grant` manage approved agents; revoking closes the grant's connections

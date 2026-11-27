@@ -258,6 +258,8 @@ impl PairingFixture {
         let socket = state.path().join("browser.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let (service, owner) = Service::new(FakeEngine, state.path().join("files"));
+        // The fixture answers prompts; `auto_allow_join` turns it back on.
+        service.set_auto_allow_join(false);
         std::fs::write(state.path().join("owner-token"), &owner).unwrap();
         tokio::spawn(service.clone().serve(listener));
         let owner = Client::connect(&socket, &owner).await.unwrap();
@@ -374,6 +376,32 @@ async fn mcp_joins_the_focused_host_and_reuses_its_grant_on_reconnect() {
         "{result}"
     );
     assert_eq!(focused.requests.list_grants().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn with_auto_allow_join_mcp_joins_the_shell_with_no_click() {
+    let mut fixture = PairingFixture::start().await;
+    fixture.service.set_auto_allow_join(true);
+    let mut shown = fixture.hosted(Some("Shell")).await;
+    let mut mcp = Mcp::start_keyed(fixture.state.path(), Some("thread-a")).await;
+
+    let open = start_tool(&mut mcp, "open").await;
+    let Event::Joined { grant, name } = shown.next_event().await else {
+        panic!("expected a join notice, not a prompt");
+    };
+    assert_eq!(name, "test", "the notice names the agent");
+    let grants = shown.requests.list_grants().await.unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grant, grants[0].grant);
+    let call = shown.next_open().await;
+    shown
+        .sender
+        .reply(call, 1, Ok(HostResult::Done))
+        .await
+        .unwrap();
+    let reply = mcp.recv("open in the joined workspace").await;
+    assert_eq!(reply["id"], open);
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
 }
 
 #[tokio::test]

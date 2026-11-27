@@ -34,7 +34,7 @@ use self::{
     idle::{MemoryPressure, Sweep},
     notes::NotesUi,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
-    pairing::{PairingCommand, PairingUi, PairingUpdate},
+    pairing::{JOINED_NOTICE_FOR, PairingCommand, PairingUi, PairingUpdate},
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::sleep::IdleTabs;
@@ -242,6 +242,9 @@ async fn drive(
                         }
                         SessionEvent::Browser(Event::JoinEnded { request, .. }) => {
                             Update::Pairing(PairingUpdate::Ended(request))
+                        }
+                        SessionEvent::Browser(Event::Joined { name, .. }) => {
+                            Update::Pairing(PairingUpdate::Joined(name))
                         }
                         SessionEvent::Browser(Event::Picked { tab, .. } | Event::PickCancelled { tab }) => {
                             let tab = Tab(tab);
@@ -685,8 +688,23 @@ impl Shell {
                 frame
             }
             Update::Pairing(update) => {
+                let joined = matches!(update, PairingUpdate::Joined(_));
                 if let Some(error) = self.pairing.update(update) {
                     self.error = Some(error);
+                }
+                if joined && let Some(notice) = self.pairing.joined_notice() {
+                    cx.spawn(async move |shell, cx| {
+                        cx.background_executor().timer(JOINED_NOTICE_FOR).await;
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.pairing.clear_joined(notice);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    // An open approved-agents list shows the new grant.
+                    if self.pairing.is_managing() {
+                        self.send(PairingCommand::ListGrants, cx);
+                    }
                 }
                 cx.notify();
                 return;
@@ -1282,6 +1300,7 @@ impl Render for Shell {
                             .child(self.notes_button(cx)),
                     )
                     .when_some(self.join_prompt(cx), |frame, prompt| frame.child(prompt))
+                    .when_some(self.join_notice(cx), |frame, notice| frame.child(notice))
                     .when_some(self.approved_agents(cx), |frame, agents| {
                         frame.child(agents)
                     })
@@ -1711,6 +1730,38 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("allow-join").is_none());
+    }
+
+    #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn an_agent_that_joined_unasked_shows_a_notice_that_clears(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(1);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.connected = true;
+                shell.pairing.show_grants();
+                let joined = PairingUpdate::Joined("MCP agent".into());
+                shell.update(Update::Pairing(joined), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("joined-notice").is_some());
+        assert!(cx.debug_bounds("allow-join").is_none(), "nothing to answer");
+        assert!(
+            matches!(
+                commands.try_recv(),
+                Ok(Command::Pairing(PairingCommand::ListGrants))
+            ),
+            "the open approved-agents list refreshes"
+        );
+        cx.executor().advance_clock(JOINED_NOTICE_FOR);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("joined-notice").is_none());
     }
 
     #[gpui::test]

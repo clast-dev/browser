@@ -63,10 +63,11 @@ pub enum Key {
     JournalRetention,
     JournalMaxSize,
     JournalFullUrls,
+    AutoAllowJoin,
 }
 
 impl Key {
-    pub const ALL: [Key; 13] = [
+    pub const ALL: [Key; 14] = [
         Key::UnloadIdleAfter,
         Key::EngineSleepAfter,
         Key::MaxLoaded,
@@ -80,6 +81,7 @@ impl Key {
         Key::JournalRetention,
         Key::JournalMaxSize,
         Key::JournalFullUrls,
+        Key::AutoAllowJoin,
     ];
 
     /// `section.key`, as the file and `clast-browser config` name it.
@@ -98,6 +100,7 @@ impl Key {
             Key::JournalRetention => "journal.retention",
             Key::JournalMaxSize => "journal.max_size",
             Key::JournalFullUrls => "journal.full_urls",
+            Key::AutoAllowJoin => "sessions.auto_allow_join",
         }
     }
 
@@ -117,6 +120,7 @@ impl Key {
             Key::JournalRetention => "--journal-retention",
             Key::JournalMaxSize => "--journal-max-size",
             Key::JournalFullUrls => "--journal-full-urls",
+            Key::AutoAllowJoin => "--auto-allow-join",
         })
     }
 
@@ -136,6 +140,7 @@ impl Key {
             Key::JournalRetention => "CLAST_BROWSER_JOURNAL_RETENTION",
             Key::JournalMaxSize => "CLAST_BROWSER_JOURNAL_MAX_SIZE",
             Key::JournalFullUrls => "CLAST_BROWSER_JOURNAL_FULL_URLS",
+            Key::AutoAllowJoin => "CLAST_BROWSER_AUTO_ALLOW_JOIN",
         })
     }
 
@@ -146,7 +151,7 @@ impl Key {
             Key::MaxLoaded => "off",
             Key::SettleAfter => "60m",
             Key::KeepSettled => "24h",
-            Key::ScanPorts | Key::CursorRefActions => "on",
+            Key::ScanPorts | Key::CursorRefActions | Key::AutoAllowJoin => "on",
             Key::PortRange => "3000-9999",
             Key::ServiceExitIdleAfter => "30m",
             Key::JournalRecord => "all",
@@ -174,11 +179,13 @@ impl Key {
                 _ => Err(format!("wants a time from 1h to 30d; got {text:?}")),
             },
             Key::MaxLoaded => parse_count(text).map(Parsed::Count),
-            Key::ScanPorts | Key::CursorRefActions | Key::JournalFullUrls => match text {
-                "on" => Ok(Parsed::Switch(true)),
-                "off" => Ok(Parsed::Switch(false)),
-                _ => Err(format!("wants on or off; got {text:?}")),
-            },
+            Key::ScanPorts | Key::CursorRefActions | Key::JournalFullUrls | Key::AutoAllowJoin => {
+                match text {
+                    "on" => Ok(Parsed::Switch(true)),
+                    "off" => Ok(Parsed::Switch(false)),
+                    _ => Err(format!("wants on or off; got {text:?}")),
+                }
+            }
             Key::PortRange => {
                 parse_port_range(text).map(|(start, end)| Parsed::PortRange(start, end))
             }

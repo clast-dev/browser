@@ -33,6 +33,7 @@ async fn start() -> Env {
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let log = KeyLog::default();
     let (service, owner) = Service::new(LoggingEngine(log.clone()), dir.path().join("files"));
+    service.set_auto_allow_join(false);
     tokio::spawn(service.clone().serve(listener));
     let grant = Client::connect(&socket, &owner)
         .await

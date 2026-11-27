@@ -191,6 +191,8 @@ pub struct Service<E: Engine> {
     /// How long a host gets to answer a call, for each new hosted workspace.
     host_timing: std::sync::Mutex<Timing>,
     join_timeout: std::sync::Mutex<Duration>,
+    /// `sessions.auto_allow_join`: a join request is granted with no prompt.
+    auto_allow_join: std::sync::atomic::AtomicBool,
     /// Names each approved join's grant.
     next_grant: std::sync::atomic::AtomicU64,
     /// How long a key hold lasts without key input.
@@ -681,6 +683,7 @@ impl<E: Engine> Service<E> {
             max_loaded_tabs: config.max_loaded_tabs,
             host_timing: std::sync::Mutex::new(Timing::default()),
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
+            auto_allow_join: pairing::auto_allow_join(&config.settings).into(),
             next_grant: std::sync::atomic::AtomicU64::new(1),
             hold_timeout: std::sync::Mutex::new(holds::HOLD_TIMEOUT),
             receipt_limits: std::sync::Mutex::default(),
@@ -1066,7 +1069,10 @@ impl<E: Engine> Service<E> {
                 event = events.recv() => {
                     let event = match event {
                         Ok(Recorded {
-                            event: Event::JoinRequested { .. } | Event::JoinEnded { .. },
+                            event:
+                                Event::JoinRequested { .. }
+                                | Event::JoinEnded { .. }
+                                | Event::Joined { .. },
                             ..
                         }) if !host => continue,
                         Ok(e) => e.event,
@@ -3710,6 +3716,26 @@ impl<E: Engine> Service<E> {
         *lock(&self.join_timeout) = timeout;
     }
 
+    /// Whether a join request is granted with no prompt; starts from
+    /// `sessions.auto_allow_join`.
+    pub fn set_auto_allow_join(&self, on: bool) {
+        self.auto_allow_join
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A new join grant's id and token.
+    fn mint_grant(&self) -> pairing::Approval {
+        let n = self
+            .next_grant
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let token = random_hex();
+        pairing::Approval {
+            grant: format!("g{n}"),
+            digest: digest(&token),
+            token,
+        }
+    }
+
     /// Serves a pairing connection's request.
     async fn pair(&self, op: Op) -> Result<Reply, ErrorBody> {
         let all = workspaces(&*self.grants.read().await);
@@ -3744,6 +3770,30 @@ impl<E: Engine> Service<E> {
                 let w = all.into_iter().find(|w| w.id == workspace);
                 let w = w.ok_or_else(pairing::not_joinable)?;
                 let announce = |e| w.events.send(e);
+                if self
+                    .auto_allow_join
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    let approval = self.mint_grant();
+                    let (grant, token, d) = (
+                        approval.grant.clone(),
+                        approval.token.clone(),
+                        approval.digest,
+                    );
+                    // As for an answered request: the token works before
+                    // the host hears of the join.
+                    let mut grants = self.grants.write().await;
+                    w.pairing.admit(name, approval, &announce)?;
+                    grants.insert(
+                        d,
+                        Grant::Workspace(w.clone(), Access::Paired(grant.clone())),
+                    );
+                    return Ok(Reply::Joined {
+                        workspace,
+                        grant,
+                        token,
+                    });
+                }
                 let mut waiting = w.pairing.ask(name, &announce)?;
                 let timeout = *lock(&self.join_timeout);
                 let answer = match tokio::time::timeout(timeout, &mut waiting.answer).await {
@@ -3817,21 +3867,12 @@ impl<E: Engine> Service<E> {
                 request,
                 allow: true,
             } => {
-                let n = self
-                    .next_grant
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let grant = format!("g{n}");
-                let token = random_hex();
-                let d = digest(&token);
+                let approval = self.mint_grant();
+                let (grant, d) = (approval.grant.clone(), approval.digest);
                 // The grant is recorded and its token works before anyone
                 // hears of the approval: the requester cannot connect with
                 // the token until this lock is released.
                 let mut grants = self.grants.write().await;
-                let approval = pairing::Approval {
-                    grant: grant.clone(),
-                    token,
-                    digest: d,
-                };
                 match ws.pairing.answer(*request, Some(approval), &announce) {
                     Ok(true) => {
                         grants.insert(d, Grant::Workspace(ws.clone(), Access::Paired(grant)));

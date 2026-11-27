@@ -20,6 +20,13 @@ struct Env {
 }
 
 async fn start() -> Env {
+    let env = start_default().await;
+    // These tests cover the prompt; `auto_allow_join` tests use the default.
+    env.service.set_auto_allow_join(false);
+    env
+}
+
+async fn start_default() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -367,6 +374,43 @@ async fn revoking_a_grant_closes_its_connections_and_its_token() {
         .list_tabs()
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn by_default_a_join_is_granted_at_once_and_the_host_hears_who_joined() {
+    let env = start_default().await;
+    // Not joinable, or no host listening: refused as when asking.
+    let workspace = env.workspace().await.workspace;
+    let refused = env.pair().await.request_join(&workspace, "agent").await;
+    assert_eq!(code(refused), ErrorCode::NotJoinable);
+    let mut shown = env.shown("Clast Browser").await;
+    let bad = env
+        .pair()
+        .await
+        .request_join(&shown.grant.workspace, "")
+        .await;
+    assert_eq!(code(bad), ErrorCode::BadRequest);
+
+    let mut pairing = env.pair().await;
+    let joined = pairing
+        .request_join(&shown.grant.workspace, "Claude Code")
+        .await
+        .unwrap();
+    let notice = Event::Joined {
+        grant: joined.grant.clone(),
+        name: "Claude Code".into(),
+    };
+    assert_eq!(next(&mut shown.requests).await, notice);
+    let grants = shown.host.list_grants().await.unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].name, "Claude Code");
+    let mut agent = env.client(&joined.token).await;
+    agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+
+    // Revoking works as for an approved join.
+    shown.host.revoke_grant(&joined.grant).await.unwrap();
+    let refused = Client::connect(&env.socket, &joined.token).await;
+    assert_eq!(code(refused.map(|_| ())), ErrorCode::Unauthorized);
 }
 
 #[tokio::test]

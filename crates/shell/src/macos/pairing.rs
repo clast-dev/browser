@@ -48,12 +48,23 @@ impl PairingCommand {
 }
 
 pub(super) enum PairingUpdate {
-    Requested { request: u64, name: String },
+    Requested {
+        request: u64,
+        name: String,
+    },
     Ended(u64),
-    AnswerFailed { request: u64, message: String },
+    AnswerFailed {
+        request: u64,
+        message: String,
+    },
     ClearRequests,
     Grants(Vec<GrantEntry>),
+    /// An agent joined with no prompt (`sessions.auto_allow_join`).
+    Joined(String),
 }
+
+/// How long the notice that an agent joined stays.
+pub(super) const JOINED_NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct Request {
     id: u64,
@@ -66,6 +77,9 @@ pub(super) struct PairingUi {
     pending: VecDeque<Request>,
     managing: bool,
     grants: Option<Vec<GrantEntry>>,
+    /// The latest notice that an agent joined, and its number.
+    joined: Option<(u64, String)>,
+    notices: u64,
 }
 
 impl PairingUi {
@@ -86,8 +100,28 @@ impl PairingUi {
             }
             PairingUpdate::ClearRequests => self.pending.clear(),
             PairingUpdate::Grants(grants) => self.grants = Some(grants),
+            PairingUpdate::Joined(name) => {
+                self.notices += 1;
+                self.joined = Some((self.notices, name));
+            }
         }
         None
+    }
+
+    /// The number of the notice now shown, to clear only that one later.
+    pub(super) fn joined_notice(&self) -> Option<u64> {
+        self.joined.as_ref().map(|(n, _)| *n)
+    }
+
+    /// Clears notice `n` unless a newer one replaced it.
+    pub(super) fn clear_joined(&mut self, n: u64) {
+        if self.joined_notice() == Some(n) {
+            self.joined = None;
+        }
+    }
+
+    pub(super) fn is_managing(&self) -> bool {
+        self.managing
     }
 
     /// Opens the approved-agents list, empty until fresh grants arrive.
@@ -145,6 +179,25 @@ impl Shell {
                         .debug_selector(|| "allow-join".to_owned())
                         .child(button("allow-join", "Allow", true).primary()),
                 ),
+        )
+    }
+
+    /// A short line naming the agent that joined; it asks nothing.
+    pub(super) fn join_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (_, name) = self.pairing.joined.as_ref()?;
+        Some(
+            div()
+                .flex_shrink_0()
+                .px_4()
+                .py_2()
+                .text_sm()
+                .truncate()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted)
+                .text_color(cx.theme().muted_foreground)
+                .debug_selector(|| "joined-notice".to_owned())
+                .child(format!("{name} joined this browser")),
         )
     }
 
@@ -234,6 +287,18 @@ mod tests {
         });
         assert_eq!(shown.as_deref(), Some("busy"));
         assert!(!ui.pending[0].answering);
+    }
+
+    #[test]
+    fn a_join_notice_clears_only_itself() {
+        let mut ui = PairingUi::default();
+        ui.update(PairingUpdate::Joined("first".into()));
+        let first = ui.joined_notice().unwrap();
+        ui.update(PairingUpdate::Joined("second".into()));
+        ui.clear_joined(first);
+        assert_eq!(ui.joined.as_ref().map(|(_, n)| n.as_str()), Some("second"));
+        ui.clear_joined(ui.joined_notice().unwrap());
+        assert!(ui.joined.is_none());
     }
 
     #[test]

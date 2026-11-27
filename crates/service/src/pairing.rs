@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use clast_browser_protocol::settings::{Key, Parsed, Setting};
 use clast_browser_protocol::{ErrorBody, ErrorCode, Event, GrantEntry, JoinEnd};
 use tokio::sync::{oneshot, watch};
 
@@ -18,6 +19,9 @@ pub(crate) const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Join requests a workspace holds at once; more answer `busy`.
 const MAX_PENDING: usize = 8;
+
+/// Grants a workspace holds before an unprompted join answers `busy`.
+const MAX_AUTO_GRANTS: usize = 64;
 
 /// Longest join name or window title, in characters.
 const MAX_LABEL: usize = 100;
@@ -176,6 +180,45 @@ impl Pairing {
         })
     }
 
+    /// Grants a join with no prompt (`sessions.auto_allow_join`), under the
+    /// same conditions as [`Pairing::ask`], and tells the host who joined.
+    pub(crate) fn admit(
+        &self,
+        name: String,
+        approval: Approval,
+        send: &dyn Fn(Event),
+    ) -> Result<(), ErrorBody> {
+        check_label("a join name", &name)?;
+        let mut st = self.state();
+        if st.advert.is_none() {
+            return Err(not_joinable());
+        }
+        if st.host_subscribers == 0 {
+            return Err(body(
+                ErrorCode::HostGone,
+                "no host is listening for requests",
+            ));
+        }
+        // Nobody approves these one by one, so a looping client could
+        // otherwise grow the grant list without bound.
+        if st.grants.len() >= MAX_AUTO_GRANTS {
+            let e = "too many agents have joined; revoke some in Manage Approved Agents";
+            return Err(body(ErrorCode::Busy, e));
+        }
+        let issued = Issued {
+            name: name.clone(),
+            digest: approval.digest,
+            revoked: watch::channel(false).0,
+        };
+        st.grants.insert(approval.grant.clone(), issued);
+        drop(st);
+        send(Event::Joined {
+            grant: approval.grant,
+            name,
+        });
+        Ok(())
+    }
+
     /// Ends a request that ran out of time. False when an answer won the
     /// race: it is already in the request's channel.
     pub(crate) fn expire(&self, request: u64, send: &dyn Fn(Event)) -> bool {
@@ -306,6 +349,14 @@ fn end_all(st: &mut State, send: &dyn Fn(Event)) {
     }
 }
 
+/// The effective `sessions.auto_allow_join`, on unless set otherwise.
+pub(crate) fn auto_allow_join(settings: &[Setting]) -> bool {
+    let key = Key::AutoAllowJoin;
+    let text = settings.iter().find(|s| s.key == key.name());
+    let text = text.map_or(key.default_text(), |s| s.value.as_str());
+    key.parse(text) != Ok(Parsed::Switch(false))
+}
+
 /// `what` (a join name, a window title) is shown to the person as written.
 pub(crate) fn check_label(what: &str, text: &str) -> Result<(), ErrorBody> {
     let count = text.chars().count();
@@ -333,6 +384,39 @@ fn body(code: ErrorCode, message: impl Into<String>) -> ErrorBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clast_browser_protocol::settings::Source;
+
+    #[test]
+    fn auto_allow_join_is_on_unless_set_off() {
+        let set = |value: &str| Setting {
+            key: Key::AutoAllowJoin.name().into(),
+            value: value.into(),
+            source: Source::File,
+        };
+        assert!(auto_allow_join(&[]));
+        assert!(auto_allow_join(&[set("on")]));
+        assert!(!auto_allow_join(&[set("off")]));
+    }
+
+    #[test]
+    fn unprompted_joins_stop_at_the_grant_cap() {
+        let pairing = Pairing::default();
+        let send = |_| {};
+        pairing.set_advert(1, Some("w".into()), &send);
+        let _host = pairing.host_subscribed(&send);
+        let approval = |n: usize| Approval {
+            grant: format!("g{n}"),
+            token: String::new(),
+            digest: [0; 32],
+        };
+        for n in 0..MAX_AUTO_GRANTS {
+            pairing.admit("agent".into(), approval(n), &send).unwrap();
+        }
+        let full = pairing.admit("agent".into(), approval(MAX_AUTO_GRANTS), &send);
+        assert_eq!(full.unwrap_err().code, ErrorCode::Busy);
+        pairing.revoke("g0").unwrap();
+        pairing.admit("agent".into(), approval(0), &send).unwrap();
+    }
 
     /// An approval that lands as the requester's time runs out stands: the
     /// requester finds it instead of reporting a timeout.

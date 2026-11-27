@@ -102,7 +102,7 @@ struct Args {
     settings: Settings,
 }
 
-const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off]
+const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off] [--auto-allow-join on|off]
        clast-browser serve --install [--cache-dir DIR]
        clast-browser serve --update MANIFEST-URL [--cache-dir DIR]";
 
@@ -149,7 +149,10 @@ fn resolve_settings(
             (Key::KeepSettled, Parsed::Time(Some(t))) => out.keep_settled = t,
             (Key::ServiceExitIdleAfter, Parsed::Time(t)) => out.service_exit_idle_after = t,
             // The service uses these directly from the effective settings.
-            (Key::ScanPorts | Key::JournalRecord | Key::JournalFullUrls, Parsed::Switch(_))
+            (
+                Key::ScanPorts | Key::JournalRecord | Key::JournalFullUrls | Key::AutoAllowJoin,
+                Parsed::Switch(_),
+            )
             | (Key::PortRange, Parsed::PortRange(..))
             | (Key::JournalRetention, Parsed::Time(Some(_)))
             | (Key::JournalMaxSize, Parsed::Bytes(_)) => {}
@@ -555,7 +558,7 @@ mod tests {
             sources,
             [
                 "default", "file", "flag", "default", "default", "default", "default", "default",
-                "default", "default", "default", "default"
+                "default", "default", "default", "default", "default"
             ]
         );
     }
