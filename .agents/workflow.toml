@@ -1,0 +1,29 @@
+version = 1
+enforce = []
+phases = ["checks", "review", "draft-pr", "qa", "gates", "route-check", "pr-review", "merge"]
+[categories]
+code = ["**/*.rs", "**/*.py", "**/*.sh", "**/*.js", "**/*.swift"]
+macos = ["crates/shell/**", "crates/engine-webkit/**", "crates/view/**", "scripts/mac-app*.sh"]
+deps = ["Cargo.toml", "Cargo.lock", "**/Cargo.toml", "deny.toml", "about.toml", "about.hbs"]
+protocol = ["crates/protocol/**", "crates/sdk/**"]
+agent-docs = ["**/AGENTS.md", "**/CLAUDE.md", ".agents/**"]
+infra = [".github/workflows/**", "rust-toolchain.toml"]
+docs = ["**/*.md"]
+[skills]
+code = ["code-discipline", "pr"]
+macos = ["code-discipline", "acceptance-map", "pr"]
+deps = ["pr"]
+protocol = ["code-discipline", "pr"]
+agent-docs = ["writing", "pr"]
+infra = ["infra-verify", "pr"]
+docs = ["writing", "pr"]
+[tier]
+macos = "high"
+protocol = "high"
+infra = "high"
+[door]
+protocol = "one-way"
+infra = "two-way"
+[size]
+large_files = 30
+large_dirs = 12
