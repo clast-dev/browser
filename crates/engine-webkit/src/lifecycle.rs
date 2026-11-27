@@ -1,12 +1,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use block2::RcBlock;
-use clast_browser_engine::{EVENT_BUFFER, EngineError, Result, TabEvent, TabId, TabInfo};
+use clast_browser_engine::{Dialog, EVENT_BUFFER, EngineError, Result, TabEvent, TabId, TabInfo};
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
@@ -21,6 +21,7 @@ use tokio::sync::{broadcast, oneshot};
 
 use crate::{
     WebKitContext,
+    dialog::{self, DialogDelegate, Shown},
     metadata::{Metadata, TabMetadata},
     navigation::{Navigation, NavigationDelegate},
     picker::Picker,
@@ -39,13 +40,19 @@ struct NativeContext {
     tabs: RefCell<Vec<Rc<Tab>>>,
     events: broadcast::Sender<TabEvent>,
     metadata: broadcast::Sender<(TabId, TabMetadata)>,
+    /// Each tab's open dialog, shared with the context's async handle.
+    dialogs: Dialogs,
 }
+
+/// Each tab's open dialog, readable off the AppKit thread.
+pub(super) type Dialogs = Arc<Mutex<HashMap<TabId, Shown>>>;
 
 struct Tab {
     id: TabId,
     published: Arc<AtomicBool>,
     view: Retained<WKWebView>,
     delegate: Retained<NavigationDelegate>,
+    dialogs: Retained<DialogDelegate>,
 }
 
 define_class!(
@@ -92,11 +99,21 @@ impl Tab {
             delegate.observe(&view);
             (view, delegate)
         };
+        let dialogs = DialogDelegate::new(mtm, id.clone(), context.events.downgrade());
+        // SAFETY: the view and its weak UI delegate, retained by this tab,
+        // stay on the AppKit thread.
+        unsafe { view.setUIDelegate(Some(ProtocolObject::from_ref(&*dialogs))) };
+        context
+            .dialogs
+            .lock()
+            .unwrap()
+            .insert(id.clone(), dialogs.shown());
         Self {
             id,
             published: Arc::default(),
             view,
             delegate,
+            dialogs,
         }
     }
 }
@@ -107,9 +124,12 @@ impl Drop for Tab {
         self.delegate.unobserve(&self.view);
         self.delegate.picker().close(&self.view);
         self.delegate.close(&self.id.0);
+        // The page waits on its dialog's answer; it must have one.
+        self.dialogs.close();
         // SAFETY: only the main-thread registry and its callbacks own tabs.
         unsafe {
             self.view.setNavigationDelegate(None);
+            self.view.setUIDelegate(None);
             self.view.stopLoading();
         }
         // A button held down in it goes with it.
@@ -138,6 +158,7 @@ impl NativeContext {
             .ok_or_else(|| EngineError::UnknownTab(id.0.clone()))?;
         let tab = tabs.remove(index);
         drop(tabs);
+        self.dialogs.lock().unwrap().remove(id);
         drop(tab);
         Ok(())
     }
@@ -174,6 +195,17 @@ fn context(id: u64, _: MainThreadMarker) -> Result<Rc<NativeContext>> {
         .ok_or_else(|| EngineError::Engine("WebKit context is closed".into()))
 }
 
+/// Runs `work` on the tab's view on AppKit without waiting for it: cleanup
+/// that must happen even after its caller stopped waiting.
+pub(super) fn on_view(id: u64, tab: &TabId, work: impl FnOnce(&WKWebView) + Send + 'static) {
+    let tab = tab.clone();
+    dispatch(move |mtm| {
+        if let Ok(view) = tab_view(id, mtm, &tab) {
+            work(&view);
+        }
+    });
+}
+
 pub(super) fn tab_view(id: u64, mtm: MainThreadMarker, tab: &TabId) -> Result<Retained<WKWebView>> {
     Ok(context(id, mtm)?.tab(tab, false)?.view.clone())
 }
@@ -201,14 +233,73 @@ pub(super) async fn with_tab<T: Send + 'static>(
     + Send
     + 'static,
 ) -> Result<T> {
+    with_native(id, tab, operation, move |tab, reply| {
+        work(&tab.view, &tab.delegate, reply)
+    })
+    .await
+}
+
+/// [`with_tab`] for work the tab's page must answer: while a dialog blocks
+/// the page it fails with [`EngineError::DialogOpen`], checked on AppKit
+/// right before `work` would run. `blocked` runs on the view instead, for
+/// state that must not outlive the refusal, such as a held button.
+pub(super) async fn on_page<T: Send + 'static>(
+    id: u64,
+    tab: &TabId,
+    operation: &'static str,
+    blocked: impl FnOnce(&WKWebView) + Send + 'static,
+    work: impl FnOnce(&WKWebView, &Retained<NavigationDelegate>, oneshot::Sender<Result<T>>)
+    + Send
+    + 'static,
+) -> Result<T> {
+    with_native(
+        id,
+        tab,
+        operation,
+        move |tab, reply| match dialog::refuse_open(tab.dialogs.current()) {
+            Ok(()) => work(&tab.view, &tab.delegate, reply),
+            Err(error) => {
+                blocked(&tab.view);
+                let _ = reply.send(Err(error));
+            }
+        },
+    )
+    .await
+}
+
+async fn with_native<T: Send + 'static>(
+    id: u64,
+    tab: &TabId,
+    operation: &'static str,
+    work: impl FnOnce(&Tab, oneshot::Sender<Result<T>>) + Send + 'static,
+) -> Result<T> {
     let tab = tab.clone();
     with_context(id, operation, move |_, context, reply| {
         match context.tab(&tab, false) {
-            Ok(tab) => work(&tab.view, &tab.delegate, reply),
+            Ok(tab) => work(&tab, reply),
             Err(error) => {
                 let _ = reply.send(Err(error));
             }
         }
+    })
+    .await
+}
+
+pub(super) async fn dialog(id: u64, tab: &TabId) -> Result<Option<Dialog>> {
+    with_native(id, tab, "read the dialog", |tab, reply| {
+        let _ = reply.send(Ok(tab.dialogs.current()));
+    })
+    .await
+}
+
+pub(super) async fn answer_dialog(
+    id: u64,
+    tab: &TabId,
+    accept: bool,
+    text: Option<String>,
+) -> Result<()> {
+    with_native(id, tab, "answer the dialog", move |tab, reply| {
+        let _ = reply.send(tab.dialogs.answer(accept, text.as_deref()));
     })
     .await
 }
@@ -225,12 +316,14 @@ pub(super) async fn create_context() -> Result<WebKitContext> {
         let store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let (metadata, _) = broadcast::channel(EVENT_BUFFER);
+        let dialogs = Dialogs::default();
         let context = NativeContext {
             store,
             next_tab: Cell::new(0),
             tabs: RefCell::default(),
             events: events.clone(),
             metadata: metadata.clone(),
+            dialogs: dialogs.clone(),
         };
         CONTEXTS.with(|contexts| contexts.borrow_mut().insert(id, Rc::new(context)));
         // A dropped reply owns this handle and so also cleans up the native context.
@@ -238,6 +331,7 @@ pub(super) async fn create_context() -> Result<WebKitContext> {
             id,
             events,
             metadata,
+            dialogs,
             input_needs_window: Default::default(),
         }));
     })
@@ -262,6 +356,7 @@ struct OpeningTab {
     context: u64,
     id: Option<TabId>,
     published: Arc<AtomicBool>,
+    shown: Shown,
 }
 
 impl Drop for OpeningTab {
@@ -286,21 +381,30 @@ pub(super) async fn open_tab(id: u64, url: &str) -> Result<TabId> {
         let tab_id = TabId(format!("t{number}"));
         let tab = Tab::new(mtm, tab_id.clone(), context);
         let published = tab.published.clone();
+        let shown = tab.dialogs.shown();
         context.tabs.borrow_mut().push(Rc::new(tab));
         let _ = reply.send(Ok(OpeningTab {
             context: id,
             id: Some(tab_id),
             published,
+            shown,
         }));
     })
     .await?;
-    navigate(
+    let loaded = navigate(
         id,
         opening.id.as_ref().unwrap(),
         Navigation::Url(url.into()),
         true,
+        Some(opening.shown.clone()),
     )
-    .await?;
+    .await;
+    // A dialog while it loads is an open that worked: the page is there,
+    // with the dialog on it.
+    match loaded {
+        Ok(()) | Err(EngineError::DialogOpened(_)) => {}
+        Err(error) => return Err(error),
+    }
     opening.published.store(true, Ordering::Relaxed);
     Ok(opening.id.take().unwrap())
 }
@@ -349,7 +453,10 @@ pub(super) async fn close_idle_tab(
             }
         };
         let view = &native.view;
-        if !view.respondsToSelector(sel!(requestMediaPlaybackStateWithCompletionHandler:)) {
+        // A page waiting on its dialog's answer is not idle.
+        if native.dialogs.current().is_some()
+            || !view.respondsToSelector(sel!(requestMediaPlaybackStateWithCompletionHandler:))
+        {
             let _ = reply.send(Ok(None));
             return;
         }
@@ -381,6 +488,7 @@ pub(super) async fn close_idle_tab(
                     };
                     // SAFETY: WebKit delivers this completion on the main thread.
                     if capturing
+                        || native.dialogs.current().is_some()
                         || view.window().is_some()
                         || unsafe { view.isLoading() }
                         || revision != metadata.info.revision
@@ -424,11 +532,15 @@ impl Drop for CancelNavigation {
     }
 }
 
+/// Fails with [`EngineError::DialogOpen`] while the tab's page has a
+/// dialog open, and with [`EngineError::DialogOpened`] when the page opens
+/// one before its load finishes; the load is left running then.
 pub(super) async fn navigate(
     id: u64,
     tab: &TabId,
     operation: Navigation,
     include_opening: bool,
+    shown: Option<Shown>,
 ) -> Result<()> {
     let ticket = Arc::new(());
     let mut cancel = CancelNavigation {
@@ -442,21 +554,28 @@ pub(super) async fn navigate(
     let probe_tab = tab.clone();
     let tab = tab.clone();
     let done = with_context(id, name, move |_, context, reply| {
-        match context.tab(&tab, include_opening) {
+        let started = context.tab(&tab, include_opening).and_then(|tab| {
+            dialog::refuse_open(tab.dialogs.current())?;
+            Ok(tab)
+        });
+        match started {
             Ok(tab) => tab.delegate.start(&tab.view, operation, ticket, reply),
             Err(error) => {
                 let _ = reply.send(Err(error));
             }
         }
     });
-    let result = if traverses_history {
-        tokio::select! {
-            result = done => result,
-            error = probe_history(id, probe_tab, probe_ticket) => Err(error),
+    let done = async {
+        if traverses_history {
+            tokio::select! {
+                result = done => result,
+                error = probe_history(id, probe_tab, probe_ticket) => Err(error),
+            }
+        } else {
+            done.await
         }
-    } else {
-        done.await
     };
+    let result = dialog::unless_open(shown, done).await;
     if !matches!(result, Err(EngineError::Timeout(_))) {
         cancel.ticket = None;
     }

@@ -1,0 +1,14 @@
+<!doctype html>
+<title>Dialogs mid-call</title>
+<input id="field" aria-label="Field" />
+<input id="keys" aria-label="Keys" value="hello" />
+<p id="log"></p>
+<script>
+	const record = (line) => (log.textContent += ' ' + line);
+	// The paste handler opens a dialog and leaves the paste to the browser.
+	field.addEventListener('paste', () => alert('pasting'));
+	field.addEventListener('input', () => record('input ' + field.value));
+	// A ⌘A keydown opens a dialog without preventing the select-all.
+	keys.addEventListener('keydown', (e) => e.metaKey && alert('selecting'));
+	keys.addEventListener('select', () => record('selected'));
+</script>

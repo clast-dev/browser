@@ -167,6 +167,9 @@ pub(crate) fn press(
             done(Err(e));
             return;
         }
+        // A keydown handler's dialog ends the call; the select-all below
+        // would then come after the answer, as input nobody waits for.
+        let dialogs = crate::dialog::opened_count(&view);
         let down_event = match send(&view, &key, NSEventType::KeyDown) {
             Ok(event) => event,
             Err(e) => {
@@ -178,7 +181,10 @@ pub(crate) fn press(
         evaluate_script(&view.clone(), after_down, move |down| {
             // An unhandled ⌘A selects all, as the Edit menu would, before
             // the key comes up. WebKit runs the command before the keyup.
-            if select_all && down.as_deref().is_ok_and(|p| p == "false") {
+            if select_all
+                && down.as_deref().is_ok_and(|p| p == "false")
+                && crate::dialog::opened_count(&view) == dialogs
+            {
                 // SAFETY: WKWebView implements `selectAll:`, on the main
                 // thread, and takes a nil sender.
                 unsafe {

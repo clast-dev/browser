@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -11,8 +11,8 @@ use clast_browser_engine::{
 };
 use clast_browser_engine_webkit::{LoadPhase, LoadStatus, Mouse, TabMetadata, WebKitContext};
 use clast_browser_sdk::host::{
-    HostCall, HostCalls, HostElementShot, HostEvent, HostOp, HostResult, HostSender, MarkerTarget,
-    MouseEvent, ViewState,
+    DialogKind, HostCall, HostCalls, HostDialog, HostElementShot, HostEvent, HostOp, HostResult,
+    HostSender, MarkerTarget, MouseEvent, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
 use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, LoadState, Tab};
@@ -83,6 +83,9 @@ pub(super) struct HostedViews {
     tabs: Mutex<HashMap<String, HostedTab>>,
     events: broadcast::Sender<ViewEvent>,
     delivery: AsyncMutex<Delivery>,
+    /// Tabs whose open dialog the service has heard of, so each dialog is
+    /// reported once whether its event or the open that found it comes first.
+    dialogs: Mutex<HashSet<String>>,
     /// Woken whenever the app mounts a view, for `select_tab`.
     pub(super) mounted: Notify,
     /// Where the agents' pointer is, for the app's overlay.
@@ -230,6 +233,7 @@ impl HostedViews {
             tabs: Mutex::default(),
             events,
             delivery,
+            dialogs: Mutex::default(),
             mounted: Notify::new(),
             cursor: AgentCursor::new(),
             state_dir,
@@ -478,21 +482,58 @@ impl HostedViews {
             },
             TabEventKind::PickCancelled => HostEvent::PickCancelled,
             TabEventKind::NoteAnchorLost => HostEvent::NoteAnchorLost,
+            TabEventKind::DialogOpened(dialog) => {
+                if !self.dialogs.lock().unwrap().insert(tab.clone()) {
+                    return Ok(());
+                }
+                HostEvent::DialogOpened {
+                    dialog: host_dialog(dialog),
+                }
+            }
+            TabEventKind::DialogClosed => {
+                if !self.dialogs.lock().unwrap().remove(&tab) {
+                    return Ok(());
+                }
+                HostEvent::DialogClosed
+            }
             _ => return Ok(()),
         };
         sender.event(&tab, event).await
     }
 
+    /// A new page that opened onto a dialog: its event may have come before
+    /// the page was mapped and been dropped. The service hears of the
+    /// dialog once. An open answers `dialog_open`, which keeps the tab;
+    /// a wake succeeds, and the call it woke for is then refused.
+    async fn opened_onto_dialog(
+        &self,
+        sender: &HostSender,
+        call: &HostCall,
+        page: &TabId,
+    ) -> clast_browser_sdk::Result<Option<ErrorBody>> {
+        let Ok(Some(dialog)) = self.context.dialog(page).await else {
+            return Ok(None);
+        };
+        if self.dialogs.lock().unwrap().insert(call.tab.clone()) {
+            let event = HostEvent::DialogOpened {
+                dialog: host_dialog(dialog.clone()),
+            };
+            sender.event(&call.tab, event).await?;
+        }
+        Ok(matches!(call.call, HostOp::OpenTab { .. })
+            .then(|| error_body(EngineError::DialogOpened(dialog))))
+    }
+
     async fn answer(&self, call: HostCall, sender: &HostSender) -> clast_browser_sdk::Result<()> {
         let previous = self.tab(&call.tab);
         let mut result = self.run(&call, previous.as_ref()).await;
-        let mut ready = false;
+        let mut ready = None;
         if let Ok(answer) = &mut result
             && let Some(state) = &mut answer.state
             && let Some(page) = &state.page
             && previous.as_ref().and_then(|tab| tab.page.as_ref()) != Some(page)
         {
-            ready = true;
+            ready = Some(page.clone());
             {
                 let _delivery = self.delivery.lock().await;
                 self.publish_tab(sender, &call.tab, state.clone(), previous.as_ref())
@@ -518,12 +559,13 @@ impl HostedViews {
                         self.publish_tab(sender, &call.tab, state, current.as_ref())
                             .await?;
                     }
-                    if ready {
+                    if ready.is_some() {
                         revision = self.tab(&call.tab).unwrap().info.revision;
-                        let _ = self.events.send(ViewEvent::Ready(Tab(call.tab)));
+                        let _ = self.events.send(ViewEvent::Ready(Tab(call.tab.clone())));
                     }
                 } else {
                     self.tabs.lock().unwrap().remove(&call.tab);
+                    self.dialogs.lock().unwrap().remove(&call.tab);
                     self.cursor.clear(&call.tab);
                 }
                 (revision, Ok(answer.outcome))
@@ -531,6 +573,17 @@ impl HostedViews {
             Err(error) => (0, Err(error_body(error))),
         };
         self.drain_picks(&mut delivery, sender).await?;
+        let outcome = match (&ready, outcome) {
+            (Some(page), Ok(done)) => {
+                // The page's commit goes before its dialog.
+                self.drain_updates(&mut delivery.updates, sender).await?;
+                match self.opened_onto_dialog(sender, &call, page).await? {
+                    Some(open) => Err(open),
+                    None => Ok(done),
+                }
+            }
+            (_, outcome) => outcome,
+        };
         drop(delivery);
         sender.reply(call.id, revision, outcome).await
     }
@@ -553,7 +606,15 @@ impl HostedViews {
     ) -> clast_browser_sdk::Result<()> {
         for _ in 0..delivery.picks.len() {
             match delivery.picks.try_recv() {
-                Ok(event) => self.relay_picker_event(event, sender).await?,
+                Ok(event) => {
+                    // WebKit reports a document's commit before any dialog
+                    // it opens: send the commit first, or the service drops
+                    // the dialog as belonging to the document before.
+                    if matches!(event.kind, TabEventKind::DialogOpened(_)) {
+                        self.drain_updates(&mut delivery.updates, sender).await?;
+                    }
+                    self.relay_picker_event(event, sender).await?
+                }
                 Err(broadcast::error::TryRecvError::Lagged(missed)) => {
                     // The cursor cannot tell which tabs lost their result.
                     // Disconnect so the service settles outstanding picks.
@@ -1247,6 +1308,22 @@ fn error_body(error: EngineError) -> ErrorBody {
     ErrorBody {
         code,
         message: error.to_string(),
+    }
+}
+
+/// The engine's dialog as the host reports it, with the URL of the frame
+/// that opened it: the service marks its text with that origin, not the tab's.
+fn host_dialog(dialog: clast_browser_engine::Dialog) -> HostDialog {
+    HostDialog {
+        url: Some(dialog.url),
+        kind: match dialog.kind {
+            clast_browser_engine::DialogKind::Alert => DialogKind::Alert,
+            clast_browser_engine::DialogKind::Confirm => DialogKind::Confirm,
+            clast_browser_engine::DialogKind::Prompt => DialogKind::Prompt,
+            clast_browser_engine::DialogKind::BeforeUnload => DialogKind::BeforeUnload,
+        },
+        message: dialog.message,
+        default_prompt: dialog.default_prompt,
     }
 }
 

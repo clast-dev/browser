@@ -1091,7 +1091,8 @@ async fn silent_host(shared: Arc<Shared>, generation: u64) {
 /// The dialog the host reported, opened in the document at `url`.
 fn dialog_of(d: wire::HostDialog, url: &str) -> Dialog {
     Dialog {
-        url: url.to_owned(),
+        // The frame that opened it, which a host may name, not always the tab.
+        url: d.url.unwrap_or_else(|| url.to_owned()),
         kind: match d.kind {
             wire::DialogKind::Alert => DialogKind::Alert,
             wire::DialogKind::Confirm => DialogKind::Confirm,
@@ -1951,6 +1952,23 @@ mod tests {
 
     fn done() -> wire::HostOutcome {
         wire::HostOutcome::Result(wire::HostResult::Done)
+    }
+
+    #[test]
+    fn a_dialog_is_marked_with_the_frame_that_opened_it() {
+        let reported = |url: Option<&str>| wire::HostDialog {
+            kind: wire::DialogKind::Prompt,
+            message: "Password?".into(),
+            default_prompt: None,
+            url: url.map(str::to_owned),
+        };
+        let framed = dialog_of(reported(Some("https://ads.example/frame")), "https://site/");
+        assert_eq!(framed.url, "https://ads.example/frame");
+        // A host that names no frame: the tab's document.
+        assert_eq!(
+            dialog_of(reported(None), "https://site/").url,
+            "https://site/"
+        );
     }
 
     /// A context with host `session` attached and one open tab.

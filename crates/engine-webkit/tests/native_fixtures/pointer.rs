@@ -452,6 +452,35 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     let hovered = eval_until(run_loop, &view, log, |v| v.contains("hover 30,30"));
     assert!(hovered.contains("hover 30,30"), "{hovered}");
 
+    // A press whose handler opens a dialog holds the button; the release
+    // the blocked page cannot take still ends that hold (#957).
+    eval(
+        run_loop,
+        &view,
+        "board.addEventListener('mousedown', () => alert('pressed'), { once: true }); log.textContent = ''; ''",
+    );
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        let at = [at[0] + 20.0, at[1] + 20.0];
+        let pressed = shared.mouse(&tab_id, Mouse::Down(at)).await;
+        assert!(
+            matches!(pressed, Err(EngineError::DialogOpened(_))),
+            "{pressed:?}"
+        );
+        assert!(matches!(
+            shared.release_pointer(&tab_id).await,
+            Err(EngineError::DialogOpen(_))
+        ));
+        shared.answer_dialog(&tab_id, true, None).await.unwrap();
+        shared
+            .mouse(&tab_id, Mouse::Move { at, held: false })
+            .await
+            .unwrap();
+    });
+    let hovered = eval_until(run_loop, &view, log, |v| v.contains("hover 40,40"));
+    assert!(hovered.contains("hover 40,40"), "{hovered}");
+
     let after = desktop(mtm);
     assert!(!after.active && !after.key_window, "{after:?}");
     assert!(!window.isKeyWindow());

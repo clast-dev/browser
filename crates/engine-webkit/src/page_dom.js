@@ -344,6 +344,14 @@
 		});
 		return JSON.stringify({ insert: target.dispatchEvent(event) });
 	}
+	if (operation === 'select_focus') {
+		// Only the focus select_option starts with, so its handlers' dialogs
+		// are seen before the option is chosen.
+		const node = state.nodes.get(argument[0]);
+		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
+		node.focus({ preventScroll: true });
+		return JSON.stringify({ status: 'ok' });
+	}
 	if (operation === 'select_option') {
 		// The same checks and events as the Chromium engine's SELECT_OPTION:
 		// a value matches first, then a label.
@@ -383,6 +391,7 @@
 	}
 	if (
 		operation === 'click' ||
+		operation === 'reach' ||
 		operation === 'type' ||
 		operation === 'focus' ||
 		operation === 'fill'
@@ -425,6 +434,7 @@
 			});
 		}
 		node.focus?.({ preventScroll: true });
+		if (operation === 'reach') return JSON.stringify({ status: 'ok' });
 		if (operation === 'click') {
 			// SVG and MathML elements have no click().
 			if (node.click) node.click();

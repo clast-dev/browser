@@ -696,6 +696,11 @@ pub struct HostDialog {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_prompt: Option<String>,
+    /// The URL of the document that opened it, such as a cross-origin
+    /// frame's; the service marks the page's text with its origin. Without
+    /// it the service uses the tab's URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// What kind of modal dialog the page opened.

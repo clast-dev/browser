@@ -351,6 +351,11 @@ enum InputResult {
 /// What [`input`] does to the element.
 pub(crate) enum Action {
     Click,
+    /// Check that a click would reach it and focus it if it can take
+    /// focus, so a focus handler runs before the click is sent.
+    Reach,
+    /// Focus it with no other check, as `select_option` first does.
+    FocusSelect,
     /// Focus it and insert text at the caret.
     Type(String),
     /// Focus it, for native keys sent next.
@@ -375,6 +380,8 @@ pub(crate) fn input(
     let (operation, argument) = match &action {
         Action::Type(text) => ("type", serde_json::json!([number, text])),
         Action::Click => ("click", serde_json::json!([number])),
+        Action::Reach => ("reach", serde_json::json!([number])),
+        Action::FocusSelect => ("select_focus", serde_json::json!([number])),
         Action::Focus => ("focus", serde_json::json!([number])),
         Action::Select => ("fill", serde_json::json!([number])),
     };

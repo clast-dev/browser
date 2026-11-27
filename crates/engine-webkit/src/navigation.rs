@@ -150,6 +150,8 @@ define_class!(
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn did_terminate(&self, view: &WKWebView) {
+            // Its dialog went with the page; a reload must not be refused.
+            crate::dialog::content_terminated(view);
             self.abandon_load();
             self.picker().clear_markers();
             self.picker().invalidate(view);

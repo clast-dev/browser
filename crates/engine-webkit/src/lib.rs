@@ -3,6 +3,7 @@
 
 #![cfg(target_os = "macos")]
 
+mod dialog;
 pub mod inspector;
 mod keys;
 mod lifecycle;
@@ -14,14 +15,15 @@ mod picker;
 mod pointer;
 
 use clast_browser_engine::{
-    Area, Capability, Chord, Context, Described, Engine, EngineError, Located, MarkerPlacement,
-    MarkerTarget, PageSnapshot, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo,
+    Area, Capability, Chord, Context, Described, Dialog, Engine, EngineError, Located,
+    MarkerPlacement, MarkerTarget, PageSnapshot, Result, Screenshot, SelectedOption, TabEvent,
+    TabId, TabInfo,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
 use objc2_web_kit::WKWebView;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 use navigation::Navigation;
 use page::Action;
@@ -52,9 +54,10 @@ impl WebKitEngine {
 
     /// What [`Engine::capabilities`] returns, readable without an engine.
     /// `Events` is not advertised: [`Context::events`] carries only pick
-    /// events, not the navigation and title events that capability promises.
-    /// The service never runs this engine directly; a WebKit tab reaches it
-    /// through `engine-hosted`, whose host forwards these pick events.
+    /// and dialog events, not the navigation and title events that
+    /// capability promises. The service never runs this engine directly; a
+    /// WebKit tab reaches it through `engine-hosted`, whose host forwards
+    /// these events.
     pub const CAPABILITIES: &'static [Capability] = &[
         Capability::Open,
         Capability::Navigate,
@@ -72,6 +75,7 @@ impl WebKitEngine {
         Capability::Anchor,
         Capability::Locate,
         Capability::Describe,
+        Capability::Dialogs,
     ];
 }
 
@@ -92,6 +96,7 @@ pub struct WebKitContext {
     id: u64,
     events: broadcast::Sender<TabEvent>,
     metadata: broadcast::Sender<(TabId, TabMetadata)>,
+    dialogs: lifecycle::Dialogs,
     /// Input to a view outside any window fails with `ViewNotMounted`.
     input_needs_window: AtomicBool,
 }
@@ -101,6 +106,24 @@ fn paste_page_changed(r: Option<String>) -> EngineError {
     match r {
         Some(r) => EngineError::StaleRef(r),
         None => EngineError::Engine("the page changed during the paste".into()),
+    }
+}
+
+/// The page's dialog count when a call started. A dialog the page opens
+/// ends the call ([`EngineError::DialogOpened`]), but WebKit still runs the
+/// call's later stages once the dialog is answered; a stage that finds a
+/// newer dialog sends no more input. Read on AppKit, where the dialog
+/// opens, so no answer from another caller can come in between.
+#[derive(Clone)]
+struct Since(Retained<WKWebView>, u64);
+
+impl Since {
+    fn now(view: &WKWebView) -> Self {
+        Self(view.retain(), dialog::opened_count(view))
+    }
+
+    fn dialog_opened(&self) -> bool {
+        dialog::opened_count(&self.0) != self.1
     }
 }
 
@@ -123,7 +146,7 @@ impl WebKitContext {
         area: Area,
         css_element: bool,
     ) -> Result<CapturedShot> {
-        lifecycle::with_tab(self.id, tab, "screenshot", move |view, delegate, reply| {
+        self.on_page(tab, "screenshot", move |view, delegate, reply| {
             page::screenshot(view, delegate.clone(), area, css_element, reply);
         })
         .await
@@ -141,6 +164,55 @@ impl WebKitContext {
         self.input_needs_window.load(Ordering::Relaxed)
     }
 
+    fn shown(&self, tab: &TabId) -> Option<dialog::Shown> {
+        self.dialogs.lock().unwrap().get(tab).cloned()
+    }
+
+    /// [`lifecycle::on_page`], ending with [`EngineError::DialogOpened`]
+    /// as soon as the page opens a dialog while `work` runs.
+    async fn on_page<T: Send + 'static>(
+        &self,
+        tab: &TabId,
+        operation: &'static str,
+        work: impl FnOnce(
+            &WKWebView,
+            &Retained<navigation::NavigationDelegate>,
+            oneshot::Sender<Result<T>>,
+        ) + Send
+        + 'static,
+    ) -> Result<T> {
+        let page = lifecycle::on_page(self.id, tab, operation, |_| {}, work);
+        dialog::unless_open(self.shown(tab), page).await
+    }
+
+    /// [`Self::on_page`] for a button release: with a dialog open it does
+    /// not reach the blocked page, but the hold it ends still goes, so
+    /// input after the answer starts with the button up.
+    async fn on_page_releasing<T: Send + 'static>(
+        &self,
+        tab: &TabId,
+        operation: &'static str,
+        work: impl FnOnce(
+            &WKWebView,
+            &Retained<navigation::NavigationDelegate>,
+            oneshot::Sender<Result<T>>,
+        ) + Send
+        + 'static,
+    ) -> Result<T> {
+        let page = lifecycle::on_page(self.id, tab, operation, pointer::forget, work);
+        let released = dialog::until_opened(self.shown(tab), page).await;
+        if matches!(released, Err(EngineError::DialogOpened(_))) {
+            // The release may not have reached AppKit before the dialog
+            // ended it, so the hold goes on its own.
+            lifecycle::on_view(self.id, tab, pointer::forget);
+        }
+        released
+    }
+
+    async fn navigate_tab(&self, tab: &TabId, operation: Navigation) -> Result<()> {
+        lifecycle::navigate(self.id, tab, operation, false, self.shown(tab)).await
+    }
+
     /// Maps `points` in the element behind `r`, offsets from its content
     /// box's corner (border box's with `border`) in CSS pixels (fractions
     /// of the box with `frac`), to viewport points from one reading, after
@@ -156,36 +228,31 @@ impl WebKitContext {
         scroll: bool,
     ) -> Result<Placement> {
         let (r, windowed, id) = (r.to_owned(), self.windowed(), tab.clone());
-        lifecycle::with_tab(
-            self.id,
-            tab,
-            "place points",
-            move |view, delegate, reply| {
-                if let Err(e) = require_window(windowed, view, &id) {
-                    let _ = reply.send(Err(e));
-                    return;
-                }
-                let delegate = delegate.clone();
-                let revision = delegate.revision();
-                let reference = r.clone();
-                pointer::place(view, r, points, border, frac, scroll, move |placed| {
-                    // Points read from a document that was replaced meanwhile
-                    // belong to no page the pointer could reach.
-                    let placed = match placed {
-                        Ok(_) if delegate.revision() != revision => {
-                            Err(EngineError::StaleRef(reference))
-                        }
-                        Ok((points, frame)) => Ok(Placement {
-                            points,
-                            frame,
-                            revision,
-                        }),
-                        Err(e) => Err(e),
-                    };
-                    let _ = reply.send(placed);
-                });
-            },
-        )
+        self.on_page(tab, "place points", move |view, delegate, reply| {
+            if let Err(e) = require_window(windowed, view, &id) {
+                let _ = reply.send(Err(e));
+                return;
+            }
+            let delegate = delegate.clone();
+            let revision = delegate.revision();
+            let reference = r.clone();
+            pointer::place(view, r, points, border, frac, scroll, move |placed| {
+                // Points read from a document that was replaced meanwhile
+                // belong to no page the pointer could reach.
+                let placed = match placed {
+                    Ok(_) if delegate.revision() != revision => {
+                        Err(EngineError::StaleRef(reference))
+                    }
+                    Ok((points, frame)) => Ok(Placement {
+                        points,
+                        frame,
+                        revision,
+                    }),
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(placed);
+            });
+        })
         .await
     }
 
@@ -200,7 +267,9 @@ impl WebKitContext {
     /// earlier check never gets the event ([`EngineError::StaleRevision`]).
     pub async fn mouse_in(&self, tab: &TabId, mouse: Mouse, revision: Option<u64>) -> Result<()> {
         let (windowed, id) = (self.windowed(), tab.clone());
-        lifecycle::with_tab(self.id, tab, "mouse", move |view, delegate, reply| {
+        let work = move |view: &WKWebView,
+                         delegate: &Retained<navigation::NavigationDelegate>,
+                         reply: oneshot::Sender<Result<()>>| {
             if let Err(e) = require_window(windowed, view, &id) {
                 // A release the view cannot take still ends the hold.
                 if matches!(mouse, Mouse::Up(_)) {
@@ -218,14 +287,19 @@ impl WebKitContext {
             pointer::send(view.retain(), mouse, move |r| {
                 let _ = reply.send(r);
             });
-        })
-        .await
+        };
+        if matches!(mouse, Mouse::Up(_)) {
+            self.on_page_releasing(tab, "mouse", work).await
+        } else {
+            self.on_page(tab, "mouse", work).await
+        }
     }
 
     /// Releases the synthetic left button at the last point sent to the
-    /// view. A detached view has already released it.
+    /// view. A detached view has already released it; so has one whose
+    /// page a dialog blocks, without the page seeing the release.
     pub async fn release_pointer(&self, tab: &TabId) -> Result<()> {
-        lifecycle::with_tab(self.id, tab, "release pointer", |view, _, reply| {
+        self.on_page_releasing(tab, "release pointer", |view, _, reply| {
             if let Some(at) = pointer::held_at(view) {
                 pointer::send(view.retain(), Mouse::Up(at), move |r| {
                     let _ = reply.send(r);
@@ -314,19 +388,27 @@ impl Context for WebKitContext {
     }
 
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
-        lifecycle::navigate(self.id, tab, Navigation::Url(url.into()), false).await
+        self.navigate_tab(tab, Navigation::Url(url.into())).await
     }
 
     async fn back(&self, tab: &TabId) -> Result<()> {
-        lifecycle::navigate(self.id, tab, Navigation::Back, false).await
+        self.navigate_tab(tab, Navigation::Back).await
     }
 
     async fn forward(&self, tab: &TabId) -> Result<()> {
-        lifecycle::navigate(self.id, tab, Navigation::Forward, false).await
+        self.navigate_tab(tab, Navigation::Forward).await
     }
 
     async fn reload(&self, tab: &TabId) -> Result<()> {
-        lifecycle::navigate(self.id, tab, Navigation::Reload, false).await
+        self.navigate_tab(tab, Navigation::Reload).await
+    }
+
+    async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {
+        lifecycle::dialog(self.id, tab).await
+    }
+
+    async fn answer_dialog(&self, tab: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
+        lifecycle::answer_dialog(self.id, tab, accept, text.map(str::to_owned)).await
     }
 
     async fn stop(&self, tab: &TabId) -> Result<()> {
@@ -338,7 +420,7 @@ impl Context for WebKitContext {
     }
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
-        lifecycle::with_tab(self.id, tab, "snapshot", |view, delegate, reply| {
+        self.on_page(tab, "snapshot", |view, delegate, reply| {
             let url = delegate.metadata(view).info.url;
             page::snapshot(view, delegate.clone(), url, None, reply);
         })
@@ -347,7 +429,7 @@ impl Context for WebKitContext {
 
     async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
         let r = r.to_owned();
-        lifecycle::with_tab(self.id, tab, "snapshot", move |view, delegate, reply| {
+        self.on_page(tab, "snapshot", move |view, delegate, reply| {
             let url = delegate.metadata(view).info.url;
             page::snapshot(view, delegate.clone(), url, Some(r), reply);
         })
@@ -365,13 +447,24 @@ impl Context for WebKitContext {
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
         let (r, windowed, id) = (r.to_owned(), self.windowed(), tab.clone());
-        lifecycle::with_tab(self.id, tab, "click", move |view, _, reply| {
+        self.on_page(tab, "click", move |view, _, reply| {
             if let Err(e) = require_window(windowed, view, &id) {
                 let _ = reply.send(Err(e));
                 return;
             }
-            page::input(view, r, Action::Click, move |r| {
-                let _ = reply.send(r);
+            let (since, view) = (Since::now(view), view.retain());
+            page::input(&view.clone(), r.clone(), Action::Reach, move |reached| {
+                // A focus handler's dialog ended the call: no click follows.
+                if since.dialog_opened() {
+                    return;
+                }
+                if let Err(e) = reached.and_then(|()| require_window(windowed, &view, &id)) {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                page::input(&view, r, Action::Click, move |r| {
+                    let _ = reply.send(r);
+                });
             });
         })
         .await
@@ -380,13 +473,25 @@ impl Context for WebKitContext {
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
         let (r, text) = (r.to_owned(), text.to_owned());
         let (windowed, id) = (self.windowed(), tab.clone());
-        lifecycle::with_tab(self.id, tab, "type text", move |view, _, reply| {
+        self.on_page(tab, "type text", move |view, _, reply| {
             if let Err(e) = require_window(windowed, view, &id) {
                 let _ = reply.send(Err(e));
                 return;
             }
-            page::input(view, r, Action::Type(text), move |r| {
-                let _ = reply.send(r);
+            let (since, view) = (Since::now(view), view.retain());
+            page::input(&view.clone(), r.clone(), Action::Focus, move |focused| {
+                // A focus handler's dialog ended the call: no text follows.
+                if since.dialog_opened() {
+                    return;
+                }
+                if let Err(e) = focused.and_then(|()| require_window(windowed, &view, &id)) {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                // The field already has focus, so no focus handler runs again.
+                page::input(&view, r, Action::Type(text), move |r| {
+                    let _ = reply.send(r);
+                });
             });
         })
         .await
@@ -395,29 +500,39 @@ impl Context for WebKitContext {
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
         let (r, key) = (r.map(str::to_owned), key.clone());
         let (windowed, id) = (self.windowed(), tab.clone());
-        lifecycle::with_tab(self.id, tab, "press", move |view, _, reply| {
+        self.on_page(tab, "press", move |view, _, reply| {
             if let Err(e) = require_window(windowed, view, &id) {
                 let _ = reply.send(Err(e));
                 return;
             }
-            let view = view.retain();
+            let (view, since) = (view.retain(), Since::now(view));
             let finish = move |r| {
                 let _ = reply.send(r);
             };
-            // Focusing and arming run script first: the view may have left
-            // its window by the time the keydown goes.
-            let ready = move |view: &WKWebView| require_window(windowed, view, &id);
+            // Focusing and arming run script first: a dialog may have ended
+            // the call, or the view left its window, by the time the
+            // keydown goes.
+            let ready = {
+                let since = since.clone();
+                move |view: &WKWebView| {
+                    if since.dialog_opened() {
+                        return Err(EngineError::Engine("a dialog ended the press".into()));
+                    }
+                    require_window(windowed, view, &id)
+                }
+            };
             match r {
                 None => keys::press(view, key, ready, finish),
-                Some(r) => page::input(
-                    &view.clone(),
-                    r,
-                    Action::Focus,
-                    move |focused| match focused {
+                Some(r) => page::input(&view.clone(), r, Action::Focus, move |focused| {
+                    // A focus handler's dialog ended the call: no key follows.
+                    if since.dialog_opened() {
+                        return;
+                    }
+                    match focused {
                         Ok(()) => keys::press(view, key, ready, finish),
                         Err(e) => finish(Err(e)),
-                    },
-                ),
+                    }
+                }),
             }
         })
         .await
@@ -428,14 +543,14 @@ impl Context for WebKitContext {
     async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
         let (r, text) = (r.to_owned(), text.to_owned());
         let (windowed, id) = (self.windowed(), tab.clone());
-        lifecycle::with_tab(self.id, tab, "fill", move |view, delegate, reply| {
+        self.on_page(tab, "fill", move |view, delegate, reply| {
             if let Err(e) = require_window(windowed, view, &id) {
                 let _ = reply.send(Err(e));
                 return;
             }
-            let (view, delegate) = (view.retain(), delegate.clone());
+            let (since, view, delegate) = (Since::now(view), view.retain(), delegate.clone());
             let revision = delegate.revision();
-            page::input(&view.clone(), r.clone(), Action::Select, move |selected| {
+            let select = move |view: Retained<WKWebView>, r: String, selected: Result<()>| {
                 // Selecting runs script: the view may have left its window
                 // before the text goes.
                 if let Err(e) = selected.and_then(|()| require_window(windowed, &view, &id)) {
@@ -464,6 +579,25 @@ impl Context for WebKitContext {
                 } else {
                     keys::insert_text(view.clone(), &text, move |r| read_back(view, r));
                 }
+            };
+            // Focus first, then select: a focus handler's dialog ends the
+            // call before the engine selects or edits anything.
+            page::input(&view.clone(), r.clone(), Action::Reach, move |reached| {
+                if since.dialog_opened() {
+                    return;
+                }
+                if let Err(e) = reached {
+                    select(view, r, Err(e));
+                    return;
+                }
+                let target = view.clone();
+                page::input(&target, r.clone(), Action::Select, move |selected| {
+                    // A select handler's dialog ended the call: no text follows.
+                    if since.dialog_opened() {
+                        return;
+                    }
+                    select(view, r, selected);
+                });
             });
         })
         .await
@@ -474,27 +608,40 @@ impl Context for WebKitContext {
     async fn select_option(&self, tab: &TabId, r: &str, option: &str) -> Result<SelectedOption> {
         let (r, option) = (r.to_owned(), option.to_owned());
         let (windowed, id) = (self.windowed(), tab.clone());
-        lifecycle::with_tab(
-            self.id,
-            tab,
-            "select option",
-            move |view, delegate, reply| {
-                if let Err(e) = require_window(windowed, view, &id) {
-                    let _ = reply.send(Err(e));
-                    return;
-                }
-                let (delegate, revision) = (delegate.clone(), delegate.revision());
-                page::select_option(view, r.clone(), &option, move |selected| {
-                    // A change handler that replaced the document leaves no
-                    // select to report.
-                    let selected = match selected {
-                        Ok(_) if delegate.revision() != revision => Err(EngineError::StaleRef(r)),
-                        other => other,
-                    };
-                    let _ = reply.send(selected);
-                });
-            },
-        )
+        self.on_page(tab, "select option", move |view, delegate, reply| {
+            if let Err(e) = require_window(windowed, view, &id) {
+                let _ = reply.send(Err(e));
+                return;
+            }
+            let (delegate, revision) = (delegate.clone(), delegate.revision());
+            let (since, view) = (Since::now(view), view.retain());
+            page::input(
+                &view.clone(),
+                r.clone(),
+                Action::FocusSelect,
+                move |focused| {
+                    // A focus handler's dialog ended the call: no option is chosen.
+                    if since.dialog_opened() {
+                        return;
+                    }
+                    if let Err(e) = focused.and_then(|()| require_window(windowed, &view, &id)) {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                    page::select_option(&view, r.clone(), &option, move |selected| {
+                        // A change handler that replaced the document leaves no
+                        // select to report.
+                        let selected = match selected {
+                            Ok(_) if delegate.revision() != revision => {
+                                Err(EngineError::StaleRef(r))
+                            }
+                            other => other,
+                        };
+                        let _ = reply.send(selected);
+                    });
+                },
+            );
+        })
         .await
     }
 
@@ -503,15 +650,19 @@ impl Context for WebKitContext {
     async fn paste(&self, tab: &TabId, r: Option<&str>, text: &str) -> Result<()> {
         let (r, text) = (r.map(str::to_owned), text.to_owned());
         let (windowed, id) = (self.windowed(), tab.clone());
-        lifecycle::with_tab(self.id, tab, "paste", move |view, delegate, reply| {
+        self.on_page(tab, "paste", move |view, delegate, reply| {
             if let Err(e) = require_window(windowed, view, &id) {
                 let _ = reply.send(Err(e));
                 return;
             }
-            let (view, delegate) = (view.retain(), delegate.clone());
+            let (since, view, delegate) = (Since::now(view), view.retain(), delegate.clone());
             let revision = delegate.revision();
             let (target, focus) = (r.clone(), view.clone());
             let send = move |focused: Result<()>| {
+                // A focus handler's dialog ended the call: no paste follows.
+                if since.dialog_opened() {
+                    return;
+                }
                 // Focusing ran page script: the event must not carry the
                 // text into a page the caller never saw, or out of the window.
                 let focused = match focused {
@@ -525,6 +676,10 @@ impl Context for WebKitContext {
                 }
                 let payload = text.clone();
                 page::paste_event(&view.clone(), &payload, move |insert| {
+                    // A paste handler's dialog ended the call: no text follows.
+                    if since.dialog_opened() {
+                        return;
+                    }
                     // A handler that replaced the document gets no text: it
                     // would land in a page the caller never saw.
                     let insert = match insert {
@@ -558,14 +713,14 @@ impl Context for WebKitContext {
     }
 
     async fn pick_start(&self, tab: &TabId) -> Result<()> {
-        lifecycle::with_tab(self.id, tab, "start pick", |view, delegate, reply| {
+        self.on_page(tab, "start pick", |view, delegate, reply| {
             delegate.picker().start(view, delegate.revision(), reply);
         })
         .await
     }
 
     async fn pick_cancel(&self, tab: &TabId) -> Result<()> {
-        lifecycle::with_tab(self.id, tab, "cancel pick", |view, delegate, reply| {
+        self.on_page(tab, "cancel pick", |view, delegate, reply| {
             delegate.picker().cancel(view, reply);
         })
         .await
@@ -609,7 +764,7 @@ impl Context for WebKitContext {
 
     async fn find_anchor(&self, tab: &TabId, anchor: &str) -> Result<Option<String>> {
         let anchor = anchor.to_owned();
-        lifecycle::with_tab(self.id, tab, "find anchor", move |view, delegate, reply| {
+        self.on_page(tab, "find anchor", move |view, delegate, reply| {
             page::find_anchor(view, delegate.clone(), &anchor, reply);
         })
         .await
@@ -617,7 +772,7 @@ impl Context for WebKitContext {
 
     async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<Located>> {
         let selector = selector.to_owned();
-        lifecycle::with_tab(self.id, tab, "locate", move |view, delegate, reply| {
+        self.on_page(tab, "locate", move |view, delegate, reply| {
             page::locate(view, delegate.clone(), selector, reply);
         })
         .await
@@ -625,20 +780,17 @@ impl Context for WebKitContext {
 
     async fn is_visible(&self, tab: &TabId, r: &str) -> Result<bool> {
         let r = r.to_owned();
-        lifecycle::with_tab(
-            self.id,
-            tab,
-            "check visibility",
-            move |view, delegate, reply| {
-                page::is_visible(view, delegate.clone(), r, reply);
-            },
-        )
+        self.on_page(tab, "check visibility", move |view, delegate, reply| {
+            page::is_visible(view, delegate.clone(), r, reply);
+        })
         .await
     }
 
     async fn describe(&self, tab: &TabId, r: &str) -> Result<Described> {
         let r = r.to_owned();
-        lifecycle::with_tab(self.id, tab, "describe", move |view, delegate, reply| {
+        // Guarded like any page call: a dialog that opens meanwhile ends it
+        // rather than leaving it, and the tab's queue, waiting on the answer.
+        self.on_page(tab, "describe", move |view, delegate, reply| {
             page::describe(view, delegate.clone(), r, reply);
         })
         .await
@@ -651,7 +803,7 @@ impl Context for WebKitContext {
         markers: &[MarkerTarget],
     ) -> Result<MarkerPlacement> {
         let markers = markers.to_vec();
-        lifecycle::with_tab(self.id, tab, "set markers", move |view, delegate, reply| {
+        self.on_page(tab, "set markers", move |view, delegate, reply| {
             if revision.is_some_and(|r| r != delegate.revision()) {
                 let _ = reply.send(Err(EngineError::StaleRevision("the page changed".into())));
                 return;

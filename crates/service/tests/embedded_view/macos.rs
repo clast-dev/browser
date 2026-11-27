@@ -168,6 +168,48 @@ pub(super) fn run() {
         sdk_select_option_reaches_the_hosted_view(&mut clients, &tab),
     );
     println!("sdk_select_option_reaches_the_hosted_view passed");
+    let tab = drive(
+        &runtime,
+        clients.app.open_tab(Some(&fixture_page("dialogs.html"))),
+    )
+    .unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(
+        &runtime,
+        sdk_answer_dialog_reaches_the_hosted_view(&mut clients, &tab),
+    );
+    println!("sdk_answer_dialog_reaches_the_hosted_view passed");
+    drive(
+        &runtime,
+        a_hosted_open_onto_a_dialog_keeps_the_tab(&mut clients),
+    );
+    println!("a_hosted_open_onto_a_dialog_keeps_the_tab passed");
+    // A view woken for a call reopens onto its dialog: the call that woke
+    // it is refused, not reported as having opened the dialog.
+    let tab = drive(
+        &runtime,
+        clients
+            .app
+            .open_tab(Some(&fixture_page("dialog-on-load.html"))),
+    )
+    .expect("the open succeeds");
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(&runtime, clients.agent.answer_dialog(&tab, true, None)).unwrap();
+    drive(&runtime, host.sleep(&tab)).unwrap();
+    drive(&runtime, async {
+        let refused = clients.agent.snapshot(&tab).await.unwrap_err();
+        assert!(
+            !matches!(refused, clast_browser_sdk::Error::DialogOpened(_)),
+            "the snapshot never ran: {refused}"
+        );
+        assert_eq!(refused.code(), Some(ErrorCode::DialogOpen), "{refused}");
+        assert!(refused.to_string().contains("loading"), "{refused}");
+        clients.agent.answer_dialog(&tab, true, None).await.unwrap();
+        let page = clients.agent.snapshot(&tab).await.unwrap().content.text;
+        assert!(page.contains("loaded"), "{page}");
+        clients.app.close_tab(&tab).await.unwrap();
+    });
+    println!("a_view_woken_onto_a_dialog_refuses_the_call passed");
     let shot_window = test_window(mtm, NSWindowStyleMask::Titled);
     shot_window.center();
     if let Some(screen) = NSScreen::screens(mtm)
@@ -494,6 +536,61 @@ async fn sdk_select_option_reaches_the_hosted_view(clients: &mut Clients, tab: &
         "{after}"
     );
     clients.app.close_tab(tab).await.unwrap();
+}
+
+/// #957: a page's prompt reaches the agent through the real host, blocks
+/// the tab until answered, and takes the answer.
+async fn sdk_answer_dialog_reaches_the_hosted_view(clients: &mut Clients, tab: &Tab) {
+    let snapshot = clients.agent.snapshot(tab).await.unwrap().content.text;
+    let name = snapshot
+        .lines()
+        .find(|line| line.contains("button \"Name\""))
+        .and_then(|line| line.split_once("[ref="))
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap_or_else(|| panic!("no Name button: {snapshot}"));
+    let error = clients.agent.click(tab, &name).await.unwrap_err();
+    let clast_browser_sdk::Error::DialogOpened(dialog) = &error else {
+        panic!("expected DialogOpened, got {error}");
+    };
+    assert_eq!(dialog.message.text, "Your name?");
+    assert_eq!(
+        dialog.default_prompt.as_ref().map(|p| p.text.as_str()),
+        Some("anon")
+    );
+    let refused = clients.agent.snapshot(tab).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::DialogOpen), "{refused}");
+    clients
+        .agent
+        .answer_dialog(tab, true, Some("Ada"))
+        .await
+        .unwrap();
+    let after = clients.agent.snapshot(tab).await.unwrap().content.text;
+    assert!(after.contains("prompt Ada"), "{after}");
+    let none = clients
+        .agent
+        .answer_dialog(tab, false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(none.code(), Some(ErrorCode::NoDialog), "{none}");
+    clients.app.close_tab(tab).await.unwrap();
+}
+
+/// #957: a page that alerts while it loads opens, as on Chromium: the tab
+/// stays, the service knows of the dialog, and the answer unblocks it.
+async fn a_hosted_open_onto_a_dialog_keeps_the_tab(clients: &mut Clients) {
+    let tab = clients
+        .app
+        .open_tab(Some(&fixture_page("dialog-on-load.html")))
+        .await
+        .expect("the open succeeds");
+    let refused = clients.agent.snapshot(&tab).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::DialogOpen), "{refused}");
+    assert!(refused.to_string().contains("loading"), "{refused}");
+    clients.agent.answer_dialog(&tab, true, None).await.unwrap();
+    let page = clients.agent.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains("loaded"), "{page}");
+    clients.app.close_tab(&tab).await.unwrap();
 }
 
 /// The shared pointer fixture page, as a file URL.

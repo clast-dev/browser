@@ -1295,6 +1295,7 @@ async fn dialogs_reach_only_a_host_that_declares_them() {
                         kind: DialogKind::Confirm,
                         message: "Sure?".into(),
                         default_prompt: None,
+                        url: None,
                     };
                     sender
                         .event(&call.tab, HostEvent::DialogOpened { dialog })
@@ -1393,6 +1394,7 @@ async fn a_dialog_does_not_outlive_its_host() {
                                 kind: DialogKind::Alert,
                                 message: "old".into(),
                                 default_prompt: None,
+                                url: None,
                             };
                             let event = HostEvent::DialogOpened { dialog };
                             sender.event(&call.tab, event).await.unwrap();
@@ -1477,6 +1479,7 @@ async fn a_dialog_while_a_hosted_tab_loads_keeps_the_tab() {
                             kind: DialogKind::Alert,
                             message: "while loading".into(),
                             default_prompt: None,
+                            url: None,
                         };
                         let event = HostEvent::DialogOpened { dialog };
                         sender.event(&call.tab, event).await.unwrap();
@@ -1573,6 +1576,7 @@ async fn a_dialog_closed_right_after_the_answer_still_means_the_call_ran() {
                     kind: DialogKind::Alert,
                     message: "flash".into(),
                     default_prompt: None,
+                    url: None,
                 };
                 let event = HostEvent::DialogOpened { dialog };
                 sender.event(&call.tab, event).await.unwrap();
@@ -1638,6 +1642,7 @@ async fn a_dialog_opened_right_after_no_dialog_still_gates_the_tab() {
                     kind: DialogKind::Alert,
                     message: message.into(),
                     default_prompt: None,
+                    url: None,
                 },
             };
             let refused = |code| ErrorBody {
