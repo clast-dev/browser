@@ -46,6 +46,15 @@ url = "=2.5.9"
 wgpu = { version = "=30.0.2", default-features = false, features = ["metal", "wgsl"] }
 zip = { version = "=9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+# Debug builds keep file:line backtraces for our crates and drop full debug
+# info, which made each agent worktree's target/ 10-23 GB. Dependencies get
+# none. Raise `debug` locally when you need a debugger in a crate.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

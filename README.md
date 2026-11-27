@@ -1250,6 +1250,12 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
+Run the suite as one `cargo test` from `browser/`. The fake engine is a
+dev-dependency feature of `service`, `cli` and `mcp`, so a separate
+`cargo build`, or `cargo test -p` on a crate without that dev-dependency
+(`view`, the engines), builds the engine and every crate above it again
+without it: several GB more per worktree.
+
 `crates/service/tests/fake_engine.rs` runs the SDK, socket and service against
 the in-memory fake engine; `crates/service/tests/hosted.rs` does the same for
 hosted workspaces, with the fake engine behind an `sdk::host` connection. `crates/service/tests/acceptance.rs` starts the real
