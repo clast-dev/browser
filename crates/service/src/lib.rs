@@ -2814,10 +2814,10 @@ impl<E: Engine> Service<E> {
                 let note = lock(&entry.notes).create(epoch, note, tab, place, pinned)?;
                 Ok(Reply::Note(Box::new(note)))
             }
-            Op::NoteSend => {
+            Op::NoteSend { tab } => {
                 // Announced under the lock, so events keep the store's order.
                 let mut store = lock(&entry.notes);
-                let notes = store.send(epoch);
+                let notes = store.send(epoch, tab.map(|t| canonical_tab(&t)).as_deref());
                 for n in &notes {
                     entry.events.send(note_changed(n));
                 }
@@ -4619,7 +4619,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Evidence { .. }
         | Op::Subscribe
         | Op::NoteClaims { .. }
-        | Op::NoteSend
+        | Op::NoteSend { .. }
         | Op::NoteList { .. }
         | Op::NoteAck { .. }
         | Op::NoteAnswer { .. }
@@ -4671,7 +4671,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::SelectTab { tab } => Some(tab),
         // A note's answer reloads the note's tab; `run` names it.
         Op::NoteAnswer { .. }
-        | Op::NoteSend
+        | Op::NoteSend { .. }
         | Op::NoteList { .. }
         | Op::NoteAck { .. }
         | Op::NoteResolve { .. }
@@ -4749,7 +4749,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::ResumeSession { .. }
         | Op::Workflow { .. }
         | Op::Evidence { .. }
-        | Op::NoteSend
+        | Op::NoteSend { .. }
         | Op::NoteList { .. }
         | Op::NoteAck { .. }
         | Op::NoteResolve { .. }

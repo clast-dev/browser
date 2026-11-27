@@ -1064,6 +1064,35 @@ async fn next_note(events: &mut Subscription) -> (String, NoteStatus) {
     }
 }
 
+/// #955: Send in the shell's Notes panel acts on the active tab only.
+#[tokio::test]
+async fn sending_one_tab_leaves_the_other_tabs_drafts() {
+    let running = start().await;
+    let (mut ws, _events) = subscribed(&running).await;
+    let mut drafts = Vec::new();
+    for url in ["http://fixture.test/a", "http://fixture.test/b"] {
+        let tab = ws.open_tab(Some(url)).await.unwrap();
+        let revision = ws.tab_info(&tab).await.unwrap().revision;
+        let note = ws
+            .create_note(&tab, "e1", revision, "make it blue", false)
+            .await
+            .unwrap();
+        drafts.push((tab, note.note));
+    }
+    let sent = ws.send_tab_notes(&drafts[1].0).await.unwrap();
+    assert_eq!(
+        sent.iter().map(|n| &n.note).collect::<Vec<_>>(),
+        [&drafts[1].1]
+    );
+    let open = ws.list_notes(false).await.unwrap();
+    assert_eq!(open.len(), 1, "the first tab's draft stays with the person");
+    let rest = ws.send_notes().await.unwrap();
+    assert_eq!(
+        rest.iter().map(|n| &n.note).collect::<Vec<_>>(),
+        [&drafts[0].1]
+    );
+}
+
 #[tokio::test]
 async fn drafts_wake_no_agent_until_the_person_sends_them() {
     let running = start().await;

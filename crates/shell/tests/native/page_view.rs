@@ -47,8 +47,13 @@ const RELOAD: (f64, f64) = (320., TOOLBAR_Y);
 const PICK_FROM_RIGHT: f64 = 58.;
 const CONTROL_FROM_RIGHT: f64 = 90.;
 // Inside the Notes panel's first card, from the window's trailing edge and
-// top: below the panel header, clear of the card's buttons.
-const NOTE_CARD: (f64, f64) = (80., 120.);
+// top: below the panel header and the active tab's title, clear of the
+// card's buttons.
+const NOTE_CARD: (f64, f64) = (80., 150.);
+// On a tab without notes: the Other tabs header below the empty-panel
+// hint, and its first card once expanded.
+const OTHER_TABS_Y: f64 = 170.;
+const OTHER_TABS_CARD_Y: f64 = 220.;
 
 /// The vertical center of the sidebar's tab row `index`.
 fn tab_row(index: u32) -> f64 {
@@ -1031,6 +1036,107 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     capture(&native, "note-missing");
     println!("ok native_picker_queues_a_note_and_draws_its_marker");
     println!("ok opening_a_note_reveals_and_outlines_its_element");
+}
+
+/// #955: the Notes panel lists the active tab's notes; another tab's sit
+/// in the collapsed Other tabs group, and clicking one goes back to its tab.
+async fn notes_follow_the_active_tab(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    fixtures: &Fixtures,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    let opened = |cx: &mut AsyncApp| {
+        cx.read_entity(shell, |shell, _| {
+            shell.frame().notes().opened().map(str::to_owned)
+        })
+    };
+    // The picker test left its note open; opening it from another tab
+    // would close it instead.
+    click(
+        &chrome,
+        chrome.bounds().size.width - NOTE_CARD.0,
+        NOTE_CARD.1,
+    );
+    wait_for(cx, "the note to close", |cx| {
+        opened(cx).is_none().then_some(())
+    })
+    .await;
+    let (token, first) = cx.read_entity(shell, |shell, _| {
+        (
+            shell.workspace_token().unwrap().to_owned(),
+            shell.frame().active().unwrap().tab.clone(),
+        )
+    });
+    let url = fixtures.url("b");
+    let (mut agent, second) = runtime
+        .spawn(async move {
+            let mut agent = Client::connect(socket, &token).await.unwrap();
+            let tab = agent.open_tab(Some(&url)).await.unwrap();
+            agent.select_tab(&tab).await.unwrap();
+            (agent, tab)
+        })
+        .await
+        .unwrap();
+    let note = wait_for(cx, "the other tab's note to move to Other tabs", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let frame = shell.frame();
+            (frame.active()?.tab == second && frame.active()?.title == "Page B").then_some(())?;
+            let (on_tab, others) = frame.notes().split(Some(&second));
+            match (&on_tab[..], &others[..]) {
+                ([], [note]) if note.tab == first.0 => Some(note.note.clone()),
+                _ => None,
+            }
+        })
+    })
+    .await;
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    capture(&native, "notes-other-tabs-collapsed");
+
+    let right = chrome.bounds().size.width - NOTE_CARD.0;
+    click(&chrome, right, OTHER_TABS_Y);
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    capture(&native, "notes-other-tabs-expanded");
+    click(&chrome, right, OTHER_TABS_CARD_Y);
+    wait_for(cx, "the note opens on its own tab", |cx| {
+        let active = cx.read_entity(shell, |shell, _| {
+            shell.frame().active().map(|tab| tab.tab.clone())
+        });
+        (active.as_ref() == Some(&first) && opened(cx).as_ref() == Some(&note)).then_some(())
+    })
+    .await;
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    capture(&native, "notes-back-on-its-tab");
+
+    let closing = second.clone();
+    runtime
+        .spawn(async move { agent.close_tab(&closing).await.unwrap() })
+        .await
+        .unwrap();
+    wait_for(cx, "the second tab to close", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            shell
+                .frame()
+                .tabs()
+                .iter()
+                .all(|tab| tab.tab != second)
+                .then_some(())
+        })
+    })
+    .await;
+    println!("ok notes_follow_the_active_tab");
 }
 
 fn has_marker_overlay(page: &WKWebView) -> bool {
@@ -2521,6 +2627,7 @@ async fn check_shell_page(
     )
     .await;
     native_picker_queues_a_note_and_draws_its_marker(cx, window, &shell, &fixtures).await;
+    notes_follow_the_active_tab(cx, window, &shell, &fixtures, socket.clone(), runtime).await;
     sidebar_collapses_to_a_rail(cx, window, &shell).await;
     claimed_notes_show_their_holder(cx, window, &shell, socket.clone(), runtime).await;
     agent_cursor_follows_the_agents_pointer(cx, window, &shell, &fixtures, socket.clone(), runtime)

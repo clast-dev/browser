@@ -20,7 +20,8 @@ pub enum NotesAction {
         tab: Tab,
         text: String,
     },
-    Send,
+    /// Sends the tab's drafts; other tabs' drafts stay queued (#955).
+    Send(Tab),
     Resolve(String),
     Reopen(String),
     /// Show a note's element: scroll to it and outline it while the note
@@ -242,6 +243,21 @@ impl std::fmt::Debug for NotesFrame {
 impl NotesFrame {
     pub fn items(&self) -> &[Note] {
         &self.notes
+    }
+
+    /// The tab's notes, and every other tab's, each oldest first (#955).
+    pub fn split(&self, tab: Option<&Tab>) -> (Vec<&Note>, Vec<&Note>) {
+        self.notes
+            .iter()
+            .partition(|note| tab.is_some_and(|tab| note.tab == tab.0))
+    }
+
+    /// Drafts pinned on the tab, which its Send sends.
+    pub fn drafts_on(&self, tab: &Tab) -> usize {
+        self.notes
+            .iter()
+            .filter(|note| note.tab == tab.0 && note.status == NoteStatus::Draft)
+            .count()
     }
 
     pub fn picker(&self, tab: &Tab) -> Option<&PickerState> {
@@ -512,8 +528,8 @@ impl Session {
                 }
                 self.frame.notes.picker.remove(&tab.0);
             }
-            NotesAction::Send => {
-                self.requests.send_notes().await?;
+            NotesAction::Send(tab) => {
+                self.requests.send_tab_notes(&tab).await?;
             }
             NotesAction::Resolve(id) => {
                 self.requests.resolve_note(&id).await?;
@@ -981,6 +997,55 @@ mod tests {
 
         frame.accept_capture("n1".into(), new_epoch, capture(2));
         assert_eq!(frame.capture("n1").map(|png| png[0]), Some(2));
+    }
+
+    /// #955: the panel lists the active tab's notes apart from the others'.
+    #[test]
+    fn notes_split_by_the_active_tab() {
+        let note = |id: &str, tab: &str, status| Note {
+            note: id.into(),
+            tab: tab.into(),
+            url: "https://example.com/".into(),
+            revision: 1,
+            r#ref: "e1".into(),
+            element: clast_browser_sdk::Untrusted {
+                origin: "https://example.com".into(),
+                nonce: "n".into(),
+                text: "- button \"Confirm\"".into(),
+            },
+            text: "Check it".into(),
+            status,
+            screenshot: false,
+            answer: None,
+        };
+        let mut frame = NotesFrame {
+            notes: vec![
+                note("n1", "t1", NoteStatus::Draft),
+                note("n2", "t2", NoteStatus::Draft),
+                note("n3", "t2", NoteStatus::Open),
+            ],
+            ..NotesFrame::default()
+        };
+        let ids = |notes: Vec<&Note>| {
+            notes
+                .iter()
+                .map(|n| n.note.clone())
+                .collect::<Vec<String>>()
+        };
+        let (t1, t2) = (Tab("t1".into()), Tab("t2".into()));
+        let (on, other) = frame.split(Some(&t2));
+        assert_eq!(ids(on), ["n2", "n3"]);
+        assert_eq!(ids(other), ["n1"]);
+        assert_eq!(frame.drafts_on(&t2), 1, "Send counts only t2's drafts");
+        assert_eq!(frame.drafts_on(&t1), 1);
+        let (on, other) = frame.split(None);
+        assert!(on.is_empty(), "no active tab: every note is another tab's");
+        assert_eq!(other.len(), 3);
+
+        frame.closed("t1");
+        let (_, other) = frame.split(Some(&t2));
+        assert_eq!(ids(other), ["n1"], "a closed tab's note stays listed");
+        assert!(frame.missing(&frame.notes[0]), "and is marked missing");
     }
 
     #[test]

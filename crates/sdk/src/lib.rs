@@ -1342,7 +1342,15 @@ impl Client {
 
     /// Sends every draft note to the workspace's agents; returns them.
     pub async fn send_notes(&mut self) -> Result<Vec<Note>> {
-        self.notes(Op::NoteSend).await
+        self.notes(Op::NoteSend { tab: None }).await
+    }
+
+    /// Sends only the drafts pinned on `tab`; returns them.
+    pub async fn send_tab_notes(&mut self, tab: &Tab) -> Result<Vec<Note>> {
+        self.notes(Op::NoteSend {
+            tab: Some(tab.0.clone()),
+        })
+        .await
     }
 
     /// The workspace's notes, oldest first; drafts only with `drafts`.

@@ -230,7 +230,10 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
         .await
         .unwrap();
     assert!(pinned.png.starts_with(b"\x89PNG\r\n\x1a\n"));
-    session.act(Action::Notes(NotesAction::Send)).await.unwrap();
+    session
+        .act(Action::Notes(NotesAction::Send(tab.clone())))
+        .await
+        .unwrap();
     assert_eq!(
         agent.list_notes(false).await.unwrap()[0].status,
         NoteStatus::Open

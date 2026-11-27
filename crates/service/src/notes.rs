@@ -184,12 +184,14 @@ impl Notes {
         Ok(note)
     }
 
-    /// Opens every draft; returns them.
-    pub(crate) fn send(&mut self, epoch: u32) -> Vec<Note> {
+    /// Opens every draft, or only those on the client tab `tab`; returns
+    /// them.
+    pub(crate) fn send(&mut self, epoch: u32, tab: Option<&str>) -> Vec<Note> {
         self.at(epoch);
         self.items
             .iter_mut()
             .filter(|e| e.note.status == NoteStatus::Draft)
+            .filter(|e| tab.is_none_or(|tab| e.note.tab == tab))
             .map(|e| {
                 e.note.status = NoteStatus::Open;
                 e.version += 1;
@@ -706,8 +708,8 @@ mod tests {
         assert_eq!(err.unwrap_err().code, ErrorCode::NoteState);
         assert!(notes.target(0, &n.note).is_err(), "a draft has no answer");
 
-        assert_eq!(notes.send(0).len(), 1);
-        assert!(notes.send(0).is_empty(), "sent once");
+        assert_eq!(notes.send(0, None).len(), 1);
+        assert!(notes.send(0, None).is_empty(), "sent once");
         let (_, changed) = notes
             .step(0, &n.note, ack, NoteStatus::Acknowledged)
             .unwrap();
@@ -726,12 +728,30 @@ mod tests {
         assert_eq!(err.code, ErrorCode::NoteState);
     }
 
+    /// #955: Send on one tab leaves another tab's drafts with the person.
+    #[test]
+    fn sending_one_tab_keeps_the_other_tabs_drafts() {
+        let mut notes = Notes::default();
+        let on_t1 = draft(&mut notes, 0);
+        let on_t2 = draft(&mut notes, 0);
+        notes.items[1].note.tab = "t2".into();
+        let sent = notes.send(0, Some("t2"));
+        assert_eq!(
+            sent.iter().map(|n| &n.note).collect::<Vec<_>>(),
+            [&on_t2.note]
+        );
+        let listed = notes.list(0, true);
+        assert_eq!(listed[0].note, on_t1.note);
+        assert_eq!(listed[0].status, NoteStatus::Draft, "t1's draft stays");
+        assert_eq!(notes.send(0, None).len(), 1, "no tab sends the rest");
+    }
+
     /// Review R5 on #664: a capture that outlived a reopen does not undo it.
     #[test]
     fn an_answer_whose_note_changed_meanwhile_is_refused() {
         let mut notes = Notes::default();
         let n = draft(&mut notes, 0);
-        notes.send(0);
+        notes.send(0, None);
         let first = notes.target(0, &n.note).unwrap();
         let second = notes.target(0, &n.note).unwrap();
         notes

@@ -1366,9 +1366,12 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         screenshot: bool,
     },
-    /// Sends every draft: they become `open` and each sends
-    /// [`Event::NoteChanged`]. Replies with the notes it sent.
-    NoteSend,
+    /// Sends every draft, or only the drafts on `tab`: they become `open`
+    /// and each sends [`Event::NoteChanged`]. Replies with the notes it sent.
+    NoteSend {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
+    },
     /// The workspace's notes in the order they were created; drafts only
     /// with `drafts`.
     NoteList {
@@ -4242,6 +4245,16 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Op::NoteList { drafts: false }).unwrap(),
             r#"{"op":"note_list"}"#
+        );
+        // A client that names no tab still sends every draft.
+        let all: Op = serde_json::from_str(r#"{"op":"note_send"}"#).unwrap();
+        assert!(matches!(all, Op::NoteSend { tab: None }));
+        assert_eq!(
+            serde_json::to_string(&Op::NoteSend {
+                tab: Some("t2".into())
+            })
+            .unwrap(),
+            r#"{"op":"note_send","tab":"t2"}"#
         );
         let changed = Event::NoteChanged {
             note: "n1".into(),

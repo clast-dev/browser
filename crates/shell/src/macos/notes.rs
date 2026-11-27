@@ -19,6 +19,8 @@ use crate::{Action, Frame, NotesAction, PickerState};
 #[derive(Default)]
 pub(super) struct NotesUi {
     pub(super) visible: bool,
+    /// The Other tabs group is expanded; it starts collapsed.
+    others: bool,
     editors: HashMap<String, Composer>,
     images: HashMap<String, AnswerImage>,
     /// Pinned captures, shown when an open note's element is missing.
@@ -193,11 +195,17 @@ impl Shell {
 
     pub(super) fn notes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let notes = self.frame.notes();
-        let queued = notes
-            .items()
-            .iter()
-            .filter(|note| note.status == NoteStatus::Draft)
-            .count();
+        let active = self.frame.active().map(|entry| {
+            let title = if entry.title.is_empty() {
+                entry.url.clone()
+            } else {
+                entry.title.clone()
+            };
+            (entry.tab.clone(), title)
+        });
+        let (on_tab, others) = notes.split(active.as_ref().map(|(tab, _)| tab));
+        let queued = active.as_ref().map_or(0, |(tab, _)| notes.drafts_on(tab));
+        let send_tab = active.as_ref().map(|(tab, _)| tab.clone());
         let theme = cx.theme().clone();
         let composer = self.frame.active().and_then(|entry| {
             self.notes
@@ -229,11 +237,13 @@ impl Shell {
                             .label(if queued == 0 {
                                 "Send".to_owned()
                             } else {
-                                format!("Send ({queued})")
+                                format!("Send {queued} from this tab")
                             })
                             .disabled(!self.can_act() || queued == 0)
-                            .on_click(cx.listener(|shell, _, _, cx| {
-                                shell.send(Action::Notes(NotesAction::Send), cx);
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                if let Some(tab) = send_tab.clone() {
+                                    shell.send(Action::Notes(NotesAction::Send(tab)), cx);
+                                }
                             })),
                     ),
             )
@@ -260,7 +270,17 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .when(notes.items().is_empty(), |list| {
+                    .when_some(active.map(|(_, title)| title), |list, title| {
+                        list.child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(title),
+                        )
+                    })
+                    .when(on_tab.is_empty(), |list| {
                         list.child(
                             div()
                                 .text_sm()
@@ -268,8 +288,45 @@ impl Shell {
                                 .child("Use Pick element to leave a note."),
                         )
                     })
-                    .children(notes.items().iter().map(|note| self.note_card(note, cx))),
+                    .children(on_tab.into_iter().map(|note| self.note_card(note, cx)))
+                    .when(!others.is_empty(), |list| {
+                        list.child(self.other_tabs_header(others.len(), cx)).when(
+                            self.notes.others,
+                            |list| {
+                                list.children(
+                                    others.into_iter().map(|note| self.note_card(note, cx)),
+                                )
+                            },
+                        )
+                    }),
             )
+    }
+
+    fn other_tabs_header(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.notes.others;
+        let label = format!("Other tabs ({count})");
+        div()
+            .id("notes-other-tabs")
+            .flex()
+            .items_center()
+            .gap_1()
+            .pt_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .cursor_pointer()
+            .text_xs()
+            .font_semibold()
+            .text_color(cx.theme().muted_foreground)
+            .child(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .child(label)
+            .on_click(cx.listener(|shell, _, _, cx| {
+                shell.notes.others = !shell.notes.others;
+                cx.notify();
+            }))
     }
 
     fn note_composer(
@@ -355,6 +412,7 @@ impl Shell {
         // On another page the element is not missing, only elsewhere (#950).
         let elsewhere = self.frame.note_elsewhere(note);
         let missing = !elsewhere && self.frame.notes().missing(note);
+        let closed = !self.frame.tabs().iter().any(|open| open.tab.0 == note.tab);
         let open = (!opened).then(|| id.clone());
         let go_to = id.clone();
         let tab = Tab(note.tab.clone());
@@ -375,7 +433,10 @@ impl Shell {
             .when(!opened, |card| card.hover(|card| card.bg(theme::SURFACE)))
             // Opening a note shows its element; opening it again closes it.
             .on_click(cx.listener(move |shell, _, _, cx| {
-                if open.is_some() && shell.frame.active().is_none_or(|active| active.tab != tab) {
+                if open.is_some()
+                    && !closed
+                    && shell.frame.active().is_none_or(|active| active.tab != tab)
+                {
                     shell.send(Action::Select(tab.clone()), cx);
                 }
                 shell.send(Action::Notes(NotesAction::Open(open.clone())), cx);
@@ -395,7 +456,12 @@ impl Shell {
                     )
                     .child(status)
                     .when(missing, |row| {
-                        row.child(div().text_color(theme.danger).child("Element missing"))
+                        let label = if closed {
+                            "Tab closed"
+                        } else {
+                            "Element missing"
+                        };
+                        row.child(div().text_color(theme.danger).child(label))
                     }),
             )
             .child(div().text_sm().whitespace_normal().child(note.text.clone()))
