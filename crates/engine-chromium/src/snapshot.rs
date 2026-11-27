@@ -134,10 +134,12 @@ fn walk(
         return;
     }
 
-    let role = if node.role == "RootWebArea" {
-        "document"
-    } else {
-        node.role
+    let role = match node.role {
+        "RootWebArea" => "document",
+        // A <summary>: it toggles its <details> when clicked, and the WebKit
+        // engine shows it as a button too (#920).
+        "DisclosureTriangle" => "button",
+        role => role,
     };
     let mut attrs = String::new();
     for (k, v) in &node.props {
@@ -234,6 +236,18 @@ mod tests {
             "- document \"Fixture\"\n  - heading \"Count: 0\" [level=1]\n  - button \"Add \\\"one\\\"\\n\" [ref=e4]\n  - textbox \"Name\" [ref=e6]: \"x\"\n"
         );
         assert_eq!(seen, vec![4, 6]);
+    }
+
+    #[test]
+    fn a_summary_is_a_button_with_a_ref() {
+        let nodes = vec![
+            json!({"nodeId":"1","role":{"value":"RootWebArea"},"name":{"value":""},"childIds":["2"]}),
+            json!({"nodeId":"2","role":{"value":"DisclosureTriangle"},"name":{"value":"More"},"properties":[{"name":"expanded","value":{"type":"boolean","value":false}}],"backendDOMNodeId":7}),
+        ];
+        assert_eq!(
+            render(&nodes, |b| format!("e{b}")),
+            "- document\n  - button \"More\" [expanded=false] [ref=e7]\n"
+        );
     }
 
     #[test]

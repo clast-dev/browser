@@ -1,0 +1,29 @@
+<!doctype html>
+<title>Parity lists</title>
+<p id="hit">hit none</p>
+<nav aria-label="Sections">
+	<ul>
+		<li><a href="#home" data-id="home">Home</a></li>
+		<li><a href="#docs" data-id="docs">Docs</a></li>
+	</ul>
+</nav>
+<ol>
+	<li><button data-id="first">First step</button></li>
+	<li><button data-id="second">Second step</button></li>
+</ol>
+<div role="tablist" aria-label="Views">
+	<div role="tab" tabindex="0" aria-selected="true" data-id="board">Board</div>
+	<div role="tab" tabindex="-1" data-id="table">Table</div>
+</div>
+<div role="menu" aria-label="Actions">
+	<div role="menuitem" tabindex="-1" data-id="rename">Rename</div>
+	<div role="menuitemcheckbox" aria-checked="true" tabindex="-1" data-id="pin">Pinned</div>
+</div>
+<div role="tree" aria-label="Files">
+	<div role="treeitem" aria-expanded="false" tabindex="0" data-id="src">src</div>
+</div>
+<div role="listbox" aria-label="Fruit" data-id="fruit">
+	<div role="option" aria-selected="true" data-id="apple">Apple</div>
+</div>
+<a data-id="plain">Not a link</a>
+<script src="hit.js"></script>

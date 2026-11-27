@@ -1,0 +1,29 @@
+<!doctype html>
+<title>Parity forms</title>
+<p id="hit">hit none</p>
+<form>
+	<label for="name">Full name</label>
+	<input id="name" data-id="name" value="Ada" />
+	<label><input type="checkbox" data-id="terms" checked /> Accept terms</label>
+	<fieldset>
+		<legend>Size</legend>
+		<label><input type="radio" name="size" data-id="small" /> Small</label>
+		<label><input type="radio" name="size" data-id="large" /> Large</label>
+	</fieldset>
+	<label for="color">Color</label>
+	<select id="color" data-id="color">
+		<option>Red</option>
+		<option selected>Blue</option>
+	</select>
+	<textarea aria-label="Notes" data-id="notes"></textarea>
+	<span id="query-label">Query</span>
+	<input type="search" aria-labelledby="query-label" data-id="query" />
+	<input placeholder="Email" data-id="email" />
+	<input type="number" aria-label="Count" value="3" data-id="count" />
+	<input type="range" aria-label="Volume" data-id="volume" />
+	<input type="button" value="Preview" data-id="preview" />
+	<button type="submit" data-id="send">Send</button>
+	<button type="button" disabled data-id="locked">Locked</button>
+	<input type="hidden" value="secret" />
+</form>
+<script src="hit.js"></script>

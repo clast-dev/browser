@@ -1,0 +1,20 @@
+<!doctype html>
+<title>Parity hidden</title>
+<style>
+	.offscreen {
+		position: absolute;
+		left: -10000px;
+	}
+</style>
+<p id="hit">hit none</p>
+<button data-id="shown">Shown</button>
+<button style="display: none">Display none</button>
+<button style="visibility: hidden">Visibility hidden</button>
+<button hidden>Hidden attribute</button>
+<div aria-hidden="true"><button>Aria hidden</button></div>
+<div inert><button>Inert</button></div>
+<div style="visibility: hidden">
+	<button style="visibility: visible" data-id="revealed">Revealed</button>
+</div>
+<button class="offscreen" data-id="offscreen">Offscreen</button>
+<script src="hit.js"></script>

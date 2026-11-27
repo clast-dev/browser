@@ -90,11 +90,19 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// hidden input, is what a person clicking there would get, and shows in
 /// the next snapshot. The engine never picks another element for a ref: a
 /// stale ref fails, and nothing is matched by role or name.
+///
+/// The hit counts when it is the element or inside it in the flat tree, as
+/// rendered: text slotted into a button's shadow root is part of the button
+/// though `contains` says otherwise (#920).
 const HIT_CHECK: &str = "function (x, y) {
     if (!this.isConnected) return 'detached';
     const root = this.getRootNode();
     const hit = (root.elementFromPoint ? root : document).elementFromPoint(x, y);
-    return hit && (hit === this || this.contains(hit)) ? 'ok' : 'covered';
+    for (let up = hit; up; up = up.assignedSlot
+        ?? (up.parentNode instanceof ShadowRoot ? up.parentNode.host : up.parentNode)) {
+        if (up === this) return 'ok';
+    }
+    return 'covered';
 }";
 
 /// Run on an element in an isolated world: `visible` when it is attached,

@@ -19,6 +19,8 @@ use tokio::runtime::Runtime;
 
 #[path = "keys.rs"]
 mod keys;
+#[path = "../../../../tests/support/parity.rs"]
+mod parity;
 #[path = "picker.rs"]
 mod picker;
 #[path = "pointer.rs"]
@@ -60,6 +62,7 @@ pub(super) fn run() {
             fragment_history_preserves_the_document(&engine).await;
             stop_interrupts_a_held_load(&engine).await;
             select_option_chooses_by_value_or_label_with_change_events(&engine).await;
+            snapshots_read_and_act_like_every_other_engine(&engine).await;
         });
         run_on_worker(
             &runtime,
@@ -146,6 +149,27 @@ async fn back_forward_and_reload_move_through_the_tabs_history(engine: &WebKitEn
     assert!(reloaded.text.contains("Count: 0"));
     assert!(engine.capabilities().contains(&Capability::History));
     println!("back_forward_and_reload_move_through_the_tabs_history passed");
+}
+
+/// #920: the same parity fixtures and expectations the Chromium engine runs.
+async fn snapshots_read_and_act_like_every_other_engine(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    parity::assert_parity("webkit", &context, fixture_url).await;
+    // A scope never shows what the full snapshot hides: a light-DOM button
+    // no slot takes is not rendered, so scoping to it yields no ref.
+    let tab = context
+        .open_tab(Some(&fixture_url("parity/shadow.html")))
+        .await
+        .unwrap();
+    let unslotted = context
+        .locate(&tab, "#unslotted")
+        .await
+        .expect("locate the unslotted button")
+        .expect("the unslotted button exists")
+        .r#ref;
+    let scoped = context.snapshot_root(&tab, &unslotted).await.unwrap();
+    assert!(!scoped.text.contains("[ref="), "{}", scoped.text);
+    println!("snapshots_read_and_act_like_every_other_engine passed");
 }
 
 async fn fragment_history_preserves_the_document(engine: &WebKitEngine) {

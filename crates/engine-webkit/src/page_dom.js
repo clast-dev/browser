@@ -134,6 +134,14 @@
 		return left < right && top < bottom ? [left, top, right, bottom] : null;
 	}
 
+	// The focused element, inside open shadow roots too: from the document,
+	// a focused shadow control shows as its host.
+	function focused() {
+		let active = document.activeElement;
+		while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+		return active;
+	}
+
 	function register(node, candidate) {
 		const existing = state.ids.get(node);
 		if (existing) return existing;
@@ -325,8 +333,7 @@
 		// As the Chromium engine's PASTE_EVENT: a cancelable `paste` event
 		// carrying the text, sent to the focused element, inside open shadow
 		// roots too. page.rs inserts the text natively unless it is cancelled.
-		let target = document.activeElement ?? document.body ?? document.documentElement;
-		while (target.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
+		const target = focused() ?? document.body ?? document.documentElement;
 		const clipboardData = new DataTransfer();
 		clipboardData.setData('text/plain', argument);
 		const event = new ClipboardEvent('paste', {
@@ -353,7 +360,7 @@
 		if (node.matches(':disabled')) return fail('the select is disabled');
 		if (node.multiple) return fail('a multiple select takes no single option');
 		// A hidden select takes no focus; Chromium's DOM.focus refuses it too.
-		if (document.activeElement !== node) return fail('the select cannot take focus');
+		if (focused() !== node) return fail('the select cannot take focus');
 		const options = Array.from(node.options);
 		const option =
 			options.find((o) => o.value === wanted) ?? options.find((o) => o.label === wanted);
@@ -407,7 +414,11 @@
 			(left + right) / 2,
 			(top + bottom) / 2
 		);
-		if (!hit || (hit !== node && !node.contains(hit))) {
+		// Inside in the flat tree: text slotted into a button's shadow root is
+		// part of the button though `contains` says otherwise (#920).
+		let inside = false;
+		for (let up = hit; up && !inside; up = parentOf(up)) inside = up === node;
+		if (!inside) {
 			return JSON.stringify({
 				status: 'rejected',
 				reason: 'element is covered by another element'
@@ -420,7 +431,7 @@
 			else node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
 			return JSON.stringify({ status: 'ok' });
 		}
-		if (document.activeElement !== node) {
+		if (focused() !== node) {
 			return JSON.stringify({ status: 'rejected', reason: 'element cannot take focus' });
 		}
 		if (operation === 'focus') return JSON.stringify({ status: 'ok' });
@@ -578,38 +589,47 @@
 	}
 
 	function textOf(root) {
-		// Walk all node types so scanning for text has a bound even in an empty
-		// subtree. Skip the subtrees the snapshot walk skips, so a name never
-		// carries script, style or hidden text.
-		const walk = document.createTreeWalker(root, NodeFilter.SHOW_ALL, (child) => {
-			if (child.nodeType !== Node.ELEMENT_NODE) return NodeFilter.FILTER_ACCEPT;
-			if (
-				skipTags.has(child.localName) ||
-				child.getAttribute('aria-hidden') === 'true' ||
-				child.hasAttribute('inert')
-			) {
-				return NodeFilter.FILTER_REJECT;
-			}
-			const style = getComputedStyle(child);
-			return style.display === 'none' || style.visibility !== 'visible'
-				? NodeFilter.FILTER_REJECT
-				: NodeFilter.FILTER_ACCEPT;
-		});
+		// The rendered text in flat-tree order, as the snapshot walk reads it: a
+		// slot gives its assigned nodes, not its fallback. Every node counts
+		// toward the bound, so scanning has one even in an empty subtree. The
+		// subtrees the snapshot walk skips are skipped, so a name never carries
+		// script, style or hidden text.
 		let value = '';
-		for (let i = 0; i < 64 && value.length < 256; i++) {
-			const child = walk.nextNode();
-			if (!child) break;
-			if (child.nodeType === Node.TEXT_NODE) value += child.substringData(0, 256 - value.length);
-		}
+		let budget = 64;
+		const hidden = (element) => {
+			if (
+				skipTags.has(element.localName) ||
+				element.getAttribute('aria-hidden') === 'true' ||
+				element.hasAttribute('inert')
+			) {
+				return true;
+			}
+			const style = getComputedStyle(element);
+			return style.display === 'none' || style.visibility !== 'visible';
+		};
+		const visit = (node) => {
+			for (const child of flatChildren(node)) {
+				if (budget-- <= 0 || value.length >= 256) return;
+				if (child.nodeType === Node.TEXT_NODE) {
+					value += child.substringData(0, 256 - value.length);
+				} else if (child.nodeType === Node.ELEMENT_NODE && !hidden(child)) {
+					visit(child);
+				}
+			}
+		};
+		visit(root);
 		return normalize(value);
 	}
 
 	function nameOf(node, role) {
 		const labelledBy = (node.getAttribute('aria-labelledby') ?? '').slice(0, 256).trim();
+		// Ids resolve in the node's own tree: a shadow root's, or the document.
+		const scope = node.getRootNode();
+		const ids = scope.getElementById ? scope : document;
 		const referenced = labelledBy
 			.split(/\s+/, 8)
 			.map((id) => {
-				const label = id && document.getElementById(id);
+				const label = id && ids.getElementById(id);
 				return label ? textOf(label) : '';
 			})
 			.join(' ');
@@ -619,6 +639,11 @@
 			? node.labels?.item(0)
 			: null;
 		if (label) return textOf(label);
+		// A fieldset is named by its legend, as in the accessibility tree.
+		if (node.localName === 'fieldset') {
+			const legend = [...node.children].find((child) => child.localName === 'legend');
+			if (legend) return textOf(legend);
+		}
 		if (role === 'img' || (node.localName === 'input' && node.type === 'image')) {
 			return normalize(node.getAttribute('alt'));
 		}
@@ -665,6 +690,28 @@
 		else truncated = true;
 	}
 
+	// A closed <details> renders only its summary; the rest keeps its own
+	// computed display, so the style checks below cannot tell (#920).
+	// For a closed <details>, the one child still shown (its summary, or null
+	// when it has none); undefined for any other node.
+	function foldedSummary(parent) {
+		if (!(parent instanceof HTMLDetailsElement) || parent.open) return undefined;
+		return parent.querySelector(':scope > summary');
+	}
+
+	// The flat-tree children, as rendered and as Chromium's accessibility tree
+	// reads them: an open shadow root's contents instead of the host's light
+	// children, and a slot's assigned nodes, or its fallback when it has
+	// none. A closed shadow root is out of reach; its host shows as empty.
+	function flatChildren(node) {
+		if (node.shadowRoot) return node.shadowRoot.childNodes;
+		if (node instanceof HTMLSlotElement) {
+			const assigned = node.assignedNodes();
+			if (assigned.length) return assigned;
+		}
+		return node.childNodes;
+	}
+
 	function walk(node, depth, parentName, nesting, visible) {
 		if (++visited > 4096 || nesting > 64) {
 			truncated = true;
@@ -703,11 +750,12 @@
 			if (value) suffix += `: ${JSON.stringify(value)}`;
 			line(depth, role, name, suffix);
 		}
-		for (
-			let child = node.firstChild;
-			child && visited <= 4096 && remaining > 0;
-			child = child.nextSibling
-		) {
+		// A closed <details> walks only its summary, without visiting each
+		// hidden sibling first, so a huge closed disclosure stays in budget.
+		const summary = foldedSummary(node);
+		const children = summary === undefined ? flatChildren(node) : summary ? [summary] : [];
+		for (const child of children) {
+			if (visited > 4096 || remaining <= 0) break;
 			walk(
 				child,
 				depth + Number(Boolean(role)),
@@ -733,8 +781,17 @@
 	}
 
 	function excludedByAncestor(node) {
-		for (let up = parentOf(node); up && up !== document.documentElement; up = parentOf(up)) {
+		for (
+			let below = node, up = parentOf(node);
+			up && up !== document.documentElement;
+			below = up, up = parentOf(up)
+		) {
+			const summary = foldedSummary(up);
 			if (
+				(summary !== undefined && below !== summary) ||
+				// Not rendered under `up`: a light child no slot takes, or a
+				// slot's fallback while nodes are assigned to it.
+				!Array.prototype.includes.call(flatChildren(up), below) ||
 				skipTags.has(up.localName) ||
 				up.getAttribute('aria-hidden') === 'true' ||
 				up.hasAttribute('inert')

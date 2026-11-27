@@ -1,0 +1,30 @@
+<!doctype html>
+<title>Parity shadow</title>
+<p id="hit">hit none</p>
+<button data-id="before">Before</button>
+<parity-card id="card"
+	><span slot="label">Save</span
+	><button slot="action" data-id="slotted">Slotted</button
+	><!-- No slot takes it, so it is never rendered. -->
+	<button slot="nowhere" id="unslotted">Unslotted</button></parity-card
+>
+<button data-id="after">After</button>
+<!-- Shares an id with a label inside the shadow root; never names its input. -->
+<p id="lookup-label">Wrong label</p>
+<script>
+	// An open shadow root, as most web components ship it: its own controls,
+	// one labelled by an element in the same root, a button named by the text
+	// slotted into it, and a slot that shows a light-DOM button.
+	const root = document.getElementById('card').attachShadow({ mode: 'open' });
+	root.innerHTML = [
+		'<h3>Card</h3>',
+		'<button data-id="inner">Inner</button>',
+		'<input aria-label="Code" data-id="code" />',
+		'<span id="lookup-label">Lookup</span>',
+		'<input aria-labelledby="lookup-label" data-id="lookup" />',
+		'<select aria-label="Mode" data-id="mode"><option>One</option><option>Two</option></select>',
+		'<button data-id="save"><slot name="label">Fallback</slot></button>',
+		'<slot name="action"></slot>'
+	].join('');
+</script>
+<script src="hit.js"></script>

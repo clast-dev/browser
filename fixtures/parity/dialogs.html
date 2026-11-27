@@ -1,0 +1,20 @@
+<!doctype html>
+<title>Parity dialogs</title>
+<p id="hit">hit none</p>
+<button data-id="outside">Outside</button>
+<!-- In flow, so it covers none of the other targets. -->
+<dialog open aria-label="Settings" style="position: static">
+	<h2>Settings</h2>
+	<button data-id="save">Save</button>
+</dialog>
+<dialog aria-label="Closed">
+	<button data-id="never">Never shown</button>
+</dialog>
+<div role="dialog" aria-label="Confirm">
+	<button data-id="confirm">Confirm</button>
+</div>
+<details>
+	<summary data-id="more">More</summary>
+	<button data-id="folded">Folded</button>
+</details>
+<script src="hit.js"></script>
