@@ -5,7 +5,7 @@
 //! ```toml
 //! [tabs]
 //! unload_idle_after = "10m"   # 500ms, 90s, 10m, 24h, 2d, or "off"
-//! exit_idle_after = "30m"
+//! engine_sleep_after = "2m"      # Chromium exits once no tab is loaded that long
 //! max_loaded = 4              # or "off": no cap
 //!
 //! [sessions]
@@ -42,11 +42,16 @@ pub const FILE_NAME: &str = "settings.toml";
 
 const SECTIONS: [&str; 6] = ["sessions", "tabs", "journal", "view", "newtab", "service"];
 
+/// Keys an older release wrote that no longer mean anything: a file that
+/// has one still loads, without it. `tabs.exit_idle_after` became
+/// `tabs.engine_sleep_after`, with a different rule (#939).
+const RETIRED: [&str; 1] = ["tabs.exit_idle_after"];
+
 /// One setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     UnloadIdleAfter,
-    ExitIdleAfter,
+    EngineSleepAfter,
     MaxLoaded,
     SettleAfter,
     KeepSettled,
@@ -63,7 +68,7 @@ pub enum Key {
 impl Key {
     pub const ALL: [Key; 13] = [
         Key::UnloadIdleAfter,
-        Key::ExitIdleAfter,
+        Key::EngineSleepAfter,
         Key::MaxLoaded,
         Key::SettleAfter,
         Key::KeepSettled,
@@ -81,7 +86,7 @@ impl Key {
     pub fn name(self) -> &'static str {
         match self {
             Key::UnloadIdleAfter => "tabs.unload_idle_after",
-            Key::ExitIdleAfter => "tabs.exit_idle_after",
+            Key::EngineSleepAfter => "tabs.engine_sleep_after",
             Key::MaxLoaded => "tabs.max_loaded",
             Key::SettleAfter => "sessions.settle_after",
             Key::KeepSettled => "sessions.keep_settled",
@@ -100,7 +105,7 @@ impl Key {
     pub fn flag(self) -> Option<&'static str> {
         Some(match self {
             Key::UnloadIdleAfter => "--unload-idle-after",
-            Key::ExitIdleAfter => "--exit-idle-after",
+            Key::EngineSleepAfter => "--engine-sleep-after",
             Key::MaxLoaded => "--max-loaded-tabs",
             Key::SettleAfter => "--session-settle-after",
             Key::KeepSettled => "--session-keep-settled",
@@ -119,7 +124,7 @@ impl Key {
     pub fn env(self) -> Option<&'static str> {
         Some(match self {
             Key::UnloadIdleAfter => "CLAST_BROWSER_UNLOAD_IDLE_AFTER",
-            Key::ExitIdleAfter => "CLAST_BROWSER_EXIT_IDLE_AFTER",
+            Key::EngineSleepAfter => "CLAST_BROWSER_ENGINE_SLEEP_AFTER",
             Key::MaxLoaded => "CLAST_BROWSER_MAX_LOADED_TABS",
             Key::SettleAfter => "CLAST_BROWSER_SESSION_SETTLE_AFTER",
             Key::KeepSettled => "CLAST_BROWSER_SESSION_KEEP_SETTLED",
@@ -137,7 +142,7 @@ impl Key {
     pub fn default_text(self) -> &'static str {
         match self {
             Key::UnloadIdleAfter => "10m",
-            Key::ExitIdleAfter => "30m",
+            Key::EngineSleepAfter => "2m",
             Key::MaxLoaded => "off",
             Key::SettleAfter => "60m",
             Key::KeepSettled => "24h",
@@ -159,7 +164,7 @@ impl Key {
     pub fn parse(self, text: &str) -> Result<Parsed, String> {
         match self {
             Key::UnloadIdleAfter
-            | Key::ExitIdleAfter
+            | Key::EngineSleepAfter
             | Key::SettleAfter
             | Key::ServiceExitIdleAfter => parse_time(text).map(Parsed::Time),
             Key::KeepSettled => match parse_time(text) {
@@ -378,6 +383,10 @@ impl File {
                 .ok_or_else(|| invalid(section, "wants a table, like [tabs]"))?;
             for (name, item) in table.iter() {
                 let full = format!("{section}.{name}");
+                // A file written before a key was retired still loads.
+                if RETIRED.contains(&full.as_str()) {
+                    continue;
+                }
                 let key = Key::from_name(&full).ok_or_else(|| invalid(&full, "unknown key"))?;
                 let text = match item.as_value() {
                     Some(toml_edit::Value::String(s)) => s.value().clone(),
@@ -523,6 +532,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_file_with_a_retired_key_still_loads() {
+        let file = File::parse("[tabs]\nexit_idle_after = '30m'\nmax_loaded = 2\n").unwrap();
+        assert_eq!(file.get(Key::MaxLoaded), Some("2"));
+    }
+
+    #[test]
     fn times_take_a_unit_or_off() {
         let parse = |s: &str| parse_time(s);
         assert_eq!(parse("500ms"), Ok(Some(Duration::from_millis(500))));
@@ -600,8 +615,8 @@ mod tests {
         let file = File::default();
         let flag = resolve(Key::MaxLoaded, Some("0"), None, &file).unwrap_err();
         assert_eq!(flag.key, "--max-loaded-tabs");
-        let env = resolve(Key::ExitIdleAfter, None, Some("soon"), &file).unwrap_err();
-        assert_eq!(env.key, "CLAST_BROWSER_EXIT_IDLE_AFTER");
+        let env = resolve(Key::EngineSleepAfter, None, Some("soon"), &file).unwrap_err();
+        assert_eq!(env.key, "CLAST_BROWSER_ENGINE_SLEEP_AFTER");
     }
 
     #[test]
@@ -652,8 +667,14 @@ mod tests {
                 "tabs.unload_idle_atfer",
             ),
             ("[tabs]\nmax_loaded = 0\n", "tabs.max_loaded"),
-            ("[tabs]\nexit_idle_after = 5\n", "tabs.exit_idle_after"),
-            ("[tabs]\nexit_idle_after = true\n", "tabs.exit_idle_after"),
+            (
+                "[tabs]\nengine_sleep_after = 5\n",
+                "tabs.engine_sleep_after",
+            ),
+            (
+                "[tabs]\nengine_sleep_after = true\n",
+                "tabs.engine_sleep_after",
+            ),
             ("[sessions]\nanything = 1\n", "sessions.anything"),
             ("[colors]\n", "colors"),
             ("tabs = 1\n", "tabs"),
@@ -687,7 +708,7 @@ mod tests {
         let before = read();
         for (key, value, named) in [
             ("tabs.max_loaded", "0", "tabs.max_loaded"),
-            ("tabs.exit_idle_after", "1w", "tabs.exit_idle_after"),
+            ("tabs.engine_sleep_after", "1w", "tabs.engine_sleep_after"),
             ("tabs.nope", "1", "tabs.nope"),
         ] {
             match set(&state, key, value) {

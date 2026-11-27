@@ -201,7 +201,7 @@ impl Daemon {
             .arg("--state-dir")
             .arg(dir.path())
             .args(["--unload-idle-after", &unload_after])
-            .args(["--exit-idle-after", "off"])
+            .args(["--engine-sleep-after", "off"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()

@@ -10,7 +10,7 @@
 //! call downloads again.
 //!
 //! ```text
-//! clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
+//! clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
 //! clast-browser serve --install [--cache-dir DIR]
 //! clast-browser serve --update MANIFEST-URL [--cache-dir DIR]
 //! ```
@@ -37,13 +37,16 @@
 //! Opening or reloading a tab past it unloads the workspace's least recently
 //! used idle tab first, and fails with `over_budget` when every loaded tab
 //! is in use.
-//! `--exit-idle-after` stops Chromium once no workspace has made a call for
-//! that long (default `30m`, `off` never) and no session that has not
-//! ended has a context in it: an active, settled or ending session keeps
-//! it running, so it never loses their cookies and storage. The next call
-//! starts it again. A crashed Chromium is started again in fresh contexts:
-//! the workspaces keep their tokens but lose their tabs, cookies and
-//! storage, and each hears of the crash once, as a `browser_crashed` error.
+//! `--engine-sleep-after` stops Chromium once no tab of any workspace has
+//! been loaded for that long (default `2m`, `off` never) and no call is
+//! running. A touched tab never unloads by `--unload-idle-after`, so it keeps
+//! Chromium awake. The workspaces keep their tabs: each is listed with the
+//! URL and title it had, under the same id, and its next call loads it again
+//! and says so (`reloaded`). Cookies and storage, console and network logs
+//! and refs of a tab are gone; a tab's history is too. A crashed Chromium is
+//! started again in fresh contexts: the workspaces keep their tokens but
+//! lose their tabs, cookies and storage, and each hears of the crash once,
+//! as a `browser_crashed` error.
 //! `--session-settle-after` settles a session once no agent has been
 //! connected for that long (default `60m`, `off` never), unless a person
 //! controls one of its tabs or one is being recorded: its tabs unload, its
@@ -96,7 +99,7 @@ struct Args {
     settings: Settings,
 }
 
-const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off]
+const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off]
        clast-browser serve --install [--cache-dir DIR]
        clast-browser serve --update MANIFEST-URL [--cache-dir DIR]";
 
@@ -106,7 +109,7 @@ const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [-
 struct Settings {
     unload_idle_after: Option<Duration>,
     max_loaded_tabs: Option<usize>,
-    exit_idle_after: Option<Duration>,
+    engine_sleep_after: Option<Duration>,
     settle_sessions_after: Option<Duration>,
     keep_settled: Duration,
     service_exit_idle_after: Option<Duration>,
@@ -121,7 +124,7 @@ fn resolve_settings(
     let mut out = Settings {
         unload_idle_after: None,
         max_loaded_tabs: None,
-        exit_idle_after: None,
+        engine_sleep_after: None,
         settle_sessions_after: None,
         keep_settled: Duration::ZERO,
         service_exit_idle_after: None,
@@ -137,7 +140,7 @@ fn resolve_settings(
             .map_err(|e| e.to_string())?;
         match (key, parsed) {
             (Key::UnloadIdleAfter, Parsed::Time(t)) => out.unload_idle_after = t,
-            (Key::ExitIdleAfter, Parsed::Time(t)) => out.exit_idle_after = t,
+            (Key::EngineSleepAfter, Parsed::Time(t)) => out.engine_sleep_after = t,
             (Key::MaxLoaded, Parsed::Count(n)) => out.max_loaded_tabs = n,
             (Key::SettleAfter, Parsed::Time(t)) => out.settle_sessions_after = t,
             (Key::KeepSettled, Parsed::Time(Some(t))) => out.keep_settled = t,
@@ -432,8 +435,8 @@ async fn run(args: Args) -> Result<(), String> {
         }
     };
     let exiting = async {
-        match args.settings.exit_idle_after {
-            Some(idle) => service.clone().exit_idle_browser(idle).await,
+        match args.settings.engine_sleep_after {
+            Some(idle) => service.clone().sleep_idle_browser(idle).await,
             None => std::future::pending().await,
         }
     };
@@ -480,7 +483,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tabs = resolve_settings(dir.path(), Default::default()).unwrap();
         assert_eq!(tabs.unload_idle_after, Some(Duration::from_secs(600)));
-        assert_eq!(tabs.exit_idle_after, Some(Duration::from_secs(1800)));
+        assert_eq!(tabs.engine_sleep_after, Some(Duration::from_secs(120)));
         assert_eq!(tabs.max_loaded_tabs, None);
         assert_eq!(tabs.settle_sessions_after, Some(Duration::from_secs(3600)));
         assert_eq!(tabs.keep_settled, Duration::from_secs(24 * 3600));
@@ -500,14 +503,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             settings::path(dir.path()),
-            "[tabs]\nmax_loaded = 2\nexit_idle_after = \"off\"\n",
+            "[tabs]\nmax_loaded = 2\nengine_sleep_after = \"off\"\n",
         )
         .unwrap();
         let mut flags: [Option<String>; Key::ALL.len()] = Default::default();
         flags[2] = Some("5".into());
         let tabs = resolve_settings(dir.path(), flags).unwrap();
         assert_eq!(tabs.max_loaded_tabs, Some(5));
-        assert_eq!(tabs.exit_idle_after, None);
+        assert_eq!(tabs.engine_sleep_after, None);
         let sources: Vec<_> = tabs.report.iter().map(|s| s.source.as_str()).collect();
         assert_eq!(
             sources,

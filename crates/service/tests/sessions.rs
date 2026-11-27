@@ -275,24 +275,24 @@ async fn a_settled_session_is_revived_by_the_owner_or_its_agent() {
     env.gone(id).await;
 }
 
-/// The browser's idle exit waits for every session with a context in it
-/// to end, settled or not: it would lose their cookies and storage.
+/// An engine that cannot unload tabs and take them back never sleeps while
+/// a session, settled or not, has a context in it: it would lose its tabs.
 #[tokio::test]
-async fn only_ended_sessions_let_the_idle_browser_exit() {
+async fn an_engine_without_unloading_sleeps_only_after_its_sessions_end() {
     let mut env = start().await;
     let grant = env.owner.create_workspace().await.unwrap();
     let id = grant.workspace.as_str();
     env.agent(&grant).await.open_tab(None).await.unwrap();
     env.agents(id, 0).await;
 
-    assert!(!env.service.exit_if_idle(Duration::ZERO).await, "active");
+    assert!(!env.service.sleep_if_idle(Duration::ZERO).await, "active");
     env.service.settle_once(Duration::ZERO, KEEP).await;
     assert_eq!(env.state(id).await, SessionState::Settled);
-    assert!(!env.service.exit_if_idle(Duration::ZERO).await, "settled");
+    assert!(!env.service.sleep_if_idle(Duration::ZERO).await, "settled");
 
     env.owner.end_session(id).await.unwrap();
     env.gone(id).await;
-    assert!(env.service.exit_if_idle(Duration::ZERO).await);
+    assert!(env.service.sleep_if_idle(Duration::ZERO).await);
 }
 
 /// Claims made on a note_claims connection count as the agent's calls

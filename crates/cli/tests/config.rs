@@ -33,7 +33,7 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
     assert_eq!(
         out,
         "tabs.unload_idle_after\t10m\tdefault\n\
-         tabs.exit_idle_after\t30m\tdefault\n\
+         tabs.engine_sleep_after\t2m\tdefault\n\
          tabs.max_loaded\toff\tdefault\n\
          sessions.settle_after\t60m\tdefault\n\
          sessions.keep_settled\t24h\tdefault\n\
@@ -91,7 +91,7 @@ async fn list_asks_a_running_service_for_its_effective_values() {
         relaunch: None,
         settings: vec![
             setting("tabs.unload_idle_after", "90s", Source::Env),
-            setting("tabs.exit_idle_after", "30m", Source::Default),
+            setting("tabs.engine_sleep_after", "2m", Source::Default),
             setting("tabs.max_loaded", "2", Source::Flag),
             setting("sessions.settle_after", "60m", Source::Default),
             setting("sessions.keep_settled", "24h", Source::Default),
@@ -107,7 +107,7 @@ async fn list_asks_a_running_service_for_its_effective_values() {
     assert_eq!(
         out,
         "tabs.unload_idle_after\t90s\tenv\n\
-         tabs.exit_idle_after\t30m\tdefault\n\
+         tabs.engine_sleep_after\t2m\tdefault\n\
          tabs.max_loaded\t2\tflag\n\
          sessions.settle_after\t60m\tdefault\n\
          sessions.keep_settled\t24h\tdefault\n\

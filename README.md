@@ -112,11 +112,14 @@ Limits:
   answer `browser_installing` with the progress until it is done. A failed
   download answers `browser_install_failed` with the reason once, and the
   next call downloads again.
-- Chromium exits once no workspace has made a call for 30 minutes
-  (`--exit-idle-after 10m`, or `off`) and no session that has not ended
-  has a context in it: an active, settled or ending session keeps it
-  running, so its cookies and storage are never lost to an idle exit. The
-  next call starts it again.
+- Chromium sleeps once no tab of any workspace has been loaded for 2
+  minutes (`--engine-sleep-after 10m`, or `off`) and no call is running:
+  idle tabs unload after `--unload-idle-after`, and a tab that got input is
+  never unloaded by that timer, so it keeps Chromium awake. Sleeping loses
+  no tab: each keeps its id, URL and title, and its next call starts
+  Chromium again, loads it and says so (`reloaded`). Its cookies, storage,
+  history, console and network logs and refs are gone (cookies and storage
+  persist only with #942). The sleep itself is not announced.
 - If Chromium crashes, each workspace hears of it once as `browser_crashed`:
   from a call in flight at the crash, or else from its next call, which does
   not run. The call after that runs in a new browser: the workspace keeps
@@ -132,7 +135,7 @@ at start:
 ```toml
 [tabs]
 unload_idle_after = "90s" # --unload-idle-after, CLAST_BROWSER_UNLOAD_IDLE_AFTER
-exit_idle_after = "off"   # --exit-idle-after, CLAST_BROWSER_EXIT_IDLE_AFTER
+engine_sleep_after = "off"   # --engine-sleep-after, CLAST_BROWSER_ENGINE_SLEEP_AFTER
 max_loaded = 4            # --max-loaded-tabs, CLAST_BROWSER_MAX_LOADED_TABS; "off" for no cap
 
 [sessions]

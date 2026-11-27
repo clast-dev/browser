@@ -61,6 +61,14 @@ impl Tabs {
         }
     }
 
+    /// The browser of `generation` sleeps: its tabs stay open, unloaded,
+    /// and the next browser's context is observed on top of them.
+    pub(crate) fn sleep(&mut self, generation: u64) {
+        if self.generation == Some(generation) {
+            self.generation = None;
+        }
+    }
+
     fn remember(&mut self, tab: String, reason: CloseReason) {
         if self.closed.len() == CLOSED_TABS_KEPT {
             self.closed.pop_front();

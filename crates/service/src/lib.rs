@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    BodyContent, Capability, Chord, Context, Engine, EngineError, PointFrame, Pointer, Refusal,
-    TabId,
+    BodyContent, Capability, Carried, Chord, Context, Engine, EngineError, PointFrame, Pointer,
+    Refusal, TabId, TabInfo,
 };
 use clast_browser_protocol::settings::{self, Key, Setting};
 use clast_browser_protocol::{
@@ -164,6 +164,10 @@ pub struct Service<E: Engine> {
     engine_name: &'static str,
     /// Generations of browsers that crashed, rather than exiting while idle.
     crashed: std::sync::Mutex<HashSet<u64>>,
+    /// Since when the running browser was seen with no loaded tab, for the
+    /// sleep after `--engine-sleep-after`; reset by a loaded tab and by a
+    /// new browser.
+    empty_since: std::sync::Mutex<Option<Instant>>,
     activity: Arc<std::sync::Mutex<Activity>>,
     /// SHA-256 of each token → what it grants. Plain tokens are never stored.
     grants: RwLock<HashMap<[u8; 32], Granted<E>>>,
@@ -391,6 +395,9 @@ struct Stream {
     /// so no tab event of a browser comes after that browser's exit, and
     /// a late exit of an older browser never cuts off a newer one's.
     feeding: std::sync::Mutex<Option<u64>>,
+    /// Its browser slept and it has no context in any browser since: the
+    /// exit of a browser another workspace woke is none of its business.
+    asleep: AtomicBool,
     /// Tabs whose notes an agent claimed. Here so a tab's close or its
     /// browser's exit ends their claims as the stream records it.
     claims: claims::Claims,
@@ -415,6 +422,7 @@ impl Stream {
         Arc::new(Self {
             sender: broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
             feeding: std::sync::Mutex::new(None),
+            asleep: AtomicBool::new(false),
             claims: claims::Claims::default(),
             pickers: holds::Pickers::default(),
             human: human::Requests::default(),
@@ -442,7 +450,9 @@ impl Stream {
 
     /// Lets the engine events of browser `generation` in.
     fn start_feed(&self, generation: u64) {
-        *lock(&self.feeding) = Some(generation);
+        let mut feeding = lock(&self.feeding);
+        *feeding = Some(generation);
+        self.asleep.store(false, Ordering::Relaxed);
     }
 
     /// An event from the engine events of `generation`, unless that browser
@@ -460,12 +470,22 @@ impl Stream {
         }
     }
 
+    /// Stops feeding the events of browser `generation` without ending the
+    /// workspace's tabs: the browser sleeps and its tabs live on.
+    fn pause_feed(&self, generation: u64) {
+        let mut feeding = lock(&self.feeding);
+        if *feeding == Some(generation) {
+            *feeding = None;
+            self.asleep.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Ends the events of browser `generation` with `last`. When a newer
     /// browser already feeds the stream, the workspace has moved on (its
     /// call carried the crash or restart) and nothing is sent.
     fn end_feed(&self, generation: u64, last: Event) {
         let mut feeding = lock(&self.feeding);
-        if feeding.is_some_and(|g| g > generation) {
+        if feeding.is_some_and(|g| g > generation) || self.asleep.load(Ordering::Relaxed) {
             return;
         }
         *feeding = None;
@@ -587,6 +607,9 @@ struct Binding<C> {
     /// The browser exited while idle and the workspace has not been told:
     /// set until a call made its new context and carried the notice.
     restart_owed: bool,
+    /// The browser slept while no tab was loaded: the tabs it had, which the
+    /// next context adopts under the same ids (same `epoch`).
+    asleep: Option<Carried>,
     /// Feeds the workspace's events from `context`; replaced with it.
     forwarder: Option<Forwarder>,
 }
@@ -641,6 +664,7 @@ impl<E: Engine> Service<E> {
             }),
             relaunch: config.relaunch,
             crashed: std::sync::Mutex::default(),
+            empty_since: std::sync::Mutex::default(),
             activity: Arc::new(std::sync::Mutex::new(Activity {
                 in_flight: 0,
                 last: Instant::now(),
@@ -689,6 +713,7 @@ impl<E: Engine> Service<E> {
         };
         let engine = relaunch().await.map_err(error)?;
         slot.generation += 1;
+        *lock(&self.empty_since) = None;
         let running = Arc::new(Running {
             engine,
             generation: slot.generation,
@@ -760,81 +785,129 @@ impl<E: Engine> Service<E> {
         }
     }
 
-    /// Stops the browser after no workspace call has run for `idle`, once
-    /// no session that is not closed has a context in it: active, settled
-    /// or ending sessions keep their cookies and storage (#906). The next
-    /// call starts a new one. Checks every
-    /// quarter of `idle`, at least every minute; runs until dropped.
-    pub async fn exit_idle_browser(self: Arc<Self>, idle: Duration) {
+    /// Puts the browser to sleep once no workspace call has run for `idle`
+    /// and no workspace has a loaded tab in it: the tabs live on as unloaded
+    /// ones under the same ids, and the next call starts a new browser and
+    /// hands them to it. Checks every quarter of `idle`, at least every
+    /// minute; runs until dropped.
+    pub async fn sleep_idle_browser(self: Arc<Self>, idle: Duration) {
         let mut tick = tokio::time::interval(check_period(idle));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            self.exit_if_idle(idle).await;
+            self.sleep_if_idle(idle).await;
         }
     }
 
-    /// One pass of [`Service::exit_idle_browser`]: whether it stopped the
+    /// One pass of [`Service::sleep_idle_browser`]: whether it stopped the
     /// browser.
-    pub async fn exit_if_idle(&self, idle: Duration) -> bool {
+    pub async fn sleep_if_idle(&self, idle: Duration) -> bool {
         self.exit_idle(idle, true).await
     }
 
-    /// [`Service::exit_if_idle`] even while sessions have contexts in the
-    /// browser: for tests of what a browser's end does to them, as a crash
-    /// still does.
+    /// [`Service::sleep_if_idle`] that throws the workspaces' tabs away as a
+    /// crash does, even with loaded tabs: for tests of what a browser's end
+    /// does to them. Each workspace hears of it as a restart.
     #[doc(hidden)]
     pub async fn exit_ignoring_sessions(&self, idle: Duration) -> bool {
         self.exit_idle(idle, false).await
     }
 
-    async fn exit_idle(&self, idle: Duration, keep_sessions: bool) -> bool {
+    async fn exit_idle(&self, idle: Duration, keep_tabs: bool) -> bool {
         let mut slot = self.browser.lock().await;
         let idle_for = {
             let a = lock(&self.activity);
             (a.in_flight == 0).then(|| a.last.elapsed())
         };
-        if slot.running.is_none() || idle_for.is_none_or(|t| t < idle) {
+        let Some(r) = slot.running.clone() else {
+            return false;
+        };
+        let Some(idle_for) = idle_for else {
+            return false; // a call is in flight
+        };
+        // A sleep waits only for calls in flight: polling tabs or usage
+        // keeps no page loaded, so it must not keep the engine awake.
+        // How long no tab was loaded is `sleep`'s to judge.
+        if !keep_tabs && idle_for < idle {
             return false;
         }
         // A crashed browser keeps nothing for anyone: it is noticed below.
-        if keep_sessions
-            && let Some(r) = &slot.running
-            && !r.engine.exited()
-            && self.needed(r.generation).await
-        {
-            return false;
-        }
-        // A call starting now waits for this lock, then starts a new browser.
-        if let Some(r) = slot.running.take() {
-            if r.engine.exited() {
-                self.mark_crashed(r.generation).await;
-            } else {
-                let exited = Event::BrowserExited { crashed: false };
-                self.announce(r.generation, exited).await;
+        if keep_tabs && !r.engine.exited() {
+            // A call starting now waits for the browser lock, then starts
+            // a new browser.
+            if !self.sleep(r.generation, idle).await {
+                return false;
             }
+            slot.running = None;
+            return true;
+        }
+        slot.running = None;
+        if r.engine.exited() {
+            self.mark_crashed(r.generation).await;
+        } else {
+            let exited = Event::BrowserExited { crashed: false };
+            self.announce(r.generation, exited).await;
         }
         true
     }
 
-    /// Whether a session that is not closed has a context in browser
-    /// `generation`: stopping it would lose that session's cookies and
-    /// storage, settled or not (#906).
-    async fn needed(&self, generation: u64) -> bool {
+    /// Takes every workspace's tabs out of browser `generation` for its
+    /// next one, unless a tab is loaded or a call is making or using a
+    /// context. Whether the browser may be dropped. Nothing is announced:
+    /// the tabs, their ids and what clients hold on them stay as they are.
+    /// Downloads need no check: the engines keep none beyond a call.
+    async fn sleep(&self, generation: u64, idle: Duration) -> bool {
         let all = workspaces(&*self.grants.read().await);
-        for w in all {
-            if w.session.is_closed() {
+        let mut bound = Vec::new();
+        for w in &all {
+            // A hosted workspace has no browser to lose; a closed session's
+            // context goes with the browser.
+            if w.hosted.is_some() || w.session.is_closed() {
                 continue;
             }
-            // A binding in use is making or using a context: needed.
+            // A binding in use is making or using a context.
             let Ok(b) = w.binding.try_lock() else {
-                return true;
+                return false;
             };
             if b.context.as_ref().is_some_and(|(g, _)| *g == generation) {
-                return true;
+                bound.push((w, b));
             }
         }
-        false
+        // Only an engine that unloads tabs and takes them back keeps them.
+        if !bound.is_empty() && !self.capabilities.contains(&Capability::Budget) {
+            return false;
+        }
+        let mut listed = Vec::new();
+        for (_, b) in &bound {
+            let Some((_, context)) = &b.context else {
+                continue;
+            };
+            match context.usage().await {
+                Ok(usage) if usage.loaded_tabs == 0 => {}
+                _ => {
+                    *lock(&self.empty_since) = None;
+                    return false;
+                }
+            }
+            match context.carry().await {
+                Ok(carried) => listed.push(carried),
+                Err(_) => return false,
+            }
+        }
+        // No tab is loaded: the browser sleeps once that has held for `idle`.
+        let since = *lock(&self.empty_since).get_or_insert_with(Instant::now);
+        if since.elapsed() < idle {
+            return false;
+        }
+        *lock(&self.empty_since) = None;
+        for ((w, mut b), tabs) in bound.into_iter().zip(listed) {
+            b.asleep = Some(tabs);
+            b.context = None;
+            b.forwarder = None;
+            lock(&w.tabs).sleep(generation);
+            w.events.pause_feed(generation);
+        }
+        true
     }
 
     /// Records that the browser of `generation` crashed and, the first
@@ -865,7 +938,8 @@ impl<E: Engine> Service<E> {
     }
 
     /// The workspace's context in `browser`, made there if its old one was
-    /// in a browser that ended. A crash the workspace has not heard of yet
+    /// in a browser that ended; after a sleep it holds the old tabs, unloaded
+    /// under their ids. A crash the workspace has not heard of yet
     /// is its answer instead.
     async fn context(
         &self,
@@ -898,6 +972,10 @@ impl<E: Engine> Service<E> {
         // Owed until a context exists: a failure here keeps the notice for
         // the next call.
         let context = Arc::new(self.new_context(&browser.engine).await?);
+        if let Some(carried) = b.asleep.clone() {
+            context.adopt_unloaded(carried).await.map_err(error)?;
+            b.asleep = None;
+        }
         let feed = (browser.generation, b.epoch);
         tab_lifecycle::Tabs::observe(&ws.tabs, context.as_ref(), browser.generation, b.epoch);
         b.forwarder = self.forward(&context, &ws.events, feed);
@@ -1934,21 +2012,31 @@ impl<E: Engine> Service<E> {
             }
             other => op = other,
         }
-        // A workspace that never reached a browser has no tabs, so these
-        // answer without starting one.
-        if ws.hosted.is_none()
-            && matches!(op, Op::ListTabs | Op::Usage)
-            && ws.binding.lock().await.context.is_none()
-        {
-            let reply = match op {
-                Op::ListTabs => Reply::Tabs { tabs: Vec::new() },
-                _ => Reply::Usage(Usage {
-                    loaded_tabs: 0,
-                    unloaded_tabs: 0,
-                    max_loaded_tabs: self.max_loaded_tabs.map(|m| m as u64),
-                }),
-            };
-            return (Ok(reply), None);
+        // A workspace that never reached a browser has no tabs, and one
+        // whose browser sleeps has its tabs unloaded, so these answer
+        // without starting one.
+        if ws.hosted.is_none() && matches!(op, Op::ListTabs | Op::Usage) {
+            let b = ws.binding.lock().await;
+            if b.context.is_none() {
+                let tabs = b.asleep.clone().unwrap_or_default().tabs;
+                let epoch = b.epoch;
+                drop(b);
+                let reply = match op {
+                    Op::ListTabs => {
+                        let tabs = tabs
+                            .into_iter()
+                            .map(|(tab, info, _)| self.tab_entry(ws, epoch, tab, info))
+                            .collect();
+                        client_tabs(Reply::Tabs { tabs }, epoch, &ws.id)
+                    }
+                    _ => Reply::Usage(Usage {
+                        loaded_tabs: 0,
+                        unloaded_tabs: tabs.len() as u64,
+                        max_loaded_tabs: self.max_loaded_tabs.map(|m| m as u64),
+                    }),
+                };
+                return (Ok(reply), None);
+            }
         }
         let _active = Active::enter(&self.activity);
         let closed = tab_of(&mut op)
@@ -2163,19 +2251,7 @@ impl<E: Engine> Service<E> {
                 let tabs = ws.list_tabs().await.map_err(fail)?;
                 let tabs = tabs
                     .into_iter()
-                    .map(|(tab, info)| TabEntry {
-                        notes_claimed_by: entry
-                            .events
-                            .claims
-                            .holder(&client_tab(tab.0.clone(), epoch)),
-                        tab: tab.0,
-                        incarnation: None,
-                        title: self.untrusted(&info.url, info.title),
-                        url: info.url,
-                        revision: info.revision,
-                        can_go_back: info.can_go_back,
-                        can_go_forward: info.can_go_forward,
-                    })
+                    .map(|(tab, info)| self.tab_entry(entry, epoch, tab, info))
                     .collect();
                 Ok(Reply::Tabs { tabs })
             }
@@ -3190,6 +3266,26 @@ impl<E: Engine> Service<E> {
         }
     }
 
+    /// One tab as `list_tabs` answers it, before its id gets the epoch.
+    fn tab_entry(
+        &self,
+        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        epoch: u32,
+        tab: TabId,
+        info: TabInfo,
+    ) -> TabEntry {
+        TabEntry {
+            notes_claimed_by: ws.events.claims.holder(&client_tab(tab.0.clone(), epoch)),
+            tab: tab.0,
+            incarnation: None,
+            title: self.untrusted(&info.url, info.title),
+            url: info.url,
+            revision: info.revision,
+            can_go_back: info.can_go_back,
+            can_go_forward: info.can_go_forward,
+        }
+    }
+
     fn untrusted(&self, url: &str, text: String) -> Untrusted {
         Untrusted {
             origin: origin(url),
@@ -3326,6 +3422,7 @@ impl<E: Engine> Service<E> {
                     context: None,
                     epoch: 0,
                     restart_owed: false,
+                    asleep: None,
                     forwarder: None,
                 };
                 (binding, None)
@@ -3342,6 +3439,7 @@ impl<E: Engine> Service<E> {
                     context: None,
                     epoch: 0,
                     restart_owed: false,
+                    asleep: None,
                     forwarder,
                 };
                 (binding, Some(context))

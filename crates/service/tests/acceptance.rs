@@ -3188,50 +3188,189 @@ async fn a_call_in_flight_when_the_browser_dies_is_its_crash_report() {
     assert!(!seen.iter().any(exited), "{seen:#?}");
 }
 
-/// #906: an open session keeps the idle browser running; once the last
-/// one has ended it exits, and the next call starts a new one.
+/// #939: an idle tab unloads, the browser sleeps `engine_sleep_after` after
+/// that, and the tab is still there under its id: its next call starts a new
+/// browser and reloads it, with the notice an unloaded tab gets.
 #[tokio::test]
-async fn an_idle_browser_exits_once_no_session_needs_it() {
+async fn the_browser_sleeps_once_no_tab_is_loaded_and_keeps_its_tabs() {
     let base = fixtures().await;
     let service = Service::launch(|cmd| {
-        cmd.args(["--exit-idle-after", "1s"]);
+        cmd.args(["--unload-idle-after", "1s", "--engine-sleep-after", "1s"]);
     })
     .await;
-    let mut owner = Client::connect(&service.socket, &service.owner_token())
-        .await
-        .unwrap();
-    let grant = owner.create_workspace().await.unwrap();
-    let mut ws = Client::connect(&service.socket, &grant.token)
-        .await
-        .unwrap();
+    let (mut ws, mut events) = service.subscribed().await;
     let url = format!("{base}/counter.html");
-    ws.open_tab(Some(&url)).await.unwrap();
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    // A tab closed before the sleep keeps its id retired after it.
+    let closed = ws.open_tab(None).await.unwrap();
+    ws.close_tab(&closed).await.unwrap();
     assert_eq!(service.browsers().len(), 1);
 
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(service.browsers().len(), 1, "an open session keeps it");
-
-    owner.end_session(&grant.workspace).await.unwrap();
+    // Polling usage keeps no page loaded, so it does not keep it awake.
     let deadline = Instant::now() + Duration::from_secs(30);
     while !service.browsers().is_empty() {
-        assert!(Instant::now() < deadline, "the idle browser never exited");
+        assert!(Instant::now() < deadline, "the idle browser never slept");
+        ws.usage().await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    let mut next = service.workspace().await;
-    let tab = next.open_tab(Some(&url)).await.unwrap();
+    // Still listed, as it was, without starting a browser for the page.
+    let tabs = ws.usage().await.unwrap();
+    assert_eq!((tabs.loaded_tabs, tabs.unloaded_tabs), (0, 1));
+    let tabs = ws.list_tabs().await.unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!((&tabs[0].tab, tabs[0].url.as_str()), (&tab, url.as_str()));
+    assert_eq!(ws.take_notice(), None, "a sleep is no restart");
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(snap.contains(r#"heading "Count: 0""#), "{snap}");
+    assert_eq!(
+        ws.take_notice(),
+        Some(Notice::Reloaded {
+            tab: tab.0.clone(),
+            url: url.clone()
+        })
+    );
     assert_eq!(service.browsers().len(), 1);
-    assert_eq!(next.tab_info(&tab).await.unwrap().url, url);
+
+    // A tab opened after the sleep never takes the adopted one's id, and
+    // the stream never heard the tab end.
+    let next = ws.open_tab(None).await.unwrap();
+    assert!(next != tab && next != closed, "{next:?} reuses an id");
+    let seen = events_until(
+        &mut events,
+        |e| matches!(e, Event::TabOpened { tab, .. } if *tab == next.0),
+    )
+    .await;
+    assert!(
+        !seen.iter().any(|e| matches!(e, Event::BrowserExited { .. })
+            || matches!(e, Event::TabClosed { tab: t, .. } if *t == tab.0)),
+        "{seen:#?}"
+    );
+}
+
+/// A workspace that stays asleep while another wakes a browser keeps its
+/// tabs when that browser crashes, and a ref issued before its sleep stays
+/// stale after it wakes (Codex review on #979).
+#[tokio::test]
+async fn a_sleeping_workspace_survives_another_ones_crash_with_stale_refs() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--unload-idle-after", "1s", "--engine-sleep-after", "1s"]);
+    })
+    .await;
+    let (mut a, mut a_events) = service.subscribed().await;
+    let mut b = service.workspace().await;
+    let url = format!("{base}/counter.html");
+    let tab_a = a.open_tab(Some(&url)).await.unwrap();
+    let before = a.snapshot(&tab_a).await.unwrap().content.text;
+    let button = ref_of(&before, r#"button "Add one""#);
+    let tab_b = b.open_tab(Some(&url)).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !service.browsers().is_empty() {
+        assert!(Instant::now() < deadline, "the idle browser never slept");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // B wakes a browser of its own, which crashes.
+    b.snapshot(&tab_b).await.unwrap();
+    let pids = service.browsers();
+    assert_eq!(pids.len(), 1);
+    kill(pids[0]);
+    assert!(b.snapshot(&tab_b).await.is_err(), "B hears of its crash");
+
+    // A never joined that browser: its tab is still there.
+    let tabs = a.list_tabs().await.unwrap();
+    assert_eq!((tabs.len(), &tabs[0].tab), (1, &tab_a));
+    let after = a.snapshot(&tab_a).await.unwrap().content.text;
+    assert!(matches!(a.take_notice(), Some(Notice::Reloaded { .. })));
+    let err = a.click(&tab_a, &button).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    assert_ne!(ref_of(&after, r#"button "Add one""#), button);
+
+    let next = a.open_tab(None).await.unwrap();
+    let seen = events_until(
+        &mut a_events,
+        |e| matches!(e, Event::TabOpened { tab, .. } if *tab == next.0),
+    )
+    .await;
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, Event::BrowserExited { .. })),
+        "{seen:#?}"
+    );
+}
+
+/// #939: a tab that got input is never unloaded by the timer, so it keeps
+/// the browser awake.
+#[tokio::test]
+async fn a_touched_tab_keeps_the_browser_awake() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--unload-idle-after", "1s", "--engine-sleep-after", "1s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    ws.click(&tab, &ref_of(&page, r#"button "Add one""#))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(service.browsers().len(), 1);
+    assert_eq!(ws.usage().await.unwrap().loaded_tabs, 1);
+}
+
+/// #939: `off` turns each timer off: without the unload timer no tab is
+/// ever unloaded, and without the sleep timer the browser stays with its
+/// tabs unloaded.
+#[tokio::test]
+async fn each_idle_timer_can_be_turned_off() {
+    let base = fixtures().await;
+    let url = format!("{base}/counter.html");
+    let service = Service::launch(|cmd| {
+        cmd.args(["--unload-idle-after", "off", "--engine-sleep-after", "1s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    ws.open_tab(Some(&url)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(service.browsers().len(), 1);
+    assert_eq!(ws.usage().await.unwrap().loaded_tabs, 1);
+    drop(service);
+
+    let service = Service::launch(|cmd| {
+        cmd.args(["--unload-idle-after", "1s", "--engine-sleep-after", "off"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    ws.open_tab(Some(&url)).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ws.usage().await.unwrap().unloaded_tabs != 1 {
+        assert!(Instant::now() < deadline, "the tab never unloaded");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(service.browsers().len(), 1);
 }
 
 /// #906: a session whose agent left settles, unloading its tabs, and keeps
-/// the browser past its idle exit. Revived, its tab is at its last URL and
-/// its cookie and localStorage value are still there.
+/// the browser past its idle timers. Revived, its tab is at its last URL and
+/// its cookie and localStorage value are still there. (A browser that slept
+/// loses them until #942.)
 #[tokio::test]
-async fn a_settled_session_outlives_the_idle_exit_and_revives_signed_in() {
+async fn a_settled_session_outlives_the_idle_timers_and_revives_signed_in() {
     let base = fixtures().await;
     let service = Service::launch(|cmd| {
-        cmd.args(["--exit-idle-after", "1s", "--session-settle-after", "500ms"]);
+        cmd.args([
+            "--engine-sleep-after",
+            "off",
+            "--session-settle-after",
+            "500ms",
+        ]);
     })
     .await;
     let mut owner = Client::connect(&service.socket, &service.owner_token())
@@ -3340,7 +3479,7 @@ async fn settling_leaves_a_recently_used_tab_loaded() {
 #[tokio::test]
 async fn a_crash_with_no_call_after_it_is_still_announced() {
     let service = Service::launch(|cmd| {
-        cmd.args(["--exit-idle-after", "1s"]);
+        cmd.args(["--engine-sleep-after", "1s"]);
     })
     .await;
     let (mut ws, mut events) = service.subscribed().await;

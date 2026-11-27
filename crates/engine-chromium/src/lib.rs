@@ -23,11 +23,12 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area, BodyContent, Capability, Chord, CloseReason, ConsoleMessage, Context, Described, Dialog,
-    DialogKind, ElementShot, Engine, EngineError, HeldKey, Located, NetworkRequest, PageSnapshot,
-    PickedRefs, PointFrame, Pointer, Recorded, Recording, ResponseBody, Result, Screenshot,
-    SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver, TraceSummary, UploadFile, Usage, anchor_expression, describe_expression,
+    Area, BodyContent, Capability, Carried, Chord, CloseReason, ConsoleMessage, Context, Described,
+    Dialog, DialogKind, ElementShot, Engine, EngineError, HeldKey, Located, NetworkRequest,
+    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, ResponseBody, Result,
+    Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TraceSummary, UploadFile, Usage, anchor_expression,
+    describe_expression,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -2114,6 +2115,53 @@ impl Context for ChromiumContext {
             unloaded_tabs: registry.len() - loaded_tabs,
             max_loaded_tabs,
         })
+    }
+
+    async fn carry(&self) -> Result<Carried> {
+        let listed = self.list_tabs().await?;
+        let registry = self.tabs.lock().await;
+        let mut tabs = Vec::with_capacity(listed.len());
+        for (id, info) in listed {
+            let next_ref = match registry.get(&id.0) {
+                Some(Slot::Unloaded(p)) => p.refs.next,
+                Some(Slot::Live(t)) => t.refs.lock().await.next,
+                None => continue,
+            };
+            tabs.push((id, info, next_ref));
+        }
+        Ok(Carried {
+            tabs,
+            next_tab: self.next_tab.load(Ordering::Relaxed),
+        })
+    }
+
+    async fn adopt_unloaded(&self, carried: Carried) -> Result<()> {
+        let mut registry = self.tabs.lock().await;
+        // Ids are never reused, closed tabs' included.
+        self.next_tab.fetch_max(carried.next_tab, Ordering::Relaxed);
+        for (id, info, next_ref) in carried.tabs {
+            self.next_tab
+                .fetch_max(tab_number(&id.0).saturating_add(1), Ordering::Relaxed);
+            let parked = Parked {
+                info: TabInfo {
+                    can_go_back: false,
+                    can_go_forward: false,
+                    ..info
+                },
+                // Refs issued before the sleep stay stale: numbers go on.
+                refs: Refs {
+                    next: next_ref,
+                    ..Refs::default()
+                },
+                log: Arc::default(),
+                restoring: Arc::default(),
+                restoring_page: Weak::new(),
+                loading: Arc::default(),
+                closing: false,
+            };
+            registry.insert(id.0, Slot::Unloaded(Box::new(parked)));
+        }
+        Ok(())
     }
 
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {

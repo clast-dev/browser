@@ -511,6 +511,15 @@ pub struct Usage {
     pub max_loaded_tabs: Option<usize>,
 }
 
+/// A context's tabs across an engine sleep ([`Context::carry`]).
+#[derive(Debug, Clone, Default)]
+pub struct Carried {
+    /// Each tab, with the number its next ref counts on from.
+    pub tabs: Vec<(TabId, TabInfo, u64)>,
+    /// The number the next tab id counts on from.
+    pub next_tab: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct TabInfo {
     pub url: String,
@@ -1032,6 +1041,26 @@ pub trait Context: Send + Sync + 'static {
     fn unload_idle(&self, idle: Duration) -> impl Future<Output = Result<Vec<TabId>>> + Send {
         let _ = idle;
         async { Ok(Vec::new()) }
+    }
+
+    /// What this context hands to a context of the next engine when its
+    /// engine sleeps ([`Context::adopt_unloaded`]). For an engine that can
+    /// unload tabs ([`Capability::Budget`]).
+    fn carry(&self) -> impl Future<Output = Result<Carried>> + Send {
+        async { Err(EngineError::Unsupported(Capability::Budget)) }
+    }
+
+    /// Registers the tabs [`Context::carry`] took from a context of an
+    /// engine that has since exited as unloaded tabs of this new context,
+    /// under their old ids, with the URL, title and revision they had.
+    /// Neither tab ids nor a tab's ref numbers are handed out again, those
+    /// of tabs closed before the exit included. Their recorded console and
+    /// network entries start empty; the first operation that needs a page
+    /// loads it again, as for any unloaded tab. For an engine that can
+    /// unload tabs ([`Capability::Budget`]).
+    fn adopt_unloaded(&self, carried: Carried) -> impl Future<Output = Result<()>> + Send {
+        let _ = carried;
+        async { Err(EngineError::Unsupported(Capability::Budget)) }
     }
 
     /// Caps how many of the context's tabs are loaded at once (`None`: no

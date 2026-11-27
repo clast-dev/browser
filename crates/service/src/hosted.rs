@@ -8,10 +8,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use clast_browser_engine::{
-    Area, Chord, ConsoleMessage, Context, Described, Dialog, HeldKey, Located, MarkerPlacement,
-    MarkerTarget, NetworkRequest, PageSnapshot, PointFrame, Pointer, Recorded, Recording,
-    ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo, TabObserver,
-    TraceSummary, UploadFile, Usage,
+    Area, Carried, Chord, ConsoleMessage, Context, Described, Dialog, HeldKey, Located,
+    MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot, PointFrame, Pointer, Recorded,
+    Recording, ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo,
+    TabObserver, TraceSummary, UploadFile, Usage,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -91,6 +91,8 @@ impl<C: Context> Context for Ctx<C> {
         find_anchor(tab: &TabId, anchor: &str) -> Option<String>;
         set_markers(tab: &TabId, revision: Option<u64>, markers: &[MarkerTarget]) -> MarkerPlacement;
         usage() -> Usage;
+        carry() -> Carried;
+        adopt_unloaded(carried: Carried) -> ();
         locate(tab: &TabId, selector: &str) -> Option<Located>;
         is_visible(tab: &TabId, r: &str) -> bool;
         describe(tab: &TabId, r: &str) -> Described;
