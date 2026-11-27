@@ -1,6 +1,6 @@
 # Embedded view prototype (throwaway)
 
-Prototype for #616. It is not
+Prototype for the [embedded view decision](../../docs/embedded-view-prototype.md). It is not
 product code and does not use the service. Results and the recommendation are
 in [../../docs/embedded-view-prototype.md](../../docs/embedded-view-prototype.md).
 

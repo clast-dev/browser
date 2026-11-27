@@ -6,7 +6,6 @@
 #   scripts/mac-app.sh --install     installs or replaces it without asking
 #   scripts/mac-app.sh --no-install  only builds
 #
-# `make browser-mac [install=1|0]` from the repository root runs this.
 # The bundle launcher starts the shell with --activate. The shell finds
 # clast-browser beside itself in Contents/MacOS and starts `clast-browser
 # serve` for auto-start. The

@@ -1,8 +1,7 @@
 # Reuse check: agent-browser
 
-Decision for #609, part of
-#608 and
-ADR 0034.
+> Design record from before this repository was public. `#` numbers refer to
+> the earlier private tracker and do not link here.
 
 **Read:** [vercel-labs/agent-browser](https://github.com/vercel-labs/agent-browser)
 at commit `53384771fbafc261ba67608ac806dd5aa70b84f0` (2026-11-15, v0.43.0),

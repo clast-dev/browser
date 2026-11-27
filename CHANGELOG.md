@@ -1,0 +1,63 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+The first public version. It was built from 2026-11-16 to 2026-11-27 before
+this repository existed; its full history is in `git log`.
+
+### Service
+
+- One `clast-browser` command runs the service (`serve`), the MCP server
+  (`mcp`) and the CLI. The old `clast-browserd` and `clast-browser-mcp` names
+  still work for one release.
+- One process per machine owns one pinned `chrome-headless-shell`, with SHA-256
+  checks, a signed updater, a staleness warning and pruning of old builds.
+- Clients connect over a local socket with a token and get a workspace: a
+  browser context with its own tabs and cookies. No client gets a raw CDP
+  endpoint.
+- The service starts fast and loads Chromium only when needed. MCP and the CLI
+  start it on demand, and launchd and systemd units can start it on the
+  first connection. Idle tabs unload, a tab that got input is spared, and engines
+  sleep when no tab is loaded.
+- Settings live in `settings.toml` (`clast-browser config`).
+- Every agent action is recorded in a local audit journal, with the label, text
+  and test id of its target.
+
+### Agents (MCP, CLI, SDK)
+
+- Navigation (back, forward, reload, stop) with a page revision, event
+  subscription, tabs, scoped snapshots with refs, and screenshots of the page or
+  an element.
+- Input: click, keys, fill, select, paste, file upload, pointer and wheel input at
+  element-local points, held across calls, plus answers to JavaScript dialogs.
+- Workflows run many steps in one call, with secret parameters redacted as
+  `[secret]`, refusal of ambiguous selectors, and action receipts.
+- Evidence: console and network logs per tab, performance traces and video
+  recording under `chromium.*`.
+- A smaller MCP tool set that costs agents less context. Sessions survive an
+  MCP server restart and can be listed, ended and revived; each gets its own
+  color and glyph.
+- `request_human` asks the person for help. `clast-browser notes watch` and
+  Claude Code channel events wake an agent when a note arrives.
+
+### Notes and the person in the loop
+
+- People pin notes to elements with an engine-neutral picker. Agents claim a
+  tab's notes and receive them over MCP. Notes find their element again by a
+  DOM anchor, and notes on another page show as elsewhere, not missing.
+- A person can take over a tab and hand it back, and see which agent holds a
+  tab's notes.
+
+### macOS app
+
+- `Clast Browser.app` (`scripts/mac-app.sh`): a dark GPUI shell with tabs in a
+  resizable sidebar, live pages in hosted WebKit views, a docked Web Inspector,
+  sleeping tabs behind a last-look screenshot, and a glass agent cursor.
+- Agents join the visible shell by approval; the default now needs no click.
+  A host token controls who may join.
+- An embedded view API lets other macOS apps host the same tabs.
+
+### Benchmarks
+
+- A memory bench compares one shared service with one browser per agent.
+- A token bench measures tokens per completed task across tool modes.

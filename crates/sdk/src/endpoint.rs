@@ -85,7 +85,7 @@ impl Endpoint {
 
     /// Starts the service when none answers on the socket, and replaces a
     /// running one of another build that holds no session (how and where
-    /// it starts: `browser/README.md`, "Starting the service"). Without a state
+    /// it starts: `README.md`, "Starting the service"). Without a state
     /// dir there is nowhere to start one, so it only reports
     /// [`Ensured::Off`]. A service that speaks no protocol of this client
     /// and keeps sessions fails with [`crate::ErrorCode::ServiceOutdated`].

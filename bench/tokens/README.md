@@ -1,9 +1,7 @@
 # Token bench
 
 Do workflows lower tokens per completed task? This bench answers it for the
-real MCP server (#614,
-ADR 0034's
-second measurement). Its reversal trigger: if workflows do not lower tokens per
+real MCP server (the design's second measurement). Its reversal trigger: if workflows do not lower tokens per
 completed task, the workflow design is dropped for the simpler tool set. The
 owner's rule for two models: drop only if workflows fail on both; if the models
 disagree, the split goes to the owner.

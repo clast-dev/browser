@@ -1,0 +1,323 @@
+/*
+ * clast design tokens.
+ *
+ * Raw values live on :root and explicit light/dark theme scopes. Tailwind reads them
+ * through the @theme block at the bottom, so `bg-surface`, `text-fg-2`,
+ * `rounded-md`, `shadow-pop` and friends resolve to the same variables the
+ * components use directly. Change a value here and both worlds move together.
+ *
+ * Colour strategy is restrained: neutrals plus ink as the accent. Hue is
+ * reserved for state (positive / warning / negative / info) and for counts.
+ */
+
+:root,
+[data-theme='light'] {
+	color-scheme: light;
+
+	/* Ground and surfaces. bg is the canvas behind everything; surface is what
+	   sits on it (panels, cards, popovers); surface-2/3 are tonal fills used for
+	   hover, selection and quiet containers. */
+	--bg: oklch(97.4% 0.002 95);
+	--surface: oklch(100% 0 0);
+	--surface-2: oklch(95% 0.003 95);
+	--surface-3: oklch(91.5% 0.004 95);
+	/* Workspace frame: a quiet canvas around one inset working surface. */
+	--workspace-canvas: oklch(95.8% 0.003 95);
+	--overlay: oklch(20% 0.01 260 / 0.32);
+
+	/* Text */
+	--fg: oklch(21% 0.012 270);
+	--fg-2: oklch(48% 0.012 270);
+	--fg-3: oklch(52% 0.012 270);
+	--fg-disabled: oklch(72% 0.01 270);
+
+	/* Lines */
+	--line: oklch(91% 0.004 95);
+	--line-strong: oklch(85% 0.006 95);
+
+	/* Accent is ink. Primary actions, current selection, nothing decorative. */
+	--accent: oklch(21% 0.012 270);
+	--accent-hover: oklch(30% 0.014 270);
+	--accent-active: oklch(14% 0.012 270);
+	--accent-fg: oklch(99% 0 0);
+	--accent-soft: oklch(21% 0.012 270 / 0.06);
+
+	/* Focus ring. Offset by a gap of --bg so it reads on any surface. */
+	--ring: oklch(58% 0.19 255);
+
+	/* State hues. Each has a solid, a readable text shade and a soft fill. */
+	--positive: oklch(62% 0.15 155);
+	--positive-fg: oklch(42% 0.13 155);
+	--positive-soft: oklch(62% 0.15 155 / 0.14);
+	--warning: oklch(74% 0.16 70);
+	--warning-fg: oklch(50% 0.14 60);
+	--warning-soft: oklch(74% 0.16 70 / 0.18);
+	--negative: oklch(55% 0.2 25);
+	--negative-fg: oklch(48% 0.19 25);
+	--negative-soft: oklch(55% 0.2 25 / 0.12);
+	/* Text on top of the solid --negative fill (danger buttons). Unlike
+	   --accent-fg, --negative doesn't flip lightness between themes, so one
+	   value covers both. */
+	--negative-solid-fg: oklch(100% 0 0);
+	--info: oklch(58% 0.18 255);
+	--info-fg: oklch(46% 0.17 255);
+	--info-soft: oklch(58% 0.18 255 / 0.12);
+	--surface-depth-underside: oklch(58% 0.004 95 / 0.24);
+	--surface-depth-rim: oklch(65% 0.004 95 / 0.075);
+	--shadow-sm: 0 1px 2px oklch(20% 0.01 260 / 0.06);
+	--shadow-md: 0 1px 2px oklch(20% 0.01 260 / 0.05), 0 6px 16px oklch(20% 0.01 260 / 0.07);
+	--shadow-pop: 0 2px 6px oklch(20% 0.01 260 / 0.06), 0 16px 40px oklch(20% 0.01 260 / 0.12);
+	--shadow-modal: 0 8px 24px oklch(20% 0.01 260 / 0.1), 0 32px 80px oklch(20% 0.01 260 / 0.2);
+	--edge: inset 0 0 0 1px oklch(100% 0 0 / 0);
+}
+
+:root {
+	/* Scroll-edge occlusion; smoothstep(t^1.6) keeps both shoulders soft. */
+	--occlusion-size: 48px;
+	--occlusion-ramp:
+		rgb(0 0 0 / 1) 0%, rgb(0 0 0 / 0.998) 10%, rgb(0 0 0 / 0.983) 20%, rgb(0 0 0 / 0.942) 30%,
+		rgb(0 0 0 / 0.865) 40%, rgb(0 0 0 / 0.745) 50%, rgb(0 0 0 / 0.588) 60%, rgb(0 0 0 / 0.403) 70%,
+		rgb(0 0 0 / 0.216) 80%, rgb(0 0 0 / 0.065) 90%, rgb(0 0 0 / 0) 100%;
+
+	/* Shape */
+	--radius-xs: 4px;
+	--radius-sm: 8px;
+	--radius-md: 10px;
+	--radius-lg: 12px;
+	--radius-xl: 16px;
+	--radius-workspace: 20px;
+	--workspace-inset: 12px;
+	/* Shell columns use one inset at their fixed zone boundaries. */
+	--sidebar-inline-inset: 12px;
+	/* A thin material underside; the left return fades across two corner radii. */
+	--surface-depth-rest: 0.5px;
+	--surface-depth-travel: 1.5px;
+	--surface-depth-travel-subtle: 0.75px;
+	--surface-depth-clearance: 2px;
+	/* Whole-pixel rim: WebKit can drop a half-pixel inset during resizing. */
+	--surface-depth-rim-width: 1px;
+	--surface-depth-return: calc(var(--radius-workspace) * 2);
+	--surface-depth-near-level: 0.333333;
+	--surface-depth-proximity: 40px;
+	--surface-depth-grab-width: 6px;
+	/* Resize cue: a short rounded line that follows the pointer along a splitter. */
+	--resize-cue-length: 36px;
+	--resize-cue-thickness: 3px;
+	--resize-cue-reach: 24px;
+	/* Coarse pointers widen a splitter's hit area to this, centred on the handle. */
+	--resize-hit-coarse: 24px;
+	--radius-full: 9999px;
+
+	/* Type */
+	--font-sans: 'Inter Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+	--font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+	--text-xs: 11px;
+	--text-sm: 12px;
+	--text-md: 13px;
+	--text-lg: 14px;
+	--text-xl: 16px;
+	--text-2xl: 20px;
+	--leading-tight: 1.25;
+	--leading-normal: 1.45;
+	--tracking-caps: 0.06em;
+
+	/* Control heights, on the 4px grid */
+	--control-sm: 28px;
+	--control-md: 32px;
+	--control-lg: 36px;
+	/* The shared rhythm is explicit so an embedded UI package does not depend
+	   on a consuming app's Tailwind spacing scale. */
+	--spacing: 4px;
+	--control-radius-sm: var(--radius-sm);
+	--control-radius: var(--radius-md);
+	--control-inset-inline-sm: calc(var(--spacing) * 2.5);
+	--control-inset-inline: calc(var(--spacing) * 3);
+	--control-inset-inline-lg: calc(var(--spacing) * 3.5);
+	--control-gap: calc(var(--spacing) * 1.5);
+
+	/* Field geometry stays inherited through nested theme islands. */
+	--field-inset-inline: var(--control-inset-inline);
+	--field-inset-inline-sm: var(--control-inset-inline-sm);
+	--field-inset-inline-lg: var(--control-inset-inline-lg);
+	--field-inset-block-textarea: calc(var(--spacing) * 2.5);
+	--field-select-inset-inline-end: calc(var(--spacing) * 8);
+
+	/* Floating surfaces are softer than controls, with their own inset rhythm. */
+	--popover-radius: var(--radius-lg);
+	--popover-inset-sm: var(--spacing);
+	--popover-inset-md: calc(var(--spacing) * 3);
+	--dialog-radius: var(--radius-xl);
+	--dialog-inset-inline: calc(var(--spacing) * 4);
+	--dialog-inset-block: calc(var(--spacing) * 3);
+	/* Space kept between a full-size dialog and each viewport edge. */
+	--dialog-viewport-gutter: calc(var(--spacing) * 4);
+	/* Avatar diameters. */
+	--avatar-xs: 14px;
+	--avatar-sm: 16px;
+	--avatar-md: 24px;
+	--avatar-lg: 28px;
+	--avatar-xl: 64px;
+	/* Edit badge on an editable avatar: its size, glyph, edge overhang and surface ring. */
+	--avatar-edit-badge: calc(var(--spacing) * 6);
+	--avatar-edit-glyph: calc(var(--spacing) * 3);
+	--avatar-edit-overhang: calc(var(--spacing) * -0.5);
+	--avatar-edit-ring: calc(var(--spacing) * 0.5);
+
+	/* Motion */
+	--duration-fast: 120ms;
+	--duration-normal: 180ms;
+	--duration-slow: 260ms;
+	--duration-surface-lift: 180ms;
+	--duration-surface-settle: 380ms;
+	--duration-skeleton-pulse: 1400ms;
+	--ease-surface-depth: power3.out;
+	--ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+	--ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+}
+
+[data-theme='dark'] {
+	color-scheme: dark;
+
+	--bg: oklch(14% 0.006 270);
+	--surface: oklch(18.5% 0.006 270);
+	--surface-2: oklch(23.5% 0.006 270);
+	--surface-3: oklch(29% 0.007 270);
+	--workspace-canvas: oklch(16% 0.006 270);
+	--surface-depth-underside: oklch(4% 0.006 270 / 0.55);
+	--surface-depth-rim: oklch(65% 0.006 270 / 0.05);
+	--overlay: oklch(8% 0.01 270 / 0.6);
+
+	--fg: oklch(95% 0.004 270);
+	--fg-2: oklch(72% 0.008 270);
+	--fg-3: oklch(62% 0.01 270);
+	--fg-disabled: oklch(45% 0.01 270);
+
+	--line: oklch(26% 0.006 270);
+	--line-strong: oklch(33% 0.007 270);
+
+	--accent: oklch(96% 0.004 270);
+	--accent-hover: oklch(90% 0.005 270);
+	--accent-active: oklch(84% 0.006 270);
+	--accent-fg: oklch(14% 0.006 270);
+	--accent-soft: oklch(96% 0.004 270 / 0.08);
+
+	--ring: oklch(70% 0.16 255);
+
+	--positive: oklch(70% 0.16 155);
+	--positive-fg: oklch(78% 0.15 155);
+	--positive-soft: oklch(70% 0.16 155 / 0.16);
+	--warning: oklch(78% 0.16 75);
+	--warning-fg: oklch(82% 0.15 80);
+	--warning-soft: oklch(78% 0.16 75 / 0.16);
+	--negative: oklch(55% 0.19 25);
+	--negative-fg: oklch(76% 0.16 25);
+	--negative-soft: oklch(55% 0.19 25 / 0.16);
+	--info: oklch(68% 0.16 255);
+	--info-fg: oklch(76% 0.13 255);
+	--info-soft: oklch(68% 0.16 255 / 0.16);
+
+	--shadow-sm: 0 1px 2px oklch(0% 0 0 / 0.4);
+	--shadow-md: 0 1px 2px oklch(0% 0 0 / 0.4), 0 6px 16px oklch(0% 0 0 / 0.4);
+	--shadow-pop: 0 2px 6px oklch(0% 0 0 / 0.5), 0 16px 40px oklch(0% 0 0 / 0.55);
+	--shadow-modal: 0 8px 24px oklch(0% 0 0 / 0.5), 0 32px 80px oklch(0% 0 0 / 0.6);
+	/* Lifted surfaces in the dark get a 1px light edge so they separate from
+	   the ground without a stronger shadow. */
+	--edge: inset 0 0 0 1px oklch(100% 0 0 / 0.07);
+}
+
+/* Palette aliases are deliberately declared on every theme boundary. CSS
+   custom properties otherwise inherit their resolved light/dark value. */
+:root,
+[data-theme='light'],
+[data-theme='dark'] {
+	--field-fill: var(--surface-2);
+	--field-fill-focus: var(--surface);
+	/* A transparent 1px border reserves geometry without card-like chrome. */
+	--field-border: transparent;
+	--field-border-hover: color-mix(in oklab, var(--line-strong) 55%, transparent);
+	--field-border-focus: var(--line-strong);
+	--field-border-invalid: var(--negative);
+	--field-outlined-fill: var(--surface);
+	--field-outlined-border: var(--line-strong);
+	--field-outlined-border-hover: color-mix(in oklab, var(--fg-3) 45%, var(--line-strong));
+	--field-outlined-border-focus: var(--fg-3);
+	--dialog-footer-fill: color-mix(in oklab, var(--surface-2) 45%, var(--surface));
+	--nav-row-hover: var(--surface-2);
+	--nav-row-current: var(--surface-3);
+	--nav-row-toggle: var(--accent-soft);
+}
+
+@theme inline {
+	--color-*: initial;
+	--color-bg: var(--bg);
+	--color-surface: var(--surface);
+	--color-surface-2: var(--surface-2);
+	--color-surface-3: var(--surface-3);
+	--color-workspace-canvas: var(--workspace-canvas);
+	--color-overlay: var(--overlay);
+	--color-fg: var(--fg);
+	--color-fg-2: var(--fg-2);
+	--color-fg-3: var(--fg-3);
+	--color-fg-disabled: var(--fg-disabled);
+	--color-line: var(--line);
+	--color-line-strong: var(--line-strong);
+	--color-accent: var(--accent);
+	--color-accent-hover: var(--accent-hover);
+	--color-accent-active: var(--accent-active);
+	--color-accent-fg: var(--accent-fg);
+	--color-accent-soft: var(--accent-soft);
+	--color-ring: var(--ring);
+	--color-positive: var(--positive);
+	--color-positive-fg: var(--positive-fg);
+	--color-positive-soft: var(--positive-soft);
+	--color-warning: var(--warning);
+	--color-warning-fg: var(--warning-fg);
+	--color-warning-soft: var(--warning-soft);
+	--color-negative: var(--negative);
+	--color-negative-fg: var(--negative-fg);
+	--color-negative-soft: var(--negative-soft);
+	--color-negative-solid-fg: var(--negative-solid-fg);
+	--color-info: var(--info);
+	--color-info-fg: var(--info-fg);
+	--color-info-soft: var(--info-soft);
+	--color-white: #fff;
+	--color-black: #000;
+	--color-transparent: transparent;
+	--color-current: currentColor;
+
+	--radius-*: initial;
+	--radius-xs: var(--radius-xs);
+	--radius-sm: var(--radius-sm);
+	--radius-md: var(--radius-md);
+	--radius-lg: var(--radius-lg);
+	--radius-xl: var(--radius-xl);
+	--radius-workspace: var(--radius-workspace);
+	--radius-full: var(--radius-full);
+
+	--shadow-*: initial;
+	--shadow-sm: var(--shadow-sm);
+	--shadow-md: var(--shadow-md);
+	--shadow-pop: var(--shadow-pop);
+	--shadow-modal: var(--shadow-modal);
+
+	--font-*: initial;
+	--font-sans: var(--font-sans);
+	--font-mono: var(--font-mono);
+
+	--text-*: initial;
+	--text-xs: var(--text-xs);
+	--text-xs--line-height: var(--leading-normal);
+	--text-sm: var(--text-sm);
+	--text-sm--line-height: var(--leading-normal);
+	--text-md: var(--text-md);
+	--text-md--line-height: var(--leading-normal);
+	--text-lg: var(--text-lg);
+	--text-lg--line-height: var(--leading-normal);
+	--text-xl: var(--text-xl);
+	--text-xl--line-height: var(--leading-tight);
+	--text-2xl: var(--text-2xl);
+	--text-2xl--line-height: var(--leading-tight);
+
+	--ease-out: var(--ease-out);
+	--ease-in-out: var(--ease-in-out);
+}

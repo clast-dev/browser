@@ -1,8 +1,8 @@
 # Watched page view: which process hosts it
 
-Answers #661, part of
-#608 and
-ADR 0034.
+> Design record from before this repository was public. `#` numbers refer to
+> the earlier private tracker and do not link here.
+
 It closes the open item "Outside the shared service" in
 [embedded-view-prototype.md](embedded-view-prototype.md): how the service drives
 a tab whose view lives in the person's app.

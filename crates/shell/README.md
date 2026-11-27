@@ -29,7 +29,7 @@ the previous view and keeps its document alive.
 
 ## Run on macOS
 
-From `browser/`, build the service and open the shell. Agents can use this
+From the repository root, build the service and open the shell. Agents can use this
 command to start it in the background without taking keyboard focus.
 
 ```sh
@@ -59,7 +59,7 @@ cargo run --locked --bin clast-browser -- serve \
   --socket "$shell_state/browser.sock" --state-dir "$shell_state"
 ```
 
-In a second terminal, from `browser/`, substitute the printed path.
+In a second terminal, from the repository root, substitute the printed path.
 
 ```sh
 CLAST_BROWSER_STATE_DIR=/tmp/clast-shell.XXXXXX \
@@ -120,19 +120,18 @@ shell also releases the tabs you hold.
 
 ## Mac app
 
-From the repository root, build `browser/target/release/Clast Browser.app`:
+From the repository root, build `target/release/Clast Browser.app`:
 
 ```sh
-make browser-mac
+scripts/mac-app.sh
 ```
 
 When the build finishes, it asks whether to install the app in
 `/Applications`, or to replace the copy already there. Say no to keep the
-built app where it is and copy it yourself. `make browser-mac install=1`
-installs without asking, and `install=0` only builds. Quit the app before
-replacing it. A service still running from the previous build keeps serving
-until you stop it; the script prints the command. From `browser/`,
-`scripts/mac-app.sh [--install|--no-install]` does the same.
+built app where it is and copy it yourself. `--install` installs without
+asking, and `--no-install` only builds. Quit the app before replacing it. A
+service still running from the previous build keeps serving until you stop it;
+the script prints the command.
 
 The script builds release binaries and renders the third-party notices with
 `scripts/licenses.sh notices`. It puts the shell and `clast-browser` in
@@ -146,7 +145,7 @@ running, as above.
 
 The script runs on Apple silicon Macs and builds an arm64 app for macOS 13 or
 later, the minimum for the daemon's pinned Chromium. Raise `min_macos` in the
-script when a Chromium update raises it. It always builds `aarch64-apple-darwin` into `browser/target`, whatever
+script when a Chromium update raises it. It always builds `aarch64-apple-darwin` into `target`, whatever
 `CARGO_TARGET_DIR` or a Cargo `build.target` says. The app allows plain-HTTP pages in its web views
 (`NSAllowsArbitraryLoadsInWebContent`). It has no icon yet and no login item.
 
@@ -179,7 +178,7 @@ binary would also need the `x86_64-apple-darwin` target.
 
 ## Native page acceptance
 
-From `browser/` in a logged-in macOS desktop session, agents can run these
+From the repository root in a logged-in macOS desktop session, agents can run these
 suites without taking focus. The shell fixtures use an isolated
 `clast-browserd`.
 
@@ -230,7 +229,7 @@ and verifies that the page keeps its logical dimensions.
 
 ## Real-keyboard IME check
 
-1. Start the shell with `--activate` and the service as above. In a third terminal, from `browser/`,
+1. Start the shell with `--activate` and the service as above. In a third terminal, from the repository root,
    run `python3 -m http.server 8765 --bind 127.0.0.1 --directory fixtures`.
 2. Set the macOS input source to **Japanese – Romaji** in Hiragana mode.
    Refocus the shell, open a new tab, and paste
@@ -247,8 +246,8 @@ and verifies that the page keeps its logical dimensions.
    restore the previous input source.
 
 Record which step failed and repeat from a fresh tab if a step fails.
-A reproducible real-keyboard failure triggers the Tauri comparison from
-#662.
+A reproducible real-keyboard failure triggers the Tauri comparison from the
+[shell UI stack spike](../../docs/shell-ui-stack-spike.md).
 
 `cargo test -p clast-browser-shell --locked` also exercises SDK session
 actions and events with the real daemon and Chromium. On macOS it sends
@@ -263,7 +262,7 @@ are a crates.io snapshot of Zed commit
 published by `huacnlee`, the maintainer of
 [gpui-component](https://github.com/longbridge/gpui-component). The same
 account publishes `gpui-component` and `gpui-kit-assets` (`=0.10.0`, from
-gpui-component `f697c31`). These are the versions the #662 spike measured.
+gpui-component `f697c31`). These are the versions the shell UI stack spike measured.
 
 To bump them, change all four pins together. Check that each new snapshot names
 a Zed or gpui-component commit that exists upstream. Review the `Cargo.lock`

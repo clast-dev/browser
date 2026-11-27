@@ -35,7 +35,7 @@ if [ "$yes" = 0 ]; then
 fi
 
 if pgrep -f "$dest/Contents/MacOS/clast-browser-shell" >/dev/null; then
-  echo "mac-app-install.sh: quit Clast Browser first, then run make browser-mac install=1" >&2
+  echo "mac-app-install.sh: quit Clast Browser first, then run scripts/mac-app.sh --install" >&2
   exit 1
 fi
 [ -w "$dir" ] || { echo "mac-app-install.sh: cannot write to $dir" >&2; exit 1; }

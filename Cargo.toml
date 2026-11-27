@@ -1,5 +1,4 @@
-# clast browser (ADR 0034): its own Rust workspace. Nothing here imports clast
-# code, so the folder can move to its own repository with its history.
+# Clast Browser: one shared, pinned browser for AI agents.
 [workspace]
 resolver = "3"
 members = ["crates/*", "bench"]
@@ -8,10 +7,11 @@ members = ["crates/*", "bench"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
-license = "UNLICENSED"
+license = "Apache-2.0"
+repository = "https://github.com/clast-dev/browser"
 publish = false
 
-# Exact pins (#608: pin versions); bump deliberately with Cargo.lock.
+# Exact pins; bump deliberately with Cargo.lock.
 [workspace.dependencies]
 clast-browser-protocol = { path = "crates/protocol" }
 clast-browser-cursor = { path = "crates/cursor" }

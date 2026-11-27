@@ -1,8 +1,8 @@
-# cargo-deny policy for the browser workspace (#731). CI runs
-# `cargo deny check licenses advisories` (.github/workflows/browser.yml).
+# cargo-deny policy for the workspace. CI runs
+# `cargo deny check licenses advisories` (.github/workflows/ci.yml).
 #
-# The workspace is UNLICENSED (proprietary, publish = false) and may ship as a
-# distributed binary, so only permissive licences and file-level copyleft
+# The workspace is Apache-2.0 and ships as distributed binaries and an SDK that
+# other apps embed, so only permissive licences and file-level copyleft
 # (MPL-2.0) are allowed. No GPL or LGPL: an LGPL or GPL crate passes only when
 # its expression offers a permissive alternative (r-efi, self_cell).
 
@@ -46,5 +46,5 @@ allow = [
 confidence-threshold = 0.9
 
 [licenses.private]
-# The workspace's own crates are UNLICENSED and never published.
+# The workspace's own crates are not published to crates.io yet.
 ignore = true

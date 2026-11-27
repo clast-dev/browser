@@ -1,8 +1,9 @@
 # Shell UI stack spike: results
 
-Results for #662, part of
-#608. Follows the WKWebView
-choice in [the embedded view prototype](embedded-view-prototype.md) (#616).
+> Design record from before this repository was public. `#` numbers refer to
+> the earlier private tracker and do not link here.
+
+Follows the WKWebView choice in [the embedded view prototype](embedded-view-prototype.md).
 
 **Status:** recommendation, waiting for the owner's decision on #662. The
 spike code was throwaway and is not kept.
