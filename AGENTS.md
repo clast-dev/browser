@@ -41,9 +41,14 @@ rules. Beyond those defaults:
 - Skip `status:deferred`, `needs:decision` and `spec` issues. Verify a
   `status:blocked` issue's blockers through GitHub's blocked-by relationships;
   only a blocker closed as completed counts as done.
-- Issues that change `crates/shell`, `crates/engine-webkit` or `crates/view`
-  need the native macOS tests (see Gates), so only a session on a Mac takes
-  them. A Linux session skips them.
+- macOS work needs native tests on a Mac (see Gates): Linux CI never compiles
+  `#[cfg(target_os = "macos")]` code, so it stays green on code nobody built.
+  That covers `crates/shell`, `crates/engine-webkit`, `crates/view`, the
+  launchd paths (`crates/service/src/activation.rs`, `crates/sdk/src/start.rs`,
+  `crates/sdk/src/unit.rs`) and any other macOS-gated item. Label such issues
+  `area:macos`; only a session on a Mac takes them. A Linux session skips
+  `area:macos` issues, and if a fix turns out to need macOS-gated code, it
+  adds the label, releases its claim and takes other work.
 - Mirror progress with `status:in-progress`, `status:in-review` and
   `status:done`; these labels are display state, not ownership locks.
 - Merge only after every CI job passed on the PR's final head, using
