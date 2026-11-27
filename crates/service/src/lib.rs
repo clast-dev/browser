@@ -4139,11 +4139,15 @@ async fn set_note_markers<C: Context>(
         _ => None,
     };
     let replace = || async {
-        let (revision, mut markers) = if targets.is_empty() && picked.is_none() {
-            (None, Vec::new())
+        let (revision, mut markers, elsewhere) = if targets.is_empty() && picked.is_none() {
+            (None, Vec::new(), Vec::new())
         } else {
             let snapshot = ws.snapshot(&tab).await?;
-            let (mut markers, by_dom) = notes::markers(&snapshot, &targets);
+            let notes::Markers {
+                mut markers,
+                by_dom,
+                elsewhere,
+            } = notes::markers(&snapshot, &targets);
             for (note, dom) in by_dom {
                 if let Some(r#ref) = find_anchor(ws, &tab, dom).await? {
                     let note = note.to_owned();
@@ -4165,7 +4169,7 @@ async fn set_note_markers<C: Context>(
                     ..Default::default()
                 });
             }
-            (Some(snapshot.revision), markers)
+            (Some(snapshot.revision), markers, elsewhere)
         };
         if let Some(MarkerOutline::Note { note, reveal }) = &outline
             && let Some(marker) = markers.iter_mut().find(|marker| &marker.note == note)
@@ -4173,9 +4177,9 @@ async fn set_note_markers<C: Context>(
             marker.outline = true;
             marker.reveal = *reveal;
         }
-        ws.set_markers(&tab, revision, &markers).await
+        Ok((ws.set_markers(&tab, revision, &markers).await?, elsewhere))
     };
-    let placement = match replace().await {
+    let (placement, elsewhere) = match replace().await {
         Err(EngineError::StaleRevision(_)) => replace().await,
         result => result,
     }
@@ -4184,9 +4188,12 @@ async fn set_note_markers<C: Context>(
         drawn: Vec::new(),
         hidden: Vec::new(),
         missing: Vec::new(),
+        elsewhere: Vec::new(),
     };
     for id in ids {
-        if placement.drawn.contains(&id) {
+        if elsewhere.contains(&id) {
+            markers.elsewhere.push(id);
+        } else if placement.drawn.contains(&id) {
             markers.drawn.push(id);
         } else if placement.hidden.contains(&id) {
             markers.hidden.push(id);
@@ -4219,6 +4226,16 @@ async fn note_capture<C: Context>(
 ) -> Result<(NoteAnswer, Vec<u8>), ErrorBody> {
     let tab = TabId(target.tab.clone());
     let snap = ws.snapshot(&tab).await.map_err(error)?;
+    if !target.anchor.on_page(&snap) {
+        return Err(ErrorBody {
+            code: ErrorCode::WrongPage,
+            message: format!(
+                "the note was pinned on {}, but the tab is on {}; navigate the tab back to the note's page, then answer",
+                target.anchor.url(),
+                snap.url
+            ),
+        });
+    }
     use clast_browser_engine::Area;
     let found = match target.anchor.dom_at(&snap) {
         Some(dom) => find_anchor(ws, &tab, dom).await.map_err(error)?,

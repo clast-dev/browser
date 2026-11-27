@@ -160,6 +160,8 @@ struct FakeHost {
     race_markers: Arc<Mutex<usize>>,
     /// Omits the anchor from snapshots while the native DOM still has it.
     hide_anchor: Arc<AtomicBool>,
+    /// Removes the anchor from the page: snapshots and the DOM lack it.
+    remove_anchor: Arc<AtomicBool>,
     /// Receives calls but never answers them.
     stall: Arc<AtomicBool>,
     /// Keeps the view's events from the service.
@@ -207,6 +209,7 @@ impl FakeHost {
             log: Arc::default(),
             race_markers: Arc::default(),
             hide_anchor: Arc::default(),
+            remove_anchor: Arc::default(),
             stall: Arc::default(),
             mute: Arc::default(),
             hold_open: Arc::new(AtomicBool::new(hold_open)),
@@ -227,6 +230,7 @@ impl FakeHost {
         let pause = host.pause.clone();
         let race_markers = host.race_markers.clone();
         let hide_anchor = host.hide_anchor.clone();
+        let remove_anchor = host.remove_anchor.clone();
         let serve = tokio::spawn(async move {
             loop {
                 // Reads only while not paused: a paused host leaves calls in
@@ -264,8 +268,11 @@ impl FakeHost {
                     *left = left.saturating_sub(1);
                     race
                 };
-                let hidden = hide_anchor.load(Ordering::SeqCst);
-                let (revision, result) = run(&ctx, &ids, &sender, &call, race, hidden).await;
+                let anchor = (
+                    hide_anchor.load(Ordering::SeqCst),
+                    remove_anchor.load(Ordering::SeqCst),
+                );
+                let (revision, result) = run(&ctx, &ids, &sender, &call, race, anchor).await;
                 let _ = sender.reply(call.id, revision, result).await;
             }
         });
@@ -339,7 +346,7 @@ async fn run(
     sender: &HostSender,
     call: &HostCall,
     race: bool,
-    hidden: bool,
+    (hidden, removed): (bool, bool),
 ) -> (u64, Result<HostResult, ErrorBody>) {
     let fake = |service: &str| {
         let ids = ids.lock().unwrap();
@@ -386,7 +393,7 @@ async fn run(
             None => ctx.snapshot(&tab).await,
         }
         .map(|s| HostResult::Snapshot {
-            content: if hidden || s.url.ends_with("/missing") {
+            content: if hidden || removed {
                 "- document".into()
             } else {
                 s.text
@@ -425,8 +432,7 @@ async fn run(
         // The anchor names the page's one element until it is gone.
         HostOp::FindAnchor { anchor } => {
             assert_eq!(anchor, FAKE_ANCHOR);
-            let page = ctx.tab_info(&tab).await.map(|i| i.url).unwrap_or_default();
-            let found = if page.ends_with("/missing") {
+            let found = if removed {
                 Ok(None)
             } else {
                 ctx.locate(&tab, "button").await
@@ -619,22 +625,28 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
     client.send_notes().await.unwrap();
     // #821: in a new document the DOM anchor finds the element again.
     client
-        .navigate(&tab, "http://fixture.test/again")
+        .navigate(&tab, "http://fixture.test/a")
         .await
         .unwrap();
     let markers = client.set_note_markers(&tab, &ids).await.unwrap();
     assert_eq!(markers.hidden, ids);
     let answer = client.answer_note(&note.note, "Still here").await.unwrap();
     assert!(!answer.answer.unwrap().element_missing);
-    // Another site's lookalike is not the element.
+    // #950: on another page, even another site's lookalike, the note is
+    // elsewhere and cannot be answered there.
+    for page in ["http://fixture.test/b", "http://other.test/a"] {
+        client.navigate(&tab, page).await.unwrap();
+        let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+        assert_eq!(markers.elsewhere, ids, "{page}");
+        assert!(markers.missing.is_empty(), "{page}");
+        let err = client.answer_note(&note.note, "Here?").await.unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::WrongPage), "{page}");
+        assert!(err.to_string().contains("http://fixture.test/a"), "{err}");
+    }
+    // Back on the note's page, with the element removed.
+    host.remove_anchor.store(true, Ordering::SeqCst);
     client
-        .navigate(&tab, "http://other.test/again")
-        .await
-        .unwrap();
-    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
-    assert_eq!(markers.missing, ids);
-    client
-        .navigate(&tab, "http://fixture.test/missing")
+        .navigate(&tab, "http://fixture.test/a")
         .await
         .unwrap();
     let markers = client.set_note_markers(&tab, &ids).await.unwrap();
@@ -706,10 +718,10 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
     assert!(reply.missing.is_empty());
     host.hide_anchor.store(false, Ordering::SeqCst);
 
-    client
-        .navigate(&tab, "http://fixture.test/missing")
-        .await
-        .unwrap();
+    // The note's own page, with its element gone.
+    host.remove_anchor.store(true, Ordering::SeqCst);
+    let page = client.tab_info(&tab).await.unwrap().url;
+    client.navigate(&tab, &page).await.unwrap();
     let reply = client
         .set_note_markers(&tab, std::slice::from_ref(&note))
         .await

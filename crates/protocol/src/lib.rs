@@ -54,6 +54,35 @@ pub fn exe_build(exe: &std::path::Path) -> Option<String> {
     ))
 }
 
+/// A page's identity for notes: its URL without the fragment or tracking
+/// parameters, which change no page content.
+fn page(url: &str) -> String {
+    let url = url.split('#').next().unwrap_or(url);
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_owned();
+    };
+    let volatile = |param: &&str| {
+        let name = param.split('=').next().unwrap_or(param);
+        name.starts_with("utm_")
+            || ["fbclid", "gclid", "msclkid", "mc_cid", "mc_eid"].contains(&name)
+    };
+    let kept: Vec<_> = query
+        .split('&')
+        .filter(|p| !p.is_empty() && !volatile(p))
+        .collect();
+    if kept.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    }
+}
+
+/// Whether two URLs show the same page for notes (#950): equal but for the
+/// fragment and tracking parameters (`utm_*`, `gclid`, ...).
+pub fn same_page(a: &str, b: &str) -> bool {
+    page(a) == page(b)
+}
+
 /// Milliseconds on the machine-wide clock that host and service share for
 /// [`ServerMessage::HostCall`]'s `deadline_mono_ms`: `CLOCK_UPTIME_RAW` on
 /// macOS, `CLOCK_MONOTONIC` on other Unix. Every process on the machine
@@ -1730,6 +1759,10 @@ pub struct NoteMarkers {
     pub hidden: Vec<String>,
     /// Notes without a live anchor in the requested tab.
     pub missing: Vec<String>,
+    /// Notes pinned on another page than the tab's current one: no marker,
+    /// and not missing. Their markers return once the tab is back there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elsewhere: Vec<String>,
 }
 
 /// One step of a workflow, such as `{"step":"click","selector":"#go"}` or
@@ -2971,6 +3004,10 @@ pub enum ErrorCode {
     NoteState,
     /// The workspace holds as many notes, or note image bytes, as it may.
     NoteLimit,
+    /// The note was pinned on another page than the tab's current one; the
+    /// message names the note's URL. Nothing was captured: navigate the
+    /// tab back to that page, then answer.
+    WrongPage,
     /// The workspace's tabs live in a host app and none is connected, or
     /// the call never reached it. The call did not run; retry once a host
     /// is back.
@@ -4064,9 +4101,23 @@ mod tests {
             drawn: vec!["n1".into()],
             missing: vec!["n2".into()],
             hidden: vec!["n3".into()],
+            elsewhere: vec!["n4".into()],
         });
         let json = serde_json::to_string(&reply).unwrap();
         assert_eq!(serde_json::from_str::<Reply>(&json).unwrap(), reply);
+    }
+
+    /// #950: the fragment and tracking parameters change no page.
+    #[test]
+    fn a_page_ignores_its_fragment_and_tracking_parameters() {
+        assert_eq!(page("http://a/s?tab=p#top"), "http://a/s?tab=p");
+        assert_eq!(
+            page("http://a/s?utm_source=x&tab=p&gclid=1"),
+            "http://a/s?tab=p"
+        );
+        assert_eq!(page("http://a/s?utm_medium=x"), "http://a/s");
+        assert_ne!(page("http://a/s?tab=p"), page("http://a/s?tab=q"));
+        assert_ne!(page("http://a/s"), page("http://a/t"));
     }
 
     /// #664: note ops and events on the wire; defaults stay off the line.

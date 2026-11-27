@@ -35,7 +35,7 @@ pub use clast_browser_protocol::{
     MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer, NoteImage, NoteMarkers,
     NoteStatus, Notice, Provenance, Recording, ResponseBody, Role, SessionInfo, SessionState,
     Snapshot, SnapshotScope, Step, Target, TraceSummary, Untrusted, Usage, WORKFLOW_DEADLINE_MS,
-    WorkflowReport, WorkflowStep, WorkspaceEngine,
+    WorkflowReport, WorkflowStep, WorkspaceEngine, same_page,
 };
 pub use clast_browser_protocol::{BrowserMode, CloseReason, ReplyIdentity};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};

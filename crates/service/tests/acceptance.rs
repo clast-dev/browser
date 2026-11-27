@@ -3499,25 +3499,36 @@ async fn an_answer_flags_an_element_that_is_gone() {
     use clast_browser_sdk::{NoteImage, NoteStatus};
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.workspace().await;
-    let tab = ws
-        .open_tab(Some(&format!("{base}/counter.html")))
-        .await
-        .unwrap();
+    let page = format!("{base}/picked-div.html");
+    let tab = ws.open_tab(Some(&page)).await.unwrap();
     let snap = ws.snapshot(&tab).await.unwrap();
-    let button = ref_of(&snap.content.text, r#"button "Add one""#);
+    let link = ref_of(&snap.content.text, r#"link "Project settings""#);
     let note = ws
-        .create_note(&tab, &button, snap.revision, "rename this", false)
+        .create_note(&tab, &link, snap.revision, "rename this", false)
         .await
         .unwrap();
     ws.send_notes().await.unwrap();
 
+    // #950: on another page the note is not missing; it is elsewhere.
     ws.navigate(&tab, &format!("{base}/other.html"))
         .await
         .unwrap();
+    let err = ws.answer_note(&note.note, "here?").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::WrongPage), "{err}");
+    assert!(err.to_string().contains(&page), "{err}");
+    ws.back(&tab).await.unwrap();
+    let answered = ws.answer_note(&note.note, "back").await.unwrap();
+    assert!(!answered.answer.unwrap().element_missing);
+
+    let snap = ws.snapshot(&tab).await.unwrap();
+    ws.click(&tab, &ref_of(&snap.content.text, r#"button "Remove it""#))
+        .await
+        .unwrap();
+    ws.reopen_note(&note.note).await.unwrap();
     let answered = ws.answer_note(&note.note, "removed it").await.unwrap();
     let answer = answered.answer.expect("answered");
     assert!(answer.element_missing, "{answer:?}");
-    assert!(answer.url.ends_with("/other.html"), "{answer:?}");
+    assert!(answer.url.ends_with("/picked-div.html"), "{answer:?}");
     let shot = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
     assert_eq!(shot.revision, answer.revision);
     let (w, h, _) = decode(&shot.png);

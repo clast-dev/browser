@@ -41,21 +41,31 @@ pub(crate) struct Anchor {
     pub(crate) element: Option<Element>,
     /// The picker's DOM anchor, for an element the snapshot did not name.
     dom: Option<String>,
-    /// The origin of the page the note was pinned on.
-    origin: String,
+    /// The URL of the page the note was pinned on.
+    url: String,
     pinned_revision: u64,
     pinned_ref: String,
 }
 
 impl Anchor {
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The snapshot shows the note's page (#950): its element is looked
+    /// for only there, never in a lookalike on another page.
+    pub(crate) fn on_page(&self, snapshot: &clast_browser_engine::PageSnapshot) -> bool {
+        clast_browser_protocol::same_page(&self.url, &snapshot.url)
+    }
+
     /// The DOM anchor to find the element by in `snapshot`'s page, when
     /// neither its semantic path nor its pinned ref can name it there. Only
     /// on the note's own origin: another site's lookalike is not it.
     pub(crate) fn dom_at(&self, snapshot: &clast_browser_engine::PageSnapshot) -> Option<&str> {
         if self.element.is_some()
             || snapshot.revision == self.pinned_revision
-            || self.origin == "unknown"
-            || crate::origin(&snapshot.url) != self.origin
+            || crate::origin(&self.url) == "unknown"
+            || crate::origin(&snapshot.url) != crate::origin(&self.url)
         {
             return None;
         }
@@ -98,7 +108,7 @@ impl Entry {
         Anchor {
             element: self.element.clone(),
             dom: self.dom.clone(),
-            origin: crate::origin(&self.note.url),
+            url: self.note.url.clone(),
             pinned_revision: self.note.revision,
             pinned_ref: self.note.r#ref.clone(),
         }
@@ -451,15 +461,17 @@ fn find_in(snapshot: &[(&str, [u8; 32], &str)], element: &Element) -> Option<Str
 pub(crate) fn markers<'a>(
     snapshot: &clast_browser_engine::PageSnapshot,
     targets: &'a [(String, Anchor)],
-) -> (
-    Vec<clast_browser_engine::MarkerTarget>,
-    Vec<(&'a str, &'a str)>,
-) {
+) -> Markers<'a> {
     let elements = elements(&snapshot.text);
     let mut by_dom = Vec::new();
+    let mut elsewhere = Vec::new();
     let markers = targets
         .iter()
         .filter_map(|(note, anchor)| {
+            if !anchor.on_page(snapshot) {
+                elsewhere.push(note.clone());
+                return None;
+            }
             if let Some(dom) = anchor.dom_at(snapshot) {
                 by_dom.push((note.as_str(), dom));
                 return None;
@@ -478,7 +490,21 @@ pub(crate) fn markers<'a>(
             })
         })
         .collect();
-    (markers, by_dom)
+    Markers {
+        markers,
+        by_dom,
+        elsewhere,
+    }
+}
+
+/// Where a tab's note markers go in one snapshot.
+pub(crate) struct Markers<'a> {
+    /// Markers found by the snapshot path or the pinned ref.
+    pub(crate) markers: Vec<clast_browser_engine::MarkerTarget>,
+    /// Notes whose element the engine must find by its DOM anchor.
+    pub(crate) by_dom: Vec<(&'a str, &'a str)>,
+    /// Notes pinned on another page than the snapshot's.
+    pub(crate) elsewhere: Vec<String>,
 }
 
 /// A note's label for an element only the picker named, from its DOM
@@ -576,7 +602,7 @@ mod tests {
         let anchor = Anchor {
             element: None,
             dom: Some("{}".into()),
-            origin: "http://a".into(),
+            url: "http://a/x".into(),
             pinned_revision: 2,
             pinned_ref: "e4".into(),
         };
@@ -597,6 +623,31 @@ mod tests {
             None,
             "the snapshot path comes first"
         );
+    }
+
+    /// #950: a note pinned on another page gets no marker, even where a
+    /// lookalike element is there, and is reported elsewhere.
+    #[test]
+    fn a_note_from_another_page_is_elsewhere_not_marked() {
+        let snapshot = |url: &str| clast_browser_engine::PageSnapshot {
+            url: url.into(),
+            text: PAGE.into(),
+            revision: 3,
+        };
+        let anchor = Anchor {
+            element: locate(PAGE, "e2"),
+            dom: None,
+            url: "http://a/settings?tab=projects".into(),
+            pinned_revision: 1,
+            pinned_ref: "e2".into(),
+        };
+        let targets = [("n1".to_owned(), anchor)];
+        let other = markers(&snapshot("http://a/backlog/ME-1"), &targets);
+        assert!(other.markers.is_empty(), "no lookalike marker");
+        assert_eq!(other.elsewhere, ["n1"]);
+        let back = markers(&snapshot("http://a/settings?tab=projects#x"), &targets);
+        assert_eq!(back.markers.len(), 1, "the marker reattaches");
+        assert!(back.elsewhere.is_empty());
     }
 
     #[test]

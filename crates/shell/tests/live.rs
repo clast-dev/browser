@@ -158,7 +158,7 @@ async fn an_agent_opened_first_tab_starts_dev_server_discovery() {
 }
 
 #[tokio::test]
-async fn notes_wait_without_an_agent_and_show_answer_captures_and_missing_elements() {
+async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() {
     let (_daemon, endpoint) = start_daemon().await;
     let base = fixtures(Arc::new(SlowPage::default())).await;
     let token = endpoint.token.as_deref().unwrap();
@@ -275,12 +275,46 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_missing_elemen
             .is_some_and(|tab| !tab.loading && tab.url == page)
     })
     .await;
-    agent.answer_note(&id, "Confirmation gone").await.unwrap();
-    // The new answer's image arrives after the list, off the request path.
+    // #950: on another page the note is elsewhere, not missing, and an
+    // agent cannot answer it there.
+    assert!(
+        session
+            .frame()
+            .note_elsewhere(&session.frame().notes().items()[0])
+    );
+    let err = agent.answer_note(&id, "Here?").await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::WrongPage), "{err}");
+
+    // Go to page brings the tab back to the note's page and opens it.
+    session
+        .act(Action::Notes(NotesAction::GoToPage(id.clone())))
+        .await
+        .unwrap();
     until(&mut session, |frame, _| {
-        frame.notes().missing(&frame.notes().items()[0]) && frame.notes().capture(&id).is_some()
+        let note = &frame.notes().items()[0];
+        frame
+            .active()
+            .is_some_and(|tab| !tab.loading && tab.url.ends_with("/notes"))
+            && frame.notes().opened() == Some(id.as_str())
+            && !frame.note_elsewhere(note)
     })
     .await;
+    agent.answer_note(&id, "Confirmed again").await.unwrap();
+    // The new answer's image arrives after the list, off the request path.
+    until(&mut session, |frame, _| {
+        let note = &frame.notes().items()[0];
+        note.answer
+            .as_ref()
+            .is_some_and(|a| a.text == "Confirmed again")
+            && frame.notes().capture(&id).is_some()
+    })
+    .await;
+    assert!(
+        !session
+            .frame()
+            .notes()
+            .missing(&session.frame().notes().items()[0])
+    );
     assert!(session.frame().notes().unavailable().is_none());
 }
 

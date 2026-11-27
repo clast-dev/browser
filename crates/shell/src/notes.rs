@@ -26,6 +26,9 @@ pub enum NotesAction {
     /// Show a note's element: scroll to it and outline it while the note
     /// stays open. `None` closes the open note.
     Open(Option<String>),
+    /// Navigate the note's tab back to the page it was pinned on and open
+    /// the note there (#950).
+    GoToPage(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -461,6 +464,19 @@ impl Session {
             }
             NotesAction::Open(id) => {
                 self.open_note(id).await;
+                return Ok(());
+            }
+            NotesAction::GoToPage(id) => {
+                let Some(note) = self.frame.notes.notes.iter().find(|note| note.note == id) else {
+                    return Ok(());
+                };
+                let (tab, url) = (Tab(note.tab.clone()), note.url.clone());
+                if self.frame.tabs.iter().any(|open| open.tab == tab) {
+                    self.frame.active = Some(tab.clone());
+                    self.start_load(tab, crate::Navigation::Submit(url)).await?;
+                    // The marker and outline return once the page loads.
+                    self.open_note(Some(id)).await;
+                }
                 return Ok(());
             }
             NotesAction::Queue { tab, text } => {

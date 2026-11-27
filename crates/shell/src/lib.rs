@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use clast_browser_sdk::{
-    Client, DevServerProject, Endpoint, Error, ErrorCode, Event, LoadState, Notice, Result, Role,
-    Subscription, Tab, TabSummary, Usage,
+    Client, DevServerProject, Endpoint, Error, ErrorCode, Event, LoadState, Note, Notice, Result,
+    Role, Subscription, Tab, TabSummary, Usage,
 };
 
 mod notes;
@@ -112,6 +112,16 @@ pub struct Frame {
 impl Frame {
     pub fn notes(&self) -> &NotesFrame {
         &self.notes
+    }
+
+    /// The note's tab shows another page than the one the note was pinned
+    /// on (#950): the panel offers to go back there instead of reporting
+    /// its element missing.
+    pub fn note_elsewhere(&self, note: &Note) -> bool {
+        self.tabs
+            .iter()
+            .find(|tab| tab.tab.0 == note.tab)
+            .is_some_and(|tab| !clast_browser_sdk::same_page(&tab.url, &note.url))
     }
 
     pub fn tabs(&self) -> &[FrameTab] {

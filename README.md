@@ -995,13 +995,18 @@ gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
    revision; the capture still shows the page as it is now. If the picker
    found an element without a snapshot path, the service uses its pinned
    ref in the original revision and reports it missing after navigation.
+   The element is looked for only on the note's page: its URL without the
+   fragment or tracking parameters (`utm_*`, `gclid`, ...). On another page
+   the answer fails with `wrong_page`, naming the note's URL, and captures
+   nothing; navigate back, then answer.
 5. The person resolves the note, or reopens it (`open` again, keeping the
    last answer).
 
 With the `markers` capability, `Client::set_note_markers(tab, note_ids)`
 replaces the tab's badges. Pass an empty list to clear them. The reply lists
 `drawn` for badges in view, `hidden` for connected anchors without a visible
-badge and `missing` for notes without a resolved live anchor. If the page
+badge, `missing` for notes without a resolved live anchor on their page, and
+`elsewhere` for notes pinned on another page than the tab's current one. If the page
 changes during placement, the service resolves the anchors once more before
 returning `stale_revision` on a second race. Hosted WebKit draws the badges
 in a native view and clears them on navigation. See

@@ -352,8 +352,11 @@ impl Shell {
         let id = note.note.clone();
         let resolved = note.status == NoteStatus::Resolved;
         let opened = self.frame.notes().opened() == Some(id.as_str());
-        let missing = self.frame.notes().missing(note);
+        // On another page the element is not missing, only elsewhere (#950).
+        let elsewhere = self.frame.note_elsewhere(note);
+        let missing = !elsewhere && self.frame.notes().missing(note);
         let open = (!opened).then(|| id.clone());
+        let go_to = id.clone();
         let tab = Tab(note.tab.clone());
         div()
             .id(SharedString::from(format!("note-{id}")))
@@ -396,6 +399,36 @@ impl Shell {
                     }),
             )
             .child(div().text_sm().whitespace_normal().child(note.text.clone()))
+            .when(elsewhere, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("On {}", note.url)),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("note-go-{id}")))
+                                .small()
+                                .outline()
+                                .label("Go to page")
+                                .disabled(!self.can_act())
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    // The card around it opens the note on click.
+                                    cx.stop_propagation();
+                                    let action = NotesAction::GoToPage(go_to.clone());
+                                    shell.send(Action::Notes(action), cx);
+                                })),
+                        ),
+                )
+            })
             .when_some(
                 self.notes
                     .pinned
