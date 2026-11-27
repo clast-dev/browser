@@ -2696,6 +2696,8 @@ async fn select_tab_shows_a_tab_and_input_needs_it_on_screen() {
         "paste",
         "pick",
         "select_tab",
+        // #967: describing a journaled input's target never wakes a view.
+        "describe",
     ];
     let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
         .await

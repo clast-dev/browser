@@ -163,6 +163,9 @@ pub enum Capability {
     SelectTab,
     /// Mouse input at points in an element's frame ([`Context::pointer`]).
     Pointer,
+    /// Read the label, text and test id of the element behind a ref
+    /// ([`Context::describe`]).
+    Describe,
 }
 
 impl Capability {
@@ -196,6 +199,7 @@ impl Capability {
             Capability::Anchor => "anchor",
             Capability::SelectTab => "select_tab",
             Capability::Pointer => "pointer",
+            Capability::Describe => "describe",
         }
     }
 }
@@ -241,6 +245,25 @@ const ANCHOR_JS: &str = include_str!("anchor.js");
 /// [`ANCHOR_JS`] as one expression to evaluate.
 pub fn anchor_expression() -> &'static str {
     ANCHOR_JS.trim_end().trim_end_matches(';')
+}
+
+/// What a person reads to find an element again (#967): one engine-neutral
+/// JavaScript function expression, `(element) => JSON string`, whose JSON
+/// is a [`Described`]. See the script's header for what each field holds.
+const DESCRIBE_JS: &str = include_str!("describe.js");
+
+/// [`DESCRIBE_JS`] as one expression to evaluate.
+pub fn describe_expression() -> &'static str {
+    DESCRIBE_JS.trim_end().trim_end_matches(';')
+}
+
+/// The element behind a ref as [`Context::describe`] reads it. Page text,
+/// so untrusted; each field is short and absent when the element has none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct Described {
+    pub label: Option<String>,
+    pub text: Option<String>,
+    pub test_id: Option<String>,
 }
 
 /// Longest anchor an engine keeps; a longer one (a page with a very deep
@@ -1128,6 +1151,13 @@ pub trait Context: Send + Sync + 'static {
     fn is_visible(&self, tab: &TabId, r: &str) -> impl Future<Output = Result<bool>> + Send {
         let _ = (tab, r);
         async { Err(EngineError::Unsupported(Capability::Locate)) }
+    }
+
+    /// The label, a short slice of text and the test id of the element
+    /// behind `r`, so an audit event can name it beyond its role and name.
+    fn describe(&self, tab: &TabId, r: &str) -> impl Future<Output = Result<Described>> + Send {
+        let _ = (tab, r);
+        async { Err(EngineError::Unsupported(Capability::Describe)) }
     }
 
     /// Makes every ref issued for the tab so far stale, as a navigation

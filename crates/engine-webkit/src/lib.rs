@@ -14,8 +14,8 @@ mod picker;
 mod pointer;
 
 use clast_browser_engine::{
-    Area, Capability, Chord, Context, Engine, EngineError, Located, MarkerPlacement, MarkerTarget,
-    PageSnapshot, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo,
+    Area, Capability, Chord, Context, Described, Engine, EngineError, Located, MarkerPlacement,
+    MarkerTarget, PageSnapshot, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -71,6 +71,7 @@ impl WebKitEngine {
         Capability::Markers,
         Capability::Anchor,
         Capability::Locate,
+        Capability::Describe,
     ];
 }
 
@@ -632,6 +633,14 @@ impl Context for WebKitContext {
                 page::is_visible(view, delegate.clone(), r, reply);
             },
         )
+        .await
+    }
+
+    async fn describe(&self, tab: &TabId, r: &str) -> Result<Described> {
+        let r = r.to_owned();
+        lifecycle::with_tab(self.id, tab, "describe", move |view, delegate, reply| {
+            page::describe(view, delegate.clone(), r, reply);
+        })
         .await
     }
 

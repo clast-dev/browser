@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use clast_browser_engine::Described;
 use clast_browser_protocol::settings::{Key, Parsed, Setting};
 use clast_browser_protocol::{
     Condition, ErrorBody, ErrorCode, JournalCursor, JournalDay, JournalEvent, JournalOutcome,
@@ -568,6 +569,23 @@ impl Pending {
         })
     }
 
+    /// Adds what the engine read from the change's target to the event's
+    /// target; the scrub in [`Pending::finish`] still applies to it.
+    pub(crate) fn describe(&mut self, described: Described) {
+        let Described {
+            label,
+            text,
+            test_id,
+        } = described;
+        if label.is_none() && text.is_none() && test_id.is_none() {
+            return;
+        }
+        let target = self.event.target.get_or_insert_default();
+        target.label = label;
+        target.text = text;
+        target.test_id = test_id;
+    }
+
     pub(crate) fn finish(
         self,
         session: &Session,
@@ -606,6 +624,30 @@ impl Pending {
         );
         scrub(&mut event, &values, redactor.as_deref());
         Some(event)
+    }
+}
+
+/// The tab and ref of a change that acts on one element, the target its
+/// event names.
+pub(crate) fn target_ref(op: &Op) -> Option<(&str, &str)> {
+    match op {
+        Op::Click { tab, r#ref }
+        | Op::Type { tab, r#ref, .. }
+        | Op::Fill { tab, r#ref, .. }
+        | Op::SelectOption { tab, r#ref, .. }
+        | Op::Upload { tab, r#ref, .. }
+        | Op::Pointer { tab, r#ref, .. }
+        | Op::Press {
+            tab,
+            r#ref: Some(r#ref),
+            ..
+        }
+        | Op::Paste {
+            tab,
+            r#ref: Some(r#ref),
+            ..
+        } => Some((tab, r#ref)),
+        _ => None,
     }
 }
 
@@ -756,7 +798,8 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
             input_field(&mut t.name, true);
             input_field(&mut t.label, true);
             input_field(&mut t.text, true);
-            input_field(&mut t.test_id, false);
+            // Page-controlled and cut short, as label and text are.
+            input_field(&mut t.test_id, true);
             css_field(&mut t.css);
             if *t == JournalTarget::default() {
                 *target = None;
@@ -1453,6 +1496,62 @@ mod tests {
         let target = parsed.target.unwrap();
         assert!(target.name.is_none());
         assert_eq!(target.css.as_deref(), Some(SECRET_MARK));
+    }
+
+    #[test]
+    fn a_described_target_keeps_its_label_and_drops_text_with_a_typed_value() {
+        let journal = Journal::new(Path::new("/unused"), &[]);
+        let session = Session::default();
+        let fill = Op::Fill {
+            tab: "t1".into(),
+            r#ref: "e1".into(),
+            text: "fictional-typed-value".into(),
+        };
+        let mut pending =
+            Pending::new(&journal, &session, "w1", Some("t1"), &fill, None, None).unwrap();
+        pending.describe(Described {
+            label: Some("Email".into()),
+            text: None,
+            test_id: Some("email".into()),
+        });
+        let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
+        let target = event.target.unwrap();
+        assert_eq!(target.label.as_deref(), Some("Email"));
+        assert_eq!(target.test_id.as_deref(), Some("email"));
+
+        let click = Op::Click {
+            tab: "t1".into(),
+            r#ref: "e2".into(),
+        };
+        let mut pending =
+            Pending::new(&journal, &session, "w1", Some("t1"), &click, None, None).unwrap();
+        pending.describe(Described {
+            label: Some("Send".into()),
+            text: Some("Send to fictional-typed-value".into()),
+            test_id: None,
+        });
+        let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
+        let target = event.target.unwrap();
+        assert_eq!(target.label.as_deref(), Some("Send"));
+        assert_eq!(target.text, None, "text with the typed value is dropped");
+
+        // A test id cut short inside a long typed value is dropped too.
+        let long = "fictional-long-token-".repeat(5);
+        let fill = Op::Fill {
+            tab: "t1".into(),
+            r#ref: "e3".into(),
+            text: long.clone(),
+        };
+        Pending::new(&journal, &session, "w1", Some("t1"), &fill, None, None).unwrap();
+        let mut pending =
+            Pending::new(&journal, &session, "w1", Some("t1"), &click, None, None).unwrap();
+        pending.describe(Described {
+            label: None,
+            text: None,
+            test_id: Some(format!("row-{}", &long[..60])),
+        });
+        let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
+        assert_eq!(event.target, None, "{:?}", event.target);
     }
 
     #[test]

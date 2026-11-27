@@ -1,0 +1,17 @@
+<!doctype html>
+<title>Journal targets</title>
+<label>Email <input id="email" /></label>
+<button data-testid="send-button" aria-label="Send the form">Send <span id="echo"></span></button>
+<!-- The 64-unit text cut falls inside the emoji's surrogate pair. -->
+<button data-testid="long">
+	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀
+</button>
+<button onclick="this.remove()">Remove me</button>
+<!-- In an attribute only: page text with one hangs the accessibility tree. -->
+<button id="lone">Lone surrogate</button>
+<script>
+	lone.dataset.testid = 'x\uD800y';
+	email.oninput = () => {
+		echo.textContent = email.value;
+	};
+</script>

@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 use crate::{
-    Area, Bounds, Capability, Chord, CloseReason, Context, Dialog, DialogKind, EVENT_BUFFER,
-    Engine, EngineError, HeldKey, LoadState, Located, PageSnapshot, PointFrame, Pointer, Result,
-    Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, UploadFile,
+    Area, Bounds, Capability, Chord, CloseReason, Context, Described, Dialog, DialogKind,
+    EVENT_BUFFER, Engine, EngineError, HeldKey, LoadState, Located, PageSnapshot, PointFrame,
+    Pointer, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo,
+    TabLifecycle, TabLifecycleEvent, TabObserver, UploadFile,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -397,6 +397,16 @@ impl Context for FakeContext {
                 _ => Err(EngineError::UnknownRef(r.into())),
             }
         })?
+    }
+
+    /// The canned button: its text, and the test id `fake-button`.
+    async fn describe(&self, tab: &TabId, r: &str) -> Result<Described> {
+        self.is_visible(tab, r).await?;
+        Ok(Described {
+            label: None,
+            text: Some("Fake button".into()),
+            test_id: Some("fake-button".into()),
+        })
     }
 
     async fn pick_start(&self, tab: &TabId) -> Result<()> {

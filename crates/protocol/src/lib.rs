@@ -414,6 +414,11 @@ pub enum HostOp {
     IsVisible {
         r#ref: String,
     },
+    /// The label, text and test id of the element behind `ref`; answers
+    /// [`HostResult::Described`]. Hosts that declare `describe`.
+    Describe {
+        r#ref: String,
+    },
     Wake,
     /// Shows the tab in the host's window without activating the app or
     /// taking focus from the person's frontmost app; answers once the
@@ -557,6 +562,15 @@ pub enum HostResult {
     /// Answers [`HostOp::IsVisible`].
     Visible {
         visible: bool,
+    },
+    /// Answers [`HostOp::Describe`]; page text, each field short.
+    Described {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test_id: Option<String>,
     },
     /// Answers [`HostOp::Fill`]: the value the field then holds.
     Filled {

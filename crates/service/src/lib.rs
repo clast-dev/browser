@@ -1069,7 +1069,7 @@ impl<E: Engine> Service<E> {
                     Op::NoteClaim { .. } | Op::NoteRelease { .. } => {
                         // A client that hangs up gives up on the reply: its
                         // claims end now, not when a slow check finishes.
-                        let dispatched = AtomicBool::new(false);
+                        let dispatched = Dispatch::default();
                         let run = self.run(grant, conn, op, &dispatched);
                         tokio::pin!(run);
                         loop {
@@ -1606,9 +1606,10 @@ impl<E: Engine> Service<E> {
                 }
                 _ => None,
             };
-            // Set once the call reaches the engine: a refusal before then
-            // ran nothing, whatever its code.
-            let dispatched = AtomicBool::new(false);
+            let dispatched = Dispatch {
+                describe: audit.is_some(),
+                ..Dispatch::default()
+            };
             let (mut result, notice, pending) = match receipt {
                 Err(refused) => (Err(refused), None, None),
                 Ok(pending) => {
@@ -1643,12 +1644,15 @@ impl<E: Engine> Service<E> {
                 Grant::Pairing => (None, None),
             };
             if let Some(pending) = pending {
-                pending.finish(&result, dispatched.load(Ordering::Relaxed));
+                pending.finish(&result, dispatched.reached.load(Ordering::Relaxed));
             }
-            if let (Grant::Workspace(w, _), Some(audit)) = (grant, audit)
-                && let Some(event) = audit.finish(&w.events.journal, &result, retained)
-            {
-                self.journal.append(event).await;
+            if let (Grant::Workspace(w, _), Some(mut audit)) = (grant, audit) {
+                if let Some(described) = lock(&dispatched.described).take() {
+                    audit.describe(described);
+                }
+                if let Some(event) = audit.finish(&w.events.journal, &result, retained) {
+                    self.journal.append(event).await;
+                }
             }
             let result = match result {
                 Ok(reply) => Outcome::Ok(reply),
@@ -1727,14 +1731,13 @@ impl<E: Engine> Service<E> {
     /// [`Service::run_op`], with a workflow's secrets redacted from every
     /// way it can answer, including the refusals before any step runs; and
     /// any call on a tab a secret workflow typed in with those values
-    /// redacted from its errors, dialogs and logs. `dispatched` is set once
-    /// the call reaches the engine.
+    /// redacted from its errors, dialogs and logs.
     async fn run(
         &self,
         grant: &Grant<Ctx<E::Context>>,
         conn: u64,
         mut op: Op,
-        dispatched: &AtomicBool,
+        dispatched: &Dispatch,
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
         let workflow = match &op {
             Op::Workflow { secrets, .. } => secrets::Redactor::new(secrets),
@@ -1760,7 +1763,7 @@ impl<E: Engine> Service<E> {
         grant: &Grant<Ctx<E::Context>>,
         conn: u64,
         op: Op,
-        dispatched: &AtomicBool,
+        dispatched: &Dispatch,
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
         let (ws, access, mut op) = match (grant, op) {
             (Grant::Pairing, op) => return (self.pair(op).await, None),
@@ -2033,12 +2036,22 @@ impl<E: Engine> Service<E> {
             Op::NoteAnswer { note, .. } => lock(&ws.notes).client_tab(epoch, note),
             op => needs_page(op).map(|t| client_tab(t.to_owned(), epoch)),
         };
-        // The operation itself reloads an unloaded tab; tell the client
-        // that its page state is gone.
-        dispatched.store(true, Ordering::Relaxed);
-        let (result, reload) =
-            clast_browser_engine::reporting_reload(self.executing(ws, &context, epoch, conn, op))
-                .await;
+        // The operation itself reloads an unloaded tab (or the description
+        // before it does); tell the client that its page state is gone.
+        dispatched.reached.store(true, Ordering::Relaxed);
+        let (result, reload) = clast_browser_engine::reporting_reload(async {
+            if dispatched.describe
+                && let Some((tab, target)) = journal::target_ref(&op)
+            {
+                let tab = TabId(tab.to_owned());
+                let read = context.describe(&tab, target);
+                if let Ok(Ok(described)) = tokio::time::timeout(DESCRIBE_DEADLINE, read).await {
+                    *lock(&dispatched.described) = Some(described);
+                }
+            }
+            self.executing(ws, &context, epoch, conn, op).await
+        })
+        .await;
         let crashed = match &result {
             Err(e) => Some(e),
             Ok(Reply::Workflow(report)) => report.failed.as_ref().map(|f| &f.error),
@@ -4561,6 +4574,22 @@ fn screenshot_reply(shot: clast_browser_engine::Screenshot) -> Reply {
         }),
     }
 }
+
+/// What [`Service::run_op`] tells its caller about a call as it runs.
+#[derive(Default)]
+pub(crate) struct Dispatch {
+    /// Set once the call reaches the engine: a refusal before then ran
+    /// nothing, whatever its code.
+    reached: AtomicBool,
+    /// Set by the caller of a journaled change: read its target's label,
+    /// text and test id just before the change runs (#967).
+    describe: bool,
+    described: std::sync::Mutex<Option<clast_browser_engine::Described>>,
+}
+
+/// How long a journaled change waits for its target's description; a
+/// slower engine leaves the event with role and name only.
+const DESCRIBE_DEADLINE: Duration = Duration::from_millis(500);
 
 /// The tab an operation names.
 fn tab_of(op: &mut Op) -> Option<&mut String> {

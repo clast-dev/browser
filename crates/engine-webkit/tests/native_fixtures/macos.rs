@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use clast_browser_engine::{
-    Area, Capability, Context, Engine, EngineError, Located, Result, TabEventKind, TabId,
+    Area, Capability, Context, Described, Engine, EngineError, Located, Result, TabEventKind, TabId,
 };
 use clast_browser_engine_webkit::WebKitEngine;
 use objc2::rc::{Retained, autoreleasepool};
@@ -497,6 +497,52 @@ async fn exercise_hosted_page(context: &impl Context, tab: &TabId, state: &str) 
     context.type_text(tab, ref_of(field), "Ada").await?;
     let typed = context.snapshot(tab).await?;
     assert!(typed.text.contains("Hello Ada"), "{state}: {}", typed.text);
+
+    // #967: the label, text and test id an audit event names a target by.
+    context
+        .navigate(tab, &fixture_url("journal-targets.html"))
+        .await?;
+    let targets = context.snapshot(tab).await?;
+    let line = |name: &str| {
+        targets
+            .text
+            .lines()
+            .find(|line| line.contains(name))
+            .unwrap_or_else(|| panic!("{state}: snapshot missing {name}: {}", targets.text))
+    };
+    let button = context
+        .describe(tab, ref_of(line("button \"Send the form\"")))
+        .await?;
+    assert_eq!(
+        button,
+        Described {
+            label: Some("Send the form".into()),
+            text: Some("Send".into()),
+            test_id: Some("send-button".into()),
+        },
+        "{state}"
+    );
+    let field = context
+        .describe(tab, ref_of(line("textbox \"Email\"")))
+        .await?;
+    assert_eq!(field.label.as_deref(), Some("Email"), "{state}");
+    assert!(
+        matches!(
+            context.describe(tab, "e999999").await,
+            Err(EngineError::UnknownRef(_))
+        ),
+        "{state}"
+    );
+    // A removed element's ref is stale, not described from memory.
+    let removed = ref_of(line("button \"Remove me\""));
+    context.click(tab, removed).await?;
+    assert!(
+        matches!(
+            context.describe(tab, removed).await,
+            Err(EngineError::StaleRef(_))
+        ),
+        "{state}"
+    );
     Ok(())
 }
 
@@ -532,6 +578,7 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         Capability::Markers,
         Capability::Anchor,
         Capability::Locate,
+        Capability::Describe,
     ];
     let advertised = engine.capabilities();
     assert!(

@@ -810,6 +810,14 @@ impl HostedViews {
             HostOp::IsVisible { r#ref } => HostResult::Visible {
                 visible: ctx.is_visible(page, r#ref).await?,
             },
+            HostOp::Describe { r#ref } => {
+                let described = ctx.describe(page, r#ref).await?;
+                HostResult::Described {
+                    label: described.label,
+                    text: described.text,
+                    test_id: described.test_id,
+                }
+            }
             HostOp::SelectTab => {
                 self.select(&call.tab, page, call).await?;
                 HostResult::Done

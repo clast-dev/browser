@@ -19,11 +19,11 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
-    Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Dialog, DialogKind,
-    EVENT_BUFFER, ElementShot, Engine, EngineError, Level, LoadState, Located, NetworkRequest,
-    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal, Result, Screenshot,
-    SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver, Usage,
+    Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Described, Dialog,
+    DialogKind, EVENT_BUFFER, ElementShot, Engine, EngineError, Level, LoadState, Located,
+    NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal, Result,
+    Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, Usage,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -52,6 +52,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Markers,
     Capability::Anchor,
     Capability::Locate,
+    Capability::Describe,
     Capability::SelectTab,
     Capability::Budget,
     Capability::Takeover,
@@ -84,6 +85,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::Markers,
     Capability::Anchor,
     Capability::Locate,
+    Capability::Describe,
     Capability::SelectTab,
 ];
 
@@ -702,6 +704,7 @@ impl HostedContext {
         // before a wake may have been replaced meanwhile.
         let declared = match op {
             wire::HostOp::FindAnchor { .. } => Some(Capability::Anchor),
+            wire::HostOp::Describe { .. } => Some(Capability::Describe),
             wire::HostOp::Locate { .. } | wire::HostOp::IsVisible { .. } => {
                 Some(Capability::Locate)
             }
@@ -741,6 +744,7 @@ impl HostedContext {
             }
             wire::HostOp::Click { r#ref }
             | wire::HostOp::IsVisible { r#ref }
+            | wire::HostOp::Describe { r#ref }
             | wire::HostOp::Type { r#ref, .. }
             | wire::HostOp::Fill { r#ref, .. }
             | wire::HostOp::SelectOption { r#ref, .. }
@@ -1587,6 +1591,30 @@ impl Context for HostedContext {
         };
         match self.page_call(tab, op).await?.result {
             wire::HostResult::Visible { visible } => Ok(visible),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Never wakes a sleeping view: describing is optional, and the input
+    /// it precedes decides for itself whether to wake ([`Self::input_call`]).
+    async fn describe(&self, tab: &TabId, r: &str) -> Result<Described> {
+        self.lacks(Capability::Describe)?;
+        if self.shared.lock().tab(tab)?.asleep {
+            return Err(EngineError::ViewNotMounted(tab.0.clone()));
+        }
+        let op = wire::HostOp::Describe {
+            r#ref: r.to_owned(),
+        };
+        match self.reported_call(tab, op).await?.result {
+            wire::HostResult::Described {
+                label,
+                text,
+                test_id,
+            } => Ok(Described {
+                label,
+                text,
+                test_id,
+            }),
             other => Err(unexpected(&other)),
         }
     }

@@ -10,7 +10,8 @@ use std::ptr;
 use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::{
-    Area, Capability, EngineError, Located, PageSnapshot, Result, SelectedOption,
+    Area, Capability, Described, EngineError, Located, PageSnapshot, Result, SelectedOption,
+    describe_expression,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly};
@@ -786,6 +787,43 @@ pub(crate) fn is_visible(
             Visibility::Ok { visible } => Ok(visible),
             Visibility::Stale if previously_issued => Err(EngineError::StaleRef(reference)),
             Visibility::Stale => Err(EngineError::UnknownRef(reference)),
+        });
+        let _ = reply.send(result);
+    });
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum Description {
+    Ok { described: String },
+    Stale,
+}
+
+/// The label, text and test id of the element behind `reference`.
+pub(crate) fn describe(
+    view: &WKWebView,
+    delegate: Retained<NavigationDelegate>,
+    reference: String,
+    reply: Sender<Result<Described>>,
+) {
+    let Some(number) = ref_number(&reference) else {
+        let _ = reply.send(Err(EngineError::UnknownRef(reference)));
+        return;
+    };
+    let revision = delegate.revision();
+    let previously_issued = was_issued(view, number);
+    let script = format!(
+        "(() => {{ const node = globalThis.__clastPage?.nodes.get({number}); \
+         return JSON.stringify(node?.isConnected ? {{ status: 'ok', described: ({})(node) }} \
+         : {{ status: 'stale' }}); }})()",
+        describe_expression()
+    );
+    evaluate_script(view, &script, move |result| {
+        let result = result.and_then(|json| match parse(&json)? {
+            _ if delegate.revision() != revision => Err(EngineError::StaleRef(reference)),
+            Description::Ok { described } => parse(&described),
+            Description::Stale if previously_issued => Err(EngineError::StaleRef(reference)),
+            Description::Stale => Err(EngineError::UnknownRef(reference)),
         });
         let _ = reply.send(result);
     });

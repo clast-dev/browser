@@ -23,11 +23,11 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area, BodyContent, Capability, Chord, CloseReason, ConsoleMessage, Context, Dialog, DialogKind,
-    ElementShot, Engine, EngineError, HeldKey, Located, NetworkRequest, PageSnapshot, PickedRefs,
-    PointFrame, Pointer, Recorded, Recording, ResponseBody, Result, Screenshot, SelectedOption,
-    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver,
-    TraceSummary, UploadFile, Usage, anchor_expression,
+    Area, BodyContent, Capability, Chord, CloseReason, ConsoleMessage, Context, Described, Dialog,
+    DialogKind, ElementShot, Engine, EngineError, HeldKey, Located, NetworkRequest, PageSnapshot,
+    PickedRefs, PointFrame, Pointer, Recorded, Recording, ResponseBody, Result, Screenshot,
+    SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver, TraceSummary, UploadFile, Usage, anchor_expression, describe_expression,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -67,6 +67,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Pick,
     Capability::Anchor,
     Capability::Takeover,
+    Capability::Describe,
 ];
 
 use cdp::{Browser, Cdp, CdpError, Routed};
@@ -2524,6 +2525,36 @@ impl Context for ChromiumContext {
             return Err(EngineError::StaleRef(r.to_owned()));
         }
         Ok(seen? == "visible")
+    }
+
+    async fn describe(&self, tab: &TabId, r: &str) -> Result<Described> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.busy.lock().await;
+        let revision = tab.revision.get();
+        let node = self.element(&tab, r).await?;
+        let group = "clast-describe";
+        let function = format!(
+            "function () {{ return this.isConnected ? ({})(this) : 'detached'; }}",
+            describe_expression()
+        );
+        let json = async {
+            let object = self.isolated_element(&tab, r, node, group).await?;
+            self.on_isolated(&tab, &object, &function, json!([])).await
+        }
+        .await;
+        let _ = self
+            .call(
+                &tab,
+                "Runtime.releaseObjectGroup",
+                json!({ "objectGroup": group }),
+            )
+            .await;
+        let json = json?;
+        if tab.revision.get() != revision || json == "detached" {
+            return Err(EngineError::StaleRef(r.to_owned()));
+        }
+        serde_json::from_str(&json)
+            .map_err(|e| EngineError::Engine(format!("invalid describe result: {e}")))
     }
 
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {

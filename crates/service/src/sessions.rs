@@ -270,7 +270,7 @@ fn unix_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use crate::Dispatch;
     use std::time::Duration;
 
     use clast_browser_engine::Context as _;
@@ -289,12 +289,7 @@ mod tests {
         let ws = service.find_session("w1").await.unwrap();
         let grant = Grant::Workspace(ws.clone(), Access::Agent);
         let opened = service
-            .run_op(
-                &grant,
-                1,
-                Op::OpenTab { url: None },
-                &AtomicBool::new(false),
-            )
+            .run_op(&grant, 1, Op::OpenTab { url: None }, &Dispatch::default())
             .await;
         assert!(matches!(opened.0, Ok(Reply::Tab { .. })));
         let context = ws.binding.lock().await.context.as_ref().unwrap().1.clone();
@@ -321,7 +316,7 @@ mod tests {
         >,
     ) -> String {
         let grant = Grant::Workspace(ws.clone(), Access::Agent);
-        let dispatched = AtomicBool::new(false);
+        let dispatched = Dispatch::default();
         let op = Op::OpenTab { url: None };
         match service.run_op(&grant, 1, op, &dispatched).await.0 {
             Ok(Reply::Tab { tab }) => tab,
@@ -409,7 +404,7 @@ mod tests {
         let ws = service.find_session("w1").await.unwrap();
         let grant = Grant::Workspace(ws.clone(), Access::Agent);
         let settling = ws.session.settling.lock().await;
-        let dispatched = AtomicBool::new(false);
+        let dispatched = Dispatch::default();
         let list = service.run_op(&grant, 1, Op::ListTabs, &dispatched);
         tokio::pin!(list);
         let waited = tokio::time::timeout(Duration::from_millis(50), &mut list).await;
@@ -434,12 +429,7 @@ mod tests {
         let grant = Grant::Workspace(ws.clone(), Access::Agent);
         let run = |op| {
             let (service, grant) = (&service, &grant);
-            async move {
-                service
-                    .run_op(grant, 1, op, &AtomicBool::new(false))
-                    .await
-                    .0
-            }
+            async move { service.run_op(grant, 1, op, &Dispatch::default()).await.0 }
         };
         assert!(matches!(run(Op::ListTabs).await, Ok(Reply::Tabs { .. })));
 

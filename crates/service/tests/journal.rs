@@ -130,6 +130,10 @@ async fn only_done_agent_changes_are_recorded_and_only_the_owner_reads_them() {
     assert!(events[0].at <= events[3].at);
     assert_eq!(events[1].value.as_deref(), Some("{value_1}"));
     assert_eq!(events[2].file_count, Some(1));
+    // #967: the engine's description of the target fills its locators.
+    let upload = events[2].target.as_ref().unwrap();
+    assert_eq!(upload.test_id.as_deref(), Some("fake-button"));
+    assert_eq!(upload.text.as_deref(), Some("Fake button"));
     assert_eq!(events[3].url.as_deref(), Some("https://fixture.test:8443"));
     assert_eq!(
         agent.journal_list().await.unwrap_err().code(),

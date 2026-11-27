@@ -363,7 +363,7 @@ operation to exercise.
   per-tab base, which a reattaching host raises to the tab's last revision, so
   a tab's revision only grows. `HostCall.revision` uses the host's numbering.
   The service sends it with `click`, `type`, `fill`, `select_option`,
-  `is_visible`, and `press` and `paste` with a ref,
+  `is_visible`, `describe`, and `press` and `paste` with a ref,
   rooted snapshots, element screenshots and `set_markers` with anchors.
 - `engine-hosted` depends on `protocol` as well as `engine` (the host call and
   event types are its interface); it does no I/O. The service owns the host
@@ -374,7 +374,11 @@ operation to exercise.
   `set_markers` and `wake`. A host that declares `locate` also answers
   `locate` (the first element a CSS selector matches, as `found`; a
   selector that does not parse answers `bad_request`) and `is_visible`
-  (as `visible`), so workflow selectors and waits run as on Chromium. An element `screenshot` reply can include
+  (as `visible`), so workflow selectors and waits run as on Chromium. A
+  host that declares `describe` answers `describe` with the label, text
+  and test id of the element behind a ref (as `described`), which the
+  service puts in an agent change's audit event; without it, the event
+  names the element by role and name only. An element `screenshot` reply can include
   `element: { rect, style, content }`: the frame from the same geometry
   helpers as `place`, and the content box in the CSS-scale PNG. The
   service binds that frame to the tab, ref and revision to make the

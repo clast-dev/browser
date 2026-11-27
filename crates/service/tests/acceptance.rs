@@ -632,6 +632,68 @@ async fn journal_records_only_the_agent_fill_and_click_and_omits_the_value() {
     assert_ne!(fill.id, click.id);
 }
 
+// #967
+
+#[tokio::test]
+async fn journal_targets_carry_label_text_and_test_id() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent
+        .open_tab(Some(&format!("{base}/journal-targets.html")))
+        .await
+        .unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap().content.text;
+    let button = ref_of(&snap, r#"button "Send the form""#);
+    let field = ref_of(&snap, r#"textbox "Email""#);
+    let value = "fictional-typed-address";
+    agent.click(&tab, &button).await.unwrap();
+    agent.fill(&tab, &field, value).await.unwrap();
+    // The button's text now holds the filled value.
+    agent.click(&tab, &button).await.unwrap();
+    let long = ref_of(&snap, r#"button "aaaa"#);
+    agent.click(&tab, &long).await.unwrap();
+    let lone = ref_of(&snap, r#"button "Lone surrogate""#);
+    agent.click(&tab, &lone).await.unwrap();
+    let day = journal_day_with_events(&mut owner, 6).await;
+    let path = service
+        .state
+        .path()
+        .join("state/journal")
+        .join(format!("{}-{}.jsonl", day.day, day.session));
+    let file = std::fs::read_to_string(path).unwrap();
+    assert!(!file.contains(value), "{file}");
+    let events: Vec<clast_browser_sdk::JournalEvent> = file
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let [_open, click, fill, again, long, lone] = events.as_slice() else {
+        panic!("expected six journal events: {events:?}");
+    };
+    // A lone surrogate the page put in a string becomes U+FFFD.
+    let lone = lone.target.as_ref().unwrap();
+    assert_eq!(lone.test_id.as_deref(), Some("x\u{FFFD}y"));
+    assert_eq!(lone.text.as_deref(), Some("Lone surrogate"));
+    // A cut inside a surrogate pair drops the half, not the description.
+    let long = long.target.as_ref().unwrap();
+    assert_eq!(long.test_id.as_deref(), Some("long"));
+    assert_eq!(long.text.as_deref(), Some("a".repeat(63).as_str()));
+    let click = click.target.as_ref().unwrap();
+    assert_eq!(click.test_id.as_deref(), Some("send-button"));
+    assert_eq!(click.label.as_deref(), Some("Send the form"));
+    assert_eq!(click.text.as_deref(), Some("Send"));
+    let fill = fill.target.as_ref().unwrap();
+    assert_eq!(fill.label.as_deref(), Some("Email"), "{fill:?}");
+    let again = again.target.as_ref().unwrap();
+    assert_eq!(again.test_id.as_deref(), Some("send-button"));
+    assert_eq!(again.text, None, "text holding the filled value is dropped");
+}
+
 async fn journal_day_with_events(owner: &mut Client, expected: u64) -> JournalDay {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
