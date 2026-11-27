@@ -76,7 +76,7 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
 - The service exits on its own after `service.exit_idle_after` (default
   30 minutes, `off` never) with no session and no connected client.
 
-#### Installed: the OS starts it (#933)
+#### Installed: the OS starts it
 
 `clast-browser install-service` hands the socket to the operating system,
 which starts `clast-browser serve` on the first connection and keeps the
@@ -149,7 +149,7 @@ Limits:
   no tab: each keeps its id, URL and title, and its next call starts
   Chromium again, loads it and says so (`reloaded`). Its cookies, storage,
   history, console and network logs and refs are gone (cookies and storage
-  persist only with #942). The sleep itself is not announced. Every idle
+  do not persist yet). The sleep itself is not announced. Every idle
   timer (tab unloading, this sleep, sessions settling) counts only time the
   machine was awake: a laptop that slept for an hour wakes with its clocks
   where they were.
@@ -1295,7 +1295,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-Run the suite as one `cargo test` from `browser/`. The fake engine is a
+Run the suite as one `cargo test` from the repository root. The fake engine is a
 dev-dependency feature of `service`, `cli` and `mcp`, so a separate
 `cargo build`, or `cargo test -p` on a crate without that dev-dependency
 (`view`, the engines), builds the engine and every crate above it again
@@ -1306,8 +1306,8 @@ the in-memory fake engine; `crates/service/tests/hosted.rs` does the same for
 hosted workspaces, with the fake engine behind an `sdk::host` connection. `crates/service/tests/acceptance.rs` starts the real
 service with real Chromium against the pages in `fixtures/`, served from the
 test. `crates/engine/tests/dependency_direction.rs` keeps the crate graph to
-`sdk → protocol ← service → engine ← engine-chromium` (and `engine-hosted`). The `browser` CI workflow
-runs these checks when `browser/` changes.
+`sdk → protocol ← service → engine ← engine-chromium` (and `engine-hosted`). CI runs these checks
+on every pull request.
 
 ## Licences and advisories
 

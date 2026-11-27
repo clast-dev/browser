@@ -58,7 +58,7 @@ jobs:
       - name: Pinned Chromium and its libraries
         timeout-minutes: 10
         run: |
-          exe="$(cargo run -q --locked --bin clast-browserd -- --install)"
+          exe="$(cargo run -q --locked --bin clast-browser -- serve --install)"
           if ldd "$exe" | grep -q 'not found'; then
             deps="$(sed -E 's/ *\([^)]*\)//g; s/ *\|.*//' "$(dirname "$exe")/deb.deps" | tr '\n' ' ')"
             sudo apt-get update -qq
@@ -71,10 +71,10 @@ jobs:
             echo "CLAST_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
           fi
 
+      # `cargo test` builds the binaries the tests spawn; a separate
+      # `cargo build` would compile them again without the fake engine.
       - name: Build and test
-        run: |
-          cargo build --locked
-          cargo test --locked
+        run: cargo test --locked
 
   # Licences and RustSec advisories over the Linux and macOS graphs; policy in
   # deny.toml and about.toml.

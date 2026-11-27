@@ -17,7 +17,7 @@
 //!
 //! `--install` only downloads the current Chromium build and prints its path.
 //! Settings also come from environment
-//! variables or from `DIR/settings.toml` (see `browser/README.md`). A flag
+//! variables or from `DIR/settings.toml` (see `README.md`). A flag
 //! wins over the variable, the variable over the file, the file over the
 //! default. A
 //! bad value, or an unknown key in the file, refuses the start with

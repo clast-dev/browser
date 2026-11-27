@@ -7,6 +7,8 @@ This file is the source of truth for Claude Code and Codex; `CLAUDE.md` imports 
 Everything here is public. Never commit or write in an issue, PR or commit
 message anything from the private Clast product: internal issue numbers, links
 to private `clast-dev` repositories, hostnames, credentials or customer data.
+Issue numbers from #600 to #999 that already appear in code comments and
+`docs/` refer to the earlier private tracker; leave them, and never add new ones.
 
 ## Branches and PRs
 
