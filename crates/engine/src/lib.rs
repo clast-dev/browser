@@ -1022,7 +1022,9 @@ pub trait Context: Send + Sync + 'static {
     }
 
     /// Unloads every tab that no call has used for `idle` and that no call
-    /// is using now, to free its memory. An unloaded tab keeps its id, URL,
+    /// is using now, to free its memory. A tab that got input (a click,
+    /// pointer, typing, a key, an upload) since its last navigation is
+    /// spared until it navigates again. An unloaded tab keeps its id, URL,
     /// title, recorded console and network entries, and its ref counter;
     /// its page state (form input, scroll, script state, history) is gone.
     /// The next operation that needs its page loads it again (blank for a

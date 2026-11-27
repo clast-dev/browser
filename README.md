@@ -90,7 +90,9 @@ Limits:
   30 s). A page stuck in script fails with `timeout` instead of hanging its
   client.
 - A tab no call has used for 10 minutes is unloaded to free its memory
-  (`--unload-idle-after 90s`, or `off`). It stays listed with its last URL
+  (`--unload-idle-after 90s`, or `off`). A tab that got input since its
+  last navigation (a click, typing, a key, an upload) is never unloaded by
+  this timer; only the opt-in `--max-loaded-tabs` cap can unload it. It stays listed with its last URL
   and title, and keeps its recorded console and network entries. The next
   call that needs the page loads it again (blank before a navigation) and
   its response carries a `reloaded` notice (`Client::take_notice`): form

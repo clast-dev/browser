@@ -640,6 +640,9 @@ struct Tab {
     closing: AtomicBool,
     /// When a call last needed the page; idle unloading reads it.
     last_used: std::sync::Mutex<Instant>,
+    /// The revision that last got input ([`Tab::mark_input`]); `u64::MAX`
+    /// for none. The idle timer never unloads a touched tab (#939).
+    input_at: AtomicU64,
     /// A trace runs in this tab's session; unloading would lose it.
     tracing: std::sync::atomic::AtomicBool,
     /// The running recording, if any; unloading would end it.
@@ -699,6 +702,17 @@ fn lock_button(tab: &Tab) -> std::sync::MutexGuard<'_, pointer::Button> {
 impl Tab {
     fn touch(&self) {
         *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    /// Input is about to reach the page. Recorded against the revision
+    /// before it, so input that navigates leaves the new page untouched.
+    fn mark_input(&self) {
+        self.input_at.store(self.revision.get(), Ordering::Relaxed);
+    }
+
+    /// Whether the page got input since its last navigation.
+    fn touched(&self) -> bool {
+        self.input_at.load(Ordering::Relaxed) == self.revision.get()
     }
 
     fn idle_for(&self, now: Instant) -> Duration {
@@ -1032,14 +1046,21 @@ impl Shared {
     /// meanwhile waits on that lock, never on the whole registry. Returns
     /// whether it unloaded. Runs as its own task: a parked tab is always
     /// settled, even when the call that started the unload is dropped.
-    async fn unload(self: &Arc<Self>, id: &str, target: &str, idle: Duration) -> bool {
+    /// `by_timer` spares a touched tab: only the loaded-tab cap unloads one.
+    async fn unload(
+        self: &Arc<Self>,
+        id: &str,
+        target: &str,
+        idle: Duration,
+        by_timer: bool,
+    ) -> bool {
         let (this, id, target) = (self.clone(), id.to_owned(), target.to_owned());
-        tokio::spawn(async move { this.unload_now(&id, &target, idle).await })
+        tokio::spawn(async move { this.unload_now(&id, &target, idle, by_timer).await })
             .await
             .unwrap_or(false)
     }
 
-    async fn unload_now(&self, id: &str, target: &str, idle: Duration) -> bool {
+    async fn unload_now(&self, id: &str, target: &str, idle: Duration, by_timer: bool) -> bool {
         // Shown while it is parked; refreshed below once no call can
         // change the page.
         let Ok((url, title)) = self.target_info(target).await else {
@@ -1049,7 +1070,8 @@ impl Shared {
         let _held = restoring.clone().lock_owned().await;
         let mut tab = {
             let mut registry = self.tabs.lock().await;
-            if !matches!(registry.get(id), Some(Slot::Live(t)) if t.target == target && unused(t, idle))
+            if !matches!(registry.get(id), Some(Slot::Live(t))
+                if t.target == target && unused(t, idle) && !(by_timer && t.touched()))
             {
                 return false;
             }
@@ -1201,7 +1223,7 @@ impl Shared {
             };
             // Unloaded or not (a call took it meanwhile), it is not tried
             // again; the count is taken anew.
-            self.unload(&id, &target, Duration::ZERO).await;
+            self.unload(&id, &target, Duration::ZERO, false).await;
             tried.insert(id);
         }
     }
@@ -1396,6 +1418,7 @@ impl Shared {
             log,
             recorder,
             last_used: std::sync::Mutex::new(Instant::now()),
+            input_at: AtomicU64::new(u64::MAX),
             tracing: Default::default(),
             recording: Mutex::default(),
             picking: Default::default(),
@@ -1456,6 +1479,7 @@ impl Shared {
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
         let node = self.element(tab, r).await?;
+        tab.mark_input();
         static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
         let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         // Its own group: a release deferred past a dialog must not free a
@@ -2052,14 +2076,16 @@ impl Context for ChromiumContext {
             .await
             .iter()
             .filter_map(|(id, slot)| match slot {
-                Slot::Live(t) if unused(t, idle) => Some((id.clone(), t.target.clone())),
+                Slot::Live(t) if unused(t, idle) && !t.touched() => {
+                    Some((id.clone(), t.target.clone()))
+                }
                 _ => None,
             })
             .collect();
         idle_tabs.sort_by_key(|(id, _)| tab_number(id));
         let mut unloaded = Vec::new();
         for (id, target) in idle_tabs {
-            if self.unload(&id, &target, idle).await {
+            if self.unload(&id, &target, idle, true).await {
                 unloaded.push(TabId(id));
             }
         }
@@ -2382,6 +2408,7 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let node = self.element(&tab, r).await?;
+        tab.mark_input();
         let target = json!({ "backendNodeId": node });
         self.on_element(&tab, r, "DOM.scrollIntoViewIfNeeded", target.clone())
             .await?;
@@ -2424,6 +2451,7 @@ impl Context for ChromiumContext {
     ) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
+        tab.mark_input();
         self.point(&tab, r, pointer, frame).await
     }
 
@@ -2561,6 +2589,7 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let node = self.element(&tab, r).await?;
+        tab.mark_input();
         self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
             .await?;
         self.element(&tab, r).await?;
@@ -2582,12 +2611,14 @@ impl Context for ChromiumContext {
                 .await?;
             self.element(&tab, r).await?;
         }
+        tab.mark_input();
         self.press_keys(&tab, key, busy).await
     }
 
     async fn key_down(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
+        tab.mark_input();
         // Recorded first: a call dropped midway still gets the key released.
         let modifiers = {
             let mut held = lock_held(&tab);
@@ -2681,6 +2712,7 @@ impl Context for ChromiumContext {
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
         let node = self.element(&tab, r).await?;
+        tab.mark_input();
         self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
             .await?;
         let group = "clast-fill";
@@ -2727,6 +2759,7 @@ impl Context for ChromiumContext {
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
         let node = self.element(&tab, r).await?;
+        tab.mark_input();
         self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
             .await?;
         let group = "clast-select";
@@ -2768,6 +2801,7 @@ impl Context for ChromiumContext {
                 .await?;
             self.element(&tab, r).await?;
         }
+        tab.mark_input();
         // The payload goes in as a JSON literal, which is valid JavaScript.
         let payload = serde_json::to_string(text).expect("a string serializes");
         let context = self.isolated_world(&tab).await?;
@@ -3751,6 +3785,40 @@ mod tests {
 
         tokio::time::sleep(2 * idle).await;
         assert_eq!(context.unload_idle(idle).await.unwrap(), [tab]);
+    }
+
+    /// A tab that got input keeps its page past the idle timer until it
+    /// navigates; the loaded-tab cap still unloads it (#939).
+    #[tokio::test]
+    async fn the_idle_timer_spares_a_tab_that_got_input() {
+        let (_chromium, context) = launched().await;
+        let page = "data:text/html,%3Cp%3Eone%3C/p%3E";
+        let tab = context.open_tab(Some(page)).await.unwrap();
+        let idle = Duration::from_millis(200);
+        let key: Chord = "a".parse().unwrap();
+        context.press(&tab, None, &key).await.unwrap();
+
+        tokio::time::sleep(2 * idle).await;
+        assert!(
+            context.unload_idle(idle).await.unwrap().is_empty(),
+            "touched"
+        );
+
+        context
+            .navigate(&tab, "data:text/html,%3Cp%3Etwo%3C/p%3E")
+            .await
+            .unwrap();
+        tokio::time::sleep(2 * idle).await;
+        assert_eq!(
+            context.unload_idle(idle).await.unwrap(),
+            std::slice::from_ref(&tab),
+            "a navigation clears it"
+        );
+
+        context.press(&tab, None, &key).await.unwrap();
+        context.set_max_loaded_tabs(Some(1)).unwrap();
+        context.open_tab(None).await.unwrap();
+        assert_eq!(context.usage().await.unwrap().unloaded_tabs, 1, "the cap");
     }
 
     /// A page that opens an alert 50 ms after it loads, and records any key

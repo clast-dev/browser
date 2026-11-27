@@ -2932,7 +2932,15 @@ async fn an_idle_tab_unloads_and_its_next_call_reloads_it() {
         "a loaded tab answers without notice"
     );
 
+    // Input keeps the page past the timer (#939), until it navigates.
     let unload = || tokio::time::sleep(Duration::from_secs(3));
+    unload().await;
+    let kept = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(kept.contains(r#"heading "Count: 1""#), "{kept}");
+    assert_eq!(ws.take_notice(), None, "touched: still loaded");
+    ws.navigate(&tab, &url).await.unwrap();
+    let before = ws.snapshot(&tab).await.unwrap().content.text;
+    let button = ref_of(&before, r#"button "Add one""#);
     unload().await;
 
     // Listing does not need the page: still listed, not reloaded.
@@ -2958,12 +2966,11 @@ async fn an_idle_tab_unloads_and_its_next_call_reloads_it() {
     let after = ws.snapshot(&tab).await.unwrap().content.text;
     assert!(
         after.contains(r#"heading "Count: 0""#),
-        "page state is gone: {after}"
+        "the page reloaded: {after}"
     );
     assert_eq!(ws.take_notice(), None, "loaded again: no second notice");
     let fresh = ref_of(&after, r#"button "Add one""#);
     assert_ne!(fresh, button, "ref numbers are never reused");
-    ws.click(&tab, &fresh).await.unwrap();
 
     // A navigation does not load the old page first.
     unload().await;

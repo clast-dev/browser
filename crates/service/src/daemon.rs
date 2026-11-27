@@ -30,7 +30,8 @@
 //! `--window-size` sets the viewport of new tabs (Chromium's default is 800x600).
 //! `--unload-idle-after` unloads a tab no call has used for that long
 //! (`500ms`, `90s`, `10m`; default `10m`, `off` never); its next call
-//! reloads it and says so.
+//! reloads it and says so. A tab that got input since its last navigation
+//! is never unloaded by this timer.
 //! `--max-loaded-tabs` caps each workspace's loaded tabs (default `off`:
 //! no cap).
 //! Opening or reloading a tab past it unloads the workspace's least recently
