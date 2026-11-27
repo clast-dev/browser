@@ -126,7 +126,11 @@ fn resolve_settings(
         report: Vec::new(),
     };
     for (key, flag) in Key::ALL.into_iter().zip(flags) {
-        let env = std::env::var(key.env()).ok().filter(|v| !v.is_empty());
+        let Some(name) = key.env() else {
+            // View settings are read live by the host and by config queries.
+            continue;
+        };
+        let env = std::env::var(name).ok().filter(|v| !v.is_empty());
         let (setting, parsed) = settings::resolve(key, flag.as_deref(), env.as_deref(), &file)
             .map_err(|e| e.to_string())?;
         match (key, parsed) {
@@ -230,6 +234,7 @@ fn parse_args() -> Result<Mode, String> {
             text(scan_ports),
             text(port_range),
             text(service_exit_idle_after),
+            None, // view.cursor_ref_actions has no startup flag
         ],
     )?;
     Ok(Mode::Serve(Args {

@@ -24,7 +24,7 @@
 //! clast-browser receipt ID               # what became of a change sent with --action ID
 //! clast-browser config list              # each setting, its value and its source
 //! clast-browser config get KEY           # tabs.max_loaded
-//! clast-browser config set KEY VALUE     # writes settings.toml for the next start
+//! clast-browser config set KEY VALUE     # writes settings.toml
 //! clast-browser sessions list            # one line per workspace, see below
 //! clast-browser sessions end ID          # ends it after 10 s, unless cancelled
 //! clast-browser sessions cancel-end ID   # restores a session that is ending
@@ -53,7 +53,8 @@
 //! `config` reads the running service's settings with the owner token; with
 //! no service running it shows `settings.toml` in the state directory and
 //! the defaults. `config set` checks the value and rewrites that file in one
-//! rename; the service reads it at its next start.
+//! rename. Startup settings take effect at the next service start. The shell
+//! reads `view.cursor_ref_actions` before each ref action.
 //!
 //! `sessions` uses the owner token from the state directory, so it needs
 //! no `CLAST_BROWSER_TOKEN`. `list` prints one tab-separated line per
@@ -466,7 +467,7 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
 
 /// `config list|get|set`. `list` and `get` ask the running service, which
 /// knows its flags and variables; with none running they show the file
-/// and the defaults. `set` writes the file for the next start.
+/// and the defaults. `set` writes the file.
 async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     let failed = |e: &dyn std::fmt::Display| Failure::Config(e.to_string());
     let state_dir = endpoint
@@ -475,7 +476,12 @@ async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         .ok_or_else(|| Failure::Config("set CLAST_BROWSER_STATE_DIR or HOME".into()));
     if let ["config", "set", key, value] = args {
         settings::set(state_dir?, key, value).map_err(|e| failed(&e))?;
-        println!("{key} = {value}; takes effect on the next clast-browserd start");
+        let when = if settings::Key::from_name(key) == Some(settings::Key::CursorRefActions) {
+            "the next hosted ref action"
+        } else {
+            "the next clast-browserd start"
+        };
+        println!("{key} = {value}; takes effect on {when}");
         return Ok(());
     }
     if let ["config", "get", key] = args

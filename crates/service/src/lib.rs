@@ -25,7 +25,7 @@ use clast_browser_engine::{
     BodyContent, Capability, Chord, Context, Engine, EngineError, PointFrame, Pointer, Refusal,
     TabId,
 };
-use clast_browser_protocol::settings::Setting;
+use clast_browser_protocol::settings::{self, Key, Setting};
 use clast_browser_protocol::{
     Area, BUILD_ID, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog,
     DialogKind, ErrorBody, ErrorCode, Joinable, Level, NetworkLog, NetworkRequest, Notice, Op,
@@ -142,7 +142,7 @@ pub type Relaunch<E> = Box<
 >;
 
 pub struct Config<E> {
-    /// Where raw traces and recordings go, each kind in its own directory.
+    /// The state directory, holding live settings and the trace and recording directories.
     pub files_dir: PathBuf,
     /// Cap on loaded tabs for each workspace ([`Context::set_max_loaded_tabs`]).
     pub max_loaded_tabs: Option<usize>,
@@ -1743,8 +1743,14 @@ impl<E: Engine> Service<E> {
                 return (self.revive_session(&id).await.map(|()| Reply::Done), None);
             }
             (Grant::Owner, Op::Settings) => {
-                let settings = self.settings.clone();
-                return (Ok(Reply::Settings { settings }), None);
+                let mut values = self.settings.clone();
+                let key = Key::CursorRefActions;
+                values.retain(|setting| setting.key != key.name());
+                let file = settings::File::read(&self.files_dir).unwrap_or_default();
+                if let Ok((value, _)) = settings::resolve(key, None, None, &file) {
+                    values.push(value);
+                }
+                return (Ok(Reply::Settings { settings: values }), None);
             }
             (Grant::Owner, _) => return (Err(forbidden("an owner token cannot use pages")), None),
             (Grant::Workspace(..), Op::CreateWorkspace { .. }) => {

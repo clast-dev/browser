@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use clast_browser_sdk::host::{
     HostCall, HostCalls, HostElementShot, HostEvent, HostOp, HostResult, HostSender, MarkerTarget,
     MouseEvent, ViewState,
 };
+use clast_browser_sdk::settings::{File, Key};
 use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, LoadState, Tab};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -85,10 +87,13 @@ pub(super) struct HostedViews {
     pub(super) mounted: Notify,
     /// Where the agents' pointer is, for the app's overlay.
     pub(super) cursor: AgentCursor,
+    state_dir: Option<PathBuf>,
 }
 
 /// How long `select_tab` waits for the app to mount the tab's view.
 const SELECT_WAIT: Duration = Duration::from_secs(5);
+/// Bound the extra WebKit round trip even if the page is busy.
+const CURSOR_LOOKUP_WAIT: Duration = Duration::from_millis(75);
 
 struct Delivery {
     updates: broadcast::Receiver<(TabId, TabMetadata)>,
@@ -209,7 +214,11 @@ impl Answer {
 }
 
 impl HostedViews {
-    pub(super) fn new(context: WebKitContext, events: broadcast::Sender<ViewEvent>) -> Self {
+    pub(super) fn new(
+        context: WebKitContext,
+        events: broadcast::Sender<ViewEvent>,
+        state_dir: Option<PathBuf>,
+    ) -> Self {
         let delivery = AsyncMutex::new(Delivery {
             updates: context.tab_updates(),
             picks: context
@@ -223,6 +232,7 @@ impl HostedViews {
             delivery,
             mounted: Notify::new(),
             cursor: AgentCursor::new(),
+            state_dir,
         }
     }
 
@@ -700,6 +710,12 @@ impl HostedViews {
                 "the call expired before it ran".into(),
             ));
         }
+        let aimed = self.aim_ref_cursor(call, page, mark).await;
+        if call.expired() {
+            return Err(EngineError::HostUnavailable(
+                "the call expired before it ran".into(),
+            ));
+        }
         let mut captured = None;
         let outcome = match &call.call {
             HostOp::Navigate { url } => ctx.navigate(page, url).await.map(|()| HostResult::Done)?,
@@ -718,7 +734,16 @@ impl HostedViews {
                 }
             }
             HostOp::Click { r#ref } => {
-                ctx.click(page, r#ref).await?;
+                if let Some(at) = aimed {
+                    self.cursor
+                        .show_ref(mark, &call.tab, page, Pointer::Press(at));
+                }
+                let clicked = ctx.click(page, r#ref).await;
+                if let Some(at) = aimed {
+                    self.cursor
+                        .show_ref(mark, &call.tab, page, Pointer::Release(at));
+                }
+                clicked?;
                 HostResult::Done
             }
             HostOp::Type { r#ref, text } => {
@@ -831,6 +856,49 @@ impl HostedViews {
             }
         };
         Answer::after_page_call(tab, outcome, captured, ctx.tab_metadata(page).await)
+    }
+
+    async fn aim_ref_cursor(&self, call: &HostCall, page: &TabId, mark: u64) -> Option<[f64; 2]> {
+        let reference = match &call.call {
+            HostOp::Click { r#ref }
+            | HostOp::Type { r#ref, .. }
+            | HostOp::Fill { r#ref, .. }
+            | HostOp::SelectOption { r#ref, .. } => r#ref,
+            HostOp::Press { r#ref: Some(r), .. } | HostOp::Paste { r#ref: Some(r), .. } => r,
+            _ => return None,
+        };
+        let file = self
+            .state_dir
+            .as_deref()
+            .and_then(|dir| File::read(dir).ok());
+        if file
+            .as_ref()
+            .and_then(|file| file.get(Key::CursorRefActions))
+            == Some("off")
+        {
+            self.cursor.hide_ref(&call.tab);
+            return None;
+        }
+        // Reading placement must never scroll or send input. The action
+        // itself still handles offscreen targets, refusals, and stale refs.
+        let placement = self
+            .context
+            .place(page, reference, vec![[0.5, 0.5]], true, true, false);
+        let placed = tokio::time::timeout(CURSOR_LOOKUP_WAIT, placement)
+            .await
+            .ok()?
+            .ok()?;
+        let at = *placed.points.first()?;
+        if call.expired() {
+            return None;
+        }
+        let delay =
+            self.cursor
+                .show_ref(mark, &call.tab, page, Pointer::Aim(at, placed.frame.rect));
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        Some(at)
     }
 
     async fn open(&self, url: Option<&str>, base: u64) -> clast_browser_engine::Result<HostedTab> {

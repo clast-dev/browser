@@ -39,7 +39,8 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
          sessions.keep_settled\t24h\tdefault\n\
          newtab.scan_ports\ton\tdefault\n\
          newtab.port_range\t3000-9999\tdefault\n\
-         service.exit_idle_after\t30m\tdefault\n"
+         service.exit_idle_after\t30m\tdefault\n\
+         view.cursor_ref_actions\ton\tdefault\n"
     );
     assert!(err.contains("no service"), "{err}");
 
@@ -80,7 +81,7 @@ async fn list_asks_a_running_service_for_its_effective_values() {
         source,
     };
     let config = Config {
-        files_dir: state.join("files"),
+        files_dir: state.to_path_buf(),
         // The fake engine has no tab cap; the service only reports these.
         max_loaded_tabs: None,
         relaunch: None,
@@ -105,11 +106,18 @@ async fn list_asks_a_running_service_for_its_effective_values() {
          tabs.exit_idle_after\t30m\tdefault\n\
          tabs.max_loaded\t2\tflag\n\
          sessions.settle_after\t60m\tdefault\n\
-         sessions.keep_settled\t24h\tdefault\n"
+         sessions.keep_settled\t24h\tdefault\n\
+         view.cursor_ref_actions\ton\tdefault\n"
     );
     assert!(err.is_empty(), "{err}");
     let (code, out, _) = run(state, &["config", "get", "tabs.max_loaded"]).await;
     assert_eq!((code, out.as_str()), (0, "2\tflag\n"));
+    let key = "view.cursor_ref_actions";
+    let (code, out, err) = run(state, &["config", "set", key, "off"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("next hosted ref action"), "{out}");
+    let (code, out, _) = run(state, &["config", "get", key]).await;
+    assert_eq!((code, out.as_str()), (0, "off\tfile\n"));
 
     // Only the owner reads them; an agent's workspace token cannot.
     let socket = state.join("browser.sock");

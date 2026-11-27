@@ -1,5 +1,6 @@
 //! `settings.toml` in the service's state directory: the settings
-//! `clast-browserd` reads at start and `clast-browser config` edits.
+//! `clast-browser config` edits. The daemon reads its settings at start.
+//! The hosted view reads `view.cursor_ref_actions` for each ref action.
 //!
 //! ```toml
 //! [tabs]
@@ -14,10 +15,13 @@
 //! [newtab]
 //! scan_ports = "on"           # or "off"
 //! port_range = "3000-9999"    # inclusive
+//!
+//! [view]
+//! cursor_ref_actions = "on"  # or "off": show the cursor only for pointer input
 //! ```
 //!
-//! The sections are `sessions`, `tabs`, `journal`, `view` and `newtab`;
-//! `sessions`, `tabs` and `newtab` have keys. An unknown section or key,
+//! The sections are `sessions`, `tabs`, `journal`, `view`, `newtab` and
+//! `service`. An unknown section or key,
 //! or a bad value, is [`Invalid`], naming the key, and the service refuses to start. Each
 //! setting comes from its flag, else its environment variable, else the
 //! file, else its default ([`resolve`]).
@@ -43,10 +47,11 @@ pub enum Key {
     ScanPorts,
     PortRange,
     ServiceExitIdleAfter,
+    CursorRefActions,
 }
 
 impl Key {
-    pub const ALL: [Key; 8] = [
+    pub const ALL: [Key; 9] = [
         Key::UnloadIdleAfter,
         Key::ExitIdleAfter,
         Key::MaxLoaded,
@@ -55,6 +60,7 @@ impl Key {
         Key::ScanPorts,
         Key::PortRange,
         Key::ServiceExitIdleAfter,
+        Key::CursorRefActions,
     ];
 
     /// `section.key`, as the file and `clast-browser config` name it.
@@ -68,12 +74,13 @@ impl Key {
             Key::ScanPorts => "newtab.scan_ports",
             Key::PortRange => "newtab.port_range",
             Key::ServiceExitIdleAfter => "service.exit_idle_after",
+            Key::CursorRefActions => "view.cursor_ref_actions",
         }
     }
 
     /// The `clast-browserd` flag that sets it.
-    pub fn flag(self) -> &'static str {
-        match self {
+    pub fn flag(self) -> Option<&'static str> {
+        Some(match self {
             Key::UnloadIdleAfter => "--unload-idle-after",
             Key::ExitIdleAfter => "--exit-idle-after",
             Key::MaxLoaded => "--max-loaded-tabs",
@@ -82,12 +89,13 @@ impl Key {
             Key::ScanPorts => "--scan-ports",
             Key::PortRange => "--port-range",
             Key::ServiceExitIdleAfter => "--service-exit-idle-after",
-        }
+            Key::CursorRefActions => return None,
+        })
     }
 
     /// The environment variable that sets it.
-    pub fn env(self) -> &'static str {
-        match self {
+    pub fn env(self) -> Option<&'static str> {
+        Some(match self {
             Key::UnloadIdleAfter => "CLAST_BROWSER_UNLOAD_IDLE_AFTER",
             Key::ExitIdleAfter => "CLAST_BROWSER_EXIT_IDLE_AFTER",
             Key::MaxLoaded => "CLAST_BROWSER_MAX_LOADED_TABS",
@@ -96,7 +104,8 @@ impl Key {
             Key::ScanPorts => "CLAST_BROWSER_SCAN_PORTS",
             Key::PortRange => "CLAST_BROWSER_PORT_RANGE",
             Key::ServiceExitIdleAfter => "CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER",
-        }
+            Key::CursorRefActions => return None,
+        })
     }
 
     pub fn default_text(self) -> &'static str {
@@ -106,7 +115,7 @@ impl Key {
             Key::MaxLoaded => "off",
             Key::SettleAfter => "60m",
             Key::KeepSettled => "24h",
-            Key::ScanPorts => "on",
+            Key::ScanPorts | Key::CursorRefActions => "on",
             Key::PortRange => "3000-9999",
             Key::ServiceExitIdleAfter => "30m",
         }
@@ -130,7 +139,7 @@ impl Key {
                 _ => Err(format!("wants a time from 1h to 30d; got {text:?}")),
             },
             Key::MaxLoaded => parse_count(text).map(Parsed::Count),
-            Key::ScanPorts => match text {
+            Key::ScanPorts | Key::CursorRefActions => match text {
                 "on" => Ok(Parsed::Switch(true)),
                 "off" => Ok(Parsed::Switch(false)),
                 _ => Err(format!("wants on or off; got {text:?}")),
@@ -318,10 +327,10 @@ pub fn resolve(
     env: Option<&str>,
     file: &File,
 ) -> Result<(Setting, Parsed), Invalid> {
-    let (text, source, named) = if let Some(text) = flag {
-        (text, Source::Flag, key.flag())
-    } else if let Some(text) = env {
-        (text, Source::Env, key.env())
+    let (text, source, named) = if let Some((text, name)) = flag.zip(key.flag()) {
+        (text, Source::Flag, name)
+    } else if let Some((text, name)) = env.zip(key.env()) {
+        (text, Source::Env, name)
     } else if let Some(text) = file.get(key) {
         (text, Source::File, key.name())
     } else {

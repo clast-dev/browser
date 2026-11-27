@@ -74,9 +74,20 @@ impl AppKitHost {
         socket: &Path,
         token: &str,
     ) -> impl Future<Output = Result<Self>> + Send + 'static {
+        Self::connect_with_state_dir(mtm, socket, token, None)
+    }
+
+    /// Connects with the state directory holding the live view settings.
+    pub fn connect_with_state_dir(
+        mtm: MainThreadMarker,
+        socket: &Path,
+        token: &str,
+        state_dir: Option<&Path>,
+    ) -> impl Future<Output = Result<Self>> + Send + 'static {
         let engine = WebKitEngine::new(mtm);
         let socket = socket.to_owned();
         let token = token.to_owned();
+        let state_dir = state_dir.map(Path::to_owned);
         async move {
             let context = engine.create_context().await.map_err(engine_error)?;
             // The app shows one tab at a time; input to the others, which
@@ -86,7 +97,7 @@ impl AppKitHost {
                 Host::connect(socket, &token, "webkit", &declared_capabilities()).await?;
             let (events, receiver) = broadcast::channel(64);
             let _ = events.send(ViewEvent::Attached);
-            let views = Arc::new(HostedViews::new(context, events));
+            let views = Arc::new(HostedViews::new(context, events, state_dir));
             let (requests, local) = mpsc::channel(8);
             let task = tokio::spawn(views.clone().serve(calls, sender, local));
             Ok(Self {
@@ -156,7 +167,7 @@ impl AppKitHost {
 
     /// The agent cursor's overlay: a click-through view that shows the
     /// agents' pointer, its presses and the element it acts in, over the
-    /// tab that last got pointer input. Put it above the view the tabs are
+    /// tab that last got pointer input or a ref action. Put it above the view the tabs are
     /// mounted in, in the same window, and keep it on that view's frame; it
     /// hides itself while there is nothing to show. Call it again for the
     /// same view. Screenshots never contain the overlay.
@@ -177,7 +188,7 @@ impl AppKitHost {
     /// Hides the agent cursor in `tab`: call it when a person takes the
     /// tab over (`Event::TakenOver`), which the host does not hear of.
     /// Navigation, sleep, close and [`ViewHost::unmount`] hide it by
-    /// themselves. A pointer call that was already running does not show
+    /// themselves. An input call that was already running does not show
     /// it again.
     pub fn clear_agent_cursor(&self, tab: &Tab) {
         if let Some(views) = self.views.upgrade() {

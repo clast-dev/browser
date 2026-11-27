@@ -1,8 +1,7 @@
 //! The agent cursor over a hosted tab (#818): a click-through view the app
-//! puts above its page view. It shows the pointer events this host
-//! dispatched for the agents, drawn by `clast-browser-cursor`, and is no
-//! part of the page: the page cannot see it, and screenshots, which render
-//! web content only, never contain it.
+//! puts above its page view. It shows the agents' pointer and ref actions,
+//! drawn by `clast-browser-cursor`. The overlay lives outside the page,
+//! so screenshots of web content never contain it.
 //!
 //! [`AgentCursor`] is the cursor's state, fed from the host's calls on any
 //! thread. [`Overlay`] draws it on AppKit's thread while it is visible.
@@ -68,6 +67,7 @@ struct State {
     epoch: u64,
     /// The service tab the cursor is in, and its native page.
     owner: Option<(String, TabId)>,
+    ref_action: bool,
     cursor: Cursor,
 }
 
@@ -104,14 +104,35 @@ impl AgentCursor {
         self.state().cleared.get(tab).copied().unwrap_or(0)
     }
 
-    /// The call marked `mark` dispatched `pointer` in `tab`. Ignored if the
-    /// tab's cursor was cleared since the mark.
     pub(crate) fn show(&self, mark: u64, tab: &str, page: &TabId, pointer: Pointer) {
+        self.show_input(mark, tab, page, pointer, false);
+    }
+
+    /// Show a ref action. For an aim, returns how long to let it reach the target.
+    pub(crate) fn show_ref(
+        &self,
+        mark: u64,
+        tab: &str,
+        page: &TabId,
+        pointer: Pointer,
+    ) -> Duration {
+        self.show_input(mark, tab, page, pointer, true)
+    }
+
+    /// Show `pointer` in `tab`, unless its cursor was cleared since `mark`.
+    fn show_input(
+        &self,
+        mark: u64,
+        tab: &str,
+        page: &TabId,
+        pointer: Pointer,
+        ref_action: bool,
+    ) -> Duration {
         let now = self.now();
-        {
+        let delay = {
             let mut state = self.state();
             if state.cleared.get(tab).copied().unwrap_or(0) != mark {
-                return;
+                return Duration::ZERO;
             }
             let owned = state
                 .owner
@@ -120,16 +141,21 @@ impl AgentCursor {
             if !owned {
                 // A release never shows a hidden cursor.
                 if matches!(pointer, Pointer::Release(_) | Pointer::Lift) {
-                    return;
+                    return Duration::ZERO;
                 }
                 state.cursor.clear();
                 state.epoch += 1;
                 state.owner = Some((tab.to_owned(), page.clone()));
             }
+            state.ref_action = ref_action;
             let point = |[x, y]: [f64; 2]| [x as f32, y as f32];
             let cursor = &mut state.cursor;
+            let mut delay = Duration::ZERO;
             match pointer {
-                Pointer::Aim(at, rect) => cursor.aim(point(at), rect.map(|v| v as f32), now),
+                Pointer::Aim(at, rect) => {
+                    delay =
+                        Duration::from_secs_f64(cursor.aim(point(at), rect.map(|v| v as f32), now));
+                }
                 Pointer::Move(at) => cursor.move_to(point(at), now),
                 Pointer::Press(at) => cursor.press(point(at), now),
                 Pointer::Drag(at) => cursor.drag(point(at), now),
@@ -140,8 +166,20 @@ impl AgentCursor {
                     }
                 }
             }
-        }
+            delay
+        };
         self.wake();
+        delay
+    }
+
+    /// Turning ref cues off leaves an existing pointer cursor alone.
+    pub(crate) fn hide_ref(&self, tab: &str) {
+        let mut state = self.state();
+        if state.ref_action && state.owner.as_ref().is_some_and(|(owner, _)| owner == tab) {
+            state.hide();
+            drop(state);
+            self.wake();
+        }
     }
 
     /// Hides `tab`'s cursor: its page navigated, went away or left its
@@ -153,9 +191,7 @@ impl AgentCursor {
             if state.owner.as_ref().is_none_or(|(owner, _)| owner != tab) {
                 return;
             }
-            state.owner = None;
-            state.cursor.clear();
-            state.epoch += 1;
+            state.hide();
         }
         self.wake();
     }
@@ -179,6 +215,14 @@ impl AgentCursor {
                 overlay.wake();
             }
         });
+    }
+}
+
+impl State {
+    fn hide(&mut self) {
+        self.owner = None;
+        self.cursor.clear();
+        self.epoch += 1;
     }
 }
 
@@ -857,5 +901,29 @@ mod tests {
             Pointer::Release([60., 50.]),
         );
         assert_eq!(cursor.shown(), shown("t1", [60., 50.], false));
+    }
+
+    #[test]
+    fn hiding_ref_cues_leaves_pointer_input_visible() {
+        let cursor = AgentCursor::new();
+        let page = TabId("view-1".into());
+        let mark = cursor.mark("t1");
+        let aim = Pointer::Aim([40., 50.], [0., 0., 100., 100.]);
+        let delay = cursor.show_ref(mark, "t1", &page, aim);
+        assert!(!delay.is_zero());
+        cursor.hide_ref("t1");
+        assert_eq!(cursor.shown(), None);
+        cursor.show(mark, "t1", &page, aim);
+        cursor.hide_ref("t1");
+        assert_eq!(cursor.shown(), shown("t1", [40., 50.], false));
+
+        cursor.clear("t1");
+        assert!(cursor.show_ref(mark, "t1", &page, aim).is_zero());
+        cursor.show_ref(mark, "t1", &page, Pointer::Press([40., 50.]));
+        assert_eq!(
+            cursor.shown(),
+            None,
+            "a cleared ref action cannot reshow it"
+        );
     }
 }

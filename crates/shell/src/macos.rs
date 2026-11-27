@@ -1035,10 +1035,11 @@ async fn connect_workspace(
             .map_err(|error| error.to_string())?;
         let mtm = MainThreadMarker::new().expect("AppKit startup runs on the main thread");
         let result = runtime
-            .spawn(AppKitHost::connect(
+            .spawn(AppKitHost::connect_with_state_dir(
                 mtm,
                 &endpoint.socket,
                 &tokens.host_token,
+                endpoint.state_dir.as_deref(),
             ))
             .await
             .map_err(|error| error.to_string())?;

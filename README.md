@@ -131,6 +131,9 @@ keep_settled = "24h"      # --session-keep-settled, CLAST_BROWSER_SESSION_KEEP_S
 [service]
 exit_idle_after = "30m"   # --service-exit-idle-after, CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER; "off" never
 
+[view]
+cursor_ref_actions = "on" # "off" shows the cursor only for pointer input
+
 [newtab]
 scan_ports = "on"         # --scan-ports, CLAST_BROWSER_SCAN_PORTS; "off" skips the scan
 port_range = "3000-9999"  # --port-range, CLAST_BROWSER_PORT_RANGE; inclusive TCP ports
@@ -139,8 +142,8 @@ port_range = "3000-9999"  # --port-range, CLAST_BROWSER_PORT_RANGE; inclusive TC
 Times are a whole number with `ms`, `s`, `m`, `h` or `d`, or `off`.
 
 A flag wins over its variable, the variable over the file, and the file over
-the default. The file's sections are `sessions`, `tabs`, `journal`, `view`
-and `newtab`. An unknown section or key, or a bad
+the default. The file's sections are `sessions`, `tabs`, `journal`, `view`,
+`newtab` and `service`. An unknown section or key, or a bad
 value in the file, a flag or a variable, refuses the start with
 `config_invalid: KEY: ...`.
 
@@ -152,13 +155,16 @@ when scanning is on. Open a new tab to refresh the list.
 clast-browser config list                 # key, value, source (flag, env, file, default)
 clast-browser config get tabs.max_loaded
 clast-browser config set tabs.max_loaded 4
+clast-browser config set view.cursor_ref_actions off
 ```
 
 `list` and `get` ask the running daemon, with the owner token, for the values
 it started with. With no daemon running they show the file and the defaults.
 `set` checks the value and replaces the file in one rename, keeping its other
-keys and comments; a bad value leaves the file as it was. The daemon picks the
-change up at its next start.
+keys and comments. A bad value leaves the file as it was. Startup settings
+take effect when the daemon next starts. The shell reads
+`view.cursor_ref_actions` before each ref action, and `list` and `get` show
+its current file value. See [Agent cursor](docs/agent-cursor.md).
 
 ## Sessions
 

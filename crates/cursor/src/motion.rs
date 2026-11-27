@@ -116,7 +116,8 @@ impl Cursor {
 
     /// The pointer is about to act at `to` in the element whose box is
     /// `target`: [`Self::move_to`], with the element outlined.
-    pub fn aim(&mut self, to: Point, target: Rect, now: f64) {
+    /// Returns the time until the glide and initial reveal have finished.
+    pub fn aim(&mut self, to: Point, target: Rect, now: f64) -> f64 {
         let live = self.glide(to, None, now);
         let shown = match live.outline {
             Some((rect, shown)) if rect == target => shown,
@@ -124,6 +125,7 @@ impl Cursor {
         };
         live.outline = Some((target, shown));
         live.touched = now;
+        (live.arrive.max(live.shown + FADE_IN) - now).max(GLIDE_MIN)
     }
 
     /// The button went down at `at`. The dip waits for the glide to arrive.

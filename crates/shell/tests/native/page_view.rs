@@ -1,7 +1,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use clast_browser_sdk::{
@@ -21,11 +21,11 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
-    NSEventType, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString,
-    NSPasteboardWriting, NSScreen, NSView, NSWindow,
+    NSEventType, NSImage, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem,
+    NSPasteboardTypeString, NSPasteboardWriting, NSScreen, NSView, NSWindow,
 };
 use objc2_foundation::{NSArray, NSError, NSPoint, NSRect, NSSize, NSString};
-use objc2_web_kit::WKWebView;
+use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
@@ -502,6 +502,20 @@ async fn serve_fixtures() -> Fixtures {
                         "</style><div id='pad' role='button' aria-label='Pad'></div>",
                         "<p id='hits'>0</p><script>pad.onclick = () => ",
                         "hits.textContent = 1 + +hits.textContent</script>",
+                    ),
+                    Some("/ref-cursor") => concat!(
+                        "<!doctype html><title>Ref cursor</title><style>",
+                        "body { margin: 0; padding: 24px; font: 16px system-ui }",
+                        "body > * { display: block; box-sizing: border-box; width: 200px; ",
+                        "height: 40px; margin: 0 0 16px; font: inherit }",
+                        "#activate { background: #226938; color: white; padding: 10px }",
+                        "</style><div id='activate' role='button' onclick='this.dataset.clicked = 1'>",
+                        "Activate</div>",
+                        "<input id='typed' aria-label='Type here'>",
+                        "<input id='filled' aria-label='Fill here'>",
+                        "<input id='pressed' aria-label='Press here'>",
+                        "<select id='selected' aria-label='Choose here'>",
+                        "<option>First</option><option>Second</option></select>",
                     ),
                     _ => concat!(
                         include_str!("../../../../fixtures/counter.html"),
@@ -1521,6 +1535,221 @@ async fn agent_cursor_follows_the_agents_pointer(
     println!("ok agent_cursor_clears_on_takeover_navigation_and_unmount");
 }
 
+async fn webkit_snapshot(view: &WKWebView, rect: NSRect) -> Vec<u8> {
+    let (tx, rx) = oneshot::channel();
+    let tx = std::cell::Cell::new(Some(tx));
+    let callback = RcBlock::new(move |image: *mut NSImage, _: *mut NSError| {
+        // SAFETY: WebKit lends the image for this main-thread callback.
+        let bytes = unsafe { image.as_ref() }
+            .and_then(NSImage::TIFFRepresentation)
+            .map(|data| data.to_vec());
+        if let Some(tx) = tx.take() {
+            let _ = tx.send(bytes);
+        }
+    });
+    // SAFETY: These are main-thread objects. WebKit copies the callback.
+    unsafe {
+        let config = WKSnapshotConfiguration::new(MainThreadMarker::new().unwrap());
+        config.setRect(rect);
+        view.takeSnapshotWithConfiguration_completionHandler(Some(&config), &callback);
+    }
+    rx.await.unwrap().expect("WebKit snapshot image")
+}
+
+async fn ref_actions_show_the_agent_cursor(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    fixtures: &Fixtures,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    let (token, tab) = cx.read_entity(shell, |shell, _| {
+        (
+            shell.workspace_token().unwrap().to_owned(),
+            shell.frame().active().unwrap().tab.clone(),
+        )
+    });
+    let settings = socket.parent().unwrap().to_owned();
+    let (mut agent, mut reader) = runtime
+        .spawn(async move {
+            (
+                Client::connect(&socket, &token).await.unwrap(),
+                Client::connect(&socket, &token).await.unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+    let (target, url) = (tab.clone(), fixtures.url("ref-cursor"));
+    let (returned, snapshot) = runtime
+        .spawn(async move {
+            agent.navigate(&target, &url).await.unwrap();
+            let snapshot = agent.snapshot(&target).await.unwrap();
+            (agent, snapshot)
+        })
+        .await
+        .unwrap();
+    agent = returned;
+    let page = mounted(cx, window).unwrap();
+    let shown = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.agent_cursor());
+    assert_eq!(shown(cx), None);
+
+    let click = snapshot_ref(&snapshot, "button \"Activate\"");
+    let element_bounds = NSRect::new(NSPoint::new(24., 24.), NSSize::new(200., 40.));
+    let native_shots = || async {
+        tokio::join!(
+            webkit_snapshot(&page, page.bounds()),
+            webkit_snapshot(&page, element_bounds),
+        )
+    };
+    let native_before = native_shots().await;
+    let target = tab.clone();
+    let element = Area::Element(click.to_owned());
+    let screenshots = move |mut reader: Client| {
+        let (target, element) = (target.clone(), element.clone());
+        async move {
+            let viewport = reader.screenshot(&target).await.unwrap();
+            let element = reader.screenshot_of(&target, element).await.unwrap();
+            (reader, [viewport.png, element.png])
+        }
+    };
+    let (returned, before) = runtime.spawn(screenshots(reader)).await.unwrap();
+    reader = returned;
+    let actions = [
+        ("click", click, 44.),
+        (
+            "type",
+            snapshot_ref(&snapshot, "textbox \"Type here\""),
+            100.,
+        ),
+        (
+            "fill",
+            snapshot_ref(&snapshot, "textbox \"Fill here\""),
+            156.,
+        ),
+        (
+            "press",
+            snapshot_ref(&snapshot, "textbox \"Press here\""),
+            212.,
+        ),
+        (
+            "select",
+            snapshot_ref(&snapshot, "combobox \"Choose here\""),
+            268.,
+        ),
+    ];
+    let run = |mut agent: Client, action, reference: &str| {
+        let (target, reference) = (tab.clone(), reference.to_owned());
+        runtime.spawn(async move {
+            let start = Instant::now();
+            match action {
+                "click" => agent.click(&target, &reference).await.unwrap(),
+                "type" => agent.type_text(&target, &reference, "typed").await.unwrap(),
+                "fill" => {
+                    agent.fill(&target, &reference, "filled").await.unwrap();
+                }
+                "press" => agent.press(&target, Some(&reference), "a").await.unwrap(),
+                "select" => {
+                    agent
+                        .select_option(&target, &reference, "Second")
+                        .await
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            (agent, start.elapsed())
+        })
+    };
+    for (action, reference, y) in actions {
+        let running = run(agent, action, reference);
+        let expected = AgentCursorState {
+            tab: tab.clone(),
+            at: [124., y],
+            pressed: false,
+        };
+        wait_for(cx, action, |cx| {
+            (shown(cx).as_ref() == Some(&expected)).then_some(())
+        })
+        .await;
+        if action == "click" {
+            assert!(
+                !running.is_finished(),
+                "the click is still waiting for the cursor"
+            );
+            // The runner serializes same-tab SDK calls. Capture directly
+            // from WebKit during the aim, then check the SDK path as well.
+            let during = native_shots().await;
+            assert!(
+                during == native_before,
+                "the WebKit snapshots include only the page"
+            );
+            let capture = runtime.spawn(screenshots(reader));
+            let (returned, after) = capture.await.unwrap();
+            reader = returned;
+            assert_eq!(shown(cx).as_ref(), Some(&expected));
+            for (before, after) in before.iter().zip(after) {
+                assert!(before == &after, "web screenshots include only the page");
+            }
+        }
+        let (returned, elapsed) = running.await.unwrap();
+        agent = returned;
+        assert!(
+            elapsed >= Duration::from_millis(140),
+            "{action}: {elapsed:?}"
+        );
+        wait_for(cx, "the ref cursor overlay to draw", |_| {
+            cursor_overlay(&chrome).filter(|overlay| !overlay.isHidden())
+        })
+        .await;
+        capture(&native, &format!("ref-cursor-{action}"));
+    }
+    assert_eq!(
+        javascript(&page, "[activate.dataset.clicked, typed.value, filled.value, pressed.value, selected.value].join(',')").await,
+        "1,typed,filled,a,Second",
+    );
+
+    let switch = |value| {
+        clast_browser_sdk::settings::set(&settings, "view.cursor_ref_actions", value).unwrap();
+    };
+    switch("off");
+    for (action, reference, _) in actions {
+        let (returned, elapsed) = run(agent, action, reference).await.unwrap();
+        agent = returned;
+        assert!(
+            elapsed < Duration::from_millis(140),
+            "off {action}: {elapsed:?}"
+        );
+        assert_eq!(shown(cx), None, "off {action} leaves no ref cursor");
+    }
+    wait_for(cx, "the disabled ref cursor to hide", |_| {
+        cursor_overlay(&chrome).filter(|overlay| overlay.isHidden())
+    })
+    .await;
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        // Let AppKit present the hidden overlay before capturing the window.
+        cx.background_executor()
+            .timer(Duration::from_millis(150))
+            .await;
+        capture(&native, "ref-cursor-off");
+    }
+
+    switch("on");
+    run(agent, "click", click).await.unwrap();
+    assert_eq!(
+        shown(cx),
+        Some(AgentCursorState {
+            tab,
+            at: [124., 44.],
+            pressed: false
+        })
+    );
+    println!("ok ref_actions_show_the_agent_cursor_with_live_settings_and_clean_screenshots");
+}
+
 async fn wait_for_lease(cx: &mut AsyncApp, shell: &Entity<Shell>, tab: &Tab, held: bool) {
     let action = if held { "take control of" } else { "hand back" };
     wait_for(cx, &format!("the shell to {action} {}", tab.0), |cx| {
@@ -1859,6 +2088,7 @@ async fn check_shell_page(
         )
     });
     check_join_prompt(cx, window, &page, &socket, &tab, runtime).await;
+    ref_actions_show_the_agent_cursor(cx, window, &shell, &fixtures, socket.clone(), runtime).await;
     let original = tab.clone();
     let agent_socket = socket.clone();
     let url = fixtures.url("counter.html");

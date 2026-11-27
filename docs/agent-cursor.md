@@ -13,8 +13,15 @@ and screenshots never contain it. It goes away when a person takes the tab
 over, when the page navigates to another document, and when the tab's view
 leaves the window (another tab is selected, the tab sleeps or closes).
 
-Only pointer input shows it (`pointer` in the SDK, CLI and MCP adapter). A
-`click` by ref, typing and key presses do not move a pointer and show nothing.
+By default, `click`, `type`, `fill`, `press`, `select_option` and `paste`
+with a ref also show the cursor. It briefly aims at the element's centre
+and outlines the target before the action. A click dips and releases the
+cursor. If the centre cannot be located on screen, the action runs as usual.
+
+Set `cursor_ref_actions = "off"` under `[view]` in `settings.toml`, or run
+`clast-browser config set view.cursor_ref_actions off`. The next ref action
+skips the cursor and glide wait. Pointer input continues to show the cursor.
+Use `on` to turn ref cues back on without restarting the shell.
 
 ## Settings file
 
