@@ -1,13 +1,11 @@
-# clast browser
+# Clast Browser
 
-A shared browser service for agents (ADR 0034,
-#608). One process per machine
-owns one pinned Chromium. Clients connect over a local socket with a token and
-each get a workspace (a browser context with its own tabs and cookies) in that
-browser. No client ever gets a raw CDP endpoint.
+A shared browser service for AI agents, by [Clast](https://github.com/clast-dev).
+One process per machine owns one pinned Chromium. Clients connect over a local
+socket with a token and each get a workspace (a browser context with its own
+tabs and cookies) in that browser. No client ever gets a raw CDP endpoint.
 
-This folder is its own Rust workspace and imports nothing from clast, so it can
-move to its own repository later.
+Licensed under [Apache-2.0](LICENSE). Bug reports and pull requests are welcome.
 
 | Crate                    | Role                                                                                                       |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------- |
@@ -313,7 +311,7 @@ session, settled ones included.
 ### Who each session is
 
 Each session gets an `identity` the service picks; a client cannot choose
-any of it (#907). `list_sessions` and every `tab_opened` event carry it, and
+any of it. `list_sessions` and every `tab_opened` event carry it, and
 every tab of a session shows the same one.
 
 - `color`: an index into `SESSION_COLORS`, 8 colorblind-safe colors (Okabe-Ito
@@ -596,7 +594,7 @@ KIND dialog` and then `message:` and the marked text; the CLI prints
 `dialog_open: KIND` and the marked message on stdout and exits 0. A
 workflow stops at that step with the later ones unrun, and the failed step
 is `dialog_open` with the same text. The text is shown as the page gave it:
-#812's redaction of dialog text waits until workflow secrets exist, and none
+redacting dialog text waits until workflow secrets exist, and none
 do yet.
 
 `answer_dialog` (SDK: `Client::answer_dialog`, MCP: `answer_dialog`, CLI:
@@ -681,7 +679,7 @@ input.
 
 `pointer` (SDK: `Client::pointer`, MCP: `pointer`, CLI: `pointer TAB REF
 GESTURE [--border] [--frac] [--observation ID]`, workflow step `pointer`) sends mouse input at
-points inside an element, named in the element's own frame (#817):
+points inside an element, named in the element's own frame:
 
 ```json
 {
@@ -1161,7 +1159,7 @@ shell. Since it cannot know what changed while it was away, it then prints a
 after its first line. `--tab` watches one tab.
 
 It finds the agent's workspace the way the MCP server does:
-`CLAST_BROWSER_TOKEN`, else the harness session's workspace (#926), else a
+`CLAST_BROWSER_TOKEN`, else the harness session's workspace, else a
 join of the visible shell, which the person allows in the window, as for the
 MCP server. It only reads the workspace's events, so the agent's `claim`
 stays as it is. Without a token, a harness session or a shell it exits 1.
@@ -1223,7 +1221,7 @@ use the workspace token or a grant. One host per workspace: a second gets
 
 ### Joining by approval
 
-An agent with no token asks to join the window a person is looking at (#814).
+An agent with no token asks to join the window a person is looking at.
 When several windows are accepting requests, MCP picks the one that was
 focused most recently.
 
@@ -1332,5 +1330,5 @@ uploads the notices as an artifact. No packaging step exists yet: whoever
 builds a distributable must ship `target/THIRD-PARTY-NOTICES.md` with it. A
 crate that bundles assets under a licence its manifest omits gets a `clarify`
 entry in `about.toml`. The `gpui-kit-assets` entry adds the ISC licence of the
-Lucide icons the macOS shell (#667) bundles; until that crate is in the graph,
+Lucide icons the macOS shell bundles; until that crate is in the graph,
 cargo-about warns that the entry matches nothing.

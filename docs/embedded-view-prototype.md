@@ -1,8 +1,8 @@
 # Embedded view prototype: results
 
-Results for #616, part of
-#608 and
-ADR 0034.
+> Design record from before this repository was public. `#` numbers refer to
+> the earlier private tracker and do not link here.
+
 The prototype and its measurement script are in
 [`../prototypes/embedded-view`](../prototypes/embedded-view/README.md).
 

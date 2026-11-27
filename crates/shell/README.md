@@ -247,8 +247,8 @@ and verifies that the page keeps its logical dimensions.
    restore the previous input source.
 
 Record which step failed and repeat from a fresh tab if a step fails.
-A reproducible real-keyboard failure triggers the Tauri comparison from
-#662.
+A reproducible real-keyboard failure triggers the Tauri comparison from the
+[shell UI stack spike](../../docs/shell-ui-stack-spike.md).
 
 `cargo test -p clast-browser-shell --locked` also exercises SDK session
 actions and events with the real daemon and Chromium. On macOS it sends
@@ -263,7 +263,7 @@ are a crates.io snapshot of Zed commit
 published by `huacnlee`, the maintainer of
 [gpui-component](https://github.com/longbridge/gpui-component). The same
 account publishes `gpui-component` and `gpui-kit-assets` (`=0.10.0`, from
-gpui-component `f697c31`). These are the versions the #662 spike measured.
+gpui-component `f697c31`). These are the versions the shell UI stack spike measured.
 
 To bump them, change all four pins together. Check that each new snapshot names
 a Zed or gpui-component commit that exists upstream. Review the `Cargo.lock`

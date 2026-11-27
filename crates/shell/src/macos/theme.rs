@@ -1,5 +1,6 @@
-//! The shell's colors, radii and text sizes: copies of Clast's dark tokens in
-//! `packages/ui/tokens.css` (`[data-theme='dark']`). A test keeps them equal.
+//! The shell's colors, radii and text sizes: copies of Clast's dark tokens,
+//! vendored in `fixtures/ui-tokens.css` (`[data-theme='dark']`). A test keeps
+//! them equal.
 
 use gpui::{App, Fill, Hsla, Pixels, Rgba, px};
 use gpui_component::{Theme, ThemeMode};
@@ -134,7 +135,7 @@ pub(super) fn install(cx: &mut App) {
 mod tests {
     use super::*;
 
-    const TOKENS: &str = include_str!("../../../../../packages/ui/tokens.css");
+    const TOKENS: &str = include_str!("../../../../fixtures/ui-tokens.css");
 
     fn dark_block() -> &'static str {
         let start = TOKENS

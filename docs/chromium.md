@@ -1,7 +1,7 @@
 # Pinned Chromium
 
-The service runs one pinned `chrome-headless-shell` build per target
-(ADR 0034, #619). `crates/engine-chromium/src/download.rs` holds the version and
+The service runs one pinned `chrome-headless-shell` build per target.
+`crates/engine-chromium/src/download.rs` holds the version and
 the hashes. This page records where they come from.
 
 | Field   | Value                                                                                                                |
@@ -36,7 +36,7 @@ downloads the build and prints the executable's path.
 
 ## Updates
 
-ADR 0034 asks for a signed updater and an update window. Both live in
+The service needs a signed updater and an update window. Both live in
 `crates/engine-chromium/src/release.rs`.
 
 - **Update window.** Eight weeks (`UPDATE_WINDOW`), counted from the

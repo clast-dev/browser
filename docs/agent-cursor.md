@@ -1,9 +1,9 @@
 # Agent cursor
 
-When an agent uses pointer input in a hosted tab
-(#817), the shell shows its
-pointer over the page: a small arrow of clear, slightly blue glass
-(#818). It glides to where the
+When an agent uses pointer input in a hosted tab,
+the shell shows its
+pointer over the page: a small arrow of clear, slightly blue glass.
+It glides to where the
 pointer goes, dips while the button is down, lets a ring go on release and
 outlines the element the pointer acts in.
 

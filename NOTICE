@@ -1,0 +1,8 @@
+Clast Browser
+Copyright 2026 Clast (https://github.com/clast-dev)
+
+This product is developed by Clast. Redistributions must keep this notice,
+as section 4(d) of the Apache License 2.0 requires.
+
+Third-party licences for distributed binaries are listed in
+THIRD-PARTY-NOTICES.md, which `scripts/licenses.sh notices` generates.

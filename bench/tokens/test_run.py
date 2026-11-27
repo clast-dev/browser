@@ -1,4 +1,4 @@
-"""python3 -m unittest discover -s browser/bench/tokens  (no browser, no model)"""
+"""python3 -m unittest discover -s bench/tokens  (no browser, no model)"""
 
 import json
 import sys
