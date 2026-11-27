@@ -102,6 +102,28 @@ impl Endpoint {
         }
     }
 
+    /// Installs launchd or systemd units that hold the socket and start
+    /// `clast-browser serve` on its first connection (#933), and checks that
+    /// one does. Returns the files written.
+    pub async fn install_service(&self) -> Result<Vec<PathBuf>> {
+        self.install_service_with(&start::daemon_path()).await
+    }
+
+    /// [`Endpoint::install_service`] for `daemon` instead of the resolved
+    /// `clast-browser`.
+    pub async fn install_service_with(&self, daemon: &Path) -> Result<Vec<PathBuf>> {
+        let state_dir = self.state_dir.as_deref().ok_or_else(no_state_dir)?;
+        crate::unit::install(&self.socket, state_dir, daemon).await
+    }
+
+    /// Stops and removes the units [`Endpoint::install_service`] wrote,
+    /// leaving the state dir. Returns the files removed: none when nothing
+    /// was installed.
+    pub async fn uninstall_service(&self) -> Result<Vec<PathBuf>> {
+        let state_dir = self.state_dir.as_deref().ok_or_else(no_state_dir)?;
+        crate::unit::uninstall(&self.socket, state_dir).await
+    }
+
     /// The configured workspace token, or a new workspace's token minted with
     /// the owner token. Each call without a configured token makes a new
     /// workspace, so callers keep the result for reconnects.

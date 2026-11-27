@@ -843,6 +843,7 @@ dependencies = [
  "clast-browser-mcp",
  "clast-browser-sdk",
  "clast-browser-service",
+ "libc",
  "serde_json",
  "tempfile",
  "tokio",

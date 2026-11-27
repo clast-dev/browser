@@ -46,6 +46,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
+mod activation;
 mod claims;
 pub mod daemon;
 mod dev_servers;

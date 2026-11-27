@@ -1,0 +1,360 @@
+//! #933: a service manager holds the socket and starts the service on the
+//! first connection. The service serves the socket it is handed and never
+//! unlinks it; `install-service` writes the units that do this, and
+//! `uninstall-service` removes them.
+
+use std::os::fd::AsRawFd as _;
+use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt as _;
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::time::{Instant, sleep};
+
+#[path = "../../../tests/support/build_daemon.rs"]
+mod build;
+
+const CLI: &str = env!("CARGO_BIN_EXE_clast-browser");
+
+/// Exits soon after the test stops using it.
+const SETTINGS: &str = "[service]\nexit_idle_after = \"2s\"\n";
+
+fn state_dir() -> tempfile::TempDir {
+    // Unix socket paths are short; keep the temp dir out of long TMPDIRs.
+    let dir = tempfile::Builder::new()
+        .prefix("cb933")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::write(dir.path().join("settings.toml"), SETTINGS).unwrap();
+    dir
+}
+
+/// One request on a connection, and its answer.
+async fn ask(stream: std::os::unix::net::UnixStream, message: Value) -> Value {
+    stream.set_nonblocking(true).unwrap();
+    let (read, mut write) = tokio::net::UnixStream::from_std(stream)
+        .unwrap()
+        .into_split();
+    write
+        .write_all(format!("{message}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    let mut reader = BufReader::new(read);
+    tokio::time::timeout(Duration::from_secs(20), reader.read_line(&mut line))
+        .await
+        .expect("the service answered")
+        .unwrap();
+    serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+}
+
+fn connect(socket: &Path) -> std::os::unix::net::UnixStream {
+    std::os::unix::net::UnixStream::connect(socket).unwrap()
+}
+
+/// Starts `clast-browser serve` as systemd does: the socket as descriptor
+/// 3, `LISTEN_PID` its pid and `LISTEN_FDS=1`.
+fn activate(listener: &UnixListener, socket: &Path, state: &Path) -> tokio::process::Child {
+    let fd = listener.as_raw_fd();
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(r#"export LISTEN_PID=$$ LISTEN_FDS=1; exec "$0" serve --socket "$1" --state-dir "$2""#)
+        .arg(CLI)
+        .arg(socket)
+        .arg(state)
+        .env_clear()
+        .stdout(std::process::Stdio::null());
+    // SAFETY: dup2 and fcntl are async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(fd, 3) == -1 || libc::fcntl(3, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+async fn exits(child: &mut tokio::process::Child) -> std::process::ExitStatus {
+    tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("the service exited")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_service_serves_the_socket_it_is_handed_and_leaves_it_for_the_next_start() {
+    let dir = state_dir();
+    let state = dir.path();
+    let socket = state.join("browser.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    // The first connection arrives before the service runs, as with launchd
+    // or systemd starting it on that connection.
+    let early = connect(&socket);
+    let mut first = activate(&listener, &socket, state);
+    let status = ask(early, json!({ "type": "status" })).await;
+    assert_eq!(status["type"], "status", "{status}");
+    let token = std::fs::read_to_string(state.join("owner-token")).unwrap();
+
+    // Unused, it exits; the socket stays, still accepting connections.
+    assert!(exits(&mut first).await.success());
+    assert!(socket.exists(), "the service left the manager's socket");
+    let waiting = connect(&socket);
+
+    // The next start serves it again, with a new owner token.
+    let mut second = activate(&listener, &socket, state);
+    let status = ask(waiting, json!({ "type": "status" })).await;
+    assert_eq!(status["type"], "status", "{status}");
+    assert_ne!(
+        std::fs::read_to_string(state.join("owner-token")).unwrap(),
+        token
+    );
+    assert!(exits(&mut second).await.success());
+    assert!(socket.exists());
+}
+
+/// The CLI as a person runs it, with this test's state dir and `HOME`.
+fn cli(state: &Path, home: &Path, args: &[&str]) -> std::process::Output {
+    cli_with(state, home, CLI.as_ref(), args)
+}
+
+/// [`cli`] with `daemon` as the service it would start.
+fn cli_with(state: &Path, home: &Path, daemon: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(CLI)
+        .args(args)
+        .env_clear()
+        .env("CLAST_BROWSERD", daemon)
+        .env("CLAST_BROWSER_STATE_DIR", state)
+        .env("HOME", home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .envs(
+            ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
+                .into_iter()
+                .filter_map(|k| Some((k, std::env::var_os(k)?))),
+        )
+        .output()
+        .unwrap()
+}
+
+fn text(out: &std::process::Output) -> String {
+    format!(
+        "status {:?}\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// Whether a `clast-browser serve` for `state` runs.
+fn serving(state: &Path) -> bool {
+    std::process::Command::new("pgrep")
+        .args(["-f", "--"])
+        .arg(format!("--state-dir {}", state.display()))
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A service manager this test can use: launchd on macOS, a user systemd
+/// on Linux. The Linux units go to the real `~/.config/systemd/user`, which
+/// is the one the user manager reads.
+fn manager_home(dir: &Path) -> Option<std::path::PathBuf> {
+    if cfg!(target_os = "macos") {
+        return Some(dir.to_owned());
+    }
+    let user_systemd = std::process::Command::new("systemctl")
+        .args(["--user", "is-system-running"])
+        .output()
+        .is_ok_and(|o| !o.stdout.is_empty());
+    user_systemd.then(|| std::env::var_os("HOME").map(Into::into))?
+}
+
+#[tokio::test]
+async fn installed_units_start_the_service_on_the_first_connection() {
+    let dir = state_dir();
+    let state = dir.path();
+    let socket = state.join("browser.sock");
+    let home_dir = tempfile::tempdir().unwrap();
+    let Some(home) = manager_home(home_dir.path()) else {
+        eprintln!("skipped: no user systemd here");
+        return;
+    };
+
+    // Uninstalls should the test fail midway.
+    struct Installed<'a>(&'a Path, &'a Path);
+    impl Drop for Installed<'_> {
+        fn drop(&mut self) {
+            let _ = cli(self.0, self.1, &["uninstall-service"]);
+        }
+    }
+    let _installed = Installed(state, &home);
+    // A copy, so the test can update it in place.
+    let installed = home_dir.path().join("clast-browser");
+    let replace_installed = || {
+        let partial = home_dir.path().join("clast-browser.new");
+        std::fs::copy(CLI, &partial).unwrap();
+        // A copy may keep the source's time; the build id needs a new one.
+        std::fs::File::options()
+            .write(true)
+            .open(&partial)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap();
+        std::fs::rename(&partial, &installed).unwrap();
+    };
+    replace_installed();
+    let out = cli_with(state, &home, &installed, &["install-service"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let files: Vec<_> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(std::path::PathBuf::from)
+        .collect();
+    assert!(
+        !files.is_empty() && files.iter().all(|f| f.exists()),
+        "{files:?}"
+    );
+
+    // Installing checked that a connection starts it; unused, it exits and
+    // the manager keeps the socket.
+    wait_for("the unused service to exit", || !serving(state)).await;
+    assert!(socket.exists());
+
+    // A command connects, and the manager, not the client, starts it.
+    let out = cli(state, &home, &["sessions", "list"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let log = std::fs::read_to_string(state.join("service.log")).unwrap_or_default();
+    assert!(
+        !log.contains("clast-browser: started"),
+        "no client started it: {log}"
+    );
+
+    // A client that would start another binary uses the installed one:
+    // only that one ever comes back from the manager.
+    let other = build::build_daemon();
+    let owner_token = || std::fs::read_to_string(state.join("owner-token")).unwrap();
+    let mut tokens = Vec::new();
+    for _ in 0..2 {
+        let out = cli_with(state, &home, &other, &["sessions", "list"]);
+        assert!(out.status.success(), "{}", text(&out));
+        tokens.push(owner_token());
+    }
+    assert_eq!(tokens[0], tokens[1], "the installed service was kept");
+    let token = owner_token();
+
+    // The installed binary updated in place: a client stops the unused old
+    // build, the manager starts the new one, and the client uses it.
+    replace_installed();
+    let out = cli(state, &home, &["sessions", "list"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_ne!(owner_token(), token, "a new service answered");
+    let log = std::fs::read_to_string(state.join("service.log")).unwrap_or_default();
+    assert!(!log.contains("clast-browser: started"), "{log}");
+
+    // A session keeps it: the service itself refuses the stop.
+    let out = cli(state, &home, &["workspace"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let out = cli(state, &home, &["uninstall-service"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("w1"),
+        "{}",
+        text(&out)
+    );
+    assert!(files.iter().all(|f| f.exists()), "the units stay");
+    let out = cli(state, &home, &["sessions", "end", "w1"]);
+    assert!(out.status.success(), "{}", text(&out));
+
+    // The session ends after 10 s, then the service exits idle. Uninstall
+    // wakes a new one, with a new owner token, and stops that.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while serving(state) {
+        assert!(Instant::now() < deadline, "the service did not exit");
+        sleep(Duration::from_millis(250)).await;
+    }
+    let out = cli(state, &home, &["uninstall-service"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(files.iter().all(|f| !f.exists()), "{}", text(&out));
+    wait_for("the service to stop", || !serving(state)).await;
+    assert!(
+        std::os::unix::net::UnixStream::connect(&socket).is_err(),
+        "nothing listens after uninstall"
+    );
+    assert!(state.join("settings.toml").exists(), "the state dir stays");
+
+    let out = cli(state, &home, &["uninstall-service"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.stdout.is_empty(), "nothing left to remove");
+
+    // A service that can no longer start answers no stop; with none
+    // running, uninstall still removes the units.
+    let out = cli(state, &home, &["install-service"]);
+    assert!(out.status.success(), "{}", text(&out));
+    wait_for("the unused service to exit", || !serving(state)).await;
+    std::fs::write(state.join("settings.toml"), "[service]\nbogus = 1\n").unwrap();
+    let out = cli(state, &home, &["uninstall-service"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(files.iter().all(|f| !f.exists()), "{}", text(&out));
+    assert_no_units_listed(&files);
+}
+
+/// On Linux, no unit of `files` stays listed, failed or not.
+fn assert_no_units_listed(files: &[std::path::PathBuf]) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    for file in files {
+        let unit = file.file_name().unwrap().to_string_lossy();
+        let out = std::process::Command::new("systemctl")
+            .args(["--user", "list-units", "--all", "--no-legend", &unit])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+            "{unit} is still listed: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_install_leaves_no_units_and_clients_start_the_service() {
+    let dir = state_dir();
+    let state = dir.path();
+    let home_dir = tempfile::tempdir().unwrap();
+    let Some(home) = manager_home(home_dir.path()) else {
+        eprintln!("skipped: no user systemd here");
+        return;
+    };
+    // A file that cannot run.
+    let broken = home_dir.path().join("clast-browser");
+    std::fs::write(&broken, "not a program").unwrap();
+    let out = cli_with(state, &home, &broken, &["install-service"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    let out = cli(state, &home, &["uninstall-service"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.stdout.is_empty(), "the failed install left no units");
+
+    // The clients' own start works again.
+    let out = cli(state, &home, &["sessions", "list"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let log = std::fs::read_to_string(state.join("service.log")).unwrap_or_default();
+    assert!(log.contains("clast-browser: started"), "{log}");
+    let _ = std::process::Command::new("pkill")
+        .args(["-TERM", "-f", "--"])
+        .arg(format!("--state-dir {}", state.display()))
+        .status();
+}

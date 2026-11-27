@@ -3,5 +3,6 @@
 
 fn main() -> std::process::ExitCode {
     eprintln!("clast-browserd is deprecated; run `clast-browser serve` instead");
-    clast_browser_service::daemon::main(std::env::args_os().skip(1))
+    // SAFETY: the first thing this process does; no thread runs yet.
+    unsafe { clast_browser_service::daemon::main(std::env::args_os().skip(1)) }
 }

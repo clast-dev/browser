@@ -26,6 +26,11 @@
 //! old `clast-browserd`, gets the flags alone.
 //! `CLAST_BROWSER_AUTOSTART=off` turns starting off.
 //!
+//! With units from `clast-browser install-service` (#933, unit.rs) the
+//! operating system answers every connection and starts the service
+//! itself, so nothing here starts one; a replaced service comes back from
+//! the OS, which [`stop`] recognizes by its new owner token.
+//!
 //! [`Endpoint::ensure_service`]: crate::Endpoint::ensure_service
 
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -41,7 +46,7 @@ use tokio::net::UnixStream;
 use crate::{Error, Result};
 
 /// How long a started service gets to answer, and an old one to go.
-const START_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a status probe waits for its answer.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -88,7 +93,7 @@ pub(crate) enum Plan {
 }
 
 impl Status {
-    fn speaks_ours(&self) -> bool {
+    pub(crate) fn speaks_ours(&self) -> bool {
         (self.protocol_min..=self.protocol_max).contains(&PROTOCOL_VERSION)
     }
 
@@ -191,7 +196,11 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
         std::path::absolute(state_dir)?,
     );
     let (socket, state_dir) = (socket.as_path(), state_dir.as_path());
-    let build = resolve(daemon).and_then(|exe| exe_build(&exe));
+    // With units installed (#933) the manager starts their binary, never
+    // the client's: compare with that one, or every call would replace it.
+    let build = crate::unit::installed_daemon(socket, state_dir)
+        .or_else(|| resolve(daemon))
+        .and_then(|exe| exe_build(&exe));
     let build = build.as_deref();
     match probe(socket).await? {
         Probe::Legacy => return Ok(Ensured::Running),
@@ -219,6 +228,14 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
                         _ => Ok(Ensured::Running),
                     };
                 }
+                // The service manager already started the installed one.
+                if let Probe::Running(s) = probe(socket).await? {
+                    return if s.speaks_ours() {
+                        Ok(Ensured::Restarted)
+                    } else {
+                        Err(outdated(&s))
+                    };
+                }
                 true
             }
         },
@@ -236,30 +253,30 @@ fn autostart_off() -> bool {
     std::env::var("CLAST_BROWSER_AUTOSTART").is_ok_and(|v| matches!(v.as_str(), "off" | "0"))
 }
 
-/// Asks the service to exit and waits until its socket stops answering.
-/// `false` when sessions keep it running.
-async fn stop(socket: &Path, state_dir: &Path) -> Result<bool> {
-    let token = tokio::fs::read_to_string(state_dir.join("owner-token")).await?;
-    let stream = UnixStream::connect(socket).await?;
-    let message = ClientMessage::Stop {
-        token: token.trim().to_owned(),
+/// Asks the service to exit and waits until its socket stops answering, or
+/// answers for a new service the service manager started. `false` when
+/// sessions keep it running.
+pub(crate) async fn stop(socket: &Path, state_dir: &Path) -> Result<bool> {
+    let token = match request_stop(socket, state_dir).await? {
+        Ok(token) => token,
+        Err(_busy) => return Ok(false),
     };
-    match round_trip(stream, &message).await? {
-        Some(ServerMessage::Stopping) => {}
-        Some(ServerMessage::Rejected { error }) if error.code == ErrorCode::ServiceBusy => {
-            return Ok(false);
-        }
-        Some(ServerMessage::Rejected { error }) => return Err(Error::Rejected(error)),
-        other => {
-            return Err(Error::Protocol(format!(
-                "expected the service to stop, got {other:?}"
-            )));
-        }
-    }
     let deadline = Instant::now() + START_TIMEOUT;
     // A probe that races the old listener's teardown can fail mid-exchange
     // (reset, broken pipe); only a refused or missing socket means gone.
-    while !matches!(probe(socket).await, Ok(Probe::Absent)) {
+    // When a service manager holds the socket (#933) it starts a new
+    // service instead, which writes a new owner token before it answers.
+    let replaced = async || {
+        tokio::fs::read_to_string(state_dir.join("owner-token"))
+            .await
+            .is_ok_and(|t| t != token)
+    };
+    loop {
+        match probe(socket).await {
+            Ok(Probe::Absent) => break,
+            Ok(Probe::Running(_)) if replaced().await => break,
+            _ => {}
+        }
         if Instant::now() > deadline {
             return Err(Error::Protocol(
                 "the old browser service did not exit after agreeing to stop".into(),
@@ -268,6 +285,30 @@ async fn stop(socket: &Path, state_dir: &Path) -> Result<bool> {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     Ok(true)
+}
+
+/// Asks the service to exit; the service refuses while it holds sessions,
+/// checked under its own lock. The owner token it was asked with, or the
+/// refusal naming the sessions.
+pub(crate) async fn request_stop(
+    socket: &Path,
+    state_dir: &Path,
+) -> Result<std::result::Result<String, ErrorBody>> {
+    let token = tokio::fs::read_to_string(state_dir.join("owner-token")).await?;
+    let stream = UnixStream::connect(socket).await?;
+    let message = ClientMessage::Stop {
+        token: token.trim().to_owned(),
+    };
+    match round_trip(stream, &message).await? {
+        Some(ServerMessage::Stopping) => Ok(Ok(token)),
+        Some(ServerMessage::Rejected { error }) if error.code == ErrorCode::ServiceBusy => {
+            Ok(Err(error))
+        }
+        Some(ServerMessage::Rejected { error }) => Err(Error::Rejected(error)),
+        other => Err(Error::Protocol(format!(
+            "expected the service to stop, got {other:?}"
+        ))),
+    }
 }
 
 async fn wait_until_running(socket: &Path, state_dir: &Path) -> Result<()> {
@@ -292,12 +333,12 @@ async fn wait_until_running(socket: &Path, state_dir: &Path) -> Result<()> {
 }
 
 /// Holds `<state dir>/start.lock` while it lives.
-struct StartLock {
+pub(crate) struct StartLock {
     _file: std::fs::File,
 }
 
 impl StartLock {
-    async fn take(state_dir: &Path) -> Result<Self> {
+    pub(crate) async fn take(state_dir: &Path) -> Result<Self> {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -392,7 +433,7 @@ pub fn serve_args(daemon: &Path) -> &'static [&'static str] {
 }
 
 /// `daemon` as a file: itself when it names a path, else found on `PATH`.
-fn resolve(daemon: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve(daemon: &Path) -> Option<PathBuf> {
     if daemon.components().count() > 1 {
         return Some(daemon.to_owned());
     }
@@ -401,10 +442,10 @@ fn resolve(daemon: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-const LOG: &str = "service.log";
+pub(crate) const LOG: &str = "service.log";
 
 /// Unit (Linux) or launchd label suffix: one service per state dir.
-fn unit_name(state_dir: &Path) -> String {
+pub(crate) fn unit_name(state_dir: &Path) -> String {
     // FNV-1a: stable across builds, unlike std's hasher.
     let hash = state_dir
         .as_os_str()
@@ -417,7 +458,7 @@ fn unit_name(state_dir: &Path) -> String {
 }
 
 /// The variables the daemon reads, minus the clients' credentials.
-fn daemon_env() -> Vec<(String, String)> {
+pub(crate) fn daemon_env() -> Vec<(String, String)> {
     std::env::vars()
         .filter(|(k, _)| {
             (k.starts_with("CLAST_BROWSER_")
@@ -486,7 +527,7 @@ fn managed(
     let log = state_dir.join(LOG);
     let mut argv = vec![daemon.as_os_str()];
     argv.extend_from_slice(args);
-    let plist = launchd_plist(&label, &argv, &log, &daemon_env());
+    let plist = launchd_plist(&label, &argv, &log, &daemon_env(), None);
     let path = state_dir.join("launchd.plist");
     std::fs::write(&path, plist).map_err(|e| format!("{}: {e}", path.display()))?;
     // A label stays loaded after its daemon exits; unload it first.
@@ -499,12 +540,15 @@ fn managed(
     Ok("a launchd user agent")
 }
 
+/// With `socket`, `(name, path)`, launchd holds that socket and starts the
+/// daemon on its first connection instead of at load (#933).
 #[cfg(target_os = "macos")]
-fn launchd_plist(
+pub(crate) fn launchd_plist(
     label: &str,
     argv: &[&std::ffi::OsStr],
     log: &Path,
     env: &[(String, String)],
+    socket: Option<(&str, &Path)>,
 ) -> String {
     fn esc(s: &str) -> String {
         s.replace('&', "&amp;")
@@ -518,6 +562,20 @@ fn launchd_plist(
         .map(|(k, v)| format!("<key>{}</key>{}", esc(k), string(v)))
         .collect();
     let log = string(&log.to_string_lossy());
+    let (run_at_load, sockets) = match socket {
+        // 0600: only this user may connect. launchd waits out a
+        // 10 s throttle before starting a job that ran shorter; an idle
+        // exit is no crash loop.
+        Some((name, path)) => (
+            "false",
+            format!(
+                "<key>Sockets</key><dict><key>{}</key><dict><key>SockPathName</key>{}<key>SockPathMode</key><integer>384</integer></dict></dict>\n<key>ThrottleInterval</key><integer>1</integer>\n",
+                esc(name),
+                string(&path.to_string_lossy()),
+            ),
+        ),
+        None => ("true", String::new()),
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -525,9 +583,9 @@ fn launchd_plist(
 <key>Label</key>{label}
 <key>ProgramArguments</key><array>{args}</array>
 <key>EnvironmentVariables</key><dict>{vars}</dict>
-<key>RunAtLoad</key><true/>
+<key>RunAtLoad</key><{run_at_load}/>
 <key>KeepAlive</key><false/>
-<key>StandardOutPath</key>{log}
+{sockets}<key>StandardOutPath</key>{log}
 <key>StandardErrorPath</key>{log}
 </dict></plist>
 "#,
@@ -545,7 +603,10 @@ fn managed(
 }
 
 /// Runs `cmd` to completion; its output is the error when it fails.
-fn run_quietly(mut cmd: std::process::Command, what: &str) -> std::result::Result<(), String> {
+pub(crate) fn run_quietly(
+    mut cmd: std::process::Command,
+    what: &str,
+) -> std::result::Result<(), String> {
     let out = cmd
         .stdin(std::process::Stdio::null())
         .output()

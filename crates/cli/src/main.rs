@@ -29,6 +29,8 @@
 //! clast-browser config list              # each setting, its value and its source
 //! clast-browser config get KEY           # tabs.max_loaded
 //! clast-browser config set KEY VALUE     # writes settings.toml
+//! clast-browser install-service          # launchd/systemd start the service on first connection
+//! clast-browser uninstall-service        # removes those units, keeps the state dir
 //! clast-browser sessions list            # one line per workspace, see below
 //! clast-browser sessions end ID          # ends it after 10 s, unless cancelled
 //! clast-browser sessions cancel-end ID   # restores a session that is ending
@@ -83,14 +85,15 @@ use clast_browser_sdk::{
     SnapshotScope, Tab, Target, Unit, describe_notice, describe_receipt, settings,
 };
 
-const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [...] | mcp | [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [...] | mcp | [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
 fn main() -> ExitCode {
     let mut raw = std::env::args_os().skip(1);
     match raw.next() {
-        Some(first) if first == "serve" => clast_browser_service::daemon::main(raw),
+        // SAFETY: dispatched first in `main`; no thread runs yet.
+        Some(first) if first == "serve" => unsafe { clast_browser_service::daemon::main(raw) },
         Some(first) if first == "mcp" => {
             if raw.next().is_some() {
                 eprintln!("{USAGE}");
@@ -192,6 +195,8 @@ fn valid(args: &[&str]) -> bool {
             | ["config", "list"]
             | ["config", "get", _]
             | ["config", "set", _, _]
+            | ["install-service"]
+            | ["uninstall-service"]
             | ["sessions", "list"]
             | ["sessions", "end", _]
             | ["sessions", "cancel-end", _]
@@ -287,6 +292,27 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     let endpoint = Endpoint::from_env()?;
     if args.first() == Some(&"config") {
         return config(&endpoint, args).await;
+    }
+    // The units start the service themselves (#933).
+    if args == ["install-service"] {
+        for file in endpoint.install_service().await? {
+            println!("{}", file.display());
+        }
+        eprintln!(
+            "clast-browser: the service now starts on the first connection to {}",
+            endpoint.socket.display()
+        );
+        return Ok(());
+    }
+    if args == ["uninstall-service"] {
+        let removed = endpoint.uninstall_service().await?;
+        if removed.is_empty() {
+            eprintln!("clast-browser: no service units were installed");
+        }
+        for file in removed {
+            println!("{}", file.display());
+        }
+        return Ok(());
     }
     // Every other command talks to the service: start it if needed (#925),
     // after the checks that need no service.

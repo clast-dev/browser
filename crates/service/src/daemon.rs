@@ -56,6 +56,9 @@
 //! (`mcp_auto`) once it has been settled that long (default `24h`, `1h` to
 //! `30d`); explicit sessions end only by `clast-browser sessions end`. A
 //! restart of the service ends every session.
+//! Started by launchd or systemd with its socket (`clast-browser
+//! install-service`, #933), it serves that socket and never unlinks it; see
+//! `activation.rs`.
 //! `--service-exit-idle-after` stops the daemon itself once it has had no
 //! session and no connected client for that long (default `30m`, `off`
 //! never). Settled sessions keep it running. A client that finds no daemon
@@ -237,7 +240,20 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
 }
 
 /// Runs the service with `args`, the arguments after `clast-browser serve`.
-pub fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+///
+/// # Safety
+///
+/// Call it before the process starts any thread: it removes systemd's
+/// socket variables from the environment (`activation.rs`).
+pub unsafe fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    // SAFETY: no thread runs yet, as this function's contract requires.
+    let inherited = match unsafe { crate::activation::take() } {
+        Ok(inherited) => inherited,
+        Err(e) => {
+            eprintln!("clast-browserd: inherited socket: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -248,14 +264,17 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let code = runtime.block_on(start(args));
+    let code = runtime.block_on(start(args, inherited));
     // A browser download still running on a blocking thread must not keep
     // a stopped daemon alive; Chromium itself was stopped before this.
     runtime.shutdown_background();
     code
 }
 
-async fn start(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+async fn start(
+    args: impl IntoIterator<Item = OsString>,
+    inherited: Option<std::os::unix::net::UnixListener>,
+) -> ExitCode {
     let result = match parse_args(args) {
         Ok(Mode::Install { cache_dir }) => install(cache_dir).await.map(|held| {
             println!("{}", held.exe.display());
@@ -273,7 +292,7 @@ async fn start(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 }
             })
         }
-        Ok(Mode::Serve(args)) => run(args).await,
+        Ok(Mode::Serve(args)) => run(args, inherited).await,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::from(2);
@@ -347,11 +366,17 @@ fn lock_instance(
     Ok([state, socket])
 }
 
-async fn run(args: Args) -> Result<(), String> {
+async fn run(
+    args: Args,
+    inherited: Option<std::os::unix::net::UnixListener>,
+) -> Result<(), String> {
+    // An inherited socket's own address is no check: launchd binds it at a
+    // temporary path and renames it to the plist's.
     let _locks = lock_instance(&args.state_dir, &args.socket)?;
     // A socket that answers belongs to a live process that does not take
     // the lock (not a clast-browserd); only a dead daemon's file may go.
-    if std::os::unix::net::UnixStream::connect(&args.socket).is_ok() {
+    // The service manager's socket answers for this daemon.
+    if inherited.is_none() && std::os::unix::net::UnixStream::connect(&args.socket).is_ok() {
         return Err(format!(
             "{} is in use by another process",
             args.socket.display()
@@ -416,13 +441,27 @@ async fn run(args: Args) -> Result<(), String> {
         .and_then(|mut f| std::io::Write::write_all(&mut f, owner_token.as_bytes()))
         .map_err(|e| format!("owner token: {e}"))?;
 
-    // A dead daemon's leftover socket would make bind fail.
-    let _ = std::fs::remove_file(&args.socket);
-    let listener = tokio::net::UnixListener::bind(&args.socket)
-        .map_err(|e| format!("bind {}: {e}", args.socket.display()))?;
-    std::fs::set_permissions(&args.socket, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("socket mode: {e}"))?;
-    eprintln!("clast-browserd: listening on {}", args.socket.display());
+    let listener = match inherited {
+        // The manager owns the file: never unlink or rebind it, so it keeps
+        // starting the service after this one exits.
+        Some(listener) => {
+            eprintln!(
+                "clast-browserd: listening on {} (from the service manager)",
+                args.socket.display()
+            );
+            tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?
+        }
+        None => {
+            // A dead daemon's leftover socket would make bind fail.
+            let _ = std::fs::remove_file(&args.socket);
+            let listener = tokio::net::UnixListener::bind(&args.socket)
+                .map_err(|e| format!("bind {}: {e}", args.socket.display()))?;
+            std::fs::set_permissions(&args.socket, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("socket mode: {e}"))?;
+            eprintln!("clast-browserd: listening on {}", args.socket.display());
+            listener
+        }
+    };
 
     // Returning drops the engine, which stops Chromium and removes its
     // temporary profile; SIGKILL leaves the profile behind.

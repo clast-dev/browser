@@ -78,6 +78,38 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
 - The service exits on its own after `service.exit_idle_after` (default
   30 minutes, `off` never) with no session and no connected client.
 
+#### Installed: the OS starts it (#933)
+
+`clast-browser install-service` hands the socket to the operating system,
+which starts `clast-browser serve` on the first connection and keeps the
+socket when the service exits idle, so the next connection starts it
+again. No client has to start it, and clients find it already answering.
+
+- macOS: a LaunchAgent, `~/Library/LaunchAgents/dev.clast.browser.socket.clast-browser-<hash>.plist`
+  (the hash is of the state dir and the socket),
+  whose `Sockets` entry is the socket (mode 0600). It loads at login too.
+  It logs to `<state-dir>/service.log`.
+- Linux: `~/.config/systemd/user/clast-browser-<hash>.socket` and
+  `.service` (`Accept=no`), enabled with `sockets.target`. Logs:
+  `journalctl --user -u clast-browser-<hash>`.
+- The units start the binary `install-service` resolved (the same one a
+  client would start), with the state dir and socket of the environment it
+  ran in, and the `CLAST_BROWSER_*` variables a started service gets.
+  It prints the files it wrote, after checking a connection starts it.
+- Installing over a running service stops it first; while that service
+  holds sessions it refuses (`service_busy`) and names them. Reinstall
+  after moving the binary.
+- `clast-browser uninstall-service` stops the service, removes the units
+  and leaves the state dir. It refuses while the service holds sessions.
+- With units installed, clients compare the running service with the
+  installed binary, not with the one they would start, since the OS only
+  ever starts that one. Updating the installed binary in place replaces an
+  unused service on the next call.
+- Uninstalling holds the service's one-instance lock (`<state-dir>/lock`)
+  from the stop until the units are unloaded, so a service the OS starts
+  meanwhile exits before it accepts a connection.
+- Without the units, the clients' own start above stays the fallback.
+
 Limits:
 
 - One daemon per state directory. A second start on the same state directory
