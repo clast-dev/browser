@@ -32,6 +32,29 @@ Run before a PR; CI (`.github/workflows/ci.yml`) runs the same:
 `cfg(target_os = "macos")`. CI runs on Linux, so run their native tests on a
 Mac before a PR that changes them.
 
+## Scheduled queue
+
+Use `kit:autopilot` queue mode and its `references/queue.md` for selection,
+per-issue ownership, delivery, review and cleanup, with its default candidate
+rules. Beyond those defaults:
+
+- Skip `status:deferred`, `needs:decision` and `spec` issues. Verify a
+  `status:blocked` issue's blockers through GitHub's blocked-by relationships;
+  only a blocker closed as completed counts as done.
+- macOS work needs native tests on a Mac (see Gates): Linux CI never compiles
+  `#[cfg(target_os = "macos")]` code, so it stays green on code nobody built.
+  That covers `crates/shell`, `crates/engine-webkit`, `crates/view`, the
+  launchd paths (`crates/service/src/activation.rs`, `crates/sdk/src/start.rs`,
+  `crates/sdk/src/unit.rs`) and any other macOS-gated item. Label such issues
+  `area:macos`; only a session on a Mac takes them. A Linux session skips
+  `area:macos` issues, and if a fix turns out to need macOS-gated code, it
+  adds the label, releases its claim and takes other work.
+- Mirror progress with `status:in-progress`, `status:in-review` and
+  `status:done`; these labels are display state, not ownership locks.
+- Merge only after every CI job passed on the PR's final head, using
+  `gh pr merge --squash --match-head-commit <sha>`. Merges stay serial.
+- Every issue, PR and commit message follows "Public repository" above.
+
 ## Layout
 
 See the crate table in `README.md`. `crates/sdk` is the only client of the
