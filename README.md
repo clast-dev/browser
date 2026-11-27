@@ -17,16 +17,20 @@ move to its own repository later.
 | `crates/engine-webkit`   | Standalone macOS engine backed by `WKWebView`.                                                             |
 | `crates/engine-hosted`   | Backend that forwards a workspace's calls to the app hosting its page views (host role, below).            |
 | `crates/cursor`          | The agent cursor shown over a hosted page: settings, motion, wgpu renderer ([docs](docs/agent-cursor.md)). |
-| `crates/service`         | `clast-browserd`: the socket, token grants, one workspace (engine context) per token.                      |
+| `crates/service`         | `clast-browser serve`: the socket, token grants, one workspace (engine context) per token.                 |
 | `crates/sdk`             | The only client of the protocol. The MCP adapter and the CLI build on it.                                  |
-| `crates/mcp`             | `clast-browser-mcp`: MCP server on stdio. Each tool is one SDK call.                                       |
-| `crates/cli`             | `clast-browser`: the same verbs for a shell.                                                               |
+| `crates/mcp`             | `clast-browser mcp`: MCP server on stdio. Each tool is one SDK call.                                       |
+| `crates/cli`             | `clast-browser`: the one binary; runs `serve`, `mcp`, and the same verbs for a shell.                      |
+
+`clast-browserd` and `clast-browser-mcp` still work for one release as the
+old names of `clast-browser serve` and `clast-browser mcp`, with a
+deprecation note on stderr.
 
 ## Run it
 
 ```sh
 cd browser
-cargo run --bin clast-browserd -- --socket /tmp/clast-browser.sock --state-dir /tmp/clast-browser
+cargo run --bin clast-browser -- serve --socket /tmp/clast-browser.sock --state-dir /tmp/clast-browser
 ```
 
 The first start downloads the pinned Chromium ([docs/chromium.md](docs/chromium.md))
@@ -44,7 +48,7 @@ Ubuntu 24.04 CI runners.
 ### Starting the service
 
 You rarely start it by hand: the MCP server's first tool call and every
-`clast-browser` command except `config` start `clast-browserd` when nothing
+`clast-browser` command except `config` start `clast-browser serve` when nothing
 answers on the socket (`Endpoint::ensure_service`). The service keeps
 running for other agents when the one that started it ends:
 
@@ -57,8 +61,12 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
   `<state-dir>/launchd.plist`, logging to `<state-dir>/service.log`.
 - Two clients starting at once start one service (`<state-dir>/start.lock`).
   A socket file a dead service left behind is replaced.
-- The daemon is `CLAST_BROWSERD`, else `clast-browserd` next to the client,
-  else on `PATH`. `CLAST_BROWSER_AUTOSTART=off` turns starting off. A client
+- The daemon is `CLAST_BROWSERD`, else the client's own binary when it is
+  `clast-browser`, so client and service are one build. Otherwise, for the
+  old `clast-browser-mcp`, it is `clast-browserd` next to the client, else
+  `clast-browser` next to it, else `clast-browser` on `PATH`, else
+  `clast-browserd` on `PATH`. A daemon named `clast-browser` starts
+  as `clast-browser serve`; any other gets the flags alone. `CLAST_BROWSER_AUTOSTART=off` turns starting off. A client
   with no state dir (only `CLAST_BROWSER_SOCKET` and a token) never starts
   one.
 - Before connecting, a client asks the socket for the service's protocol
@@ -350,8 +358,8 @@ Start the daemon on those paths, then build the clients:
 ```sh
 cd browser
 dir="${XDG_STATE_HOME:-$HOME/.local/state}/clast-browser"
-cargo run --release --bin clast-browserd -- --socket "$dir/browser.sock" --state-dir "$dir"
-cargo install --path crates/mcp && cargo install --path crates/cli
+cargo install --path crates/cli
+clast-browser serve --socket "$dir/browser.sock" --state-dir "$dir"
 ```
 
 Each MCP server process uses one workspace. Without a configured token, it
@@ -374,8 +382,8 @@ as Claude Code accept only letters, digits, `_` and `-` in tool names, hence
 the underscore. Console text, response bodies and traced function names arrive
 between untrusted-page-content markers.
 
-- Claude Code: `claude mcp add browser -- clast-browser-mcp`
-- Codex: `codex mcp add browser -- clast-browser-mcp`
+- Claude Code: `claude mcp add browser -- clast-browser mcp`
+- Codex: `codex mcp add browser -- clast-browser mcp`
 
 With the Clast Browser window open, the CLI needs no token: its first run
 asks to join the window, and after **Allow** it acts there. It keeps the

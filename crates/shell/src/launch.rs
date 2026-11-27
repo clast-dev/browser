@@ -1,4 +1,5 @@
-//! Starts `clast-browserd` when no service answers on the endpoint's socket.
+//! Starts `clast-browser serve` when no service answers on the endpoint's
+//! socket.
 //!
 //! The started daemon is a separate process in its own process group, so it
 //! keeps serving agents after the shell quits and a terminal's Ctrl+C does
@@ -19,7 +20,7 @@ use clast_browser_sdk::{Client, Endpoint, Error};
 use tokio::net::UnixStream;
 use tokio::time::{Instant, sleep, timeout};
 
-const DAEMON: &str = "clast-browserd";
+const DAEMON: &str = "clast-browser";
 /// The first start downloads Chromium, which can take minutes.
 const START_TIMEOUT: Duration = Duration::from_secs(300);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -46,7 +47,7 @@ pub enum LaunchError {
     Timeout { socket: PathBuf, log: PathBuf },
 }
 
-/// `clast-browserd` next to `exe`, else the first one on `path`.
+/// `clast-browser` next to `exe`, else the first one on `path`.
 pub fn find_daemon(exe: &Path, path: Option<&OsStr>) -> Result<PathBuf, LaunchError> {
     let dir = exe.parent().unwrap_or(Path::new("")).to_path_buf();
     std::iter::once(dir.clone())
@@ -95,7 +96,8 @@ pub async fn ensure_service(
         .append(true)
         .mode(0o600)
         .open(&log_path)?;
-    let mut child = Command::new(daemon)
+    let mut child = Command::new(&daemon)
+        .args(clast_browser_sdk::serve_args(&daemon))
         .arg("--socket")
         .arg(&endpoint.socket)
         .arg("--state-dir")

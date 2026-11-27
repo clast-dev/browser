@@ -19,6 +19,7 @@ clast-browser-engine = { path = "crates/engine" }
 clast-browser-engine-chromium = { path = "crates/engine-chromium" }
 clast-browser-engine-hosted = { path = "crates/engine-hosted" }
 clast-browser-engine-webkit = { path = "crates/engine-webkit" }
+clast-browser-mcp = { path = "crates/mcp" }
 clast-browser-sdk = { path = "crates/sdk" }
 clast-browser-service = { path = "crates/service" }
 clast-browser-view = { path = "crates/view" }

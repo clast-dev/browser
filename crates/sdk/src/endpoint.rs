@@ -9,7 +9,7 @@
 //! | host token     | `CLAST_BROWSER_HOST_TOKEN`| none: an app that shows a workspace mints one |
 //!
 //! [`Endpoint::ensure_service`] starts the daemon with the same paths when
-//! none answers: `clast-browserd --socket <socket> --state-dir <state dir>`.
+//! none answers: `clast-browser serve --socket <socket> --state-dir <state dir>`.
 
 use std::path::{Path, PathBuf};
 
@@ -94,7 +94,7 @@ impl Endpoint {
     }
 
     /// [`Endpoint::ensure_service`] starting `daemon` instead of the
-    /// resolved `clast-browserd`.
+    /// resolved `clast-browser`.
     pub async fn ensure_service_with(&self, daemon: &Path) -> Result<Ensured> {
         match &self.state_dir {
             Some(state_dir) => start::ensure(&self.socket, state_dir, daemon).await,

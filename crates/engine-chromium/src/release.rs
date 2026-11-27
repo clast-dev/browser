@@ -105,9 +105,9 @@ pub fn staleness_warning(release: &Release, now: u64, can_update: bool) -> Optio
     }
     let day = 24 * 60 * 60;
     let remedy = if can_update {
-        "run `clast-browserd --update URL` or upgrade clast-browserd"
+        "run `clast-browser serve --update URL` or upgrade clast-browser"
     } else {
-        "upgrade clast-browserd"
+        "upgrade clast-browser"
     };
     Some(format!(
         "warning: chrome-headless-shell {} was released {} days ago, past its {}-day update window; \

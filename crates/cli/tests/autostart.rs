@@ -101,6 +101,27 @@ async fn a_cli_call_starts_the_service_over_a_stale_socket_and_it_exits_when_unu
     wait_for("the idle service to exit", async || !answers(&socket).await).await;
 }
 
+/// #928: with no `CLAST_BROWSERD`, the client starts its own binary as
+/// `clast-browser serve`, so client and service are one build.
+#[tokio::test]
+async fn a_cli_call_starts_its_own_binary_as_the_service() {
+    let dir = state_dir();
+    let state = dir.path();
+    let socket = state.join("browser.sock");
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_clast-browser"))
+        .args(["sessions", "list"])
+        .env_clear()
+        .env("CLAST_BROWSER_STATE_DIR", state)
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(answers(&socket).await, "the service keeps running");
+    let ours = format!("started {}", env!("CARGO_BIN_EXE_clast-browser"));
+    assert_eq!(starts(state, &ours), 1);
+    wait_for("the idle service to exit", async || !answers(&socket).await).await;
+}
+
 #[tokio::test]
 async fn simultaneous_starts_give_one_service() {
     let daemon = build::build_daemon();

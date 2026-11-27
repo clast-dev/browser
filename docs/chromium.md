@@ -23,7 +23,7 @@ match them.
 
 The download lands in `$XDG_CACHE_HOME/clast-browser` (else `~/.cache/clast-browser`) on Linux and
 `~/Library/Caches/clast-browser` on macOS. `--cache-dir` or
-`CLAST_BROWSER_CACHE` overrides the location. `clast-browserd --install`
+`CLAST_BROWSER_CACHE` overrides the location. `clast-browser serve --install`
 downloads the build and prints the executable's path.
 
 ## Bumping
@@ -44,11 +44,11 @@ ADR 0034 asks for a signed updater and an update window. Both live in
   runs, so CI and offline use keep working. The window is a usability
   trade-off: a pinned build already misses Chrome's security respins
   between major releases. Without a trusted key, the warning suggests a
-  newer `clast-browserd` instead of `--update`.
+  newer `clast-browser` instead of `--update`.
 - **Starting never touches the network** once a build is installed. The
   daemon uses the newest build it has a verified manifest for, else the
   pinned one above.
-- **`clast-browserd --update MANIFEST-URL`** fetches the manifest and
+- **`clast-browser serve --update MANIFEST-URL`** fetches the manifest and
   `MANIFEST-URL.sig`. It accepts the manifest only when the signature
   verifies against a key in `RELEASE_KEYS` and the version is newer than the
   current one. It installs the zip only when its SHA-256 matches the
@@ -100,7 +100,7 @@ openssl pkeyutl -sign -rawin -inkey release-key.pem -in release.json | openssl b
 
 Add an offline backup key to `RELEASE_KEYS` alongside the live one. The
 list is compiled in, so every daemon trusts a leaked key until it is
-replaced by a `clast-browserd` release without that key. Until then, a
+replaced by a `clast-browser` release without that key. Until then, a
 manifest signed with the backup key replaces a bad release only when its
 version compares newer than the bad one. Where manifests are published is
 also still open.

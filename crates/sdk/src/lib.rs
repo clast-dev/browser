@@ -21,7 +21,7 @@ pub mod host;
 mod start;
 pub use clast_browser_protocol::settings;
 pub use endpoint::{Endpoint, HostedTokens, session_key};
-pub use start::Ensured;
+pub use start::{Ensured, serve_args};
 
 use base64::Engine as _;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

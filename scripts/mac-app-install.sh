@@ -49,7 +49,9 @@ mv "$staging" "$dest"
 echo "installed $dest"
 
 # Quitting the app leaves its service running, now on the replaced binary.
-if pgrep -f "$dest/Contents/MacOS/clast-browserd" >/dev/null; then
+# Builds before #928 ran it as clast-browserd.
+service="$dest/Contents/MacOS/clast-browser(d| serve)"
+if pgrep -f "$service" >/dev/null; then
   echo "The previous build's service is still running. To use this build's, stop it"
-  echo "(its tabs close) and open the app again: pkill -f '$dest/Contents/MacOS/clast-browserd'"
+  echo "(its tabs close) and open the app again: pkill -f '$service'"
 fi

@@ -8,7 +8,8 @@
 #
 # `make browser-mac [install=1|0]` from the repository root runs this.
 # The bundle launcher starts the shell with --activate. The shell finds
-# clast-browserd beside itself in Contents/MacOS for auto-start. The
+# clast-browser beside itself in Contents/MacOS and starts `clast-browser
+# serve` for auto-start. The
 # third-party notices go to Contents/Resources. The app is ad-hoc signed for
 # local use only; see the shell README for what distribution would need.
 set -euo pipefail
@@ -39,7 +40,7 @@ triple=aarch64-apple-darwin
 bin="target/$triple/release"
 
 cargo build --locked --release --target "$triple" \
-  -p clast-browser-shell -p clast-browser-service --bins
+  -p clast-browser-shell -p clast-browser-cli -p clast-browser-service --bins
 scripts/licenses.sh notices
 
 pkgid=$(cargo pkgid -p clast-browser-shell)
@@ -48,7 +49,9 @@ app="target/release/Clast Browser.app"
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$bin/clast-browser-shell" "$bin/clast-browserd" "$app/Contents/MacOS/"
+# clast-browserd stays for one release (#928) for anything that names its
+# path, such as CLAST_BROWSERD.
+cp "$bin/clast-browser-shell" "$bin/clast-browser" "$bin/clast-browserd" "$app/Contents/MacOS/"
 cat >"$app/Contents/MacOS/launch-clast-browser" <<'EOF'
 #!/bin/sh
 exec "${0%/*}/clast-browser-shell" --activate "$@"
@@ -96,6 +99,7 @@ EOF
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
 # Sign the nested executables before the bundle that seals them.
+codesign --force --sign - "$app/Contents/MacOS/clast-browser"
 codesign --force --sign - "$app/Contents/MacOS/clast-browserd"
 codesign --force --sign - "$app/Contents/MacOS/clast-browser-shell"
 codesign --force --sign - "$app"

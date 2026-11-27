@@ -23,10 +23,10 @@ fn command(state_dir: &std::path::Path, env: &[(&str, &str)]) -> Command {
 
 fn start(state_dir: &std::path::Path, env: &[(&str, &str)]) -> (i32, String) {
     let out = command(state_dir, env).output().unwrap();
-    (
-        out.status.code().unwrap(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // The old name's note (#928, deprecated.rs) comes before the daemon's own.
+    let stderr = stderr.split_once('\n').map_or("", |(_, rest)| rest);
+    (out.status.code().unwrap(), stderr.to_owned())
 }
 
 #[test]

@@ -55,7 +55,7 @@ fn parse_args() -> Result<Args, String> {
         pages: bench_dir.join("pages.txt"),
         unload_after: 30,
         idle_wait: 45,
-        daemon: exe.with_file_name("clast-browserd"),
+        daemon: exe.with_file_name("clast-browser"),
         out: None,
     };
     let mut it = std::env::args().skip(1);
@@ -195,6 +195,7 @@ impl Daemon {
             "off".into()
         };
         let child = Command::new(&args.daemon)
+            .args(clast_browser_sdk::serve_args(&args.daemon))
             .arg("--socket")
             .arg(&socket)
             .arg("--state-dir")
@@ -505,6 +506,7 @@ fn table(runs: &[Value]) -> String {
 
 fn environment(daemon: &Path) -> Result<Value, String> {
     let chrome = std::process::Command::new(daemon)
+        .args(clast_browser_sdk::serve_args(daemon))
         .arg("--install")
         .output()
         .map_err(|e| e.to_string())?;

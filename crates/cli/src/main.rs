@@ -1,6 +1,10 @@
-//! `clast-browser`: the MCP adapter's verbs for a shell, over the SDK.
+//! `clast-browser`: the one command for the clast browser (#928). It runs
+//! the service, the MCP server, and the MCP adapter's verbs for a shell,
+//! over the SDK.
 //!
 //! ```text
+//! clast-browser serve --socket PATH --state-dir DIR [...]  # the service; see clast_browser_service::daemon
+//! clast-browser mcp                      # the MCP server on stdio
 //! eval "$(clast-browser workspace)"      # export CLAST_BROWSER_TOKEN=...
 //! clast-browser open [URL]               # prints the tab id
 //! clast-browser navigate TAB URL
@@ -79,10 +83,27 @@ use clast_browser_sdk::{
     SnapshotScope, Tab, Target, Unit, describe_notice, describe_receipt, settings,
 };
 
-const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [...] | mcp | [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | notes watch [--tab TAB] [--once] [--json]";
+
+/// `serve` and `mcp` start their own runtimes, so they are dispatched
+/// before the verbs' one.
+fn main() -> ExitCode {
+    let mut raw = std::env::args_os().skip(1);
+    match raw.next() {
+        Some(first) if first == "serve" => clast_browser_service::daemon::main(raw),
+        Some(first) if first == "mcp" => {
+            if raw.next().is_some() {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+            clast_browser_mcp::serve()
+        }
+        _ => verbs(),
+    }
+}
 
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn verbs() -> ExitCode {
     let mut raw: Vec<OsString> = std::env::args_os().skip(1).collect();
     let action = match raw.as_slice() {
         [flag, id, ..] if flag == "--action" => {

@@ -840,6 +840,7 @@ name = "clast-browser-cli"
 version = "0.1.0"
 dependencies = [
  "clast-browser-engine",
+ "clast-browser-mcp",
  "clast-browser-sdk",
  "clast-browser-service",
  "serde_json",

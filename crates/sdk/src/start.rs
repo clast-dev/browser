@@ -1,7 +1,7 @@
 //! Starting the service when no one has (#925). [`Endpoint::ensure_service`]
 //! asks the socket for the service's [`ServerMessage::Status`]; when nothing
 //! answers, it takes `<state dir>/start.lock`, asks again, and starts
-//! `clast-browserd` outside the caller's process tree, then waits until it
+//! `clast-browser serve` outside the caller's process tree, then waits until it
 //! answers. Two clients starting at once start one service: the second
 //! finds the first one's service once it holds the lock.
 //!
@@ -18,8 +18,12 @@
 //! session; with sessions the client uses it when their protocols overlap,
 //! and otherwise fails with [`ErrorCode::ServiceOutdated`] naming them.
 //!
-//! `CLAST_BROWSERD` names the daemon; by default it is `clast-browserd`
-//! next to the running executable, else on `PATH`.
+//! `CLAST_BROWSERD` names the daemon; by default it is the running
+//! executable when that is `clast-browser`, so client and service are one
+//! build, else `clast-browserd` or `clast-browser` next to it, else
+//! `clast-browser` on `PATH`, else `clast-browserd` there. A daemon named
+//! `clast-browser` starts as `clast-browser serve`; any other, such as the
+//! old `clast-browserd`, gets the flags alone.
 //! `CLAST_BROWSER_AUTOSTART=off` turns starting off.
 //!
 //! [`Endpoint::ensure_service`]: crate::Endpoint::ensure_service
@@ -330,17 +334,61 @@ impl StartLock {
     }
 }
 
-/// The daemon to start: `CLAST_BROWSERD`, else `clast-browserd` next to
-/// this executable, else on `PATH`.
+/// The one binary that runs the service as `clast-browser serve` (#928).
+const SERVICE: &str = "clast-browser";
+
+/// The daemon's name before #928, kept for one release.
+const LEGACY: &str = "clast-browserd";
+
+/// The daemon to start: `CLAST_BROWSERD`, else [`daemon_for`] this
+/// executable.
 pub(crate) fn daemon_path() -> PathBuf {
     if let Some(path) = std::env::var_os("CLAST_BROWSERD").filter(|p| !p.is_empty()) {
         return path.into();
     }
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join("clast-browserd")))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| "clast-browserd".into())
+    daemon_for(
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+/// This executable when it is `clast-browser`. Otherwise, as with the old
+/// `clast-browser-mcp`, the `clast-browserd` installed beside it, then
+/// `clast-browser` beside it, then `clast-browser` on `path`, then
+/// `clast-browserd` there. Preferring the old daemon beside the client keeps
+/// an install where only the MCP server was updated working: its sibling
+/// `clast-browser` may predate `serve`.
+fn daemon_for(exe: Option<&Path>, path: Option<&std::ffi::OsStr>) -> PathBuf {
+    let candidates = exe.into_iter().flat_map(|exe| {
+        if exe.file_name().is_some_and(|n| n == SERVICE) {
+            vec![exe.to_owned()]
+        } else {
+            vec![exe.with_file_name(LEGACY), exe.with_file_name(SERVICE)]
+        }
+    });
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return found;
+    }
+    let on_path = |name: &str| {
+        path.into_iter()
+            .flat_map(std::env::split_paths)
+            .any(|dir| dir.join(name).is_file())
+    };
+    if !on_path(SERVICE) && on_path(LEGACY) {
+        LEGACY.into()
+    } else {
+        SERVICE.into()
+    }
+}
+
+/// The arguments before the daemon's flags: `serve` for `clast-browser`,
+/// none for a daemon of its own, such as the old `clast-browserd`.
+pub fn serve_args(daemon: &Path) -> &'static [&'static str] {
+    if daemon.file_name().is_some_and(|n| n == SERVICE) {
+        &["serve"]
+    } else {
+        &[]
+    }
 }
 
 /// `daemon` as a file: itself when it names a path, else found on `PATH`.
@@ -385,12 +433,13 @@ fn daemon_env() -> Vec<(String, String)> {
 }
 
 fn launch(daemon: &Path, socket: &Path, state_dir: &Path) -> Result<()> {
-    let args = [
+    let mut args: Vec<&std::ffi::OsStr> = serve_args(daemon).iter().map(|a| a.as_ref()).collect();
+    args.extend([
         "--socket".as_ref(),
         socket.as_os_str(),
         "--state-dir".as_ref(),
         state_dir.as_os_str(),
-    ];
+    ]);
     let mut log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -619,6 +668,44 @@ mod tests {
         assert_eq!(same.plan(exe_build(&exe).as_deref()), Plan::Restart);
         // With no daemon to start, nothing replaces it.
         assert_eq!(same.plan(None), Plan::Use);
+    }
+
+    #[test]
+    fn the_daemon_is_the_running_binary_else_its_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "").unwrap();
+            path
+        };
+        let cli = file(SERVICE);
+        let mcp = dir.path().join("clast-browser-mcp");
+        assert_eq!(daemon_for(Some(&cli), None), cli);
+        assert_eq!(daemon_for(Some(&mcp), None), cli);
+        // An install from before #928: the old MCP server's own daemon.
+        let legacy = file(LEGACY);
+        assert_eq!(daemon_for(Some(&mcp), None), legacy);
+        assert_eq!(daemon_for(Some(&cli), None), cli);
+
+        // Nothing beside the client: `clast-browser` on PATH, else the old
+        // daemon there.
+        let client = tempfile::tempdir().unwrap();
+        let sdk_client = client.path().join("some-client");
+        let old_only = tempfile::tempdir().unwrap();
+        std::fs::write(old_only.path().join(LEGACY), "").unwrap();
+        let path = std::env::join_paths([old_only.path()]).unwrap();
+        assert_eq!(
+            daemon_for(Some(&sdk_client), Some(&path)),
+            PathBuf::from(LEGACY)
+        );
+        let path = std::env::join_paths([old_only.path(), dir.path()]).unwrap();
+        assert_eq!(
+            daemon_for(Some(&sdk_client), Some(&path)),
+            PathBuf::from(SERVICE)
+        );
+        assert_eq!(daemon_for(Some(&sdk_client), None), PathBuf::from(SERVICE));
+        assert_eq!(serve_args(&cli), ["serve"]);
+        assert!(serve_args(&legacy).is_empty());
     }
 
     #[test]

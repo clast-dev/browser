@@ -2,7 +2,7 @@
 
 The macOS shell opens a standalone browser window with tabs, an address bar,
 history controls and a native WebKit page view. With a running
-`clast-browserd`, it creates a hosted workspace by default. Set
+service, it creates a hosted workspace by default. Set
 `CLAST_BROWSER_HOST_TOKEN` (and `CLAST_BROWSER_TOKEN`, the agents' token, for
 **Copy Workspace Token**) to reopen an existing hosted workspace. The shell
 attaches the host before it starts its SDK session, using the host token on
@@ -32,16 +32,16 @@ From `browser/`, build the service and open the shell. Agents can use this
 command to start it in the background without taking keyboard focus.
 
 ```sh
-cargo build --locked --bin clast-browserd && cargo run --locked --bin clast-browser-shell
+cargo build --locked --bin clast-browser && cargo run --locked --bin clast-browser-shell
 ```
 
 Open `Clast Browser.app` to bring it to the foreground, or pass
 `--activate` when launching the binary (`cargo run --locked --bin
 clast-browser-shell -- --activate`).
 
-When no service answers on its socket, the shell starts `clast-browserd`
+When no service answers on its socket, the shell starts `clast-browser serve`
 itself, on the same default socket and state directory the CLI and MCP server
-use. It looks for the daemon next to its own executable, then on `PATH`. The
+use. It looks for `clast-browser` next to its own executable, then on `PATH`. The
 first start downloads Chromium, so the window shows "Connecting" for a while.
 The daemon logs to `browserd.log` in the state directory. It is a separate
 process: it keeps serving agents after you quit the shell and stops Chromium
@@ -54,7 +54,7 @@ and copy the state directory it prints.
 ```sh
 shell_state=$(mktemp -d /tmp/clast-shell.XXXXXX)
 printf '%s\n' "$shell_state"
-cargo run --locked --bin clast-browserd -- \
+cargo run --locked --bin clast-browser -- serve \
   --socket "$shell_state/browser.sock" --state-dir "$shell_state"
 ```
 
@@ -80,7 +80,7 @@ A hostname without a scheme uses HTTPS. Click the page or press **⌘⇧L** to
 return focus to the page. The window selects a neighboring tab when you
 close the active tab. Quit with **⌘Q**. Stop a service you started in a
 terminal with **Ctrl+C**; stop one the shell started with
-`pkill -x clast-browserd`.
+`pkill -f 'clast-browser serve --socket'`.
 
 When an agent moves a pointer in the page, a glass cursor shows where it is,
 when it presses and which element it acts in. It never takes your clicks and
@@ -134,11 +134,11 @@ until you stop it; the script prints the command. From `browser/`,
 `scripts/mac-app.sh [--install|--no-install]` does the same.
 
 The script builds release binaries and renders the third-party notices with
-`scripts/licenses.sh notices`. It puts the shell and `clast-browserd` in
+`scripts/licenses.sh notices`. It puts the shell and `clast-browser` in
 `Contents/MacOS` and the notices in `Contents/Resources/THIRD-PARTY-NOTICES.md`,
 then ad-hoc signs the bundle. Double-click the app to open a window. It needs
 no terminal and no environment variables. It uses the default state directory
-(`~/.local/state/clast-browser`), so `clast-browser` and `clast-browser-mcp`
+(`~/.local/state/clast-browser`), so `clast-browser` and `clast-browser mcp`
 reach its service with no variables set. Pass the token from **File → Copy
 Workspace Token** to see the app's tabs. Quitting the app leaves the service
 running, as above.

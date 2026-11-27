@@ -1,6 +1,6 @@
 [package]
 name = "clast-browser-cli"
-description = "Shell CLI for the clast browser: the MCP tools' verbs over the SDK."
+description = "The clast-browser command: the service, the MCP server and the MCP tools' verbs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,13 +12,14 @@ name = "clast-browser"
 path = "src/main.rs"
 
 [dependencies]
+clast-browser-mcp.workspace = true
 clast-browser-sdk.workspace = true
+clast-browser-service.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 clast-browser-engine = { workspace = true, features = ["fake"] }
-clast-browser-service.workspace = true
 tempfile.workspace = true
 
 [lints]

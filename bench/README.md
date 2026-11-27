@@ -14,7 +14,8 @@ target/release/clast-browser-memory-bench --out bench/results/<os>-<arch>-<date>
 Flags: `--sizes 1,4,8`, `--pages FILE` (default `bench/pages.txt`),
 `--unload-after SECS` (default 30, longer than the task at N = 8), `--idle-wait SECS` (default 45;
 at least the unload delay plus one unload sweep, a quarter of the delay, plus 2 s),
-`--daemon PATH` (default: `clast-browserd` next to the bench binary).
+`--daemon PATH` (default: `clast-browser` next to the bench binary, run as
+`clast-browser serve`).
 A run at the default sizes takes about fifteen minutes and needs the network for
 the public pages.
 

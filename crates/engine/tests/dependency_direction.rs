@@ -45,7 +45,15 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     ("clast-browser-mcp", &["clast-browser-sdk"]),
-    ("clast-browser-cli", &["clast-browser-sdk"]),
+    // One `clast-browser` binary runs the service and the MCP server (#928).
+    (
+        "clast-browser-cli",
+        &[
+            "clast-browser-sdk",
+            "clast-browser-service",
+            "clast-browser-mcp",
+        ],
+    ),
     (
         "clast-browser-shell",
         &["clast-browser-sdk", "clast-browser-view"],
@@ -72,10 +80,7 @@ const DEV_ONLY: &[(&str, &[&str])] = &[
             "clast-browser-engine-chromium",
         ],
     ),
-    (
-        "clast-browser-cli",
-        &["clast-browser-service", "clast-browser-engine"],
-    ),
+    ("clast-browser-cli", &["clast-browser-engine"]),
 ];
 
 fn dev_only(name: &str) -> &'static [&'static str] {
