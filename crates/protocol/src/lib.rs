@@ -3178,6 +3178,28 @@ pub enum ErrorCode {
 mod tests {
     use super::*;
 
+    /// Every idle clock (tab unloading, engine sleep, session settling)
+    /// runs on `std::time::Instant`, directly or through tokio. It must be
+    /// the clock that stops while the machine sleeps (#939), the one
+    /// [`monotonic_now_ms`] reads; std documents it, and this pins it. On a
+    /// Mac that slept since boot, a boot clock would be off by that sleep.
+    #[cfg(unix)]
+    #[test]
+    fn idle_clocks_do_not_count_machine_sleep() {
+        let debug = format!("{:?}", std::time::Instant::now());
+        let secs = debug
+            .split("tv_sec: ")
+            .nth(1)
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("std's Instant changed shape: {debug}; recheck its clock"));
+        let awake = monotonic_now_ms().unwrap() / 1000;
+        assert!(
+            secs.abs_diff(awake) <= 2,
+            "Instant reads {secs}s, the awake clock {awake}s: idle timers would count sleep"
+        );
+    }
+
     #[test]
     fn closed_tab_response_round_trips_identity_and_reason() {
         let json = serde_json::json!({

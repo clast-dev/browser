@@ -119,7 +119,10 @@ Limits:
   no tab: each keeps its id, URL and title, and its next call starts
   Chromium again, loads it and says so (`reloaded`). Its cookies, storage,
   history, console and network logs and refs are gone (cookies and storage
-  persist only with #942). The sleep itself is not announced.
+  persist only with #942). The sleep itself is not announced. Every idle
+  timer (tab unloading, this sleep, sessions settling) counts only time the
+  machine was awake: a laptop that slept for an hour wakes with its clocks
+  where they were.
 - If Chromium crashes, each workspace hears of it once as `browser_crashed`:
   from a call in flight at the crash, or else from its next call, which does
   not run. The call after that runs in a new browser: the workspace keeps
