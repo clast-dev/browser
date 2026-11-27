@@ -40,7 +40,11 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
          newtab.scan_ports\ton\tdefault\n\
          newtab.port_range\t3000-9999\tdefault\n\
          service.exit_idle_after\t30m\tdefault\n\
-         view.cursor_ref_actions\ton\tdefault\n"
+         view.cursor_ref_actions\ton\tdefault\n\
+         journal.record\tall\tdefault\n\
+         journal.retention\t7d\tdefault\n\
+         journal.max_size\t512MiB\tdefault\n\
+         journal.full_urls\toff\tdefault\n"
     );
     assert!(err.contains("no service"), "{err}");
 

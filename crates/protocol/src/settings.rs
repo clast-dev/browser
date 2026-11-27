@@ -12,6 +12,12 @@
 //! settle_after = "60m"        # a session no agent is connected to settles
 //! keep_settled = "24h"        # a settled mcp_auto session ends; 1h to 30d
 //!
+//! [journal]
+//! record = "all"             # or "off"
+//! retention = "7d"           # at least 1m
+//! max_size = "512MiB"        # bytes, KiB, MiB or GiB
+//! full_urls = "off"          # or "on"
+//!
 //! [newtab]
 //! scan_ports = "on"           # or "off"
 //! port_range = "3000-9999"    # inclusive
@@ -48,10 +54,14 @@ pub enum Key {
     PortRange,
     ServiceExitIdleAfter,
     CursorRefActions,
+    JournalRecord,
+    JournalRetention,
+    JournalMaxSize,
+    JournalFullUrls,
 }
 
 impl Key {
-    pub const ALL: [Key; 9] = [
+    pub const ALL: [Key; 13] = [
         Key::UnloadIdleAfter,
         Key::ExitIdleAfter,
         Key::MaxLoaded,
@@ -61,6 +71,10 @@ impl Key {
         Key::PortRange,
         Key::ServiceExitIdleAfter,
         Key::CursorRefActions,
+        Key::JournalRecord,
+        Key::JournalRetention,
+        Key::JournalMaxSize,
+        Key::JournalFullUrls,
     ];
 
     /// `section.key`, as the file and `clast-browser config` name it.
@@ -75,6 +89,10 @@ impl Key {
             Key::PortRange => "newtab.port_range",
             Key::ServiceExitIdleAfter => "service.exit_idle_after",
             Key::CursorRefActions => "view.cursor_ref_actions",
+            Key::JournalRecord => "journal.record",
+            Key::JournalRetention => "journal.retention",
+            Key::JournalMaxSize => "journal.max_size",
+            Key::JournalFullUrls => "journal.full_urls",
         }
     }
 
@@ -90,6 +108,10 @@ impl Key {
             Key::PortRange => "--port-range",
             Key::ServiceExitIdleAfter => "--service-exit-idle-after",
             Key::CursorRefActions => return None,
+            Key::JournalRecord => "--journal-record",
+            Key::JournalRetention => "--journal-retention",
+            Key::JournalMaxSize => "--journal-max-size",
+            Key::JournalFullUrls => "--journal-full-urls",
         })
     }
 
@@ -105,6 +127,10 @@ impl Key {
             Key::PortRange => "CLAST_BROWSER_PORT_RANGE",
             Key::ServiceExitIdleAfter => "CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER",
             Key::CursorRefActions => return None,
+            Key::JournalRecord => "CLAST_BROWSER_JOURNAL_RECORD",
+            Key::JournalRetention => "CLAST_BROWSER_JOURNAL_RETENTION",
+            Key::JournalMaxSize => "CLAST_BROWSER_JOURNAL_MAX_SIZE",
+            Key::JournalFullUrls => "CLAST_BROWSER_JOURNAL_FULL_URLS",
         })
     }
 
@@ -118,6 +144,10 @@ impl Key {
             Key::ScanPorts | Key::CursorRefActions => "on",
             Key::PortRange => "3000-9999",
             Key::ServiceExitIdleAfter => "30m",
+            Key::JournalRecord => "all",
+            Key::JournalRetention => "7d",
+            Key::JournalMaxSize => "512MiB",
+            Key::JournalFullUrls => "off",
         }
     }
 
@@ -139,7 +169,7 @@ impl Key {
                 _ => Err(format!("wants a time from 1h to 30d; got {text:?}")),
             },
             Key::MaxLoaded => parse_count(text).map(Parsed::Count),
-            Key::ScanPorts | Key::CursorRefActions => match text {
+            Key::ScanPorts | Key::CursorRefActions | Key::JournalFullUrls => match text {
                 "on" => Ok(Parsed::Switch(true)),
                 "off" => Ok(Parsed::Switch(false)),
                 _ => Err(format!("wants on or off; got {text:?}")),
@@ -147,6 +177,16 @@ impl Key {
             Key::PortRange => {
                 parse_port_range(text).map(|(start, end)| Parsed::PortRange(start, end))
             }
+            Key::JournalRecord => match text {
+                "all" => Ok(Parsed::Switch(true)),
+                "off" => Ok(Parsed::Switch(false)),
+                _ => Err(format!("wants all or off; got {text:?}")),
+            },
+            Key::JournalRetention => match parse_time(text) {
+                Ok(Some(d)) if d >= Duration::from_secs(60) => Ok(Parsed::Time(Some(d))),
+                _ => Err(format!("wants a time of at least 1m; got {text:?}")),
+            },
+            Key::JournalMaxSize => parse_bytes(text).map(Parsed::Bytes),
         }
     }
 }
@@ -162,8 +202,56 @@ pub enum Parsed {
     /// `None`: no cap.
     Count(Option<usize>),
     Switch(bool),
+    Bytes(u64),
     /// Inclusive endpoints.
     PortRange(u16, u16),
+}
+
+fn parse_bytes(text: &str) -> Result<u64, String> {
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (n, unit) = text.split_at(split);
+    let factor = match unit {
+        "" | "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        _ => 0,
+    };
+    n.parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(factor))
+        .filter(|&bytes| bytes > 0)
+        .ok_or_else(|| format!("wants a positive size in bytes, KiB, MiB or GiB; got {text:?}"))
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    #[test]
+    fn journal_settings_validate_and_follow_precedence() {
+        let file = File::parse("[journal]\nrecord = 'off'\nmax_size = 2048\n").unwrap();
+        for (flag, env, expected, source) in [
+            (Some("2MiB"), Some("10KiB"), 2 << 20, Source::Flag),
+            (None, Some("10KiB"), 10 << 10, Source::Env),
+            (None, None, 2048, Source::File),
+        ] {
+            let (setting, parsed) = resolve(Key::JournalMaxSize, flag, env, &file).unwrap();
+            assert_eq!((setting.source, parsed), (source, Parsed::Bytes(expected)));
+        }
+        assert!(Key::JournalMaxSize.parse("0").is_err());
+        assert!(
+            Key::JournalMaxSize
+                .parse("18446744073709551615GiB")
+                .is_err()
+        );
+        assert!(Key::JournalRetention.parse("59s").is_err());
+        assert!(Key::JournalRetention.parse("off").is_err());
+        assert!(Key::JournalRecord.parse("on").is_err());
+        assert!(Key::JournalFullUrls.parse("all").is_err());
+    }
 }
 
 fn parse_port_range(text: &str) -> Result<(u16, u16), String> {

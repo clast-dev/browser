@@ -42,6 +42,9 @@ use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply
 pub use clast_browser_protocol::{DevServer, DevServerProject};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 pub use clast_browser_protocol::{
+    JournalCursor, JournalDay, JournalEvent, JournalOutcome, JournalStep, JournalTarget,
+};
+pub use clast_browser_protocol::{
     MAX_ACTION_ID, MAX_RECEIPTS, RECEIPT_TTL_MS, Receipt, ReceiptState,
 };
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
@@ -560,6 +563,32 @@ impl Client {
     pub async fn list_sessions(&mut self) -> Result<Vec<SessionInfo>> {
         match self.request(Op::ListSessions).await? {
             Reply::Sessions { sessions } => Ok(sessions),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: the UTC days and event counts of retained session journals.
+    pub async fn journal_list(&mut self) -> Result<Vec<JournalDay>> {
+        match self.request(Op::JournalList).await? {
+            Reply::JournalList { days } => Ok(days),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: one page of retained events in a session, oldest first.
+    pub async fn journal_show(
+        &mut self,
+        session: &str,
+        cursor: Option<JournalCursor>,
+    ) -> Result<(Vec<JournalEvent>, Option<JournalCursor>)> {
+        match self
+            .request(Op::JournalShow {
+                session: session.to_owned(),
+                cursor,
+            })
+            .await?
+        {
+            Reply::JournalShow { events, next } => Ok((events, next)),
             other => Err(unexpected(other)),
         }
     }

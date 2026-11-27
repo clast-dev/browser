@@ -54,15 +54,36 @@ impl<'a> Line<'a> {
     /// Whether the element carries a ref. Only the attributes count: a
     /// name or value is quoted page text and may contain anything.
     fn has_ref(&self) -> bool {
-        let rest = self.body.strip_prefix("- ").unwrap_or(self.body);
-        let rest = rest.split_once(' ').map_or("", |(_, r)| r);
-        let attrs = match rest.strip_prefix('"') {
-            Some(quoted) => after_quote(quoted),
-            None => rest,
-        };
-        let attrs = attrs.split(": \"").next().unwrap_or("");
-        attrs.contains("[ref=")
+        self.element().is_some()
     }
+
+    fn element(&self) -> Option<(&'a str, Option<&'a str>, &'a str)> {
+        let rest = self.body.strip_prefix("- ").unwrap_or(self.body);
+        let (role, rest) = rest.split_once(' ')?;
+        let (name, attrs) = match rest.strip_prefix('"') {
+            Some(quoted) => {
+                let attrs = after_quote(quoted);
+                let name = rest.get(..rest.len() - attrs.len());
+                (name, attrs)
+            }
+            None => (None, rest),
+        };
+        let attrs = attrs.split(": \"").next()?;
+        let (_, tail) = attrs.split_once("[ref=")?;
+        let (reference, _) = tail.split_once(']')?;
+        Some((role, name, reference))
+    }
+}
+
+pub(crate) fn refs(text: &str) -> impl Iterator<Item = (&str, Option<String>, &str)> {
+    text.lines().filter_map(|raw| {
+        let (role, name, reference) = Line::parse(raw).element()?;
+        Some((
+            role,
+            name.and_then(|json| serde_json::from_str(json).ok()),
+            reference,
+        ))
+    })
 }
 
 /// What follows the closing quote of a JSON string whose opening quote was

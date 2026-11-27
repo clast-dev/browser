@@ -32,9 +32,10 @@ cargo run --bin clast-browserd -- --socket /tmp/clast-browser.sock --state-dir /
 The first start downloads the pinned Chromium ([docs/chromium.md](docs/chromium.md))
 into the user cache directory. Override the location with `--cache-dir` or
 `CLAST_BROWSER_CACHE`; `--chrome PATH` uses another build.
-The owner token is in `<state-dir>/owner-token`. An owner connection can only
-create workspaces, read the daemon's [settings](#settings) and list and end
-[sessions](#sessions). Each workspace comes with two tokens: `token` for agents and
+The owner token is in `<state-dir>/owner-token`. An owner connection can
+create workspaces, manage [sessions](#sessions), and read the daemon's
+[settings](#settings) and [agent audit log](#agent-audit-log).
+Each workspace comes with two tokens: `token` for agents and
 `host_token` for the person's app, which alone attaches as host, takes tabs
 over and admits agents ([Joining by approval](#joining-by-approval)). Set
 `CLAST_BROWSER_NO_SANDBOX=1` where the kernel blocks Chromium's sandbox, such as
@@ -115,8 +116,8 @@ Limits:
 
 ### Settings
 
-The tab limits above and the session timings can also live in
-`<state-dir>/settings.toml`, which the daemon reads at start:
+Set these options in `<state-dir>/settings.toml`, which the daemon reads
+at start:
 
 ```toml
 [tabs]
@@ -133,6 +134,12 @@ exit_idle_after = "30m"   # --service-exit-idle-after, CLAST_BROWSER_SERVICE_EXI
 
 [view]
 cursor_ref_actions = "on" # "off" shows the cursor only for pointer input
+
+[journal]
+record = "all"            # --journal-record, CLAST_BROWSER_JOURNAL_RECORD; "off" disables recording
+retention = "7d"          # --journal-retention, CLAST_BROWSER_JOURNAL_RETENTION; at least 1m
+max_size = "512MiB"       # --journal-max-size, CLAST_BROWSER_JOURNAL_MAX_SIZE; bytes, KiB, MiB or GiB
+full_urls = "off"         # --journal-full-urls, CLAST_BROWSER_JOURNAL_FULL_URLS; "on" includes paths and queries
 
 [newtab]
 scan_ports = "on"         # --scan-ports, CLAST_BROWSER_SCAN_PORTS; "off" skips the scan
@@ -197,6 +204,38 @@ one of its tabs is being recorded, or its agent waits for the person. `revive_se
 agent connecting with its token, makes it `active` again: its tabs load their
 last URLs on their next use, still signed in; unsaved form input is lost.
 `revive_session` on a session that is not settled is `bad_request`.
+
+### Agent audit log
+
+```sh
+clast-browser journal list             # session, UTC day, event count
+clast-browser journal show w2           # oldest first
+clast-browser journal show w2 --json    # JSON array, including event IDs and revisions
+```
+
+The owner can read retained activity after the session ends. Each completed
+agent change produces one event, even without an action ID. A workflow
+produces one event with the steps that passed. A change that opens a dialog
+is complete. Host actions, failures and reads have no entries.
+
+Events use Unix milliseconds for `at`. A ref resolved from a full or scoped
+snapshot adds its target role, name, page URL and snapshot revision when
+available. Workflow steps can include a CSS selector or navigation URL.
+Dialog answers record whether the agent accepted or dismissed the dialog.
+Values typed, filled, pasted or entered in a prompt use session-local
+placeholders such as `{value_1}`. Workflow secrets use `[secret]` across the
+session. The journal omits locator names containing a typed value and records
+only the file count for uploads. URLs default to origins. Full URLs omit
+credentials and redact known input values. URLs without a network origin are
+omitted.
+
+The daemon writes JSON lines in `<state-dir>/journal/YYYY-MM-DD-SESSION.jsonl`
+with files readable by the daemon user. It expires files by their last write
+time and removes the oldest files when the size cap is reached. If the newest
+file alone exceeds the cap, it keeps the newest complete lines that fit in
+half the cap. Owner reads see entries after the background writer saves them.
+`journal.record = "off"` stops new entries. Existing entries remain
+readable until they expire.
 
 ### Asking for the person
 

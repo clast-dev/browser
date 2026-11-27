@@ -195,7 +195,9 @@ impl Drop for Pending {
 }
 
 /// The state an answer leaves, its error, and whether it opened a dialog.
-fn outcome(result: &Result<Reply, ErrorBody>) -> (ReceiptState, Option<ErrorBody>, bool) {
+pub(crate) fn outcome(
+    result: &Result<Reply, ErrorBody>,
+) -> (ReceiptState, Option<ErrorBody>, bool) {
     match result {
         Ok(Reply::DialogOpen { .. }) => (ReceiptState::Done, None, true),
         Ok(Reply::Workflow(report)) => {
@@ -245,7 +247,7 @@ fn rank(state: ReceiptState) -> u8 {
 }
 
 /// Whether `op` is a change that may carry an action id.
-fn takes_action(op: &Op) -> bool {
+pub(crate) fn takes_action(op: &Op) -> bool {
     crate::lease::mutates(op) || matches!(op, Op::OpenTab { .. } | Op::Workflow { .. })
 }
 

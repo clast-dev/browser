@@ -1002,6 +1002,14 @@ pub enum Op {
     /// sessions live in the service's memory only: a restart of the
     /// service ends them, with their cookies and storage.
     ListSessions,
+    /// Owner only: the UTC days with journal entries for each session.
+    JournalList,
+    /// Owner only: a page of one session's journal, oldest first.
+    JournalShow {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<JournalCursor>,
+    },
     /// A workspace connection says who it is (#907): its fields are stored
     /// on the session as reported, and the pid is checked against the
     /// socket peer. Any other field, such as a color or glyph, is ignored.
@@ -1501,6 +1509,85 @@ pub enum SessionState {
     Settled,
     /// [`Op::EndSession`] came and [`Op::CancelEnd`] has not; calls still work.
     Ending,
+}
+
+/// One UTC day of a session's audit log.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JournalDay {
+    pub session: String,
+    /// YYYY-MM-DD (UTC).
+    pub day: String,
+    pub events: u64,
+}
+
+/// Position immediately after the last event in a page of results.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JournalCursor {
+    pub day: String,
+    pub offset: u64,
+}
+
+/// An allowlisted record of a completed agent action.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JournalEvent {
+    pub id: String,
+    /// Unix milliseconds, UTC.
+    pub at: u64,
+    pub session: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    pub op: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<JournalTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accept: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<JournalStep>>,
+    pub outcome: JournalOutcome,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalOutcome {
+    Done,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JournalStep {
+    pub step: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<JournalTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JournalTarget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub css: Option<String>,
 }
 
 /// A workspace as [`Op::ListSessions`] reports it.
@@ -2395,6 +2482,14 @@ pub enum Outcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
     Done,
+    JournalList {
+        days: Vec<JournalDay>,
+    },
+    JournalShow {
+        events: Vec<JournalEvent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<JournalCursor>,
+    },
     /// The tab's open request for the person ([`Op::RequestHuman`]).
     HumanRequest {
         request: String,

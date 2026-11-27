@@ -22,6 +22,47 @@ async fn run(state_dir: &std::path::Path, args: &[&str]) -> (i32, String, String
 }
 
 #[tokio::test]
+async fn journal_lists_and_shows_events_as_owner_in_text_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (service, token) = Service::new(FakeEngine, state.to_owned());
+    std::fs::write(state.join("owner-token"), &token).unwrap();
+    let socket = state.join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(service.clone().serve(listener));
+    let mut owner = Client::connect(&socket, &token).await.unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let mut agent = Client::connect(&socket, &grant.token).await.unwrap();
+    agent
+        .open_tab(Some("https://fixture.test/private?query=1"))
+        .await
+        .unwrap();
+    service.flush_journal().await;
+    let (code, out, err) = run(state, &["journal", "list"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with(&format!("{}\t", grant.workspace)) && out.ends_with("\t1\n"),
+        "{out}"
+    );
+    let (code, out, err) = run(state, &["journal", "show", &grant.workspace]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("\tt1\topen_tab\tdone\t") && out.contains(r#"url="https://fixture.test""#),
+        "{out}"
+    );
+    let (code, out, err) = run(state, &["journal", "show", &grant.workspace, "--json"]).await;
+    assert_eq!(code, 0, "{err}");
+    let events: Vec<clast_browser_sdk::JournalEvent> = serde_json::from_str(&out).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].op, "open_tab");
+    assert_eq!(events[0].url.as_deref(), Some("https://fixture.test"));
+    let (code, out, err) = run(state, &["journal", "list", "--json"]).await;
+    assert_eq!(code, 0, "{err}");
+    let days: Vec<clast_browser_sdk::JournalDay> = serde_json::from_str(&out).unwrap();
+    assert_eq!(days[0].events, 1);
+}
+
+#[tokio::test]
 async fn list_end_and_cancel_end_reach_the_running_service() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();

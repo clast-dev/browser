@@ -16,7 +16,7 @@
 //! ```
 //!
 //! `--install` only downloads the current Chromium build and prints its path.
-//! The tab, session and new-tab settings also come from environment
+//! Settings also come from environment
 //! variables or from `DIR/settings.toml` (see `browser/README.md`). A flag
 //! wins over the variable, the variable over the file, the file over the
 //! default. A
@@ -94,7 +94,7 @@ struct Args {
     settings: Settings,
 }
 
-const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
+const USAGE: &str = "usage: clast-browserd --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--exit-idle-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off]
        clast-browserd --install [--cache-dir DIR]
        clast-browserd --update MANIFEST-URL [--cache-dir DIR]";
 
@@ -141,7 +141,10 @@ fn resolve_settings(
             (Key::KeepSettled, Parsed::Time(Some(t))) => out.keep_settled = t,
             (Key::ServiceExitIdleAfter, Parsed::Time(t)) => out.service_exit_idle_after = t,
             // The service uses these directly from the effective settings.
-            (Key::ScanPorts, Parsed::Switch(_)) | (Key::PortRange, Parsed::PortRange(..)) => {}
+            (Key::ScanPorts | Key::JournalRecord | Key::JournalFullUrls, Parsed::Switch(_))
+            | (Key::PortRange, Parsed::PortRange(..))
+            | (Key::JournalRetention, Parsed::Time(Some(_)))
+            | (Key::JournalMaxSize, Parsed::Bytes(_)) => {}
             _ => unreachable!("each key parses to its own kind"),
         }
         out.report.push(setting);
@@ -165,31 +168,26 @@ fn parse_args() -> Result<Mode, String> {
     let mut chrome = None;
     let mut cache_dir = None;
     let mut window_size = None;
-    let mut unload_idle_after = None;
-    let mut max_loaded_tabs = None;
-    let mut exit_idle_after = None;
-    let mut session_settle_after = None;
-    let mut session_keep_settled = None;
-    let mut scan_ports = None;
-    let mut port_range = None;
-    let mut service_exit_idle_after = None;
+    let mut flags: [Option<String>; Key::ALL.len()] = Default::default();
     let mut update = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
+        if let Some(i) = Key::ALL
+            .iter()
+            .position(|key| key.flag().is_some_and(|f| flag == f))
+        {
+            let value = args
+                .next()
+                .ok_or_else(|| format!("{flag:?} needs a value"))?;
+            flags[i] = Some(value.to_string_lossy().into_owned());
+            continue;
+        }
         let slot = match flag.to_str() {
             Some("--socket") => &mut socket,
             Some("--state-dir") => &mut state_dir,
             Some("--chrome") => &mut chrome,
             Some("--cache-dir") => &mut cache_dir,
             Some("--window-size") => &mut window_size,
-            Some("--unload-idle-after") => &mut unload_idle_after,
-            Some("--max-loaded-tabs") => &mut max_loaded_tabs,
-            Some("--exit-idle-after") => &mut exit_idle_after,
-            Some("--session-settle-after") => &mut session_settle_after,
-            Some("--session-keep-settled") => &mut session_keep_settled,
-            Some("--scan-ports") => &mut scan_ports,
-            Some("--port-range") => &mut port_range,
-            Some("--service-exit-idle-after") => &mut service_exit_idle_after,
             Some("--update") => &mut update,
             Some("--install") => {
                 install = true;
@@ -222,21 +220,7 @@ fn parse_args() -> Result<Mode, String> {
     let socket = socket.ok_or(USAGE)?;
     let state_dir = state_dir.ok_or(USAGE)?;
     let window_size = window_size.map(|s| parse_size(s.as_os_str())).transpose()?;
-    let text = |s: Option<PathBuf>| s.map(|s| s.to_string_lossy().into_owned());
-    let settings = resolve_settings(
-        &state_dir,
-        [
-            text(unload_idle_after),
-            text(exit_idle_after),
-            text(max_loaded_tabs),
-            text(session_settle_after),
-            text(session_keep_settled),
-            text(scan_ports),
-            text(port_range),
-            text(service_exit_idle_after),
-            None, // view.cursor_ref_actions has no startup flag
-        ],
-    )?;
+    let settings = resolve_settings(&state_dir, flags)?;
     Ok(Mode::Serve(Args {
         socket,
         state_dir,
@@ -463,7 +447,7 @@ async fn run(args: Args) -> Result<(), String> {
             None => std::future::pending().await,
         }
     };
-    tokio::select! {
+    let result = tokio::select! {
         r = service.clone().serve(listener) => r.map_err(|e| e.to_string()),
         () = leaving => {
             eprintln!("clast-browserd: no session or client, exiting");
@@ -478,7 +462,9 @@ async fn run(args: Args) -> Result<(), String> {
         () = settling => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = term.recv() => Ok(()),
-    }
+    };
+    service.flush_journal().await;
+    result
 }
 
 #[cfg(test)]
@@ -523,7 +509,8 @@ mod tests {
         assert_eq!(
             sources,
             [
-                "default", "file", "flag", "default", "default", "default", "default", "default"
+                "default", "file", "flag", "default", "default", "default", "default", "default",
+                "default", "default", "default", "default"
             ]
         );
     }

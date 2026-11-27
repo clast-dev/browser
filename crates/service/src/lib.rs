@@ -53,6 +53,7 @@ mod hosted;
 mod human;
 mod identity;
 mod install;
+mod journal;
 mod lease;
 
 pub use install::{Installer, Progress};
@@ -189,6 +190,7 @@ pub struct Service<E: Engine> {
     /// How long a key hold lasts without key input.
     hold_timeout: std::sync::Mutex<Duration>,
     receipt_limits: std::sync::Mutex<receipts::Limits>,
+    journal: journal::Journal,
     settings: Vec<Setting>,
     /// How long an ending session waits before it closes.
     end_grace: std::sync::Mutex<Duration>,
@@ -402,6 +404,7 @@ struct Stream {
     /// What its tabs hold of secret workflows. Here so a tab's close, or
     /// its browser's exit, releases them as the stream records it.
     tab_secrets: secrets::Tabs,
+    journal: journal::Session,
     /// Its session's identity, which each tab open carries (#907).
     identity: std::sync::OnceLock<Arc<std::sync::Mutex<clast_browser_protocol::SessionIdentity>>>,
 }
@@ -416,6 +419,7 @@ impl Stream {
             human: human::Requests::default(),
             secrets: secrets::Live::default(),
             tab_secrets: secrets::Tabs::default(),
+            journal: journal::Session::default(),
             identity: std::sync::OnceLock::new(),
         })
     }
@@ -429,6 +433,7 @@ impl Stream {
         }
         if let Event::TabClosed { tab } = &event {
             self.tab_secrets.close(tab);
+            self.journal.close(tab);
             self.human.close_tab(tab);
         }
         let _ = self.sender.send(Recorded { event, exit: None });
@@ -467,6 +472,7 @@ impl Stream {
         // would feed the stream already.
         self.pickers.clear();
         self.tab_secrets.clear();
+        self.journal.clear();
         self.human.clear();
         let exit = Some(self.claims.end_browser());
         let _ = self.sender.send(Recorded { event: last, exit });
@@ -624,6 +630,7 @@ impl<E: Engine> Service<E> {
     ) -> (Arc<Self>, String) {
         let owner = random_hex();
         let generation = u64::from(engine.is_some());
+        let journal = journal::Journal::new(&config.files_dir, &config.settings);
         let service = Arc::new_cyclic(|me| Self {
             capabilities,
             engine_name,
@@ -639,7 +646,7 @@ impl<E: Engine> Service<E> {
             })),
             grants: RwLock::new(HashMap::from([(digest(&owner), Grant::Owner)])),
             nonce: random_hex()[..16].to_owned(),
-            next_workspace: 1.into(),
+            next_workspace: journal.next_workspace().into(),
             recent_colors: std::sync::Mutex::default(),
             peers: std::sync::Mutex::default(),
             next_connection: 1.into(),
@@ -651,6 +658,7 @@ impl<E: Engine> Service<E> {
             next_grant: std::sync::atomic::AtomicU64::new(1),
             hold_timeout: std::sync::Mutex::new(holds::HOLD_TIMEOUT),
             receipt_limits: std::sync::Mutex::default(),
+            journal,
             dev_servers: dev_servers::Discovery::new(&config.settings),
             settings: config.settings,
             end_grace: std::sync::Mutex::new(sessions::END_GRACE),
@@ -1163,6 +1171,7 @@ impl<E: Engine> Service<E> {
     }
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) -> std::io::Result<()> {
+        self.journal.start();
         loop {
             let (stream, _) = listener.accept().await?;
             let Ok(permit) = self.handshakes.clone().try_acquire_owned() else {
@@ -1175,6 +1184,11 @@ impl<E: Engine> Service<E> {
                 drop(client);
             });
         }
+    }
+
+    /// Lets the writer finish the events already queued before daemon exit.
+    pub async fn flush_journal(&self) {
+        self.journal.flush().await;
     }
 
     async fn connection(
@@ -1552,16 +1566,44 @@ impl<E: Engine> Service<E> {
             };
             // The receipt starts before the call and, should the client hang
             // up, records it as unknown wherever it stood.
-            let receipt = match (action, grant) {
+            let receipt = match (action.as_ref(), grant) {
                 (None, _) => Ok(None),
                 (Some(action), Grant::Workspace(w, _)) => w
                     .receipts
-                    .begin(action, &op, *lock(&self.receipt_limits))
+                    .begin(action.clone(), &op, *lock(&self.receipt_limits))
                     .map(Some),
                 (Some(_), _) => Err(err(
                     ErrorCode::BadRequest,
                     "action ids name a workspace's changes",
                 )),
+            };
+            let audit = match grant {
+                Grant::Workspace(w, access)
+                    if *access != Access::Host
+                        && self.journal.recording()
+                        && receipt.is_ok()
+                        && receipts::takes_action(&op) =>
+                {
+                    let retained = tab.as_deref().and_then(|t| w.events.tab_secrets.typed(t));
+                    journal::Pending::new(
+                        &self.journal,
+                        &w.events.journal,
+                        &w.id,
+                        tab.as_deref(),
+                        &op,
+                        action,
+                        retained,
+                    )
+                }
+                Grant::Workspace(w, Access::Host)
+                    if self.journal.recording() && receipt.is_ok() =>
+                {
+                    if let Op::Workflow { secrets, .. } = &op {
+                        w.events.journal.remember_secrets(secrets.values());
+                    }
+                    None
+                }
+                _ => None,
             };
             // Set once the call reaches the engine: a refusal before then
             // ran nothing, whatever its code.
@@ -1587,6 +1629,10 @@ impl<E: Engine> Service<E> {
                     (result, notice, pending)
                 }
             };
+            let retained = match (grant, &audit, tab.as_deref()) {
+                (Grant::Workspace(w, _), Some(_), Some(tab)) => w.events.tab_secrets.typed(tab),
+                _ => None,
+            };
             let (identity, close_reason) = match grant {
                 Grant::Workspace(w, _) => {
                     let (identity, reason) = self.reply_identity(w, tab, &mut result);
@@ -1597,6 +1643,11 @@ impl<E: Engine> Service<E> {
             };
             if let Some(pending) = pending {
                 pending.finish(&result, dispatched.load(Ordering::Relaxed));
+            }
+            if let (Grant::Workspace(w, _), Some(audit)) = (grant, audit)
+                && let Some(event) = audit.finish(&w.events.journal, &result, retained)
+            {
+                self.journal.append(event).await;
             }
             let result = match result {
                 Ok(reply) => Outcome::Ok(reply),
@@ -1733,6 +1784,17 @@ impl<E: Engine> Service<E> {
                 return (resumed.ok_or_else(unknown), None);
             }
             (Grant::Owner, Op::ListSessions) => return (Ok(self.list_sessions().await), None),
+            (Grant::Owner, Op::JournalList) => {
+                return (self.journal.read(journal::Query::List).await, None);
+            }
+            (Grant::Owner, Op::JournalShow { session, cursor }) => {
+                return (
+                    self.journal
+                        .read(journal::Query::Show(session, cursor))
+                        .await,
+                    None,
+                );
+            }
             (Grant::Owner, Op::EndSession { id }) => {
                 return (self.end_session(&id).await.map(|()| Reply::Done), None);
             }
@@ -1760,6 +1822,12 @@ impl<E: Engine> Service<E> {
             (Grant::Workspace(..), Op::Settings) => {
                 let denied = forbidden("only the owner token reads the service's settings");
                 return (Err(denied), None);
+            }
+            (Grant::Workspace(..), Op::JournalList | Op::JournalShow { .. }) => {
+                return (
+                    Err(forbidden("only the owner token reads the journal")),
+                    None,
+                );
             }
             (
                 Grant::Workspace(..),
@@ -2048,6 +2116,8 @@ impl<E: Engine> Service<E> {
             Op::CreateWorkspace { .. }
             | Op::Settings
             | Op::ListSessions
+            | Op::JournalList
+            | Op::JournalShow { .. }
             | Op::ReportContext { .. }
             | Op::EndSession { .. }
             | Op::CancelEnd { .. }
@@ -2107,6 +2177,7 @@ impl<E: Engine> Service<E> {
                 ws.close_tab(&TabId(tab.clone())).await.map_err(fail)?;
                 let client = client_tab(tab, epoch);
                 entry.events.tab_secrets.close(&client);
+                entry.events.journal.close(&client);
                 entry.leases.remove(&client);
                 entry.holds.remove(&client);
                 entry.holds.drop_gate(&client);
@@ -2154,6 +2225,13 @@ impl<E: Engine> Service<E> {
                     None => ws.snapshot(&tab).await,
                 }
                 .map_err(fail)?;
+                if self.journal.recording() {
+                    let client = client_tab(tab.0, epoch);
+                    entry
+                        .events
+                        .journal
+                        .snapshot(&client, &snap, root.is_some());
+                }
                 let (text, omitted) = scope::apply(&snap.text, &scope);
                 Ok(Reply::Snapshot(Snapshot {
                     content: self.untrusted(&snap.url, text),
@@ -2599,6 +2677,11 @@ impl<E: Engine> Service<E> {
                 };
                 let tab = TabId(tab);
                 let caps = self.caps(entry);
+                let snapshot = |snap: &clast_browser_engine::PageSnapshot| {
+                    if self.journal.recording() {
+                        entry.events.journal.snapshot(&client, snap, false);
+                    }
+                };
                 let ran = Box::pin(workflow::run(
                     ws.as_ref(),
                     &caps,
@@ -2608,6 +2691,7 @@ impl<E: Engine> Service<E> {
                     &client,
                     steps,
                     &secrets,
+                    &snapshot,
                 ))
                 .await;
                 let failed = ran.failed.map(|(step, failure)| FailedStep {
@@ -2976,6 +3060,10 @@ impl<E: Engine> Service<E> {
         if caps.contains(&Capability::Snapshot)
             && let Ok(Ok(snap)) = tokio::time::timeout_at(deadline, ws.snapshot(tab)).await
         {
+            if self.journal.recording() {
+                let client = client_tab(tab.0.clone(), epoch);
+                entry.events.journal.snapshot(&client, &snap, false);
+            }
             let reply = Reply::Snapshot(Snapshot {
                 content: self.untrusted(&snap.url, snap.text),
                 url: snap.url,
@@ -4517,6 +4605,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         Op::CreateWorkspace { .. }
         | Op::Settings
         | Op::ListSessions
+        | Op::JournalList
+        | Op::JournalShow { .. }
         | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
@@ -4591,6 +4681,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         Op::CreateWorkspace { .. }
         | Op::Settings
         | Op::ListSessions
+        | Op::JournalList
+        | Op::JournalShow { .. }
         | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
@@ -4647,6 +4739,8 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::CreateWorkspace { .. }
         | Op::Settings
         | Op::ListSessions
+        | Op::JournalList
+        | Op::JournalShow { .. }
         | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }

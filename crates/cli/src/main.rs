@@ -29,6 +29,8 @@
 //! clast-browser sessions end ID          # ends it after 10 s, unless cancelled
 //! clast-browser sessions cancel-end ID   # restores a session that is ending
 //! clast-browser sessions revive ID       # a settled session is active again
+//! clast-browser journal list [--json]    # retained sessions and UTC days
+//! clast-browser journal show ID [--json] # retained changes for one session
 //! clast-browser notes watch [--tab TAB] [--once] [--json]
 //!     # a line per note sent or reopened; see watch.rs
 //! ```
@@ -77,7 +79,7 @@ use clast_browser_sdk::{
     SnapshotScope, Tab, Target, Unit, describe_notice, describe_receipt, settings,
 };
 
-const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | notes watch [--tab TAB] [--once] [--json]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -173,7 +175,11 @@ fn valid(args: &[&str]) -> bool {
             | ["sessions", "end", _]
             | ["sessions", "cancel-end", _]
             | ["sessions", "revive", _]
-    ) || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
+            | ["journal", "list"]
+            | ["journal", "list", "--json"]
+            | ["journal", "show", _, "--json"]
+    ) || matches!(args, ["journal", "show", id] if *id != "--json")
+        || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
         || matches!(args, ["request-human", _, reason] | ["request-human", _, reason, _] if human_reason(reason).is_some())
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
         || matches!(args, ["notes", "watch", options @ ..] if watch::options(options).is_some())
@@ -266,6 +272,10 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     if args.first() == Some(&"sessions") {
         endpoint.ensure_service().await?;
         return sessions(&endpoint, args).await;
+    }
+    if args.first() == Some(&"journal") {
+        endpoint.ensure_service().await?;
+        return journal(&endpoint, args).await;
     }
     if args == ["workspace"] {
         endpoint.ensure_service().await?;
@@ -463,6 +473,97 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// `journal list|show`, with the owner token.
+async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
+    let mut owner = endpoint.journal().await?;
+    let json = args.last() == Some(&"--json");
+    if args[1] == "list" {
+        let days = owner.journal_list().await?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&days).expect("journal days serialize")
+            );
+        } else {
+            for day in days {
+                println!("{}\t{}\t{}", day.session, day.day, day.events);
+            }
+        }
+        return Ok(());
+    }
+
+    let mut cursor = None;
+    let mut first = true;
+    loop {
+        let (events, next) = owner.journal_show(args[2], cursor).await?;
+        if json && first {
+            print!("[");
+        }
+        for e in events {
+            if json {
+                let separator = if first { "" } else { "," };
+                println!(
+                    "{separator}{}",
+                    serde_json::to_string(&e).expect("journal event serializes")
+                );
+            } else {
+                print!(
+                    "{}\t{}\t{}\tdone\t{}ms",
+                    e.at,
+                    e.tab.as_deref().unwrap_or("-"),
+                    e.op,
+                    e.duration_ms
+                );
+                if let Some(action) = e.action {
+                    print!("\taction={action:?}");
+                }
+                if let Some(url) = e.url {
+                    print!("\turl={url:?}");
+                }
+                if let Some(value) = e.value {
+                    print!("\t{value}");
+                }
+                if let Some(count) = e.file_count {
+                    print!("\tfiles={count}");
+                }
+                print_target(e.target);
+                println!();
+                for step in e.steps.into_iter().flatten() {
+                    print!("  {}", step.step);
+                    if let Some(value) = step.value {
+                        print!("\t{value}");
+                    }
+                    print_target(step.target);
+                    println!();
+                }
+            }
+            first = false;
+        }
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    if json {
+        println!("]");
+    }
+    Ok(())
+}
+
+fn print_target(target: Option<clast_browser_sdk::JournalTarget>) {
+    if let Some(target) = target {
+        for (label, value) in [
+            ("role", target.role),
+            ("name", target.name),
+            ("css", target.css),
+        ] {
+            if let Some(value) = value {
+                print!("\t{label}={value:?}");
+            }
+        }
+    }
 }
 
 /// `config list|get|set`. `list` and `get` ask the running service, which

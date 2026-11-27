@@ -102,6 +102,7 @@ pub(crate) fn check(
 /// or, for a press step (its second), when the chord is refused with the
 /// keys this connection holds.
 pub(crate) type Held<'a> = dyn Fn(bool, Option<&Chord>) -> Result<(), ErrorBody> + Sync + 'a;
+type ObserveSnapshot<'a> = dyn Fn(&clast_browser_engine::PageSnapshot) + Sync + 'a;
 
 /// What a workflow did, by step position (from 1).
 #[derive(Default)]
@@ -138,6 +139,7 @@ pub(crate) async fn run<C: Context>(
     client: &str,
     steps: Vec<WorkflowStep>,
     secrets: &BTreeMap<String, SecretValue>,
+    observe_snapshot: &ObserveSnapshot<'_>,
 ) -> Ran {
     let gate = holds.gate(client);
     let runner = Runner {
@@ -149,6 +151,7 @@ pub(crate) async fn run<C: Context>(
         client,
         deadline: Instant::now() + Duration::from_millis(WORKFLOW_DEADLINE_MS),
         secrets,
+        observe_snapshot,
     };
     let total = steps.len() as u32;
     let mut ran = Ran::default();
@@ -262,6 +265,7 @@ struct Runner<'a, C> {
     client: &'a str,
     deadline: Instant,
     secrets: &'a BTreeMap<String, SecretValue>,
+    observe_snapshot: &'a ObserveSnapshot<'a>,
 }
 
 impl<C: Context> Runner<'_, C> {
@@ -504,6 +508,7 @@ impl<C: Context> Runner<'_, C> {
             Condition::Text(text) => {
                 self.needs(Capability::Snapshot)?;
                 let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
+                (self.observe_snapshot)(&snap);
                 Ok(quoted(&snap.text).any(|s| s.contains(text.as_str())))
             }
             Condition::Visible(target) => {
@@ -701,6 +706,7 @@ mod tests {
             "t1",
             steps,
             &BTreeMap::new(),
+            &|_| {},
         )
         .await;
         let skipped: Vec<u32> = ran.skipped.iter().map(|(i, _)| *i).collect();
@@ -739,7 +745,7 @@ mod tests {
         let held = |_: bool, _: Option<&Chord>| Ok(());
         let caps = engine.capabilities();
         let none = BTreeMap::new();
-        let run = run(&ctx, caps, &tab, &held, &holds, "t1", steps, &none);
+        let run = run(&ctx, caps, &tab, &held, &holds, "t1", steps, &none, &|_| {});
         let (ran, ()) = tokio::join!(run, close);
         let Some((1, Failure::Error(e))) = &ran.failed else {
             panic!("the first sleep should fail")

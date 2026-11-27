@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, Dialog, DialogKind, Error, ErrorCode, Event, Evidence,
-    EvidenceKind, Level, LoadState, NetworkFilter, Notice, Role, SessionState, SnapshotScope, Step,
-    Subscription, Tab, Target, UploadSource, Usage,
+    EvidenceKind, JournalDay, Level, LoadState, NetworkFilter, Notice, Role, SecretValue,
+    SessionState, SnapshotScope, Step, Subscription, Tab, Target, Text, UploadSource, Usage,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -567,6 +567,184 @@ async fn typing_by_ref_changes_the_input_value() {
 }
 
 // #813
+
+#[tokio::test]
+async fn journal_records_only_the_agent_fill_and_click_and_omits_the_value() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let mut host = Client::connect(&service.socket, &grant.host_token)
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = host
+        .open_tab(Some(&format!("{base}/editing.html")))
+        .await
+        .unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap();
+    let value = "fictional-private-input";
+    agent.set_action("fill-name");
+    agent
+        .fill(
+            &tab,
+            &ref_of(&snap.content.text, r#"textbox "Name""#),
+            value,
+        )
+        .await
+        .unwrap();
+    agent
+        .click(&tab, &ref_of(&snap.content.text, r#"checkbox "Agree""#))
+        .await
+        .unwrap();
+    assert!(agent.click(&tab, "e9999").await.is_err());
+    let day = journal_day_with_events(&mut owner, 2).await;
+    let path = service
+        .state
+        .path()
+        .join("state/journal")
+        .join(format!("{}-{}.jsonl", day.day, day.session));
+    let file = std::fs::read_to_string(path).unwrap();
+    assert!(!file.contains(value));
+    let events: Vec<clast_browser_sdk::JournalEvent> = file
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let [fill, click] = events.as_slice() else {
+        panic!("expected two journal events: {events:?}");
+    };
+    assert_eq!((fill.op.as_str(), click.op.as_str()), ("fill", "click"));
+    assert_eq!(fill.action.as_deref(), Some("fill-name"));
+    assert_eq!(fill.value.as_deref(), Some("{value_1}"));
+    assert_eq!(fill.revision, Some(snap.revision));
+    assert_eq!(
+        fill.target.as_ref().unwrap().role.as_deref(),
+        Some("textbox")
+    );
+    assert_eq!(
+        click.target.as_ref().unwrap().name.as_deref(),
+        Some("Agree")
+    );
+    assert_eq!(fill.id.len(), 32);
+    assert_ne!(fill.id, click.id);
+}
+
+async fn journal_day_with_events(owner: &mut Client, expected: u64) -> JournalDay {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let days = owner.journal_list().await.unwrap();
+        if let [day] = days.as_slice()
+            && day.events == expected
+        {
+            return day.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {expected} journal events: {days:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn journal_scrubs_a_workflow_secret_from_another_tab_after_close() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let mut host = Client::connect(&service.socket, &grant.host_token)
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let first = host
+        .open_tab(Some(&format!("{base}/form.html")))
+        .await
+        .unwrap();
+    let second = host
+        .open_tab(Some(&format!("{base}/editing.html")))
+        .await
+        .unwrap();
+    // Both values match accessible names in the second tab.
+    for (client, secret) in [(&mut agent, "Agree"), (&mut host, "Notes")] {
+        let report = client
+            .workflow_with_secrets(
+                &first,
+                [Step::Fill {
+                    target: Target::Selector("input".into()),
+                    text: Text::Secret("pw".into()),
+                }],
+                [("pw".into(), SecretValue(secret.into()))].into(),
+            )
+            .await
+            .unwrap();
+        assert!(report.failed.is_none(), "{report:?}");
+    }
+    agent.close_tab(&first).await.unwrap();
+    for target in [r#"checkbox "Agree""#, r#"textbox "Notes""#] {
+        let snapshot = agent.snapshot(&second).await.unwrap();
+        agent
+            .click(&second, &ref_of(&snapshot.content.text, target))
+            .await
+            .unwrap();
+    }
+    let day = journal_day_with_events(&mut owner, 4).await;
+    let path = service
+        .state
+        .path()
+        .join("state/journal")
+        .join(format!("{}-{}.jsonl", day.day, day.session));
+    let file = std::fs::read_to_string(path).unwrap();
+    assert!(!file.contains("Agree") && !file.contains("Notes"), "{file}");
+    for line in file.lines().skip(2) {
+        let click: clast_browser_sdk::JournalEvent = serde_json::from_str(line).unwrap();
+        assert_eq!(click.target.unwrap().name.as_deref(), Some("[secret]"));
+    }
+}
+
+#[tokio::test]
+async fn journal_uses_a_scoped_snapshot_for_the_click_target_and_page() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent
+        .open_tab(Some(&format!("{base}/editing.html")))
+        .await
+        .unwrap();
+    let snapshot = agent
+        .snapshot_scoped(
+            &tab,
+            SnapshotScope {
+                root: Some(Target::Selector("input[type=checkbox]".into())),
+                ..SnapshotScope::default()
+            },
+        )
+        .await
+        .unwrap();
+    agent
+        .click(&tab, &ref_of(&snapshot.content.text, r#"checkbox "Agree""#))
+        .await
+        .unwrap();
+    journal_day_with_events(&mut owner, 2).await;
+    let (events, _) = owner.journal_show(&grant.workspace, None).await.unwrap();
+    let click = &events[1];
+    assert_eq!(
+        click.target.as_ref().and_then(|t| t.name.as_deref()),
+        Some("Agree")
+    );
+    assert_eq!(click.url.as_deref(), Some(base.as_str()));
+    assert_eq!(click.revision, Some(snapshot.revision));
+}
 
 #[tokio::test]
 async fn fill_replaces_a_fields_whole_value_and_reads_it_back() {

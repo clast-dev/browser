@@ -33,9 +33,12 @@ pub(crate) struct Redactor(Vec<String>);
 impl Redactor {
     /// `None` for a workflow that names no secrets.
     pub(crate) fn new(secrets: &BTreeMap<String, SecretValue>) -> Option<Arc<Self>> {
-        let values = secrets
-            .values()
-            .flat_map(|SecretValue(v)| [norm(v), v.clone()])
+        Self::from_values(secrets.values().map(|SecretValue(v)| v.as_str()))
+    }
+
+    pub(crate) fn from_values<'a>(values: impl Iterator<Item = &'a str>) -> Option<Arc<Self>> {
+        let values = values
+            .flat_map(|v| [norm(v), v.to_owned()])
             .flat_map(|v| {
                 // A string always serializes, quoted.
                 let quoted = serde_json::to_string(&v).unwrap_or_else(|_| "\"\"".into());
@@ -230,7 +233,7 @@ impl Redactor {
 }
 
 /// Where `needle` starts in `s`, overlapping occurrences included.
-fn occurrences<'a>(s: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub(crate) fn occurrences<'a>(s: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
     // A searcher costs the needle's length to set up: none for a needle
     // longer than the text, as for the many short pieces of a URL.
     let mut from = if needle.len() > s.len() {
@@ -312,31 +315,34 @@ fn is_url_delimiter(c: char) -> bool {
 }
 
 /// `s` with each `%XX` made its byte; invalid UTF-8 is replaced.
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = bytes
-            .get(i + 1..i + 3)
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match (bytes[i], hex) {
-            (b'%', Some(b)) => {
-                out.push(b);
-                i += 3;
-            }
-            (b, _) => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
+pub(crate) fn percent_decode(s: &str) -> String {
+    let out: Vec<_> = percent_bytes(s).map(|(_, byte)| byte).collect();
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Decoded bytes and the offset of each byte in the original string.
+pub(crate) fn percent_bytes(s: &str) -> impl Iterator<Item = (usize, u8)> + '_ {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        let at = i;
+        let byte = *bytes.get(at)?;
+        if byte == b'%'
+            && let Some(decoded) = bytes
+                .get(at + 1..at + 3)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            i += 3;
+            return Some((at, decoded));
+        }
+        i += 1;
+        Some((at, byte))
+    })
+}
+
 /// `v` with whitespace runs made one space, and trimmed.
-fn norm(v: &str) -> String {
+pub(crate) fn norm(v: &str) -> String {
     v.split(is_js_space)
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()

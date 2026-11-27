@@ -26,10 +26,8 @@ async fn start() -> Running {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let (service, owner): (Arc<Service<FakeEngine>>, String) = Service::new(
-        FakeEngine,
-        std::env::temp_dir().join("clast-browser-fake-traces"),
-    );
+    let (service, owner): (Arc<Service<FakeEngine>>, String) =
+        Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.serve(listener));
     Running {
         socket,

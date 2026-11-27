@@ -41,6 +41,7 @@ thiserror = "=2.0.21"
 toml_edit = "=0.25.19"
 tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time", "process", "signal", "fs"] }
 ureq = "=3.5.2"
+url = "=2.5.9"
 wgpu = { version = "=30.0.2", default-features = false, features = ["metal", "wgsl"] }
 zip = { version = "=9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

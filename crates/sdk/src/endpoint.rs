@@ -185,6 +185,11 @@ impl Endpoint {
         self.owner().await?.list_sessions().await
     }
 
+    /// Opens an owner connection for reading the retained session journals.
+    pub async fn journal(&self) -> Result<Client> {
+        self.owner().await
+    }
+
     /// Starts ending session `id`, with the owner token.
     pub async fn end_session(&self, id: &str) -> Result<()> {
         self.owner().await?.end_session(id).await
