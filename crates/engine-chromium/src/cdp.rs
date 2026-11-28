@@ -515,6 +515,34 @@ fn replace_lone_surrogates(json: &mut [u8]) -> bool {
     changed
 }
 
+/// The id of a reply Chromium wrote, read from its leading `{"id":N` when
+/// the message as a whole does not parse. Events start with `"method"`.
+fn reply_id(json: &[u8]) -> Option<u64> {
+    let digits = json.strip_prefix(b"{\"id\":")?;
+    let end = digits.iter().position(|b| !b.is_ascii_digit())?;
+    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+}
+
+/// Hands reply `id`'s result to its waiter. Delivers under the lock (see
+/// `Pending`); runs a late handler outside it, since it may send another
+/// command.
+fn deliver(pending: &Pending, id: u64, result: Reply) {
+    let late = {
+        let mut guard = lock(pending);
+        match guard.as_mut().and_then(|p| p.remove(&id)).map(|e| e.waiter) {
+            Some(Waiter::Caller(tx)) => {
+                let _ = tx.send(result);
+                None
+            }
+            Some(Waiter::Abandoned(on_late)) => result.ok().map(|v| (on_late, v)),
+            None => None,
+        }
+    };
+    if let Some((on_late, value)) = late {
+        on_late(value);
+    }
+}
+
 fn read_loop(
     mut reader: impl BufRead,
     pending: Pending,
@@ -540,8 +568,17 @@ fn read_loop(
                 Err(e)
             }
         });
-        let Ok(mut msg) = parsed else {
-            continue;
+        let mut msg = match parsed {
+            Ok(msg) => msg,
+            Err(e) => {
+                // A reply that still does not parse fails its caller now
+                // rather than at its deadline.
+                if let Some(id) = reply_id(&buf) {
+                    let err = CdpError::new(format!("unreadable browser reply: {e}"));
+                    deliver(&pending, id, Err(err));
+                }
+                continue;
+            }
         };
         if let Some(id) = msg.get("id").and_then(Value::as_u64) {
             let result = match msg.get_mut("error") {
@@ -556,22 +593,7 @@ fn read_loop(
                     .map(Value::take)
                     .unwrap_or(Value::Null)),
             };
-            // Deliver under the lock (see `Pending`); run a late handler
-            // outside it, since it may send another command.
-            let late = {
-                let mut guard = lock(&pending);
-                match guard.as_mut().and_then(|p| p.remove(&id)).map(|e| e.waiter) {
-                    Some(Waiter::Caller(tx)) => {
-                        let _ = tx.send(result);
-                        None
-                    }
-                    Some(Waiter::Abandoned(on_late)) => result.ok().map(|v| (on_late, v)),
-                    None => None,
-                }
-            };
-            if let Some((on_late, value)) = late {
-                on_late(value);
-            }
+            deliver(&pending, id, result);
         } else if let Some(method) = msg.get("method").and_then(Value::as_str) {
             let method = method.to_owned();
             let session = msg
@@ -856,6 +878,34 @@ mod tests {
                 "{reply_first}"
             );
         }
+    }
+
+    /// A reply that does not parse, here nested past `serde_json`'s depth
+    /// limit, fails its call at once instead of at the deadline.
+    #[tokio::test]
+    async fn an_unreadable_reply_fails_its_call_at_once() {
+        let (cdp, _sent, events) = detached_cdp(Duration::from_secs(30));
+        let mut call = Box::pin(cdp.call(None, "Page.getFrameTree", json!({})));
+        assert!(futures_poll(&mut call).is_none());
+        let deep = format!(
+            "{{\"id\":1,\"result\":{}{}}}\0",
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        read_loop(
+            std::io::Cursor::new(deep.into_bytes()),
+            cdp.pending.clone(),
+            events,
+            cdp.routes.clone(),
+            cdp.revisions.clone(),
+        );
+        let err = futures_poll(&mut call).unwrap().unwrap_err();
+        assert!(
+            err.message.starts_with("unreadable browser reply"),
+            "{err:?}"
+        );
+        assert!(!err.timed_out);
+        assert_eq!(reply_id(b"{\"method\":\"Page.loadEventFired\"}"), None);
     }
 
     /// Polls once with a no-op waker.
