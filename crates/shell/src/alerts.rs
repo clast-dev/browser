@@ -1,0 +1,377 @@
+//! Telling the person an agent needs them (#11): one alert per open
+//! `request_human`, as a system notification when the person allows them,
+//! otherwise as a banner in the browser window.
+
+use std::collections::HashSet;
+
+use clast_browser_sdk::{BrowserMode, SessionInfo, SessionState};
+
+use crate::sessions::{self, Row};
+use crate::status::reason;
+
+/// One request for the person, worded for a notification or a banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    pub session: String,
+    pub tab: String,
+    pub request: String,
+    /// "<glyph> <session> needs you: <reason>".
+    pub text: String,
+}
+
+impl Alert {
+    /// Unique per request: request ids are unique within a session.
+    pub fn id(&self) -> String {
+        format!("{}/{}", self.session, self.request)
+    }
+}
+
+/// Whether the system lets the shell post notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Permission {
+    /// Not asked yet: the first alert asks.
+    Unasked,
+    /// Asked; the person has not answered.
+    Asking,
+    Granted,
+    /// Denied, or notifications cannot work here (a dev build has no
+    /// bundle id); the reason is logged once.
+    Unavailable(String),
+}
+
+/// What to do with alerts, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Ask the system for permission to notify.
+    Ask,
+    Notify(Alert),
+    /// Show it in the window: notifications are unavailable.
+    Banner(Alert),
+    /// The request ended: remove its notification or banner.
+    Withdraw(String),
+}
+
+/// Which requests the person was already told about, and how to tell them.
+#[derive(Debug)]
+pub struct Alerts {
+    permission: Permission,
+    /// Every request alerted and still open, by [`Alert::id`].
+    told: HashSet<String>,
+    /// Alerts held while the permission question is open.
+    held: Vec<Alert>,
+}
+
+impl Default for Alerts {
+    fn default() -> Self {
+        Self::new(Permission::Unasked)
+    }
+}
+
+impl Alerts {
+    pub fn new(permission: Permission) -> Self {
+        Self {
+            permission,
+            told: HashSet::new(),
+            held: Vec::new(),
+        }
+    }
+
+    pub fn permission(&self) -> &Permission {
+        &self.permission
+    }
+
+    /// The steps for the service's current session list: each request not
+    /// seen before gets one alert, however often it is listed; each one no
+    /// longer listed is withdrawn.
+    pub fn update(&mut self, sessions: &[SessionInfo]) -> Vec<Step> {
+        let open = open_requests(sessions);
+        let mut ended: Vec<String> = self
+            .told
+            .iter()
+            .filter(|id| !open.iter().any(|alert| alert.id() == **id))
+            .cloned()
+            .collect();
+        ended.sort_unstable();
+        let mut steps: Vec<Step> = ended.into_iter().map(Step::Withdraw).collect();
+        self.told.retain(|id| open.iter().any(|a| a.id() == *id));
+        self.held
+            .retain(|held| open.iter().any(|a| a.id() == held.id()));
+        for alert in open {
+            if self.told.insert(alert.id()) {
+                steps.extend(self.deliver(alert));
+            }
+        }
+        steps
+    }
+
+    /// The system answered: alerts held for the answer go out now.
+    pub fn set_permission(&mut self, permission: Permission) -> Vec<Step> {
+        self.permission = permission;
+        std::mem::take(&mut self.held)
+            .into_iter()
+            .flat_map(|alert| self.deliver(alert))
+            .collect()
+    }
+
+    fn deliver(&mut self, alert: Alert) -> Vec<Step> {
+        match &self.permission {
+            Permission::Granted => vec![Step::Notify(alert)],
+            Permission::Unavailable(_) => vec![Step::Banner(alert)],
+            Permission::Asking => {
+                self.held.push(alert);
+                Vec::new()
+            }
+            Permission::Unasked => {
+                self.permission = Permission::Asking;
+                self.held.push(alert);
+                vec![Step::Ask]
+            }
+        }
+    }
+}
+
+fn open_requests(sessions: &[SessionInfo]) -> Vec<Alert> {
+    sessions
+        .iter()
+        .flat_map(|session| {
+            let row = sessions::row(session, 0);
+            let name = name(&row);
+            session.human_requests.iter().map(move |request| Alert {
+                session: session.id.clone(),
+                tab: request.tab.clone(),
+                request: request.request.clone(),
+                text: format!("{name} needs you: {}", reason(request.reason)),
+            })
+        })
+        .collect()
+}
+
+fn name(row: &Row) -> String {
+    if row.glyph.is_empty() {
+        row.label.clone()
+    } else {
+        format!("{} {}", row.glyph, row.label)
+    }
+}
+
+/// What an opened alert points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Tab(String),
+    /// A request id, whose tab the session list names. A notification
+    /// clicked after the app restarted knows only that.
+    Request(String),
+}
+
+/// The tab `target` names in `session`; none when its request ended.
+pub fn tab_of(sessions: &[SessionInfo], session: &str, target: &Target) -> Option<String> {
+    match target {
+        Target::Tab(tab) => Some(tab.clone()),
+        Target::Request(request) => sessions
+            .iter()
+            .find(|s| s.id == session)?
+            .human_requests
+            .iter()
+            .find(|r| r.request == *request)
+            .map(|r| r.tab.clone()),
+    }
+}
+
+/// What opening an alert shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reveal {
+    /// Watch the headless tab live, under this banner (#9).
+    Watch(String),
+    /// Select the tab in the window's own tab list.
+    Select,
+    /// The tab is gone: open the session's row in the sessions section.
+    Row,
+}
+
+/// The window's workspace id, and whether its tab list has a tab.
+pub type Own<'a> = (&'a str, &'a dyn Fn(&str) -> bool);
+
+/// Where opening the alert for `tab` of `session` takes the person.
+/// `own` is the window's workspace id and whether its tab list has a tab:
+/// tab ids repeat across workspaces, so only the window's own session
+/// selects one.
+pub fn reveal(sessions: &[SessionInfo], session: &str, tab: &str, own: Option<Own<'_>>) -> Reveal {
+    if let Some((workspace, own_tab)) = own
+        && workspace == session
+    {
+        return if own_tab(tab) {
+            Reveal::Select
+        } else {
+            Reveal::Row
+        };
+    }
+    let Some(info) = sessions.iter().find(|s| s.id == session) else {
+        return Reveal::Row;
+    };
+    if info.mode == Some(BrowserMode::Headless)
+        && info.state != SessionState::Settled
+        && info.open_tabs.iter().any(|t| t == tab)
+    {
+        Reveal::Watch(sessions::watch_banner(&sessions::row(info, 0)))
+    } else {
+        Reveal::Row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, mode: &str, requests: &[(&str, &str)]) -> SessionInfo {
+        let requests: Vec<_> = requests
+            .iter()
+            .map(|(tab, request)| {
+                serde_json::json!({"tab": tab, "request": request, "reason": "login", "since_ms": 0})
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "created_ms": 0,
+            "agents": 1,
+            "tabs": 1,
+            "provenance": "explicit",
+            "state": "active",
+            "identity": {"color": 0, "glyph": "Ab", "silhouette": 0, "avatar_seed": "00", "recipe": 1},
+            "human_requests": requests,
+            "mode": mode,
+            "engine": "chromium",
+            "open_tabs": ["t1"],
+        }))
+        .unwrap()
+    }
+
+    fn notified(steps: &[Step]) -> Vec<String> {
+        steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Notify(alert) => Some(alert.id()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_notification_per_request_however_often_it_is_listed() {
+        let mut alerts = Alerts::new(Permission::Granted);
+        let listed = [session("w1", "headless", &[("t1", "h1")])];
+        let steps = alerts.update(&listed);
+        assert_eq!(
+            steps,
+            [Step::Notify(Alert {
+                session: "w1".into(),
+                tab: "t1".into(),
+                request: "h1".into(),
+                text: "Ab w1 needs you: sign in".into(),
+            })]
+        );
+        assert_eq!(alerts.update(&listed), []);
+        assert_eq!(alerts.update(&listed), []);
+        let second = [session("w1", "headless", &[("t1", "h1"), ("t2", "h2")])];
+        assert_eq!(notified(&alerts.update(&second)), ["w1/h2"]);
+    }
+
+    #[test]
+    fn the_same_request_id_in_two_sessions_is_two_requests() {
+        let mut alerts = Alerts::new(Permission::Granted);
+        let listed = [
+            session("w1", "headless", &[("t1", "h1")]),
+            session("w2", "headless", &[("t1", "h1")]),
+        ];
+        assert_eq!(notified(&alerts.update(&listed)), ["w1/h1", "w2/h1"]);
+    }
+
+    #[test]
+    fn an_ended_request_is_withdrawn_once() {
+        let mut alerts = Alerts::new(Permission::Granted);
+        alerts.update(&[session("w1", "headless", &[("t1", "h1")])]);
+        let none = [session("w1", "headless", &[])];
+        assert_eq!(alerts.update(&none), [Step::Withdraw("w1/h1".into())]);
+        assert_eq!(alerts.update(&none), []);
+    }
+
+    #[test]
+    fn the_first_alert_asks_and_waits_for_the_answer() {
+        let mut alerts = Alerts::default();
+        let listed = [session("w1", "headless", &[("t1", "h1")])];
+        assert_eq!(alerts.update(&listed), [Step::Ask]);
+        assert_eq!(alerts.update(&listed), []);
+        assert_eq!(
+            notified(&alerts.set_permission(Permission::Granted)),
+            ["w1/h1"]
+        );
+        assert_eq!(alerts.update(&listed), []);
+    }
+
+    #[test]
+    fn denied_permission_falls_back_to_the_banner() {
+        let mut alerts = Alerts::default();
+        let listed = [session("w1", "headless", &[("t1", "h1")])];
+        assert_eq!(alerts.update(&listed), [Step::Ask]);
+        let steps = alerts.set_permission(Permission::Unavailable("denied".into()));
+        assert!(matches!(&steps[..], [Step::Banner(alert)] if alert.id() == "w1/h1"));
+        let more = [session("w1", "headless", &[("t1", "h1"), ("t2", "h2")])];
+        assert!(
+            matches!(&alerts.update(&more)[..], [Step::Banner(alert)] if alert.id() == "w1/h2")
+        );
+    }
+
+    #[test]
+    fn a_request_that_ends_before_the_answer_is_never_shown() {
+        let mut alerts = Alerts::default();
+        alerts.update(&[session("w1", "headless", &[("t1", "h1")])]);
+        alerts.update(&[session("w1", "headless", &[])]);
+        assert_eq!(alerts.set_permission(Permission::Granted), []);
+    }
+
+    #[test]
+    fn reveal_watches_a_headless_tab_and_selects_the_windows_own() {
+        let has_t1: &dyn Fn(&str) -> bool = &|t| t == "t1";
+        let headless = [session("w1", "headless", &[])];
+        assert_eq!(
+            reveal(&headless, "w1", "t1", Some(("w0", has_t1))),
+            Reveal::Watch("Watching w1 · Chromium".into())
+        );
+        let visible = [session("w0", "visible", &[])];
+        assert_eq!(
+            reveal(&visible, "w0", "t1", Some(("w0", has_t1))),
+            Reveal::Select
+        );
+    }
+
+    #[test]
+    fn reveal_never_selects_another_workspaces_tab_of_the_same_id() {
+        let has_t1: &dyn Fn(&str) -> bool = &|t| t == "t1";
+        let listed = [session("w0", "visible", &[]), session("w2", "visible", &[])];
+        assert_eq!(
+            reveal(&listed, "w2", "t1", Some(("w0", has_t1))),
+            Reveal::Row
+        );
+        assert_eq!(reveal(&listed, "w0", "t1", None), Reveal::Row);
+    }
+
+    #[test]
+    fn a_request_id_finds_its_tab_while_the_request_is_open() {
+        let listed = [session("w1", "headless", &[("t2", "h3")])];
+        let request = |r: &str| Target::Request(r.into());
+        assert_eq!(tab_of(&listed, "w1", &request("h3")), Some("t2".into()));
+        assert_eq!(tab_of(&listed, "w1", &request("h1")), None);
+        assert_eq!(tab_of(&listed, "w9", &request("h3")), None);
+        let tab = Target::Tab("t1".into());
+        assert_eq!(tab_of(&listed, "w1", &tab), Some("t1".into()));
+    }
+
+    #[test]
+    fn reveal_opens_the_row_when_the_tab_is_gone() {
+        let any: &dyn Fn(&str) -> bool = &|_| true;
+        let none: &dyn Fn(&str) -> bool = &|_| false;
+        let listed = [session("w1", "headless", &[])];
+        assert_eq!(reveal(&listed, "w1", "t9", Some(("w0", any))), Reveal::Row);
+        assert_eq!(reveal(&listed, "w2", "t1", Some(("w0", any))), Reveal::Row);
+        assert_eq!(reveal(&listed, "w0", "t1", Some(("w0", none))), Reveal::Row);
+    }
+}

@@ -67,6 +67,10 @@ this repository existed; its full history is in `git log`.
   cursor. **Restart browser** applies settings that wait for a restart and
   reopens the window's tabs; agent sessions still using the browser refuse it
   and are named.
+- When an agent asks for the person, the app posts one macOS notification per
+  request, even from the menu bar. Clicking it brings the browser forward on
+  that tab. Without notification permission, or in a development build, a
+  banner in the window shows the request instead.
 
 ### Benchmarks
 
