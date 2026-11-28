@@ -437,6 +437,7 @@ mod tests {
             skipped: skipped.iter().map(|&c| step(2, c)).collect(),
             not_executed: Vec::new(),
             extracted: Vec::new(),
+            tab: None,
             url: None,
             title: None,
             evidence: Vec::new(),

@@ -5610,8 +5610,8 @@ async fn a_saved_run_replays_on_a_fixture_site_with_another_value() {
 
     let tab = agent.open_tab(None).await.unwrap();
     let vars = [("value_1".to_owned(), "Grace".to_owned())].into();
-    let report = agent
-        .run_saved(&tab, "form", vars, Default::default())
+    let report = owner
+        .run_saved(&session, Some(&tab), "form", vars, Default::default())
         .await
         .unwrap();
     assert_eq!(report.failed, None, "{report:?}");
@@ -5621,8 +5621,14 @@ async fn a_saved_run_replays_on_a_fixture_site_with_another_value() {
     // A variable the call leaves out stops the run at its step, before any
     // input; the navigation before it ran.
     let tab = agent.open_tab(None).await.unwrap();
-    let report = agent
-        .run_saved(&tab, "form", Default::default(), Default::default())
+    let report = owner
+        .run_saved(
+            &session,
+            Some(&tab),
+            "form",
+            Default::default(),
+            Default::default(),
+        )
         .await
         .unwrap();
     let failed = report.failed.clone().unwrap();
@@ -5661,8 +5667,14 @@ async fn a_replay_stops_without_clicking_when_the_page_made_the_target_ambiguous
         .click(&tab, &ref_named(&snap, "button", "Add another Save"))
         .await
         .unwrap();
-    let report = agent
-        .run_saved(&tab, "click", Default::default(), Default::default())
+    let report = owner
+        .run_saved(
+            &session,
+            Some(&tab),
+            "click",
+            Default::default(),
+            Default::default(),
+        )
         .await
         .unwrap();
     let failed = report.failed.clone().unwrap();
@@ -5674,7 +5686,7 @@ async fn a_replay_stops_without_clicking_when_the_page_made_the_target_ambiguous
 #[tokio::test]
 async fn candidates_that_name_different_elements_stop_the_step_without_clicking() {
     let (service, base) = (journaling_service().await, fixtures().await);
-    let (_, mut agent, _) = journaling(&service).await;
+    let (mut owner, mut agent, session) = journaling(&service).await;
     let file = serde_json::json!({
         "version": 1, "name": "split",
         "source": {"session": "w1", "from": "a", "to": "b"},
@@ -5690,13 +5702,56 @@ async fn candidates_that_name_different_elements_stop_the_step_without_clicking(
         .open_tab(Some(&format!("{base}/replay-form.html")))
         .await
         .unwrap();
-    let report = agent
-        .run_saved(&tab, "split", Default::default(), Default::default())
+    let report = owner
+        .run_saved(
+            &session,
+            Some(&tab),
+            "split",
+            Default::default(),
+            Default::default(),
+        )
         .await
         .unwrap();
     let failed = report.failed.clone().unwrap();
     assert_eq!(failed.error.code, ErrorCode::AmbiguousMatch, "{report:?}");
     assert!(failed.error.message.contains("disagree"), "{failed:?}");
+    assert_eq!(page_log(&mut agent, &tab).await, "", "nothing was clicked");
+}
+
+#[tokio::test]
+async fn a_test_id_the_engine_normalized_never_picks_the_twin() {
+    let (service, base) = (journaling_service().await, fixtures().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    agent
+        .navigate(&tab, &format!("{base}/replay-twins.html"))
+        .await
+        .unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap().content.text;
+    agent
+        .click(&tab, &ref_named(&snap, "button", "Item"))
+        .await
+        .unwrap();
+    assert_eq!(page_log(&mut agent, &tab).await, "target;");
+    let saved = save_all(&mut owner, &session, "twins").await;
+    // The journal showed `item id` for the first button, which is also the
+    // second one's id, so only the ambiguous role and name remain.
+    let file = std::fs::read_to_string(&saved.path).unwrap();
+    assert!(!file.contains("test_id"), "{file}");
+
+    let tab = agent.open_tab(None).await.unwrap();
+    let report = owner
+        .run_saved(
+            &session,
+            Some(&tab),
+            "twins",
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let failed = report.failed.clone().expect("the replay must stop");
+    assert_eq!(failed.error.code, ErrorCode::AmbiguousMatch, "{report:?}");
     assert_eq!(page_log(&mut agent, &tab).await, "", "nothing was clicked");
 }
 
@@ -5728,7 +5783,10 @@ async fn reliability_of_saved_workflows() {
         for n in 0..10 {
             let (vars, secrets, expected) = replay_values(flow, n);
             let tab = agent.open_tab(None).await.unwrap();
-            let report = agent.run_saved(&tab, flow, vars, secrets).await.unwrap();
+            let report = owner
+                .run_saved(&session, Some(&tab), flow, vars, secrets)
+                .await
+                .unwrap();
             let log = page_log(&mut agent, &tab).await;
             if log.contains("decoy") {
                 flow_wrong += 1;

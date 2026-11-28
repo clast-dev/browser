@@ -1341,8 +1341,11 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         secrets: BTreeMap<String, SecretValue>,
     },
-    /// Runs the workflow saved as `name` ([`Op::JournalSave`]) on the tab,
-    /// as [`Op::Workflow`] would, and answers [`Reply::Workflow`]. `vars`
+    /// Owner only, like [`Op::JournalSave`], as a saved workflow holds URLs
+    /// and actions of another session. Runs the workflow saved as `name` in
+    /// workspace `session` on `tab` (a new tab when absent; the report's
+    /// `tab` names it), as [`Op::Workflow`] would, and answers
+    /// [`Reply::Workflow`]. `vars`
     /// gives each `value_N` variable its text and `secrets` each `secret_N`
     /// its value; a name the saved workflow does not list is `bad_request`
     /// before any step runs, but a variable it lists and the call omits
@@ -1352,7 +1355,9 @@ pub enum Op {
     /// elements, or none match one; a step's saved post-condition must hold
     /// before the next step.
     RunSaved {
-        tab: String,
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
         name: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         vars: BTreeMap<String, String>,
@@ -2818,6 +2823,9 @@ pub struct WorkflowReport {
     /// What each extract step that passed read, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extracted: Vec<Extracted>,
+    /// The tab a [`Op::RunSaved`] ran on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
     /// The tab's URL and title after the last step that ran; absent when
     /// they could not be read (the tab closed, the browser crashed).
     #[serde(default, skip_serializing_if = "Option::is_none")]

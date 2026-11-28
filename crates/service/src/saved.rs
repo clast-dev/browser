@@ -351,7 +351,71 @@ impl Serialize for Planned {
 
 impl<'de> Deserialize<'de> for Planned {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::from_json(Value::deserialize(d)?).map_err(serde::de::Error::custom)
+        Self::from_json(Strict::deserialize(d)?.0).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A JSON value that refuses a repeated key at any depth, which a
+/// [`Value`] would resolve to the last one without a word.
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{MapAccess, SeqAccess, Visitor};
+        struct Walk;
+        impl<'de> Visitor<'de> for Walk {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                Ok(Value::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("a number JSON cannot hold"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+                Ok(Value::String(v.to_owned()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(Strict(item)) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Value::Array(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                let mut object = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let Strict(value) = map.next_value()?;
+                    if object.insert(key.clone(), value).is_some() {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                }
+                Ok(Value::Object(object))
+            }
+        }
+        d.deserialize_any(Walk).map(Strict)
     }
 }
 
@@ -434,9 +498,21 @@ fn locator(text: &str) -> bool {
     !text.contains("{value_") && !text.contains(SECRET_MARK)
 }
 
+/// Whether a recorded test id is what the page holds. The engine collapses
+/// whitespace and cuts a value at 64 UTF-16 units (`describe.js`), so one
+/// with a space or past the cut may name another element than the page's
+/// own, such as a twin that differs only in its spacing.
+fn exact_test_id(id: &str) -> bool {
+    id.len() < 64 && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
 fn candidates(target: &JournalTarget) -> Vec<Candidate> {
     let mut found = Vec::new();
-    if let Some(id) = target.test_id.as_deref().filter(|t| locator(t)) {
+    if let Some(id) = target
+        .test_id
+        .as_deref()
+        .filter(|t| locator(t) && exact_test_id(t))
+    {
         found.push(Candidate::TestId(id.to_owned()));
     }
     if let Some(css) = target.css.as_deref().filter(|c| locator(c)) {
@@ -767,7 +843,12 @@ impl Builder {
 
 /// The saved workflow `name` for `events`, the retained events of one run in
 /// order, or why one of them cannot be replayed.
-pub(crate) fn convert(events: &[JournalEvent], name: &str, session: &str) -> Result<Saved, String> {
+pub(crate) fn convert(
+    events: &[JournalEvent],
+    following: &[JournalEvent],
+    name: &str,
+    session: &str,
+) -> Result<Saved, String> {
     let (first, last) = (events.first().ok_or("no events")?, events.last().ok_or("")?);
     let mut tabs: Vec<&str> = Vec::new();
     for tab in events.iter().filter_map(|e| e.tab.as_deref()) {
@@ -804,17 +885,33 @@ pub(crate) fn convert(events: &[JournalEvent], name: &str, session: &str) -> Res
             )?;
         }
     }
+    // The last step ends where the first later event of the tab acts, when
+    // the journal kept one.
+    let after = tabs
+        .first()
+        .and_then(|tab| following.iter().find(|e| e.tab.as_deref() == Some(tab)))
+        .and_then(|event| {
+            let step = event.steps.iter().flatten().next();
+            let parts = match (event.op.as_str(), step) {
+                ("workflow", Some(step)) => Parts::of_step(step),
+                ("workflow", None) => return None,
+                _ => Parts::of_event(event),
+            };
+            Builder::default().one(&parts).ok().flatten()
+        });
     // A step ends when the next one can act: on its page, or on an element
     // it needs. A navigation's URL is where it goes, not where the step before
     // ends, so it is not used.
-    for i in 1..drafts.len() {
-        let next = &drafts[i];
+    for i in 0..drafts.len() {
+        let Some(next) = drafts.get(i + 1).or(after.as_ref()) else {
+            continue;
+        };
         let post = match (&next.page, next.waitable) {
             (Some(url), _) if is_full_url(url) => Some(Post::Url(builder.plain(url))),
             (_, true) => Some(Post::Visible(next.planned.candidates.clone())),
             _ => None,
         };
-        drafts[i - 1].planned.post = post;
+        drafts[i].planned.post = post;
     }
     let steps: Vec<Planned> = drafts.into_iter().map(|d| d.planned).collect();
     if steps.is_empty() {
@@ -866,6 +963,16 @@ fn dir(state: &Path) -> PathBuf {
     state.join(DIR)
 }
 
+/// Whether `dir` is a real directory the service's user owns: not a
+/// symlink to somewhere else, which the final-name `O_NOFOLLOW` of the
+/// files below would not catch.
+fn own_dir(dir: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(dir)?;
+    // SAFETY: geteuid has no preconditions.
+    Ok(meta.is_dir() && meta.uid() == unsafe { libc::geteuid() })
+}
+
 /// Writes `saved` as `<state>/workflows/<name>.json`, 0600 in a 0700
 /// directory, replacing an existing file only with `force`.
 pub(crate) fn write(state: &Path, saved: &Saved, force: bool) -> io::Result<PathBuf> {
@@ -874,8 +981,10 @@ pub(crate) fn write(state: &Path, saved: &Saved, force: bool) -> io::Result<Path
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
-    if !fs::symlink_metadata(&dir)?.is_dir() {
-        return Err(io::Error::other("the workflows path is not a directory"));
+    if !own_dir(&dir)? {
+        return Err(io::Error::other(
+            "the workflows path is not a directory of this user, or is a symlink",
+        ));
     }
     let path = dir.join(format!("{}.json", saved.name));
     let temp = dir.join(format!(".{}.tmp", crate::random_hex()));
@@ -909,7 +1018,20 @@ pub(crate) fn load(state: &Path, name: &str) -> Result<Saved, ErrorBody> {
             "a workflow name is 1 to 64 of a-z, 0-9, _ and -, not starting with _ or -",
         ));
     }
-    let path = dir(state).join(format!("{name}.json"));
+    let dir = dir(state);
+    match own_dir(&dir) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(bad(
+                "the workflows path is not a directory of the service's user, or is a symlink",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(bad(format!("no saved workflow named {name}")));
+        }
+        Err(e) => return Err(bad(format!("saved workflows cannot be read: {e}"))),
+    }
+    let path = dir.join(format!("{name}.json"));
     let mut bytes = Vec::new();
     let read = OpenOptions::new()
         .read(true)
@@ -1110,6 +1232,24 @@ mod tests {
             assert!(
                 serde_json::from_value::<Planned>(bad.clone()).is_err(),
                 "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_test_id_the_engine_may_have_rewritten_is_no_candidate() {
+        let target = |id: &str| JournalTarget {
+            test_id: Some(id.into()),
+            ..JournalTarget::default()
+        };
+        // Whitespace is collapsed and long values cut by the engine.
+        for rewritten in ["item  id", " item", "a\tb", &"x".repeat(64)] {
+            assert!(candidates(&target(rewritten)).is_empty(), "{rewritten:?}");
+        }
+        for exact in ["item-id", "item_id.1", &"x".repeat(63)] {
+            assert_eq!(
+                candidates(&target(exact)),
+                [Candidate::TestId(exact.to_owned())]
             );
         }
     }

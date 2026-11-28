@@ -651,6 +651,9 @@ impl Pending {
         match result.as_ref().ok()? {
             Reply::Tab { tab } if event.op == "open_tab" => event.tab = Some(tab.clone()),
             Reply::Workflow(report) => {
+                if event.op == "run_saved" {
+                    event.tab.clone_from(&report.tab);
+                }
                 let skipped: HashSet<_> = report.skipped.iter().map(|s| s.step).collect();
                 let steps = event.steps.take().unwrap_or_default();
                 event.steps = Some(
@@ -929,7 +932,7 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
     input_field(&mut event.url, false);
     target(&mut event.target);
     field(&mut event.key, false);
-    field(&mut event.name, false);
+    input_field(&mut event.name, false);
     for step in event.steps.iter_mut().flatten() {
         input_field(&mut step.url, false);
         target(&mut step.target);

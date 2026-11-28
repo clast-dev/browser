@@ -550,6 +550,7 @@ impl<C: Context> Runner<'_, C> {
             Check::Candidates(candidates, visible) => {
                 self.holds_candidates(candidates, *visible).await
             }
+            Check::Exists(candidates) => self.exists(candidates).await,
         }
     }
 
@@ -607,7 +608,7 @@ impl<C: Context> Runner<'_, C> {
                 self.poll(
                     DEFAULT_WAIT,
                     describe_candidates(true),
-                    Check::Candidates(candidates, true),
+                    Check::Exists(candidates),
                 )
                 .await
             }
@@ -621,6 +622,27 @@ impl<C: Context> Runner<'_, C> {
         })
     }
 
+    /// What one saved candidate matches now: its first element's ref, and
+    /// whether it matches others too.
+    async fn find(&self, candidate: &Candidate) -> Result<Option<(String, bool)>, Failure> {
+        let selector = match candidate {
+            Candidate::TestId(id) => test_id_selector(id),
+            Candidate::Css(css) => css.clone(),
+            Candidate::Role { role, name } => {
+                self.needs(Capability::Snapshot)?;
+                let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
+                (self.observe_snapshot)(&snap);
+                let mut named = crate::scope::refs(&snap.text).filter_map(|(r, n, found)| {
+                    (r == role && n.as_deref() == Some(name.as_str())).then(|| found.to_owned())
+                });
+                return Ok(named.next().map(|first| (first, named.next().is_some())));
+            }
+        };
+        self.needs(Capability::Locate)?;
+        let found = self.ctx.locate(self.tab, &selector).await;
+        Ok(found.map_err(crate::fail)?.map(|f| (f.r#ref, f.more)))
+    }
+
     /// The ref of the one element the saved candidates agree on. Every
     /// candidate is tried, so two that each match one element, but different
     /// ones, stop the step: neither is known to be the right one.
@@ -628,41 +650,15 @@ impl<C: Context> Runner<'_, C> {
         let mut refs: Vec<String> = Vec::new();
         let mut several = false;
         for candidate in candidates {
-            let selector = match candidate {
-                Candidate::TestId(id) => test_id_selector(id),
-                Candidate::Css(css) => css.clone(),
-                Candidate::Role { role, name } => {
-                    self.needs(Capability::Snapshot)?;
-                    let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
-                    (self.observe_snapshot)(&snap);
-                    let mut named = crate::scope::refs(&snap.text).filter_map(|(r, n, found)| {
-                        (r == role && n.as_deref() == Some(name.as_str())).then(|| found.to_owned())
-                    });
-                    match (named.next(), named.next()) {
-                        (Some(r), None) => refs.push(r),
-                        (Some(_), Some(_)) => several = true,
-                        _ => {}
-                    }
-                    continue;
-                }
-            };
-            self.needs(Capability::Locate)?;
-            match self
-                .ctx
-                .locate(self.tab, &selector)
-                .await
-                .map_err(crate::fail)?
-            {
-                Some(found) if !found.more => refs.push(found.r#ref),
-                Some(_) => several = true,
+            match self.find(candidate).await? {
+                Some((r, false)) => refs.push(r),
+                Some((_, true)) => several = true,
                 None => {}
             }
         }
+        refs.sort_unstable();
         refs.dedup();
-        let mut distinct = refs.clone();
-        distinct.sort_unstable();
-        distinct.dedup();
-        match distinct.as_slice() {
+        match refs.as_slice() {
             [one] => Ok(one.clone()),
             [] if several => Err(ErrorBody {
                 code: ErrorCode::AmbiguousMatch,
@@ -679,11 +675,29 @@ impl<C: Context> Runner<'_, C> {
                 code: ErrorCode::AmbiguousMatch,
                 message: format!(
                     "the saved candidates disagree: they match different elements ({})",
-                    distinct.join(", ")
+                    refs.join(", ")
                 ),
             }
             .into()),
         }
+    }
+
+    /// Whether some candidate matches a visible element. A post-condition
+    /// only asks that the next step's target exists; whether it is the one
+    /// element is for that step to judge.
+    async fn exists(&self, candidates: &[Candidate]) -> Result<bool, Failure> {
+        for candidate in candidates {
+            if let Some((r, _)) = self.find(candidate).await?
+                && self
+                    .ctx
+                    .is_visible(self.tab, &r)
+                    .await
+                    .map_err(crate::fail)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the element the candidates name is visible (`visible`) or
@@ -804,6 +818,8 @@ fn navigating(e: &ErrorBody, condition: &Condition) -> bool {
 enum Check<'a> {
     Condition(&'a Condition),
     Candidates(&'a [Candidate], bool),
+    /// Some candidate matches a visible element.
+    Exists(&'a [Candidate]),
 }
 
 impl Check<'_> {
@@ -813,7 +829,7 @@ impl Check<'_> {
     fn navigating(&self, e: &ErrorBody) -> bool {
         match self {
             Check::Condition(condition) => navigating(e, condition),
-            Check::Candidates(..) => match e.code {
+            Check::Candidates(..) | Check::Exists(_) => match e.code {
                 ErrorCode::Engine => e.message.contains("navigated"),
                 ErrorCode::StaleRef => true,
                 _ => false,
@@ -1072,6 +1088,39 @@ mod tests {
         assert_eq!(e.code, ErrorCode::Timeout);
         assert!(e.message.contains("post-condition"), "{}", e.message);
         assert_eq!((ran.passed, ran.not_executed.as_slice()), (2, &[4][..]));
+    }
+
+    /// A post-condition asks only that the next target exists: several
+    /// matches are for the step that acts on it to refuse.
+    #[tokio::test(start_paused = true)]
+    async fn a_post_condition_holds_when_its_target_matches_more_than_once() {
+        use clast_browser_engine::Engine as _;
+        use clast_browser_engine::fake::FakeEngine;
+        let engine = FakeEngine;
+        let ctx = engine.create_context().await.unwrap();
+        let tab = ctx.open_tab(Some("http://fixture.test/a")).await.unwrap();
+        let holds = crate::holds::Holds::default();
+        let items = vec![
+            Planned {
+                post: Some(Post::Visible(vec![Candidate::Css("twins".into())])),
+                ..Planned::from(Step::Sleep { ms: 1 })
+            },
+            Planned::from(Step::Sleep { ms: 1 }),
+        ];
+        let ran = run_planned(
+            &ctx,
+            engine.capabilities(),
+            &tab,
+            &|_, _| Ok(()),
+            &holds,
+            "t1",
+            items,
+            &BTreeMap::new(),
+            &|_| {},
+        )
+        .await;
+        assert!(ran.failed.is_none());
+        assert_eq!(ran.passed, 2);
     }
 
     #[test]

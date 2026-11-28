@@ -207,9 +207,11 @@ async fn saves_a_run_with_candidates_variables_and_post_conditions_then_replays_
     // Replayed on a fresh tab with another value, without an agent.
     service.log.lock().unwrap().clear();
     let second = tab(&mut agent, "about:blank").await;
-    let report = agent
+    let report = service
+        .owner
         .run_saved(
-            &second,
+            &session,
+            Some(&second),
             "checkout",
             vars(&[("value_1", "Medium")]),
             BTreeMap::new(),
@@ -367,8 +369,15 @@ async fn secrets_are_references_and_replayed_values_stay_redacted() {
     );
 
     service.log.lock().unwrap().clear();
-    let report = agent
-        .run_saved(&first, "login", BTreeMap::new(), BTreeMap::new())
+    let report = service
+        .owner
+        .run_saved(
+            &session,
+            Some(&first),
+            "login",
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
         .await
         .unwrap();
     let failed = report.failed.expect("the missing secret stops the run");
@@ -378,8 +387,9 @@ async fn secrets_are_references_and_replayed_values_stay_redacted() {
     assert!(service.logged("paste").is_empty());
 
     let secrets = [("secret_1".to_owned(), SecretValue("s3cret-new".into()))].into();
-    let report = agent
-        .run_saved(&first, "login", BTreeMap::new(), secrets)
+    let report = service
+        .owner
+        .run_saved(&session, Some(&first), "login", BTreeMap::new(), secrets)
         .await
         .unwrap();
     assert!(report.failed.is_none(), "{report:?}");
@@ -398,7 +408,7 @@ async fn secrets_are_references_and_replayed_values_stay_redacted() {
 #[tokio::test]
 async fn candidates_that_disagree_or_match_wrongly_stop_the_step_before_any_input() {
     let mut service = start("").await;
-    let (mut agent, _) = service.agent().await;
+    let (mut agent, session) = service.agent().await;
     let page = tab(&mut agent, "https://fixture.test/start").await;
     let click = |candidates: Value| {
         json!([{"step": "pointer", "candidates": candidates,
@@ -434,8 +444,15 @@ async fn candidates_that_disagree_or_match_wrongly_stop_the_step_before_any_inpu
     ];
     for (name, candidates, expected, words) in cases {
         service.write(name, click(candidates), &[], &[]);
-        let report = agent
-            .run_saved(&page, name, BTreeMap::new(), BTreeMap::new())
+        let report = service
+            .owner
+            .run_saved(
+                &session,
+                Some(&page),
+                name,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
             .await
             .unwrap();
         let failed = report
@@ -464,8 +481,15 @@ async fn candidates_that_disagree_or_match_wrongly_stop_the_step_before_any_inpu
         &[],
         &[],
     );
-    let report = agent
-        .run_saved(&page, "agree", BTreeMap::new(), BTreeMap::new())
+    let report = service
+        .owner
+        .run_saved(
+            &session,
+            Some(&page),
+            "agree",
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
         .await
         .unwrap();
     assert!(report.failed.is_none(), "{report:?}");
@@ -475,7 +499,7 @@ async fn candidates_that_disagree_or_match_wrongly_stop_the_step_before_any_inpu
 #[tokio::test]
 async fn a_missing_variable_stops_at_its_step_after_the_earlier_ones_ran() {
     let mut service = start("").await;
-    let (mut agent, _) = service.agent().await;
+    let (mut agent, session) = service.agent().await;
     let page = tab(&mut agent, "https://fixture.test/start").await;
     service.write(
         "pick",
@@ -487,8 +511,15 @@ async fn a_missing_variable_stops_at_its_step_after_the_earlier_ones_ran() {
         &["value_1"],
         &[],
     );
-    let report = agent
-        .run_saved(&page, "pick", BTreeMap::new(), BTreeMap::new())
+    let report = service
+        .owner
+        .run_saved(
+            &session,
+            Some(&page),
+            "pick",
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
         .await
         .unwrap();
     assert_eq!(report.passed, 1);
@@ -500,8 +531,15 @@ async fn a_missing_variable_stops_at_its_step_after_the_earlier_ones_ran() {
     assert!(service.logged("select_option").is_empty());
 
     // A name the file does not list is refused before anything runs.
-    let error = agent
-        .run_saved(&page, "pick", vars(&[("value_9", "x")]), BTreeMap::new())
+    let error = service
+        .owner
+        .run_saved(
+            &session,
+            Some(&page),
+            "pick",
+            vars(&[("value_9", "x")]),
+            BTreeMap::new(),
+        )
         .await
         .unwrap_err();
     assert_eq!(code(error), ErrorCode::BadRequest);
@@ -511,7 +549,7 @@ async fn a_missing_variable_stops_at_its_step_after_the_earlier_ones_ran() {
 #[tokio::test]
 async fn files_are_decoded_strictly() {
     let mut service = start("").await;
-    let (mut agent, _) = service.agent().await;
+    let (mut agent, session) = service.agent().await;
     let page = tab(&mut agent, "https://fixture.test/start").await;
     std::fs::create_dir_all(service.workflows()).unwrap();
     let write = |name: &str, file: Value| {
@@ -561,11 +599,189 @@ async fn files_are_decoded_strictly() {
         "Bad_Name",
         "../x",
     ] {
-        let error = agent
-            .run_saved(&page, name, BTreeMap::new(), BTreeMap::new())
+        let error = service
+            .owner
+            .run_saved(
+                &session,
+                Some(&page),
+                name,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
             .await
             .unwrap_err();
         assert_eq!(code(error), ErrorCode::BadRequest, "{name}");
     }
     assert!(service.logged("pointer").is_empty());
+}
+
+#[tokio::test]
+async fn only_the_owner_replays_a_saved_workflow() {
+    let mut service = start("").await;
+    let (mut agent, session) = service.agent().await;
+    let page = tab(&mut agent, "https://fixture.test/start").await;
+    service.write("quiet", json!([{"step": "sleep", "ms": 1}]), &[], &[]);
+    let refused = agent
+        .run_saved(
+            &session,
+            Some(&page),
+            "quiet",
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(refused), ErrorCode::Forbidden);
+    // The refusal is save's too.
+    let save = agent.journal_save(&session, "a", "b", "x", false).await;
+    assert_eq!(code(save.unwrap_err()), ErrorCode::Forbidden);
+    // The owner runs it in the session, on a new tab when none is named.
+    let report = service
+        .owner
+        .run_saved(&session, None, "quiet", BTreeMap::new(), BTreeMap::new())
+        .await
+        .unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    assert_eq!(report.tab.as_deref(), Some("t2"));
+    let error = service
+        .owner
+        .run_saved("w99", None, "quiet", BTreeMap::new(), BTreeMap::new())
+        .await
+        .unwrap_err();
+    assert_eq!(code(error), ErrorCode::UnknownSession);
+}
+
+#[tokio::test]
+async fn the_replay_event_scrubs_its_name_like_any_typed_value() {
+    let mut service = start("").await;
+    let (mut agent, session) = service.agent().await;
+    let page = tab(&mut agent, "https://fixture.test/start").await;
+    service.write(
+        "sample-input",
+        json!([{"step": "paste", "text": "{value_1}"}]),
+        &["value_1"],
+        &[],
+    );
+    let report = service
+        .owner
+        .run_saved(
+            &session,
+            Some(&page),
+            "sample-input",
+            vars(&[("value_1", "sample-input")]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    service.service.flush_journal().await;
+    let day = std::fs::read_dir(service.state.path().join("journal"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let journal = std::fs::read_to_string(day).unwrap();
+    let last: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    assert_eq!(last["op"], "run_saved");
+    assert_eq!(last["name"], "{value_1}", "{journal}");
+    assert!(!journal.contains("sample-input"), "{journal}");
+}
+
+#[tokio::test]
+async fn a_repeated_key_in_a_saved_file_is_refused() {
+    let mut service = start("").await;
+    let (mut agent, session) = service.agent().await;
+    let page = tab(&mut agent, "https://fixture.test/start").await;
+    std::fs::create_dir_all(service.workflows()).unwrap();
+    for (name, step) in [
+        ("twice", r#"{"step":"sleep","ms":1,"ms":2}"#),
+        (
+            "nested",
+            r#"{"step":"click","candidates":[{"css":"a","css":"b"}]}"#,
+        ),
+    ] {
+        let file = format!(
+            r#"{{"version":1,"name":"{name}","source":{{"session":"w1","from":"a","to":"b"}},"variables":[],"secrets":[],"steps":[{step}]}}"#
+        );
+        std::fs::write(service.workflows().join(format!("{name}.json")), file).unwrap();
+        let error = service
+            .owner
+            .run_saved(
+                &session,
+                Some(&page),
+                name,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap_err();
+        let Error::Service(body) = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(body.code, ErrorCode::BadRequest, "{name}");
+        assert!(body.message.contains("duplicate"), "{}", body.message);
+    }
+}
+
+#[tokio::test]
+async fn a_workflows_directory_that_is_a_symlink_is_neither_read_nor_written() {
+    let mut service = start("[journal]\nfull_urls = 'on'\n").await;
+    let (mut agent, session) = service.agent().await;
+    let page = tab(&mut agent, "https://fixture.test/start").await;
+    service.write("real", json!([{"step": "sleep", "ms": 1}]), &[], &[]);
+    let elsewhere = service.state.path().join("elsewhere");
+    std::fs::rename(service.workflows(), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, service.workflows()).unwrap();
+    let error = service
+        .owner
+        .run_saved(
+            &session,
+            Some(&page),
+            "real",
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(error), ErrorCode::BadRequest);
+    service.service.flush_journal().await;
+    let (events, _) = service.owner.journal_show(&session, None).await.unwrap();
+    let id = &events[0].id;
+    assert!(
+        save(&mut service.owner, &session, id, id, "fresh")
+            .await
+            .is_err()
+    );
+    assert!(!elsewhere.join("fresh.json").exists());
+}
+
+#[tokio::test]
+async fn the_last_saved_step_waits_for_where_the_next_retained_event_acts() {
+    let mut service = start("[journal]\nfull_urls = 'on'\n").await;
+    let (mut agent, session) = service.agent().await;
+    let page = tab(&mut agent, "https://fixture.test/start").await;
+    agent
+        .pointer(
+            &page,
+            "e1",
+            Gesture::Click { x: 1.0, y: 1.0 },
+            Origin::Content,
+            Unit::Px,
+        )
+        .await
+        .unwrap();
+    agent.select_option(&page, "e1", "Large").await.unwrap();
+    service.service.flush_journal().await;
+    let (events, _) = service.owner.journal_show(&session, None).await.unwrap();
+    let ids: Vec<_> = events.iter().map(|e| e.id.clone()).collect();
+    let saved = save(&mut service.owner, &session, &ids[0], &ids[1], "head")
+        .await
+        .unwrap();
+    let file: Value = serde_json::from_slice(&std::fs::read(&saved.path).unwrap()).unwrap();
+    assert_eq!(
+        file["steps"][1]["post"],
+        json!({"url": "https://fixture.test/start"}),
+        "{file}"
+    );
 }

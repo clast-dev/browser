@@ -76,7 +76,12 @@ async fn a_saved_run_replays_from_the_shell_and_a_failed_step_exits_nonzero() {
     let path = state.join("workflows/smoke.json");
     assert_eq!(out, format!("{}\nsteps\t2\n", path.display()));
 
-    let (code, out, err) = run(state, &grant.token, &["run", "smoke"]).await;
+    let (code, out, err) = run(
+        state,
+        &token,
+        &["run", "smoke", "--session", &grant.workspace],
+    )
+    .await;
     assert_eq!(code, 0, "{err}");
     assert!(
         out.contains("passed: 2\n") && out.contains("url: https://fixture.test/shop\n"),
@@ -88,16 +93,40 @@ async fn a_saved_run_replays_from_the_shell_and_a_failed_step_exits_nonzero() {
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     file["steps"][1]["text"] = json!("Absent");
     std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-    let (code, out, err) = run(state, &grant.token, &["run", "smoke", "--tab", &tab.0]).await;
+    let (code, out, err) = run(
+        state,
+        &token,
+        &[
+            "run",
+            "smoke",
+            "--session",
+            &grant.workspace,
+            "--tab",
+            &tab.0,
+        ],
+    )
+    .await;
     assert_eq!(code, 1, "{out}");
     assert!(err.contains("step 2 failed: assertion_failed"), "{err}");
     assert!(
-        out.contains("passed: 1\n") && out.contains("snapshot at "),
+        out.contains("passed: 1\n") && out.contains("evidence: Snapshot "),
         "{out}"
     );
 
     // An unknown variable is refused before anything runs.
-    let (code, _, err) = run(state, &grant.token, &["run", "smoke", "--var", "value_9=x"]).await;
+    let (code, _, err) = run(
+        state,
+        &token,
+        &[
+            "run",
+            "smoke",
+            "--session",
+            &grant.workspace,
+            "--var",
+            "value_9=x",
+        ],
+    )
+    .await;
     assert_eq!(code, 1);
     assert!(err.contains("no variable value_9"), "{err}");
 }

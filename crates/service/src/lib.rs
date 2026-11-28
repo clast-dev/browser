@@ -240,6 +240,9 @@ enum Access {
     Host,
     /// An agent the person approved, by grant id.
     Paired(String),
+    /// The owner token acting in a workspace for one call
+    /// ([`Op::RunSaved`]); never stored in the token map.
+    Owner,
 }
 
 impl<W> Clone for Grant<W> {
@@ -1684,7 +1687,26 @@ impl<E: Engine> Service<E> {
                     "action ids name a workspace's changes",
                 )),
             };
+            // The workspace an owner's replay runs in, whose journal records it.
+            let replay_ws = match (grant, &op) {
+                (Grant::Owner, Op::RunSaved { session, .. }) => {
+                    self.find_session(session).await.ok()
+                }
+                _ => None,
+            };
             let audit = match grant {
+                Grant::Owner if self.journal.recording() && replay_ws.is_some() => {
+                    let w = replay_ws.as_ref().expect("checked");
+                    journal::Pending::new(
+                        &self.journal,
+                        &w.events.journal,
+                        &w.id,
+                        tab.as_deref(),
+                        &op,
+                        None,
+                        None,
+                    )
+                }
                 Grant::Workspace(w, access)
                     if *access != Access::Host
                         && self.journal.recording()
@@ -1752,7 +1774,11 @@ impl<E: Engine> Service<E> {
             if let Some(pending) = pending {
                 pending.finish(&result, dispatched.reached.load(Ordering::Relaxed));
             }
-            if let (Grant::Workspace(w, _), Some(mut audit)) = (grant, audit) {
+            let audited = match grant {
+                Grant::Workspace(w, _) => Some(w),
+                _ => replay_ws.as_ref(),
+            };
+            if let (Some(w), Some(mut audit)) = (audited, audit) {
                 if let Some(described) = lock(&dispatched.described).take() {
                     audit.describe(described);
                 }
@@ -1904,6 +1930,30 @@ impl<E: Engine> Service<E> {
             }
             (
                 Grant::Owner,
+                Op::RunSaved {
+                    session,
+                    tab,
+                    name,
+                    vars,
+                    secrets,
+                },
+            ) => {
+                let entry = match self.find_session(&session).await {
+                    Ok(entry) => entry,
+                    Err(e) => return (Err(e), None),
+                };
+                let grant = Grant::Workspace(entry, Access::Owner);
+                let op = Op::RunSaved {
+                    session,
+                    tab,
+                    name,
+                    vars,
+                    secrets,
+                };
+                return Box::pin(self.run_op(&grant, conn, op, dispatched)).await;
+            }
+            (
+                Grant::Owner,
                 Op::JournalSave {
                     session,
                     from,
@@ -1961,6 +2011,10 @@ impl<E: Engine> Service<E> {
                 | Op::ResumeSession { .. },
             ) => {
                 let denied = forbidden("only the owner token manages sessions");
+                return (Err(denied), None);
+            }
+            (Grant::Workspace(_, access), Op::RunSaved { .. }) if *access != Access::Owner => {
+                let denied = forbidden("only the owner token replays saved workflows");
                 return (Err(denied), None);
             }
             // A closed session's connections stay up only while its tabs
@@ -2274,8 +2328,8 @@ impl<E: Engine> Service<E> {
         if last < first {
             return Err(bad("the --to event comes before the --from event"));
         }
-        let saved =
-            saved::convert(&events[first..=last], name, session).map_err(|why| bad(&why))?;
+        let saved = saved::convert(&events[first..=last], &events[last + 1..], name, session)
+            .map_err(|why| bad(&why))?;
         let state = self.files_dir.clone();
         let written = tokio::task::spawn_blocking(move || {
             let path = saved::write(&state, &saved, force);
@@ -2387,6 +2441,7 @@ impl<E: Engine> Service<E> {
                 .as_ref()
                 .map(|i| self.untrusted(&i.url, i.title.clone())),
             url: info.map(|i| i.url),
+            tab: None,
             evidence,
         };
         // Service::run redacts the report.
@@ -2936,11 +2991,25 @@ impl<E: Engine> Service<E> {
                 name,
                 vars,
                 secrets,
+                ..
             } => {
                 let saved = saved::load(&self.files_dir, &name)?;
                 let items = saved::plan(saved, &vars, &secrets)?;
-                self.run_steps(entry, ws, epoch, conn, tab, items, secrets)
-                    .await
+                let tab = match tab {
+                    Some(tab) => tab,
+                    None => ws.open_tab(None).await.map_err(fail)?.0,
+                };
+                let shown = client_tab(tab.clone(), epoch);
+                let ran = self
+                    .run_steps(entry, ws, epoch, conn, tab, items, secrets)
+                    .await?;
+                Ok(match ran {
+                    Reply::Workflow(mut report) => {
+                        report.tab = Some(shown);
+                        Reply::Workflow(report)
+                    }
+                    other => other,
+                })
             }
             Op::Evidence { handle } => lock(&entry.evidence)
                 .get(epoch, &handle)
@@ -4940,7 +5009,6 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::ChromiumRecordStart { tab }
         | Op::ChromiumRecordStop { tab }
         | Op::Workflow { tab, .. }
-        | Op::RunSaved { tab, .. }
         | Op::Takeover { tab }
         | Op::HandBack { tab }
         | Op::NoteCreate { tab, .. }
@@ -4949,6 +5017,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::NoteRelease { tab }
         | Op::RequestHuman { tab, .. }
         | Op::SelectTab { tab } => Some(tab),
+        Op::RunSaved { tab, .. } => tab.as_mut(),
         Op::CreateWorkspace { .. }
         | Op::Settings
         | Op::ListSessions
@@ -5013,11 +5082,11 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ChromiumRecordStart { tab }
         | Op::ChromiumRecordStop { tab }
         | Op::Workflow { tab, .. }
-        | Op::RunSaved { tab, .. }
         | Op::NoteCreate { tab, .. }
         | Op::SetNoteMarkers { tab, .. }
         // Selecting a sleeping view wakes it, which reloads the page.
         | Op::SelectTab { tab } => Some(tab),
+        Op::RunSaved { tab, .. } => tab.as_deref(),
         // A note's answer reloads the note's tab; `run` names it.
         Op::NoteAnswer { .. }
         | Op::NoteSend { .. }

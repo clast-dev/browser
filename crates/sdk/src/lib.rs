@@ -1335,21 +1335,24 @@ impl Client {
         }
     }
 
-    /// Runs the workflow saved as `name` on the tab, without an agent: its
-    /// report is a [`Client::workflow`]'s. `vars` gives each `value_N` its
+    /// Owner only: runs the workflow saved as `name` in workspace `session`
+    /// on the tab (a new one when `None`, named by the report's `tab`),
+    /// without an agent: its report is a [`Client::workflow`]'s. `vars` gives each `value_N` its
     /// text, `secrets` each `secret_N` its value (shown as `[secret]`
     /// everywhere, as a workflow's are). A variable left out stops the run at
     /// the step that needs it, as a failed step.
     pub async fn run_saved(
         &mut self,
-        tab: &Tab,
+        session: &str,
+        tab: Option<&Tab>,
         name: &str,
         vars: BTreeMap<String, String>,
         secrets: BTreeMap<String, SecretValue>,
     ) -> Result<WorkflowReport> {
         match self
             .request(Op::RunSaved {
-                tab: tab.0.clone(),
+                session: session.to_owned(),
+                tab: tab.map(|t| t.0.clone()),
                 name: name.to_owned(),
                 vars,
                 secrets,
