@@ -56,6 +56,9 @@ this repository existed; its full history is in `git log`.
 - Agents join the visible shell by approval; the default now needs no click.
   A host token controls who may join.
 - An embedded view API lets other macOS apps host the same tabs.
+- `--background` runs the shell from a menu-bar item with no window or Dock
+  icon. Closing the last window returns it there, and a second launch hands
+  its request to the running shell.
 
 ### Benchmarks
 

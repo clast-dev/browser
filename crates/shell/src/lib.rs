@@ -1,13 +1,18 @@
 //! Browser chrome state and its SDK session.
 #![cfg(unix)]
 
+pub mod instance;
 pub mod launch;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{Shell, ShellAssets, open_shell, open_shell_with_idle_timeout};
+pub use macos::{
+    EndpointSource, Shell, ShellAssets, open_browser, open_shell, open_shell_with_idle_timeout,
+    run_app,
+};
 #[cfg(any(target_os = "macos", test))]
 mod sleep;
+pub mod status;
 
 use std::collections::HashMap;
 use std::path::Path;

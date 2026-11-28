@@ -1,5 +1,6 @@
 mod idle;
 mod last_look;
+mod menu_bar;
 mod notes;
 mod page_slot;
 mod pairing;
@@ -30,6 +31,7 @@ use objc2_app_kit::{NSApplication, NSPasteboard, NSPasteboardItem, NSPasteboardT
 use objc2_foundation::{NSArray, NSData, NSString};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
+pub use self::menu_bar::{EndpointSource, open_browser, run_app};
 use self::{
     idle::{MemoryPressure, Sweep},
     notes::NotesUi,
@@ -1450,22 +1452,10 @@ pub fn open_shell_with_idle_timeout(
     )
     .detach();
 
-    gpui_component::init(cx);
-    theme::install(cx);
-    cx.bind_keys([
-        KeyBinding::new("cmd-l", FocusAddress, Some("BrowserShell")),
-        KeyBinding::new("cmd-shift-l", FocusPage, Some("BrowserShell")),
-        KeyBinding::new("cmd-t", NewTab, Some("BrowserShell")),
-        KeyBinding::new("cmd-w", CloseTab, Some("BrowserShell")),
-        // macOS's standard Show Sidebar shortcut; ⌘S stays free for saving.
-        KeyBinding::new("ctrl-cmd-s", ToggleSidebar, Some("BrowserShell")),
-        // gpui-component binds ⌥⌘I to its own element inspector.
-        KeyBinding::new("cmd-alt-i", gpui::NoAction, None),
-        KeyBinding::new("cmd-alt-i", InspectPage, Some("BrowserShell")),
-        KeyBinding::new("cmd-q", Quit, None),
-    ]);
-    install_menus(cx, false);
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    if !cx.has_global::<Installed>() {
+        install(cx);
+        cx.set_global(Installed);
+    }
     cx.open_window(
         WindowOptions {
             focus,
@@ -1491,6 +1481,30 @@ pub fn open_shell_with_idle_timeout(
         },
     )
     .expect("open Clast Browser window")
+}
+
+/// Marks the app-wide setup done, so a later window does not repeat it.
+struct Installed;
+
+impl gpui::Global for Installed {}
+
+fn install(cx: &mut gpui::App) {
+    gpui_component::init(cx);
+    theme::install(cx);
+    cx.bind_keys([
+        KeyBinding::new("cmd-l", FocusAddress, Some("BrowserShell")),
+        KeyBinding::new("cmd-shift-l", FocusPage, Some("BrowserShell")),
+        KeyBinding::new("cmd-t", NewTab, Some("BrowserShell")),
+        KeyBinding::new("cmd-w", CloseTab, Some("BrowserShell")),
+        // macOS's standard Show Sidebar shortcut; ⌘S stays free for saving.
+        KeyBinding::new("ctrl-cmd-s", ToggleSidebar, Some("BrowserShell")),
+        // gpui-component binds ⌥⌘I to its own element inspector.
+        KeyBinding::new("cmd-alt-i", gpui::NoAction, None),
+        KeyBinding::new("cmd-alt-i", InspectPage, Some("BrowserShell")),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
+    install_menus(cx, false);
+    cx.on_action(|_: &Quit, cx| cx.quit());
 }
 
 #[cfg(test)]

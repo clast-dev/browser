@@ -40,6 +40,18 @@ Open `Clast Browser.app` to bring it to the foreground, or pass
 `--activate` when launching the binary (`cargo run --locked --bin
 clast-browser-shell -- --activate`).
 
+Pass `--background` to start the shell with no window and no Dock icon; it
+never becomes the active app. A globe item in the menu bar shows how many
+sessions are active and settled, lists each agent's open request for you,
+and has **Open Browser** and **Quit Clast Browser**. Opening a window adds the
+Dock icon. Closing the last window keeps the shell running in the menu bar;
+quit it from the menu bar item or with **⌘Q**.
+
+One shell runs per state directory. A second launch hands its request to the
+running shell and exits: without `--background` it opens a window there, or
+brings the existing one forward with `--activate`. The shell holds
+`shell.lock` and listens on `shell.sock` in the state directory for this.
+
 When no service answers on its socket, the shell starts `clast-browser serve`
 itself, on the same default socket and state directory the CLI and MCP server
 use. It looks for `clast-browser` next to its own executable, then on `PATH`. The
