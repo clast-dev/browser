@@ -174,12 +174,12 @@ flight finishes, then your click reaches the page where you clicked, mapped
 from the scaled frame to the page. While you drive it, the agent's changes
 of that tab are refused, the banner offers **Hand back**, and frames come
 from Chromium's frame stream at `view.drive_fps` (default 60). Clicks and
-double-clicks, scrolling, typed text, Return, Delete, Tab and the arrow keys
-reach the page. Scrolling only watches until a click has taken the tab.
+double-clicks, scrolling, typed text, Return, Delete, Tab, the arrow keys,
+Home, End, Page Up and Page Down reach the page. Scrolling only watches until a click has taken the tab.
 Typing goes through the Mac's input method as in any text field, so dead
 keys (^, ´ on a German layout) and input methods show what you compose in
 the page until it is committed. ⌘A, ⌘Z, ⌘⇧Z and ⌘F reach the page, as do ⌘,
-⌥ and ⇧ with Delete, Tab and the arrow keys. ⌘C and ⌘X copy the page's
+⌥ and ⇧ with those keys. ⌘C and ⌘X copy the page's
 selection to the Mac clipboard (⌘X deletes it from a field), and ⌘V pastes
 the clipboard's text; the clipboard is read or written only while you drive.
 Keys go to the page after a click in the frame; a click anywhere else, a

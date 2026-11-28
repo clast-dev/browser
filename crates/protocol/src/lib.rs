@@ -2585,7 +2585,7 @@ pub enum DriveInput {
 }
 
 /// The keys [`DriveInput::Key`] presses.
-pub const DRIVE_KEYS: [&str; 8] = [
+pub const DRIVE_KEYS: [&str; 12] = [
     "Enter",
     "Backspace",
     "Delete",
@@ -2594,6 +2594,10 @@ pub const DRIVE_KEYS: [&str; 8] = [
     "ArrowDown",
     "ArrowLeft",
     "ArrowRight",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
 ];
 
 /// Why `key` is not a [`DriveInput::Key`], if it is not.
@@ -3630,6 +3634,9 @@ mod tests {
             "Alt+Backspace",
             "Mod+Shift+ArrowLeft",
             "Shift+Tab",
+            "Home",
+            "Shift+End",
+            "PageDown",
         ] {
             assert_eq!(key(good), Ok(()), "{good}");
         }

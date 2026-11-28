@@ -6301,11 +6301,21 @@ async fn german_typing_with_a_dead_key_gives_the_exact_text_and_submits() {
     }];
     inputs.extend(["G", "r", "ü", "ß", "e", " "].map(text));
     inputs.push(DriveInput::Compose { text: "^".into() });
-    inputs.push(text("^ä"));
-    inputs.push(DriveInput::Key {
-        key: "Enter".into(),
-    });
     for input in inputs {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    // The composition shows in the field before anything commits it.
+    let shown = snapshot_with(&mut agent, &tab, r#"textbox "Query""#).await;
+    assert!(
+        shown.contains(r#"textbox "Query" [ref=e1]: "Grüße ^""#),
+        "the dead key's accent did not show as a composition:\n{shown}"
+    );
+    for input in [
+        text("^ä"),
+        DriveInput::Key {
+            key: "Enter".into(),
+        },
+    ] {
         driver.drive(&session, &tab, input).await.unwrap();
     }
     let submitted = format!("{page}?q=Gr%C3%BC%C3%9Fe+%5E%C3%A4&pick=One&day=");
@@ -6418,6 +6428,40 @@ async fn copy_and_cut_read_the_field_focused_inside_a_frame() {
     }
     let pasted = driver.drive_copy(&session, &tab, false).await.unwrap();
     assert_eq!(pasted, "SHOUT", "the framed field's paste handler ran");
+}
+
+/// A paste into a cross-origin frame never shows the person's clipboard
+/// text to the parent document, which is another origin.
+#[tokio::test]
+async fn a_paste_into_a_cross_origin_frame_does_not_reach_the_parent() {
+    use clast_browser_sdk::DriveInput;
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = format!("{base}/drive-cross.html");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    // The frame's document loads after the parent's.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Paste {
+            text: "secret".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let title = agent.tab_info(&tab).await.unwrap().title.text;
+    assert_eq!(title, "Drive cross", "the parent saw the paste");
 }
 
 #[tokio::test]

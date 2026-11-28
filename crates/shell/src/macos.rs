@@ -1531,6 +1531,8 @@ impl Render for Shell {
         let theme = cx.theme().clone();
         let shell = cx.entity().downgrade();
         let page_keys = self.watching.is_some().then(|| self.page_keys.clone());
+        // In the focus tree, so the watched page's text input sees its blur.
+        let page_keys_focus = self.page_keys.read(cx).focus.clone();
         div()
             .size_full()
             .flex()
@@ -1791,6 +1793,7 @@ impl Render for Shell {
                             .child(
                                 div()
                                     .id("page-area")
+                                    .track_focus(&page_keys_focus)
                                     .flex_1()
                                     .min_h_0()
                                     .min_w_0()
@@ -2086,6 +2089,64 @@ mod tests {
                 assert!(shell.sessions.open, "the section stays open");
             })
             .unwrap();
+    }
+
+    /// #14: a dead key's composition left in the watched page is cancelled
+    /// there once the window's focus moves to another field.
+    #[gpui::test]
+    fn leaving_the_watched_page_mid_composition_cancels_it(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, _, cx| {
+                shell.connected = true;
+                let banner = "Watching w1 · Chromium".to_owned();
+                shell.watch_tab("w1".into(), Tab("t1".into()), banner, cx);
+            })
+            .unwrap();
+        let Ok(Command::Watch(mut start)) = commands.try_recv() else {
+            panic!("expected a watch start");
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                start.slot.put(watch::Frame {
+                    image: Arc::from(&b"png"[..]),
+                    css_size: Some([800.0, 600.0]),
+                });
+                let frame = WatchUpdate::Frame;
+                shell.update(Update::Watch(start.slot.clone(), frame), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                // An inactive window reports no focus path, so no blur.
+                window.activate_window();
+                let keys = shell.page_keys.clone();
+                keys.read(cx).focus.clone().focus(window, cx);
+                keys.update(cx, |keys, cx| {
+                    keys.replace_and_mark_text_in_range(None, "^", None, window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                shell.address.read(cx).focus_handle(cx).focus(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let cancel = clast_browser_sdk::DriveInput::Compose {
+            text: String::new(),
+        };
+        assert_eq!(
+            start.drive.try_recv(),
+            Ok(watch::DriveCommand::Input(cancel))
+        );
     }
 
     /// #9: a watch shows only its own stream's newest frame, and ends when

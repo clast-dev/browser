@@ -358,13 +358,16 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     native.orderFrontRegardless();
     let view = wait_for(cx, "the watch view", |_| watch_view(&native)).await;
     send_mouse_down(&view);
+    // #14: typed before the service has answered the click, the keys
+    // wait for the page's text input and then reach the page in order.
+    assert!(!cx.read_entity(&env.shell, |shell, _| shell.driving()));
+    for (text, code) in [("h", 4), ("i", 34)] {
+        send_key(&native, text, code);
+    }
     wait_for(cx, "the person to drive the tab", |cx| {
         cx.read_entity(&env.shell, |shell, _| shell.driving().then_some(()))
     })
     .await;
-    for (text, code) in [("h", 4), ("i", 34)] {
-        send_key(&native, text, code);
-    }
     let (agent, value) = field_value(&env, agent, &tab, "hi").await;
     value.unwrap_or_else(|text| panic!("the keys did not reach the page:\n{text}"));
     // #14: ⌘A selects the field's text in the page, and the next key,

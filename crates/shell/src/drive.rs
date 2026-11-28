@@ -61,6 +61,10 @@ fn named_key(key_code: u16) -> Option<&'static str> {
         124 => "ArrowRight",
         125 => "ArrowDown",
         126 => "ArrowUp",
+        115 => "Home",
+        119 => "End",
+        116 => "PageUp",
+        121 => "PageDown",
         _ => return None,
     })
 }
@@ -303,6 +307,8 @@ mod tests {
         assert_eq!(plain(117, "\u{f728}"), key("Delete"));
         assert_eq!(plain(48, "\t"), key("Tab"));
         assert_eq!(plain(126, "\u{f700}"), key("ArrowUp"));
+        assert_eq!(plain(115, "\u{f729}"), key("Home"));
+        assert_eq!(plain(121, "\u{f72d}"), key("PageDown"));
         let compose = Some(ViewInput::Compose);
         assert_eq!(plain(0, "a"), compose, "text goes through the input method");
         assert_eq!(plain(0, "é"), compose);

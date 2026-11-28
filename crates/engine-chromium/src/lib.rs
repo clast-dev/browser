@@ -244,15 +244,17 @@ const UPLOAD_COMMIT: &str = "function (attempt, files) {
 /// inside open shadow roots and same-origin frames too, a cancelable
 /// `paste` event that carries it as `text/plain`. `insert` unless the page
 /// cancelled it. A focused cross-origin frame, which this world cannot
-/// reach, gets the event on its frame element.
+/// reach, gets no event: dispatched on its frame element, the payload
+/// would reach the parent document, a different origin. The text is still
+/// inserted where the focus is.
 const PASTE_EVENT: &str = "(text) => {
     let doc = document;
     let target = doc.activeElement ?? doc.body ?? doc.documentElement;
     for (;;) {
         if (target.shadowRoot?.activeElement) {
             target = target.shadowRoot.activeElement;
-        } else if ((target.tagName === 'IFRAME' || target.tagName === 'FRAME')
-            && target.contentDocument) {
+        } else if (target.tagName === 'IFRAME' || target.tagName === 'FRAME') {
+            if (!target.contentDocument) return 'insert';
             doc = target.contentDocument;
             target = doc.activeElement ?? doc.body ?? doc.documentElement;
         } else {

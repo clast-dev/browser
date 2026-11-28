@@ -72,14 +72,37 @@ impl FrameSlot {
 #[derive(Debug, PartialEq)]
 pub(super) enum DriveCommand {
     Input(DriveInput),
-    /// Copies the page's selection to the Mac clipboard.
+    /// Copies the page's selection to the Mac clipboard; `done` is set
+    /// once it has, or has failed.
     Copy {
         cut: bool,
+        done: CopyDone,
     },
-    /// Pastes the Mac clipboard's text, read once every earlier copy has
-    /// written it.
-    Paste,
+    /// Pastes text the Mac clipboard held when ⌘V was pressed, or, with
+    /// `None` for a ⌘V pressed while a copy still ran, what the clipboard
+    /// holds once the stream takes it: the copied text.
+    Paste(Option<String>),
     HandBack,
+}
+
+/// Set when a [`DriveCommand::Copy`] has finished with the clipboard.
+#[derive(Debug, Clone, Default)]
+pub(super) struct CopyDone(Arc<std::sync::atomic::AtomicBool>);
+
+impl CopyDone {
+    fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl PartialEq for CopyDone {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// Starts a watch, replacing the connection's earlier one.
@@ -170,9 +193,14 @@ impl Stream {
                     // order: a paste after a copy pastes what it copied.
                     // Only while driving: a copy or paste never takes the tab.
                     let update = match (command, driver.as_mut()) {
-                        (DriveCommand::Copy { .. } | DriveCommand::Paste, None) => None,
-                        (DriveCommand::Copy { cut }, Some(client)) => {
-                            match client.drive_copy(&session, &tab, cut).await {
+                        (DriveCommand::Copy { done, .. }, None) => {
+                            done.set();
+                            None
+                        }
+                        (DriveCommand::Paste(_), None) => None,
+                        (DriveCommand::Copy { cut, done }, Some(client)) => {
+                            let copied = client.drive_copy(&session, &tab, cut).await;
+                            let update = match copied {
                                 // Nothing selected keeps the clipboard as it was.
                                 Ok(text) if text.is_empty() => None,
                                 Ok(text) => {
@@ -183,9 +211,13 @@ impl Stream {
                                     driver = None;
                                     Some(WatchUpdate::DriveFailed(drive_failed(&error)))
                                 }
-                            }
+                            };
+                            done.set();
+                            update
                         }
-                        (DriveCommand::Paste, Some(client)) => match clipboard_text() {
+                        (DriveCommand::Paste(held), Some(client)) => match held
+                            .or_else(clipboard_text)
+                        {
                             // Nothing to paste: as a browser does, nothing happens.
                             None => None,
                             Some(text) => {
@@ -340,6 +372,8 @@ struct Target {
     /// text input has the window's focus ([`WatchView::keys_given`]): sent
     /// on before that, text would reach the field focused earlier.
     queued: Option<Vec<Retained<NSEvent>>>,
+    /// The last copy sent, until it has written the clipboard.
+    copying: Option<CopyDone>,
 }
 
 impl Target {
@@ -429,8 +463,21 @@ impl Target {
         };
         let command = match input {
             ViewInput::Drive(input) => DriveCommand::Input(input),
-            ViewInput::Copy { cut } => DriveCommand::Copy { cut },
-            ViewInput::Paste => DriveCommand::Paste,
+            ViewInput::Copy { cut } => {
+                let done = CopyDone::default();
+                self.copying = Some(done.clone());
+                DriveCommand::Copy { cut, done }
+            }
+            // The clipboard as it is now, not when a slow page takes the
+            // paste, unless a copy of ours is still to write it.
+            ViewInput::Paste => match self.copying.as_ref().filter(|done| !done.get()) {
+                Some(_) => DriveCommand::Paste(None),
+                None => match clipboard_text() {
+                    Some(text) => DriveCommand::Paste(Some(text)),
+                    // Nothing to paste: as a browser does, nothing happens.
+                    None => return true,
+                },
+            },
             ViewInput::Compose => return false,
         };
         drive.send(command).is_ok()
@@ -675,6 +722,7 @@ impl WatchView {
                     keys: self.keys.clone(),
                     responder: None,
                     queued: None,
+                    copying: None,
                 }));
                 let Some(monitor) = InputMonitor::new(target.clone()) else {
                     target.borrow().view.removeFromSuperview();

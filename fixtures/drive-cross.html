@@ -1,0 +1,31 @@
+<!doctype html>
+<title>Drive cross</title>
+<style>
+	body {
+		margin: 0;
+	}
+	iframe {
+		position: absolute;
+		left: 0;
+		top: 0;
+		width: 400px;
+		height: 300px;
+		border: 0;
+	}
+</style>
+<!-- The frame loads the form from localhost, another origin than 127.0.0.1. -->
+<iframe title="Cross"></iframe>
+<script>
+	// A paste event the parent sees would leak the pasted text to it.
+	addEventListener(
+		'paste',
+		(event) => {
+			document.title = 'leaked: ' + event.clipboardData.getData('text/plain');
+		},
+		true
+	);
+	const frame = document.querySelector('iframe');
+	const url = new URL('drive-form.html', location.href);
+	url.hostname = 'localhost';
+	frame.src = url.href;
+</script>

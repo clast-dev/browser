@@ -1257,8 +1257,8 @@ sends one input at viewport CSS pixels: `click` at `x`, `y` (`count` 2 for
 the second click of a double-click), `wheel` at `x`, `y` by `delta_x`,
 `delta_y`, `text` (plain text where the page's focus is; it commits a
 composition), `key`, `compose`, `paste` or `copy`. A `key` is `Enter`,
-`Backspace`, `Delete`, `Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft` or
-`ArrowRight`, optionally after `Mod+`, `Alt+` and `Shift+`, or `Mod+` with a
+`Backspace`, `Delete`, `Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`,
+`ArrowRight`, `Home`, `End`, `PageUp` or `PageDown`, optionally after `Mod+`, `Alt+` and `Shift+`, or `Mod+` with a
 capital letter for a page shortcut (`Mod+A`, `Mod+Shift+Z`); `Mod` is ⌘ on
 macOS and Ctrl elsewhere. `compose` shows its `text` at the focus as text
 being composed, as a dead key or an input method does, replacing the last
