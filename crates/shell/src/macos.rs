@@ -1015,6 +1015,11 @@ impl Shell {
                 return;
             }
             Update::Stats(stats) => {
+                // A read that finished as its connection ended belongs to
+                // no connection now.
+                if !self.connected {
+                    return;
+                }
                 self.sessions.stats = stats;
                 cx.notify();
                 return;
@@ -1920,6 +1925,33 @@ mod tests {
             session("w2", "active"),
             session("w3", "settled"),
         ]
+    }
+
+    /// Stats end with their connection: a disconnect clears them, and a read
+    /// that lands after it is dropped.
+    #[gpui::test]
+    fn stats_do_not_outlive_the_connection(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let window = cx.add_window(|window, cx| {
+            let (actions, _) = mpsc::channel(8);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let stats = || {
+            let stats = serde_json::json!({"sessions": [], "browser": {"engine": "chromium"}});
+            Update::Stats(Some(serde_json::from_value(stats).unwrap()))
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                shell.update(stats(), window, cx);
+                assert!(shell.stats_totals().is_some());
+                shell.disconnect(None);
+                assert_eq!(shell.stats_totals(), None, "cleared");
+                shell.update(stats(), window, cx);
+                assert_eq!(shell.stats_totals(), None, "a late read is dropped");
+            })
+            .unwrap();
     }
 
     #[gpui::test]

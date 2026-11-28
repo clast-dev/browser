@@ -3051,8 +3051,8 @@ pub struct BrowserStats {
     pub processes: Option<Vec<ProcessStats>>,
 }
 
-/// One process of the browser. Its values are estimates: CPU is sampled
-/// and memory is proportional.
+/// One process of the browser. Its values are estimates: CPU is sampled,
+/// and memory is proportional on Linux and the physical footprint on macOS.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProcessStats {
     pub pid: u32,
