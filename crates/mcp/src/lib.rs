@@ -13,12 +13,13 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use base64::Engine as _;
 use clast_browser_sdk::{
     Area, Client, CloseReason, ConsoleLog, Dialog, ElementShot, Endpoint, Error, ErrorBody,
     ErrorCode, Event, Evidence, EvidenceKind, Gesture, Level, MAX_SLEEP_MS, NetworkFilter,
-    NetworkLog, Note, NoteClaims, NoteImage, Notice, Origin, ReplyIdentity, ResponseBody,
+    NetworkLog, Note, NoteClaims, NoteImage, Notice, Origin, ReplyIdentity, ResponseBody, Role,
     SnapshotScope, Tab, Target, TraceSummary, Unit, WORKFLOW_DEADLINE_MS, WorkflowReport,
     WorkflowStep, describe_notice, describe_receipt, session_key,
 };
@@ -48,6 +49,12 @@ type Running = Pin<Box<dyn Future<Output = (Session, Value)> + Send>>;
 /// the token is stored, so a later call waits for a mint in progress (even
 /// one whose call was cancelled) instead of minting a second workspace.
 type Token = Arc<tokio::sync::Mutex<Option<String>>>;
+
+/// Whether the shared token is one this process minted or resumed with the
+/// owner token. Only then may `run_saved` act with the owner token: a
+/// configured token or a join grant belongs to an agent that may only join.
+/// Shared like the token, so a cancelled call (a new [`Session`]) keeps it.
+type Minted = Arc<std::sync::atomic::AtomicBool>;
 
 #[derive(Default)]
 struct MainReply {
@@ -88,6 +95,7 @@ pub async fn serve() -> std::process::ExitCode {
     tokio::spawn(read_lines(tx));
     let mut stdout = tokio::io::stdout();
     let token: Token = Arc::new(tokio::sync::Mutex::new(endpoint.token.clone()));
+    let minted = Minted::default();
     let (notify, mut notifications) = tokio::sync::mpsc::channel(MAX_NOTIFICATIONS);
     let claimed = Arc::new(Claimed {
         outbox: Arc::new(Outbox {
@@ -96,7 +104,7 @@ pub async fn serve() -> std::process::ExitCode {
         }),
         task: tokio::sync::Mutex::default(),
     });
-    let mut idle = Some(Session::new(&endpoint, &token, &claimed));
+    let mut idle = Some(Session::new(&endpoint, &token, &minted, &claimed));
     let mut requester = "MCP agent".to_owned();
     let mut running: Option<(Value, Running)> = None;
     let mut queued: VecDeque<(Value, String, Value)> = VecDeque::new();
@@ -149,7 +157,7 @@ pub async fn serve() -> std::process::ExitCode {
                     Incoming::Cancel(id) => {
                         if running.as_ref().is_some_and(|(r, _)| *r == id) {
                             running = None;
-                            idle = Some(Session::new(&endpoint, &token, &claimed));
+                            idle = Some(Session::new(&endpoint, &token, &minted, &claimed));
                         }
                         queued.retain(|(q, _, _)| *q != id);
                         None
@@ -321,6 +329,11 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
         Some(a @ Value::Object(_)) => a.clone(),
         Some(_) => return Incoming::Reply(rpc_error(id, -32602, "arguments must be an object")),
     };
+    if name == "run_saved" && args.get("action").is_some() {
+        let why = "bad_request: run_saved takes no action id: the replay runs on another connection than the workspace's, so receipt could not find it";
+        let result = json!({ "content": [text_item(why.to_owned())], "isError": true });
+        return Incoming::Reply(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+    }
     // A change also takes the caller's action id; check the rest without it.
     let mut rest = args.clone();
     let action = CHANGE_TOOLS
@@ -392,7 +405,6 @@ const CHANGE_TOOLS: &[&str] = &[
     "answer_dialog",
     "close",
     "workflow",
-    "run_saved",
 ];
 
 /// The arguments of each tool, besides a change's `action`.
@@ -879,13 +891,11 @@ struct Session {
     client: Option<Client>,
     /// The harness session this process serves, hashed ([`session_key`]).
     session_key: Option<Arc<str>>,
-    /// The id of the workspace the token names, once this process got the
-    /// token itself; `None` for a configured token, which does not tell it.
-    workspace: Option<String>,
+    minted: Minted,
 }
 
 impl Session {
-    fn new(endpoint: &Endpoint, token: &Token, claimed: &Arc<Claimed>) -> Self {
+    fn new(endpoint: &Endpoint, token: &Token, minted: &Minted, claimed: &Arc<Claimed>) -> Self {
         Self {
             endpoint: endpoint.clone(),
             token: Arc::clone(token),
@@ -893,7 +903,7 @@ impl Session {
             requester: String::new(),
             client: None,
             session_key: session_key(|name| std::env::var(name).ok()).map(Arc::from),
-            workspace: None,
+            minted: Arc::clone(minted),
         }
     }
 
@@ -950,10 +960,7 @@ impl Session {
         if self.client.is_none() {
             // The first call of the first agent starts the service (#925).
             self.endpoint.ensure_service().await?;
-            let (token, workspace) = self.workspace_token().await?;
-            if workspace.is_some() {
-                self.workspace = workspace;
-            }
+            let token = self.workspace_token().await?;
             // Says who this agent is (#907).
             let context = clast_browser_sdk::agent_context("clast-browser-mcp");
             match Client::connect_reporting(&self.endpoint.socket, &token, context).await {
@@ -965,6 +972,7 @@ impl Session {
                         && e.code() == Some(ErrorCode::Unauthorized) =>
                 {
                     self.token.lock().await.take();
+                    self.minted.store(false, Ordering::Relaxed);
                     return Err(e);
                 }
                 Err(e) => return Err(e),
@@ -973,12 +981,10 @@ impl Session {
         Ok(self.client.as_mut().expect("connected above"))
     }
 
-    /// The token and, when this call got it from the service, the id of the
-    /// workspace it names.
-    async fn workspace_token(&self) -> Result<(String, Option<String>), Error> {
+    async fn workspace_token(&self) -> Result<String, Error> {
         let mut slot = self.token.clone().lock_owned().await;
         if let Some(token) = slot.as_ref() {
-            return Ok((token.clone(), None));
+            return Ok(token.clone());
         }
 
         // A restarted MCP server of the same harness session gets its
@@ -986,10 +992,11 @@ impl Session {
         // owner token (an agent that may only join) or with a service from
         // before resume_session, it joins or mints as before.
         if let Some(key) = &self.session_key
-            && let Ok(Some(grant)) = self.endpoint.resume_session_grant(key).await
+            && let Ok(Some(token)) = self.endpoint.resume_session_token(key).await
         {
-            *slot = Some(grant.token.clone());
-            return Ok((grant.token, Some(grant.workspace)));
+            *slot = Some(token.clone());
+            self.minted.store(true, Ordering::Relaxed);
+            return Ok(token);
         }
 
         // Keep the pairing socket in this call so cancellation withdraws the request.
@@ -1008,7 +1015,7 @@ impl Session {
             {
                 Ok(grant) => {
                     *slot = Some(grant.token.clone());
-                    return Ok((grant.token, Some(grant.workspace)));
+                    return Ok(grant.token);
                 }
                 Err(error) if error.code() == Some(ErrorCode::JoinDenied) => {}
                 Err(error) => return Err(error),
@@ -1018,10 +1025,12 @@ impl Session {
         // Let a headless mint finish even if the caller is cancelled after dispatch.
         let endpoint = self.endpoint.clone();
         let key = self.session_key.clone();
+        let flag = Arc::clone(&self.minted);
         tokio::spawn(async move {
-            let minted = endpoint.auto_workspace_grant(key.as_deref()).await?;
-            *slot = Some(minted.token.clone());
-            Ok((minted.token, Some(minted.workspace)))
+            let minted = endpoint.auto_workspace_token(key.as_deref()).await?;
+            *slot = Some(minted.clone());
+            flag.store(true, Ordering::Relaxed);
+            Ok(minted)
         })
         .await
         .map_err(|e| Error::Protocol(format!("workspace creation stopped: {e}")))?
@@ -1043,7 +1052,7 @@ impl Session {
             Arc::clone(&self.token),
         );
         self.client().await?;
-        let workspace = self.workspace.clone();
+        let owns = self.minted.load(Ordering::Relaxed);
         let c = self.client.as_mut().expect("connected above");
         if CHANGE_TOOLS.contains(&name)
             && let Some(action) = args.get("action").and_then(Value::as_str)
@@ -1361,15 +1370,19 @@ impl Session {
                     .get("tab")
                     .and_then(Value::as_str)
                     .map(|t| Tab(t.to_owned()));
-                // A workspace token goes the same way and gets the service's
-                // refusal. Otherwise this process holds the person's owner
-                // token (it minted or resumed its own workspace with it): a
-                // short-lived owner connection replays in that workspace.
-                let mut owner = match endpoint.token {
-                    Some(_) => None,
-                    None => Some(endpoint.journal().await?),
+                // The workspace this connection is in, as the service named it.
+                let session = match c.role() {
+                    Role::Workspace { workspace } | Role::Host { workspace } => workspace.clone(),
+                    _ => return Err(Error::Protocol("the connection has no workspace".into())),
                 };
-                let session = workspace.unwrap_or_default();
+                // A token that came from the environment or a join goes the
+                // same way as any op and gets the service's refusal. A
+                // workspace this process minted or resumed with the owner
+                // token is replayed in by a short-lived owner connection.
+                let mut owner = match owns {
+                    true => Some(endpoint.journal().await?),
+                    false => None,
+                };
                 let runner = owner.as_mut().unwrap_or(&mut *c);
                 let ran = runner
                     .run_saved(&session, tab.as_ref(), arg("name"), vars, secrets_arg(args))
@@ -1902,7 +1915,7 @@ const TOOLS_BUDGET: usize = 12 * 1024;
 fn help(topic: &str) -> Option<String> {
     Some(match topic {
         "saved" => format!(
-            "run_saved replays a workflow saved from the journal (clast-browser journal save), by name, in this workspace. It is owner only: it works for a server that acts with the person's owner token and fails with forbidden for one given CLAST_BROWSER_TOKEN, a workspace token. vars gives each value_N of the saved workflow its text; secrets gives each secret_N its value (at most {MAX_SECRETS}, shown as {SECRET_MARK}). A variable left out fails the step that needs it. tab names the tab to run on; without it a new tab opens, named in the result. It returns what workflow returns for the replay; when a step failed it also returns the snapshot taken then, so you can decide whether to repair the run or record it again. {UNTRUSTED_NOTE}"
+            "run_saved replays a workflow saved from the journal (clast-browser journal save), by name, in this workspace. It is owner only: it works for a server that acts with the person's owner token and fails with forbidden for one given CLAST_BROWSER_TOKEN, a workspace token. vars gives each value_N and url_N of the saved workflow its text (url_N stands for a recorded navigation's URL when journal.full_urls was off; clast-browser journal save lists them); secrets gives each secret_N its value (at most {MAX_SECRETS}, shown as {SECRET_MARK}). A variable left out fails the step that needs it. tab names the tab to run on; without it a new tab opens, named in the result. It returns what workflow returns for the replay; when a step failed it also returns the snapshot taken then, so you can decide whether to repair the run or record it again. It takes no action id: the replay runs on another connection than the workspace's, so receipt could not find it. {UNTRUSTED_NOTE}"
         ),
         "workflow" => format!(
             "workflow runs steps on a tab in one call, in order, stopping at the first that fails unless it has \"optional\":true (then it is reported as skipped and the rest run). It returns which step failed and why and which steps did not run (or that all passed), the text extract steps read, the tab's final URL and title, and handles to a snapshot and screenshot taken at the end; fetch those with evidence only if you need them. The whole workflow has {WORKFLOW_DEADLINE_MS} ms and at most 64 steps.\n\nSteps: {{\"step\":\"navigate\",\"url\":U}}, {{\"step\":\"click\",\"ref\":R}} or {{\"step\":\"click\",\"selector\":CSS}}, {{\"step\":\"type\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"fill\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"press\",\"key\":K}} and {{\"step\":\"paste\",\"text\":T}} with an optional \"ref\" or \"selector\" to focus first, {{\"step\":\"select_option\",\"ref\" or \"selector\",\"option\":value or label}}, {{\"step\":\"pointer\",\"ref\" or \"selector\",\"gesture\":G}} with optional \"origin\" and \"unit\" as the pointer tool takes them (but not its down, move and up gestures, which hold the button across calls), {{\"step\":\"sleep\",\"ms\":N}} (at most {MAX_SLEEP_MS}), {{\"step\":\"extract\",\"ref\" or \"selector\"}} (the names and values in the element, as untrusted page text), {{\"step\":\"wait\",\"text\":T or \"visible\":{{\"ref\" or \"selector\"}} or \"gone\":{{...}} or \"url\":part,\"timeout_ms\":N}} (default 5000, at most 60000), {{\"step\":\"assert\",\"text\":T or \"visible\":{{...}} or \"gone\":{{...}} or \"url\":part}}. Text conditions match the tab's snapshot text; url conditions match part of the tab's URL. A step that acts on an element needs its selector to match exactly one element when it runs (several fail with ambiguous_match, before any input); a condition checks the first match.\n\nSecrets: secrets is an object of at most {MAX_SECRETS} values by name. A type, fill or paste step sends \"secret\":name in place of \"text\". Once a workflow has secrets, its result and evidence show each value as {SECRET_MARK} and it captures no screenshot. {UNTRUSTED_NOTE}"

@@ -998,8 +998,13 @@ hold: typed values and select options stay `{value_N}` variables, and
   workflow. The owner reads a replay's evidence with `Op::Evidence` naming its
   `session` (SDK: `Client::session_evidence`); `run` prints a failed run's
   snapshot that way, as untrusted page text. A repeated key in a saved file is refused, and so is a `workflows`
-  directory that is a symlink or not the service user's own. MCP does not
-  expose it yet.
+  directory that is a symlink or not the service user's own. MCP exposes it
+  as `run_saved` (`name`, `vars`, `secrets`, optional `tab`), owner only: it
+  works for an MCP server that minted or resumed its own workspace with the
+  owner token and answers `forbidden` for one given `CLAST_BROWSER_TOKEN` or
+  admitted through a join. It returns the receipt and, for a failed step, the
+  snapshot taken then. It takes no action id: the replay runs on another
+  connection than the workspace's, so `receipt` could not find it.
 - Saved files persist until you delete them: there is no retention or
   expiry. They hold what the journal holds, and so full URLs (paths and
   queries) when `journal.full_urls` is on; treat the `workflows` directory

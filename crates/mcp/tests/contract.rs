@@ -2146,3 +2146,76 @@ async fn run_saved_is_refused_for_a_workspace_token() {
         "forbidden: only the owner token replays saved workflows"
     );
 }
+
+/// An agent the person let join through pairing may only join: its replay
+/// gets the protocol's refusal even though the owner token is on disk.
+#[tokio::test]
+async fn run_saved_is_refused_for_a_paired_agent() {
+    let mut fixture = PairingFixture::start().await;
+    let mut focused = fixture.hosted(Some("Focused")).await;
+    focused.requests.focused().await.unwrap();
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    let open = start_tool(&mut mcp, "open").await;
+    let request = focused.request().await;
+    focused.requests.answer_join(request, true).await.unwrap();
+    let call = focused.next_open().await;
+    focused
+        .sender
+        .reply(call, 1, Ok(HostResult::Done))
+        .await
+        .unwrap();
+    let reply = mcp.recv("open in the approved workspace").await;
+    assert_eq!(reply["id"], open);
+    let err = mcp.err("run_saved", json!({ "name": "absent" })).await;
+    assert_eq!(
+        err,
+        "forbidden: only the owner token replays saved workflows"
+    );
+}
+
+/// Cancelling a call starts a new session object; the replay still knows
+/// the workspace this process minted.
+#[tokio::test]
+async fn run_saved_still_replays_in_its_workspace_after_a_cancelled_call() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let pages = browser.pages().await;
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    let first = mcp
+        .request(
+            "tools/call",
+            json!({ "name": "open", "arguments": { "url": format!("{base}/slow") } }),
+        )
+        .await;
+    let deadline = std::time::Instant::now() + REPLY_TIMEOUT;
+    while browser.pages().await == pages {
+        assert!(std::time::Instant::now() < deadline, "open never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    mcp.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": first },
+    }))
+    .await;
+    let err = mcp.err("run_saved", json!({ "name": "absent" })).await;
+    assert_eq!(err, "bad_request: no saved workflow named absent");
+}
+
+/// A replay runs on another connection than the workspace's, so an action
+/// id could not name its receipt: the tool refuses one and says why.
+#[tokio::test]
+async fn run_saved_takes_no_action_id() {
+    let fixture = PairingFixture::start().await;
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    let err = mcp
+        .err(
+            "run_saved",
+            json!({ "name": "smoke", "action": "replay-1" }),
+        )
+        .await;
+    assert!(
+        err.starts_with("bad_request: ") && err.contains("action"),
+        "{err}"
+    );
+    assert!(err.contains("receipt"), "{err}");
+}
