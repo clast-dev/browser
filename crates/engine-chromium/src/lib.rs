@@ -3492,25 +3492,27 @@ impl Context for ChromiumContext {
                 "this tab's screencast is in use by a recording or another stream".into(),
             ));
         }
+        // Until the stream's task takes over, a failed or dropped start
+        // stops the screencast and frees the tab for another.
+        let streaming = ClearOnDrop(&tab.streaming);
+        let stop = Undo::new(&self.cdp, &tab, "Page.stopScreencast", json!({}));
         // Routed before the screencast starts, so the first frame is kept.
         let routed = self.cdp.route(&tab.session, "Page.screencastFrame");
-        let started = self
-            .call(
-                &tab,
-                "Page.startScreencast",
-                json!({
-                    "format": "jpeg",
-                    "quality": RECORDING_QUALITY,
-                    "maxWidth": RECORDING_MAX_SIDE,
-                    "maxHeight": RECORDING_MAX_SIDE,
-                }),
-            )
-            .await;
+        self.call(
+            &tab,
+            "Page.startScreencast",
+            json!({
+                "format": "jpeg",
+                "quality": RECORDING_QUALITY,
+                "maxWidth": RECORDING_MAX_SIDE,
+                "maxHeight": RECORDING_MAX_SIDE,
+            }),
+        )
+        .await?;
         drop(recording);
-        if let Err(e) = started {
-            tab.streaming.store(false, Ordering::Relaxed);
-            return Err(e);
-        }
+        stop.disarm();
+        // The task clears the mark when the stream ends.
+        std::mem::forget(streaming);
         let (sender, frames) = tokio::sync::watch::channel(None);
         tokio::spawn(stream_frames(
             self.cdp.clone(),
@@ -3759,8 +3761,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// No call holds the tab (calls keep their own reference while they run),
-/// none has needed its page for `idle`, no trace or recording runs in it,
-/// and no key is held down in it nor dialog open: unloading would drop them.
+/// none has needed its page for `idle`, no trace, recording or frame stream
+/// runs in it, and no key is held down in it nor dialog open: unloading
+/// would drop them.
 fn unused(tab: &Arc<Tab>, idle: Duration) -> bool {
     unused_but(tab, idle, 0)
 }
@@ -3772,6 +3775,7 @@ fn unused_but(tab: &Arc<Tab>, idle: Duration, others: usize) -> bool {
         && lock_held(tab).is_empty()
         && tab.idle_for(Instant::now()) >= idle
         && !tab.tracing.load(Ordering::Relaxed)
+        && !tab.streaming.load(Ordering::Relaxed)
         && tab.recording.try_lock().is_ok_and(|r| r.is_none())
         && tab.revision.dialog().borrow().is_none()
 }

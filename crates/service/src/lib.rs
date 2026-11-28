@@ -3656,8 +3656,12 @@ impl<E: Engine> Service<E> {
         let held = entry.leases.holder(&client) == Some(conn);
         if !held || self.drive.borrow().as_ref() != Some(&driven) {
             let _driving = self.driving.lock().await;
+            // Another connection's hold on this tab refuses the drive before
+            // anything is handed back.
+            entry.leases.check(conn, &client)?;
             let earlier = self.drive.borrow().clone();
-            if let Some(earlier) = earlier.filter(|e| *e != driven) {
+            let elsewhere = |e: &Driven| e.session != driven.session || e.tab != driven.tab;
+            if let Some(earlier) = earlier.filter(elsewhere) {
                 self.end_drive(&earlier, false).await?;
             }
             // Before the takeover: should this call be dropped midway, the

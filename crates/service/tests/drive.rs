@@ -282,6 +282,44 @@ async fn a_second_drive_ends_the_first_and_only_one_stream_runs() {
 }
 
 #[tokio::test]
+async fn another_connection_driving_the_same_tab_is_refused_and_the_first_keeps_it() {
+    let env = start().await;
+    let mut events = env.events().await;
+    let (mut first, mut second) = (env.owner().await, env.owner().await);
+    first
+        .drive(&env.session, &env.tab, click(1.0, 2.0))
+        .await
+        .unwrap();
+    lease_event(&mut events).await;
+
+    let refused = second.drive(&env.session, &env.tab, click(3.0, 4.0)).await;
+    assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+    let refused = second.drive_end(&env.session, &env.tab).await;
+    assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+    first
+        .drive(&env.session, &env.tab, click(5.0, 6.0))
+        .await
+        .unwrap();
+    assert_eq!(
+        env.lines("drive_"),
+        ["drive_click t1 1,2 1", "drive_click t1 5,6 1"]
+    );
+    let refused = env
+        .agent()
+        .await
+        .navigate(&env.tab, "http://fixture.test/b")
+        .await;
+    assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+    // Nothing was handed back meanwhile.
+    drop(first);
+    let back = Event::HandedBack {
+        tab: env.tab.0.clone(),
+        disconnected: true,
+    };
+    assert_eq!(lease_event(&mut events).await, back);
+}
+
+#[tokio::test]
 async fn disconnecting_the_driver_releases_control() {
     let env = start().await;
     let mut events = env.events().await;

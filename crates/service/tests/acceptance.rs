@@ -6261,6 +6261,59 @@ async fn a_person_types_into_a_watched_tab_and_submits_its_form() {
     agent.navigate(&tab, &page).await.unwrap();
 }
 
+#[tokio::test]
+async fn a_driven_tab_is_never_unloaded_under_its_frame_stream() {
+    use clast_browser_sdk::{DriveInput, FrameFormat};
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--max-loaded-tabs", "1", "--unload-idle-after", "off"]);
+    })
+    .await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let tab = agent
+        .open_tab(Some(&format!("{base}/drive-form.html")))
+        .await
+        .unwrap();
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let click = DriveInput::Click {
+        x: 400.0,
+        y: 400.0,
+        count: 1,
+    };
+    driver.drive(&session, &tab, click.clone()).await.unwrap();
+    frame_as(&mut watch, FrameFormat::Jpeg).await;
+    // The one loaded tab streams: a second tab finds no tab to unload.
+    let refused = agent.open_tab(None).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::OverBudget), "{refused}");
+    driver.drive(&session, &tab, click).await.unwrap();
+    agent.snapshot(&tab).await.unwrap();
+    assert_eq!(agent.take_notice(), None, "the tab stayed loaded");
+
+    // Handed back and unwatched, it is the one to unload.
+    driver.drive_end(&session, &tab).await.unwrap();
+    drop(watch);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Err(e) = agent.open_tab(None).await {
+        assert_eq!(e.code(), Some(ErrorCode::OverBudget), "{e}");
+        assert!(Instant::now() < deadline, "the stream never ended");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    agent.snapshot(&tab).await.unwrap();
+    assert!(
+        matches!(agent.take_notice(), Some(Notice::Reloaded { .. })),
+        "unloaded once handed back and unwatched"
+    );
+}
+
 /// Probe for #15: whether a `<select>` popup and a date picker show in the
 /// frame stream. Saves the frames to `CLAST_PROBE_DIR` to look at. Run with
 /// `--ignored`.
