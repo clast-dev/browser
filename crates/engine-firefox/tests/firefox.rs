@@ -134,6 +134,28 @@ async fn an_agent_fills_presses_and_clicks_in_a_page() {
         checked.text
     );
 
+    // A fragment keeps the document: same revision, new URL.
+    let before = context.tab_info(&tab).await.unwrap();
+    context
+        .navigate(&tab, &format!("{}#notes", fixture("editing.html")))
+        .await
+        .unwrap();
+    let fragment = context.tab_info(&tab).await.unwrap();
+    assert_eq!(fragment.revision, before.revision);
+    assert!(
+        fragment.url.ends_with("editing.html#notes"),
+        "{}",
+        fragment.url
+    );
+    assert!(
+        context
+            .snapshot(&tab)
+            .await
+            .unwrap()
+            .url
+            .ends_with("#notes")
+    );
+
     // A new document makes the old refs stale, never unknown.
     context
         .navigate(&tab, &fixture("editing.html"))

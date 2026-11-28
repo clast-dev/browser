@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 pub(crate) type OnEvent = Box<dyn Fn(&str, &Value) + Send + Sync>;
 
@@ -35,9 +36,18 @@ impl Bidi {
         let stream = TcpStream::connect(address)
             .await
             .map_err(|e| engine(format!("connect to Firefox: {e}")))?;
-        let (socket, _) = tokio_tungstenite::client_async(format!("{ws}/session"), stream)
-            .await
-            .map_err(|e| engine(format!("WebSocket handshake with Firefox: {e}")))?;
+        // No size limit: one over it would end the reader and so the engine.
+        // A page's huge console message or a tall screenshot arrives whole.
+        let config = WebSocketConfig::default()
+            .max_message_size(None)
+            .max_frame_size(None);
+        let (socket, _) = tokio_tungstenite::client_async_with_config(
+            format!("{ws}/session"),
+            stream,
+            Some(config),
+        )
+        .await
+        .map_err(|e| engine(format!("WebSocket handshake with Firefox: {e}")))?;
         let (mut sink, mut source) = socket.split();
 
         let (out, mut outgoing) = mpsc::unbounded_channel::<Message>();
@@ -89,6 +99,10 @@ impl Bidi {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
+        let context = params["context"]
+            .as_str()
+            .or_else(|| params["target"]["context"].as_str())
+            .map(str::to_owned);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
         self.pending
@@ -105,6 +119,11 @@ impl Bidi {
             return Err(gone());
         }
         match tokio::time::timeout(timeout, answer).await {
+            // The tab closed after the caller looked it up. The id is the
+            // browsing context's; the context names it for its caller.
+            Ok(Ok(Err(EngineError::Engine(m)))) if m.starts_with("no such frame") => {
+                Err(EngineError::UnknownTab(context.unwrap_or_default()))
+            }
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(gone()),
             Err(_) => {

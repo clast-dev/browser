@@ -68,7 +68,20 @@ pub const CAPABILITIES: &[Capability] = &[
 
 /// What BiDi events change: per browsing context, the tab's page and logs.
 #[derive(Default)]
-struct Tabs(HashMap<String, Page>);
+/// The second map names each frame's tab: frame context → top-level context.
+struct Tabs(HashMap<String, Page>, HashMap<String, String>);
+
+impl Tabs {
+    /// The tab a browsing context belongs to: itself, or the tab its frame
+    /// is in.
+    fn top(&self, context: &str) -> Option<String> {
+        if self.0.contains_key(context) {
+            Some(context.to_owned())
+        } else {
+            self.1.get(context).cloned()
+        }
+    }
+}
 
 #[derive(Default)]
 struct Page {
@@ -92,8 +105,9 @@ pub struct Firefox {
     next_ref: Arc<AtomicU64>,
     exited: Arc<AtomicBool>,
     pid: Option<u32>,
+    /// The BiDi server's loopback port.
+    ports: [u16; 1],
     _kill: oneshot::Sender<()>,
-    _profile: tempfile::TempDir,
 }
 
 impl Firefox {
@@ -121,6 +135,23 @@ impl Firefox {
             .map_err(|e| EngineError::Engine(format!("start {}: {e}", exe.display())))?;
 
         let mut stderr = BufReader::new(child.stderr.take().expect("piped")).lines();
+        let pid = child.id();
+        let exited = Arc::new(AtomicBool::new(false));
+        // Dropping `kill` (also on a failed launch) ends the browser; the
+        // profile goes only once the process is gone and no longer writes.
+        let (kill, killed) = oneshot::channel::<()>();
+        let child_exited = exited.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = child.wait() => {}
+                _ = killed => {
+                    let _ = child.kill().await;
+                }
+            }
+            child_exited.store(true, Ordering::SeqCst);
+            drop(profile);
+        });
+
         let ws = tokio::time::timeout(START, async {
             while let Ok(Some(line)) = stderr.next_line().await {
                 if let Some(ws) = line.strip_prefix("WebDriver BiDi listening on ") {
@@ -135,20 +166,11 @@ impl Firefox {
         .ok_or_else(|| engine("Firefox exited or stalled before its BiDi server listened"))?;
         // Keep reading so a full pipe never blocks the browser.
         tokio::spawn(async move { while let Ok(Some(_)) = stderr.next_line().await {} });
-
-        let pid = child.id();
-        let exited = Arc::new(AtomicBool::new(false));
-        let (kill, killed) = oneshot::channel::<()>();
-        let child_exited = exited.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = child.wait() => {}
-                _ = killed => {
-                    let _ = child.kill().await;
-                }
-            }
-            child_exited.store(true, Ordering::SeqCst);
-        });
+        let port = ws
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .ok_or_else(|| engine(format!("unexpected BiDi address {ws}")))?;
 
         let tabs = Arc::new(Mutex::new(Tabs::default()));
         let events = tabs.clone();
@@ -173,8 +195,8 @@ impl Firefox {
             next_ref: Arc::new(AtomicU64::new(1)),
             exited,
             pid,
+            ports: [port],
             _kill: kill,
-            _profile: profile,
         })
     }
 }
@@ -192,6 +214,8 @@ user_pref("browser.aboutwelcome.enabled", false);
 const EVENTS: &[&str] = &[
     "browsingContext.navigationCommitted",
     "browsingContext.historyUpdated",
+    "browsingContext.fragmentNavigated",
+    "browsingContext.contextCreated",
     "browsingContext.contextDestroyed",
     "log.entryAdded",
     "network.beforeRequestSent",
@@ -204,25 +228,39 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Applies one BiDi event to the tab it names. Only top-level browsing
-/// contexts are tabs; events of frames inside them are ignored.
+/// contexts are tabs; a frame's console and network entries go to its tab,
+/// and its navigations change nothing.
 fn record(tabs: &mut Tabs, method: &str, p: &Value) {
-    let Some(page) = p["context"]
+    let context = p["context"]
         .as_str()
         .or_else(|| p["source"]["context"].as_str())
-        .and_then(|context| tabs.0.get_mut(context))
-    else {
+        .unwrap_or_default();
+    match method {
+        "browsingContext.contextCreated" => {
+            if let Some(top) = p["parent"].as_str().and_then(|parent| tabs.top(parent)) {
+                tabs.1.insert(context.to_owned(), top);
+            }
+            return;
+        }
+        "browsingContext.contextDestroyed" => {
+            tabs.0.remove(context);
+            tabs.1.remove(context);
+            tabs.1.retain(|_, top| top != context);
+            return;
+        }
+        _ => {}
+    }
+    let top_level = tabs.0.contains_key(context);
+    let Some(page) = tabs.top(context).and_then(|top| tabs.0.get_mut(&top)) else {
         return;
     };
     match method {
-        "browsingContext.navigationCommitted" => {
+        "browsingContext.navigationCommitted" if top_level => {
             page.revision += 1;
             page.url = text(&p["url"]);
         }
-        "browsingContext.historyUpdated" => page.url = text(&p["url"]),
-        "browsingContext.contextDestroyed" => {
-            if let Some(context) = p["context"].as_str() {
-                tabs.0.remove(context);
-            }
+        "browsingContext.historyUpdated" | "browsingContext.fragmentNavigated" if top_level => {
+            page.url = text(&p["url"]);
         }
         "log.entryAdded" => {
             let level = match p["level"].as_str() {
@@ -308,6 +346,10 @@ impl Engine for Firefox {
         CAPABILITIES
     }
 
+    fn listening_ports(&self) -> &[u16] {
+        &self.ports
+    }
+
     async fn create_context(&self) -> Result<FirefoxContext> {
         let created = self
             .bidi
@@ -355,6 +397,7 @@ impl Drop for FirefoxContext {
 
 #[derive(Deserialize)]
 struct Projection {
+    url: String,
     text: String,
     issued: u64,
     #[serde(default)]
@@ -423,12 +466,28 @@ impl FirefoxContext {
         }
     }
 
-    fn page<T>(&self, context: &str, read: impl FnOnce(&Page) -> T) -> Result<T> {
-        lock(&self.tabs)
+    /// The tab id the service knows a browsing context by.
+    fn tab_of(&self, context: &str) -> String {
+        lock(&self.opened)
             .0
-            .get(context)
-            .map(read)
-            .ok_or_else(|| EngineError::UnknownTab(context.to_owned()))
+            .iter()
+            .find(|(_, c)| c == context)
+            .map_or_else(|| context.to_owned(), |(id, _)| id.0.clone())
+    }
+
+    fn page<T>(&self, context: &str, read: impl FnOnce(&Page) -> T) -> Result<T> {
+        let page = lock(&self.tabs).0.get(context).map(read);
+        page.ok_or_else(|| EngineError::UnknownTab(self.tab_of(context)))
+    }
+
+    /// A BiDi command; a tab that closed meanwhile is named by its tab id.
+    async fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        match self.bidi.call(method, params, timeout).await {
+            Err(EngineError::UnknownTab(context)) => {
+                Err(EngineError::UnknownTab(self.tab_of(&context)))
+            }
+            result => result,
+        }
     }
 
     /// Evaluates `expression` in the tab's sandbox; its string result.
@@ -439,7 +498,7 @@ impl FirefoxContext {
             "awaitPromise": false,
             "resultOwnership": "none",
         });
-        let result = self.bidi.call("script.evaluate", params, CALL).await?;
+        let result = self.call("script.evaluate", params, CALL).await?;
         match result["type"].as_str() {
             Some("success") => result["result"]["value"]
                 .as_str()
@@ -501,9 +560,8 @@ impl FirefoxContext {
             "context": context,
             "actions": [{ "type": "key", "id": "keyboard", "actions": actions }],
         });
-        self.bidi.call("input.performActions", params, CALL).await?;
-        self.bidi
-            .call("input.releaseActions", json!({ "context": context }), CALL)
+        self.call("input.performActions", params, CALL).await?;
+        self.call("input.releaseActions", json!({ "context": context }), CALL)
             .await?;
         Ok(())
     }
@@ -523,7 +581,9 @@ impl FirefoxContext {
             None => json!(first),
         };
         let projection: Projection = self.dom(&context, "snapshot", argument).await?;
-        if self.page(&context, |p| p.revision)? != revision {
+        // As on WebKit: the document the script read must be the one the
+        // events describe, whatever order the processes reported them in.
+        if projection.url != url || self.page(&context, |p| p.revision)? != revision {
             return Err(engine("page changed during snapshot; retry"));
         }
         if projection.stale {
@@ -685,8 +745,7 @@ impl Context for FirefoxContext {
         let context = self.context(tab)?;
         lock(&self.opened).0.retain(|(id, _)| id != tab);
         lock(&self.tabs).0.remove(&context);
-        self.bidi
-            .call("browsingContext.close", json!({ "context": context }), CALL)
+        self.call("browsingContext.close", json!({ "context": context }), CALL)
             .await?;
         Ok(())
     }
@@ -694,11 +753,7 @@ impl Context for FirefoxContext {
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
         let context = self.context(tab)?;
         let params = json!({ "context": context, "url": url, "wait": "complete" });
-        match self
-            .bidi
-            .call("browsingContext.navigate", params, LOAD)
-            .await
-        {
+        match self.call("browsingContext.navigate", params, LOAD).await {
             Ok(_) => Ok(()),
             Err(EngineError::Engine(message)) => Err(EngineError::NavigationFailed(message)),
             Err(e) => Err(e),
@@ -793,7 +848,6 @@ impl Context for FirefoxContext {
             }
         }
         let shot = self
-            .bidi
             .call("browsingContext.captureScreenshot", params, CALL)
             .await?;
         let png = base64::engine::general_purpose::STANDARD
@@ -872,6 +926,40 @@ mod tests {
             (tabs.0["top"].revision, tabs.0["top"].url.as_str()),
             (1, "https://a.test/")
         );
+    }
+
+    #[test]
+    fn a_frame_logs_to_its_tab_and_its_navigations_change_nothing() {
+        let mut tabs = Tabs::default();
+        tabs.0.insert("top".into(), Page::default());
+        let created = |child: &str, parent: &str| json!({ "context": child, "parent": parent });
+        record(
+            &mut tabs,
+            "browsingContext.contextCreated",
+            &created("frame", "top"),
+        );
+        record(
+            &mut tabs,
+            "browsingContext.contextCreated",
+            &created("inner", "frame"),
+        );
+        let log = json!({ "source": { "context": "inner" }, "level": "info", "text": "hi" });
+        record(&mut tabs, "log.entryAdded", &log);
+        assert_eq!(tabs.0["top"].console[0].text, "hi");
+        let commit = json!({ "context": "frame", "url": "https://b.test/" });
+        record(&mut tabs, "browsingContext.navigationCommitted", &commit);
+        assert_eq!(tabs.0["top"].revision, 0);
+
+        let fragment = json!({ "context": "top", "url": "https://a.test/#x" });
+        record(&mut tabs, "browsingContext.fragmentNavigated", &fragment);
+        assert_eq!(
+            (tabs.0["top"].revision, tabs.0["top"].url.as_str()),
+            (0, "https://a.test/#x")
+        );
+
+        let gone = json!({ "context": "top" });
+        record(&mut tabs, "browsingContext.contextDestroyed", &gone);
+        assert!(tabs.0.is_empty() && tabs.1.is_empty());
     }
 
     #[test]
