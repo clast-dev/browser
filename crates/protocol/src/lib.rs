@@ -1931,6 +1931,11 @@ pub enum WorkspaceEngine {
     /// (`docs/firefox.md`). Linux only; elsewhere it answers
     /// [`ErrorCode::Unsupported`].
     Firefox,
+    /// A workspace on WebKit with no window the person sees, hosted by the
+    /// Mac app, which the service starts windowless when none runs
+    /// (`docs/view-hosting.md`, "Hidden WebKit tabs"). macOS only;
+    /// elsewhere it answers [`ErrorCode::Unsupported`].
+    Webkit,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -3735,6 +3740,14 @@ mod tests {
         let line = serde_json::to_string(&firefox).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"firefox"}"#);
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), firefox);
+        let webkit = Op::CreateWorkspace {
+            engine: Some(WorkspaceEngine::Webkit),
+            provenance: None,
+            session_key: None,
+        };
+        let line = serde_json::to_string(&webkit).unwrap();
+        assert_eq!(line, r#"{"op":"create_workspace","engine":"webkit"}"#);
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), webkit);
 
         let hello = ClientMessage::HostHello {
             protocol: PROTOCOL_VERSION,

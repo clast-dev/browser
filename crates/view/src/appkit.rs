@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use clast_browser_engine::Engine;
-use clast_browser_engine_webkit::{WebKitEngine, inspector};
+use clast_browser_engine_webkit::{Backstage, WebKitEngine, inspector};
 use clast_browser_sdk::{Tab, host::Host};
 use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
@@ -144,6 +144,29 @@ impl AppKitHost {
             .request_sleep(tab, Some(Box::new(eligible)))
             .await?
             .is_some())
+    }
+
+    /// Keeps `tab`'s view running with no window the person sees: it moves
+    /// to this thread's backstage window at its current size
+    /// (`docs/view-hosting.md`, "Hidden WebKit tabs"), where timers, frames
+    /// and input go on. Mounting it anywhere else takes it back.
+    pub fn park(&self, tab: &Tab) -> Result<()> {
+        thread_local! {
+            static BACKSTAGE: std::cell::OnceCell<Backstage> = const { std::cell::OnceCell::new() };
+        }
+        let mtm = MainThreadMarker::new().ok_or(Error::WrongThread)?;
+        let view = self.view(tab)?;
+        inspector::close(&view);
+        let size = view.frame().size;
+        BACKSTAGE.with(|backstage| {
+            backstage
+                .get_or_init(|| Backstage::new(mtm))
+                .park(&view, size);
+        });
+        if let Some(views) = self.views.upgrade() {
+            views.mounted.notify_waiters();
+        }
+        Ok(())
     }
 
     /// The compressed viewport PNG retained for a sleeping tab.

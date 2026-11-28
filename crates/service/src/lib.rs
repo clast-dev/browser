@@ -72,6 +72,7 @@ mod secrets;
 mod sessions;
 mod tab_lifecycle;
 mod uploads;
+mod webkit_host;
 mod workflow;
 
 use clast_browser_engine_hosted::{HostedContext, HostedEngine, Timing};
@@ -198,6 +199,9 @@ pub struct Service<E: Engine> {
     /// How to start a Firefox workspace's host; unset in a service that
     /// cannot ([`Service::set_firefox_host`]).
     firefox: std::sync::Mutex<Option<firefox_host::Launcher>>,
+    /// How to hand a WebKit workspace to the Mac app; unset in a service
+    /// that cannot ([`Service::set_webkit_host`]).
+    webkit: std::sync::Mutex<Option<webkit_host::Launcher>>,
     join_timeout: std::sync::Mutex<Duration>,
     /// `sessions.auto_allow_join`: a join request is granted with no prompt.
     auto_allow_join: std::sync::atomic::AtomicBool,
@@ -763,6 +767,7 @@ impl<E: Engine> Service<E> {
             max_loaded_tabs: config.max_loaded_tabs,
             host_timing: std::sync::Mutex::new(Timing::default()),
             firefox: std::sync::Mutex::new(None),
+            webkit: std::sync::Mutex::new(None),
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
             auto_allow_join: pairing::auto_allow_join(&config.settings).into(),
             keep_settled_ms: u64::MAX.into(),
@@ -3978,11 +3983,19 @@ impl<E: Engine> Service<E> {
                 };
                 (binding, None)
             }
-            Some(kind @ (WorkspaceEngine::Hosted | WorkspaceEngine::Firefox)) => {
+            Some(
+                kind @ (WorkspaceEngine::Hosted
+                | WorkspaceEngine::Firefox
+                | WorkspaceEngine::Webkit),
+            ) => {
                 if kind == WorkspaceEngine::Firefox
                     && !(cfg!(target_os = "linux") && lock(&self.firefox).is_some())
                 {
                     let why = "Firefox workspaces run on Linux, in a service that can start one";
+                    return Err(err(ErrorCode::Unsupported, why));
+                }
+                if kind == WorkspaceEngine::Webkit && lock(&self.webkit).is_none() {
+                    let why = "WebKit workspaces run on macOS, in a service that can reach the app";
                     return Err(err(ErrorCode::Unsupported, why));
                 }
                 let timing = *lock(&self.host_timing);
@@ -4032,9 +4045,9 @@ impl<E: Engine> Service<E> {
             hosted,
             host_process: std::sync::Mutex::new(None),
             host_lost: AtomicBool::new(false),
-            service_host: engine == Some(WorkspaceEngine::Firefox),
+            service_host: service_host(engine),
             startup: tokio::sync::watch::channel(match engine {
-                Some(WorkspaceEngine::Firefox) => None,
+                Some(WorkspaceEngine::Firefox | WorkspaceEngine::Webkit) => None,
                 _ => Some(Ok(())),
             })
             .0,
@@ -4059,9 +4072,13 @@ impl<E: Engine> Service<E> {
             Grant::Workspace(entry.clone(), Access::Host),
         );
         drop(grants);
-        if engine == Some(WorkspaceEngine::Firefox) {
+        if service_host(engine) {
             let guard = StartupGuard(&entry.startup);
-            let started = self.host_firefox(&entry, &host_token).await;
+            let started = if engine == Some(WorkspaceEngine::Webkit) {
+                self.host_webkit(&entry, &host_token).await
+            } else {
+                self.host_firefox(&entry, &host_token).await
+            };
             // Before the grants go: a resume that began meanwhile has its
             // token removed below, and none begins after.
             guard.finish(started.clone());
@@ -4126,6 +4143,50 @@ impl<E: Engine> Service<E> {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Ok(())
+    }
+
+    /// Hands WebKit workspace `ws` to the Mac app and waits for the app to
+    /// attach as its host.
+    async fn host_webkit(
+        &self,
+        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        host_token: &str,
+    ) -> Result<(), ErrorBody> {
+        let launcher = lock(&self.webkit).clone();
+        let (Some(launcher), Some(hosted)) = (launcher, ws.hosted.clone()) else {
+            return Err(err(ErrorCode::Unsupported, "this service reaches no app"));
+        };
+        launcher.hand(host_token).await.map_err(|e| {
+            err(
+                ErrorCode::Engine,
+                &format!("hand the workspace to the app: {e}"),
+            )
+        })?;
+        let deadline = Instant::now() + launcher.attach_within;
+        while hosted.engine().is_none() {
+            if Instant::now() >= deadline {
+                let why = "the app took the WebKit workspace but did not attach in time";
+                return Err(err(ErrorCode::Timeout, why));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    /// Lets this service make WebKit workspaces, hosted by the Mac app
+    /// `app` (`clast-browser-shell`) for the service on `socket`.
+    pub fn set_webkit_host(&self, app: PathBuf, socket: PathBuf, state_dir: Option<PathBuf>) {
+        *lock(&self.webkit) = Some(webkit_host::Launcher::new(app, socket, state_dir));
+    }
+
+    /// How long a started app gets to listen, and the app to attach once it
+    /// took a WebKit workspace, instead of 20 s and 60 s; for tests. Call
+    /// after [`Service::set_webkit_host`].
+    pub fn set_webkit_host_timing(&self, listen: Duration, attach: Duration) {
+        if let Some(launcher) = lock(&self.webkit).as_mut() {
+            launcher.listen_within = listen;
+            launcher.attach_within = attach;
+        }
     }
 
     /// Lets this service start Firefox workspaces: `exe` is the binary
@@ -5862,6 +5923,15 @@ pub(crate) fn origin(url: &str) -> String {
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the service, not a client, finds the host of a workspace on
+/// `engine`: no client gets its host token.
+fn service_host(engine: Option<WorkspaceEngine>) -> bool {
+    matches!(
+        engine,
+        Some(WorkspaceEngine::Firefox | WorkspaceEngine::Webkit)
+    )
 }
 
 fn random_hex() -> String {

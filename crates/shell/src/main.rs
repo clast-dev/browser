@@ -12,7 +12,7 @@ fn main() {
         .ok()
         .filter(|endpoint| endpoint.host_token.is_none())
         .map(|endpoint| endpoint.socket.clone());
-    let instance = match service.map(|socket| claim(&socket, request)) {
+    let instance = match service.map(|socket| claim(&socket, request.clone())) {
         Some(Ok(Claim::Handed)) => return,
         Some(Ok(Claim::First(instance))) => Some(instance),
         Some(Err(error)) => {

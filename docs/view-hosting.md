@@ -615,3 +615,28 @@ one moves its view into a window and keeps its page state, and the process
 is never activated. It runs 10 s by default; `CLAST_HIDDEN_SECONDS=600` is
 the ticket's 10-minute soak. User idle, display sleep and a locked screen
 are checked by hand.
+
+### The app as engine host
+
+A workspace created with engine `webkit` (`Client::create_webkit_workspace`)
+is hosted by the Mac app, like a Firefox workspace is hosted by a process
+the service starts: no client gets its host token. The service hands that
+token to the app as one `host <token>` line on the app's one-instance
+socket (`browser.shell.sock` beside the service socket), never on a
+command line or in the environment. When no app answers, the service starts
+`clast-browser-shell --engine-host` from beside its own binary
+(`Contents/MacOS` in the bundle), in its own process group. That mode runs
+windowless and never active, like `--background`, and sends the line again
+once the app listens. The app attaches one `AppKitHost` per workspace and
+parks each tab's view in its backstage (`AppKitHost::park`). A later launch
+of the app opens a window in the same process. The workspace is refused if
+the app does not attach within 60 s.
+
+A service whose binary has no `clast-browser-shell` beside it, and every
+service off macOS, answers `unsupported` for engine `webkit`. The app is
+not the service's child: it may be the person's own shell and outlives the
+service. If it quits, the workspace's calls answer `host_unavailable`, as
+for a shell-hosted workspace whose window closed. Per-session persistent
+data stores, App Nap in the bundled app, and showing a parked tab come next.
+`crates/service/tests/webkit.rs` covers the handoff with a stand-in app and
+`crates/shell/tests/engine_host.rs` the real app, started by a real daemon.

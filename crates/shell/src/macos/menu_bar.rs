@@ -270,13 +270,17 @@ pub fn open_settings(cx: &mut App, activate: bool) -> bool {
 }
 
 fn handle(cx: &mut App, request: Request) {
-    let Request::Open { activate } = request else {
-        return;
-    };
     let Some(Shared { runtime, endpoint }) = cx.try_global::<Shared>() else {
         return;
     };
     let (runtime, endpoint) = (runtime.clone(), endpoint.clone());
+    let activate = match request {
+        Request::Open { activate } => activate,
+        Request::Background => return,
+        Request::Host { token } => {
+            return super::engine_host::host(cx, &runtime, endpoint(), &token);
+        }
+    };
     cx.set_activation_policy(ActivationPolicy::Regular);
     match cx.windows().into_iter().next() {
         Some(window) if activate => {
