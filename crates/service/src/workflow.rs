@@ -13,6 +13,7 @@ use clast_browser_protocol::{
 use tokio::time::Instant;
 
 use crate::Failure;
+use crate::saved::{Action, Candidate, History, Planned, Post, target_mut};
 
 /// Most steps in one workflow.
 pub(crate) const MAX_STEPS: usize = 64;
@@ -123,12 +124,8 @@ pub(crate) struct Read {
     pub(crate) truncated: bool,
 }
 
-/// Runs `steps` in order on `tab` within [`WORKFLOW_DEADLINE_MS`], until
-/// the first failure of a step that is not optional. `holds` keeps
-/// `client`, the tab's id for clients: its gate, and its drags for a
-/// takeover to stop. `held` is checked before each step and while a step
-/// waits, so a takeover stops the workflow there. Steps that name a secret
-/// send its value from `secrets`, which [`check`] has matched to them.
+/// [`run_planned`] for plain workflow steps.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run<C: Context>(
     ctx: &C,
@@ -138,6 +135,43 @@ pub(crate) async fn run<C: Context>(
     holds: &crate::holds::Holds,
     client: &str,
     steps: Vec<WorkflowStep>,
+    secrets: &BTreeMap<String, SecretValue>,
+    observe_snapshot: &ObserveSnapshot<'_>,
+) -> Ran {
+    let items = steps.into_iter().map(Planned::from).collect();
+    run_planned(
+        ctx,
+        capabilities,
+        tab,
+        held,
+        holds,
+        client,
+        items,
+        secrets,
+        observe_snapshot,
+    )
+    .await
+}
+
+/// Runs `items` in order on `tab` within [`WORKFLOW_DEADLINE_MS`], until
+/// the first failure of a step that is not optional. `holds` keeps
+/// `client`, the tab's id for clients: its gate, and its drags for a
+/// takeover to stop. `held` is checked before each step and while a step
+/// waits, so a takeover stops the workflow there. Steps that name a secret
+/// send its value from `secrets`, which [`check`] has matched to them.
+///
+/// A saved step finds its element by its candidates, then its post-condition
+/// must hold; one that needs a variable the replay lacks stops the run
+/// before it does anything.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_planned<C: Context>(
+    ctx: &C,
+    capabilities: &[Capability],
+    tab: &TabId,
+    held: &Held<'_>,
+    holds: &crate::holds::Holds,
+    client: &str,
+    items: Vec<Planned>,
     secrets: &BTreeMap<String, SecretValue>,
     observe_snapshot: &ObserveSnapshot<'_>,
 ) -> Ran {
@@ -153,50 +187,73 @@ pub(crate) async fn run<C: Context>(
         secrets,
         observe_snapshot,
     };
-    let total = steps.len() as u32;
+    let total = items.len() as u32;
     let mut ran = Ran::default();
     let mut extract_budget = MAX_EXTRACT_BYTES;
     // Redacted before the budget cuts it, which could leave part of a value.
     let redactor = crate::secrets::Redactor::new(secrets);
-    for (i, WorkflowStep { step, optional }) in (1..).zip(steps) {
+    for (i, item) in (1..).zip(items) {
+        let optional = matches!(&item.action, Action::Step(s) if s.optional);
         let done = async {
+            let step = match &item.action {
+                Action::Step(WorkflowStep { step, .. }) => Some(step),
+                Action::History(_) => None,
+            };
             // A key that does not parse fails in its step, as it always did.
-            let chord = match &step {
-                Step::Press { key, .. } => crate::chord(key).ok(),
+            let chord = match step {
+                Some(Step::Press { key, .. }) => crate::chord(key).ok(),
                 _ => None,
             };
-            let input = matches!(
-                step,
-                Step::Click { .. }
-                    | Step::Type { .. }
-                    | Step::Press { .. }
-                    | Step::Fill { .. }
-                    | Step::Pointer { .. }
-                    | Step::SelectOption { .. }
-                    | Step::Paste { .. }
-            );
+            let input = step.is_some_and(|s| {
+                matches!(
+                    s,
+                    Step::Click { .. }
+                        | Step::Type { .. }
+                        | Step::Press { .. }
+                        | Step::Fill { .. }
+                        | Step::Pointer { .. }
+                        | Step::SelectOption { .. }
+                        | Step::Paste { .. }
+                )
+            });
             if Instant::now() >= runner.deadline {
                 return Err(deadline_passed().into());
             }
+            if let Some(name) = &item.missing {
+                return Err(ErrorBody {
+                    code: ErrorCode::BadRequest,
+                    message: format!("no value for {name}: pass it when running the workflow"),
+                }
+                .into());
+            }
             // An input step checks and dispatches, its target's resolution
             // included, under the tab's gate: no hold is claimed between.
-            let _gate = if input { Some(gate.lock().await) } else { None };
+            let gate_guard = if input { Some(gate.lock().await) } else { None };
             held(input, chord.as_ref())?;
             // A click, hover or drag would press or move the button the
             // caller holds down from a direct `down`.
             if matches!(
                 step,
-                Step::Click { .. }
-                    | Step::Pointer {
-                        gesture: Gesture::Click { .. }
-                            | Gesture::Hover { .. }
-                            | Gesture::Drag { .. },
-                        ..
-                    }
+                Some(
+                    Step::Click { .. }
+                        | Step::Pointer {
+                            gesture: Gesture::Click { .. }
+                                | Gesture::Hover { .. }
+                                | Gesture::Drag { .. },
+                            ..
+                        }
+                )
             ) {
                 holds.check_button_up(client)?;
             }
-            runner.step(step).await
+            let read = runner
+                .planned(item.action.clone(), &item.candidates)
+                .await?;
+            drop(gate_guard);
+            if let Some(post) = &item.post {
+                runner.post(post).await?;
+            }
+            Ok(read)
         }
         .await;
         match done {
@@ -413,47 +470,8 @@ impl<C: Context> Runner<'_, C> {
             Step::Extract { .. } => unreachable!("run by step"),
             Step::Wait { until, timeout_ms } => {
                 let limit = timeout_ms.map_or(DEFAULT_WAIT, Duration::from_millis);
-                let asked = Instant::now() + limit;
-                let deadline = asked.min(self.deadline);
-                // The last check that failed only because the page was
-                // navigating, reported if the wait runs out.
-                let mut last = None;
-                loop {
-                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    // A check can sit behind a navigation; a takeover
-                    // meanwhile still ends the wait.
-                    let check = tokio::time::timeout(left, self.holds(&until));
-                    let checked = tokio::select! {
-                        checked = check => checked,
-                        taken = self.taken() => return Err(taken.into()),
-                    };
-                    match checked {
-                        Ok(Ok(true)) => return Ok(()),
-                        Ok(Ok(false)) | Err(_) => {}
-                        Ok(Err(Failure::Error(e))) if navigating(&e, &until) => last = Some(e),
-                        Ok(Err(e)) => return Err(e),
-                    }
-                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if left.is_zero() {
-                        if asked > self.deadline {
-                            return Err(deadline_passed().into());
-                        }
-                        let during = last
-                            .map(|e| format!(" (last check: {})", e.message))
-                            .unwrap_or_default();
-                        return Err(ErrorBody {
-                            code: ErrorCode::Timeout,
-                            message: format!(
-                                "waited {} ms for {}{during}",
-                                limit.as_millis(),
-                                describe(&until)
-                            ),
-                        }
-                        .into());
-                    }
-                    tokio::time::sleep(left.min(POLL)).await;
-                    (self.held)(false, None)?;
-                }
+                self.poll(limit, describe(&until), Check::Condition(&until))
+                    .await
             }
             Step::Assert { that } => {
                 if self.holds(&that).await? {
@@ -466,6 +484,255 @@ impl<C: Context> Runner<'_, C> {
                     .into())
                 }
             }
+        }
+    }
+
+    /// Runs a saved step: the element it acts on is found by `candidates`
+    /// first, and a step none of them settles on does nothing.
+    async fn planned(
+        &self,
+        action: Action,
+        candidates: &[Candidate],
+    ) -> Result<Option<(String, String)>, Failure> {
+        let step = match action {
+            Action::History(history) => return self.history(history).await.map(|()| None),
+            Action::Step(WorkflowStep { step, .. }) => step,
+        };
+        if candidates.is_empty() {
+            return self.step(step).await;
+        }
+        match step {
+            // A saved condition with candidates is a visible or gone one.
+            Step::Wait { until, timeout_ms } => {
+                let visible = matches!(until, Condition::Visible(_));
+                let limit = timeout_ms.map_or(DEFAULT_WAIT, Duration::from_millis);
+                self.poll(
+                    limit,
+                    describe_candidates(visible),
+                    Check::Candidates(candidates, visible),
+                )
+                .await
+                .map(|()| None)
+            }
+            Step::Assert { that } => {
+                let visible = matches!(that, Condition::Visible(_));
+                if self.holds_candidates(candidates, visible).await? {
+                    return Ok(None);
+                }
+                Err(ErrorBody {
+                    code: ErrorCode::AssertionFailed,
+                    message: format!("expected {}", describe_candidates(visible)),
+                }
+                .into())
+            }
+            mut step => {
+                let r = self.resolve(candidates).await?;
+                *target_mut(&mut step).expect("candidates belong to a step with a target") =
+                    Target::Ref(r);
+                self.step(step).await
+            }
+        }
+    }
+
+    async fn history(&self, history: History) -> Result<(), Failure> {
+        self.needs(Capability::History)?;
+        match history {
+            History::Back => self.ctx.back(self.tab).await,
+            History::Forward => self.ctx.forward(self.tab).await,
+            History::Reload => self.ctx.reload(self.tab).await,
+        }
+        .map_err(crate::fail)
+    }
+
+    async fn check(&self, check: &Check<'_>) -> Result<bool, Failure> {
+        match check {
+            Check::Condition(condition) => self.holds(condition).await,
+            Check::Candidates(candidates, visible) => {
+                self.holds_candidates(candidates, *visible).await
+            }
+            Check::Exists(candidates) => self.exists(candidates).await,
+        }
+    }
+
+    /// Waits up to `limit` for `check` to hold, as a `wait` step does.
+    async fn poll(&self, limit: Duration, what: String, check: Check<'_>) -> Result<(), Failure> {
+        let asked = Instant::now() + limit;
+        let deadline = asked.min(self.deadline);
+        // The last check that failed only because the page was
+        // navigating, reported if the wait runs out.
+        let mut last = None;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            // A check can sit behind a navigation; a takeover
+            // meanwhile still ends the wait.
+            let checking = tokio::time::timeout(left, self.check(&check));
+            let checked = tokio::select! {
+                checked = checking => checked,
+                taken = self.taken() => return Err(taken.into()),
+            };
+            match checked {
+                Ok(Ok(true)) => return Ok(()),
+                Ok(Ok(false)) | Err(_) => {}
+                Ok(Err(Failure::Error(e))) if check.navigating(&e) => last = Some(e),
+                Ok(Err(e)) => return Err(e),
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                if asked > self.deadline {
+                    return Err(deadline_passed().into());
+                }
+                let during = last
+                    .map(|e| format!(" (last check: {})", e.message))
+                    .unwrap_or_default();
+                return Err(ErrorBody {
+                    code: ErrorCode::Timeout,
+                    message: format!("waited {} ms for {what}{during}", limit.as_millis()),
+                }
+                .into());
+            }
+            tokio::time::sleep(left.min(POLL)).await;
+            (self.held)(false, None)?;
+        }
+    }
+
+    /// A saved step's post-condition, which must hold within the default
+    /// wait.
+    async fn post(&self, post: &Post) -> Result<(), Failure> {
+        let waited = match post {
+            Post::Url(part) => {
+                let until = Condition::Url(part.clone());
+                self.poll(DEFAULT_WAIT, describe(&until), Check::Condition(&until))
+                    .await
+            }
+            Post::Visible(candidates) => {
+                self.poll(
+                    DEFAULT_WAIT,
+                    describe_candidates(true),
+                    Check::Exists(candidates),
+                )
+                .await
+            }
+        };
+        waited.map_err(|failure| match failure {
+            Failure::Error(mut e) if e.code == ErrorCode::Timeout => {
+                e.message = format!("the step's saved post-condition failed: {}", e.message);
+                e.into()
+            }
+            other => other,
+        })
+    }
+
+    /// What one saved candidate matches now: its first element's ref, and
+    /// whether it matches others too.
+    async fn find(&self, candidate: &Candidate) -> Result<Option<(String, bool)>, Failure> {
+        let selector = match candidate {
+            Candidate::TestId(id) => test_id_selector(id),
+            Candidate::Css(css) => css.clone(),
+            Candidate::Role { role, name } => {
+                self.needs(Capability::Snapshot)?;
+                let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
+                (self.observe_snapshot)(&snap);
+                let mut named = crate::scope::refs(&snap.text).filter_map(|(r, n, found)| {
+                    (r == role && n.as_deref() == Some(name.as_str())).then(|| found.to_owned())
+                });
+                return Ok(named.next().map(|first| (first, named.next().is_some())));
+            }
+        };
+        self.needs(Capability::Locate)?;
+        let found = self.ctx.locate(self.tab, &selector).await;
+        Ok(found.map_err(crate::fail)?.map(|f| (f.r#ref, f.more)))
+    }
+
+    /// The ref of the one element the saved candidates agree on. Every
+    /// candidate is tried, so two that each match one element, but different
+    /// ones, stop the step: neither is known to be the right one.
+    async fn resolve(&self, candidates: &[Candidate]) -> Result<String, Failure> {
+        let mut refs: Vec<String> = Vec::new();
+        // The positions of the first candidate that matched one element and
+        // of the first that matched several.
+        let (mut unique, mut several) = (None, None);
+        for (i, candidate) in candidates.iter().enumerate() {
+            match self.find(candidate).await? {
+                Some((r, false)) => {
+                    refs.push(r);
+                    unique.get_or_insert(i);
+                }
+                Some((_, true)) => {
+                    several.get_or_insert(i);
+                }
+                None => {}
+            }
+        }
+        refs.sort_unstable();
+        refs.dedup();
+        let several_first = several.is_some_and(|s| unique.is_none_or(|u| s < u));
+        match refs.as_slice() {
+            // A weaker candidate that still matches one element is not
+            // enough when a stronger one stopped: the page changed.
+            [_] if several_first && unique.is_some() => Err(ErrorBody {
+                code: ErrorCode::AmbiguousMatch,
+                message: "a stronger saved locator became ambiguous: it now matches more than \
+                          one element, though a weaker one still matches one"
+                    .into(),
+            }
+            .into()),
+            [one] => Ok(one.clone()),
+            [] if several.is_some() => Err(ErrorBody {
+                code: ErrorCode::AmbiguousMatch,
+                message: "more than one element matches each saved candidate that matches at all"
+                    .into(),
+            }
+            .into()),
+            [] => Err(ErrorBody {
+                code: ErrorCode::NoMatch,
+                message: "no element matches any saved candidate".into(),
+            }
+            .into()),
+            _ => Err(ErrorBody {
+                code: ErrorCode::AmbiguousMatch,
+                message: format!(
+                    "the saved candidates disagree: they match different elements ({})",
+                    refs.join(", ")
+                ),
+            }
+            .into()),
+        }
+    }
+
+    /// Whether some candidate matches a visible element. A post-condition
+    /// only asks that the next step's target exists; whether it is the one
+    /// element is for that step to judge.
+    async fn exists(&self, candidates: &[Candidate]) -> Result<bool, Failure> {
+        for candidate in candidates {
+            if let Some((r, _)) = self.find(candidate).await?
+                && self
+                    .ctx
+                    .is_visible(self.tab, &r)
+                    .await
+                    .map_err(crate::fail)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the element the candidates name is visible (`visible`) or
+    /// gone. A missing element is not visible; several are an error.
+    async fn holds_candidates(
+        &self,
+        candidates: &[Candidate],
+        visible: bool,
+    ) -> Result<bool, Failure> {
+        let r = match self.resolve(candidates).await {
+            Ok(r) => r,
+            Err(Failure::Error(e)) if e.code == ErrorCode::NoMatch => return Ok(!visible),
+            Err(e) => return Err(e),
+        };
+        match self.ctx.is_visible(self.tab, &r).await {
+            Ok(shown) => Ok(shown == visible),
+            Err(EngineError::StaleRef(_)) if !visible => Ok(true),
+            Err(e) => Err(crate::fail(e)),
         }
     }
 
@@ -561,6 +828,50 @@ fn navigating(e: &ErrorBody, condition: &Condition) -> bool {
         ) => true,
         _ => false,
     }
+}
+
+/// What a poll waits for: a workflow condition, or the visibility of the
+/// element a step's saved candidates name.
+enum Check<'a> {
+    Condition(&'a Condition),
+    Candidates(&'a [Candidate], bool),
+    /// Some candidate matches a visible element.
+    Exists(&'a [Candidate]),
+}
+
+impl Check<'_> {
+    /// Whether an error means the page was changing documents under the
+    /// check, worth another try. The ref the candidates just resolved to
+    /// going stale is that.
+    fn navigating(&self, e: &ErrorBody) -> bool {
+        match self {
+            Check::Condition(condition) => navigating(e, condition),
+            Check::Candidates(..) | Check::Exists(_) => match e.code {
+                ErrorCode::Engine => e.message.contains("navigated"),
+                ErrorCode::StaleRef => true,
+                _ => false,
+            },
+        }
+    }
+}
+
+fn describe_candidates(visible: bool) -> String {
+    if visible {
+        "an element matching a saved candidate to be visible".into()
+    } else {
+        "no visible element to match the saved candidates".into()
+    }
+}
+
+/// The CSS selector for a test id: the attributes the engine reads one from.
+pub(crate) fn test_id_selector(id: &str) -> String {
+    let quoted = id
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\a ");
+    ["data-testid", "data-test", "data-cy"]
+        .map(|attribute| format!("[{attribute}=\"{quoted}\"]"))
+        .join(",")
 }
 
 /// The names and values in snapshot text: its JSON string literals, decoded.
@@ -755,6 +1066,78 @@ mod tests {
             "{e:?}"
         );
         assert_eq!(ran.not_executed, [2]);
+    }
+
+    /// A saved step's post-condition must hold before the run goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_post_condition_stops_the_run_at_its_step() {
+        use clast_browser_engine::Engine as _;
+        use clast_browser_engine::fake::FakeEngine;
+        let engine = FakeEngine;
+        let ctx = engine.create_context().await.unwrap();
+        let tab = ctx.open_tab(Some("http://fixture.test/a")).await.unwrap();
+        let holds = crate::holds::Holds::default();
+        let planned = |post: Post| Planned {
+            post: Some(post),
+            ..Planned::from(Step::Sleep { ms: 1 })
+        };
+        let items = vec![
+            planned(Post::Url("fixture.test/a".into())),
+            planned(Post::Visible(vec![Candidate::Css("button".into())])),
+            planned(Post::Visible(vec![Candidate::Css("nothing".into())])),
+            Planned::from(Step::Sleep { ms: 1 }),
+        ];
+        let ran = run_planned(
+            &ctx,
+            engine.capabilities(),
+            &tab,
+            &|_, _| Ok(()),
+            &holds,
+            "t1",
+            items,
+            &BTreeMap::new(),
+            &|_| {},
+        )
+        .await;
+        let Some((3, Failure::Error(e))) = &ran.failed else {
+            panic!("step 3 should fail its post-condition")
+        };
+        assert_eq!(e.code, ErrorCode::Timeout);
+        assert!(e.message.contains("post-condition"), "{}", e.message);
+        assert_eq!((ran.passed, ran.not_executed.as_slice()), (2, &[4][..]));
+    }
+
+    /// A post-condition asks only that the next target exists: several
+    /// matches are for the step that acts on it to refuse.
+    #[tokio::test(start_paused = true)]
+    async fn a_post_condition_holds_when_its_target_matches_more_than_once() {
+        use clast_browser_engine::Engine as _;
+        use clast_browser_engine::fake::FakeEngine;
+        let engine = FakeEngine;
+        let ctx = engine.create_context().await.unwrap();
+        let tab = ctx.open_tab(Some("http://fixture.test/a")).await.unwrap();
+        let holds = crate::holds::Holds::default();
+        let items = vec![
+            Planned {
+                post: Some(Post::Visible(vec![Candidate::Css("twins".into())])),
+                ..Planned::from(Step::Sleep { ms: 1 })
+            },
+            Planned::from(Step::Sleep { ms: 1 }),
+        ];
+        let ran = run_planned(
+            &ctx,
+            engine.capabilities(),
+            &tab,
+            &|_, _| Ok(()),
+            &holds,
+            "t1",
+            items,
+            &BTreeMap::new(),
+            &|_| {},
+        )
+        .await;
+        assert!(ran.failed.is_none());
+        assert_eq!(ran.passed, 2);
     }
 
     #[test]

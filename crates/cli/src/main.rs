@@ -37,9 +37,26 @@
 //! clast-browser sessions revive ID       # a settled session is active again
 //! clast-browser journal list [--json]    # retained sessions and UTC days
 //! clast-browser journal show ID [--json] # retained changes for one session
+//! clast-browser journal save ID --from EVENT --to EVENT --name NAME [--force]
+//!     # saves those events (inclusive) as workflows/NAME.json; prints its path
+//!     # and the variables a replay needs
+//! clast-browser run NAME [--session ID [--tab TAB]] [--var KEY=VALUE]...
+//!     # replays a saved workflow without an agent, with the owner token like
+//!     # journal save: in workspace ID, on TAB or a new tab; with no --session,
+//!     # in a workspace of its own that ends afterwards
 //! clast-browser notes watch [--tab TAB] [--once] [--json]
 //!     # a line per note sent or reopened; see watch.rs
 //! ```
+//!
+//! `journal save` names events by the ids `journal show --json` prints. It
+//! refuses an event a replay cannot repeat, naming it. A navigation recorded
+//! as an origin only (`journal.full_urls` off) is saved as a `url_N` variable,
+//! listed in the output: `run` needs a `--var url_N=https://...` for it, as it
+//! needs a `--var value_N=TEXT` for each other variable the file lists, and `--var secret_N=VALUE` for each secret
+//! (a value on a command line shows in the process list; keep real secrets
+//! out of shared machines). It prints the workflow's receipt, with the evidence
+//! handles when a step failed, and exits 1 then. A missing variable stops
+//! the run at the step that needs it.
 //!
 //! A change (open, navigate, click, type, press, fill, select-option,
 //! paste, upload, pointer, answer-dialog, close) takes a leading
@@ -76,16 +93,18 @@
 mod join;
 mod watch;
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clast_browser_sdk::{
-    Area, Client, Endpoint, Error, Gesture, HumanReason, Origin, Provenance, SessionState,
-    SnapshotScope, Tab, Target, Unit, describe_notice, describe_receipt, settings,
+    Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, Origin,
+    Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, WorkflowReport,
+    describe_notice, describe_receipt, settings,
 };
 
-const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [...] | mcp | [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [...] | mcp | [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB]] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -145,7 +164,7 @@ async fn verbs() -> ExitCode {
             eprintln!("clast-browser: {e}");
             ExitCode::FAILURE
         }
-        Err(Failure::Config(e)) => {
+        Err(Failure::Config(e) | Failure::Replay(e)) => {
             eprintln!("clast-browser: {e}");
             ExitCode::FAILURE
         }
@@ -154,6 +173,8 @@ async fn verbs() -> ExitCode {
 
 enum Failure {
     Usage,
+    /// A replay's step failed; its receipt is already printed.
+    Replay(String),
     Sdk(Error),
     /// A bad setting (`config_invalid: KEY: ...`) or settings file.
     Config(String),
@@ -209,6 +230,82 @@ fn valid(args: &[&str]) -> bool {
         || matches!(args, ["request-human", _, reason] | ["request-human", _, reason, _] if human_reason(reason).is_some())
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
         || matches!(args, ["notes", "watch", options @ ..] if watch::options(options).is_some())
+        || matches!(args, ["journal", "save", _, options @ ..] if save_options(options).is_some())
+        || matches!(args, ["run", name, options @ ..] if !name.starts_with('-') && run_options(options).is_some_and(|o| o.session.is_some() || o.tab.is_none()))
+}
+
+/// `journal save`'s options.
+struct SaveOptions<'a> {
+    from: &'a str,
+    to: &'a str,
+    name: &'a str,
+    force: bool,
+}
+
+/// `--from EVENT --to EVENT --name NAME [--force]`, each once.
+fn save_options<'a>(options: &[&'a str]) -> Option<SaveOptions<'a>> {
+    let (mut from, mut to, mut name, mut force) = (None, None, None, false);
+    let mut rest = options.iter();
+    while let Some(option) = rest.next() {
+        let slot = match *option {
+            "--force" if !force => {
+                force = true;
+                continue;
+            }
+            "--from" => &mut from,
+            "--to" => &mut to,
+            "--name" => &mut name,
+            _ => return None,
+        };
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(*rest.next()?);
+    }
+    Some(SaveOptions {
+        from: from?,
+        to: to?,
+        name: name?,
+        force,
+    })
+}
+
+/// `run`'s options: `--session ID` once, `--tab TAB` once, and `--var KEY=VALUE` for each
+/// variable, a `secret_N` going to the workflow's secrets.
+#[derive(Default)]
+struct RunOptions {
+    session: Option<String>,
+    tab: Option<String>,
+    vars: BTreeMap<String, String>,
+    secrets: BTreeMap<String, SecretValue>,
+}
+
+fn run_options(options: &[&str]) -> Option<RunOptions> {
+    let mut out = RunOptions::default();
+    let mut rest = options.iter();
+    while let Some(option) = rest.next() {
+        match *option {
+            "--session" if out.session.is_none() => {
+                out.session = Some((*rest.next()?).to_owned());
+            }
+            "--tab" if out.tab.is_none() => out.tab = Some((*rest.next()?).to_owned()),
+            "--var" => {
+                let (key, value) = rest.next()?.split_once('=')?;
+                let fresh = if key.starts_with("secret_") {
+                    out.secrets
+                        .insert(key.to_owned(), SecretValue(value.to_owned()))
+                        .is_none()
+                } else {
+                    out.vars.insert(key.to_owned(), value.to_owned()).is_none()
+                };
+                if key.is_empty() || !fresh {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// `request-human`'s reason.
@@ -319,6 +416,10 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     if args.first() == Some(&"sessions") {
         endpoint.ensure_service().await?;
         return sessions(&endpoint, args).await;
+    }
+    if args.first() == Some(&"run") {
+        endpoint.ensure_service().await?;
+        return replay(&endpoint, args).await;
     }
     if args.first() == Some(&"journal") {
         endpoint.ensure_service().await?;
@@ -469,6 +570,90 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     Ok(())
 }
 
+/// `run`, with the owner token: replays a saved workflow in a workspace.
+/// Prints the receipt and fails when a step failed.
+async fn replay(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
+    let ["run", name, options @ ..] = args else {
+        unreachable!("checked by valid()")
+    };
+    let o = run_options(options).expect("checked by valid()");
+    let mut owner = endpoint.journal().await?;
+    // Without a session the replay gets a workspace of its own, ended once
+    // its receipt is printed.
+    let (session, throwaway) = match o.session {
+        Some(session) => (session, false),
+        None => (owner.create_workspace().await?.workspace, true),
+    };
+    let tab = o.tab.map(Tab);
+    let ran = owner
+        .run_saved(&session, tab.as_ref(), name, o.vars, o.secrets)
+        .await;
+    let printed = match &ran {
+        Ok(report) => receipt(&mut owner, &session, report).await,
+        Err(_) => Ok(()),
+    };
+    if throwaway {
+        owner.end_session(&session).await?;
+    }
+    ran?;
+    printed
+}
+
+/// Prints a replay's receipt; a failed step is the error, after the
+/// snapshot it captured.
+async fn receipt(
+    owner: &mut Client,
+    session: &str,
+    report: &WorkflowReport,
+) -> Result<(), Failure> {
+    let code = |e: &clast_browser_sdk::ErrorBody| {
+        let code = serde_json::to_value(e.code).unwrap_or_default();
+        format!("{}: {}", code.as_str().unwrap_or("unknown"), e.message)
+    };
+    if let Some(tab) = &report.tab {
+        println!("tab: {tab}");
+    }
+    println!("passed: {}", report.passed);
+    for skipped in &report.skipped {
+        println!("skipped: step {}: {}", skipped.step, code(&skipped.error));
+    }
+    for read in &report.extracted {
+        println!("extracted by step {}:\n{}", read.step, read.text.marked());
+    }
+    if let Some(url) = &report.url {
+        println!("url: {url}");
+    }
+    let Some(failed) = &report.failed else {
+        return Ok(());
+    };
+    if !report.not_executed.is_empty() {
+        let steps: Vec<String> = report.not_executed.iter().map(u32::to_string).collect();
+        println!("not run: steps {}", steps.join(", "));
+    }
+    for e in &report.evidence {
+        println!("evidence: {:?} {}", e.kind, e.handle);
+    }
+    // Secrets of the replay are already redacted from it.
+    if let Some(handle) = report
+        .evidence
+        .iter()
+        .find(|e| e.kind == EvidenceKind::Snapshot)
+        && let Ok(Evidence::Snapshot(snapshot)) =
+            owner.session_evidence(session, &handle.handle).await
+    {
+        println!(
+            "snapshot at {}:\n{}",
+            snapshot.url,
+            snapshot.content.marked()
+        );
+    }
+    Err(Failure::Replay(format!(
+        "step {} failed: {}",
+        failed.step,
+        code(&failed.error)
+    )))
+}
+
 /// `sessions list|end|cancel-end`, with the owner token.
 async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     match args {
@@ -525,6 +710,24 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
 /// `journal list|show`, with the owner token.
 async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     let mut owner = endpoint.journal().await?;
+    if let ["journal", "save", session, options @ ..] = args {
+        let o = save_options(options).expect("checked by valid()");
+        let saved = owner
+            .journal_save(session, o.from, o.to, o.name, o.force)
+            .await?;
+        println!("{}", saved.path);
+        println!("steps\t{}", saved.steps);
+        for name in &saved.variables {
+            println!("variable\t{name}");
+            if name.starts_with("url_") {
+                eprintln!("clast-browser: pass --var {name}=https://... when running it");
+            }
+        }
+        for name in &saved.secrets {
+            println!("secret\t{name}");
+        }
+        return Ok(());
+    }
     let json = args.last() == Some(&"--json");
     if args[1] == "list" {
         let days = owner.journal_list().await?;
@@ -680,6 +883,43 @@ async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_and_save_options_take_each_flag_once() {
+        let run = run_options(&[
+            "--session",
+            "w1",
+            "--tab",
+            "t2",
+            "--var",
+            "value_1=a=b",
+            "--var",
+            "secret_1=x",
+        ])
+        .unwrap();
+        assert_eq!(run.tab.as_deref(), Some("t2"));
+        assert_eq!(run.vars["value_1"], "a=b");
+        assert_eq!(run.secrets["secret_1"], SecretValue("x".into()));
+        for bad in [
+            &["--tab", "a", "--tab", "b"][..],
+            &["--var", "=x"],
+            &["--var", "value_1=1", "--var", "value_1=2"],
+        ] {
+            assert!(run_options(bad).is_none(), "{bad:?}");
+        }
+        let save = save_options(&["--name", "n", "--to", "b", "--from", "a", "--force"]).unwrap();
+        assert_eq!(
+            (save.from, save.to, save.name, save.force),
+            ("a", "b", "n", true)
+        );
+        assert!(save_options(&["--from", "a", "--to", "b"]).is_none());
+        assert!(
+            save_options(&[
+                "--force", "--force", "--from", "a", "--to", "b", "--name", "n"
+            ])
+            .is_none()
+        );
+    }
 
     #[test]
     fn pointer_flags_pick_the_box_and_the_unit() {

@@ -1,0 +1,29 @@
+<!doctype html>
+<title>Replay decoys</title>
+<label>Note <input id="note" /></label>
+<div id="buttons"></div>
+<div id="log" style="min-height: 1em"></div>
+<script>
+	const log = (text) => (document.getElementById('log').textContent += text + ';');
+	const buttons = [
+		['Delete', () => log('delete:' + note.value)],
+		['Delete all', () => log('delete-all')],
+		['Delete later', () => log('delete-later')],
+		['Undelete', () => log('undelete')],
+		['Archive', () => log('archive')]
+	].sort(() => Math.random() - 0.5);
+	for (const [name, click] of buttons) {
+		const button = document.createElement('button');
+		button.id = 'b' + Math.random().toString(36).slice(2);
+		button.textContent = name;
+		button.onclick = click;
+		document.getElementById('buttons').append(button);
+	}
+	// A banner arrives after load and pushes everything down.
+	setTimeout(() => {
+		const banner = document.createElement('p');
+		banner.textContent = 'Cookies are good for you';
+		banner.style.height = '80px';
+		document.body.prepend(banner);
+	}, 150);
+</script>

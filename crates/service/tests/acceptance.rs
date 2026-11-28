@@ -5409,3 +5409,455 @@ async fn a_navigation_mid_drag_releases_the_button_and_interrupts_the_drag() {
     }
     assert_eq!(log, "up trusted");
 }
+
+// Saved workflows (#13): a recorded run saved from the journal and replayed.
+
+/// A service that journals full URLs, with an owner connection and a new
+/// workspace: the owner, the agent, and the workspace's session id.
+async fn journaling(service: &Service) -> (Client, Client, String) {
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    (owner, agent, grant.workspace)
+}
+
+async fn journaling_service() -> Service {
+    Service::start_with(&[("CLAST_BROWSER_JOURNAL_FULL_URLS", "on")]).await
+}
+
+/// The ref of the snapshot line `role "name" [ref=`.
+fn ref_named(snapshot: &str, role: &str, name: &str) -> String {
+    ref_of(snapshot, &format!(r#"{role} "{name}" [ref="#))
+}
+
+/// What the page's `log` element says: its events, as the fixtures write
+/// them: each clickable element logs its own id.
+async fn page_log(agent: &mut Client, tab: &Tab) -> String {
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "extract", "selector": "#log" }
+    ]))
+    .unwrap();
+    let report = agent.workflow(tab, steps).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    report.extracted[0].text.text.trim().to_owned()
+}
+
+/// Saves everything the session did so far as `name`.
+async fn save_all(
+    owner: &mut Client,
+    session: &str,
+    name: &str,
+) -> clast_browser_sdk::SavedWorkflow {
+    // A read flushes the journal's writer, so the last action is in it.
+    let mut ids: Vec<String> = Vec::new();
+    let mut cursor = None;
+    loop {
+        let (events, next) = owner.journal_show(session, cursor).await.unwrap();
+        ids.extend(events.into_iter().map(|e| e.id));
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let (first, last) = (ids.first().unwrap(), ids.last().unwrap());
+    owner
+        .journal_save(session, first, last, name, false)
+        .await
+        .unwrap()
+}
+
+/// Records the flow `flow` on a new tab of `agent`, with `base` the fixture
+/// server and `note` the text it types.
+async fn record(flow: &str, agent: &mut Client, base: &str, note: &str) -> Tab {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let tab = agent.open_tab(None).await.unwrap();
+    agent
+        .navigate(&tab, &format!("{base}/replay-{flow}.html"))
+        .await
+        .unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap().content.text;
+    match flow {
+        "form" => {
+            agent
+                .fill(&tab, &ref_named(&snap, "textbox", "Name"), note)
+                .await
+                .unwrap();
+            agent
+                .click(&tab, &ref_named(&snap, "button", "Save"))
+                .await
+                .unwrap();
+        }
+        "order" => {
+            agent
+                .select_option(&tab, &ref_of(&snap, r#"combobox "Size""#), note)
+                .await
+                .unwrap();
+            agent
+                .click(&tab, &ref_named(&snap, "button", "Order"))
+                .await
+                .unwrap();
+        }
+        "login" => {
+            agent
+                .fill(&tab, &ref_named(&snap, "textbox", "User"), note)
+                .await
+                .unwrap();
+            let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+                { "step": "fill", "selector": "#pw", "secret": "pw" }
+            ]))
+            .unwrap();
+            let secrets = [("pw".into(), SecretValue("recorded-password".into()))].into();
+            let report = agent
+                .workflow_with_secrets(&tab, steps, secrets)
+                .await
+                .unwrap();
+            assert_eq!(report.failed, None, "{report:?}");
+            agent
+                .click(&tab, &ref_named(&snap, "button", "Sign in"))
+                .await
+                .unwrap();
+            let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+                { "step": "wait", "url": "replay-welcome", "timeout_ms": 5000 }
+            ]))
+            .unwrap();
+            let report = agent.workflow(&tab, steps).await.unwrap();
+            assert_eq!(report.failed, None, "{report:?}");
+        }
+        "decoys" => {
+            agent
+                .fill(&tab, &ref_named(&snap, "textbox", "Note"), note)
+                .await
+                .unwrap();
+            agent
+                .click(&tab, &ref_named(&snap, "button", "Delete"))
+                .await
+                .unwrap();
+        }
+        "drift" => {
+            agent
+                .click(&tab, &ref_named(&snap, "button", "Go"))
+                .await
+                .unwrap();
+        }
+        "counter" => {
+            let field = ref_named(&snap, "textbox", "Note");
+            agent.fill(&tab, &field, note).await.unwrap();
+            agent.press(&tab, Some(&field), "Enter").await.unwrap();
+            let add = ref_named(&snap, "button", "Add");
+            for _ in 0..2 {
+                let click = Gesture::Click { x: 0.5, y: 0.5 };
+                agent
+                    .pointer(&tab, &add, click, Origin::Content, Unit::Frac)
+                    .await
+                    .unwrap();
+            }
+        }
+        other => panic!("no flow {other}"),
+    }
+    tab
+}
+
+/// The flow's log after one replay with the value number `n`, and the
+/// variables and secrets that replay passes.
+fn replay_values(
+    flow: &str,
+    n: usize,
+) -> (
+    std::collections::BTreeMap<String, String>,
+    std::collections::BTreeMap<String, SecretValue>,
+    String,
+) {
+    let mut vars = std::collections::BTreeMap::new();
+    let mut secrets = std::collections::BTreeMap::new();
+    let note = format!("note{n}");
+    let expected = match flow {
+        "form" => {
+            vars.insert("value_1".into(), note.clone());
+            format!("save:{note};")
+        }
+        "order" => {
+            let size = ["Small", "Medium", "Large"][n % 3];
+            vars.insert("value_1".into(), size.into());
+            format!("order:{size};")
+        }
+        "login" => {
+            let password = "p".repeat(n + 3);
+            vars.insert("value_1".into(), note.clone());
+            secrets.insert("secret_1".into(), SecretValue(password.clone()));
+            format!("welcome:{note}:{};", password.len())
+        }
+        "decoys" => {
+            vars.insert("value_1".into(), note.clone());
+            format!("delete:{note};")
+        }
+        "counter" => {
+            vars.insert("value_1".into(), note.clone());
+            format!("note:{note};add;add;")
+        }
+        "drift" => "go;".into(),
+        other => panic!("no flow {other}"),
+    };
+    (vars, secrets, expected)
+}
+
+#[tokio::test]
+async fn a_saved_run_replays_on_a_fixture_site_with_another_value() {
+    let (service, base) = (journaling_service().await, fixtures().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    let recorded = record("form", &mut agent, &base, "Ada").await;
+    let saved = save_all(&mut owner, &session, "form").await;
+    assert_eq!(page_log(&mut agent, &recorded).await, "save:Ada;");
+    assert_eq!(saved.variables, ["value_1"]);
+    assert_eq!(saved.steps, 3);
+    let file = std::fs::read_to_string(&saved.path).unwrap();
+    assert!(!file.contains("Ada"), "{file}");
+
+    let tab = agent.open_tab(None).await.unwrap();
+    let vars = [("value_1".to_owned(), "Grace".to_owned())].into();
+    let report = owner
+        .run_saved(&session, Some(&tab), "form", vars, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    assert_eq!(report.passed, 3);
+    assert_eq!(page_log(&mut agent, &tab).await, "save:Grace;");
+
+    // A variable the call leaves out stops the run at its step, before any
+    // input; the navigation before it ran.
+    let tab = agent.open_tab(None).await.unwrap();
+    let report = owner
+        .run_saved(
+            &session,
+            Some(&tab),
+            "form",
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let failed = report.failed.clone().unwrap();
+    assert_eq!(failed.step, 2, "{report:?}");
+    assert_eq!(failed.error.code, ErrorCode::BadRequest);
+    assert!(failed.error.message.contains("value_1"), "{failed:?}");
+    assert_eq!(page_log(&mut agent, &tab).await, "");
+}
+
+#[tokio::test]
+async fn a_replay_stops_without_clicking_when_the_page_made_the_target_ambiguous() {
+    let (service, base) = (journaling_service().await, fixtures().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    record("form", &mut agent, &base, "Ada").await;
+    let saved = save_all(&mut owner, &session, "form").await;
+    // Only its click, replayed on the page as it stands.
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&saved.path).unwrap()).unwrap();
+    let click = file["steps"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(click["step"], "click");
+    file["steps"] = serde_json::json!([click]);
+    file["variables"] = serde_json::json!([]);
+    std::fs::write(
+        Path::new(&saved.path).with_file_name("click.json"),
+        serde_json::to_vec(&file).unwrap(),
+    )
+    .unwrap();
+
+    let tab = agent
+        .open_tab(Some(&format!("{base}/replay-form.html")))
+        .await
+        .unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap().content.text;
+    // The page changes: a second "Save" appears.
+    agent
+        .click(&tab, &ref_named(&snap, "button", "Add another Save"))
+        .await
+        .unwrap();
+    let report = owner
+        .run_saved(
+            &session,
+            Some(&tab),
+            "click",
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let failed = report.failed.clone().unwrap();
+    assert_eq!(failed.step, 1, "{report:?}");
+    assert_eq!(failed.error.code, ErrorCode::AmbiguousMatch);
+    assert_eq!(page_log(&mut agent, &tab).await, "", "nothing was clicked");
+}
+
+#[tokio::test]
+async fn candidates_that_name_different_elements_stop_the_step_without_clicking() {
+    let (service, base) = (journaling_service().await, fixtures().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    let file = serde_json::json!({
+        "version": 1, "name": "split",
+        "source": {"session": "w1", "from": "a", "to": "b"},
+        "variables": [], "secrets": [],
+        "steps": [{"step": "click", "candidates": [
+            {"test_id": "save"}, {"role": "button", "name": "Save all"}
+        ]}]
+    });
+    let dir = service.state.path().join("state/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("split.json"), serde_json::to_vec(&file).unwrap()).unwrap();
+    let tab = agent
+        .open_tab(Some(&format!("{base}/replay-form.html")))
+        .await
+        .unwrap();
+    let report = owner
+        .run_saved(
+            &session,
+            Some(&tab),
+            "split",
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let failed = report.failed.clone().unwrap();
+    assert_eq!(failed.error.code, ErrorCode::AmbiguousMatch, "{report:?}");
+    assert!(failed.error.message.contains("disagree"), "{failed:?}");
+    assert_eq!(page_log(&mut agent, &tab).await, "", "nothing was clicked");
+}
+
+#[tokio::test]
+async fn a_test_id_the_engine_normalized_never_picks_the_twin() {
+    let (service, base) = (journaling_service().await, fixtures().await);
+    // Collapsed spacing, then a trimmed space.
+    for (page, name) in [("replay-twins", "twins"), ("replay-twins-trim", "trim")] {
+        let (mut owner, mut agent, session) = journaling(&service).await;
+        let tab = agent.open_tab(None).await.unwrap();
+        agent
+            .navigate(&tab, &format!("{base}/{page}.html"))
+            .await
+            .unwrap();
+        let snap = agent.snapshot(&tab).await.unwrap().content.text;
+        agent
+            .click(&tab, &ref_named(&snap, "button", "Item"))
+            .await
+            .unwrap();
+        assert_eq!(page_log(&mut agent, &tab).await, "item-first;");
+        let saved = save_all(&mut owner, &session, name).await;
+        // The first button's id, cut, is the second one's id, so only the
+        // ambiguous role and name remain.
+        let file = std::fs::read_to_string(&saved.path).unwrap();
+        assert!(!file.contains("test_id"), "{page}: {file}");
+
+        let tab = agent.open_tab(None).await.unwrap();
+        let report = owner
+            .run_saved(
+                &session,
+                Some(&tab),
+                name,
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let failed = report.failed.clone().expect("the replay must stop");
+        assert_eq!(
+            failed.error.code,
+            ErrorCode::AmbiguousMatch,
+            "{page}: {report:?}"
+        );
+        assert_eq!(
+            page_log(&mut agent, &tab).await,
+            "",
+            "{page}: nothing was clicked"
+        );
+    }
+}
+
+/// The reliability gate of #13: six flows on the fixture sites, each
+/// recorded once and replayed ten times with other values; `drift` replays
+/// on a page whose test id for the target changed since the recording. Every
+/// clickable element logs its own id, and a replay passes when its log is
+/// the expected sequence. At least 90% of the replays must pass and no click
+/// may land on another element than the flow's own. Run with
+/// `cargo test --locked -p clast-browser-service --test acceptance
+/// reliability_of_saved_workflows -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "runs 60 replays in Chromium; run on demand"]
+async fn reliability_of_saved_workflows() {
+    let (service, base) = (journaling_service().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut passed, mut wrong, mut total) = (0, 0, 0);
+    for flow in ["form", "order", "login", "decoys", "counter", "drift"] {
+        // Each flow is its own session, so its journal holds only it.
+        let session = agent_session(&mut owner, &service).await;
+        let (mut agent, session) = (session.0, session.1);
+        let note = if flow == "order" { "Large" } else { "recorded" };
+        let recorded = record(flow, &mut agent, &base, note).await;
+        let saved = save_all(&mut owner, &session, flow).await;
+        if flow == "drift" {
+            let file = std::fs::read_to_string(&saved.path).unwrap();
+            assert!(file.contains("go-v1"), "the stale locator is saved: {file}");
+        }
+        println!(
+            "{flow} recorded: {:?}",
+            page_log(&mut agent, &recorded).await
+        );
+        if flow == "drift" {
+            // The page ships a new test id for the target.
+            let page = agent.open_tab(None).await.unwrap();
+            agent
+                .navigate(&page, &format!("{base}/replay-drift.html"))
+                .await
+                .unwrap();
+            let snap = agent.snapshot(&page).await.unwrap().content.text;
+            agent
+                .click(&page, &ref_named(&snap, "button", "Upgrade"))
+                .await
+                .unwrap();
+            agent.close_tab(&page).await.unwrap();
+        }
+        let (mut flow_passed, mut flow_wrong) = (0, 0);
+        for n in 0..10 {
+            let (vars, secrets, expected) = replay_values(flow, n);
+            let tab = agent.open_tab(None).await.unwrap();
+            let report = owner
+                .run_saved(&session, Some(&tab), flow, vars, secrets)
+                .await
+                .unwrap();
+            let log = page_log(&mut agent, &tab).await;
+            // A log that is not (a start of) the expected sequence has a
+            // click the flow never made.
+            if !expected.starts_with(&log) {
+                flow_wrong += 1;
+            }
+            if report.failed.is_none() && log == expected {
+                flow_passed += 1;
+            } else {
+                println!(
+                    "{flow} replay {n}: log {log:?}, expected {expected:?}, {:?}",
+                    report.failed
+                );
+            }
+            agent.close_tab(&tab).await.unwrap();
+        }
+        println!("reliability {flow}: {flow_passed}/10 passed, {flow_wrong} wrong clicks");
+        passed += flow_passed;
+        wrong += flow_wrong;
+        total += 10;
+    }
+    println!("reliability total: {passed}/{total} passed, {wrong} wrong clicks");
+    assert!(passed * 10 >= total * 9, "{passed}/{total} passed");
+    assert_eq!(wrong, 0, "a click landed on another element");
+}
+
+/// A new workspace of `service`: its agent connection and session id.
+async fn agent_session(owner: &mut Client, service: &Service) -> (Client, String) {
+    let grant = owner.create_workspace().await.unwrap();
+    let agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    (agent, grant.workspace)
+}

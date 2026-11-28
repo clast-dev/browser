@@ -1035,6 +1035,21 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<JournalCursor>,
     },
+    /// Owner only: saves the retained events of `session` from event id
+    /// `from` to `to`, both included, as the workflow `name` in the
+    /// service's `workflows` directory, and answers [`Reply::JournalSaved`].
+    /// An event that cannot be replayed (see [`SAVED_WORKFLOW_VERSION`]) or a
+    /// missing or misordered id is `bad_request`. `name` is 1 to 64 of
+    /// `a-z`, `0-9`, `_` and `-`, not starting with `_` or `-`; a saved
+    /// workflow of that name is kept unless `force`.
+    JournalSave {
+        session: String,
+        from: String,
+        to: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
+    },
     /// A workspace connection says who it is (#907): its fields are stored
     /// on the session as reported, and the pid is checked against the
     /// socket peer. Any other field, such as a color or glyph, is ignored.
@@ -1326,6 +1341,29 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         secrets: BTreeMap<String, SecretValue>,
     },
+    /// Owner only, like [`Op::JournalSave`], as a saved workflow holds URLs
+    /// and actions of another session. Runs the workflow saved as `name` in
+    /// workspace `session` on `tab` (a new tab when absent; the report's
+    /// `tab` names it), as [`Op::Workflow`] would, and answers
+    /// [`Reply::Workflow`]. `vars`
+    /// gives each `value_N` variable its text and `secrets` each `secret_N`
+    /// its value; a name the saved workflow does not list is `bad_request`
+    /// before any step runs, but a variable it lists and the call omits
+    /// stops the run at the first step that needs it, `bad_request`. Each
+    /// element step tries its saved candidates in order and stops without
+    /// input when the ones that match one element each name different
+    /// elements, or none match one; a step's saved post-condition must hold
+    /// before the next step.
+    RunSaved {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        vars: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        secrets: BTreeMap<String, SecretValue>,
+    },
     /// What became of the change the caller sent with `action` (see
     /// [`ClientMessage::Request`]) in the last [`RECEIPT_TTL_MS`]: answers
     /// [`Reply::Receipt`], with [`ReceiptState::NotFound`] for an id this
@@ -1338,8 +1376,14 @@ pub enum Op {
     /// [`Reply::Snapshot`] or a [`Reply::Screenshot`]. Handles expire with
     /// the workspace's browser context, and another workspace's handle
     /// answers [`ErrorCode::UnknownEvidence`].
+    ///
+    /// The owner token names the workspace in `session` to read the evidence
+    /// of a replay it ran ([`Op::RunSaved`]); a workspace token that sends
+    /// one is `forbidden`.
     Evidence {
         handle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     /// Starts picking an element on the tab: the page shows a hover
     /// highlight, a click picks the element under the pointer (the page
@@ -1591,6 +1635,9 @@ pub struct JournalEvent {
     pub accept: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<JournalStep>>,
+    /// The saved workflow a `run_saved` event ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub outcome: JournalOutcome,
     pub duration_ms: u64,
 }
@@ -2070,6 +2117,9 @@ pub const SECRET_MARK: &str = "[secret]";
 /// Most secrets one workflow names, and the longest value of one, in bytes.
 pub const MAX_SECRETS: usize = 16;
 pub const MAX_SECRET_BYTES: usize = 4096;
+
+/// The `version` of a saved workflow file ([`Op::JournalSave`]).
+pub const SAVED_WORKFLOW_VERSION: u32 = 1;
 
 /// Longest [`Step::Sleep`].
 pub const MAX_SLEEP_MS: u64 = 5_000;
@@ -2556,6 +2606,16 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<JournalCursor>,
     },
+    /// What [`Op::JournalSave`] wrote.
+    JournalSaved {
+        /// The file, on the service's machine.
+        path: String,
+        steps: u32,
+        /// The `value_N` variables the workflow needs at replay, in order.
+        variables: Vec<String>,
+        /// The `secret_N` references it needs at replay, in order.
+        secrets: Vec<String>,
+    },
     /// The tab's open request for the person ([`Op::RequestHuman`]).
     HumanRequest {
         request: String,
@@ -2769,6 +2829,9 @@ pub struct WorkflowReport {
     /// What each extract step that passed read, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extracted: Vec<Extracted>,
+    /// The tab a [`Op::RunSaved`] ran on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
     /// The tab's URL and title after the last step that ran; absent when
     /// they could not be read (the tab closed, the browser crashed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
