@@ -1,0 +1,909 @@
+//! The Firefox engine: a pinned, unmodified Firefox release (`download.rs`,
+//! `docs/firefox.md`) driven headless over WebDriver BiDi. One browser
+//! process per [`Firefox`]; each [`Context`] is a BiDi user context with its
+//! own cookies and storage.
+//!
+//! Snapshots and ref actions run the same DOM projection as hosted WebKit
+//! (`crates/engine-webkit/src/page_dom.js`) in a BiDi sandbox, so the page
+//! never sees its state. Clicks and typing are DOM-dispatched from that
+//! sandbox, as on hosted WebKit; key presses are BiDi input actions.
+//! Everything else answers [`EngineError::Unsupported`].
+
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use base64::Engine as _;
+use clast_browser_engine::{
+    ALT, Area, CONTROL, Capability, Chord, ConsoleMessage, Context, Engine, EngineError, Level,
+    META, NetworkRequest, PageSnapshot, Recorded, Result, SHIFT, Screenshot, SelectedOption, TabId,
+    TabInfo, from_page_json,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::oneshot;
+
+mod bidi;
+mod download;
+
+use bidi::{Bidi, engine};
+pub use download::{FIREFOX_VERSION, ensure_firefox};
+
+/// The DOM projection hosted WebKit uses. It is plain DOM script; only its
+/// marker operation, which this engine never calls, needs WebKit.
+const DOM: &str = include_str!("../../engine-webkit/src/page_dom.js");
+/// Keep in sync with `maxNewRefs` in the DOM projection.
+const REF_BATCH: u64 = 512;
+const MAX_JS_INTEGER: u64 = (1 << 53) - 1;
+/// Ref ranges remembered per tab, to tell a stale ref from one never issued.
+const ISSUED_HISTORY: usize = 128;
+/// Entries kept per log and tab, and the longest string kept, in bytes.
+const MAX_ENTRIES: usize = 1000;
+const MAX_TEXT: usize = 8 << 10;
+/// The BiDi sandbox every page script runs in.
+const SANDBOX: &str = "clast";
+
+const CALL: Duration = Duration::from_secs(30);
+const LOAD: Duration = Duration::from_secs(60);
+const START: Duration = Duration::from_secs(60);
+
+pub const CAPABILITIES: &[Capability] = &[
+    Capability::Open,
+    Capability::Navigate,
+    Capability::Snapshot,
+    Capability::SnapshotRoot,
+    Capability::Input,
+    Capability::Press,
+    Capability::Fill,
+    Capability::SelectOption,
+    Capability::Screenshot,
+    Capability::Console,
+    Capability::Network,
+];
+
+/// What BiDi events change: per browsing context, the tab's page and logs.
+#[derive(Default)]
+struct Tabs(HashMap<String, Page>);
+
+#[derive(Default)]
+struct Page {
+    url: String,
+    revision: u64,
+    issued: VecDeque<Range<u64>>,
+    console: VecDeque<ConsoleMessage>,
+    requests: VecDeque<NetworkRequest>,
+}
+
+impl Page {
+    fn was_issued(&self, number: u64) -> bool {
+        self.issued.iter().any(|range| range.contains(&number))
+    }
+}
+
+/// One running Firefox. Dropping it ends the process.
+pub struct Firefox {
+    bidi: Arc<Bidi>,
+    tabs: Arc<Mutex<Tabs>>,
+    next_ref: Arc<AtomicU64>,
+    exited: Arc<AtomicBool>,
+    pid: Option<u32>,
+    _kill: oneshot::Sender<()>,
+    _profile: tempfile::TempDir,
+}
+
+impl Firefox {
+    /// The browser's process id, while it runs.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid.filter(|_| !self.exited())
+    }
+
+    /// Starts `exe` headless with a fresh profile and opens a BiDi session.
+    pub async fn launch(exe: &Path) -> Result<Self> {
+        let profile = tempfile::tempdir().map_err(|e| engine(format!("profile: {e}")))?;
+        std::fs::write(profile.path().join("user.js"), PREFS)
+            .map_err(|e| engine(format!("profile: {e}")))?;
+        let mut child = Command::new(exe)
+            .args(["--headless", "--no-remote", "--remote-debugging-port=0"])
+            .arg("--profile")
+            .arg(profile.path())
+            .arg("about:blank")
+            .env("MOZ_CRASHREPORTER_DISABLE", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| EngineError::Engine(format!("start {}: {e}", exe.display())))?;
+
+        let mut stderr = BufReader::new(child.stderr.take().expect("piped")).lines();
+        let ws = tokio::time::timeout(START, async {
+            while let Ok(Some(line)) = stderr.next_line().await {
+                if let Some(ws) = line.strip_prefix("WebDriver BiDi listening on ") {
+                    return Some(ws.trim().to_owned());
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| engine("Firefox exited or stalled before its BiDi server listened"))?;
+        // Keep reading so a full pipe never blocks the browser.
+        tokio::spawn(async move { while let Ok(Some(_)) = stderr.next_line().await {} });
+
+        let pid = child.id();
+        let exited = Arc::new(AtomicBool::new(false));
+        let (kill, killed) = oneshot::channel::<()>();
+        let child_exited = exited.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = child.wait() => {}
+                _ = killed => {
+                    let _ = child.kill().await;
+                }
+            }
+            child_exited.store(true, Ordering::SeqCst);
+        });
+
+        let tabs = Arc::new(Mutex::new(Tabs::default()));
+        let events = tabs.clone();
+        let bidi = Bidi::connect(
+            &ws,
+            Box::new(move |method, params| {
+                record(&mut lock(&events), method, params);
+            }),
+        )
+        .await?;
+        bidi.call(
+            "session.new",
+            json!({ "capabilities": { "alwaysMatch": { "acceptInsecureCerts": false } } }),
+            CALL,
+        )
+        .await?;
+        bidi.call("session.subscribe", json!({ "events": EVENTS }), CALL)
+            .await?;
+        Ok(Self {
+            bidi: Arc::new(bidi),
+            tabs,
+            next_ref: Arc::new(AtomicU64::new(1)),
+            exited,
+            pid,
+            _kill: kill,
+            _profile: profile,
+        })
+    }
+}
+
+/// No first-run pages, update checks or telemetry. Firefox's remote agent
+/// applies its recommended automation preferences on top.
+const PREFS: &str = r#"user_pref("app.update.disabledForTesting", true);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+user_pref("browser.aboutwelcome.enabled", false);
+"#;
+
+const EVENTS: &[&str] = &[
+    "browsingContext.navigationCommitted",
+    "browsingContext.historyUpdated",
+    "browsingContext.contextDestroyed",
+    "log.entryAdded",
+    "network.beforeRequestSent",
+    "network.responseCompleted",
+    "network.fetchError",
+];
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Applies one BiDi event to the tab it names. Only top-level browsing
+/// contexts are tabs; events of frames inside them are ignored.
+fn record(tabs: &mut Tabs, method: &str, p: &Value) {
+    let Some(page) = p["context"]
+        .as_str()
+        .or_else(|| p["source"]["context"].as_str())
+        .and_then(|context| tabs.0.get_mut(context))
+    else {
+        return;
+    };
+    match method {
+        "browsingContext.navigationCommitted" => {
+            page.revision += 1;
+            page.url = text(&p["url"]);
+        }
+        "browsingContext.historyUpdated" => page.url = text(&p["url"]),
+        "browsingContext.contextDestroyed" => {
+            if let Some(context) = p["context"].as_str() {
+                tabs.0.remove(context);
+            }
+        }
+        "log.entryAdded" => {
+            let level = match p["level"].as_str() {
+                Some("debug") => Level::Debug,
+                Some("warn") => Level::Warning,
+                Some("error") => Level::Error,
+                _ => Level::Info,
+            };
+            let url = p["stackTrace"]["callFrames"][0]["url"]
+                .as_str()
+                .map(bounded);
+            push(
+                &mut page.console,
+                ConsoleMessage {
+                    level,
+                    text: text(&p["text"]),
+                    url,
+                },
+            );
+        }
+        "network.beforeRequestSent" => {
+            let request = &p["request"];
+            push(
+                &mut page.requests,
+                NetworkRequest {
+                    id: text(&request["request"]),
+                    method: text(&request["method"]),
+                    url: text(&request["url"]),
+                    resource_type: request["destination"]
+                        .as_str()
+                        .filter(|d| !d.is_empty())
+                        .map_or_else(|| "other".to_owned(), bounded),
+                    status: None,
+                    mime_type: None,
+                    failure: None,
+                },
+            );
+        }
+        "network.responseCompleted" | "network.fetchError" => {
+            let id = p["request"]["request"].as_str().unwrap_or_default();
+            let Some(entry) = page.requests.iter_mut().rev().find(|r| r.id == id) else {
+                return;
+            };
+            if method == "network.fetchError" {
+                entry.failure = Some(text(&p["errorText"]));
+            } else {
+                let response = &p["response"];
+                entry.status = response["status"].as_u64().map(|s| s as u16);
+                entry.mime_type = response["mimeType"].as_str().map(bounded);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push<T>(list: &mut VecDeque<T>, entry: T) {
+    if list.len() == MAX_ENTRIES {
+        list.pop_front();
+    }
+    list.push_back(entry);
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().map(bounded).unwrap_or_default()
+}
+
+fn bounded(s: &str) -> String {
+    let mut end = s.len().min(MAX_TEXT);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+impl Engine for Firefox {
+    type Context = FirefoxContext;
+
+    fn name(&self) -> &'static str {
+        "firefox"
+    }
+
+    fn capabilities(&self) -> &'static [Capability] {
+        CAPABILITIES
+    }
+
+    async fn create_context(&self) -> Result<FirefoxContext> {
+        let created = self
+            .bidi
+            .call("browser.createUserContext", json!({}), CALL)
+            .await?;
+        let user_context = created["userContext"]
+            .as_str()
+            .ok_or_else(|| engine("createUserContext gave no id"))?
+            .to_owned();
+        Ok(FirefoxContext {
+            bidi: self.bidi.clone(),
+            tabs: self.tabs.clone(),
+            next_ref: self.next_ref.clone(),
+            user_context,
+            opened: Mutex::default(),
+        })
+    }
+
+    fn exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst) || self.bidi.closed()
+    }
+}
+
+pub struct FirefoxContext {
+    bidi: Arc<Bidi>,
+    tabs: Arc<Mutex<Tabs>>,
+    next_ref: Arc<AtomicU64>,
+    user_context: String,
+    /// This context's tabs in the order they opened: service tab id and
+    /// BiDi browsing context, and the counter for the next id.
+    opened: Mutex<(Vec<(TabId, String)>, u64)>,
+}
+
+impl Drop for FirefoxContext {
+    fn drop(&mut self) {
+        let (bidi, user_context) = (self.bidi.clone(), self.user_context.clone());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let params = json!({ "userContext": user_context });
+                let _ = bidi.call("browser.removeUserContext", params, CALL).await;
+            });
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Projection {
+    text: String,
+    issued: u64,
+    #[serde(default)]
+    stale: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum InputResult {
+    Ok,
+    Stale,
+    Hidden,
+    Rejected { reason: String },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum ValueResult {
+    Ok { value: String },
+    Stale,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum SelectResult {
+    Ok { value: String, label: String },
+    Stale,
+    Rejected { reason: String },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum BoxResult {
+    Ok { rect: [f64; 4] },
+    Stale,
+    Hidden,
+}
+
+/// The viewport box of a snapshot node, scrolled into view.
+const ELEMENT_BOX: &str = "(number) => {
+    const node = globalThis.__clastPage?.nodes.get(number);
+    if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
+    node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    const r = node.getBoundingClientRect();
+    if (!r.width || !r.height) return JSON.stringify({ status: 'hidden' });
+    return JSON.stringify({ status: 'ok', rect: [r.x, r.y, r.width, r.height] });
+}";
+
+const TAB_INFO: &str = "JSON.stringify([document.title, \
+    Boolean(window.navigation?.canGoBack), Boolean(window.navigation?.canGoForward)])";
+
+impl FirefoxContext {
+    /// The browsing context behind `tab`, if it is still open.
+    fn context(&self, tab: &TabId) -> Result<String> {
+        let opened = lock(&self.opened);
+        let context = opened
+            .0
+            .iter()
+            .find(|(id, _)| id == tab)
+            .map(|(_, context)| context.clone())
+            .ok_or_else(|| EngineError::UnknownTab(tab.0.clone()))?;
+        if lock(&self.tabs).0.contains_key(&context) {
+            Ok(context)
+        } else {
+            Err(EngineError::UnknownTab(tab.0.clone()))
+        }
+    }
+
+    fn page<T>(&self, context: &str, read: impl FnOnce(&Page) -> T) -> Result<T> {
+        lock(&self.tabs)
+            .0
+            .get(context)
+            .map(read)
+            .ok_or_else(|| EngineError::UnknownTab(context.to_owned()))
+    }
+
+    /// Evaluates `expression` in the tab's sandbox; its string result.
+    async fn evaluate(&self, context: &str, expression: String) -> Result<String> {
+        let params = json!({
+            "expression": expression,
+            "target": { "context": context, "sandbox": SANDBOX },
+            "awaitPromise": false,
+            "resultOwnership": "none",
+        });
+        let result = self.bidi.call("script.evaluate", params, CALL).await?;
+        match result["type"].as_str() {
+            Some("success") => result["result"]["value"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| engine("page script returned no string")),
+            _ => Err(engine(format!(
+                "page script failed: {}",
+                result["exceptionDetails"]["text"]
+                    .as_str()
+                    .unwrap_or("unknown exception")
+            ))),
+        }
+    }
+
+    /// Runs one operation of the DOM projection with a JSON `argument`.
+    async fn dom<T: for<'de> Deserialize<'de>>(
+        &self,
+        context: &str,
+        operation: &str,
+        argument: Value,
+    ) -> Result<T> {
+        // The file is one function expression; Prettier ends it with `;`.
+        let function = DOM.trim_end().trim_end_matches(';');
+        let json = self
+            .evaluate(context, format!("({function})({operation:?}, {argument})"))
+            .await?;
+        from_page_json(&json).map_err(|e| engine(format!("invalid page script result: {e}")))
+    }
+
+    /// The ref's number and whether this tab issued it before, for telling
+    /// a stale ref from an unknown one.
+    fn number(&self, context: &str, r: &str) -> Result<(u64, bool)> {
+        let number = ref_number(r).ok_or_else(|| EngineError::UnknownRef(r.to_owned()))?;
+        Ok((number, self.page(context, |p| p.was_issued(number))?))
+    }
+
+    async fn input(&self, context: &str, r: &str, operation: &str, argument: Value) -> Result<()> {
+        let (number, issued) = self.number(context, r)?;
+        let mut argument = argument;
+        argument
+            .as_array_mut()
+            .expect("an argument list")
+            .insert(0, number.into());
+        match self.dom(context, operation, argument).await? {
+            InputResult::Ok => Ok(()),
+            InputResult::Stale => Err(stale(r, issued)),
+            InputResult::Hidden => Err(EngineError::NotInteractable(
+                r.to_owned(),
+                "element has no visible box".into(),
+            )),
+            InputResult::Rejected { reason } => {
+                Err(EngineError::NotInteractable(r.to_owned(), reason))
+            }
+        }
+    }
+
+    async fn keys(&self, context: &str, actions: Vec<Value>) -> Result<()> {
+        let params = json!({
+            "context": context,
+            "actions": [{ "type": "key", "id": "keyboard", "actions": actions }],
+        });
+        self.bidi.call("input.performActions", params, CALL).await?;
+        self.bidi
+            .call("input.releaseActions", json!({ "context": context }), CALL)
+            .await?;
+        Ok(())
+    }
+
+    async fn snapshot_of(&self, tab: &TabId, root: Option<&str>) -> Result<PageSnapshot> {
+        let context = self.context(tab)?;
+        let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
+        let root = root
+            .map(|r| self.number(&context, r).map(|n| (r, n)))
+            .transpose()?;
+        let first = self.next_ref.fetch_add(REF_BATCH, Ordering::Relaxed);
+        if first > MAX_JS_INTEGER - REF_BATCH {
+            return Err(engine("page reference space exhausted"));
+        }
+        let argument = match root {
+            Some((_, (number, _))) => json!([first, number]),
+            None => json!(first),
+        };
+        let projection: Projection = self.dom(&context, "snapshot", argument).await?;
+        if self.page(&context, |p| p.revision)? != revision {
+            return Err(engine("page changed during snapshot; retry"));
+        }
+        if projection.stale {
+            let (r, (_, issued)) = root.expect("only a rooted snapshot is stale");
+            return Err(stale(r, issued));
+        }
+        if projection.issued > REF_BATCH {
+            return Err(engine("invalid snapshot reference count"));
+        }
+        if projection.issued > 0 {
+            let mut tabs = lock(&self.tabs);
+            if let Some(page) = tabs.0.get_mut(&context) {
+                if page.issued.len() == ISSUED_HISTORY {
+                    page.issued.pop_front();
+                }
+                page.issued.push_back(first..first + projection.issued);
+            }
+        }
+        Ok(PageSnapshot {
+            url,
+            text: projection.text,
+            revision,
+        })
+    }
+}
+
+fn ref_number(reference: &str) -> Option<u64> {
+    reference
+        .strip_prefix('e')
+        .and_then(|n| n.parse::<u64>().ok())
+        .filter(|n| *n > 0 && *n <= MAX_JS_INTEGER && reference == format!("e{n}"))
+}
+
+fn stale(r: &str, issued: bool) -> EngineError {
+    if issued {
+        EngineError::StaleRef(r.to_owned())
+    } else {
+        EngineError::UnknownRef(r.to_owned())
+    }
+}
+
+/// WebDriver key values for the named keys a [`Chord`] may end in.
+fn key_value(key: &str) -> &str {
+    match key {
+        "Enter" => "\u{E007}",
+        "Tab" => "\u{E004}",
+        "Backspace" => "\u{E003}",
+        "Delete" => "\u{E017}",
+        "Escape" => "\u{E00C}",
+        "ArrowLeft" => "\u{E012}",
+        "ArrowUp" => "\u{E013}",
+        "ArrowRight" => "\u{E014}",
+        "ArrowDown" => "\u{E015}",
+        "Home" => "\u{E011}",
+        "End" => "\u{E010}",
+        "PageUp" => "\u{E00E}",
+        "PageDown" => "\u{E00F}",
+        // A letter, a digit or the space: the character itself.
+        other => other,
+    }
+}
+
+/// Key actions pressing `chord`: modifiers down, the key, modifiers up.
+fn chord_actions(chord: &Chord) -> Vec<Value> {
+    // The page runs on this machine's platform.
+    let modifiers = chord.modifiers(cfg!(target_os = "macos"));
+    let held: Vec<&str> = [
+        (CONTROL, "\u{E009}"),
+        (ALT, "\u{E00A}"),
+        (META, "\u{E03D}"),
+        (SHIFT, "\u{E008}"),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| modifiers & bit != 0)
+    .map(|(_, value)| value)
+    .collect();
+    let key = key_value(&chord.key.key);
+    let down = held
+        .iter()
+        .chain([&key])
+        .map(|v| json!({ "type": "keyDown", "value": v }));
+    let up = held
+        .iter()
+        .rev()
+        .map(|v| json!({ "type": "keyUp", "value": v }));
+    down.chain([json!({ "type": "keyUp", "value": key })])
+        .chain(up)
+        .collect()
+}
+
+impl Context for FirefoxContext {
+    async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
+        let params = json!({ "type": "tab", "userContext": self.user_context });
+        let created = self
+            .bidi
+            .call("browsingContext.create", params, CALL)
+            .await?;
+        let context = created["context"]
+            .as_str()
+            .ok_or_else(|| engine("browsingContext.create gave no context"))?
+            .to_owned();
+        lock(&self.tabs).0.insert(
+            context.clone(),
+            Page {
+                url: "about:blank".into(),
+                revision: 1,
+                ..Page::default()
+            },
+        );
+        let tab = {
+            let mut opened = lock(&self.opened);
+            opened.1 += 1;
+            let tab = TabId(format!("t{}", opened.1));
+            opened.0.push((tab.clone(), context));
+            tab
+        };
+        if let Some(url) = url
+            && let Err(e) = self.navigate(&tab, url).await
+        {
+            let _ = self.close_tab(&tab).await;
+            return Err(e);
+        }
+        Ok(tab)
+    }
+
+    async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
+        let context = self.context(tab)?;
+        let (title, can_go_back, can_go_forward): (String, bool, bool) =
+            from_page_json(&self.evaluate(&context, TAB_INFO.to_owned()).await?)
+                .map_err(|e| engine(format!("invalid tab info: {e}")))?;
+        let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
+        Ok(TabInfo {
+            url,
+            title,
+            revision,
+            can_go_back,
+            can_go_forward,
+        })
+    }
+
+    async fn list_tabs(&self) -> Result<Vec<(TabId, TabInfo)>> {
+        let ids: Vec<TabId> = lock(&self.opened)
+            .0
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut tabs = Vec::new();
+        for id in ids {
+            match self.tab_info(&id).await {
+                Ok(info) => tabs.push((id, info)),
+                Err(EngineError::UnknownTab(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(tabs)
+    }
+
+    async fn close_tab(&self, tab: &TabId) -> Result<()> {
+        let context = self.context(tab)?;
+        lock(&self.opened).0.retain(|(id, _)| id != tab);
+        lock(&self.tabs).0.remove(&context);
+        self.bidi
+            .call("browsingContext.close", json!({ "context": context }), CALL)
+            .await?;
+        Ok(())
+    }
+
+    async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
+        let context = self.context(tab)?;
+        let params = json!({ "context": context, "url": url, "wait": "complete" });
+        match self
+            .bidi
+            .call("browsingContext.navigate", params, LOAD)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(EngineError::Engine(message)) => Err(EngineError::NavigationFailed(message)),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
+        self.snapshot_of(tab, None).await
+    }
+
+    async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
+        self.snapshot_of(tab, Some(r)).await
+    }
+
+    async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
+        let context = self.context(tab)?;
+        self.input(&context, r, "click", json!([])).await
+    }
+
+    async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
+        let context = self.context(tab)?;
+        self.input(&context, r, "type", json!([text])).await
+    }
+
+    async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
+        let context = self.context(tab)?;
+        if let Some(r) = r {
+            self.input(&context, r, "focus", json!([])).await?;
+        }
+        self.keys(&context, chord_actions(key)).await
+    }
+
+    async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
+        let context = self.context(tab)?;
+        // Focus and select all of the field, then replace the selection.
+        self.input(&context, r, "fill", json!([])).await?;
+        if text.is_empty() {
+            let delete = [
+                json!({ "type": "keyDown", "value": "\u{E017}" }),
+                json!({ "type": "keyUp", "value": "\u{E017}" }),
+            ];
+            self.keys(&context, delete.to_vec()).await?;
+        } else {
+            self.input(&context, r, "type", json!([text])).await?;
+        }
+        let (number, issued) = self.number(&context, r)?;
+        match self.dom(&context, "value", json!(number)).await? {
+            ValueResult::Ok { value } => Ok(value),
+            ValueResult::Stale => Err(stale(r, issued)),
+        }
+    }
+
+    async fn select_option(&self, tab: &TabId, r: &str, option: &str) -> Result<SelectedOption> {
+        let context = self.context(tab)?;
+        let (number, issued) = self.number(&context, r)?;
+        match self
+            .dom(&context, "select_option", json!([number, option]))
+            .await?
+        {
+            SelectResult::Ok { value, label } => Ok(SelectedOption { value, label }),
+            SelectResult::Stale => Err(stale(r, issued)),
+            SelectResult::Rejected { reason } => {
+                Err(EngineError::NotInteractable(r.to_owned(), reason))
+            }
+        }
+    }
+
+    async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
+        let context = self.context(tab)?;
+        let revision = self.page(&context, |p| p.revision)?;
+        let mut params = json!({ "context": context, "origin": "viewport" });
+        match area {
+            Area::Viewport => {}
+            Area::FullPage => params["origin"] = json!("document"),
+            Area::Element(r) => {
+                let (number, issued) = self.number(&context, r)?;
+                let measure = format!("({ELEMENT_BOX})({number})");
+                let found = from_page_json(&self.evaluate(&context, measure).await?)
+                    .map_err(|e| engine(format!("invalid element box: {e}")))?;
+                let [x, y, width, height] = match found {
+                    BoxResult::Ok { rect } => rect,
+                    BoxResult::Stale => return Err(stale(r, issued)),
+                    BoxResult::Hidden => {
+                        return Err(EngineError::NotInteractable(
+                            r.clone(),
+                            "element has no visible box".into(),
+                        ));
+                    }
+                };
+                params["clip"] =
+                    json!({ "type": "box", "x": x, "y": y, "width": width, "height": height });
+            }
+        }
+        let shot = self
+            .bidi
+            .call("browsingContext.captureScreenshot", params, CALL)
+            .await?;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(shot["data"].as_str().unwrap_or_default())
+            .map_err(|e| engine(format!("invalid screenshot data: {e}")))?;
+        if self.page(&context, |p| p.revision)? != revision {
+            return Err(engine("page changed during screenshot; retry"));
+        }
+        Ok(Screenshot {
+            png,
+            revision,
+            element: None,
+        })
+    }
+
+    async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {
+        let context = self.context(tab)?;
+        self.page(&context, |p| Recorded {
+            entries: p.console.iter().cloned().collect(),
+            missed_events: false,
+        })
+    }
+
+    async fn network(&self, tab: &TabId) -> Result<Recorded<NetworkRequest>> {
+        let context = self.context(tab)?;
+        self.page(&context, |p| Recorded {
+            entries: p.requests.iter().cloned().collect(),
+            missed_events: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chord_presses_its_modifiers_around_the_key() {
+        let actions = chord_actions(&"Control+Shift+a".parse().unwrap());
+        let values: Vec<(&str, &str)> = actions
+            .iter()
+            .map(|a| (a["type"].as_str().unwrap(), a["value"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("keyDown", "\u{E009}"),
+                ("keyDown", "\u{E008}"),
+                ("keyDown", "A"),
+                ("keyUp", "A"),
+                ("keyUp", "\u{E008}"),
+                ("keyUp", "\u{E009}"),
+            ]
+        );
+        let enter = chord_actions(&"Enter".parse().unwrap());
+        assert_eq!(enter[0]["value"], "\u{E007}");
+    }
+
+    #[test]
+    fn events_of_frames_and_unknown_contexts_are_ignored() {
+        let mut tabs = Tabs::default();
+        tabs.0.insert("top".into(), Page::default());
+        let commit = |context: &str| json!({ "context": context, "url": "https://a.test/" });
+        record(
+            &mut tabs,
+            "browsingContext.navigationCommitted",
+            &commit("frame"),
+        );
+        assert_eq!(tabs.0["top"].revision, 0);
+        record(
+            &mut tabs,
+            "browsingContext.navigationCommitted",
+            &commit("top"),
+        );
+        assert_eq!(
+            (tabs.0["top"].revision, tabs.0["top"].url.as_str()),
+            (1, "https://a.test/")
+        );
+    }
+
+    #[test]
+    fn a_request_gets_its_outcome_and_logs_stay_bounded() {
+        let mut tabs = Tabs::default();
+        tabs.0.insert("top".into(), Page::default());
+        let request = json!({ "request": "r1", "method": "GET", "url": "https://a.test/x" });
+        record(
+            &mut tabs,
+            "network.beforeRequestSent",
+            &json!({ "context": "top", "request": request }),
+        );
+        record(
+            &mut tabs,
+            "network.responseCompleted",
+            &json!({ "context": "top", "request": request,
+                    "response": { "status": 404, "mimeType": "text/html" } }),
+        );
+        let entry = &tabs.0["top"].requests[0];
+        assert_eq!(
+            (entry.status, entry.mime_type.as_deref()),
+            (Some(404), Some("text/html"))
+        );
+        assert_eq!(entry.resource_type, "other");
+        for n in 0..MAX_ENTRIES + 5 {
+            let log =
+                json!({ "source": { "context": "top" }, "level": "warn", "text": n.to_string() });
+            record(&mut tabs, "log.entryAdded", &log);
+        }
+        let console = &tabs.0["top"].console;
+        assert_eq!(console.len(), MAX_ENTRIES);
+        assert_eq!(console[0].text, "5");
+        assert_eq!(console[0].level, Level::Warning);
+    }
+}

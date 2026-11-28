@@ -1,0 +1,228 @@
+//! The pinned Firefox, downloaded on first run, against local fixtures.
+
+use std::time::Duration;
+
+use clast_browser_engine::{Area, Context, Engine, EngineError, Level};
+use clast_browser_engine_chromium::default_cache_dir;
+use clast_browser_engine_firefox::{Firefox, ensure_firefox};
+
+#[path = "../../../tests/support/parity.rs"]
+mod parity;
+
+fn fixture(name: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join(name)
+        .canonicalize()
+        .expect("find fixture");
+    format!("file://{}", path.display())
+}
+
+async fn firefox() -> Firefox {
+    let exe = tokio::task::spawn_blocking(|| ensure_firefox(&default_cache_dir()))
+        .await
+        .unwrap()
+        .expect("install the pinned Firefox");
+    Firefox::launch(&exe).await.expect("start Firefox")
+}
+
+/// The ref of the first snapshot line that starts with `line`.
+fn ref_of(snapshot: &str, line: &str) -> String {
+    let found = snapshot
+        .lines()
+        .find(|l| l.trim_start().trim_start_matches("- ").starts_with(line))
+        .unwrap_or_else(|| panic!("no {line:?} in\n{snapshot}"));
+    let start = found.find("[ref=").expect("a ref") + 5;
+    found[start..].split(']').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn snapshots_read_and_act_like_every_other_engine() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    parity::assert_parity("firefox", &context, fixture).await;
+}
+
+/// Serves `fixtures/` over HTTP on a loopback port; the origin.
+async fn serve_fixtures() -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let root = root.clone();
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.ok()?;
+                let path = line.split(' ').nth(1)?.trim_start_matches('/').to_owned();
+                // Read the headers so the browser sees a clean close.
+                let mut header = String::new();
+                while stream.read_line(&mut header).await.ok()? > 2 {
+                    header.clear();
+                }
+                let file = (!path.contains("..")).then(|| std::fs::read(root.join(&path)).ok());
+                let response = match file.flatten() {
+                    Some(body) => [
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes(),
+                        body,
+                    ]
+                    .concat(),
+                    None => b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_vec(),
+                };
+                stream.get_mut().write_all(&response).await.ok()
+            });
+        }
+    });
+    origin
+}
+
+#[tokio::test]
+async fn an_agent_fills_presses_and_clicks_in_a_page() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let tab = context
+        .open_tab(Some(&fixture("editing.html")))
+        .await
+        .unwrap();
+    let info = context.tab_info(&tab).await.unwrap();
+    assert_eq!(info.title, "Editing");
+    assert!(info.url.ends_with("editing.html"), "{}", info.url);
+
+    let page = context.snapshot(&tab).await.unwrap();
+    let name = ref_of(&page.text, r#"textbox "Name""#);
+    let shot = context
+        .screenshot(&tab, &Area::Element(name.clone()))
+        .await
+        .unwrap();
+    let field = png::Decoder::new(std::io::Cursor::new(&shot.png))
+        .read_info()
+        .unwrap();
+    assert!(
+        (10..400).contains(&field.info().width),
+        "{}",
+        field.info().width
+    );
+    assert_eq!(context.fill(&tab, &name, "Ada").await.unwrap(), "Ada");
+    assert_eq!(context.fill(&tab, &name, "").await.unwrap(), "");
+    let code = ref_of(&page.text, r#"textbox "Code""#);
+    context.type_text(&tab, &code, "abc").await.unwrap();
+    assert_eq!(context.fill(&tab, &code, "xy").await.unwrap(), "XY");
+
+    context.fill(&tab, &name, "Grace").await.unwrap();
+    context
+        .press(&tab, Some(&name), &"Enter".parse().unwrap())
+        .await
+        .unwrap();
+    let after = context.snapshot(&tab).await.unwrap();
+    assert!(after.text.contains("Submitted Grace"), "{}", after.text);
+    assert!(after.text.contains("trusted Enter"), "{}", after.text);
+    assert!(!after.text.contains("untrusted"), "{}", after.text);
+
+    let agree = ref_of(&after.text, r#"checkbox "Agree""#);
+    context.click(&tab, &agree).await.unwrap();
+    let checked = context.snapshot(&tab).await.unwrap();
+    assert!(
+        checked.text.contains(r#"checkbox "Agree" [checked]"#),
+        "{}",
+        checked.text
+    );
+
+    // A new document makes the old refs stale, never unknown.
+    context
+        .navigate(&tab, &fixture("editing.html"))
+        .await
+        .unwrap();
+    let revision = context.tab_info(&tab).await.unwrap().revision;
+    assert!(revision > page.revision);
+    match context.click(&tab, &agree).await {
+        Err(EngineError::StaleRef(r)) => assert_eq!(r, agree),
+        other => panic!("expected a stale ref, got {other:?}"),
+    }
+    match context.click(&tab, "e999999999").await {
+        Err(EngineError::UnknownRef(_)) => {}
+        other => panic!("expected an unknown ref, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn screenshots_console_and_network_are_read_from_the_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    // Firefox reports network events for HTTP, not for file: URLs.
+    let origin = serve_fixtures().await;
+    let tab = context
+        .open_tab(Some(&format!("{origin}/evidence.html")))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let console = context.console(&tab).await.unwrap().entries;
+    let has = |level, text: &str| {
+        console
+            .iter()
+            .any(|m| m.level == level && m.text.contains(text))
+    };
+    assert!(has(Level::Info, "hello from evidence"), "{console:?}");
+    assert!(has(Level::Warning, "careful"), "{console:?}");
+    assert!(has(Level::Error, "thrown from evidence"), "{console:?}");
+    let requests = context.network(&tab).await.unwrap().entries;
+    let status = |path: &str| {
+        requests
+            .iter()
+            .find(|r| r.url.ends_with(path))
+            .and_then(|r| r.status)
+    };
+    assert_eq!(status("/evidence.html"), Some(200), "{requests:?}");
+    assert_eq!(status("/missing.json"), Some(404), "{requests:?}");
+
+    for area in [Area::Viewport, Area::FullPage] {
+        let shot = context.screenshot(&tab, &area).await.unwrap();
+        let image = png::Decoder::new(std::io::Cursor::new(&shot.png))
+            .read_info()
+            .unwrap();
+        assert!(image.info().width > 100, "{area:?}");
+    }
+}
+
+#[tokio::test]
+async fn contexts_keep_their_own_tabs_and_a_killed_browser_says_so() {
+    let firefox = firefox().await;
+    let (a, b) = (
+        firefox.create_context().await.unwrap(),
+        firefox.create_context().await.unwrap(),
+    );
+    let tab = a.open_tab(None).await.unwrap();
+    assert_eq!(a.list_tabs().await.unwrap().len(), 1);
+    assert!(b.list_tabs().await.unwrap().is_empty());
+    a.close_tab(&tab).await.unwrap();
+    assert!(matches!(
+        a.tab_info(&tab).await,
+        Err(EngineError::UnknownTab(_))
+    ));
+
+    let tab = b.open_tab(None).await.unwrap();
+    assert!(!firefox.exited());
+    // The same signal the service watches for a crash.
+    let pid = firefox.pid().expect("a running browser");
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !firefox.exited() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the engine notices the browser is gone");
+    let err = b.snapshot(&tab).await.unwrap_err();
+    assert!(matches!(err, EngineError::Crashed(_)), "{err:?}");
+}
