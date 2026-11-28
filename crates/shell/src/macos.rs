@@ -22,10 +22,10 @@ use std::time::{Duration, Instant};
 use clast_browser_sdk::{Endpoint, Error, ErrorCode, Event, Role, Tab};
 use clast_browser_view::{AgentCursorState, AppKitHost, Error as ViewError, ViewEvent};
 use gpui::{
-    App, AppContext as _, Bounds, Context, Entity, EntityInputHandler, FocusHandle, Focusable as _,
-    KeyBinding, Menu, MenuItem, OsAction, Render, ScrollHandle, SharedString, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*,
-    px, size,
+    App, AppContext as _, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Focusable as _, KeyBinding, Menu, MenuItem, OsAction, Render, ScrollHandle,
+    SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
+    canvas, div, point, prelude::*, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Placement, Root, Sizable as _,
@@ -46,7 +46,7 @@ use self::{
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
     pairing::{JOINED_NOTICE_FOR, PairingCommand, PairingUi, PairingUpdate},
     sessions::{SessionCommand, SessionsUi},
-    watch::{FrameSlot, Stream, WatchStart, WatchUpdate, WatchView, Watching},
+    watch::{FrameSlot, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching},
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::sleep::IdleTabs;
@@ -596,6 +596,8 @@ pub struct Shell {
     /// The headless tab shown live in the page area, if any (#9).
     watching: Option<Watching>,
     watch_view: WatchView,
+    /// The watched page's text input (#14).
+    page_keys: Entity<PageKeys>,
     /// A request's session and tab to show once the session list allows
     /// it (#11).
     reveal: Option<(String, crate::alerts::Target)>,
@@ -675,6 +677,8 @@ impl Shell {
                 .as_deref()
                 .map(|dir| dir.join(AGENT_CURSOR_FILE)),
         );
+        let watch_view = WatchView::default();
+        let page_keys = cx.new(|cx| PageKeys::new(watch_view.keys(), window, cx));
         Self {
             frame: Frame::default(),
             address,
@@ -714,7 +718,8 @@ impl Shell {
                 ..SessionsUi::default()
             },
             watching: None,
-            watch_view: WatchView::default(),
+            watch_view,
+            page_keys,
             reveal: None,
             workspace: None,
             preferences,
@@ -1066,10 +1071,20 @@ impl Shell {
                 return;
             }
             Update::Watch(slot, update) => {
-                // Keys go to the driven page: no field of the window looks
+                // Keys go to the driven page, through the window's input
+                // method ([`PageKeys`]): no field of the window looks
                 // focused meanwhile.
-                if matches!(update, WatchUpdate::Driving) {
-                    window.blur(cx);
+                // A click answered after the person moved on to another
+                // field leaves the focus where they put it.
+                let landed = matches!(
+                    update,
+                    WatchUpdate::Driving | WatchUpdate::Clicked | WatchUpdate::Dialog(..)
+                );
+                if landed && self.watch_view.page_has_keys() {
+                    focus_chrome(window);
+                    let focus = self.page_keys.read(cx).focus.clone();
+                    focus.focus(window, cx);
+                    self.watch_view.keys_given();
                 }
                 self.watch_update(&slot, update);
                 cx.notify();
@@ -1159,6 +1174,9 @@ impl Shell {
         let driving = self.driving();
         self.watch_view
             .layout(window, bounds, frame.as_ref(), drive.as_ref(), driving);
+        self.page_keys.update(cx, |keys, _| {
+            keys.set_drive(drive.filter(|_| frame.is_some()))
+        });
         if let Err(error) = self.page.layout(window, bounds, active, covered) {
             self.inspection_failed(&error);
             cx.notify();
@@ -1512,6 +1530,9 @@ impl Render for Shell {
             .or_else(|| active.and_then(|tab| tab.navigation_error.clone()));
         let theme = cx.theme().clone();
         let shell = cx.entity().downgrade();
+        let page_keys = self.watching.is_some().then(|| self.page_keys.clone());
+        // In the focus tree, so the watched page's text input sees its blur.
+        let page_keys_focus = self.page_keys.read(cx).focus.clone();
         div()
             .size_full()
             .flex()
@@ -1772,6 +1793,7 @@ impl Render for Shell {
                             .child(
                                 div()
                                     .id("page-area")
+                                    .track_focus(&page_keys_focus)
                                     .flex_1()
                                     .min_h_0()
                                     .min_w_0()
@@ -1784,6 +1806,12 @@ impl Render for Shell {
                                         canvas(
                                             |_, _, _| (),
                                             move |bounds, (), window, cx| {
+                                                if let Some(keys) = page_keys {
+                                                    let focus = keys.read(cx).focus.clone();
+                                                    let handler =
+                                                        ElementInputHandler::new(bounds, keys);
+                                                    window.handle_input(&focus, handler, cx);
+                                                }
                                                 window.defer(cx, move |window, cx| {
                                                     let _ = shell.update(cx, |shell, cx| {
                                                         shell.layout_page(window, bounds, cx);
@@ -2061,6 +2089,61 @@ mod tests {
                 assert!(shell.sessions.open, "the section stays open");
             })
             .unwrap();
+    }
+
+    /// #14: a dead key's composition left in the watched page is cancelled
+    /// there once the window's focus moves to another field.
+    #[gpui::test]
+    fn leaving_the_watched_page_mid_composition_cancels_it(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, _, cx| {
+                shell.connected = true;
+                let banner = "Watching w1 · Chromium".to_owned();
+                shell.watch_tab("w1".into(), Tab("t1".into()), banner, cx);
+            })
+            .unwrap();
+        let Ok(Command::Watch(mut start)) = commands.try_recv() else {
+            panic!("expected a watch start");
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                start.slot.put(watch::Frame {
+                    image: Arc::from(&b"png"[..]),
+                    css_size: Some([800.0, 600.0]),
+                });
+                let frame = WatchUpdate::Frame;
+                shell.update(Update::Watch(start.slot.clone(), frame), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                // An inactive window reports no focus path, so no blur.
+                window.activate_window();
+                let keys = shell.page_keys.clone();
+                keys.read(cx).focus.clone().focus(window, cx);
+                keys.update(cx, |keys, cx| {
+                    keys.replace_and_mark_text_in_range(None, "^", None, window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                shell.address.read(cx).focus_handle(cx).focus(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            start.drive.try_recv(),
+            Ok(watch::DriveCommand::CancelComposition)
+        );
     }
 
     /// #9: a watch shows only its own stream's newest frame, and ends when

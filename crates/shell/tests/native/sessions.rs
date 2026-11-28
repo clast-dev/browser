@@ -155,11 +155,16 @@ fn send_mouse_down(view: &NSView) {
 
 /// A key press through the app's event dispatch, as [`send_mouse_down`].
 fn send_key(window: &NSWindow, text: &str, code: u16) {
+    send_chord(window, text, code, NSEventModifierFlags::empty());
+}
+
+/// [`send_key`] with modifier keys held.
+fn send_chord(window: &NSWindow, text: &str, code: u16, held: NSEventModifierFlags) {
     let chars = NSString::from_str(text);
     let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
         NSEventType::KeyDown,
         NSPoint::ZERO,
-        NSEventModifierFlags::empty(),
+        held,
         0.,
         window.windowNumber(),
         None,
@@ -170,6 +175,34 @@ fn send_key(window: &NSWindow, text: &str, code: u16) {
     )
     .unwrap();
     NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
+}
+
+/// Waits until the page's one field holds `want`, as the agent reads it;
+/// `Err` with the last snapshot when it does not within 5 s.
+async fn field_value(
+    env: &Env<'_>,
+    mut agent: Client,
+    tab: &Tab,
+    want: &str,
+) -> (Client, Result<(), String>) {
+    let (tab, line) = (
+        tab.clone(),
+        format!(r#"textbox "Field" [ref=e1]: "{want}""#),
+    );
+    env.runtime
+        .spawn(async move {
+            for _ in 0..200 {
+                let text = agent.snapshot(&tab).await.unwrap().content.text;
+                if text.contains(&line) {
+                    return (agent, Ok(()));
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let text = agent.snapshot(&tab).await.unwrap().content.text;
+            (agent, Err(text))
+        })
+        .await
+        .unwrap()
 }
 
 fn capture(window: &NSWindow, name: &str) {
@@ -325,31 +358,24 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     native.orderFrontRegardless();
     let view = wait_for(cx, "the watch view", |_| watch_view(&native)).await;
     send_mouse_down(&view);
+    // #14: typed before the service has answered the click, the keys
+    // wait for the page's text input and then reach the page in order.
+    assert!(!cx.read_entity(&env.shell, |shell, _| shell.driving()));
+    for (text, code) in [("h", 4), ("i", 34)] {
+        send_key(&native, text, code);
+    }
     wait_for(cx, "the person to drive the tab", |cx| {
         cx.read_entity(&env.shell, |shell, _| shell.driving().then_some(()))
     })
     .await;
-    for (text, code) in [("h", 4), ("i", 34)] {
-        send_key(&native, text, code);
-    }
-    let (agent, value) = {
-        let (tab, mut agent) = (tab.clone(), agent);
-        env.runtime
-            .spawn(async move {
-                for _ in 0..200 {
-                    let text = agent.snapshot(&tab).await.unwrap().content.text;
-                    if text.contains(r#"textbox "Field" [ref=e1]: "hi""#) {
-                        return (agent, Ok(()));
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                let text = agent.snapshot(&tab).await.unwrap().content.text;
-                (agent, Err(text))
-            })
-            .await
-            .unwrap()
-    };
+    let (agent, value) = field_value(&env, agent, &tab, "hi").await;
     value.unwrap_or_else(|text| panic!("the keys did not reach the page:\n{text}"));
+    // #14: ⌘A selects the field's text in the page, and the next key,
+    // through the window's input method, replaces it.
+    send_chord(&native, "a", 0, NSEventModifierFlags::Command);
+    send_key(&native, "x", 7);
+    let (agent, value) = field_value(&env, agent, &tab, "x").await;
+    value.unwrap_or_else(|text| panic!("⌘A did not select the field's text:\n{text}"));
     let (agent, refused) = navigate(&env, agent, &tab, &page("agent")).await;
     let refused = refused.expect_err("the agent navigated a driven tab");
     assert_eq!(

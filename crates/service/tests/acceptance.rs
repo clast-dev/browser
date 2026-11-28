@@ -6261,6 +6261,346 @@ async fn a_person_types_into_a_watched_tab_and_submits_its_form() {
     agent.navigate(&tab, &page).await.unwrap();
 }
 
+/// Waits until `tab` shows `url`, the form's submission.
+async fn until_url(agent: &mut Client, tab: &Tab, url: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = agent.tab_info(tab).await.unwrap().url;
+        if now == url {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the form was not submitted: {now}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+// #14: the shell's input path sends what macOS's input method reports for a
+// German layout: ü and ß as keys of their own, the dead ^ as a composition
+// that the next key commits.
+#[tokio::test]
+async fn german_typing_with_a_dead_key_gives_the_exact_text_and_submits() {
+    use clast_browser_sdk::DriveInput;
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = format!("{base}/drive-form.html");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let text = |t: &str| DriveInput::Text { text: t.into() };
+    let mut inputs = vec![DriveInput::Click {
+        x: 120.0,
+        y: 55.0,
+        count: 1,
+    }];
+    inputs.extend(["G", "r", "ü", "ß", "e", " "].map(text));
+    inputs.push(DriveInput::Compose { text: "^".into() });
+    for input in inputs {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    // The composition shows in the field before anything commits it.
+    let shown = snapshot_with(&mut agent, &tab, r#"textbox "Query""#).await;
+    assert!(
+        shown.contains(r#"textbox "Query" [ref=e1]: "Grüße ^""#),
+        "the dead key's accent did not show as a composition:\n{shown}"
+    );
+    for input in [
+        text("^ä"),
+        DriveInput::Key {
+            key: "Enter".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    let submitted = format!("{page}?q=Gr%C3%BC%C3%9Fe+%5E%C3%A4&pick=One&day=");
+    until_url(&mut agent, &tab, &submitted).await;
+}
+
+#[tokio::test]
+async fn select_all_copy_cut_and_paste_in_a_driven_field() {
+    use clast_browser_sdk::DriveInput;
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = format!("{base}/drive-form.html");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text {
+            text: "copy me".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    let copied = driver.drive_copy(&session, &tab, false).await.unwrap();
+    assert_eq!(copied, "", "nothing is selected yet");
+    let select_all = DriveInput::Key {
+        key: "Mod+A".into(),
+    };
+    driver.drive(&session, &tab, select_all).await.unwrap();
+    let copied = driver.drive_copy(&session, &tab, false).await.unwrap();
+    assert_eq!(copied, "copy me");
+    let cut = driver.drive_copy(&session, &tab, true).await.unwrap();
+    assert_eq!(cut, "copy me");
+    let paste = DriveInput::Paste {
+        text: "pasted text".into(),
+    };
+    driver.drive(&session, &tab, paste).await.unwrap();
+    let enter = DriveInput::Key {
+        key: "Enter".into(),
+    };
+    driver.drive(&session, &tab, enter).await.unwrap();
+    // The cut emptied the field: only the pasted text is submitted.
+    let submitted = format!("{page}?q=pasted+text&pick=One&day=");
+    until_url(&mut agent, &tab, &submitted).await;
+}
+
+#[tokio::test]
+async fn copy_and_cut_read_the_field_focused_inside_a_frame() {
+    use clast_browser_sdk::DriveInput;
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = format!("{base}/drive-frame.html");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    // The frame's document loads after the parent's.
+    snapshot_with(&mut agent, &tab, "Query").await;
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    // The frame sits at the page's corner: its query field spans
+    // 20..220 x 40..70 CSS px of the page too.
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text {
+            text: "framed".into(),
+        },
+        DriveInput::Key {
+            key: "Mod+A".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    let copied = driver.drive_copy(&session, &tab, false).await.unwrap();
+    assert_eq!(copied, "framed");
+    let cut = driver.drive_copy(&session, &tab, true).await.unwrap();
+    assert_eq!(cut, "framed");
+    let after = driver.drive_copy(&session, &tab, false).await.unwrap();
+    assert_eq!(after, "", "the cut emptied the framed field");
+
+    // The second frame's field (300 px lower) handles the paste event
+    // itself: it gets the event, cancels it and pastes upper case.
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 355.0,
+            count: 1,
+        },
+        DriveInput::Paste {
+            text: "shout".into(),
+        },
+        DriveInput::Key {
+            key: "Mod+A".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    let pasted = driver.drive_copy(&session, &tab, false).await.unwrap();
+    assert_eq!(pasted, "SHOUT", "the framed field's paste handler ran");
+}
+
+/// Hand back after a paste cancels any composition still open, and the
+/// cancel leaves committed, selected text alone when none is.
+#[tokio::test]
+async fn hand_back_after_a_paste_keeps_the_committed_text() {
+    use clast_browser_sdk::DriveInput;
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = format!("{base}/drive-form.html");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text { text: "ab".into() },
+        DriveInput::Compose { text: "^".into() },
+        DriveInput::Paste { text: "x".into() },
+        DriveInput::Key {
+            key: "Mod+A".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    driver.drive_end(&session, &tab).await.unwrap();
+    let shown = snapshot_with(&mut agent, &tab, r#"textbox "Query""#).await;
+    assert!(
+        shown.contains(r#"textbox "Query" [ref=e1]: "abx""#),
+        "the hand back's cancel changed committed text:\n{shown}"
+    );
+
+    // A composition still open at Hand back is cancelled: the agent gets
+    // only the committed text.
+    let fresh = agent.open_tab(Some(&page)).await.unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text { text: "ok".into() },
+        DriveInput::Compose { text: "^".into() },
+    ] {
+        driver.drive(&session, &fresh, input).await.unwrap();
+    }
+    driver.drive_end(&session, &fresh).await.unwrap();
+    let shown = snapshot_with(&mut agent, &fresh, r#"textbox "Query""#).await;
+    assert!(
+        shown.contains(r#"textbox "Query" [ref=e1]: "ok""#),
+        "the open composition outlived the hand back:\n{shown}"
+    );
+}
+
+/// A composition open when the page shows a dialog is still cancelled at
+/// Hand back, once the dialog is answered.
+#[tokio::test]
+async fn a_dialog_defers_the_hand_back_cancel_without_dropping_it() {
+    use clast_browser_sdk::DriveInput;
+    let service = Service::start().await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = "data:text/html,<body style='margin:0'><input aria-label=Field \
+                style='position:absolute;left:20px;top:40px;width:200px;height:30px' \
+                oninput=\"if(this.value.endsWith('^'))setTimeout(()=>alert('hold'),50)\">";
+    let tab = agent.open_tab(Some(page)).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text { text: "ok".into() },
+        DriveInput::Compose { text: "^".into() },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    // The alert opens while the composition shows; Hand back meanwhile.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    driver.drive_end(&session, &tab).await.unwrap();
+    // Answering proves the dialog was open through the hand back.
+    agent.answer_dialog(&tab, true, None).await.unwrap();
+    let shown = snapshot_with(&mut agent, &tab, r#"textbox "Field" [ref=e1]: "ok""#).await;
+    assert!(
+        shown.contains(r#"textbox "Field" [ref=e1]: "ok""#),
+        "the composition outlived the dialog and the hand back:\n{shown}"
+    );
+}
+
+/// An email field has no selection API, and a cut whose deletion opens a
+/// dialog still answers with what it cut.
+#[tokio::test]
+async fn copy_and_cut_in_an_email_field_whose_emptying_opens_a_dialog() {
+    use clast_browser_sdk::DriveInput;
+    let service = Service::start().await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = "data:text/html,<body style='margin:0'><input type=email aria-label=Mail \
+                style='position:absolute;left:20px;top:40px;width:200px;height:30px' \
+                oninput=\"if(!this.value)alert('emptied')\">";
+    let tab = agent.open_tab(Some(page)).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text {
+            text: "a@b.example".into(),
+        },
+        DriveInput::Key {
+            key: "Mod+A".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    let copied = driver.drive_copy(&session, &tab, false).await.unwrap();
+    assert_eq!(copied, "a@b.example");
+    let cut = driver.drive_copy(&session, &tab, true).await.unwrap();
+    assert_eq!(cut, "a@b.example", "the cut's text survives its dialog");
+}
+
+/// A paste into a cross-origin frame never shows the person's clipboard
+/// text to the parent document, which is another origin.
+#[tokio::test]
+async fn a_paste_into_a_cross_origin_frame_does_not_reach_the_parent() {
+    use clast_browser_sdk::DriveInput;
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = format!("{base}/drive-cross.html");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    // The frame's document loads after the parent's.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Paste {
+            text: "secret".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let title = agent.tab_info(&tab).await.unwrap().title.text;
+    assert_eq!(title, "Drive cross", "the parent saw the paste");
+}
+
 #[tokio::test]
 async fn a_driven_tab_is_never_unloaded_under_its_frame_stream() {
     use clast_browser_sdk::{DriveInput, FrameFormat};

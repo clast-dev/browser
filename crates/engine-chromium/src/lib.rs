@@ -241,18 +241,70 @@ const UPLOAD_COMMIT: &str = "function (attempt, files) {
 }";
 
 /// Called in an isolated world with the payload: sends the focused element,
-/// inside open shadow roots too, a cancelable `paste` event that carries it
-/// as `text/plain`. `insert` unless the page cancelled it.
+/// inside open shadow roots and same-origin frames too, a cancelable
+/// `paste` event that carries it as `text/plain`. `insert` unless the page
+/// cancelled it. A focused cross-origin frame, which this world cannot
+/// reach, gets no event: dispatched on its frame element, the payload
+/// would reach the parent document, a different origin. The text is still
+/// inserted where the focus is.
 const PASTE_EVENT: &str = "(text) => {
-    let target = document.activeElement ?? document.body ?? document.documentElement;
-    while (target.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
-    const clipboardData = new DataTransfer();
+    let doc = document;
+    let target = doc.activeElement ?? doc.body ?? doc.documentElement;
+    for (;;) {
+        if (target.shadowRoot?.activeElement) {
+            target = target.shadowRoot.activeElement;
+        } else if (target.tagName === 'IFRAME' || target.tagName === 'FRAME') {
+            if (!target.contentDocument) return 'insert';
+            doc = target.contentDocument;
+            target = doc.activeElement ?? doc.body ?? doc.documentElement;
+        } else {
+            break;
+        }
+    }
+    const view = doc.defaultView;
+    const clipboardData = new view.DataTransfer();
     clipboardData.setData('text/plain', text);
-    const event = new ClipboardEvent('paste', {
+    const event = new view.ClipboardEvent('paste', {
         clipboardData, bubbles: true, cancelable: true, composed: true,
     });
     return target.dispatchEvent(event) ? 'insert' : 'cancelled';
 }";
+
+/// Evaluated in an isolated world for a person's copy (#14): `[text,
+/// editable]`, the selected part of the focused field's value or else its
+/// document's selection, and whether that selection is in an editable
+/// place a cut may delete. Focus is followed into open shadow roots and
+/// same-origin frames; a focused cross-origin frame, which this world
+/// cannot read, copies nothing rather than the parent's selection. A
+/// password field copies nothing, as in a browser.
+const COPY_SELECTION: &str = "(() => {
+    let doc = document;
+    let focus = doc.activeElement;
+    for (;;) {
+        if (focus?.shadowRoot?.activeElement) {
+            focus = focus.shadowRoot.activeElement;
+        } else if (focus?.tagName === 'IFRAME' || focus?.tagName === 'FRAME') {
+            if (!focus.contentDocument) return ['', false];
+            doc = focus.contentDocument;
+            focus = doc.activeElement;
+        } else {
+            break;
+        }
+    }
+    const view = doc.defaultView;
+    const field = focus instanceof view.HTMLTextAreaElement || focus instanceof view.HTMLInputElement;
+    if (field) {
+        if (focus.type === 'password') return ['', false];
+        const editable = !focus.readOnly && !focus.disabled;
+        // Email and number fields have no selection API; Chromium's
+        // selection string still holds what is selected in them.
+        const text = focus.selectionStart === null
+            ? String(doc.getSelection())
+            : focus.value.slice(focus.selectionStart, focus.selectionEnd);
+        return [text, editable];
+    }
+    return [String(doc.getSelection()), !!focus?.isContentEditable];
+})()";
 
 /// Run on a field in an isolated world: the text it holds. An emptied
 /// editable element keeps a placeholder line break, which is no text.
@@ -680,6 +732,9 @@ struct Tab {
     /// A frame stream ([`Context::frames`]) runs; it and a recording share
     /// the tab's one screencast.
     streaming: AtomicBool,
+    /// A person's composition is open in the page (#14): an empty one,
+    /// sent with none open, would delete the selection instead.
+    composing: AtomicBool,
     /// The running element pick, if any ([`pick`]).
     picking: std::sync::Mutex<Option<pick::Picking>>,
     /// Starts and cancels of a pick take turns ([`pick`]).
@@ -1509,6 +1564,7 @@ impl Shared {
             tracing: Default::default(),
             recording: Mutex::default(),
             streaming: AtomicBool::default(),
+            composing: AtomicBool::default(),
             picking: Default::default(),
             pick_gate: Mutex::default(),
             held: Default::default(),
@@ -3063,6 +3119,9 @@ impl Context for ChromiumContext {
         {
             self.call(&tab, "Input.insertText", json!({ "text": text }))
                 .await?;
+            // Inserted text commits a composition; a cancelled paste
+            // leaves it open.
+            tab.composing.store(false, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -3452,7 +3511,11 @@ impl Context for ChromiumContext {
         Ok(())
     }
 
-    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<()> {
+    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Option<String>> {
+        if let DriveInput::Paste(text) = input {
+            // It takes the tab's turn itself.
+            return self.paste(tab, None, text).await.map(|()| None);
+        }
         let tab = self.tab(tab).await?;
         let busy = Arc::clone(&tab.busy).lock_owned().await;
         tab.mark_input();
@@ -3468,6 +3531,8 @@ impl Context for ChromiumContext {
                 self.call(&tab, mouse, button("mousePressed")).await?;
                 release.disarm();
                 self.call(&tab, mouse, button("mouseReleased")).await?;
+                // A click commits a composition, as in a browser.
+                tab.composing.store(false, Ordering::Relaxed);
             }
             DriveInput::Wheel([x, y], [dx, dy]) => {
                 let wheel =
@@ -3477,10 +3542,70 @@ impl Context for ChromiumContext {
             DriveInput::Text(text) => {
                 self.call(&tab, "Input.insertText", json!({ "text": text }))
                     .await?;
+                tab.composing.store(false, Ordering::Relaxed);
             }
-            DriveInput::Key(chord) => return self.press_keys(&tab, chord, busy).await,
+            DriveInput::Key(chord) => {
+                return self.press_keys(&tab, chord, busy).await.map(|()| None);
+            }
+            DriveInput::Compose(text) => {
+                // Cancelling with none open would delete the selection.
+                if text.is_empty() && !tab.composing.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                // The caret stays at the composition's end, in UTF-16 units.
+                let end = text.encode_utf16().count();
+                let compose = json!({ "text": text, "selectionStart": end, "selectionEnd": end });
+                let method = "Input.imeSetComposition";
+                match self.call(&tab, method, compose.clone()).await {
+                    // A cancel is teardown (a hand back): under a dialog it
+                    // is sent once the dialog closes, never dropped.
+                    Err(EngineError::DialogOpen(_)) if text.is_empty() => {
+                        self.after_dialog(&tab, method, compose);
+                    }
+                    reply => {
+                        reply?;
+                    }
+                }
+                tab.composing.store(!text.is_empty(), Ordering::Relaxed);
+            }
+            DriveInput::Paste(_) => unreachable!("pasted above"),
+            DriveInput::Copy { cut } => {
+                let context = self.isolated_world(&tab).await?;
+                let reply = self
+                    .call(
+                        &tab,
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": COPY_SELECTION,
+                            "contextId": context,
+                            "returnByValue": true,
+                        }),
+                    )
+                    .await;
+                if reply.is_err() {
+                    self.forget_world(&tab).await;
+                }
+                let reply = reply?;
+                let value = |i: usize| reply.pointer(&format!("/result/value/{i}")).cloned();
+                let (Some(Value::String(text)), Some(Value::Bool(editable))) = (value(0), value(1))
+                else {
+                    return Err(EngineError::Engine(
+                        "the selection could not be read".into(),
+                    ));
+                };
+                if *cut && editable && !text.is_empty() {
+                    let delete = "Backspace".parse().expect("a named key");
+                    match self.press_keys(&tab, &delete, busy).await {
+                        // The selection is gone: its text must still reach
+                        // the clipboard. The dialog shows on the next input.
+                        Ok(()) | Err(EngineError::DialogOpened(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                return Ok(Some(text));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn frames(&self, tab: &TabId) -> Result<FrameStream> {

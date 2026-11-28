@@ -1255,8 +1255,19 @@ The owner connection drives a headless tab of any session from its
 from `Endpoint::driver`) and hands it back with `drive_end`. Each `drive`
 sends one input at viewport CSS pixels: `click` at `x`, `y` (`count` 2 for
 the second click of a double-click), `wheel` at `x`, `y` by `delta_x`,
-`delta_y`, `text` (plain text where the page's focus is) or `key` (`Enter`,
-`Backspace`, `Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`).
+`delta_y`, `text` (plain text where the page's focus is; it commits a
+composition), `key`, `compose`, `paste` or `copy`. A `key` is `Enter`,
+`Backspace`, `Delete`, `Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`,
+`ArrowRight`, `Home`, `End`, `PageUp` or `PageDown`, optionally after `Mod+`, `Alt+` and `Shift+`, or `Mod+` with a
+capital letter for a page shortcut (`Mod+A`, `Mod+Shift+Z`); `Mod` is ⌘ on
+macOS and Ctrl elsewhere. `compose` shows its `text` at the focus as text
+being composed, as a dead key or an input method does, replacing the last
+composition (empty text cancels it). `paste` pastes `text` from the person's
+clipboard with a `paste` event the page may cancel. `copy` answers `copied`
+with the page's selected text (the focused field's selection, else the
+document's; a password field copies nothing), and with `cut` deletes a
+selection in an editable field. Clipboard shortcuts are never a `key`: the
+client reads and writes its own clipboard (SDK: `Client::drive_copy`).
 The first input takes the tab over for the connection as `takeover` does,
 with the same lease, events and refusals: the agent's call in flight
 finishes, a drag stops, then the input reaches the page once. Malformed

@@ -105,7 +105,7 @@ impl<C: Context> Context for Ctx<C> {
         trace_stop(tab: &TabId, out: &Path) -> TraceSummary;
         record_start(tab: &TabId, out: &Path) -> ();
         record_stop(tab: &TabId) -> Recording;
-        drive(tab: &TabId, input: &DriveInput) -> ();
+        drive(tab: &TabId, input: &DriveInput) -> Option<String>;
         frames(tab: &TabId) -> FrameStream;
         viewport(tab: &TabId) -> [f64; 2];
     }
