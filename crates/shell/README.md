@@ -43,7 +43,7 @@ clast-browser-shell -- --activate`).
 Pass `--background` to start the shell with no window and no Dock icon; it
 never becomes the active app. A globe item in the menu bar shows how many
 sessions are active and settled, lists each agent's open request for you,
-and has **Open Browser** and **Quit Clast Browser**. Opening a window adds the
+and has **Open Browser**, **Settings…** and **Quit Clast Browser**. Opening a window adds the
 Dock icon. Closing the last window keeps the shell running in the menu bar;
 quit it from the menu bar item or with **⌘Q**.
 
@@ -97,8 +97,12 @@ close the active tab. Quit with **⌘Q**. Stop a service you started in a
 terminal with **Ctrl+C**; stop one the shell started with
 `pkill -f 'clast-browser serve --socket'`.
 
-**Settings…** (**⌘,**, the app menu or the sidebar's gear) edits
-`settings.toml` and `agent-cursor.json`. Service settings the running service
+**Settings…** (**⌘,**, the app menu, the menu-bar item or the sidebar's gear) edits
+`settings.toml` and `agent-cursor.json`. Under Service, **Start at login**
+registers the app's launch agent with macOS, which then starts the shell
+with `--background` when you log in; macOS keeps that setting, and may ask
+you to allow it under System Settings → General → Login Items. It works in
+`Clast Browser.app` only, since a build run from `target` has no agent. Service settings the running service
 only reads at start say so. While one waits, **Restart browser** stops the
 service and starts it again, then reopens the window's tabs at their
 addresses and shows the tab that was shown; each page loads afresh, so
@@ -180,7 +184,8 @@ The script runs on Apple silicon Macs and builds an arm64 app for macOS 13 or
 later, the minimum for the daemon's pinned Chromium. Raise `min_macos` in the
 script when a Chromium update raises it. It always builds `aarch64-apple-darwin` into `target`, whatever
 `CARGO_TARGET_DIR` or a Cargo `build.target` says. The app allows plain-HTTP pages in its web views
-(`NSAllowsArbitraryLoadsInWebContent`). It has no icon yet and no login item.
+(`NSAllowsArbitraryLoadsInWebContent`). It has no icon yet. Its launch agent for Start at login is
+`Contents/Library/LaunchAgents/dev.clast.browser.login.plist`.
 
 Ad-hoc signing is for local use: Gatekeeper blocks the app on other Macs. To
 distribute it, sign both executables with a Developer ID Application

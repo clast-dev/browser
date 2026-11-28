@@ -54,7 +54,9 @@ impl Section {
             Section::Agents => "How agents join this window and how their actions show.",
             Section::Journal => "What the browser records of agent actions, and for how long.",
             Section::NewTab => "The local dev servers a new tab lists.",
-            Section::Service => "When the browser service stops on its own.",
+            Section::Service => {
+                "Whether the browser starts when you log in, and when its service stops on its own."
+            }
             Section::AgentCursor => {
                 "The glass cursor shown while an agent points. Changes apply to the next cursor."
             }

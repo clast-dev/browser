@@ -1,6 +1,7 @@
 mod activity;
 mod idle;
 mod last_look;
+mod login;
 mod menu_bar;
 mod notes;
 mod page_slot;
@@ -34,7 +35,7 @@ use objc2_app_kit::{NSApplication, NSPasteboard, NSPasteboardItem, NSPasteboardT
 use objc2_foundation::{NSArray, NSData, NSString};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
-pub use self::menu_bar::{EndpointSource, open_browser, run_app};
+pub use self::menu_bar::{EndpointSource, open_browser, open_settings, run_app};
 use self::{
     activity::ActivityUi,
     idle::{MemoryPressure, Sweep},
@@ -1471,9 +1472,7 @@ impl Render for Shell {
             })
             .on_action(cx.listener(|shell, _: &ToggleSidebar, _, cx| shell.toggle_sidebar(cx)))
             .on_action(cx.listener(|shell, _: &OpenSettings, window, cx| {
-                if !shell.settings_open() {
-                    shell.toggle_settings(window, cx);
-                }
+                shell.show_settings(window, cx);
             }))
             // A resize keeps the pointer's events while it crosses the page.
             .on_mouse_move(cx.listener(|shell, event: &gpui::MouseMoveEvent, _, cx| {

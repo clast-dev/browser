@@ -34,6 +34,7 @@ lzma-rust2 = { version = "=0.26.0", default-features = false, features = ["std",
 objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std"] }
+objc2-service-management = { version = "=0.3.2", default-features = false, features = ["std"] }
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std"] }
 png = "=0.18.1"
 serde = { version = "=1.0.229", features = ["derive"] }

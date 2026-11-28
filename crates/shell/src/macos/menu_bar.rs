@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use clast_browser_sdk::{Endpoint, Error, SessionInfo};
 use gpui::{ActivationPolicy, App, QuitMode};
+use gpui_component::Root;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -20,7 +21,7 @@ use objc2_foundation::NSString;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
-use super::open_shell;
+use super::{Shell, open_shell};
 use crate::instance::Request;
 use crate::status::menu_lines;
 
@@ -29,6 +30,8 @@ enum Event {
     Launch(Request),
     /// Open Browser in the menu.
     Open,
+    /// Settings… in the menu.
+    Settings,
     Quit,
     /// The menu is opening; read the sessions again.
     MenuOpening,
@@ -61,6 +64,11 @@ define_class!(
         #[unsafe(method(openBrowser:))]
         fn open_browser(&self, _sender: Option<&AnyObject>) {
             let _ = self.ivars().events.send(Event::Open);
+        }
+
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: Option<&AnyObject>) {
+            let _ = self.ivars().events.send(Event::Settings);
         }
 
         #[unsafe(method(quit:))]
@@ -129,6 +137,8 @@ impl MenuBar {
         self.menu.addItem(&NSMenuItem::separatorItem(mtm));
         self.menu
             .addItem(&self.item(mtm, "Open Browser", Some(sel!(openBrowser:))));
+        self.menu
+            .addItem(&self.item(mtm, "Settings…", Some(sel!(openSettings:))));
         self.menu
             .addItem(&self.item(mtm, "Quit Clast Browser", Some(sel!(quit:))));
     }
@@ -200,6 +210,9 @@ pub fn run_app(
             match event {
                 Event::Launch(request) => cx.update(|cx| handle(cx, request)),
                 Event::Open => cx.update(open_browser),
+                Event::Settings => cx.update(|cx| {
+                    open_settings(cx, true);
+                }),
                 Event::Quit => cx.update(|cx| cx.quit()),
                 Event::MenuOpening => {
                     let events = events.clone();
@@ -231,6 +244,29 @@ impl gpui::Global for Shared {}
 /// For the app's reopen event: opening the running app again.
 pub fn open_browser(cx: &mut App) {
     handle(cx, Request::Open { activate: true });
+}
+
+/// Shows a browser window on its settings view, opening one when none is
+/// open; `activate` brings the app forward, as Settings… in the menu does.
+/// Returns whether a window shows the settings view.
+pub fn open_settings(cx: &mut App, activate: bool) -> bool {
+    handle(cx, Request::Open { activate });
+    let Some(window) = cx
+        .windows()
+        .into_iter()
+        .next()
+        .and_then(|window| window.downcast::<Root>())
+    else {
+        return false;
+    };
+    window
+        .update(cx, |root, window, cx| {
+            root.view()
+                .clone()
+                .downcast::<Shell>()
+                .is_ok_and(|shell| shell.update(cx, |shell, cx| shell.show_settings(window, cx)))
+        })
+        .unwrap_or(false)
 }
 
 fn handle(cx: &mut App, request: Request) {

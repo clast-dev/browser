@@ -56,6 +56,39 @@ cat >"$app/Contents/MacOS/launch-clast-browser" <<'EOF'
 exec "${0%/*}/clast-browser-shell" --activate "$@"
 EOF
 chmod +x "$app/Contents/MacOS/launch-clast-browser"
+# Start at login (Settings → Service) registers this agent with
+# SMAppService; launchd then starts the shell in the menu bar. The name is
+# AGENT_PLIST in crates/shell/src/login.rs.
+mkdir -p "$app/Contents/Library/LaunchAgents"
+agent="$app/Contents/Library/LaunchAgents/dev.clast.browser.login.plist"
+cat >"$agent" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.clast.browser.login</string>
+  <key>BundleProgram</key>
+  <string>Contents/MacOS/clast-browser-shell</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>clast-browser-shell</string>
+    <string>--background</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>dev.clast.browser</string>
+  </array>
+</dict>
+</plist>
+EOF
+plutil -lint "$agent" >/dev/null
 cp target/THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
 cat >"$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
