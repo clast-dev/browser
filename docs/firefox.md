@@ -70,8 +70,17 @@ operation answers `unsupported`.
   `fill`, are BiDi input actions, which pages see as trusted.
 - Network events cover HTTP(S) pages. Firefox reports none for `file:` URLs.
 - Each context is a BiDi user context: its own cookies and storage.
+- A modal dialog (`alert`, `confirm`, `prompt`) is dismissed by Firefox's
+  default prompt handler, so it never hangs a call. The engine does not
+  report or answer dialogs (no `Dialogs` capability).
+- Not handled yet: a `window.open` popup becomes its own browsing context that
+  no tab lists, freed only when its context ends; and the pin has no update
+  window or staleness warning like Chromium's (`release.rs`). Both belong with
+  the step that lets the service start this engine.
 
 ## Bumping
+
+Mozilla ships a release every four weeks. Bump the pin with each one:
 
 1. Pick the version `LATEST_FIREFOX_VERSION` names in the index.
 2. Read both targets' hashes from that release's `SHA256SUMS`, then update

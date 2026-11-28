@@ -185,7 +185,25 @@ async fn screenshots_console_and_network_are_read_from_the_tab() {
         .open_tab(Some(&format!("{origin}/evidence.html")))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Wait for the page's last log and request rather than a fixed time.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let console = context.console(&tab).await.unwrap().entries;
+            let requests = context.network(&tab).await.unwrap().entries;
+            let thrown = console
+                .iter()
+                .any(|m| m.text.contains("thrown from evidence"));
+            let answered = requests
+                .iter()
+                .any(|r| r.url.ends_with("/missing.json") && r.status.is_some());
+            if thrown && answered {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the page logs and requests within 10 s");
 
     let console = context.console(&tab).await.unwrap().entries;
     let has = |level, text: &str| {
@@ -213,6 +231,26 @@ async fn screenshots_console_and_network_are_read_from_the_tab() {
             .unwrap();
         assert!(image.info().width > 100, "{area:?}");
     }
+}
+
+#[tokio::test]
+async fn a_dialog_never_hangs_the_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let url =
+        "data:text/html,<button onclick=\"alert('hi');this.textContent='After'\">Ask</button>";
+    let tab = context.open_tab(Some(url)).await.unwrap();
+    let page = context.snapshot(&tab).await.unwrap();
+    let ask = ref_of(&page.text, r#"button "Ask""#);
+    tokio::time::timeout(Duration::from_secs(10), context.click(&tab, &ask))
+        .await
+        .expect("a click that opens an alert returns")
+        .unwrap();
+    let after = tokio::time::timeout(Duration::from_secs(10), context.snapshot(&tab))
+        .await
+        .expect("the tab still answers")
+        .unwrap();
+    assert!(after.text.contains(r#"button "After""#), "{}", after.text);
 }
 
 #[tokio::test]
