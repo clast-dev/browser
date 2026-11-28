@@ -1362,7 +1362,14 @@ impl HostSession {
             let own_id = tab
                 .strip_prefix('t')
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-            if tab.is_empty() || tab.len() > 64 || own_id || st.tab(&id).is_ok() {
+            // `@` ends a browser epoch in the service's ids: a host id with one
+            // could not be addressed.
+            if tab.is_empty()
+                || tab.len() > 64
+                || tab.contains('@')
+                || own_id
+                || st.tab(&id).is_ok()
+            {
                 return;
             }
             st.tabs
@@ -2366,7 +2373,8 @@ mod tests {
         let (ctx, session, tab) = with_tab(Timing::default()).await;
         let mut seen = ctx.events().unwrap();
         session.event("p1", wire::HostEvent::Opened);
-        for refused in ["t9", &tab.0, "", &"x".repeat(65)] {
+        // `@` would read as a browser epoch (`popup@1`), and `t1@0` as `t1`.
+        for refused in ["t9", &tab.0, "", &"x".repeat(65), "popup@1", "t1@0", "@"] {
             session.event(refused, wire::HostEvent::Opened);
         }
         let ids: Vec<String> = ctx

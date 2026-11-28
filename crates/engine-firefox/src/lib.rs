@@ -526,6 +526,20 @@ impl FirefoxContext {
         }
     }
 
+    /// The tabs this context has open now, from the browsing contexts it
+    /// tracks: no page script runs, so a page that never answers is listed
+    /// like any other.
+    pub fn tab_ids(&self) -> Vec<TabId> {
+        self.adopt_popups();
+        let opened: Vec<(TabId, String)> = lock(&self.opened).0.clone();
+        let tabs = lock(&self.tabs);
+        opened
+            .into_iter()
+            .filter(|(_, context)| tabs.0.contains_key(context))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     /// The tab id the service knows a browsing context by.
     fn tab_of(&self, context: &str) -> String {
         lock(&self.opened)

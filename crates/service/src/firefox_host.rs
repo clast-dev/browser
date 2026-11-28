@@ -164,6 +164,12 @@ const POPUP_POLL: Duration = Duration::from_millis(500);
 /// How long one such look may take; a hung page must not stall the host.
 const DISCOVER_WITHIN: Duration = Duration::from_secs(2);
 
+/// Polls that re-read a tab discovery found, while it loads.
+const REFRESHES: u8 = 20;
+
+/// How long one new tab's title read may take during discovery.
+const PUBLISH_WITHIN: Duration = Duration::from_secs(1);
+
 /// How long `call` may run: until the earliest of its deadlines (from
 /// receipt, on the shared monotonic clock, on the wall clock), so time it
 /// spent unread behind another call counts, less [`REPLY_MARGIN`].
@@ -191,6 +197,8 @@ struct Seen {
 struct Tab {
     page: TabId,
     seen: Option<Seen>,
+    /// Reads discovery still owes it while it loads.
+    refreshes: u8,
 }
 
 /// The workspace's tabs: host tab id (the service's) to Firefox tab.
@@ -256,6 +264,7 @@ impl Session {
                 let tab = Tab {
                     page: page.clone(),
                     seen: None,
+                    refreshes: 0,
                 };
                 if let Some(old) = self.tabs.insert(call.tab.clone(), tab) {
                     let _ = self.context.close_tab(&old.page).await;
@@ -378,29 +387,78 @@ impl Session {
     /// [`DISCOVER_WITHIN`] away); event sends are never cut off.
     async fn discover(&mut self, deadline: tokio::time::Instant) -> clast_browser_sdk::Result<()> {
         let deadline = deadline.min(tokio::time::Instant::now() + DISCOVER_WITHIN);
-        let Ok(Ok(listed)) = tokio::time::timeout_at(deadline, self.context.list_tabs()).await
-        else {
-            return Ok(());
-        };
+        // Membership comes from the engine's tracked tabs, with no page
+        // script: a page that never answers cannot hide another's close or
+        // popup.
+        let listed = self.context.tab_ids();
         let gone: Vec<String> = self
             .tabs
             .iter()
-            .filter(|(_, tab)| !listed.iter().any(|(page, _)| *page == tab.page))
+            .filter(|(_, tab)| !listed.contains(&tab.page))
             .map(|(name, _)| name.clone())
             .collect();
         for name in gone {
             self.tabs.remove(&name);
             self.sender.event(&name, HostEvent::Closed).await?;
         }
-        for (page, _) in listed {
+        for page in listed {
             if self.tabs.values().any(|tab| tab.page == page) {
                 continue;
             }
             self.popups += 1;
             let name = format!("p{}", self.popups);
-            self.tabs.insert(name.clone(), Tab { page, seen: None });
+            let tab = Tab {
+                page,
+                seen: None,
+                refreshes: REFRESHES,
+            };
+            self.tabs.insert(name.clone(), tab);
             self.sender.event(&name, HostEvent::Opened).await?;
-            self.publish(&name, deadline).await?;
+        }
+        // A new tab is read as it loads, each time within its own bound: a
+        // page that does not answer is left alone, and costs the others
+        // nothing.
+        let loading: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|(_, tab)| tab.refreshes > 0)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in loading {
+            self.refresh(&name, deadline).await?;
+        }
+        Ok(())
+    }
+
+    /// One more read of a tab discovery found, until it has loaded.
+    async fn refresh(
+        &mut self,
+        name: &str,
+        deadline: tokio::time::Instant,
+    ) -> clast_browser_sdk::Result<()> {
+        let Some(tab) = self.tabs.get_mut(name) else {
+            return Ok(());
+        };
+        tab.refreshes -= 1;
+        let page = tab.page.clone();
+        let within = deadline.min(tokio::time::Instant::now() + PUBLISH_WITHIN);
+        match tokio::time::timeout_at(within, self.context.tab_info(&page)).await {
+            Ok(Ok(info)) => {
+                if info.url != "about:blank"
+                    && let Some(tab) = self.tabs.get_mut(name)
+                {
+                    tab.refreshes = 0;
+                }
+                self.publish(name, within.max(tokio::time::Instant::now()))
+                    .await?;
+            }
+            // Not readable yet: the next poll reads it again.
+            Ok(Err(_)) => {}
+            Err(_) => {
+                if let Some(tab) = self.tabs.get_mut(name) {
+                    tab.refreshes = 0;
+                }
+            }
         }
         Ok(())
     }

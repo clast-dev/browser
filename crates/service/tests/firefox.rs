@@ -497,3 +497,43 @@ async fn a_popup_a_page_opens_is_a_tab_the_agent_can_use() {
     assert_eq!(tabs.len(), 1, "{tabs:?}");
     assert_eq!(tabs[0].tab, opener);
 }
+
+/// A page that hangs its own thread cannot hide a popup it opened: the host
+/// lists tabs without running page script, so the announcement still comes.
+#[tokio::test]
+async fn a_popup_is_announced_while_its_opener_is_hung() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.firefox_token().await;
+    let mut ws = Client::connect(&service.socket, &token).await.unwrap();
+    let mut events = Client::connect(&service.socket, &token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
+    let opener = ws
+        .open_tab(Some(&format!("{base}/popup-then-hang.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&opener).await.unwrap();
+    // The page spins right after opening the popup; the click may time out.
+    let button = ref_of(&page.content.text, "Open popup and hang");
+    let click = ws.click(&opener, &button);
+    let _ = tokio::time::timeout(Duration::from_secs(1), click).await;
+    let popup = loop {
+        let event = tokio::time::timeout(Duration::from_secs(15), events.next())
+            .await
+            .expect("a TabOpened for the popup")
+            .unwrap()
+            .unwrap();
+        if let Event::TabOpened { tab, .. } = event
+            && tab != opener.0
+        {
+            break tab;
+        }
+    };
+    // The timed-out click ended its connection's use; list on a new one.
+    let mut ws = Client::connect(&service.socket, &token).await.unwrap();
+    let tabs = ws.list_tabs().await.unwrap();
+    assert!(tabs.iter().any(|t| t.tab.0 == popup), "{tabs:?}");
+}
