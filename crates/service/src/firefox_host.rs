@@ -205,10 +205,7 @@ impl Session {
         };
         // What the call changed reaches the service before its reply; when
         // the budget is spent, the next call publishes it.
-        let revision = match tokio::time::timeout_at(deadline, self.publish(&call.tab)).await {
-            Ok(published) => published?,
-            Err(_) => None,
-        };
+        let revision = self.publish(&call.tab, deadline).await?;
         let failed = result.is_err();
         let (revision, outcome) = match result {
             Ok((result, captured)) => (captured.or(revision).unwrap_or(0), Ok(result)),
@@ -360,25 +357,29 @@ impl Session {
     /// Tells the service what changed in `tab` since it last heard: a new
     /// document, a URL or title, or that Firefox closed it. Returns the
     /// tab's revision, or `None` when it is gone.
-    async fn publish(&mut self, tab: &str) -> clast_browser_sdk::Result<Option<u64>> {
+    async fn publish(
+        &mut self,
+        tab: &str,
+        deadline: tokio::time::Instant,
+    ) -> clast_browser_sdk::Result<Option<u64>> {
         let Some(open) = self.tabs.get_mut(tab) else {
             return Ok(None);
         };
-        let info = match self.context.tab_info(&open.page).await {
-            Ok(info) => info,
-            Err(EngineError::UnknownTab(_)) => {
+        // Only the read is bounded: an event cut off mid-write would break
+        // the host's line protocol.
+        let read = tokio::time::timeout_at(deadline, self.context.tab_info(&open.page)).await;
+        let info = match read {
+            Ok(Ok(info)) => info,
+            Ok(Err(EngineError::UnknownTab(_))) => {
                 self.tabs.remove(tab);
                 self.sender.event(tab, HostEvent::Closed).await?;
                 return Ok(None);
             }
-            // A failing read changes nothing the service has heard.
-            Err(_) => return Ok(open.seen.as_ref().map(|s| s.revision)),
+            // A failing or late read changes nothing the service has heard;
+            // the next call publishes it.
+            Ok(Err(_)) | Err(_) => return Ok(open.seen.as_ref().map(|s| s.revision)),
         };
-        let previous = open.seen.replace(Seen {
-            url: info.url.clone(),
-            title: info.title.clone(),
-            revision: info.revision,
-        });
+        let previous = open.seen.take();
         if previous
             .as_ref()
             .is_none_or(|p| p.revision != info.revision)
@@ -404,10 +405,19 @@ impl Session {
         }
         if previous.as_ref().is_none_or(|p| p.title != info.title) {
             let title = HostEvent::Title {
-                url: info.url,
-                title: info.title,
+                url: info.url.clone(),
+                title: info.title.clone(),
             };
             self.sender.event(tab, title).await?;
+        }
+        // Recorded once every event is out; a send that failed leaves the
+        // tab unrecorded, so the next call sends them all again.
+        if let Some(open) = self.tabs.get_mut(tab) {
+            open.seen = Some(Seen {
+                url: info.url,
+                title: info.title,
+                revision: info.revision,
+            });
         }
         Ok(Some(info.revision))
     }
