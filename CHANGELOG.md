@@ -17,8 +17,9 @@ this repository existed; its full history is in `git log`.
   endpoint.
 - The service starts fast and loads Chromium only when needed. MCP and the CLI
   start it on demand, and launchd and systemd units can start it on the
-  first connection. Idle tabs unload, a tab that got input is spared, and engines
-  sleep when no tab is loaded.
+  first connection. Idle tabs freeze after 60 s and stop using CPU, idle tabs
+  unload, a tab that got input is spared, and engines sleep when no tab is
+  loaded.
 - Settings live in `settings.toml` (`clast-browser config`).
 - Every agent action is recorded in a local audit journal, with the label, text
   and test id of its target.

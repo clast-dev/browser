@@ -10,7 +10,7 @@
 //! call downloads again.
 //!
 //! ```text
-//! clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
+//! clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
 //! clast-browser serve --install [--cache-dir DIR]
 //! clast-browser serve --update MANIFEST-URL [--cache-dir DIR]
 //! ```
@@ -28,6 +28,11 @@
 //! installs its build when it is newer; see `docs/chromium.md`. Starting
 //! never fetches a manifest, and a build past its update window only warns.
 //! `--window-size` sets the viewport of new tabs (Chromium's default is 800x600).
+//! `--freeze-after` freezes a tab no call has used for that long (default
+//! `60s`, `off` never): its page stops running timers, animation frames
+//! and scripts but keeps its state, and its next call wakes it. A session
+//! that is held, or runs a workflow, keeps its tabs awake. A frozen tab that
+//! got input stays frozen; one that did not still unloads.
 //! `--unload-idle-after` unloads a tab no call has used for that long
 //! (`500ms`, `90s`, `10m`; default `10m`, `off` never); its next call
 //! reloads it and says so. A tab that got input since its last navigation
@@ -102,7 +107,7 @@ struct Args {
     settings: Settings,
 }
 
-const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off] [--auto-allow-join on|off]
+const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off] [--auto-allow-join on|off]
        clast-browser serve --install [--cache-dir DIR]
        clast-browser serve --update MANIFEST-URL [--cache-dir DIR]";
 
@@ -110,6 +115,7 @@ const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [-
 /// `settings.toml` in the state directory, else its default. A bad value
 /// anywhere refuses the start with `config_invalid`, naming it.
 struct Settings {
+    freeze_after: Option<Duration>,
     unload_idle_after: Option<Duration>,
     max_loaded_tabs: Option<usize>,
     engine_sleep_after: Option<Duration>,
@@ -125,6 +131,7 @@ fn resolve_settings(
 ) -> Result<Settings, String> {
     let file = settings::File::read(state_dir).map_err(|e| e.to_string())?;
     let mut out = Settings {
+        freeze_after: None,
         unload_idle_after: None,
         max_loaded_tabs: None,
         engine_sleep_after: None,
@@ -142,6 +149,7 @@ fn resolve_settings(
         let (setting, parsed) = settings::resolve(key, flag.as_deref(), env.as_deref(), &file)
             .map_err(|e| e.to_string())?;
         match (key, parsed) {
+            (Key::FreezeAfter, Parsed::Time(t)) => out.freeze_after = t,
             (Key::UnloadIdleAfter, Parsed::Time(t)) => out.unload_idle_after = t,
             (Key::EngineSleepAfter, Parsed::Time(t)) => out.engine_sleep_after = t,
             (Key::MaxLoaded, Parsed::Count(n)) => out.max_loaded_tabs = n,
@@ -470,6 +478,12 @@ async fn run(
     // temporary profile; SIGKILL leaves the profile behind.
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("signal handler: {e}"))?;
+    let freezing = async {
+        match args.settings.freeze_after {
+            Some(idle) => service.clone().freeze_idle_tabs(idle).await,
+            None => std::future::pending().await,
+        }
+    };
     let unloading = async {
         match args.settings.unload_idle_after {
             Some(idle) => service.clone().unload_idle_tabs(idle).await,
@@ -505,6 +519,7 @@ async fn run(
             eprintln!("clast-browserd: stopped by a client of another build");
             Ok(())
         }
+        () = freezing => Ok(()),
         () = unloading => Ok(()),
         () = exiting => Ok(()),
         () = settling => Ok(()),
@@ -524,6 +539,7 @@ mod tests {
     fn no_file_and_no_flags_keep_the_old_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let tabs = resolve_settings(dir.path(), Default::default()).unwrap();
+        assert_eq!(tabs.freeze_after, Some(Duration::from_secs(60)));
         assert_eq!(tabs.unload_idle_after, Some(Duration::from_secs(600)));
         assert_eq!(tabs.engine_sleep_after, Some(Duration::from_secs(120)));
         assert_eq!(tabs.max_loaded_tabs, None);
@@ -549,7 +565,8 @@ mod tests {
         )
         .unwrap();
         let mut flags: [Option<String>; Key::ALL.len()] = Default::default();
-        flags[2] = Some("5".into());
+        let max_loaded = Key::ALL.iter().position(|k| *k == Key::MaxLoaded).unwrap();
+        flags[max_loaded] = Some("5".into());
         let tabs = resolve_settings(dir.path(), flags).unwrap();
         assert_eq!(tabs.max_loaded_tabs, Some(5));
         assert_eq!(tabs.engine_sleep_after, None);
@@ -557,8 +574,8 @@ mod tests {
         assert_eq!(
             sources,
             [
-                "default", "file", "flag", "default", "default", "default", "default", "default",
-                "default", "default", "default", "default", "default"
+                "default", "default", "file", "flag", "default", "default", "default", "default",
+                "default", "default", "default", "default", "default", "default"
             ]
         );
     }

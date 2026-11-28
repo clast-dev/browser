@@ -224,6 +224,40 @@ async fn an_open_request_keeps_the_session_from_settling() {
     assert_eq!(state(&quiet.workspace, &all), SessionState::Settled);
 }
 
+/// #19: a tab waiting for the person keeps its whole session awake; the
+/// fake engine reports every tab it is asked to freeze.
+#[tokio::test]
+async fn an_open_request_keeps_the_sessions_tabs_from_freezing() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
+    tokio::spawn(service.clone().serve(listener));
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let (asking, quiet) = (
+        owner.create_workspace().await.unwrap(),
+        owner.create_workspace().await.unwrap(),
+    );
+    let mut asker = Client::connect(&socket, &asking.token).await.unwrap();
+    let asked = open(&mut asker).await;
+    open(&mut asker).await;
+    let mut other = Client::connect(&socket, &quiet.token).await.unwrap();
+    open(&mut other).await;
+
+    asker
+        .request_human(&asked, HumanReason::Login, None)
+        .await
+        .unwrap();
+    let idle = Duration::ZERO;
+    assert_eq!(
+        service.freeze_idle_once(idle).await,
+        1,
+        "only the quiet tab"
+    );
+    asker.resolve_human(&asked).await.unwrap();
+    assert_eq!(service.freeze_idle_once(idle).await, 3, "every tab");
+}
+
 #[tokio::test]
 async fn a_bad_reason_or_detail_is_refused() {
     let mut env = start().await;

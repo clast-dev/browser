@@ -291,6 +291,13 @@ impl Context for FakeContext {
             .collect())
     }
 
+    /// Every tab counts as idle: answers all of them, so tests see which
+    /// workspaces the service asks to freeze.
+    async fn freeze_idle(&self, _idle: std::time::Duration) -> Result<Vec<TabId>> {
+        let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(tabs.1.iter().map(|(id, _)| TabId(id.clone())).collect())
+    }
+
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
         self.with_tab(tab, |tabs, i| {
             tabs.remove(i);

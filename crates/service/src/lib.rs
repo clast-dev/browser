@@ -17,7 +17,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -302,6 +302,22 @@ impl Drop for Active {
     }
 }
 
+/// Counts one in `count` for as long as it lives.
+struct Counted<'a>(&'a AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct WorkspaceEntry<C> {
     id: String,
     binding: tokio::sync::Mutex<Binding<C>>,
@@ -330,6 +346,8 @@ struct WorkspaceEntry<C> {
     uploads: uploads::Uploads,
     /// What became of the changes its clients sent with action ids.
     receipts: receipts::Receipts,
+    /// Workflows running in it; its tabs are not frozen meanwhile.
+    workflows: AtomicUsize,
     /// Its provenance, agents and whether it is ending.
     session: Arc<sessions::Session>,
 }
@@ -2745,6 +2763,9 @@ impl<E: Engine> Service<E> {
                 secrets,
             } => {
                 workflow::check(&steps, &secrets)?;
+                let _counted = Counted::enter(&entry.workflows);
+                // A sleep step runs no call, and the page must run meanwhile.
+                let _ = ws.wake(&TabId(tab.clone())).await;
                 let redactor = secrets::Redactor::new(&secrets);
                 // Held until the report is built: events meanwhile, and a
                 // moment after, are redacted too.
@@ -2858,7 +2879,8 @@ impl<E: Engine> Service<E> {
                 if entry.leases.holder(&client) == Some(conn) {
                     return Ok(Reply::Done);
                 }
-                release_locked(entry, Some((ws, TabId(tab))), &client, holds::Only::Any).await;
+                let raw = TabId(tab);
+                release_locked(entry, Some((ws, raw.clone())), &client, holds::Only::Any).await;
                 // Free records of tabs that are gone (closed by the page, or
                 // in an earlier browser) go, so they never pile up.
                 let open: HashSet<String> = ws
@@ -2875,6 +2897,8 @@ impl<E: Engine> Service<E> {
                 entry
                     .leases
                     .take(conn, &client, || entry.events.send(taken))?;
+                // Held from here on, so no freeze pass freezes it again.
+                let _ = ws.wake(&raw).await;
                 let events = &entry.events;
                 let taken_over = clast_browser_protocol::HumanRequestEnd::TakenOver;
                 events.human.end(&client, taken_over, |e| events.send(e));
@@ -3023,12 +3047,15 @@ impl<E: Engine> Service<E> {
                     .open(&client, reason, detail, |e| events.send(e))?;
                 // A close recorded between the check and the open found no
                 // request to end: look again, as a note claim does.
+                let raw = TabId(tab_id);
                 if let Err(e @ (EngineError::UnknownTab(_) | EngineError::Crashed(_))) =
-                    ws.tab_info(&TabId(tab_id)).await
+                    ws.tab_info(&raw).await
                 {
                     events.human.close_tab(&client);
                     return Err(fail(e));
                 }
+                // Held from here on, so no freeze pass freezes it again.
+                let _ = ws.wake(&raw).await;
                 Ok(Reply::HumanRequest { request })
             }
             Op::NoteRelease { tab } => {
@@ -3273,6 +3300,51 @@ impl<E: Engine> Service<E> {
         }
     }
 
+    /// Freezes, in every workspace, the tabs no call has used for `idle`,
+    /// so idle pages stop using CPU long before they unload. Checks every
+    /// quarter of `idle`, at least every minute; runs until dropped.
+    pub async fn freeze_idle_tabs(self: Arc<Self>, idle: Duration) {
+        let mut tick = tokio::time::interval(check_period(idle));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.freeze_idle_once(idle).await;
+        }
+    }
+
+    /// One pass of [`Service::freeze_idle_tabs`]; returns how many tabs it
+    /// froze. A session that is held (a person controls a tab, a tab is
+    /// recorded, its agent waits for the person) or runs a workflow keeps
+    /// every tab awake. Never starts a browser.
+    pub async fn freeze_idle_once(&self, idle: Duration) -> usize {
+        let Some(generation) = self.current_generation().await else {
+            return 0;
+        };
+        let workspaces = workspaces(&*self.grants.read().await);
+        let mut frozen = 0;
+        let awake = |w: &WorkspaceEntry<_>| w.held() || w.workflows.load(Ordering::Relaxed) > 0;
+        for w in workspaces {
+            if awake(&w) {
+                continue;
+            }
+            let context = match &w.binding.lock().await.context {
+                Some((g, c)) if *g == generation => c.clone(),
+                _ => continue,
+            };
+            let tabs = context.freeze_idle(idle).await.unwrap_or_default();
+            // Held, or a workflow started, while the pass ran: what started
+            // before this check missed the freeze and wakes nothing itself.
+            if awake(&w) {
+                for tab in &tabs {
+                    let _ = context.wake(tab).await;
+                }
+                continue;
+            }
+            frozen += tabs.len();
+        }
+        frozen
+    }
+
     /// One tab as `list_tabs` answers it, before its id gets the epoch.
     fn tab_entry(
         &self,
@@ -3483,6 +3555,7 @@ impl<E: Engine> Service<E> {
             pairing: pairing::Pairing::default(),
             uploads: uploads::Uploads::default(),
             receipts: receipts::Receipts::default(),
+            workflows: AtomicUsize::default(),
             session: sessions::Session::new(
                 provenance.unwrap_or(Provenance::Explicit),
                 key,

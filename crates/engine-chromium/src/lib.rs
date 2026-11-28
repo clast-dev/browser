@@ -652,6 +652,10 @@ struct Tab {
     /// The revision that last got input ([`Tab::mark_input`]); `u64::MAX`
     /// for none. The idle timer never unloads a touched tab (#939).
     input_at: AtomicU64,
+    /// Whether the page is frozen ([`Context::freeze_idle`]). Held while a
+    /// freeze or a wake is sent, so a call that wakes the tab never runs
+    /// on a page a freeze reaches after it.
+    frozen: Mutex<bool>,
     /// A trace runs in this tab's session; unloading would lose it.
     tracing: std::sync::atomic::AtomicBool,
     /// The running recording, if any; unloading would end it.
@@ -906,11 +910,23 @@ impl Shared {
     }
 
     async fn live_tab(&self, tab: &TabId) -> Result<Option<InUse>> {
-        self.slot(tab, |s| match s {
-            Slot::Live(t) => Some(InUse(t.clone())),
-            Slot::Unloaded(_) => None,
-        })
-        .await
+        let live = self
+            .slot(tab, |s| match s {
+                Slot::Live(t) => Some(t.clone()),
+                Slot::Unloaded(_) => None,
+            })
+            .await?;
+        match live {
+            Some(t) => self.awake(t).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The loaded tab in use, woken first if it was frozen.
+    async fn awake(&self, tab: Arc<Tab>) -> Result<InUse> {
+        let tab = InUse(tab);
+        self.thaw(&tab).await?;
+        Ok(tab)
     }
 
     async fn traverse_tab(&self, tab: &TabId, offset: isize) -> Result<()> {
@@ -952,7 +968,7 @@ impl Shared {
         let restoring = match self.slot(tab, state).await? {
             Ok(t) => {
                 t.touch();
-                return Ok((InUse(t), false));
+                return self.awake(t).await.map(|t| (t, false));
             }
             Err(lock) => lock,
         };
@@ -967,7 +983,7 @@ impl Shared {
         {
             Err(t) => {
                 t.touch();
-                return Ok((InUse(t), false));
+                return self.awake(t).await.map(|t| (t, false));
             }
             Ok(parked) => parked,
         };
@@ -1307,6 +1323,47 @@ impl Shared {
             .await;
     }
 
+    /// Freezes the page if it is still unused, with the caller holding the
+    /// one other reference; returns whether it froze. A running pick waits
+    /// for a click, so its page stays awake.
+    async fn freeze(&self, tab: &Arc<Tab>, idle: Duration) -> Result<bool> {
+        let mut frozen = tab.frozen.lock().await;
+        let picking = tab
+            .picking
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if *frozen || picking || !unused_but(tab, idle, 1) {
+            return Ok(false);
+        }
+        // Marked first: a freeze whose reply times out may still reach the
+        // page, and waking a page that is awake does no harm.
+        *frozen = true;
+        let state = json!({ "state": "frozen" });
+        self.call_any(tab, "Page.setWebLifecycleState", state)
+            .await?;
+        Ok(true)
+    }
+
+    /// Wakes a frozen page before a call uses it. Freezing also hides the
+    /// page, and making it active again leaves it hidden, its timers
+    /// throttled and no animation frames running; focus emulation shows it
+    /// again, as headless pages are shown before any freeze.
+    async fn thaw(&self, tab: &Tab) -> Result<()> {
+        let mut frozen = tab.frozen.lock().await;
+        if !*frozen {
+            return Ok(());
+        }
+        let active = json!({ "state": "active" });
+        self.call_any(tab, "Page.setWebLifecycleState", active)
+            .await?;
+        let shown = json!({ "enabled": true });
+        self.call_any(tab, "Emulation.setFocusEmulationEnabled", shown)
+            .await?;
+        *frozen = false;
+        Ok(())
+    }
+
     /// A call on the tab's page, [`Shared::unless_dialog`].
     async fn call(&self, tab: &Tab, method: &str, params: Value) -> Result<Value> {
         let sent = self.cdp.call(Some(&tab.session), method, params);
@@ -1428,6 +1485,7 @@ impl Shared {
             recorder,
             last_used: std::sync::Mutex::new(Instant::now()),
             input_at: AtomicU64::new(u64::MAX),
+            frozen: Mutex::default(),
             tracing: Default::default(),
             recording: Mutex::default(),
             picking: Default::default(),
@@ -2078,6 +2136,42 @@ impl Shared {
 }
 
 impl Context for ChromiumContext {
+    async fn freeze_idle(&self, idle: Duration) -> Result<Vec<TabId>> {
+        let mut idle_tabs: Vec<String> = self
+            .tabs
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(id, slot)| match slot {
+                Slot::Live(t) if unused(t, idle) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        idle_tabs.sort_by_key(|id| tab_number(id));
+        let mut frozen = Vec::new();
+        for id in idle_tabs {
+            // One reference at a time: a tab this pass holds cannot be
+            // unloaded for the loaded-tab cap meanwhile.
+            let tab = TabId(id);
+            let live = |s: &Slot| match s {
+                Slot::Live(t) => Some(t.clone()),
+                Slot::Unloaded(_) => None,
+            };
+            let Ok(Some(live)) = self.slot(&tab, live).await else {
+                continue;
+            };
+            // A tab that closed meanwhile fails its freeze; the rest go on.
+            if self.freeze(&live, idle).await.unwrap_or(false) {
+                frozen.push(tab);
+            }
+        }
+        Ok(frozen)
+    }
+
+    async fn wake(&self, tab: &TabId) -> Result<()> {
+        self.live_tab(tab).await.map(drop)
+    }
+
     async fn unload_idle(&self, idle: Duration) -> Result<Vec<TabId>> {
         let mut idle_tabs: Vec<(String, String)> = self
             .tabs
@@ -3121,7 +3215,7 @@ impl Context for ChromiumContext {
             )));
         };
         // Reading bodies uses the page: idle counts from when it ends.
-        let tab = InUse(tab);
+        let tab = self.awake(tab).await?;
         let unknown = || EngineError::UnknownRequest(request.to_owned());
         // Only ids this tab recorded: never a request of another tab.
         let url = tab
@@ -3438,7 +3532,13 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// none has needed its page for `idle`, no trace or recording runs in it,
 /// and no key is held down in it nor dialog open: unloading would drop them.
 fn unused(tab: &Arc<Tab>, idle: Duration) -> bool {
-    Arc::strong_count(tab) == 1
+    unused_but(tab, idle, 0)
+}
+
+/// [`unused`], with `others` references besides the registry's held by
+/// the caller.
+fn unused_but(tab: &Arc<Tab>, idle: Duration, others: usize) -> bool {
+    Arc::strong_count(tab) == 1 + others
         && lock_held(tab).is_empty()
         && tab.idle_for(Instant::now()) >= idle
         && !tab.tracing.load(Ordering::Relaxed)
