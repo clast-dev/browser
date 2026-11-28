@@ -68,6 +68,18 @@ impl Request {
         }
     }
 
+    /// The request when the shell runs as the app bundle's executable
+    /// (`bundled`): opening the app from Finder, the Dock or `open` brings
+    /// it forward, as the person asked for it. The binary run from `target`
+    /// keeps its arguments' request, and `--background` or `--engine-host`
+    /// never comes forward.
+    pub fn in_app(self, bundled: bool) -> Self {
+        match self {
+            Request::Open { activate: false } if bundled => Request::Open { activate: true },
+            request => request,
+        }
+    }
+
     fn line(&self) -> String {
         match self {
             Request::Open { activate: false } => "open".into(),
@@ -233,6 +245,20 @@ fn send(socket: &Path, request: &Request) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_the_app_brings_it_forward() {
+        let plain = Request::Open { activate: false };
+        assert_eq!(plain.clone().in_app(true), Request::Open { activate: true });
+        assert_eq!(plain.clone().in_app(false), plain);
+        // Start at login stays in the menu bar, and the service's windowless
+        // engine host never comes forward.
+        assert_eq!(Request::Background.in_app(true), Request::Background);
+        assert_eq!(
+            Request::from_args(["--engine-host"]).in_app(true),
+            Request::Background
+        );
+    }
 
     #[test]
     fn arguments_pick_the_request() {

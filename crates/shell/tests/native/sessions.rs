@@ -7,7 +7,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clast_browser_sdk::{Client, Endpoint, SessionInfo, SessionState, Tab};
+use clast_browser_sdk::{Client, Endpoint, HumanReason, SessionInfo, SessionState, Tab};
+use clast_browser_shell::alerts::{Alerts, Permission, Step, Target};
 use clast_browser_shell::{Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
@@ -407,6 +408,84 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     .await;
     capture(&native, "sessions-stats");
     println!("ok the_section_shows_tab_and_browser_stats");
+
+    // #11: an agent asks for the person once; opening the alert watches
+    // its headless tab, and a gone tab opens the session's row instead.
+    let asking = {
+        let (tab, mut agent) = (tab.clone(), agent.expect("the agent is back"));
+        env.runtime
+            .spawn(async move {
+                let first = agent.request_human(&tab, HumanReason::Login, None).await;
+                let again = agent.request_human(&tab, HumanReason::Login, None).await;
+                assert_eq!(first.unwrap(), again.unwrap(), "one request per tab");
+                agent
+            })
+            .await
+            .unwrap()
+    };
+    let mut alerts = Alerts::new(Permission::Granted);
+    let steps = alerts.update(&env.sessions().await);
+    let [Step::Notify(alert)] = &steps[..] else {
+        panic!("one notification for the request: {steps:?}");
+    };
+    assert_eq!(
+        (alert.session.as_str(), &alert.tab),
+        (first.as_str(), &tab.0)
+    );
+    assert!(alert.text.ends_with("needs you: sign in"), "{}", alert.text);
+    assert_eq!(alerts.update(&env.sessions().await), []);
+    let watched = |cx: &mut AsyncApp| {
+        cx.read_entity(&env.shell, |shell, _| {
+            shell.watched().map(|(s, t)| (s.to_owned(), t.clone()))
+        })
+    };
+    // A click names only "<session>/<request>", as after an app restart:
+    // the request's tab comes from a fresh session list.
+    let (session, request) = (alert.session.clone(), alert.request.clone());
+    env.act(cx, |shell, cx| {
+        shell.reveal_request(session, Target::Request(request), cx)
+    });
+    let want = (first.clone(), tab.clone());
+    wait_for(
+        cx,
+        "opening the alert by request id watches its tab",
+        |cx| (watched(cx).as_ref() == Some(&want)).then_some(()),
+    )
+    .await;
+    // A tab opened just before the click is found, though the window's
+    // last session list does not have it yet.
+    let (newer, agent) = {
+        let mut agent = asking;
+        env.runtime
+            .spawn(async move { (agent.open_tab(None).await.unwrap(), agent) })
+            .await
+            .unwrap()
+    };
+    let (session, newer_id) = (first.clone(), newer.0.clone());
+    env.act(cx, |shell, cx| {
+        shell.reveal_request(session, Target::Tab(newer_id), cx)
+    });
+    let want = (first.clone(), newer.clone());
+    wait_for(cx, "opening an alert on a brand-new tab watches it", |cx| {
+        (watched(cx).as_ref() == Some(&want)).then_some(())
+    })
+    .await;
+    env.act(cx, |shell, cx| {
+        shell.stop_watching(cx);
+        shell.toggle_sessions(cx);
+    });
+    assert!(!cx.read_entity(&env.shell, |shell, _| shell.sessions_open()));
+    env.act(cx, |shell, cx| {
+        shell.reveal_request(first.clone(), Target::Tab("t999".into()), cx)
+    });
+    wait_for(cx, "a gone tab opens the sessions section", |cx| {
+        cx.read_entity(&env.shell, |shell, _| shell.sessions_open())
+            .then_some(())
+    })
+    .await;
+    assert!(watched(cx).is_none());
+    drop(agent);
+    println!("ok an_alert_opens_its_tab_or_the_sessions_row");
 
     // End without Undo: the service closes it after its grace.
     env.act(cx, |shell, cx| shell.end_session(second.clone(), cx));

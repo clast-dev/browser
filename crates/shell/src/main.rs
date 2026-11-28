@@ -2,7 +2,12 @@
 fn main() {
     use clast_browser_shell::instance::{Claim, Request, claim};
 
-    let request = Request::from_args(std::env::args_os().skip(1));
+    // The app bundle's executable is this binary itself, not a launcher
+    // script: macOS grants notifications only to the bundle's own
+    // executable (#11).
+    let bundled = std::env::current_exe()
+        .is_ok_and(|exe| clast_browser_shell::login::agent_plist(&exe).is_some());
+    let request = Request::from_args(std::env::args_os().skip(1)).in_app(bundled);
     // Started by the service, which hands it workspaces only through the
     // instance socket: without one it would run for nothing.
     let engine_host = std::env::args_os().any(|arg| arg == "--engine-host");

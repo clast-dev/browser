@@ -6,7 +6,8 @@
 #   scripts/mac-app.sh --install     installs or replaces it without asking
 #   scripts/mac-app.sh --no-install  only builds
 #
-# The bundle launcher starts the shell with --activate. The shell finds
+# The bundle's executable is the shell, which comes forward when opened as
+# the app (Finder, the Dock, `open`). The shell finds
 # clast-browser beside itself in Contents/MacOS and starts `clast-browser
 # serve` for auto-start. The
 # third-party notices go to Contents/Resources. The app is ad-hoc signed for
@@ -59,11 +60,6 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 # clast-browserd stays for one release (#928) for anything that names its
 # path, such as CLAST_BROWSERD.
 cp "$bin/clast-browser-shell" "$bin/clast-browser" "$bin/clast-browserd" "$app/Contents/MacOS/"
-cat >"$app/Contents/MacOS/launch-clast-browser" <<'EOF'
-#!/bin/sh
-exec "${0%/*}/clast-browser-shell" --activate "$@"
-EOF
-chmod +x "$app/Contents/MacOS/launch-clast-browser"
 # Start at login (Settings → Service) registers this agent with
 # SMAppService; at login launchd runs login-clast-browser, which starts the
 # shell in the menu bar and exits. The shell is not the agent's process, so
@@ -116,8 +112,10 @@ cat >"$app/Contents/Info.plist" <<EOF
   <string>en</string>
   <key>CFBundleDisplayName</key>
   <string>Clast Browser</string>
+  <!-- The shell itself, never a launcher script: macOS refuses
+       notifications to a process that is not the bundle's executable. -->
   <key>CFBundleExecutable</key>
-  <string>launch-clast-browser</string>
+  <string>clast-browser-shell</string>
   <key>CFBundleIdentifier</key>
   <string>dev.clast.browser</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -150,8 +148,8 @@ plutil -lint "$app/Contents/Info.plist" >/dev/null
 # Sign the nested executables before the bundle that seals them.
 codesign --force --sign - "$app/Contents/MacOS/clast-browser"
 codesign --force --sign - "$app/Contents/MacOS/clast-browserd"
-codesign --force --sign - "$app/Contents/MacOS/clast-browser-shell"
 codesign --force --sign - "$app/Contents/MacOS/login-clast-browser"
+# The main executable, clast-browser-shell, is signed with the bundle.
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 echo "wrote $PWD/$app"

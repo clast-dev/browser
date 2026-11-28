@@ -184,6 +184,17 @@ needs a fresh snapshot) and the frames to the watch rate; stopping the watch
 or closing the shell hands it back too. Driving another watched tab hands
 the first back.
 
+When an agent asks for you (`request_human`), the app posts one notification
+per request, "<glyph> <session> needs you: <reason>", also while it runs from
+the menu bar. It reads the sessions every 5 seconds for that, and asks for
+notification permission at the first request. Clicking the notification
+brings the browser forward with that tab: a headless tab opens in the watch
+view, a tab of the window is selected, and a tab that is gone opens the
+Browser sessions section instead. The notification goes away when the request
+ends. When notifications are denied, or the app has no bundle id (a
+development build run with `cargo run`), a banner with **Show** appears in the
+window instead and the reason is printed to stderr.
+
 Choose **Take control** (the hand in the toolbar) or a tab's context menu to pause
 agent actions on that tab. A person icon marks tabs you hold in the sidebar.
 Agents can still read those tabs. Choose **Hand back** to let agents act

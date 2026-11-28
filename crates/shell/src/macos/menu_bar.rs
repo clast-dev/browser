@@ -21,8 +21,11 @@ use objc2_foundation::NSString;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
+use super::notify::{Notifier, NotifyEvent};
 use super::{Shell, open_shell};
+use crate::alerts::{self, Alert, Alerts, Permission, Step};
 use crate::instance::Request;
+use crate::sessions::POLL_EVERY;
 use crate::status::menu_lines;
 
 enum Event {
@@ -33,9 +36,11 @@ enum Event {
     /// Settings… in the menu.
     Settings,
     Quit,
-    /// The menu is opening; read the sessions again.
-    MenuOpening,
+    /// The menu is opening, or it is time to look for requests for the
+    /// person: read the sessions again.
+    Poll,
     Sessions(Option<Vec<SessionInfo>>),
+    Notify(NotifyEvent),
 }
 
 struct Ivars {
@@ -56,7 +61,7 @@ define_class!(
     unsafe impl NSMenuDelegate for Target {
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, _menu: &NSMenu) {
-            let _ = self.ivars().events.send(Event::MenuOpening);
+            let _ = self.ivars().events.send(Event::Poll);
         }
     }
 
@@ -202,7 +207,43 @@ pub fn run_app(
         runtime: runtime.clone(),
         endpoint: endpoint.clone(),
     });
+    cx.set_global(Banners::default());
+    let (notify_events, mut notified) = mpsc::unbounded_channel();
+    let notifier = Notifier::new(notify_events);
+    let mut alerts = Alerts::new(match &notifier {
+        Ok(_) => Permission::Unasked,
+        Err(why) => {
+            eprintln!("notifications are off, showing banners instead: {why}");
+            Permission::Unavailable(why.clone())
+        }
+    });
+    // Requests for the person are looked for with or without a window.
+    {
+        let events = events.clone();
+        runtime.spawn(async move {
+            let mut ticks = tokio::time::interval(POLL_EVERY);
+            // After sleep, one poll rather than a burst of them.
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = ticks.tick() => {
+                        if events.send(Event::Poll).is_err() {
+                            break;
+                        }
+                    }
+                    Some(event) = notified.recv() => {
+                        if events.send(Event::Notify(event)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
     handle(cx, first);
+    // One read at a time, so an older list never answers after a newer
+    // one and brings back a request that ended.
+    let mut polling = false;
 
     let runtime = runtime.clone();
     cx.spawn(async move |cx| {
@@ -214,22 +255,116 @@ pub fn run_app(
                     open_settings(cx, true);
                 }),
                 Event::Quit => cx.update(|cx| cx.quit()),
-                Event::MenuOpening => {
+                Event::Poll if polling => {}
+                Event::Poll => {
+                    polling = true;
                     let events = events.clone();
                     let endpoint = endpoint();
                     runtime.spawn(async move {
+                        // A service that hangs ends the read, so polling resumes.
                         let sessions = match endpoint {
-                            Ok(endpoint) => endpoint.list_sessions().await.ok(),
+                            Ok(endpoint) => {
+                                tokio::time::timeout(POLL_EVERY, endpoint.list_sessions())
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                            }
                             Err(_) => None,
                         };
                         let _ = events.send(Event::Sessions(sessions));
                     });
                 }
-                Event::Sessions(sessions) => bar.fill(mtm, &menu_lines(sessions.as_deref())),
+                Event::Sessions(sessions) => {
+                    polling = false;
+                    bar.fill(mtm, &menu_lines(sessions.as_deref()));
+                    // A service that did not answer ends nothing.
+                    if let Some(sessions) = sessions {
+                        let steps = alerts.update(&sessions);
+                        cx.update(|cx| apply(cx, steps, notifier.as_ref().ok()));
+                    }
+                }
+                Event::Notify(NotifyEvent::Permission(permission)) => {
+                    if let Permission::Unavailable(why) = &permission {
+                        eprintln!("notifications are off, showing banners instead: {why}");
+                    }
+                    let steps = alerts.set_permission(permission);
+                    cx.update(|cx| apply(cx, steps, notifier.as_ref().ok()));
+                }
+                Event::Notify(NotifyEvent::Clicked(id)) => {
+                    // The id is "<session>/<request>"; the window finds the
+                    // request's tab in a fresh session list, so this works
+                    // for a notification posted before the app restarted.
+                    if let Some((session, request)) = id.rsplit_once('/') {
+                        let target = alerts::Target::Request(request.to_owned());
+                        let session = session.to_owned();
+                        cx.update(|cx| open_request(cx, session, target));
+                    }
+                }
             }
         }
     })
     .detach();
+}
+
+/// Requests for the person shown in the window, because notifications are
+/// unavailable.
+#[derive(Default)]
+pub(super) struct Banners(pub(super) Vec<Alert>);
+
+impl gpui::Global for Banners {}
+
+fn apply(cx: &mut App, steps: Vec<Step>, notifier: Option<&Notifier>) {
+    let mut banners_changed = false;
+    for step in steps {
+        match step {
+            Step::Ask => {
+                if let Some(notifier) = notifier {
+                    notifier.ask();
+                }
+            }
+            Step::Notify(alert) => {
+                if let Some(notifier) = notifier {
+                    notifier.post(&alert);
+                }
+            }
+            Step::Banner(alert) => {
+                cx.global_mut::<Banners>().0.push(alert);
+                banners_changed = true;
+            }
+            Step::Withdraw(id) => {
+                // Withdrawing an id the center never had does nothing.
+                if let Some(notifier) = notifier {
+                    notifier.withdraw(&id);
+                }
+                let banners = &mut cx.global_mut::<Banners>().0;
+                let before = banners.len();
+                banners.retain(|alert| alert.id() != id);
+                banners_changed |= banners.len() != before;
+            }
+        }
+    }
+    if banners_changed {
+        cx.refresh_windows();
+    }
+}
+
+/// The person clicked a notification: bring a window forward, which the
+/// click allows, and show what the request is about.
+fn open_request(cx: &mut App, session: String, target: alerts::Target) {
+    handle(cx, Request::Open { activate: true });
+    let Some(window) = cx
+        .windows()
+        .into_iter()
+        .next()
+        .and_then(|window| window.downcast::<Root>())
+    else {
+        return;
+    };
+    let _ = window.update(cx, |root, _, cx| {
+        if let Ok(shell) = root.view().clone().downcast::<Shell>() {
+            shell.update(cx, |shell, cx| shell.reveal_request(session, target, cx));
+        }
+    });
 }
 
 /// What opening a window needs, kept for the app's lifetime.

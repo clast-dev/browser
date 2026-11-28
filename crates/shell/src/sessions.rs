@@ -92,7 +92,7 @@ pub fn summary(groups: &Groups) -> String {
     }
 }
 
-fn row(session: &SessionInfo, now_ms: u64) -> Row {
+pub(crate) fn row(session: &SessionInfo, now_ms: u64) -> Row {
     let reported = session.agent.as_ref().map(|agent| &agent.reported);
     let name = |text: &Option<String>| {
         text.as_deref()

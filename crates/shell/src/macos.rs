@@ -5,6 +5,7 @@ mod last_look;
 mod login;
 mod menu_bar;
 mod notes;
+mod notify;
 mod page_slot;
 mod pairing;
 mod sessions;
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Endpoint, Error, ErrorCode, Event, Tab};
+use clast_browser_sdk::{Endpoint, Error, ErrorCode, Event, Role, Tab};
 use clast_browser_view::{AgentCursorState, AppKitHost, Error as ViewError, ViewEvent};
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, EntityInputHandler, FocusHandle, Focusable as _,
@@ -118,8 +119,9 @@ const WINDOW_TITLE: &str = "Clast Browser";
 const INSPECT_HINT: &str = "Inspection is on for this tab. In Safari, choose Develop → Inspect Apps and Devices, then this page. No Develop menu? Turn on Safari Settings → Advanced → Show features for web developers.";
 
 enum Update {
-    /// The agents' workspace token, when known, for Copy Workspace Token.
-    Ready(Frame, Arc<AppKitHost>, Option<String>),
+    /// The agents' workspace token, when known, for Copy Workspace Token,
+    /// and the window's workspace id.
+    Ready(Frame, Arc<AppKitHost>, Option<String>, Option<String>),
     Changed(Frame),
     PickerChanged(Tab, Option<PickerState>),
     Pairing(PairingUpdate),
@@ -256,11 +258,16 @@ async fn drive(
             reopen.run(&mut session).await?;
         }
         session.requests.set_joinable(Some(WINDOW_TITLE)).await?;
+        let workspace = match session.requests.role() {
+            Role::Workspace { workspace } | Role::Host { workspace } => Some(workspace.clone()),
+            Role::Owner | Role::Pairing => None,
+        };
         if updates
             .send(Update::Ready(
                 session.frame().clone(),
                 host.clone(),
                 token.clone(),
+                workspace,
             ))
             .await
             .is_err()
@@ -589,6 +596,11 @@ pub struct Shell {
     /// The headless tab shown live in the page area, if any (#9).
     watching: Option<Watching>,
     watch_view: WatchView,
+    /// A request's session and tab to show once the session list allows
+    /// it (#11).
+    reveal: Option<(String, crate::alerts::Target)>,
+    /// The window's own workspace id, once connected.
+    workspace: Option<String>,
     /// The expanded sidebar's width in points.
     sidebar_width: f32,
     /// The pointer's x and the width when a sidebar resize started.
@@ -703,6 +715,8 @@ impl Shell {
             },
             watching: None,
             watch_view: WatchView::default(),
+            reveal: None,
+            workspace: None,
             preferences,
             drag_window: false,
             _address_events: address_events,
@@ -955,11 +969,12 @@ impl Shell {
             self.wake_on_selection = true;
         }
         let frame = match update {
-            Update::Ready(frame, host, token) => {
+            Update::Ready(frame, host, token, workspace) => {
                 self.connected = true;
                 self.report_focus(window, cx);
                 self.page.host = Some(host);
                 self.workspace_token = token;
+                self.workspace = workspace;
                 self.refresh_sessions();
                 self.reconnected(cx);
                 frame
@@ -1631,6 +1646,9 @@ impl Render for Shell {
                                 .child(self.picker_button(cx))
                                 .child(self.notes_button(cx)),
                         )
+                    })
+                    .when_some(self.request_banners(cx), |frame, banners| {
+                        frame.child(banners)
                     })
                     .when_some(self.join_prompt(cx), |frame, prompt| frame.child(prompt))
                     .when_some(self.join_notice(cx), |frame, notice| frame.child(notice))

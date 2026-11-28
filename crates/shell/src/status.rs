@@ -25,7 +25,7 @@ pub fn menu_lines(sessions: Option<&[SessionInfo]>) -> Vec<String> {
     lines
 }
 
-fn reason(reason: HumanReason) -> &'static str {
+pub(crate) fn reason(reason: HumanReason) -> &'static str {
     match reason {
         HumanReason::Login => "sign in",
         HumanReason::Captcha => "solve a CAPTCHA",

@@ -7,13 +7,15 @@ use clast_browser_avatar::{GRID, Ink, Shape};
 use clast_browser_sdk::{SessionInfo, Stats, Tab};
 use gpui::{Context, SharedString, div, prelude::*, px};
 use gpui_component::{
-    Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     tooltip::Tooltip,
 };
 use gpui_kit_assets::IconName;
 
-use super::{Command, Shell, theme};
+use super::menu_bar::Banners;
+use super::{Action, Command, Shell, theme};
+use crate::alerts::{self, Reveal, Target};
 use crate::sessions::{self, Ended, Row, UNDO_FOR};
 
 /// The most the open section takes from the tab list.
@@ -65,7 +67,101 @@ impl Shell {
     pub(super) fn set_sessions(&mut self, list: Option<Vec<SessionInfo>>, cx: &mut Context<Self>) {
         self.sessions.list = list;
         self.expire_ended();
+        self.try_reveal(cx);
         cx.notify();
+    }
+
+    /// Shows what a request for the person is about (#11): its headless
+    /// tab live, its tab in this window, or its session's row when the tab
+    /// is gone. Waits for a session list read after the click: the last one
+    /// can be up to [`sessions::POLL_EVERY`] old and miss a new tab. A
+    /// window that is not connected yet reads one once it is.
+    pub fn reveal_request(&mut self, session: String, target: Target, _cx: &mut Context<Self>) {
+        self.reveal = Some((session, target));
+        self.refresh_sessions();
+    }
+
+    fn try_reveal(&mut self, cx: &mut Context<Self>) {
+        if !self.connected || self.sessions.list.is_none() {
+            return;
+        }
+        let Some((session, target)) = self.reveal.take() else {
+            return;
+        };
+        let listed = self.sessions.list.as_deref().unwrap_or_default();
+        // An ended request's tab is unknown: its session's row opens.
+        let tab = alerts::tab_of(listed, &session, &target).unwrap_or_default();
+        let own_tab = |tab: &str| self.frame.tabs().iter().any(|t| t.tab.0 == tab);
+        let own = self
+            .workspace
+            .as_deref()
+            .map(|id| (id, &own_tab as &dyn Fn(&str) -> bool));
+        let target = alerts::reveal(listed, &session, &tab, own);
+        self.settings = None;
+        match target {
+            Reveal::Watch(banner) => self.watch_tab(session, Tab(tab), banner, cx),
+            Reveal::Select => {
+                self.stop_watching(cx);
+                self.send(Action::Select(Tab(tab)), cx);
+            }
+            Reveal::Row => {
+                if self.sidebar_collapsed {
+                    self.toggle_sidebar(cx);
+                }
+                if !self.sessions.open {
+                    self.toggle_sessions(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// One line per request for the person while notifications are
+    /// unavailable, each with Show; nothing when there is none.
+    pub(super) fn request_banners(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let alerts = cx.try_global::<Banners>()?.0.clone();
+        if alerts.is_empty() {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .children(alerts.into_iter().map(|alert| {
+                    let (session, tab) = (alert.session.clone(), alert.tab.clone());
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.muted)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(alert.text.clone()),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("show-{}", alert.id())))
+                                .small()
+                                .label("Show")
+                                .flex_shrink_0()
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    shell.reveal_request(
+                                        session.clone(),
+                                        Target::Tab(tab.clone()),
+                                        cx,
+                                    );
+                                })),
+                        )
+                })),
+        )
     }
 
     /// Asks the service for the list now, and for stats while the section
