@@ -731,6 +731,9 @@ impl Shell {
         self.workspace_token = None;
         self.page.unmount();
         self.page.host = None;
+        // A later connection is a new workspace, whose tab ids name other
+        // pages: inspection allowed here must not follow an id there.
+        self.page.retain_inspectable(|_| false);
         self.notes = NotesUi::default();
         self.pairing = PairingUi::default();
         self.sessions.list = None;
@@ -2087,11 +2090,18 @@ mod tests {
                     Ok(Command::Browser(Action::Open))
                 ));
 
+                let inspected = Tab("t2".into());
+                shell.page.set_inspectable(&inspected, true).unwrap();
+                assert!(shell.page.is_inspectable(&inspected));
                 shell.restart_browser(cx);
                 assert!(matches!(commands.try_recv(), Ok(Command::Restart)));
                 shell.update(Update::Restarting, window, cx);
                 assert!(!shell.connected);
                 assert!(shell.error.is_none(), "restarting is not an error");
+                assert!(
+                    !shell.page.is_inspectable(&inspected),
+                    "t2 names another page after the restart"
+                );
                 assert_eq!(
                     shell.settings.as_ref().unwrap().restart,
                     settings::Restart::Running
