@@ -54,5 +54,9 @@ harness = false
 name = "sessions"
 harness = false
 
+[[test]]
+name = "settings_view"
+harness = false
+
 [lints]
 workspace = true

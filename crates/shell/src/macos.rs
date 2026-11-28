@@ -700,9 +700,20 @@ impl Shell {
         self.page.host.as_ref()?.agent_cursor()
     }
 
+    /// The settings the agent cursor draws with (`agent-cursor.json` as
+    /// last read), once its overlay exists.
+    pub fn agent_cursor_settings(&self) -> Option<clast_browser_cursor::Settings> {
+        self.page.host.as_ref()?.agent_cursor_settings()
+    }
+
     /// Whether the tab sidebar is collapsed to its rail.
     pub fn sidebar_is_collapsed(&self) -> bool {
         self.sidebar_collapsed
+    }
+
+    /// Whether the settings view is open in place of the tabs.
+    pub fn settings_are_open(&self) -> bool {
+        self.settings_open()
     }
 
     /// Release a tab's native view while retaining its service state.

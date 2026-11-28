@@ -375,6 +375,31 @@ impl Shell {
         cx.notify();
     }
 
+    /// Shows the Agent cursor section and moves the open view's slider for
+    /// `group.name` by `delta`, as an arrow key on the focused slider does.
+    /// Returns whether the view has that slider. For the native shell
+    /// checks.
+    #[doc(hidden)]
+    pub fn step_cursor_slider(
+        &mut self,
+        knob: &str,
+        delta: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.select_settings_section(Section::AgentCursor, cx);
+        let Some(slider) = self.settings.as_ref().and_then(|ui| {
+            ui.sliders
+                .iter()
+                .find(|(k, _)| format!("{}.{}", k.group, k.name) == knob)
+                .map(|(_, slider)| slider.clone())
+        }) else {
+            return false;
+        };
+        slider.update(cx, |slider, cx| slider.step_thumb(false, delta, window, cx));
+        true
+    }
+
     fn select_settings_section(&mut self, section: Section, cx: &mut Context<Self>) {
         if let Some(ui) = &mut self.settings {
             ui.section = section;
