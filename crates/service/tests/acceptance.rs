@@ -5558,8 +5558,10 @@ async fn record(flow: &str, agent: &mut Client, base: &str, note: &str) -> Tab {
         }
         "wizard" => {
             let mut snap = snap;
+            let deadline = Instant::now() + Duration::from_secs(10);
             for n in 1..=3 {
                 while !snap.contains(&format!("Page {n}")) {
+                    assert!(Instant::now() < deadline, "page {n} never showed");
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     snap = agent.snapshot(&tab).await.unwrap().content.text;
                 }

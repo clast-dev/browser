@@ -1010,7 +1010,8 @@ hold: typed values and select options stay `{value_N}` variables, and
   Post-conditions are a URL or "the next target exists". On a single-page
   app whose framework reuses the same element for the next page, the
   recording sees one element, so the post cannot tell the page before the
-  step from the page after it.
+  step from the page after it. Nor can it for a step recorded with a
+  selector instead of a ref, which the journal keeps no ref for.
 
 ## Action receipts
 
