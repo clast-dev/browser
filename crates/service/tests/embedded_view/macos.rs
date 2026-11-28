@@ -62,6 +62,9 @@ pub(super) fn run() {
     // After missed `Ready` events: a view in no window is parked, and the
     // app still mounts it from there.
     host.park_unmounted().unwrap();
+    // `select_tab` succeeds only for a view in a window, here the
+    // backstage; a view in none would answer `view_not_mounted`.
+    drive(&runtime, clients.agent.select_tab(&clients.tab)).unwrap();
     host.mount(&clients.tab, &parent, FRAME).unwrap();
     assert_eq!(parent.subviews().count(), 1);
     // A mounted view stays where the app put it.

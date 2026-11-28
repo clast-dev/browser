@@ -18,15 +18,10 @@ fn main() {
     let instance = match service.map(|socket| claim(&socket, request.clone())) {
         Some(Ok(Claim::Handed)) => return,
         Some(Ok(Claim::First(instance))) => Some(instance),
-        Some(Err(error)) if engine_host => {
-            eprintln!("{error}; an engine host without its instance socket exits");
-            return;
-        }
         Some(Err(error)) => {
             eprintln!("{error}; starting without handing later launches to this shell");
             None
         }
-        None if engine_host => return,
         None => None,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -40,6 +35,10 @@ fn main() {
             .inspect_err(|error| eprintln!("could not take later launches: {error}"))
             .ok()
     });
+    if engine_host && launches.is_none() {
+        eprintln!("an engine host without its instance socket exits");
+        return;
+    }
     let handle = runtime.handle().clone();
     let app = gpui_platform::application().with_assets(clast_browser_shell::ShellAssets);
     // Without a window the app starts as an accessory: no Dock icon, and it

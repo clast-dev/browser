@@ -12,25 +12,34 @@ use tokio::time::{sleep, timeout};
 #[path = "support/daemon.rs"]
 mod daemon;
 
-/// Ends the engine host this test's daemon started, by the process id
-/// behind its instance socket: it runs in its own process group and
-/// outlives the daemon. Other sessions' apps are never touched.
-struct EngineHost(i32);
-
-impl EngineHost {
-    /// The app listening on `instance`.
-    async fn listening_on(instance: &Path) -> Self {
-        let stream = tokio::net::UnixStream::connect(instance).await.unwrap();
-        let pid = stream.peer_cred().unwrap().pid().expect("the app's pid");
-        Self(pid)
-    }
-}
+/// Ends the engine host this test's daemon started, if any, by the process
+/// id behind its instance socket in the test's own state directory: it runs
+/// in its own process group and outlives the daemon. Other sessions' apps
+/// are never touched. Looked up at drop, so a failed start is cleaned too.
+struct EngineHost(std::path::PathBuf);
 
 impl Drop for EngineHost {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("kill")
-            .arg(self.0.to_string())
-            .status();
+        let instance = self.0.clone();
+        // Off this test's runtime, which may be the one dropping this.
+        let pid = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .ok()?;
+            runtime.block_on(async {
+                let stream = tokio::net::UnixStream::connect(&instance).await.ok()?;
+                stream.peer_cred().ok()?.pid()
+            })
+        })
+        .join()
+        .ok()
+        .flatten();
+        if let Some(pid) = pid {
+            let _ = std::process::Command::new("kill")
+                .arg(pid.to_string())
+                .status();
+        }
     }
 }
 
@@ -58,6 +67,8 @@ async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() 
         "the app is built beside the daemon"
     );
 
+    let _host = EngineHost(endpoint.socket.with_extension("shell.sock"));
+
     let owner =
         std::fs::read_to_string(endpoint.state_dir.as_ref().unwrap().join("owner-token")).unwrap();
     let grant = Client::connect(&endpoint.socket, &owner)
@@ -66,7 +77,6 @@ async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() 
         .create_webkit_workspace()
         .await
         .unwrap();
-    let _host = EngineHost::listening_on(&endpoint.socket.with_extension("shell.sock")).await;
     assert_eq!(grant.host_token, "", "no client hosts this workspace");
 
     let mut agent = Client::connect(&endpoint.socket, &grant.token)
