@@ -3555,7 +3555,17 @@ impl Context for ChromiumContext {
                 // The caret stays at the composition's end, in UTF-16 units.
                 let end = text.encode_utf16().count();
                 let compose = json!({ "text": text, "selectionStart": end, "selectionEnd": end });
-                self.call(&tab, "Input.imeSetComposition", compose).await?;
+                let method = "Input.imeSetComposition";
+                match self.call(&tab, method, compose.clone()).await {
+                    // A cancel is teardown (a hand back): under a dialog it
+                    // is sent once the dialog closes, never dropped.
+                    Err(EngineError::DialogOpen(_)) if text.is_empty() => {
+                        self.after_dialog(&tab, method, compose);
+                    }
+                    reply => {
+                        reply?;
+                    }
+                }
                 tab.composing.store(!text.is_empty(), Ordering::Relaxed);
             }
             DriveInput::Paste(_) => unreachable!("pasted above"),

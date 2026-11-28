@@ -6489,6 +6489,46 @@ async fn hand_back_after_a_paste_keeps_the_committed_text() {
     );
 }
 
+/// A composition open when the page shows a dialog is still cancelled at
+/// Hand back, once the dialog is answered.
+#[tokio::test]
+async fn a_dialog_defers_the_hand_back_cancel_without_dropping_it() {
+    use clast_browser_sdk::DriveInput;
+    let service = Service::start().await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = "data:text/html,<body style='margin:0'><input aria-label=Field \
+                style='position:absolute;left:20px;top:40px;width:200px;height:30px' \
+                oninput=\"if(this.value.endsWith('^'))setTimeout(()=>alert('hold'),50)\">";
+    let tab = agent.open_tab(Some(page)).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text { text: "ok".into() },
+        DriveInput::Compose { text: "^".into() },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    // The alert opens while the composition shows; Hand back meanwhile.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    driver.drive_end(&session, &tab).await.unwrap();
+    // Answering proves the dialog was open through the hand back.
+    agent.answer_dialog(&tab, true, None).await.unwrap();
+    let shown = snapshot_with(&mut agent, &tab, r#"textbox "Field" [ref=e1]: "ok""#).await;
+    assert!(
+        shown.contains(r#"textbox "Field" [ref=e1]: "ok""#),
+        "the composition outlived the dialog and the hand back:\n{shown}"
+    );
+}
+
 /// An email field has no selection API, and a cut whose deletion opens a
 /// dialog still answers with what it cut.
 #[tokio::test]
