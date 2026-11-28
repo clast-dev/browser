@@ -1,0 +1,394 @@
+//! #10: a person drives an agent's headless tab from its watch, over the
+//! socket with the fake engine. The owner token drives and watches; agents
+//! use the workspace token. What the engine saw is read from its log.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clast_browser_engine::fake::{DrivingEngine, FAKE_JPEG, FAKE_PNG, KeyLog};
+use clast_browser_sdk::{
+    Client, DriveInput, ErrorCode, Event, FrameFormat, Subscription, Tab, Watch, WatchFrame,
+};
+use clast_browser_service::Service;
+
+struct Env {
+    _service: Arc<Service<DrivingEngine>>,
+    log: KeyLog,
+    socket: std::path::PathBuf,
+    owner: String,
+    token: String,
+    session: String,
+    tab: Tab,
+    _dir: tempfile::TempDir,
+}
+
+async fn start() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let log = KeyLog::default();
+    let (service, owner) = Service::new(DrivingEngine(log.clone()), dir.path().join("files"));
+    tokio::spawn(service.clone().serve(listener));
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut setup = Client::connect(&socket, &grant.token).await.unwrap();
+    let tab = setup.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    Env {
+        _service: service,
+        log,
+        socket,
+        owner,
+        token: grant.token,
+        session: grant.workspace,
+        tab,
+        _dir: dir,
+    }
+}
+
+impl Env {
+    async fn agent(&self) -> Client {
+        Client::connect(&self.socket, &self.token).await.unwrap()
+    }
+
+    async fn owner(&self) -> Client {
+        Client::connect(&self.socket, &self.owner).await.unwrap()
+    }
+
+    async fn events(&self) -> Subscription {
+        self.agent().await.subscribe().await.unwrap()
+    }
+
+    async fn watch(&self, tab: &Tab) -> Watch {
+        self.owner().await.watch(&self.session, tab).await.unwrap()
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+
+    fn lines(&self, prefix: &str) -> Vec<String> {
+        let log = self.log();
+        log.into_iter().filter(|l| l.starts_with(prefix)).collect()
+    }
+}
+
+fn click(x: f64, y: f64) -> DriveInput {
+    DriveInput::Click { x, y, count: 1 }
+}
+
+fn code<T: std::fmt::Debug>(result: clast_browser_sdk::Result<T>) -> Option<ErrorCode> {
+    result.expect_err("the call ran").code()
+}
+
+/// The next lease event, skipping page events.
+async fn lease_event(events: &mut Subscription) -> Event {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("an event in time")
+            .unwrap()
+            .expect("the stream is open");
+        if matches!(event, Event::TakenOver { .. } | Event::HandedBack { .. }) {
+            return event;
+        }
+    }
+}
+
+/// The next frame `watch` sends.
+async fn frame(watch: &mut Watch) -> WatchFrame {
+    tokio::time::timeout(Duration::from_secs(5), watch.next())
+        .await
+        .expect("a frame in time")
+        .unwrap()
+        .expect("the watch is open")
+}
+
+/// Waits until `check` holds for the engine's log.
+async fn until(env: &Env, check: impl Fn(&[String]) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !check(&env.log()) {
+        assert!(Instant::now() < deadline, "never: {:?}", env.log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn an_agent_is_refused_while_the_person_drives_and_works_after_hand_back() {
+    let env = start().await;
+    let (mut agent, mut events, mut driver) =
+        (env.agent().await, env.events().await, env.owner().await);
+
+    driver
+        .drive(&env.session, &env.tab, click(10.0, 20.0))
+        .await
+        .unwrap();
+    let taken = Event::TakenOver {
+        tab: env.tab.0.clone(),
+    };
+    assert_eq!(lease_event(&mut events).await, taken);
+    let refused = agent.navigate(&env.tab, "http://fixture.test/b").await;
+    assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+    assert_eq!(
+        code(agent.key_down(&env.tab, "a").await),
+        Some(ErrorCode::UnderHumanControl)
+    );
+
+    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    let back = Event::HandedBack {
+        tab: env.tab.0.clone(),
+        disconnected: false,
+    };
+    assert_eq!(lease_event(&mut events).await, back);
+    // Nobody holds it now: a no-op.
+    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    agent
+        .navigate(&env.tab, "http://fixture.test/b")
+        .await
+        .unwrap();
+    assert_eq!(env.lines("drive_"), ["drive_click t1 10,20 1"]);
+}
+
+#[tokio::test]
+async fn the_first_click_lands_once_after_the_agents_call_in_flight() {
+    let env = start().await;
+    let (mut holder, mut other) = (env.agent().await, env.agent().await);
+    // The agent's key press stalls in the engine, holding the tab's input.
+    other
+        .navigate(&env.tab, "http://fixture.test/stall")
+        .await
+        .unwrap();
+    let tab = env.tab.clone();
+    let pressing = tokio::spawn(async move { holder.key_down(&tab, "a").await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (session, tab) = (env.session.clone(), env.tab.clone());
+    let mut driver = env.owner().await;
+    let driving = tokio::spawn(async move {
+        driver
+            .drive(&session, &tab, click(400.5, 300.25))
+            .await
+            .map(|()| driver)
+    });
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !driving.is_finished(),
+        "the click waits for the agent's call"
+    );
+    assert!(env.lines("drive_").is_empty());
+
+    other
+        .navigate(&env.tab, "http://fixture.test/a")
+        .await
+        .unwrap();
+    pressing.await.unwrap().expect("the agent's call finishes");
+    let _driver = driving.await.unwrap().unwrap();
+    let log = env.log();
+    let at = |line: &str| log.iter().position(|l| l == line).expect(line);
+    assert!(
+        at("key_down t1 KeyA") < at("release_keys t1 KeyA"),
+        "{log:?}"
+    );
+    assert!(
+        at("release_keys t1 KeyA") < at("drive_click t1 400.5,300.25 1"),
+        "{log:?}"
+    );
+    assert_eq!(env.lines("drive_"), ["drive_click t1 400.5,300.25 1"]);
+}
+
+#[tokio::test]
+async fn a_second_drive_ends_the_first_and_only_one_stream_runs() {
+    let env = start().await;
+    let other = env
+        .agent()
+        .await
+        .open_tab(Some("http://fixture.test/b"))
+        .await
+        .unwrap();
+    let mut events = env.events().await;
+    let (mut first_watch, mut second_watch) = (env.watch(&env.tab).await, env.watch(&other).await);
+    for watch in [&mut first_watch, &mut second_watch] {
+        let still = frame(watch).await;
+        assert_eq!(
+            (still.image.as_slice(), still.format),
+            (FAKE_PNG, FrameFormat::Png)
+        );
+        assert_eq!(still.css_size, Some([800.0, 600.0]));
+    }
+
+    let mut first = env.owner().await;
+    first
+        .drive(&env.session, &env.tab, click(1.0, 2.0))
+        .await
+        .unwrap();
+    let streamed = frame(&mut first_watch).await;
+    assert_eq!(
+        (streamed.image.as_slice(), streamed.format),
+        (FAKE_JPEG, FrameFormat::Jpeg)
+    );
+    assert_eq!(streamed.css_size, Some([800.0, 600.0]));
+    assert_eq!(env.lines("frames_"), ["frames_start t1"]);
+
+    // Another connection drives another tab: the first goes back first.
+    let mut second = env.owner().await;
+    second
+        .drive(&env.session, &other, DriveInput::Text { text: "hi".into() })
+        .await
+        .unwrap();
+    let mut leases = Vec::new();
+    for _ in 0..3 {
+        leases.push(lease_event(&mut events).await);
+    }
+    let handed = Event::HandedBack {
+        tab: env.tab.0.clone(),
+        disconnected: false,
+    };
+    let taken = |tab: &Tab| Event::TakenOver { tab: tab.0.clone() };
+    assert_eq!(leases, [taken(&env.tab), handed, taken(&other)]);
+    let back = frame(&mut first_watch).await;
+    assert_eq!(
+        back.format,
+        FrameFormat::Png,
+        "the first watch is at watch rate"
+    );
+    assert_eq!(frame(&mut second_watch).await.format, FrameFormat::Jpeg);
+    until(&env, |log| log.iter().any(|l| l == "frames_end t1")).await;
+    let starts = env.lines("frames_start").len();
+    let ends = env.lines("frames_end").len();
+    assert_eq!((starts, ends), (2, 1), "{:?}", env.log());
+    assert_eq!(
+        env.lines("frames_start")[1],
+        format!("frames_start {}", other.0)
+    );
+
+    // The first connection holds nothing any more.
+    env.agent()
+        .await
+        .navigate(&env.tab, "http://fixture.test/c")
+        .await
+        .unwrap();
+    assert_eq!(
+        code(
+            env.agent()
+                .await
+                .navigate(&other, "http://fixture.test/c")
+                .await
+        ),
+        Some(ErrorCode::UnderHumanControl)
+    );
+}
+
+#[tokio::test]
+async fn another_connection_driving_the_same_tab_is_refused_and_the_first_keeps_it() {
+    let env = start().await;
+    let mut events = env.events().await;
+    let (mut first, mut second) = (env.owner().await, env.owner().await);
+    first
+        .drive(&env.session, &env.tab, click(1.0, 2.0))
+        .await
+        .unwrap();
+    lease_event(&mut events).await;
+
+    let refused = second.drive(&env.session, &env.tab, click(3.0, 4.0)).await;
+    assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+    let refused = second.drive_end(&env.session, &env.tab).await;
+    assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+    first
+        .drive(&env.session, &env.tab, click(5.0, 6.0))
+        .await
+        .unwrap();
+    assert_eq!(
+        env.lines("drive_"),
+        ["drive_click t1 1,2 1", "drive_click t1 5,6 1"]
+    );
+    let refused = env
+        .agent()
+        .await
+        .navigate(&env.tab, "http://fixture.test/b")
+        .await;
+    assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+    // Nothing was handed back meanwhile.
+    drop(first);
+    let back = Event::HandedBack {
+        tab: env.tab.0.clone(),
+        disconnected: true,
+    };
+    assert_eq!(lease_event(&mut events).await, back);
+}
+
+#[tokio::test]
+async fn disconnecting_the_driver_releases_control() {
+    let env = start().await;
+    let mut events = env.events().await;
+    let mut watch = env.watch(&env.tab).await;
+    frame(&mut watch).await;
+    let mut driver = env.owner().await;
+    driver
+        .drive(
+            &env.session,
+            &env.tab,
+            DriveInput::Key {
+                key: "Enter".into(),
+            },
+        )
+        .await
+        .unwrap();
+    lease_event(&mut events).await;
+    assert_eq!(frame(&mut watch).await.format, FrameFormat::Jpeg);
+
+    drop(driver);
+    let back = Event::HandedBack {
+        tab: env.tab.0.clone(),
+        disconnected: true,
+    };
+    assert_eq!(lease_event(&mut events).await, back);
+    assert_eq!(frame(&mut watch).await.format, FrameFormat::Png);
+    env.agent()
+        .await
+        .navigate(&env.tab, "http://fixture.test/b")
+        .await
+        .unwrap();
+    until(&env, |log| log.iter().any(|l| l == "frames_end t1")).await;
+    assert_eq!(env.lines("drive_"), ["drive_key t1 Enter"]);
+}
+
+#[tokio::test]
+async fn bad_input_and_agents_are_refused_before_any_takeover() {
+    let env = start().await;
+    let mut driver = env.owner().await;
+    for input in [
+        DriveInput::Key {
+            key: "Escape".into(),
+        },
+        DriveInput::Click {
+            x: 1.0,
+            y: 1.0,
+            count: 3,
+        },
+        DriveInput::Text {
+            text: String::new(),
+        },
+    ] {
+        let refused = driver.drive(&env.session, &env.tab, input).await;
+        assert_eq!(code(refused), Some(ErrorCode::BadRequest));
+    }
+    let refused = driver.drive("w999", &env.tab, click(1.0, 1.0)).await;
+    assert_eq!(code(refused), Some(ErrorCode::UnknownSession));
+    let refused = env
+        .agent()
+        .await
+        .drive(&env.session, &env.tab, click(1.0, 1.0))
+        .await;
+    assert_eq!(code(refused), Some(ErrorCode::Forbidden));
+
+    // Nothing was taken: the agent still acts.
+    env.agent()
+        .await
+        .navigate(&env.tab, "http://fixture.test/b")
+        .await
+        .unwrap();
+    assert!(env.lines("drive_").is_empty());
+}

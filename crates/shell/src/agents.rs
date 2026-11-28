@@ -124,14 +124,28 @@ impl Env {
     }
 
     fn run(&self, program: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Output, String> {
-        Command::new(program)
-            .args(args)
-            .env("PATH", &self.path)
-            .env("HOME", &self.home)
-            .current_dir(&self.home)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("could not run {}: {e}", program.display()))
+        let mut tries = 0;
+        loop {
+            let output = Command::new(program)
+                .args(args)
+                .env("PATH", &self.path)
+                .env("HOME", &self.home)
+                .current_dir(&self.home)
+                .stdin(Stdio::null())
+                .output();
+            match output {
+                // A program just written (an update in progress, or a test's
+                // stub) is busy while a process forked meanwhile still holds
+                // its write handle; that handle closes at the child's exec.
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                output => {
+                    return output.map_err(|e| format!("could not run {}: {e}", program.display()));
+                }
+            }
+        }
     }
 
     fn link_ready(&self) -> bool {

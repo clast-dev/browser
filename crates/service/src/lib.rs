@@ -37,7 +37,9 @@ use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, Ta
 use clast_browser_protocol::{
     Contributor, LoadTimings, LongTask, Recording, SecretValue, TraceSummary,
 };
-use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
+use clast_browser_protocol::{
+    DriveInput, ElementShot, FrameFormat, Gesture, InputPath, Origin, Unit,
+};
 use clast_browser_protocol::{
     Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep, Target, WorkflowReport,
 };
@@ -226,6 +228,20 @@ pub struct Service<E: Engine> {
     stop: tokio::sync::Notify,
     /// What [`ClientMessage::Status`] reports as the build.
     build: std::sync::Mutex<String>,
+    /// The one tab a person drives ([`Op::Drive`]); watches of it stream.
+    drive: tokio::sync::watch::Sender<Option<Driven>>,
+    /// Held through each drive call and hand-back on a disconnect, so two
+    /// never both take a tab, and none ends another before its input lands.
+    driving: tokio::sync::Mutex<()>,
+}
+
+/// The tab an owner connection drives: its session, the tab's canonical
+/// client id and the connection.
+#[derive(Clone, Debug, PartialEq)]
+struct Driven {
+    session: String,
+    tab: String,
+    conn: u64,
 }
 
 /// What a token grants in a service on engine `E`.
@@ -800,6 +816,8 @@ impl<E: Engine> Service<E> {
             clients: Arc::default(),
             stop: tokio::sync::Notify::new(),
             build: std::sync::Mutex::new(BUILD_ID.to_owned()),
+            drive: tokio::sync::watch::Sender::new(None),
+            driving: tokio::sync::Mutex::default(),
         });
         (service, owner)
     }
@@ -1266,7 +1284,8 @@ impl<E: Engine> Service<E> {
             tab: tab.to_owned(),
             first: None,
         };
-        watching.first = Some(self.watch_frame(&watching, conn).await?);
+        let first = self.watch_frame(&watching, conn).await?;
+        watching.first = Some(self.measured(&watching, first).await);
         Ok(watching)
     }
 
@@ -1277,7 +1296,7 @@ impl<E: Engine> Service<E> {
         &self,
         watching: &Watching<Ctx<E::Context>>,
         conn: u64,
-    ) -> Result<(String, u64), ErrorBody> {
+    ) -> Result<WatchFrame, ErrorBody> {
         let grant = Grant::Workspace(watching.entry.clone(), Access::Owner);
         let op = Op::Screenshot {
             tab: watching.tab.clone(),
@@ -1289,7 +1308,12 @@ impl<E: Engine> Service<E> {
                 png_base64,
                 revision,
                 ..
-            } => Ok((png_base64, revision)),
+            } => Ok(WatchFrame {
+                image: png_base64,
+                revision,
+                format: FrameFormat::Png,
+                css_size: None,
+            }),
             other => Err(err(
                 ErrorCode::Engine,
                 &format!("a screenshot answered {other:?}"),
@@ -1297,11 +1321,51 @@ impl<E: Engine> Service<E> {
         }
     }
 
+    /// `frame` with the viewport size it shows, for the client to map its
+    /// points to the page; without one when the engine cannot tell.
+    async fn measured(
+        &self,
+        watching: &Watching<Ctx<E::Context>>,
+        mut frame: WatchFrame,
+    ) -> WatchFrame {
+        if let Some((ws, tab)) = watched_tab(watching).await {
+            frame.css_size = ws.viewport(&tab).await.ok();
+        }
+        frame
+    }
+
+    /// Whether the watched tab is the one a person drives now.
+    fn driven(&self, watching: &Watching<Ctx<E::Context>>) -> bool {
+        self.drive.borrow().as_ref().is_some_and(|d| {
+            d.session == watching.entry.id && d.tab == canonical_tab(&watching.tab)
+        })
+    }
+
+    /// Fails as a capture of the watched tab would once it or its session
+    /// is gone; a frame stream sends nothing more then.
+    async fn watch_alive(
+        &self,
+        watching: &Watching<Ctx<E::Context>>,
+        conn: u64,
+    ) -> Result<(), ErrorBody> {
+        let grant = Grant::Workspace(watching.entry.clone(), Access::Owner);
+        let op = Op::TabInfo {
+            tab: watching.tab.clone(),
+        };
+        let dispatch = Dispatch::default();
+        Box::pin(self.run_op(&grant, conn, op, &dispatch))
+            .await
+            .0
+            .map(drop)
+    }
+
     /// Serves a started [`Op::Watch`]: a frame at most every `1 /
     /// view.watch_fps` seconds, only when the page changed, until the client
-    /// sends anything or hangs up, or the tab or session ends. Capturing
-    /// does not wait for the socket: a frame the client has not read yet is
-    /// replaced by the next one.
+    /// sends anything or hangs up, or the tab or session ends. While a
+    /// person drives the tab ([`Op::Drive`]), the frames are the engine's
+    /// frame stream at most every `1 / view.drive_fps` seconds instead.
+    /// Capturing does not wait for the socket: a frame the client has not
+    /// read yet is replaced by the next one.
     async fn watch_stream(
         &self,
         conn: u64,
@@ -1314,29 +1378,79 @@ impl<E: Engine> Service<E> {
             return Ok(());
         }
         let file = settings::File::read(&self.files_dir).unwrap_or_default();
-        let fps = match settings::resolve(Key::WatchFps, None, None, &file) {
-            Ok((_, settings::Parsed::Count(Some(n)))) => n,
-            _ => WATCH_FPS,
+        let period = |key, default| {
+            let fps = match settings::resolve(key, None, None, &file) {
+                Ok((_, settings::Parsed::Count(Some(n)))) => n,
+                _ => default,
+            };
+            Duration::from_secs(1) / fps as u32
         };
-        let period = Duration::from_secs(1) / fps as u32;
+        let (period, drive_period) = (
+            period(Key::WatchFps, WATCH_FPS),
+            period(Key::DriveFps, DRIVE_FPS),
+        );
         let first = watching
             .first
             .take()
             .expect("a started watch has its first frame");
-        let mut last = first.0.clone();
+        let mut last = first.image.clone();
         // Only `deliver` writes, so the end never cuts into a frame being
         // written: it replaces any unsent frame and goes out after the one
         // in flight.
         let (frames, mut latest) = tokio::sync::watch::channel(Ok(first));
         latest.mark_changed();
+        let mut drive = self.drive.subscribe();
         let capture = async {
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
+                drive.mark_unchanged();
+                // An engine that cannot stream the tab (a recording holds
+                // its screencast) keeps the watch rate.
+                let stream = match self.driven(&watching) {
+                    true => match watched_tab(&watching).await {
+                        Some((ws, tab)) => ws.frames(&tab).await.ok(),
+                        None => None,
+                    },
+                    false => None,
+                };
+                if let Some(mut stream) = stream {
+                    // The first frame after the hand back is new.
+                    last.clear();
+                    stream.mark_changed();
+                    loop {
+                        tokio::select! {
+                            changed = stream.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                                let frame = stream.borrow_and_update().clone();
+                                if let Some(frame) = frame {
+                                    frames.send_modify(|next| *next = Ok(WatchFrame::streamed(frame)));
+                                    tokio::time::sleep(drive_period).await;
+                                }
+                            }
+                            _ = drive.changed() => break,
+                            // The stream goes quiet when its tab closes.
+                            _ = tick.tick() => match self.watch_alive(&watching, conn).await {
+                                Err(e) if ends_watch(e.code) => {
+                                    frames.send_modify(|next| *next = Err(e));
+                                    return std::future::pending().await;
+                                }
+                                _ => {}
+                            },
+                        }
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = drive.changed() => continue,
+                }
                 match self.watch_frame(&watching, conn).await {
-                    Ok(frame) if frame.0 != last => {
-                        last.clone_from(&frame.0);
+                    Ok(frame) if frame.image != last => {
+                        last.clone_from(&frame.image);
+                        let frame = self.measured(&watching, frame).await;
                         frames.send_modify(|next| *next = Ok(frame));
                     }
                     Ok(_) => {}
@@ -1357,10 +1471,13 @@ impl<E: Engine> Service<E> {
                 }
                 let next = latest.borrow_and_update().clone();
                 let message = match next {
-                    Ok((png_base64, revision)) => ServerMessage::Frame {
+                    Ok(frame) => ServerMessage::Frame {
                         tab: watching.tab.clone(),
-                        png_base64,
-                        revision,
+                        png_base64: frame.image,
+                        revision: frame.revision,
+                        format: frame.format,
+                        css_width: frame.css_size.map(|s| s[0]),
+                        css_height: frame.css_size.map(|s| s[1]),
                     },
                     Err(error) => {
                         return send(write, &ServerMessage::WatchEnded { error }).await;
@@ -1684,6 +1801,9 @@ impl<E: Engine> Service<E> {
             () = flagged(closed) => Ok(()),
         };
         lock(&self.peers).remove(&conn);
+        if let Grant::Owner = &grant {
+            self.release_drive(conn).await;
+        }
         if let Grant::Workspace(w, _) = &grant {
             w.events.claims.release_all(conn, |e| w.events.send(e));
             w.pairing.closed(conn, &|e| w.events.send(e));
@@ -2255,6 +2375,17 @@ impl<E: Engine> Service<E> {
                 };
                 return Box::pin(self.run_op(&grant, conn, op, dispatched)).await;
             }
+            (Grant::Owner, op @ (Op::Drive { .. } | Op::DriveEnd { .. })) => {
+                let (Op::Drive { session, .. } | Op::DriveEnd { session, .. }) = &op else {
+                    unreachable!("matched above")
+                };
+                let entry = match self.find_session(session).await {
+                    Ok(entry) => entry,
+                    Err(e) => return (Err(e), None),
+                };
+                let grant = Grant::Workspace(entry, Access::Owner);
+                return Box::pin(self.run_op(&grant, conn, op, dispatched)).await;
+            }
             (
                 Grant::Owner,
                 Op::JournalSave {
@@ -2281,7 +2412,7 @@ impl<E: Engine> Service<E> {
                 let mut values = self.settings.clone();
                 let file = settings::File::read(&self.files_dir).unwrap_or_default();
                 // Read when used, not at start: the file holds the value in effect.
-                for key in [Key::CursorRefActions, Key::WatchFps] {
+                for key in [Key::CursorRefActions, Key::WatchFps, Key::DriveFps] {
                     values.retain(|setting| setting.key != key.name());
                     if let Ok((value, _)) = settings::resolve(key, None, None, &file) {
                         values.push(value);
@@ -2328,6 +2459,12 @@ impl<E: Engine> Service<E> {
             }
             (Grant::Workspace(_, access), Op::RunSaved { .. }) if *access != Access::Owner => {
                 let denied = forbidden("only the owner token replays saved workflows");
+                return (Err(denied), None);
+            }
+            (Grant::Workspace(_, access), Op::Drive { .. } | Op::DriveEnd { .. })
+                if *access != Access::Owner =>
+            {
+                let denied = forbidden("only the owner token drives a watched tab");
                 return (Err(denied), None);
             }
             (
@@ -3346,57 +3483,10 @@ impl<E: Engine> Service<E> {
             // engine has events at all ([`capability`] refuses it otherwise).
             Op::Subscribe => Err(fail(EngineError::Unsupported(Capability::Events))),
             Op::Takeover { tab } => {
-                ws.tab_info(&TabId(tab.clone())).await.map_err(fail)?;
-                let client = client_tab(tab.clone(), epoch);
-                // The person's lease starts after the agent's keys are up,
-                // and no key press claims before it: the gate is held from
-                // the release to the lease.
-                // A selection in flight finishes first; none starts until
-                // the lease is in place.
-                let _selecting = entry.selecting.lock().await;
-                // A drag stops after its event in flight instead of holding
-                // the gate for the rest of its path. A lease holder's own
-                // drag runs on: retaking is a no-op, another's is refused.
-                let _stopping = entry
-                    .leases
-                    .holder(&client)
-                    .is_none()
-                    .then(|| entry.holds.gestures.stop(&client));
-                let gate = entry.holds.gate(&client);
-                let _gate = gate.lock().await;
-                // Another person's lease refuses this before anything of
-                // its holder's is touched.
-                entry.leases.check(conn, &client)?;
-                // Taking a tab again is a no-op: the holder's own keys stay.
-                if entry.leases.holder(&client) == Some(conn) {
-                    return Ok(Reply::Done);
-                }
-                let raw = TabId(tab);
-                release_locked(entry, Some((ws, raw.clone())), &client, holds::Only::Any).await;
-                // Free records of tabs that are gone (closed by the page, or
-                // in an earlier browser) go, so they never pile up.
-                let open: HashSet<String> = ws
-                    .list_tabs()
-                    .await
-                    .map_err(fail)?
-                    .into_iter()
-                    .map(|(t, _)| client_tab(t.0, epoch))
-                    .collect();
-                entry.leases.prune(|t| open.contains(t));
-                let taken = Event::TakenOver {
-                    tab: client.clone(),
-                };
-                entry
-                    .leases
-                    .take(conn, &client, || entry.events.send(taken))?;
-                // Held from here on, so no freeze pass freezes it again.
-                let _ = ws.wake(&raw).await;
-                let events = &entry.events;
-                let taken_over = clast_browser_protocol::HumanRequestEnd::TakenOver;
-                events.human.end(&client, taken_over, |e| events.send(e));
+                take_tab(entry, ws, epoch, conn, tab).await?;
                 Ok(Reply::Done)
             }
-            Op::HandBack { tab } => {
+            Op::HandBack { tab } | Op::DriveEnd { tab, .. } => {
                 let client = client_tab(tab.clone(), epoch);
                 match entry.leases.holder(&client) {
                     None => return Ok(Reply::Done),
@@ -3405,8 +3495,16 @@ impl<E: Engine> Service<E> {
                     }
                     Some(_) => {}
                 }
-                hand_back(entry, Some((ws, TabId(tab))), client, false).await?;
+                hand_back(entry, Some((ws, TabId(tab))), client.clone(), false).await?;
+                self.forget_drive(&Driven {
+                    session: entry.id.clone(),
+                    tab: client,
+                    conn,
+                });
                 Ok(Reply::Done)
+            }
+            Op::Drive { tab, input, .. } => {
+                Box::pin(self.drive(entry, ws, epoch, conn, tab, &input)).await
             }
             Op::NoteCreate {
                 tab,
@@ -3557,6 +3655,93 @@ impl<E: Engine> Service<E> {
                     .release(conn, &client_tab(tab, epoch), |e| events.send(e))?;
                 Ok(Reply::Done)
             }
+        }
+    }
+
+    /// [`Op::Drive`]: takes the tab for `conn` unless it drives it already,
+    /// handing the machine's earlier drive back first, then sends `input`
+    /// once, after any call running in the tab.
+    async fn drive(
+        &self,
+        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        ws: &Arc<Ctx<E::Context>>,
+        epoch: u32,
+        conn: u64,
+        tab: String,
+        input: &DriveInput,
+    ) -> Result<Reply, Failure> {
+        let input = drive_input(input)?;
+        let client = client_tab(tab.clone(), epoch);
+        let driven = Driven {
+            session: entry.id.clone(),
+            tab: client.clone(),
+            conn,
+        };
+        // Held until the input is in: no other drive ends this one between
+        // the check that it holds the tab and the dispatch.
+        let _driving = self.driving.lock().await;
+        let held = entry.leases.holder(&client) == Some(conn);
+        if !held || self.drive.borrow().as_ref() != Some(&driven) {
+            // Another connection's hold on this tab refuses the drive before
+            // anything is handed back.
+            entry.leases.check(conn, &client)?;
+            let earlier = self.drive.borrow().clone();
+            let elsewhere = |e: &Driven| e.session != driven.session || e.tab != driven.tab;
+            if let Some(earlier) = earlier.filter(elsewhere) {
+                self.end_drive(&earlier, false).await?;
+            }
+            // Before the takeover: should this call be dropped midway, the
+            // connection's close still finds the tab to hand back.
+            self.drive.send_replace(Some(driven));
+            if let Err(e) = take_tab(entry, ws, epoch, conn, tab.clone()).await {
+                self.drive.send_replace(None);
+                return Err(e);
+            }
+        }
+        let _gate = entry.input_gate(conn, &client).await?;
+        ws.drive(&TabId(tab), &input).await.map_err(fail)?;
+        Ok(Reply::Done)
+    }
+
+    /// Hands back the tab `driven` names, when its connection still holds
+    /// it, and forgets the drive.
+    async fn end_drive(&self, driven: &Driven, disconnected: bool) -> Result<(), ErrorBody> {
+        if let Ok(entry) = self.find_session(&driven.session).await
+            && entry.leases.holder(&driven.tab) == Some(driven.conn)
+        {
+            let (context, epoch) = {
+                let binding = entry.binding.lock().await;
+                (binding.context.clone(), binding.epoch)
+            };
+            let live = context
+                .as_ref()
+                .zip(engine_tab(&driven.tab, epoch))
+                .map(|((_, ws), id)| (ws, TabId(id)));
+            hand_back(&entry, live, driven.tab.clone(), disconnected).await?;
+        }
+        self.forget_drive(driven);
+        Ok(())
+    }
+
+    /// Forgets the drive `driven` once it is handed back: its watches go
+    /// back to the watch rate.
+    fn forget_drive(&self, driven: &Driven) {
+        self.drive.send_if_modified(|d| {
+            let ends = d.as_ref() == Some(driven);
+            if ends {
+                *d = None;
+            }
+            ends
+        });
+    }
+
+    /// Hands back the tab the closed owner connection `conn` drove.
+    async fn release_drive(&self, conn: u64) {
+        let _driving = self.driving.lock().await;
+        let driven = self.drive.borrow().clone();
+        if let Some(driven) = driven.filter(|d| d.conn == conn) {
+            // Never fails for a disconnected holder.
+            let _ = self.end_drive(&driven, true).await;
         }
     }
 
@@ -4845,13 +5030,47 @@ async fn send(
 /// Frames a second of a watch when `view.watch_fps` cannot be read.
 const WATCH_FPS: usize = 5;
 
+/// Frames a second of a driven tab's watch when `view.drive_fps` cannot be
+/// read.
+const DRIVE_FPS: usize = 60;
+
 /// An owner's watch of one tab ([`Op::Watch`]): its session counts as held
 /// while this lives.
 struct Watching<C> {
     entry: Arc<WorkspaceEntry<C>>,
     tab: String,
     /// The frame taken when the watch started, until the stream sends it.
-    first: Option<(String, u64)>,
+    first: Option<WatchFrame>,
+}
+
+/// One frame of a watch, as [`ServerMessage::Frame`] sends it.
+#[derive(Clone)]
+struct WatchFrame {
+    /// The image, base64.
+    image: String,
+    revision: u64,
+    format: FrameFormat,
+    css_size: Option<[f64; 2]>,
+}
+
+impl WatchFrame {
+    fn streamed(frame: clast_browser_engine::StreamFrame) -> Self {
+        Self {
+            image: base64::engine::general_purpose::STANDARD.encode(frame.jpeg),
+            revision: frame.revision,
+            format: FrameFormat::Jpeg,
+            css_size: Some(frame.css_size),
+        }
+    }
+}
+
+/// The watched tab in its session's current context, unless the context or
+/// the tab is gone.
+async fn watched_tab<C>(watching: &Watching<C>) -> Option<(Arc<C>, TabId)> {
+    let binding = watching.entry.binding.lock().await;
+    let (_, ws) = binding.context.as_ref()?;
+    let tab = engine_tab(&canonical_tab(&watching.tab), binding.epoch)?;
+    Some((ws.clone(), TabId(tab)))
 }
 
 impl<C> Drop for Watching<C> {
@@ -4900,6 +5119,68 @@ async fn reject(
     };
     send(write, &ServerMessage::Rejected { error }).await?;
     write.shutdown().await
+}
+
+/// Gives `conn` the lease on the engine tab `tab` ([`Op::Takeover`], and
+/// the first input of an [`Op::Drive`]). Calls running in the tab finish
+/// first, a drag stops after its event in flight, and the agent's keys go
+/// up before the lease starts. Taking a tab again is a no-op.
+async fn take_tab<C: Context>(
+    entry: &WorkspaceEntry<C>,
+    ws: &Arc<C>,
+    epoch: u32,
+    conn: u64,
+    tab: String,
+) -> Result<(), Failure> {
+    ws.tab_info(&TabId(tab.clone())).await.map_err(fail)?;
+    let client = client_tab(tab.clone(), epoch);
+    // The person's lease starts after the agent's keys are up, and no key
+    // press claims before it: the gate is held from the release to the
+    // lease.
+    // A selection in flight finishes first; none starts until the lease is
+    // in place.
+    let _selecting = entry.selecting.lock().await;
+    // A drag stops after its event in flight instead of holding the gate
+    // for the rest of its path. A lease holder's own drag runs on: retaking
+    // is a no-op, another's is refused.
+    let _stopping = entry
+        .leases
+        .holder(&client)
+        .is_none()
+        .then(|| entry.holds.gestures.stop(&client));
+    let gate = entry.holds.gate(&client);
+    let _gate = gate.lock().await;
+    // Another person's lease refuses this before anything of its holder's
+    // is touched.
+    entry.leases.check(conn, &client)?;
+    // Taking a tab again is a no-op: the holder's own keys stay.
+    if entry.leases.holder(&client) == Some(conn) {
+        return Ok(());
+    }
+    let raw = TabId(tab);
+    release_locked(entry, Some((ws, raw.clone())), &client, holds::Only::Any).await;
+    // Free records of tabs that are gone (closed by the page, or in an
+    // earlier browser) go, so they never pile up.
+    let open: HashSet<String> = ws
+        .list_tabs()
+        .await
+        .map_err(fail)?
+        .into_iter()
+        .map(|(t, _)| client_tab(t.0, epoch))
+        .collect();
+    entry.leases.prune(|t| open.contains(t));
+    let taken = Event::TakenOver {
+        tab: client.clone(),
+    };
+    entry
+        .leases
+        .take(conn, &client, || entry.events.send(taken))?;
+    // Held from here on, so no freeze pass freezes it again.
+    let _ = ws.wake(&raw).await;
+    let events = &entry.events;
+    let taken_over = clast_browser_protocol::HumanRequestEnd::TakenOver;
+    events.human.end(&client, taken_over, |e| events.send(e));
+    Ok(())
 }
 
 /// Ends the lease on `client`: the tab's refs go stale first, so no client
@@ -5050,6 +5331,29 @@ pub(crate) fn pointer(gesture: &Gesture) -> Result<Pointer, ErrorBody> {
         Gesture::Down { x, y } => Pointer::Down([*x, *y]),
         Gesture::Move { x, y } => Pointer::Move([*x, *y]),
         Gesture::Up { x, y } => Pointer::Up([*x, *y]),
+    })
+}
+
+/// A person's drive input for the engine, or why it is malformed.
+fn drive_input(input: &DriveInput) -> Result<clast_browser_engine::DriveInput, ErrorBody> {
+    use clast_browser_engine::DriveInput as D;
+    input.check().map_err(|message| ErrorBody {
+        code: ErrorCode::BadRequest,
+        message,
+    })?;
+    Ok(match input {
+        DriveInput::Click { x, y, count } => D::Click {
+            at: [*x, *y],
+            count: *count,
+        },
+        DriveInput::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => D::Wheel([*x, *y], [*delta_x, *delta_y]),
+        DriveInput::Text { text } => D::Text(text.clone()),
+        DriveInput::Key { key } => D::Key(chord(key)?),
     })
 }
 
@@ -5653,6 +5957,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Workflow { tab, .. }
         | Op::Takeover { tab }
         | Op::HandBack { tab }
+        | Op::Drive { tab, .. }
+        | Op::DriveEnd { tab, .. }
         | Op::NoteCreate { tab, .. }
         | Op::SetNoteMarkers { tab, .. }
         | Op::NoteClaim { tab, .. }
@@ -5728,6 +6034,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Workflow { tab, .. }
         | Op::NoteCreate { tab, .. }
         | Op::SetNoteMarkers { tab, .. }
+        | Op::Drive { tab, .. }
         // Selecting a sleeping view wakes it, which reloads the page.
         | Op::SelectTab { tab } => Some(tab),
         Op::RunSaved { tab, .. } => tab.as_deref(),
@@ -5772,6 +6079,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Subscribe
         | Op::Takeover { .. }
         | Op::HandBack { .. }
+        | Op::DriveEnd { .. }
         | Op::NoteClaim { .. }
         | Op::NoteRelease { .. }
         | Op::RequestHuman { .. }
@@ -5837,6 +6145,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Usage => Capability::Budget,
         Op::Subscribe | Op::NoteClaims { .. } => Capability::Events,
         Op::Takeover { .. } | Op::HandBack { .. } => Capability::Takeover,
+        Op::Drive { .. } | Op::DriveEnd { .. } => Capability::Drive,
         Op::Navigate { .. } => Capability::Navigate,
         Op::Back { .. } | Op::Forward { .. } | Op::Reload { .. } | Op::Stop { .. } => {
             Capability::History

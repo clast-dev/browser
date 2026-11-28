@@ -264,6 +264,13 @@ impl Endpoint {
         self.owner().await?.watch(session, tab).await
     }
 
+    /// An owner connection to drive watched tabs with ([`Client::drive`]).
+    /// Keep it while driving: the tab it drives goes back when it closes,
+    /// so each drive call cannot open a connection of its own.
+    pub async fn driver(&self) -> Result<Client> {
+        self.owner().await
+    }
+
     /// Revives the settled session `id`, with the owner token.
     pub async fn revive_session(&self, id: &str) -> Result<()> {
         self.owner().await?.revive_session(id).await

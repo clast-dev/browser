@@ -171,6 +171,9 @@ pub enum Capability {
     /// Report the engine's processes and its tabs' heaps
     /// ([`Engine::process_stats`], [`Context::tab_stats`]).
     Stats,
+    /// A person's input at viewport points and a live frame stream of the
+    /// tab ([`Context::drive`], [`Context::frames`]).
+    Drive,
 }
 
 impl Capability {
@@ -206,6 +209,7 @@ impl Capability {
             Capability::Pointer => "pointer",
             Capability::Describe => "describe",
             Capability::Stats => "stats",
+            Capability::Drive => "drive",
         }
     }
 }
@@ -424,6 +428,37 @@ pub enum Pointer {
     /// Moves there and releases the button [`Pointer::Down`] left down.
     Up([f64; 2]),
 }
+
+/// A person's input to a tab they drive ([`Context::drive`]), at viewport
+/// points in CSS pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DriveInput {
+    /// Presses and releases the left button; `count` 2 is the second click
+    /// of a double-click.
+    Click {
+        at: [f64; 2],
+        count: u8,
+    },
+    /// The point, then the wheel's `[x, y]` deltas in CSS pixels.
+    Wheel([f64; 2], [f64; 2]),
+    /// Inserted where the page's focus is.
+    Text(String),
+    Key(Chord),
+}
+
+/// One frame of a tab's frame stream ([`Context::frames`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamFrame {
+    pub jpeg: Vec<u8>,
+    /// The viewport the frame shows, in CSS pixels.
+    pub css_size: [f64; 2],
+    pub revision: u64,
+}
+
+/// A tab's live frames: the newest one, replaced as the page paints, never
+/// queued. The stream ends (the sender is gone) when the tab closes, and
+/// dropping the receiver stops it.
+pub type FrameStream = tokio::sync::watch::Receiver<Option<StreamFrame>>;
 
 /// How a [`Pointer`]'s numbers place a point in the element: from its
 /// border box's corner instead of its content box's, and as fractions of
@@ -1035,6 +1070,26 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = (tab, r, pointer, frame);
         async { Err(EngineError::Unsupported(Capability::Pointer)) }
+    }
+
+    /// Sends a person's `input` to the tab's viewport once.
+    fn drive(&self, tab: &TabId, input: &DriveInput) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, input);
+        async { Err(EngineError::Unsupported(Capability::Drive)) }
+    }
+
+    /// Starts the tab's frame stream: a frame each time the page paints.
+    /// One stream per tab at a time; it may refuse with
+    /// [`EngineError::Busy`] while something else streams the tab.
+    fn frames(&self, tab: &TabId) -> impl Future<Output = Result<FrameStream>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Drive)) }
+    }
+
+    /// The tab's viewport size in CSS pixels.
+    fn viewport(&self, tab: &TabId) -> impl Future<Output = Result<[f64; 2]>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Drive)) }
     }
 
     /// The modal dialog open in the tab, if any. A context whose engine

@@ -11,9 +11,10 @@ use tokio::sync::broadcast;
 
 use crate::{
     Area, Bounds, Capability, Chord, CloseReason, Context, Described, Dialog, DialogKind,
-    EVENT_BUFFER, Engine, EngineError, HeldKey, LoadState, Located, PageSnapshot, PointFrame,
-    Pointer, ProcessStats, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId,
-    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, UploadFile,
+    DriveInput, EVENT_BUFFER, Engine, EngineError, FrameStream, HeldKey, LoadState, Located,
+    PageSnapshot, PointFrame, Pointer, ProcessStats, Result, Screenshot, SelectedOption,
+    StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver, TabStats, UploadFile,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -66,6 +67,49 @@ impl Engine for LoggingEngine {
     }
 }
 
+/// A [`LoggingEngine`] a person can watch and drive (#10): its screenshots
+/// are [`FAKE_PNG`], and it logs drive input and frame streams.
+pub struct DrivingEngine(pub KeyLog);
+
+/// Every screenshot of a [`DrivingEngine`] tab.
+pub const FAKE_PNG: &[u8] = b"\x89PNG fake";
+/// Every frame of a [`DrivingEngine`] tab's frame stream.
+pub const FAKE_JPEG: &[u8] = b"\xff\xd8 fake";
+/// The viewport of a [`DrivingEngine`] tab, in CSS pixels.
+pub const FAKE_VIEWPORT: [f64; 2] = [800.0, 600.0];
+
+impl Engine for DrivingEngine {
+    type Context = FakeContext;
+
+    fn capabilities(&self) -> &'static [Capability] {
+        &[
+            Capability::Open,
+            Capability::Navigate,
+            Capability::History,
+            Capability::Snapshot,
+            Capability::SnapshotRoot,
+            Capability::Locate,
+            Capability::Events,
+            Capability::Pick,
+            Capability::Takeover,
+            Capability::KeyHold,
+            Capability::Press,
+            Capability::Paste,
+            Capability::Pointer,
+            Capability::Screenshot,
+            Capability::Drive,
+        ]
+    }
+
+    async fn create_context(&self) -> Result<FakeContext> {
+        Ok(FakeContext {
+            log: Some(self.0.clone()),
+            shows: true,
+            ..FakeContext::default()
+        })
+    }
+}
+
 impl Engine for FakeEngine {
     type Context = FakeContext;
 
@@ -113,6 +157,8 @@ pub struct FakeContext {
     events: broadcast::Sender<TabEvent>,
     lifecycle: TabLifecycle,
     log: Option<KeyLog>,
+    /// A [`DrivingEngine`]'s: it takes screenshots and streams frames.
+    shows: bool,
 }
 
 impl Default for FakeContext {
@@ -122,6 +168,7 @@ impl Default for FakeContext {
             events: broadcast::channel(EVENT_BUFFER).0,
             lifecycle: TabLifecycle::default(),
             log: None,
+            shows: false,
         }
     }
 }
@@ -702,7 +749,65 @@ impl Context for FakeContext {
         Err(EngineError::Unsupported(Capability::Input))
     }
 
-    async fn screenshot(&self, _: &TabId, _: &Area) -> Result<Screenshot> {
-        Err(EngineError::Unsupported(Capability::Screenshot))
+    async fn screenshot(&self, tab: &TabId, _: &Area) -> Result<Screenshot> {
+        if !self.shows {
+            return Err(EngineError::Unsupported(Capability::Screenshot));
+        }
+        Ok(Screenshot {
+            png: FAKE_PNG.to_vec(),
+            revision: self.with_page(tab, |page| page.revision)?,
+            element: None,
+        })
+    }
+
+    /// Only a driving context: logs `drive_click t1 x,y count`,
+    /// `drive_wheel t1 x,y dx,dy`, `drive_text t1 <text>` or
+    /// `drive_key t1 <code>`.
+    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<()> {
+        if !self.shows {
+            return Err(EngineError::Unsupported(Capability::Drive));
+        }
+        self.with_page(tab, |_| ())?;
+        let line = match input {
+            DriveInput::Click { at, count } => {
+                format!("drive_click {} {},{} {count}", tab.0, at[0], at[1])
+            }
+            DriveInput::Wheel(at, delta) => format!(
+                "drive_wheel {} {},{} {},{}",
+                tab.0, at[0], at[1], delta[0], delta[1]
+            ),
+            DriveInput::Text(text) => format!("drive_text {} {text}", tab.0),
+            DriveInput::Key(chord) => format!("drive_key {} {}", tab.0, chord.key.code),
+        };
+        self.log(line);
+        Ok(())
+    }
+
+    /// Only a driving context: one [`FAKE_JPEG`] frame. Logs
+    /// `frames_start t1`, and `frames_end t1` once the stream is dropped.
+    async fn frames(&self, tab: &TabId) -> Result<FrameStream> {
+        let (Some(log), true) = (self.log.clone(), self.shows) else {
+            return Err(EngineError::Unsupported(Capability::Drive));
+        };
+        let revision = self.with_page(tab, |page| page.revision)?;
+        self.log(format!("frames_start {}", tab.0));
+        let (frames, stream) = tokio::sync::watch::channel(Some(StreamFrame {
+            jpeg: FAKE_JPEG.to_vec(),
+            css_size: FAKE_VIEWPORT,
+            revision,
+        }));
+        let end = format!("frames_end {}", tab.0);
+        tokio::spawn(async move {
+            frames.closed().await;
+            log.lock().unwrap_or_else(|e| e.into_inner()).push(end);
+        });
+        Ok(stream)
+    }
+
+    async fn viewport(&self, tab: &TabId) -> Result<[f64; 2]> {
+        if !self.shows {
+            return Err(EngineError::Unsupported(Capability::Drive));
+        }
+        self.with_page(tab, |_| FAKE_VIEWPORT)
     }
 }

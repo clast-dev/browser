@@ -1015,6 +1015,11 @@ impl Shell {
                 return;
             }
             Update::Watch(slot, update) => {
+                // Keys go to the driven page: no field of the window looks
+                // focused meanwhile.
+                if matches!(update, WatchUpdate::Driving) {
+                    window.blur(cx);
+                }
                 self.watch_update(&slot, update);
                 cx.notify();
                 return;
@@ -1098,8 +1103,11 @@ impl Shell {
         let active = self.frame.active().map(|tab| &tab.tab);
         let watching = self.watching.is_some();
         let covered = self.frame.shows_new_tab() || self.settings_open() || watching;
-        let frame = self.watched_frame().cloned();
-        self.watch_view.layout(window, bounds, frame.as_ref());
+        let frame = self.shown_frame().cloned();
+        let drive = self.watch_drive().cloned();
+        let driving = self.driving();
+        self.watch_view
+            .layout(window, bounds, frame.as_ref(), drive.as_ref(), driving);
         if let Err(error) = self.page.layout(window, bounds, active, covered) {
             self.inspection_failed(&error);
             cx.notify();
@@ -1651,13 +1659,31 @@ impl Render for Shell {
                                     .text_color(theme.muted_foreground)
                                     .child(div().truncate().child(banner))
                                     .child(
-                                        Button::new("stop-watching")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Stop watching")
-                                            .on_click(cx.listener(|shell, _, _, cx| {
-                                                shell.stop_watching(cx);
-                                            })),
+                                        div()
+                                            .flex()
+                                            .gap_1()
+                                            .when(self.driving(), |buttons| {
+                                                buttons.child(
+                                                    Button::new("hand-back-watched")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Hand back")
+                                                        .on_click(cx.listener(
+                                                            |shell, _, _, cx| {
+                                                                shell.hand_back_watched(cx);
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("stop-watching")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Stop watching")
+                                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                                        shell.stop_watching(cx);
+                                                    })),
+                                            ),
                                     ),
                             )
                         },
@@ -1997,23 +2023,53 @@ mod tests {
             commands.try_recv(),
             Ok(Command::Browser(Action::Wake(_)))
         ));
+        let frame = |image: &'static [u8]| watch::Frame {
+            image: Arc::from(image),
+            css_size: Some([800.0, 600.0]),
+        };
         window
             .update(cx, |shell, window, cx| {
-                assert!(slot.put(Arc::from(&b"old"[..])));
-                assert!(!slot.put(Arc::from(&b"new"[..])), "replaced, not queued");
+                assert!(slot.put(frame(b"old")));
+                assert!(!slot.put(frame(b"new")), "replaced, not queued");
                 shell.update(Update::Watch(slot.clone(), WatchUpdate::Frame), window, cx);
                 assert_eq!(shell.watched_frame().map(|png| &png[..]), Some(&b"new"[..]));
 
                 let stale = Arc::new(FrameSlot::default());
-                stale.put(Arc::from(&b"stale"[..]));
+                stale.put(frame(b"stale"));
                 shell.update(Update::Watch(stale, WatchUpdate::Frame), window, cx);
                 assert_eq!(shell.watched_frame().map(|png| &png[..]), Some(&b"new"[..]));
+
+                // #10: the person's first input took the tab; Hand back
+                // tells the stream and the watch goes on.
+                assert!(!shell.driving());
+                shell.update(
+                    Update::Watch(slot.clone(), WatchUpdate::Driving),
+                    window,
+                    cx,
+                );
+                assert!(shell.driving());
+                shell.hand_back_watched(cx);
+                assert!(!shell.driving());
+                assert_eq!(shell.watched(), Some(("w1", &t1)));
+                shell.update(
+                    Update::Watch(slot.clone(), WatchUpdate::Driving),
+                    window,
+                    cx,
+                );
+                let refused = WatchUpdate::DriveFailed("Someone else controls this tab.".into());
+                shell.update(Update::Watch(slot.clone(), refused), window, cx);
+                assert!(!shell.driving());
+                assert_eq!(
+                    shell.error.take().as_deref(),
+                    Some("Someone else controls this tab.")
+                );
 
                 shell.send(Action::Select(t2.clone()), cx);
                 assert_eq!(shell.watched(), None);
             })
             .unwrap();
         assert!(stopped(&mut start), "choosing a window tab unwatches");
+        assert_eq!(start.drive.try_recv(), Ok(watch::DriveCommand::HandBack));
         assert!(matches!(
             commands.try_recv(),
             Ok(Command::Browser(Action::Select(_)))
