@@ -248,10 +248,8 @@ impl Shell {
                         return false;
                     };
                     if ui.stamps() != ui.read {
-                        // A refusal, and the typing it refused, were about
-                        // the value the file then held.
-                        ui.errors.clear();
-                        ui.typed.clear();
+                        // Unsaved typing, and any refusal of it, stay: the
+                        // reload shows the file only in untouched fields.
                         ui.reload(window, cx);
                         cx.notify();
                     }

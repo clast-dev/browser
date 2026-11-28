@@ -288,7 +288,21 @@ impl Settings {
 /// `None` removes the key, which brings its default back. The file is
 /// replaced in one rename. A file that is not a JSON object is left as it
 /// was and is an `InvalidData` error.
+///
+/// Writers take an exclusive lock on `<path>.lock` from the read to the
+/// rename, so two processes editing different keys keep both edits.
 pub fn write(
+    path: &Path,
+    group: &str,
+    name: &str,
+    value: Option<serde_json::Value>,
+) -> std::io::Result<()> {
+    let lock = std::fs::File::create(path.with_extension("json.lock"))?;
+    lock.lock()?;
+    write_locked(path, group, name, value)
+}
+
+fn write_locked(
     path: &Path,
     group: &str,
     name: &str,
@@ -604,8 +618,40 @@ mod tests {
         let error = write(&path, "glass", "frost", Some(1.into())).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[1]");
-        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-        assert_eq!(names.len(), 1, "no temporary file left");
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["agent-cursor.json", "agent-cursor.json.lock"],
+            "no temporary file left"
+        );
+    }
+
+    #[test]
+    fn writers_of_different_keys_keep_each_others_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-cursor.json");
+        let names = ["frost", "bevel", "density", "haze"];
+        std::thread::scope(|scope| {
+            for (i, name) in names.into_iter().enumerate() {
+                let path = &path;
+                scope.spawn(move || {
+                    for round in 0..25 {
+                        let value = f64::from(u32::try_from(i * 100 + round).unwrap());
+                        write(path, "glass", name, Some(value.into())).unwrap();
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        let root: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for (i, name) in names.into_iter().enumerate() {
+            let expected = f64::from(u32::try_from(i * 100 + 24).unwrap());
+            assert_eq!(root["glass"][name].as_f64(), Some(expected), "{text}");
+        }
     }
 
     #[test]
