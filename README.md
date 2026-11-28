@@ -12,6 +12,7 @@ Licensed under [Apache-2.0](LICENSE). Bug reports and pull requests are welcome.
 | `crates/protocol`        | Socket messages: `hello` with a token, then one response per request, or events after `subscribe`.         |
 | `crates/engine`          | The portable engine trait over browser contexts, capability declarations, a fake engine (`fake`).          |
 | `crates/engine-chromium` | Pinned `chrome-headless-shell`: download and SHA-256 check, CDP over a pipe, snapshots and refs.           |
+| `crates/engine-firefox`  | Pinned Firefox on Linux: download and SHA-256 check, WebDriver BiDi ([docs](docs/firefox.md)).             |
 | `crates/engine-webkit`   | Standalone macOS engine backed by `WKWebView`.                                                             |
 | `crates/engine-hosted`   | Backend that forwards a workspace's calls to the app hosting its page views (host role, below).            |
 | `crates/cursor`          | The agent cursor shown over a hosted page: settings, motion, wgpu renderer ([docs](docs/agent-cursor.md)). |

@@ -19,6 +19,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-engine", &[]),
     ("clast-browser-engine-chromium", &["clast-browser-engine"]),
     ("clast-browser-engine-webkit", &["clast-browser-engine"]),
+    ("clast-browser-engine-firefox", &["clast-browser-engine"]),
     (
         "clast-browser-engine-hosted",
         &["clast-browser-engine", "clast-browser-protocol"],
@@ -86,6 +87,11 @@ const DEV_ONLY: &[(&str, &[&str])] = &[
         ],
     ),
     ("clast-browser-cli", &["clast-browser-engine"]),
+    // Its tests install Firefox in the cache directory Chromium uses.
+    (
+        "clast-browser-engine-firefox",
+        &["clast-browser-engine-chromium"],
+    ),
 ];
 
 fn dev_only(name: &str) -> &'static [&'static str] {
