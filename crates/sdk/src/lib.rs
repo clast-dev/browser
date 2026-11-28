@@ -952,6 +952,8 @@ impl Client {
     /// [`ErrorCode::UnderHumanControl`] until [`Client::drive_end`] or this
     /// connection closes, and a [`Watch`] of it streams at
     /// `view.drive_fps`. Points are viewport CSS pixels.
+    /// A [`DriveInput::Copy`] answers with its text: use
+    /// [`Client::drive_copy`] for it.
     pub async fn drive(&mut self, session: &str, tab: &Tab, input: DriveInput) -> Result<()> {
         let op = Op::Drive {
             session: session.to_owned(),
@@ -959,6 +961,22 @@ impl Client {
             input,
         };
         self.done(op).await
+    }
+
+    /// Owner only: [`Client::drive`] with [`DriveInput::Copy`] (#14): the
+    /// page's selected text, for the person's clipboard, empty when nothing
+    /// is selected. With `cut`, a selection in an editable field is
+    /// deleted too.
+    pub async fn drive_copy(&mut self, session: &str, tab: &Tab, cut: bool) -> Result<String> {
+        let op = Op::Drive {
+            session: session.to_owned(),
+            tab: tab.0.clone(),
+            input: DriveInput::Copy { cut },
+        };
+        match self.request(op).await? {
+            Reply::Copied { text } => Ok(text),
+            other => Err(unexpected(other)),
+        }
     }
 
     /// Owner only: hands back a tab [`Client::drive`] took; refs issued

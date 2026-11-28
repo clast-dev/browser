@@ -1496,7 +1496,8 @@ pub enum Op {
     /// sends Chromium's frame stream at `view.drive_fps`. Closing this
     /// connection hands the tab back ([`Event::HandedBack`],
     /// `disconnected`). An engine without drive input answers
-    /// [`ErrorCode::Unsupported`].
+    /// [`ErrorCode::Unsupported`]. Answers [`Reply::Done`], or
+    /// [`Reply::Copied`] for [`DriveInput::Copy`].
     Drive {
         session: String,
         tab: String,
@@ -2556,22 +2557,76 @@ pub enum DriveInput {
         #[serde(default)]
         delta_y: f64,
     },
-    /// Inserts plain text where the page's focus is.
+    /// Inserts plain text where the page's focus is, and ends a
+    /// [`DriveInput::Compose`] in progress with it.
     Text { text: String },
-    /// Presses and releases one of [`DRIVE_KEYS`].
+    /// Presses and releases one of [`DRIVE_KEYS`], or a shortcut written
+    /// as a chord: `Mod`, `Alt` and `Shift` (each once, `Mod` being ⌘ on
+    /// macOS and Ctrl elsewhere, for the page's platform) before one of
+    /// [`DRIVE_KEYS`] or, with `Mod`, a letter (`Mod+A`, `Mod+Shift+Z`).
+    /// Copy, cut and paste are [`DriveInput::Copy`] and
+    /// [`DriveInput::Paste`], never a chord.
     Key { key: String },
+    /// Shows `text` as the text being composed at the focus, as a dead key
+    /// or an input method does (#14), replacing the previous composition;
+    /// empty text cancels it. [`DriveInput::Text`] commits.
+    Compose { text: String },
+    /// Pastes `text`, which the person's own clipboard held, at the focus:
+    /// the page gets a `paste` event it may cancel.
+    Paste { text: String },
+    /// Copies the page's selection, the selected part of a focused field's
+    /// value or else the document's, for the person's clipboard: the reply
+    /// is [`Reply::Copied`]. With `cut`, a selection in an editable field
+    /// is deleted too.
+    Copy {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cut: bool,
+    },
 }
 
 /// The keys [`DriveInput::Key`] presses.
-pub const DRIVE_KEYS: [&str; 7] = [
+pub const DRIVE_KEYS: [&str; 8] = [
     "Enter",
     "Backspace",
+    "Delete",
     "Tab",
     "ArrowUp",
     "ArrowDown",
     "ArrowLeft",
     "ArrowRight",
 ];
+
+/// Why `key` is not a [`DriveInput::Key`], if it is not.
+fn check_drive_key(key: &str) -> Result<(), String> {
+    let mut parts: Vec<&str> = key.split('+').collect();
+    let last = parts.pop().unwrap_or_default();
+    let mut held = Vec::new();
+    for part in parts {
+        if !["Mod", "Alt", "Shift"].contains(&part) || held.contains(&part) {
+            return Err(format!(
+                "a drive key's modifiers are Mod, Alt and Shift, each once, not {part:?} in {key:?}"
+            ));
+        }
+        held.push(part);
+    }
+    let letter = last.len() == 1 && last.bytes().all(|b| b.is_ascii_uppercase());
+    if DRIVE_KEYS.contains(&last) {
+        Ok(())
+    } else if letter && held.contains(&"Mod") {
+        if ["C", "X", "V"].contains(&last) {
+            Err(format!(
+                "{key:?} is a clipboard shortcut; send copy or paste instead"
+            ))
+        } else {
+            Ok(())
+        }
+    } else {
+        Err(format!(
+            "a drive key is one of {}, or Mod with a capital letter, not {key:?}",
+            DRIVE_KEYS.join(", ")
+        ))
+    }
+}
 
 fn one_click() -> u8 {
     1
@@ -2600,11 +2655,11 @@ impl DriveInput {
             } => point(*x, *y).and_then(|()| point(*delta_x, *delta_y)),
             DriveInput::Text { text } if text.is_empty() => Err("no text to insert".to_owned()),
             DriveInput::Text { .. } => Ok(()),
-            DriveInput::Key { key } if !DRIVE_KEYS.contains(&key.as_str()) => Err(format!(
-                "a drive key is one of {}, not {key:?}",
-                DRIVE_KEYS.join(", ")
-            )),
-            DriveInput::Key { .. } => Ok(()),
+            DriveInput::Key { key } => check_drive_key(key),
+            DriveInput::Paste { text } if text.is_empty() => Err("no text to paste".to_owned()),
+            DriveInput::Compose { .. } | DriveInput::Paste { .. } | DriveInput::Copy { .. } => {
+                Ok(())
+            }
         }
     }
 }
@@ -2867,6 +2922,11 @@ pub enum Reply {
         tabs: Vec<TabEntry>,
     },
     Snapshot(Snapshot),
+    /// The text [`DriveInput::Copy`] copied, for the person's clipboard;
+    /// empty when nothing was selected.
+    Copied {
+        text: String,
+    },
     /// The field's value after [`Op::Fill`]; the page may have changed it.
     Filled {
         value: Untrusted,
@@ -3558,6 +3618,53 @@ pub enum ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_keys_are_named_keys_or_mod_shortcuts_but_never_the_clipboard() {
+        let key = |key: &str| DriveInput::Key { key: key.into() }.check();
+        for good in [
+            "Enter",
+            "Delete",
+            "Mod+A",
+            "Mod+Shift+Z",
+            "Alt+Backspace",
+            "Mod+Shift+ArrowLeft",
+            "Shift+Tab",
+        ] {
+            assert_eq!(key(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "A",
+            "Shift+A",
+            "Mod+a",
+            "Mod+C",
+            "Mod+X",
+            "Mod+V",
+            "Mod+Mod+A",
+            "Ctrl+A",
+            "Escape",
+            "Mod+",
+            "",
+        ] {
+            assert!(key(bad).is_err(), "{bad:?}");
+        }
+        assert!(key("Mod+V").unwrap_err().contains("paste"));
+        let paste = |text: &str| DriveInput::Paste { text: text.into() }.check();
+        assert!(paste("").is_err());
+        assert_eq!(paste("x"), Ok(()));
+        let compose = DriveInput::Compose { text: "".into() };
+        assert_eq!(compose.check(), Ok(()), "empty cancels a composition");
+    }
+
+    #[test]
+    fn a_copy_without_cut_is_written_without_the_flag() {
+        let copy = DriveInput::Copy { cut: false };
+        let json = serde_json::to_value(&copy).unwrap();
+        assert_eq!(json, serde_json::json!({ "kind": "copy" }));
+        let cut: DriveInput =
+            serde_json::from_value(serde_json::json!({ "kind": "copy", "cut": true })).unwrap();
+        assert_eq!(cut, DriveInput::Copy { cut: true });
+    }
 
     /// Every idle clock (tab unloading, engine sleep, session settling)
     /// runs on `std::time::Instant`, directly or through tokio. It must be

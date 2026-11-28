@@ -254,6 +254,24 @@ const PASTE_EVENT: &str = "(text) => {
     return target.dispatchEvent(event) ? 'insert' : 'cancelled';
 }";
 
+/// Evaluated in an isolated world for a person's copy (#14): `[text,
+/// editable]`, the selected part of the focused field's value (inside open
+/// shadow roots too) or else the document's selection, and whether that
+/// selection is in an editable place a cut may delete. A password field
+/// copies nothing, as in a browser.
+const COPY_SELECTION: &str = "(() => {
+    let focus = document.activeElement;
+    while (focus?.shadowRoot?.activeElement) focus = focus.shadowRoot.activeElement;
+    const field = focus instanceof HTMLTextAreaElement
+        || focus instanceof HTMLInputElement && focus.selectionStart !== null;
+    if (field) {
+        if (focus.type === 'password') return ['', false];
+        const text = focus.value.slice(focus.selectionStart, focus.selectionEnd);
+        return [text, !focus.readOnly && !focus.disabled];
+    }
+    return [String(getSelection()), !!focus?.isContentEditable];
+})()";
+
 /// Run on a field in an isolated world: the text it holds. An emptied
 /// editable element keeps a placeholder line break, which is no text.
 const FIELD_VALUE: &str = "function () {
@@ -3452,7 +3470,11 @@ impl Context for ChromiumContext {
         Ok(())
     }
 
-    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<()> {
+    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Option<String>> {
+        if let DriveInput::Paste(text) = input {
+            // It takes the tab's turn itself.
+            return self.paste(tab, None, text).await.map(|()| None);
+        }
         let tab = self.tab(tab).await?;
         let busy = Arc::clone(&tab.busy).lock_owned().await;
         tab.mark_input();
@@ -3478,9 +3500,48 @@ impl Context for ChromiumContext {
                 self.call(&tab, "Input.insertText", json!({ "text": text }))
                     .await?;
             }
-            DriveInput::Key(chord) => return self.press_keys(&tab, chord, busy).await,
+            DriveInput::Key(chord) => {
+                return self.press_keys(&tab, chord, busy).await.map(|()| None);
+            }
+            DriveInput::Compose(text) => {
+                // The caret stays at the composition's end, in UTF-16 units.
+                let end = text.encode_utf16().count();
+                let compose = json!({ "text": text, "selectionStart": end, "selectionEnd": end });
+                self.call(&tab, "Input.imeSetComposition", compose).await?;
+            }
+            DriveInput::Paste(_) => unreachable!("pasted above"),
+            DriveInput::Copy { cut } => {
+                let context = self.isolated_world(&tab).await?;
+                let reply = self
+                    .call(
+                        &tab,
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": COPY_SELECTION,
+                            "contextId": context,
+                            "returnByValue": true,
+                        }),
+                    )
+                    .await;
+                if reply.is_err() {
+                    self.forget_world(&tab).await;
+                }
+                let reply = reply?;
+                let value = |i: usize| reply.pointer(&format!("/result/value/{i}")).cloned();
+                let (Some(Value::String(text)), Some(Value::Bool(editable))) = (value(0), value(1))
+                else {
+                    return Err(EngineError::Engine(
+                        "the selection could not be read".into(),
+                    ));
+                };
+                if *cut && editable && !text.is_empty() {
+                    let delete = "Backspace".parse().expect("a named key");
+                    self.press_keys(&tab, &delete, busy).await?;
+                }
+                return Ok(Some(text));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn frames(&self, tab: &TabId) -> Result<FrameStream> {

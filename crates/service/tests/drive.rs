@@ -392,3 +392,55 @@ async fn bad_input_and_agents_are_refused_before_any_takeover() {
         .unwrap();
     assert!(env.lines("drive_").is_empty());
 }
+
+// #14: typing, shortcuts and the clipboard in a driven tab.
+
+#[tokio::test]
+async fn compositions_shortcuts_and_the_clipboard_reach_the_engine() {
+    let env = start().await;
+    let mut driver = env.owner().await;
+    for input in [
+        click(10.0, 20.0),
+        DriveInput::Compose { text: "^".into() },
+        DriveInput::Text { text: "^ä".into() },
+        DriveInput::Key {
+            key: "Mod+Shift+Z".into(),
+        },
+        DriveInput::Paste {
+            text: "pasted".into(),
+        },
+    ] {
+        driver.drive(&env.session, &env.tab, input).await.unwrap();
+    }
+    let copied = driver.drive_copy(&env.session, &env.tab, true).await;
+    assert_eq!(copied.unwrap(), "fake selection");
+    assert_eq!(
+        env.lines("drive_"),
+        [
+            "drive_click t1 10,20 1",
+            "drive_compose t1 ^",
+            "drive_text t1 ^ä",
+            "drive_key t1 KeyZ",
+            "drive_paste t1 pasted",
+            "drive_copy t1 true",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_clipboard_chord_or_a_bare_letter_is_refused_as_a_drive_key() {
+    let env = start().await;
+    let mut driver = env.owner().await;
+    for key in ["Mod+V", "Mod+C", "A", "Ctrl+A"] {
+        let input = DriveInput::Key { key: key.into() };
+        let refused = driver.drive(&env.session, &env.tab, input).await;
+        assert_eq!(code(refused), Some(ErrorCode::BadRequest), "{key}");
+    }
+    let refused = env
+        .agent()
+        .await
+        .drive_copy(&env.session, &env.tab, false)
+        .await;
+    assert_eq!(code(refused), Some(ErrorCode::Forbidden), "owner only");
+    assert!(env.lines("drive_").is_empty());
+}

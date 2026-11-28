@@ -762,12 +762,14 @@ impl Context for FakeContext {
 
     /// Only a driving context: logs `drive_click t1 x,y count`,
     /// `drive_wheel t1 x,y dx,dy`, `drive_text t1 <text>` or
-    /// `drive_key t1 <code>`.
-    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<()> {
+    /// `drive_key t1 <code>`, `drive_compose t1 <text>`, `drive_paste t1
+    /// <text>` or `drive_copy t1 <cut>`. A copy copies `fake selection`.
+    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Option<String>> {
         if !self.shows {
             return Err(EngineError::Unsupported(Capability::Drive));
         }
         self.with_page(tab, |_| ())?;
+        let mut copied = None;
         let line = match input {
             DriveInput::Click { at, count } => {
                 format!("drive_click {} {},{} {count}", tab.0, at[0], at[1])
@@ -778,9 +780,15 @@ impl Context for FakeContext {
             ),
             DriveInput::Text(text) => format!("drive_text {} {text}", tab.0),
             DriveInput::Key(chord) => format!("drive_key {} {}", tab.0, chord.key.code),
+            DriveInput::Compose(text) => format!("drive_compose {} {text}", tab.0),
+            DriveInput::Paste(text) => format!("drive_paste {} {text}", tab.0),
+            DriveInput::Copy { cut } => {
+                copied = Some("fake selection".to_owned());
+                format!("drive_copy {} {cut}", tab.0)
+            }
         };
         self.log(line);
-        Ok(())
+        Ok(copied)
     }
 
     /// Only a driving context: one [`FAKE_JPEG`] frame. Logs

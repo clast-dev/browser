@@ -22,10 +22,10 @@ use std::time::{Duration, Instant};
 use clast_browser_sdk::{Endpoint, Error, ErrorCode, Event, Role, Tab};
 use clast_browser_view::{AgentCursorState, AppKitHost, Error as ViewError, ViewEvent};
 use gpui::{
-    App, AppContext as _, Bounds, Context, Entity, EntityInputHandler, FocusHandle, Focusable as _,
-    KeyBinding, Menu, MenuItem, OsAction, Render, ScrollHandle, SharedString, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*,
-    px, size,
+    App, AppContext as _, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Focusable as _, KeyBinding, Menu, MenuItem, OsAction, Render, ScrollHandle,
+    SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
+    canvas, div, point, prelude::*, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Placement, Root, Sizable as _,
@@ -46,7 +46,7 @@ use self::{
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
     pairing::{JOINED_NOTICE_FOR, PairingCommand, PairingUi, PairingUpdate},
     sessions::{SessionCommand, SessionsUi},
-    watch::{FrameSlot, Stream, WatchStart, WatchUpdate, WatchView, Watching},
+    watch::{FrameSlot, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching},
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::sleep::IdleTabs;
@@ -596,6 +596,8 @@ pub struct Shell {
     /// The headless tab shown live in the page area, if any (#9).
     watching: Option<Watching>,
     watch_view: WatchView,
+    /// The watched page's text input (#14).
+    page_keys: Entity<PageKeys>,
     /// A request's session and tab to show once the session list allows
     /// it (#11).
     reveal: Option<(String, crate::alerts::Target)>,
@@ -675,6 +677,8 @@ impl Shell {
                 .as_deref()
                 .map(|dir| dir.join(AGENT_CURSOR_FILE)),
         );
+        let watch_view = WatchView::default();
+        let page_keys = cx.new(|cx| PageKeys::new(watch_view.keys(), window, cx));
         Self {
             frame: Frame::default(),
             address,
@@ -714,7 +718,8 @@ impl Shell {
                 ..SessionsUi::default()
             },
             watching: None,
-            watch_view: WatchView::default(),
+            watch_view,
+            page_keys,
             reveal: None,
             workspace: None,
             preferences,
@@ -1066,10 +1071,14 @@ impl Shell {
                 return;
             }
             Update::Watch(slot, update) => {
-                // Keys go to the driven page: no field of the window looks
+                // Keys go to the driven page, through the window's input
+                // method ([`PageKeys`]): no field of the window looks
                 // focused meanwhile.
-                if matches!(update, WatchUpdate::Driving) {
-                    window.blur(cx);
+                if matches!(update, WatchUpdate::Driving | WatchUpdate::Clicked) {
+                    focus_chrome(window);
+                    let focus = self.page_keys.read(cx).focus.clone();
+                    focus.focus(window, cx);
+                    self.watch_view.keys_given();
                 }
                 self.watch_update(&slot, update);
                 cx.notify();
@@ -1159,6 +1168,9 @@ impl Shell {
         let driving = self.driving();
         self.watch_view
             .layout(window, bounds, frame.as_ref(), drive.as_ref(), driving);
+        self.page_keys.update(cx, |keys, _| {
+            keys.set_drive(drive.filter(|_| frame.is_some()))
+        });
         if let Err(error) = self.page.layout(window, bounds, active, covered) {
             self.inspection_failed(&error);
             cx.notify();
@@ -1512,6 +1524,7 @@ impl Render for Shell {
             .or_else(|| active.and_then(|tab| tab.navigation_error.clone()));
         let theme = cx.theme().clone();
         let shell = cx.entity().downgrade();
+        let page_keys = self.watching.is_some().then(|| self.page_keys.clone());
         div()
             .size_full()
             .flex()
@@ -1784,6 +1797,12 @@ impl Render for Shell {
                                         canvas(
                                             |_, _, _| (),
                                             move |bounds, (), window, cx| {
+                                                if let Some(keys) = page_keys {
+                                                    let focus = keys.read(cx).focus.clone();
+                                                    let handler =
+                                                        ElementInputHandler::new(bounds, keys);
+                                                    window.handle_input(&focus, handler, cx);
+                                                }
                                                 window.defer(cx, move |window, cx| {
                                                     let _ = shell.update(cx, |shell, cx| {
                                                         shell.layout_page(window, bounds, cx);

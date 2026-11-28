@@ -6,26 +6,35 @@
 //! Driving it (#10): a click, scroll or key in the frame goes to the page
 //! at the point it shows. The first takes the tab from the agents; the
 //! banner's Hand back, or the watch ending, gives it back.
+//!
+//! Typing (#14): text keys go on to the window's input method, so dead
+//! keys and input methods compose as in any Mac text field; [`PageKeys`]
+//! hands the page the composition and the committed text. ⌘ editing
+//! shortcuts reach the page, and copy and paste use the Mac clipboard,
+//! only while the person drives.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
 use clast_browser_sdk::{Client, DriveInput, Endpoint, ErrorCode, Tab};
-use gpui::{Bounds, Context, Pixels, Window};
+use gpui::{
+    Bounds, Context, EntityInputHandler, FocusHandle, Pixels, Subscription, UTF16Selection, Window,
+};
 use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
     NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSImageView,
-    NSResponder, NSWindowOrderingMode,
+    NSPasteboard, NSPasteboardTypeString, NSResponder, NSWindowOrderingMode,
 };
-use objc2_foundation::NSData;
+use objc2_foundation::{NSData, NSString};
 use tokio::sync::{mpsc, oneshot};
 
 use super::page_slot::{self, FILL};
 use super::{Command, Shell, Update};
-use crate::drive::{ViewEvent, ViewFocus, page_point};
+use crate::drive::{Composer, Modifiers, ViewEvent, ViewFocus, ViewInput, page_point};
 
 /// A frame to draw: the encoded image (PNG or JPEG) and the viewport it
 /// shows, in CSS pixels, when the service said.
@@ -62,6 +71,10 @@ impl FrameSlot {
 #[derive(Debug, PartialEq)]
 pub(super) enum DriveCommand {
     Input(DriveInput),
+    /// Copies the page's selection for the Mac clipboard.
+    Copy {
+        cut: bool,
+    },
     HandBack,
 }
 
@@ -88,6 +101,10 @@ pub(super) enum WatchUpdate {
     Frame,
     /// The person's first input took the tab: the banner offers Hand back.
     Driving,
+    /// A later click landed in the page: its keys go there again.
+    Clicked,
+    /// The page's selection, for the Mac clipboard.
+    Copied(String),
     /// The service refused the person's input; the tab is not driven.
     DriveFailed(String),
     /// The input landed and opened a dialog the view cannot show; the tab
@@ -148,8 +165,20 @@ impl Stream {
                 let mut driver: Option<Client> = None;
                 while let Some(command) = drive.recv().await {
                     let update = match command {
+                        // Only while driving: a copy never takes the tab.
+                        DriveCommand::Copy { cut } => match driver.as_mut() {
+                            None => None,
+                            Some(client) => match client.drive_copy(&session, &tab, cut).await {
+                                Ok(text) => Some(WatchUpdate::Copied(text)),
+                                Err(error) => {
+                                    driver = None;
+                                    Some(WatchUpdate::DriveFailed(drive_failed(&error)))
+                                }
+                            },
+                        },
                         DriveCommand::Input(input) => {
                             let first = driver.is_none();
+                            let click = matches!(input, DriveInput::Click { .. });
                             let sent = async {
                                 if driver.is_none() {
                                     driver = Some(endpoint.driver().await?);
@@ -158,7 +187,8 @@ impl Stream {
                                 driver.drive(&session, &tab, input).await
                             };
                             match sent.await {
-                                Ok(()) => first.then_some(WatchUpdate::Driving),
+                                Ok(()) if first => Some(WatchUpdate::Driving),
+                                Ok(()) => click.then_some(WatchUpdate::Clicked),
                                 // The input landed and the page opened a
                                 // dialog: the person keeps the tab.
                                 Err(clast_browser_sdk::Error::DialogOpened(dialog)) => {
@@ -249,7 +279,20 @@ pub(super) struct Watching {
 /// every frame in its image cache. While it shows, an event monitor turns
 /// the person's clicks, scrolls and keys in it into drive input.
 #[derive(Default)]
-pub(super) struct WatchView(Option<Shown>);
+pub(super) struct WatchView {
+    shown: Option<Shown>,
+    keys: Rc<KeyState>,
+}
+
+/// Whose the keys are, shared by the event monitor and [`PageKeys`] on the
+/// main thread.
+#[derive(Default)]
+pub(super) struct KeyState {
+    /// The person clicked into the frame last: keys go to the page.
+    page: Cell<bool>,
+    /// The input method is composing for the page.
+    composing: Cell<bool>,
+}
 
 struct Shown {
     image: Arc<[u8]>,
@@ -263,6 +306,7 @@ struct Target {
     css_size: Option<[f64; 2]>,
     drive: Option<mpsc::UnboundedSender<DriveCommand>>,
     focus: ViewFocus,
+    keys: Rc<KeyState>,
     /// The window's first responder when the keys went to the page: keys
     /// stay with the window once AppKit moves it.
     responder: Option<Retained<NSResponder>>,
@@ -284,8 +328,8 @@ impl Target {
         page_point([x, y], view, self.css_size?)
     }
 
-    /// The drive input `event` is, or `None` when the window keeps it.
-    fn input(&mut self, event: &NSEvent) -> Option<DriveInput> {
+    /// What `event` does, or `None` when the window keeps it.
+    fn input(&mut self, event: &NSEvent) -> Option<ViewInput> {
         let responder = self.view.window().and_then(|w| w.firstResponder());
         let text;
         let event = match event.r#type() {
@@ -294,7 +338,7 @@ impl Target {
                 if ptr(&self.responder) != ptr(&responder) {
                     self.focus.keys = false;
                 }
-                let held = NSEventModifierFlags::Command | NSEventModifierFlags::Control;
+                let flags = event.modifierFlags();
                 text = event
                     .characters()
                     .map(|s| s.to_string())
@@ -302,7 +346,13 @@ impl Target {
                 ViewEvent::Key {
                     code: event.keyCode(),
                     text: &text,
-                    shortcut: event.modifierFlags().intersects(held),
+                    held: Modifiers {
+                        command: flags.contains(NSEventModifierFlags::Command),
+                        control: flags.contains(NSEventModifierFlags::Control),
+                        option: flags.contains(NSEventModifierFlags::Option),
+                        shift: flags.contains(NSEventModifierFlags::Shift),
+                    },
+                    composing: self.keys.composing.get(),
                 }
             }
             NSEventType::ScrollWheel => ViewEvent::Scroll {
@@ -318,19 +368,185 @@ impl Target {
                 }
             }
         };
-        self.focus.input(event)
+        let input = self.focus.input(event);
+        self.keys.page.set(self.focus.keys);
+        input
     }
 
     /// Sends the input `event` is; true when the window must not see it.
+    /// Text keys go on to the window's input method ([`PageKeys`]).
     fn handle(&mut self, event: &NSEvent) -> bool {
         let ours = self.view.window().map(|w| w.windowNumber()) == Some(event.windowNumber());
         if !ours {
             return false;
         }
-        match (self.input(event), &self.drive) {
-            (Some(input), Some(drive)) => drive.send(DriveCommand::Input(input)).is_ok(),
-            _ => false,
+        let (Some(input), Some(drive)) = (self.input(event), &self.drive) else {
+            return false;
+        };
+        let command = match input {
+            ViewInput::Drive(input) => DriveCommand::Input(input),
+            ViewInput::Copy { cut } => DriveCommand::Copy { cut },
+            ViewInput::Paste => match clipboard_text() {
+                Some(text) => DriveCommand::Input(DriveInput::Paste { text }),
+                // Nothing to paste: swallowed, as a browser does.
+                None => return true,
+            },
+            ViewInput::Compose => return false,
+        };
+        drive.send(command).is_ok()
+    }
+}
+
+/// The Mac clipboard's text, when it holds any.
+fn clipboard_text() -> Option<String> {
+    // SAFETY: AppKit's string pasteboard type is a process-lifetime constant.
+    let string_type = unsafe { NSPasteboardTypeString };
+    NSPasteboard::generalPasteboard()
+        .stringForType(string_type)
+        .map(|text| text.to_string())
+        .filter(|text| !text.is_empty())
+}
+
+/// Puts `text` on the Mac clipboard, as a browser's copy does.
+fn set_clipboard_text(text: &str) {
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    // SAFETY: AppKit's string pasteboard type is a process-lifetime constant.
+    let string_type = unsafe { NSPasteboardTypeString };
+    board.setString_forType(&NSString::from_str(text), string_type);
+}
+
+/// The window's text input for the driven page (#14), registered while
+/// the person watches. AppKit's input method calls it for the text keys
+/// the event monitor lets through: it shows a dead key or an input
+/// method's candidates in the page as a composition and commits the text.
+/// Text arriving while the keys are the window's goes nowhere.
+pub(super) struct PageKeys {
+    pub(super) focus: FocusHandle,
+    composer: Composer,
+    keys: Rc<KeyState>,
+    drive: Option<mpsc::UnboundedSender<DriveCommand>>,
+    _blur: Subscription,
+}
+
+impl PageKeys {
+    pub(super) fn new(keys: Rc<KeyState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        // A composition left behind when the keys leave is cancelled.
+        let blur = cx.on_blur(&focus, window, |this, _, _| {
+            let cancel = this.composer.cancel();
+            this.send(cancel);
+        });
+        Self {
+            focus,
+            composer: Composer::default(),
+            keys,
+            drive: None,
+            _blur: blur,
         }
+    }
+
+    /// Where the watched page's text goes; `None` stops it.
+    pub(super) fn set_drive(&mut self, drive: Option<mpsc::UnboundedSender<DriveCommand>>) {
+        if drive.is_none() {
+            self.composer.cancel();
+            self.keys.composing.set(false);
+        }
+        self.drive = drive;
+    }
+
+    fn send(&mut self, input: Option<DriveInput>) {
+        self.keys.composing.set(!self.composer.marked().is_empty());
+        if let (Some(input), Some(drive), true) = (input, &self.drive, self.keys.page.get()) {
+            let _ = drive.send(DriveCommand::Input(input));
+        }
+    }
+
+    fn marked_len(&self) -> usize {
+        self.composer.marked().encode_utf16().count()
+    }
+}
+
+impl EntityInputHandler for PageKeys {
+    fn text_for_range(
+        &mut self,
+        _range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        // Only the composition is known here, never the page's text.
+        *adjusted_range = Some(0..self.marked_len());
+        Some(self.composer.marked().to_owned())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self.marked_len();
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        (!self.composer.marked().is_empty()).then(|| 0..self.marked_len())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        let input = self.composer.unmark();
+        self.send(input);
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let input = self.composer.commit(text);
+        self.send(input);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let input = self.composer.mark(new_text);
+        self.send(input);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // The page's caret is unknown here: candidates show by the page.
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 
@@ -380,7 +596,7 @@ impl WatchView {
             return;
         };
         let rect = page_slot::slot_frame(slot, chrome.bounds(), chrome.isFlipped());
-        if let Some(shown) = &self.0 {
+        if let Some(shown) = &self.shown {
             let mut target = shown.target.borrow_mut();
             target.css_size = frame.css_size;
             target.drive = drive.cloned();
@@ -397,7 +613,7 @@ impl WatchView {
         else {
             return;
         };
-        let shown = match self.0.take() {
+        let shown = match self.shown.take() {
             Some(shown) => shown,
             None => {
                 let view = NSImageView::initWithFrame(mtm.alloc(), rect);
@@ -413,6 +629,7 @@ impl WatchView {
                         keys: false,
                         driving,
                     },
+                    keys: self.keys.clone(),
                     responder: None,
                 }));
                 let Some(monitor) = InputMonitor::new(target.clone()) else {
@@ -427,23 +644,40 @@ impl WatchView {
             }
         };
         shown.target.borrow().view.setImage(Some(&image));
-        self.0 = Some(Shown {
+        self.shown = Some(Shown {
             image: frame.image.clone(),
             ..shown
         });
     }
 
-    /// Keys stay with the window until the person clicks the frame again.
-    pub(super) fn blur(&mut self) {
-        if let Some(shown) = &self.0 {
-            shown.target.borrow_mut().focus.keys = false;
+    /// What the event monitor and [`PageKeys`] share.
+    pub(super) fn keys(&self) -> Rc<KeyState> {
+        self.keys.clone()
+    }
+
+    /// The keys went to the page by a click, and the window's first
+    /// responder is now the one that takes its text: a later change of
+    /// it takes the keys back for the window.
+    pub(super) fn keys_given(&mut self) {
+        if let Some(shown) = &self.shown {
+            let mut target = shown.target.borrow_mut();
+            target.responder = target.view.window().and_then(|w| w.firstResponder());
         }
     }
 
+    /// Keys stay with the window until the person clicks the frame again.
+    pub(super) fn blur(&mut self) {
+        if let Some(shown) = &self.shown {
+            shown.target.borrow_mut().focus.keys = false;
+        }
+        self.keys.page.set(false);
+    }
+
     pub(super) fn clear(&mut self) {
-        if let Some(shown) = self.0.take() {
+        if let Some(shown) = self.shown.take() {
             shown.target.borrow().view.removeFromSuperview();
         }
+        self.keys.page.set(false);
     }
 }
 
@@ -536,6 +770,13 @@ impl Shell {
                 }
             }
             WatchUpdate::Driving => watching.driving = true,
+            WatchUpdate::Clicked => {}
+            // A copy answered after a hand back stays off the clipboard.
+            WatchUpdate::Copied(text) => {
+                if watching.driving {
+                    set_clipboard_text(&text);
+                }
+            }
             WatchUpdate::Dialog(took, message) => {
                 watching.driving |= took;
                 self.error = Some(message);

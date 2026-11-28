@@ -3699,8 +3699,8 @@ impl<E: Engine> Service<E> {
             }
         }
         let _gate = entry.input_gate(conn, &client).await?;
-        ws.drive(&TabId(tab), &input).await.map_err(fail)?;
-        Ok(Reply::Done)
+        let copied = ws.drive(&TabId(tab), &input).await.map_err(fail)?;
+        Ok(copied.map_or(Reply::Done, |text| Reply::Copied { text }))
     }
 
     /// Hands back the tab `driven` names, when its connection still holds
@@ -5354,6 +5354,9 @@ fn drive_input(input: &DriveInput) -> Result<clast_browser_engine::DriveInput, E
         } => D::Wheel([*x, *y], [*delta_x, *delta_y]),
         DriveInput::Text { text } => D::Text(text.clone()),
         DriveInput::Key { key } => D::Key(chord(key)?),
+        DriveInput::Compose { text } => D::Compose(text.clone()),
+        DriveInput::Paste { text } => D::Paste(text.clone()),
+        DriveInput::Copy { cut } => D::Copy { cut: *cut },
     })
 }
 

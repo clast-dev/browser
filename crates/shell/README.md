@@ -176,10 +176,16 @@ of that tab are refused, the banner offers **Hand back**, and frames come
 from Chromium's frame stream at `view.drive_fps` (default 60). Clicks and
 double-clicks, scrolling, typed text, Return, Delete, Tab and the arrow keys
 reach the page. Scrolling only watches until a click has taken the tab.
-Keys go to the page after a click in the frame; a click anywhere else, a ⌘
-or ⌃ shortcut, Escape, or focus moving to another view gives them back to
-the window. The shell reads your input with an event monitor of its own window
-and posts no system events. **Hand back** returns the tab to the agent (it
+Typing goes through the Mac's input method as in any text field, so dead
+keys (^, ´ on a German layout) and input methods show what you compose in
+the page until it is committed. ⌘A, ⌘Z, ⌘⇧Z and ⌘F reach the page, as do ⌘,
+⌥ and ⇧ with Delete, Tab and the arrow keys. ⌘C and ⌘X copy the page's
+selection to the Mac clipboard (⌘X deletes it from a field), and ⌘V pastes
+the clipboard's text; the clipboard is read or written only while you drive.
+Keys go to the page after a click in the frame; a click anywhere else, a
+window shortcut such as ⌘L, a ⌃ chord, Escape, or focus moving to another
+view gives them back to the window. The shell reads your input with an event
+monitor of its own window and posts no system events. **Hand back** returns the tab to the agent (it
 needs a fresh snapshot) and the frames to the watch rate; stopping the watch
 or closing the shell hands it back too. Driving another watched tab hands
 the first back.

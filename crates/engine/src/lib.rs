@@ -441,9 +441,19 @@ pub enum DriveInput {
     },
     /// The point, then the wheel's `[x, y]` deltas in CSS pixels.
     Wheel([f64; 2], [f64; 2]),
-    /// Inserted where the page's focus is.
+    /// Inserted where the page's focus is; commits a composition.
     Text(String),
     Key(Chord),
+    /// The text being composed at the focus (a dead key or an input
+    /// method), replacing the previous composition; empty cancels it.
+    Compose(String),
+    /// Pasted at the focus as [`Context::paste`] pastes.
+    Paste(String),
+    /// Copies the page's selection ([`Context::drive`] returns it); `cut`
+    /// deletes a selection in an editable field too.
+    Copy {
+        cut: bool,
+    },
 }
 
 /// One frame of a tab's frame stream ([`Context::frames`]).
@@ -1073,8 +1083,13 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::Pointer)) }
     }
 
-    /// Sends a person's `input` to the tab's viewport once.
-    fn drive(&self, tab: &TabId, input: &DriveInput) -> impl Future<Output = Result<()>> + Send {
+    /// Sends a person's `input` to the tab's viewport once. Returns the
+    /// copied text for [`DriveInput::Copy`], `None` for any other input.
+    fn drive(
+        &self,
+        tab: &TabId,
+        input: &DriveInput,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
         let _ = (tab, input);
         async { Err(EngineError::Unsupported(Capability::Drive)) }
     }
