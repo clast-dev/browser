@@ -584,8 +584,33 @@ async fn wait_for_page_chrome(
     panic!("timed out waiting for {label}: expected {url} {title:?} {history:?}, saw {seen}");
 }
 
+/// Click a toolbar button once its current state is on screen.
+///
+/// AppKit delivers a click to the toolbar as last painted, not as the shell
+/// state now stands. A click straight after a state change (Forward enabled by
+/// Back, Reload swapped from Stop) can hit the stale disabled or Stop button
+/// and be dropped, so wait for the frame that paints the state first.
+async fn click_toolbar(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    chrome: &NSView,
+    (x, y): (f64, f64),
+) {
+    let (painted, receive) = oneshot::channel();
+    window
+        .update(cx, |_, window, _| {
+            window.on_next_frame(move |_, _| {
+                let _ = painted.send(());
+            });
+        })
+        .unwrap();
+    receive.await.unwrap();
+    click(chrome, x, y);
+}
+
 async fn hosted_page_navigation_updates_shell_chrome(
     cx: &mut AsyncApp,
+    window: ShellWindow,
     shell: &Entity<Shell>,
     page: &WKWebView,
     chrome: &NSView,
@@ -610,7 +635,7 @@ async fn hosted_page_navigation_updates_shell_chrome(
     assert_eq!(javascript(page, "location.href").await, b);
     println!("ok hosted_link_click_updates_shell_chrome");
 
-    click(chrome, BACK.0, BACK.1);
+    click_toolbar(cx, window, chrome, BACK).await;
     wait_for_page_chrome(
         cx,
         shell,
@@ -665,7 +690,7 @@ async fn hosted_toolbar_controls_the_mounted_page(
     wait_for_page_chrome(cx, shell, &b, "Page B", (true, false), "typed URL B").await;
     assert_eq!(javascript(&page, "location.href").await, b);
 
-    click(&chrome, BACK.0, BACK.1);
+    click_toolbar(cx, window, &chrome, BACK).await;
     wait_for_page_chrome(
         cx,
         shell,
@@ -676,7 +701,7 @@ async fn hosted_toolbar_controls_the_mounted_page(
     )
     .await;
     assert_eq!(javascript(&page, "location.href").await, a);
-    click(&chrome, FORWARD.0, FORWARD.1);
+    click_toolbar(cx, window, &chrome, FORWARD).await;
     wait_for_page_chrome(
         cx,
         shell,
@@ -702,7 +727,7 @@ async fn hosted_toolbar_controls_the_mounted_page(
         })
         .await
         .unwrap();
-    click(&chrome, RELOAD.0, RELOAD.1);
+    click_toolbar(cx, window, &chrome, RELOAD).await;
     assert!(page_has_focus(&page), "Reload returns focus to the page");
     let mut agent = runtime
         .spawn(async move {
@@ -757,7 +782,7 @@ async fn hosted_toolbar_controls_the_mounted_page(
     cx.background_executor()
         .timer(Duration::from_millis(300))
         .await;
-    click(&chrome, RELOAD.0, RELOAD.1);
+    click_toolbar(cx, window, &chrome, RELOAD).await;
     wait_for(cx, "Stop to end the held hosted load", |cx| {
         cx.read_entity(shell, |shell, _| {
             let tab = shell.frame().active()?;
@@ -821,7 +846,7 @@ async fn hosted_toolbar_controls_the_mounted_page(
     cx.background_executor()
         .timer(Duration::from_millis(300))
         .await;
-    click(&chrome, RELOAD.0, RELOAD.1);
+    click_toolbar(cx, window, &chrome, RELOAD).await;
     wait_for(cx, "Stop to end the agent's held load", |cx| {
         cx.read_entity(shell, |shell, _| {
             let tab = shell.frame().active()?;
@@ -866,7 +891,8 @@ async fn hosted_toolbar_controls_the_mounted_page(
         mounted(cx, window).filter(|mounted| mounted != &page)
     })
     .await;
-    hosted_page_navigation_updates_shell_chrome(cx, shell, &seeded_page, &chrome, fixtures).await;
+    hosted_page_navigation_updates_shell_chrome(cx, window, shell, &seeded_page, &chrome, fixtures)
+        .await;
 }
 
 async fn native_picker_queues_a_note_and_draws_its_marker(
@@ -1973,7 +1999,7 @@ async fn takeover_and_hand_back(
         })
     })
     .await;
-    click(&chrome, RELOAD.0, RELOAD.1);
+    click_toolbar(cx, window, &chrome, RELOAD).await;
     wait_for(cx, "the held load to stop", |cx| {
         cx.read_entity(shell, |shell, _| {
             let tab = shell.frame().active().unwrap();
