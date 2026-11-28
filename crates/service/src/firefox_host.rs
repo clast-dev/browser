@@ -17,7 +17,7 @@ use clast_browser_engine::{
     Area as EngineArea, Capability, Chord, Context, Engine, EngineError, TabId,
 };
 use clast_browser_engine_firefox::{CAPABILITIES, Firefox, FirefoxContext, ensure_firefox};
-use clast_browser_protocol::{Area, LoadState, NetworkRequest};
+use clast_browser_protocol::{Area, LoadState, NetworkRequest, monotonic_now_ms};
 use clast_browser_sdk::host::{
     Host, HostCall, HostConsoleMessage, HostEvent, HostOp, HostResult, HostSender,
 };
@@ -153,6 +153,23 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
 /// its reply still reaches the service in time.
 const REPLY_MARGIN: Duration = Duration::from_millis(500);
 
+/// How long `call` may run: until the earliest of its deadlines (from
+/// receipt, on the shared monotonic clock, on the wall clock), so time it
+/// spent unread behind another call counts, less [`REPLY_MARGIN`].
+fn budget(call: &HostCall) -> Duration {
+    let mut left = Duration::from_millis(call.remaining_ms).saturating_sub(call.received.elapsed());
+    if let (Some(deadline), Some(now)) = (call.deadline_mono_ms, monotonic_now_ms()) {
+        left = left.min(Duration::from_millis(deadline.saturating_sub(now)));
+    }
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    left = left.min(Duration::from_millis(
+        call.deadline_unix_ms.saturating_sub(wall),
+    ));
+    left.saturating_sub(REPLY_MARGIN)
+}
+
 /// What the service was last told of a tab.
 struct Seen {
     url: String,
@@ -177,23 +194,36 @@ impl Session {
         // Answered within the call's own deadline, even when Firefox takes
         // longer (a page still loading): a host that stays silent past it
         // is dropped, and the workspace with it.
-        let left = Duration::from_millis(call.remaining_ms)
-            .saturating_sub(call.received.elapsed())
-            .saturating_sub(REPLY_MARGIN);
-        let result = match tokio::time::timeout(left, self.run(&call)).await {
+        // The call and the state it publishes share one budget.
+        let deadline = tokio::time::Instant::now() + budget(&call);
+        let result = match tokio::time::timeout_at(deadline, self.run(&call)).await {
             Ok(result) => result,
             Err(_) => Err(EngineError::Timeout(format!(
                 "Firefox did not finish within the call's {} ms",
                 call.remaining_ms
             ))),
         };
-        // What the call changed reaches the service before its reply.
-        let revision = self.publish(&call.tab).await?;
+        // What the call changed reaches the service before its reply; when
+        // the budget is spent, the next call publishes it.
+        let revision = match tokio::time::timeout_at(deadline, self.publish(&call.tab)).await {
+            Ok(published) => published?,
+            Err(_) => None,
+        };
+        let failed = result.is_err();
         let (revision, outcome) = match result {
             Ok((result, captured)) => (captured.or(revision).unwrap_or(0), Ok(result)),
             Err(e) => (0, Err(crate::error(e))),
         };
-        self.sender.reply(call.id, revision, outcome).await
+        self.sender.reply(call.id, revision, outcome).await?;
+        // A failed open leaves no tab: the service forgot it with the error.
+        if failed
+            && matches!(call.call, HostOp::OpenTab { .. })
+            && let Some(tab) = self.tabs.remove(&call.tab)
+        {
+            let closing = self.context.close_tab(&tab.page);
+            let _ = tokio::time::timeout(Duration::from_secs(5), closing).await;
+        }
+        Ok(())
     }
 
     /// Runs `call`; the revision is that of the page a read captured.
@@ -205,9 +235,18 @@ impl Session {
         }
         match &call.call {
             HostOp::OpenTab { url } => {
-                let page = self.context.open_tab(url.as_deref()).await?;
-                if let Some(old) = self.tabs.insert(call.tab.clone(), Tab { page, seen: None }) {
+                // Registered blank before it loads, so an open cut short by
+                // the deadline still leaves a tab `answer` can close.
+                let page = self.context.open_tab(None).await?;
+                let tab = Tab {
+                    page: page.clone(),
+                    seen: None,
+                };
+                if let Some(old) = self.tabs.insert(call.tab.clone(), tab) {
                     let _ = self.context.close_tab(&old.page).await;
+                }
+                if let Some(url) = url {
+                    self.context.navigate(&page, url).await?;
                 }
                 return Ok((HostResult::Done, None));
             }

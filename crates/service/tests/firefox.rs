@@ -384,4 +384,11 @@ async fn a_page_that_never_loads_times_out_and_the_workspace_stays() {
         .unwrap();
     let page = ws.snapshot(&tab).await.unwrap().content.text;
     assert!(page.contains("Count: 0"), "{page}");
+
+    // An open that never loads leaves no tab behind, and the host stays.
+    let slow = ws.open_tab(Some(&never_answers().await)).await.unwrap_err();
+    assert_eq!(slow.code(), Some(ErrorCode::Timeout), "{slow:?}");
+    let tabs = ws.list_tabs().await.unwrap();
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
+    ws.snapshot(&tab).await.unwrap();
 }
