@@ -639,6 +639,14 @@ pub struct HostConsoleMessage {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostEvent {
+    /// The host opened a tab on its own (a page's `window.open`). The
+    /// event's `tab` is the id the host chose for it, which the service
+    /// uses as the tab's id: a non-empty string of at most 64 bytes that
+    /// is not `t` and digits (the service's own ids) and names no tab the
+    /// service has. The tab's URL and title follow as [`HostEvent::Committed`]
+    /// and [`HostEvent::Title`]. Hosts that never open tabs unasked do not
+    /// send it.
+    Opened,
     /// A new main-frame document, by anyone: an agent, the person or the
     /// page. `revision_hint` is the host's revision of it.
     Committed {

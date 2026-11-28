@@ -125,10 +125,12 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
         context,
         sender,
         tabs: HashMap::new(),
+        popups: 0,
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("signal handler: {e}"))?;
     let mut watch = tokio::time::interval(Duration::from_millis(250));
+    let mut popups = tokio::time::interval(POPUP_POLL);
     let ended = loop {
         tokio::select! {
             call = calls.next_call() => match call.map_err(|e| e.to_string())? {
@@ -138,6 +140,10 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
             _ = watch.tick() => if firefox.exited() {
                 break Err("firefox exited".to_owned());
             },
+            _ = popups.tick() => {
+                let within = tokio::time::Instant::now() + DISCOVER_WITHIN;
+                session.discover(within).await.map_err(|e| e.to_string())?;
+            }
             _ = term.recv() => break Ok(()),
         }
     };
@@ -152,6 +158,17 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
 /// How long before a call's deadline the host stops waiting for Firefox, so
 /// its reply still reaches the service in time.
 const REPLY_MARGIN: Duration = Duration::from_millis(500);
+
+/// How often the host looks for tabs a page opened or closed on its own.
+const POPUP_POLL: Duration = Duration::from_millis(500);
+/// How long one such look may take; a hung page must not stall the host.
+const DISCOVER_WITHIN: Duration = Duration::from_secs(2);
+
+/// Polls that re-read a tab discovery found, while it loads.
+const REFRESHES: u8 = 20;
+
+/// How long one new tab's title read may take during discovery.
+const PUBLISH_WITHIN: Duration = Duration::from_secs(1);
 
 /// How long `call` may run: until the earliest of its deadlines (from
 /// receipt, on the shared monotonic clock, on the wall clock), so time it
@@ -180,6 +197,8 @@ struct Seen {
 struct Tab {
     page: TabId,
     seen: Option<Seen>,
+    /// Reads discovery still owes it while it loads.
+    refreshes: u8,
 }
 
 /// The workspace's tabs: host tab id (the service's) to Firefox tab.
@@ -187,6 +206,8 @@ struct Session {
     context: FirefoxContext,
     sender: HostSender,
     tabs: HashMap<String, Tab>,
+    /// Popups announced so far; names the next one `p<n>`.
+    popups: u64,
 }
 
 impl Session {
@@ -203,6 +224,11 @@ impl Session {
                 call.remaining_ms
             ))),
         };
+        if matches!(call.call, HostOp::Click { .. } | HostOp::Press { .. }) {
+            // A popup the input opened is announced before the reply; when
+            // the budget is spent, the next poll announces it.
+            self.discover(deadline).await?;
+        }
         // What the call changed reaches the service before its reply; when
         // the budget is spent, the next call publishes it.
         let revision = self.publish(&call.tab, deadline).await?;
@@ -238,6 +264,7 @@ impl Session {
                 let tab = Tab {
                     page: page.clone(),
                     seen: None,
+                    refreshes: 0,
                 };
                 if let Some(old) = self.tabs.insert(call.tab.clone(), tab) {
                     let _ = self.context.close_tab(&old.page).await;
@@ -352,6 +379,82 @@ impl Session {
             other => return Err(EngineError::Unsupported(missing(other))),
         };
         Ok((result, captured))
+    }
+
+    /// Tells the service about tabs a page opened on its own (a popup, as a
+    /// tab named `p<n>`) and tabs that closed without a call.
+    /// Only Firefox reads are bounded (by `deadline`, at most
+    /// [`DISCOVER_WITHIN`] away); event sends are never cut off.
+    async fn discover(&mut self, deadline: tokio::time::Instant) -> clast_browser_sdk::Result<()> {
+        let deadline = deadline.min(tokio::time::Instant::now() + DISCOVER_WITHIN);
+        // Membership comes from the engine's tracked tabs, with no page
+        // script: a page that never answers cannot hide another's close or
+        // popup.
+        let listed = self.context.tab_ids();
+        let gone: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|(_, tab)| !listed.contains(&tab.page))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in gone {
+            self.tabs.remove(&name);
+            self.sender.event(&name, HostEvent::Closed).await?;
+        }
+        for page in listed {
+            if self.tabs.values().any(|tab| tab.page == page) {
+                continue;
+            }
+            self.popups += 1;
+            let name = format!("p{}", self.popups);
+            let tab = Tab {
+                page,
+                seen: None,
+                refreshes: REFRESHES,
+            };
+            self.tabs.insert(name.clone(), tab);
+            self.sender.event(&name, HostEvent::Opened).await?;
+        }
+        // A new tab is read as it loads, each time within its own bound: a
+        // page that does not answer is left alone, and costs the others
+        // nothing.
+        let loading: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|(_, tab)| tab.refreshes > 0)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in loading {
+            self.refresh(&name, deadline).await?;
+        }
+        Ok(())
+    }
+
+    /// One more read of a tab discovery found, until it has loaded.
+    async fn refresh(
+        &mut self,
+        name: &str,
+        deadline: tokio::time::Instant,
+    ) -> clast_browser_sdk::Result<()> {
+        let Some(tab) = self.tabs.get_mut(name) else {
+            return Ok(());
+        };
+        let within = deadline.min(tokio::time::Instant::now() + PUBLISH_WITHIN);
+        // No time left to read: a later poll tries, at no cost to its retries.
+        if within <= tokio::time::Instant::now() {
+            return Ok(());
+        }
+        tab.refreshes -= 1;
+        // `publish` bounds its own read by `within`. A read that was not
+        // ready, too slow, or still on about:blank leaves the retries for
+        // the next poll; done only once the service has heard the loaded page.
+        self.publish(name, within).await?;
+        if let Some(tab) = self.tabs.get_mut(name)
+            && tab.seen.as_ref().is_some_and(|s| s.url != "about:blank")
+        {
+            tab.refreshes = 0;
+        }
+        Ok(())
     }
 
     /// Tells the service what changed in `tab` since it last heard: a new

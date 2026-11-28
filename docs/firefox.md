@@ -77,9 +77,18 @@ operation answers `unsupported`.
 - A modal dialog (`alert`, `confirm`, `prompt`) is dismissed by Firefox's
   default prompt handler, so it never hangs a call. The engine does not
   report or answer dialogs (no `Dialogs` capability).
-- Not handled yet: a `window.open` popup becomes its own browsing context that
-  no tab lists, freed only when its context ends; and the pin has no update
-  window or staleness warning like Chromium's (`release.rs`).
+- A popup a page opens (`window.open`, a `_blank` link) is a tab of the
+  context it came from: it is listed after its opener, usable by later calls,
+  and freed when closed or with the context. Through a workspace the host
+  looks for new and vanished tabs every 500 ms and after each click or key
+  press, announces a popup with the `opened` host event (id `p<n>`) and so the
+  service emits `tab_opened`. A context counts as a popup only when Firefox reports
+  an `originalOpener` for it, so one opened with `noopener` may not be listed. Chromium has no popup handling to match.
+- A pin past its update window warns: eight weeks, counted from the release
+  date next to `FIREFOX_VERSION` in `download.rs` (Mozilla ships every four
+  weeks, so two releases behind; Chromium's window is the same). Each start
+  prints the warning to the service log and still runs. Bump `FIREFOX_RELEASED`
+  with the version.
 - The host reports what a tab did when its next call arrives (a new document,
   URL or title), not the moment it happens, and the engine has no history, so
   `can_go_back` and `can_go_forward` stay false.
@@ -90,7 +99,7 @@ Mozilla ships a release every four weeks. Bump the pin with each one:
 
 1. Pick the version `LATEST_FIREFOX_VERSION` names in the index.
 2. Read both targets' hashes from that release's `SHA256SUMS`, then update
-   `FIREFOX_VERSION` and the hashes in `download.rs` and in this table
+   `FIREFOX_VERSION`, `FIREFOX_RELEASED` and the hashes in `download.rs` and in this table
    together.
 3. Run `cargo test --locked -p clast-browser-engine-firefox`. Its tests
    download the new build.

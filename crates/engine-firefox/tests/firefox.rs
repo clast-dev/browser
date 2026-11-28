@@ -311,3 +311,49 @@ async fn contexts_keep_their_own_tabs_and_a_killed_browser_says_so() {
     let err = b.snapshot(&tab).await.unwrap_err();
     assert!(matches!(err, EngineError::Crashed(_)), "{err:?}");
 }
+
+#[tokio::test]
+async fn a_popup_a_page_opens_is_a_tab_of_its_context_only() {
+    let firefox = firefox().await;
+    let (a, b) = (
+        firefox.create_context().await.unwrap(),
+        firefox.create_context().await.unwrap(),
+    );
+    let opener = a
+        .open_tab(Some(&fixture("popup-opener.html")))
+        .await
+        .unwrap();
+    let page = a.snapshot(&opener).await.unwrap();
+    a.click(&opener, &ref_of(&page.text, r#"button "Open popup""#))
+        .await
+        .unwrap();
+
+    let popup = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let tabs = a.list_tabs().await.unwrap();
+            // The document may still be loading: wait for its title.
+            if let Some((id, _)) = tabs.iter().find(|(_, info)| {
+                info.url.ends_with("popup-target.html") && info.title == "Popup target"
+            }) {
+                assert_eq!(tabs.len(), 2, "{tabs:?}");
+                assert_ne!(*id, opener);
+                break id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the popup is listed");
+    let page = a.snapshot(&popup).await.unwrap();
+    assert!(page.text.contains("Inside popup"), "{}", page.text);
+    assert!(b.list_tabs().await.unwrap().is_empty());
+
+    // Listed once: a second list does not make another tab of it.
+    assert_eq!(a.list_tabs().await.unwrap().len(), 2);
+    a.close_tab(&popup).await.unwrap();
+    assert_eq!(a.list_tabs().await.unwrap().len(), 1);
+    assert!(matches!(
+        a.snapshot(&popup).await,
+        Err(EngineError::UnknownTab(_))
+    ));
+}
