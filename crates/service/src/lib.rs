@@ -3900,8 +3900,9 @@ impl<E: Engine> Service<E> {
         // two harness processes with the same key share one session.
         let mut keyed = None;
         if let Some(key) = &key {
-            if engine.is_some() {
-                let refused = "a session key names an agent's own workspace, which is not hosted";
+            if engine == Some(WorkspaceEngine::Hosted) {
+                let refused =
+                    "a session key names an agent's own workspace, which is not hosted by an app";
                 return Err(err(ErrorCode::BadRequest, refused));
             }
             let mut grants = self.grants.write().await;

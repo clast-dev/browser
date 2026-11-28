@@ -483,6 +483,16 @@ between untrusted-page-content markers.
 
 - Claude Code: `claude mcp add browser -- clast-browser mcp`
 - Codex: `codex mcp add browser -- clast-browser mcp`
+- Firefox (Linux): add `--engine firefox` (or set `CLAST_BROWSER_ENGINE=firefox`),
+  as in `claude mcp add browser -- clast-browser mcp --engine firefox`.
+
+`--engine` takes `chromium` (the default) or `firefox`; the flag wins over the
+variable and any other value fails at start. With `firefox` the server does
+not join the visible window: it makes its own headless [Firefox
+workspace](#firefox-workspaces), once per harness session, so a restarted
+server resumes the same one. A `CLAST_BROWSER_TOKEN` names its workspace and
+wins; the engine choice is then ignored, with a note on stderr. Tools Firefox
+lacks fail with `unsupported`.
 
 With the Clast Browser window open, the CLI needs no token: its first run
 joins the window and acts there (see [Joining](#joining-by-approval) for

@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! clast-browser serve --socket PATH --state-dir DIR [...]  # the service; see clast_browser_service::daemon
-//! clast-browser mcp                      # the MCP server on stdio
+//! clast-browser mcp [--engine chromium|firefox]  # the MCP server on stdio; firefox: its own workspace on Firefox
 //! eval "$(clast-browser workspace)"      # export CLAST_BROWSER_TOKEN=...
 //! clast-browser open [URL]               # prints the tab id
 //! clast-browser navigate TAB URL
@@ -104,7 +104,7 @@ use clast_browser_sdk::{
     describe_notice, describe_receipt, settings,
 };
 
-const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [...] | mcp | [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB]] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [...] | mcp [--engine chromium|firefox] | [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB]] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -115,11 +115,17 @@ fn main() -> ExitCode {
         Some(first) if first == "serve" => unsafe { clast_browser_service::daemon::main(raw) },
         Some(first) if first == "firefox-host" => clast_browser_service::daemon::firefox_host(raw),
         Some(first) if first == "mcp" => {
-            if raw.next().is_some() {
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
-            }
-            clast_browser_mcp::serve()
+            let engine = match (raw.next(), raw.next(), raw.next()) {
+                (None, ..) => None,
+                (Some(flag), Some(engine), None) if flag == "--engine" => {
+                    Some(engine.to_string_lossy().into_owned())
+                }
+                _ => {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+            };
+            clast_browser_mcp::serve_on(engine.as_deref())
         }
         _ => verbs(),
     }

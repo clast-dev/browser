@@ -3,7 +3,9 @@
 //! Every tool is one SDK call (plus a `tab_info` for the short state line);
 //! there is no browser logic here. Each server process works in one
 //! workspace: `CLAST_BROWSER_TOKEN` names it, otherwise the server asks to
-//! join the visible shell or creates its own headless workspace.
+//! join the visible shell or creates its own headless workspace. With
+//! `--engine firefox` or `CLAST_BROWSER_ENGINE=firefox` it skips the shell
+//! and creates its own workspace on Firefox.
 //! Settings are read as described in `clast_browser_sdk::Endpoint`.
 //!
 //! Messages are JSON-RPC 2.0, one per line (the MCP stdio transport).
@@ -82,8 +84,37 @@ enum Line {
 /// are answered while a call runs. That needs no worker threads: one thread
 /// runs everything, plus tokio's blocking threads for stdin and stdout (#927).
 /// Serves stdin and stdout until stdin closes.
+pub fn serve() -> std::process::ExitCode {
+    serve_on(None)
+}
+
+/// [`serve`] with the engine the server's own workspace runs on: `engine`
+/// (`--engine`), else `CLAST_BROWSER_ENGINE`, else Chromium.
+pub fn serve_on(engine: Option<&str>) -> std::process::ExitCode {
+    let env = std::env::var("CLAST_BROWSER_ENGINE").ok();
+    match wants_firefox(engine, env.as_deref()) {
+        Ok(firefox) => serve_workspace(firefox),
+        Err(e) => {
+            eprintln!("clast-browser-mcp: {e}");
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+
+/// Whether the server's own workspace runs on Firefox; the flag wins over
+/// the variable.
+fn wants_firefox(flag: Option<&str>, env: Option<&str>) -> Result<bool, String> {
+    match flag.or(env.filter(|v| !v.is_empty())) {
+        None | Some("chromium") => Ok(false),
+        Some("firefox") => Ok(true),
+        Some(other) => Err(format!(
+            "unknown engine {other:?}: use chromium or firefox (--engine, CLAST_BROWSER_ENGINE)"
+        )),
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
-pub async fn serve() -> std::process::ExitCode {
+async fn serve_workspace(firefox: bool) -> std::process::ExitCode {
     let endpoint = match Endpoint::from_env() {
         Ok(e) => e,
         Err(e) => {
@@ -91,6 +122,11 @@ pub async fn serve() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
+    if firefox && endpoint.token.is_some() {
+        eprintln!(
+            "clast-browser-mcp: CLAST_BROWSER_TOKEN names the workspace; the engine choice is ignored"
+        );
+    }
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Line>(64);
     tokio::spawn(read_lines(tx));
     let mut stdout = tokio::io::stdout();
@@ -104,7 +140,7 @@ pub async fn serve() -> std::process::ExitCode {
         }),
         task: tokio::sync::Mutex::default(),
     });
-    let mut idle = Some(Session::new(&endpoint, &token, &minted, &claimed));
+    let mut idle = Some(Session::new(&endpoint, &token, &minted, &claimed, firefox));
     let mut requester = "MCP agent".to_owned();
     let mut running: Option<(Value, Running)> = None;
     let mut queued: VecDeque<(Value, String, Value)> = VecDeque::new();
@@ -157,7 +193,7 @@ pub async fn serve() -> std::process::ExitCode {
                     Incoming::Cancel(id) => {
                         if running.as_ref().is_some_and(|(r, _)| *r == id) {
                             running = None;
-                            idle = Some(Session::new(&endpoint, &token, &minted, &claimed));
+                            idle = Some(Session::new(&endpoint, &token, &minted, &claimed, firefox));
                         }
                         queued.retain(|(q, _, _)| *q != id);
                         None
@@ -892,10 +928,18 @@ struct Session {
     /// The harness session this process serves, hashed ([`session_key`]).
     session_key: Option<Arc<str>>,
     minted: Minted,
+    /// Mint the workspace on Firefox, and join no visible shell.
+    firefox: bool,
 }
 
 impl Session {
-    fn new(endpoint: &Endpoint, token: &Token, minted: &Minted, claimed: &Arc<Claimed>) -> Self {
+    fn new(
+        endpoint: &Endpoint,
+        token: &Token,
+        minted: &Minted,
+        claimed: &Arc<Claimed>,
+        firefox: bool,
+    ) -> Self {
         Self {
             endpoint: endpoint.clone(),
             token: Arc::clone(token),
@@ -904,6 +948,7 @@ impl Session {
             client: None,
             session_key: session_key(|name| std::env::var(name).ok()).map(Arc::from),
             minted: Arc::clone(minted),
+            firefox,
         }
     }
 
@@ -1002,7 +1047,7 @@ impl Session {
         // Keep the pairing socket in this call so cancellation withdraws the request.
         let mut pairing = Client::pair(&self.endpoint.socket).await?;
         let discovery = pairing.list_joinable().await?;
-        if discovery.host_connected {
+        if discovery.host_connected && !self.firefox {
             let workspace = discovery.workspaces.first().ok_or_else(|| {
                 Error::Service(ErrorBody {
                     code: ErrorCode::NotJoinable,
@@ -1026,8 +1071,15 @@ impl Session {
         let endpoint = self.endpoint.clone();
         let key = self.session_key.clone();
         let flag = Arc::clone(&self.minted);
+        let firefox = self.firefox;
         tokio::spawn(async move {
-            let minted = endpoint.auto_workspace_token(key.as_deref()).await?;
+            let minted = if firefox {
+                endpoint
+                    .auto_firefox_workspace_token(key.as_deref())
+                    .await?
+            } else {
+                endpoint.auto_workspace_token(key.as_deref()).await?
+            };
             *slot = Some(minted.clone());
             flag.store(true, Ordering::Relaxed);
             Ok(minted)
@@ -2074,4 +2126,16 @@ fn every_listed_tool_is_callable_and_every_help_topic_answers() {
     for topic in HELP_TOPICS {
         assert!(help(topic).is_some_and(|t| !t.is_empty()), "{topic}");
     }
+}
+
+#[test]
+fn the_engine_flag_wins_over_the_variable_and_unknown_engines_fail() {
+    assert_eq!(wants_firefox(None, None), Ok(false));
+    assert_eq!(wants_firefox(None, Some("")), Ok(false));
+    assert_eq!(wants_firefox(None, Some("firefox")), Ok(true));
+    assert_eq!(wants_firefox(Some("chromium"), Some("firefox")), Ok(false));
+    assert_eq!(wants_firefox(Some("firefox"), Some("chromium")), Ok(true));
+    let bad = wants_firefox(Some("webkit"), None).unwrap_err();
+    assert!(bad.contains("webkit") && bad.contains("firefox"), "{bad}");
+    assert!(wants_firefox(None, Some("Firefox")).is_err());
 }

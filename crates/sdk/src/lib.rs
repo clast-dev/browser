@@ -493,8 +493,27 @@ impl Client {
     /// `session_key` (#926). While one made with that key is active or
     /// settled, this resumes it instead, like [`Client::resume_session`].
     pub async fn create_keyed_workspace(&mut self, session_key: &str) -> Result<AgentGrant> {
+        self.keyed_workspace(None, session_key).await
+    }
+
+    /// Owner only: [`Client::create_keyed_workspace`] on the pinned Firefox
+    /// ([`Client::create_firefox_workspace`]). A workspace already made with
+    /// `session_key` is resumed whatever its engine.
+    pub async fn create_keyed_firefox_workspace(
+        &mut self,
+        session_key: &str,
+    ) -> Result<AgentGrant> {
+        self.keyed_workspace(Some(WorkspaceEngine::Firefox), session_key)
+            .await
+    }
+
+    async fn keyed_workspace(
+        &mut self,
+        engine: Option<WorkspaceEngine>,
+        session_key: &str,
+    ) -> Result<AgentGrant> {
         let op = Op::CreateWorkspace {
-            engine: None,
+            engine,
             provenance: Some(Provenance::McpAuto),
             session_key: Some(session_key.to_owned()),
         };
@@ -527,6 +546,13 @@ impl Client {
     /// Calls answer [`ErrorCode::HostUnavailable`] until one does.
     pub async fn create_hosted_workspace(&mut self) -> Result<WorkspaceGrant> {
         self.new_workspace(Some(WorkspaceEngine::Hosted), Provenance::Explicit)
+            .await
+    }
+
+    /// Owner only: [`Client::create_firefox_workspace`] for a workspace the
+    /// MCP server makes ([`Client::create_auto_workspace`]).
+    pub async fn create_auto_firefox_workspace(&mut self) -> Result<WorkspaceGrant> {
+        self.new_workspace(Some(WorkspaceEngine::Firefox), Provenance::McpAuto)
             .await
     }
 
