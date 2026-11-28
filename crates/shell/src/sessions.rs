@@ -210,18 +210,26 @@ impl Ended {
         now_ms < until
     }
 
-    /// Forgets what is past its Undo.
-    pub fn expire(&mut self, now_ms: u64) {
-        self.0.retain(|(_, until)| now_ms < *until);
+    /// Forgets what is past its Undo and no longer `listed` by the service,
+    /// so a session still closing never comes back as a row.
+    pub fn expire(&mut self, now_ms: u64, listed: &[SessionInfo]) {
+        self.0.retain(|(id, until)| {
+            now_ms < *until || listed.iter().any(|session| &session.id == id)
+        });
     }
 
     pub fn hidden(&self) -> Vec<String> {
         self.0.iter().map(|(id, _)| id.clone()).collect()
     }
 
-    /// The session Undo would bring back: the latest one ended.
-    pub fn latest(&self) -> Option<&str> {
-        self.0.last().map(|(id, _)| id.as_str())
+    /// The session Undo would bring back: the latest one ended whose Undo
+    /// has not run out.
+    pub fn latest(&self, now_ms: u64) -> Option<&str> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(_, until)| now_ms < *until)
+            .map(|(id, _)| id.as_str())
     }
 }
 
@@ -419,15 +427,22 @@ mod tests {
         ended.end("w1", NOW);
         let shown = |ended: &Ended| groups(&three(), NOW, &ended.hidden()).active.len();
         assert_eq!(shown(&ended), 1);
-        assert_eq!(ended.latest(), Some("w1"));
+        assert_eq!(ended.latest(NOW), Some("w1"));
         assert!(ended.undo("w1", NOW + 9_000));
         assert_eq!(shown(&ended), 2);
-        assert_eq!(ended.latest(), None);
+        assert_eq!(ended.latest(NOW), None);
 
         ended.end("w1", NOW);
         assert!(!ended.undo("w1", NOW + 10_000), "too late");
         ended.end("w2", NOW);
-        ended.expire(NOW + 10_000);
+        assert_eq!(ended.latest(NOW + 10_000), None, "Undo has run out");
+        ended.expire(NOW + 10_000, &three());
+        assert_eq!(
+            ended.hidden(),
+            ["w2"],
+            "a session the service still lists while closing stays hidden"
+        );
+        ended.expire(NOW + 10_000, &[]);
         assert!(
             ended.hidden().is_empty(),
             "an ended row stays gone from the service"

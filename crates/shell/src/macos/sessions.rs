@@ -53,8 +53,8 @@ impl Shell {
     }
 
     pub(super) fn set_sessions(&mut self, list: Option<Vec<SessionInfo>>, cx: &mut Context<Self>) {
-        self.sessions.ended.expire(unix_ms());
         self.sessions.list = list;
+        self.expire_ended();
         cx.notify();
     }
 
@@ -74,7 +74,7 @@ impl Shell {
         cx.spawn(async move |shell, cx| {
             cx.background_executor().timer(UNDO_FOR).await;
             let _ = shell.update(cx, |shell, cx| {
-                shell.sessions.ended.expire(unix_ms());
+                shell.expire_ended();
                 cx.notify();
             });
         })
@@ -82,8 +82,13 @@ impl Shell {
         cx.notify();
     }
 
+    fn expire_ended(&mut self) {
+        let listed = self.sessions.list.as_deref().unwrap_or_default();
+        self.sessions.ended.expire(unix_ms(), listed);
+    }
+
     pub fn undo_end(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.sessions.ended.latest().map(str::to_owned) else {
+        let Some(id) = self.sessions.ended.latest(unix_ms()).map(str::to_owned) else {
             return;
         };
         if self.sessions.ended.undo(&id, unix_ms()) {
@@ -158,7 +163,7 @@ impl Shell {
                     .text_right()
                     .child(summary),
             );
-        let undo = self.sessions.ended.latest().map(|_| {
+        let undo = self.sessions.ended.latest(unix_ms()).map(|_| {
             div()
                 .id("sessions-undo")
                 .h(px(28.))
