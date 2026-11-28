@@ -241,14 +241,28 @@ const UPLOAD_COMMIT: &str = "function (attempt, files) {
 }";
 
 /// Called in an isolated world with the payload: sends the focused element,
-/// inside open shadow roots too, a cancelable `paste` event that carries it
-/// as `text/plain`. `insert` unless the page cancelled it.
+/// inside open shadow roots and same-origin frames too, a cancelable
+/// `paste` event that carries it as `text/plain`. `insert` unless the page
+/// cancelled it. A focused cross-origin frame, which this world cannot
+/// reach, gets the event on its frame element.
 const PASTE_EVENT: &str = "(text) => {
-    let target = document.activeElement ?? document.body ?? document.documentElement;
-    while (target.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
-    const clipboardData = new DataTransfer();
+    let doc = document;
+    let target = doc.activeElement ?? doc.body ?? doc.documentElement;
+    for (;;) {
+        if (target.shadowRoot?.activeElement) {
+            target = target.shadowRoot.activeElement;
+        } else if ((target.tagName === 'IFRAME' || target.tagName === 'FRAME')
+            && target.contentDocument) {
+            doc = target.contentDocument;
+            target = doc.activeElement ?? doc.body ?? doc.documentElement;
+        } else {
+            break;
+        }
+    }
+    const view = doc.defaultView;
+    const clipboardData = new view.DataTransfer();
     clipboardData.setData('text/plain', text);
-    const event = new ClipboardEvent('paste', {
+    const event = new view.ClipboardEvent('paste', {
         clipboardData, bubbles: true, cancelable: true, composed: true,
     });
     return target.dispatchEvent(event) ? 'insert' : 'cancelled';

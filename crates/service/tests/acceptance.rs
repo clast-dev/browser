@@ -6398,6 +6398,26 @@ async fn copy_and_cut_read_the_field_focused_inside_a_frame() {
     assert_eq!(cut, "framed");
     let after = driver.drive_copy(&session, &tab, false).await.unwrap();
     assert_eq!(after, "", "the cut emptied the framed field");
+
+    // The second frame's field (300 px lower) handles the paste event
+    // itself: it gets the event, cancels it and pastes upper case.
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 355.0,
+            count: 1,
+        },
+        DriveInput::Paste {
+            text: "shout".into(),
+        },
+        DriveInput::Key {
+            key: "Mod+A".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    let pasted = driver.drive_copy(&session, &tab, false).await.unwrap();
+    assert_eq!(pasted, "SHOUT", "the framed field's paste handler ran");
 }
 
 #[tokio::test]

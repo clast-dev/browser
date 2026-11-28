@@ -1076,9 +1076,11 @@ impl Shell {
                 // focused meanwhile.
                 // A click answered after the person moved on to another
                 // field leaves the focus where they put it.
-                if matches!(update, WatchUpdate::Driving | WatchUpdate::Clicked)
-                    && self.watch_view.page_has_keys()
-                {
+                let landed = matches!(
+                    update,
+                    WatchUpdate::Driving | WatchUpdate::Clicked | WatchUpdate::Dialog(..)
+                );
+                if landed && self.watch_view.page_has_keys() {
                     focus_chrome(window);
                     let focus = self.page_keys.read(cx).focus.clone();
                     focus.focus(window, cx);

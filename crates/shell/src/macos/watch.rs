@@ -24,10 +24,11 @@ use clast_browser_sdk::{Client, DriveInput, Endpoint, ErrorCode, Tab};
 use gpui::{
     Bounds, Context, EntityInputHandler, FocusHandle, Pixels, Subscription, UTF16Selection, Window,
 };
-use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
+use objc2::{MainThreadMarker, Message as _, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
-    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSImageView,
-    NSPasteboard, NSPasteboardTypeString, NSResponder, NSWindowOrderingMode,
+    NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage,
+    NSImageScaling, NSImageView, NSPasteboard, NSPasteboardTypeString, NSResponder,
+    NSWindowOrderingMode,
 };
 use objc2_foundation::{NSData, NSString};
 use tokio::sync::{mpsc, oneshot};
@@ -335,6 +336,10 @@ struct Target {
     /// The window's first responder when the keys went to the page: keys
     /// stay with the window once AppKit moves it.
     responder: Option<Retained<NSResponder>>,
+    /// Key presses since a click into the frame, held until the page's
+    /// text input has the window's focus ([`WatchView::keys_given`]): sent
+    /// on before that, text would reach the field focused earlier.
+    queued: Option<Vec<Retained<NSEvent>>>,
 }
 
 impl Target {
@@ -405,7 +410,21 @@ impl Target {
         if !ours {
             return false;
         }
-        let (Some(input), Some(drive)) = (self.input(event), &self.drive) else {
+        let kind = event.r#type();
+        if kind == NSEventType::KeyDown
+            && let Some(queued) = &mut self.queued
+        {
+            queued.push(event.retain());
+            return true;
+        }
+        let input = self.input(event);
+        if kind == NSEventType::LeftMouseDown {
+            // A click into the page holds the keys until its text input has
+            // the focus; a click anywhere else drops what was held.
+            let click = matches!(input, Some(ViewInput::Drive(DriveInput::Click { .. })));
+            self.queued = click.then(Vec::new);
+        }
+        let (Some(input), Some(drive)) = (input, &self.drive) else {
             return false;
         };
         let command = match input {
@@ -655,6 +674,7 @@ impl WatchView {
                     },
                     keys: self.keys.clone(),
                     responder: None,
+                    queued: None,
                 }));
                 let Some(monitor) = InputMonitor::new(target.clone()) else {
                     target.borrow().view.removeFromSuperview();
@@ -688,17 +708,28 @@ impl WatchView {
     /// The keys went to the page by a click, and the window's first
     /// responder is now the one that takes its text: a later change of
     /// it takes the keys back for the window.
+    /// Keys held since the click go to the app's event queue again, ahead
+    /// of anything typed since and in their order, now to the page.
     pub(super) fn keys_given(&mut self) {
-        if let Some(shown) = &self.shown {
-            let mut target = shown.target.borrow_mut();
-            target.responder = target.view.window().and_then(|w| w.firstResponder());
+        let Some(shown) = &self.shown else { return };
+        let mut target = shown.target.borrow_mut();
+        target.responder = target.view.window().and_then(|w| w.firstResponder());
+        let queued = target.queued.take().unwrap_or_default();
+        drop(target);
+        let mtm = MainThreadMarker::new().expect("focus moves on AppKit");
+        let app = NSApplication::sharedApplication(mtm);
+        // Posted, not sent: GPUI is mid-update here and takes them later.
+        for event in queued.iter().rev() {
+            app.postEvent_atStart(event, true);
         }
     }
 
     /// Keys stay with the window until the person clicks the frame again.
     pub(super) fn blur(&mut self) {
         if let Some(shown) = &self.shown {
-            shown.target.borrow_mut().focus.keys = false;
+            let mut target = shown.target.borrow_mut();
+            target.focus.keys = false;
+            target.queued = None;
         }
         self.keys.page.set(false);
     }
