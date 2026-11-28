@@ -445,20 +445,15 @@ impl Session {
             return Ok(());
         }
         tab.refreshes -= 1;
-        let page = tab.page.clone();
-        // Not readable yet, or too slow this time: the next poll reads it
-        // again, until its retries run out.
-        let Ok(Ok(info)) = tokio::time::timeout_at(within, self.context.tab_info(&page)).await
-        else {
-            return Ok(());
-        };
-        if info.url != "about:blank"
-            && let Some(tab) = self.tabs.get_mut(name)
+        // `publish` bounds its own read by `within`. A read that was not
+        // ready, too slow, or still on about:blank leaves the retries for
+        // the next poll; done only once the service has heard the loaded page.
+        self.publish(name, within).await?;
+        if let Some(tab) = self.tabs.get_mut(name)
+            && tab.seen.as_ref().is_some_and(|s| s.url != "about:blank")
         {
             tab.refreshes = 0;
         }
-        self.publish(name, within.max(tokio::time::Instant::now()))
-            .await?;
         Ok(())
     }
 
