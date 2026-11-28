@@ -183,7 +183,10 @@ async fn answer(
     tokio::io::AsyncReadExt::take(tokio::io::BufReader::new(read), MAX_LINE as u64)
         .read_line(&mut line)
         .await?;
-    let reply = match Request::parse(&line).map(|request| requests.send(request)) {
+    // A line cut off at the limit is no request, even if a prefix parses.
+    let whole = line.ends_with('\n');
+    let request = Request::parse(&line).filter(|_| whole);
+    let reply = match request.map(|request| requests.send(request)) {
         Some(Ok(())) => "ok\n",
         Some(Err(_)) => "closing\n",
         None => "unknown request\n",
@@ -317,6 +320,21 @@ mod tests {
         };
         assert!(!format!("{request:?}").contains("5ec2e7"));
         assert!(!format!("{request:?}").contains("secret0"));
+    }
+
+    #[tokio::test]
+    async fn a_line_cut_off_at_the_limit_is_refused() {
+        use tokio::io::AsyncReadExt as _;
+        let (mut launch, shell) = tokio::net::UnixStream::pair().unwrap();
+        let (requests, mut received) = mpsc::unbounded_channel();
+        // Its first MAX_LINE bytes alone would parse as a host request.
+        let line = format!("host {}\n", "a".repeat(2 * MAX_LINE));
+        launch.write_all(line.as_bytes()).await.unwrap();
+        answer(shell, &requests).await.unwrap();
+        let mut reply = String::new();
+        launch.read_to_string(&mut reply).await.unwrap();
+        assert_eq!(reply, "unknown request\n");
+        assert!(received.try_recv().is_err(), "nothing was dispatched");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -149,14 +149,29 @@ async fn a_workspace_whose_app_quit_is_handed_again_with_its_store() {
     let (second, again, _host, _listener) = app.await.unwrap();
     assert_eq!(again, store, "the same store");
     assert_ne!(second, first, "a fresh host token");
-    let stale = Host::connect(&env.socket, &first, "webkit", &["open"]).await;
-    assert!(stale.is_err(), "the first host token is gone");
+    let stale = Host::connect(&env.socket, &first, "webkit", &["open"])
+        .await
+        .err()
+        .expect("the first host token is refused");
+    assert_eq!(
+        stale.code(),
+        Some(ErrorCode::Unauthorized),
+        "the first host token is gone: {stale}"
+    );
 }
 
-/// A workspace that ends with no app hosting it has its store deleted by
-/// the running app.
+/// Ending a workspace tells the running app to delete its store, whether a
+/// host of it is attached or not: only that request deletes a store, since
+/// a closed host connection may be a host the service dropped and hands
+/// the workspace to again.
 #[tokio::test]
-async fn ending_a_workspace_with_no_host_tells_the_app_to_forget_its_store() {
+async fn ending_a_workspace_tells_the_app_to_forget_its_store() {
+    for attached in [true, false] {
+        ending_tells_the_app_to_forget(attached).await;
+    }
+}
+
+async fn ending_tells_the_app_to_forget(attached: bool) {
     let env = start().await;
     env.service
         .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
@@ -169,8 +184,13 @@ async fn ending_a_workspace_with_no_host_tells_the_app_to_forget_its_store() {
         .await
         .unwrap();
     let grant = create.await.unwrap().unwrap();
-    drop(host);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _host = if attached {
+        Some(host)
+    } else {
+        drop(host);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        None
+    };
 
     env.owner()
         .await

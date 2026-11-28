@@ -104,6 +104,10 @@ impl AppKitHost {
         let token = token.to_owned();
         let state_dir = state_dir.map(Path::to_owned);
         async move {
+            // Attached first: a token the service refused opens no store.
+            // Calls wait in `calls` until the views serve them.
+            let (calls, sender) =
+                Host::connect(socket, &token, "webkit", &declared_capabilities()).await?;
             let context = match store {
                 Some(store) => engine.create_context_in(store).await,
                 None => engine.create_context().await,
@@ -112,8 +116,6 @@ impl AppKitHost {
             // The app shows one tab at a time; input to the others, which
             // are detached, would change a page the person cannot see.
             context.require_window_for_input();
-            let (calls, sender) =
-                Host::connect(socket, &token, "webkit", &declared_capabilities()).await?;
             let (events, receiver) = broadcast::channel(64);
             let _ = events.send(ViewEvent::Attached);
             let views = Arc::new(HostedViews::new(context, events, state_dir));

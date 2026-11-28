@@ -230,6 +230,10 @@ async fn stop_interrupts_a_held_load(engine: &WebKitEngine) {
 /// A persistent store keeps a cookie for the next context in it, and only
 /// for that store; removing the store deletes the cookie.
 async fn a_persistent_store_keeps_cookies_until_removed(engine: &WebKitEngine) {
+    if !objc2::available!(macos = 14.0) {
+        println!("skipped a_persistent_store_keeps_cookies_until_removed (macOS 14 or later)");
+        return;
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {

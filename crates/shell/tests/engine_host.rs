@@ -160,6 +160,24 @@ async fn cookie_server() -> String {
 /// store is the only one that appears while it runs.
 static STORES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// WebKit has persistent stores by identifier from macOS 14; before, a
+/// workspace keeps an ephemeral store.
+fn persistent_stores() -> bool {
+    let version = std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .unwrap();
+    let major = String::from_utf8_lossy(&version.stdout);
+    major
+        .split('.')
+        .next()
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap()
+        >= 14
+}
+
 /// The app's persistent WebKit stores, by directory name.
 fn stores() -> std::collections::BTreeSet<String> {
     let dir = std::env::home_dir()
@@ -178,6 +196,10 @@ fn stores() -> std::collections::BTreeSet<String> {
 /// cookie is still there. Ending the workspace deletes its store.
 #[tokio::test]
 async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
+    if !persistent_stores() {
+        eprintln!("skipped: WebKit has persistent stores from macOS 14");
+        return;
+    }
     let _one = STORES.lock().await;
     let (_daemon, endpoint) = daemon::start().await;
     let instance = endpoint.socket.with_extension("shell.sock");
@@ -192,7 +214,11 @@ async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
     let mut agent = Client::connect(&endpoint.socket, &grant.token)
         .await
         .unwrap();
-    agent.open_tab(Some(&format!("{base}/set"))).await.unwrap();
+    let tab = agent.open_tab(Some(&format!("{base}/set"))).await.unwrap();
+    // The new app reopens this tab by its URL: at `/set` it would set the
+    // cookie again and hide a lost one.
+    let read = format!("{base}/read");
+    agent.navigate(&tab, &read).await.unwrap();
     let first = app_pid(&instance)
         .await
         .expect("the daemon started the app");
@@ -213,7 +239,6 @@ async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
 
     // The service may still be noticing the lost host: retry until the
     // workspace was handed to a new app.
-    let read = format!("{base}/read");
     let text = timeout(Duration::from_secs(60), async {
         loop {
             if let Ok(tab) = agent.open_tab(Some(&read)).await {

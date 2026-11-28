@@ -4678,19 +4678,19 @@ impl<E: Engine> Service<E> {
             }
         };
         let _ = tokio::time::timeout(sessions::CLOSE_TABS_WITHIN, close_tabs).await;
-        // An attached app deletes a WebKit workspace's store once the
-        // hang-up closes its host connection; without one, a running app
-        // is told to. With no app running the store stays on disk.
-        let unhosted = ws
-            .hosted
-            .as_ref()
-            .is_some_and(|h| h.capabilities().is_none());
         ws.session.hang_up();
         // Stops the host process, and so Firefox, of a Firefox workspace.
         lock(&ws.host_process).take();
-        let launcher = lock(&self.webkit).clone();
-        if let (Some(store), Some(launcher), true) = (&ws.webkit_store, launcher, unhosted) {
-            launcher.forget(store).await;
+        // The running app deletes a WebKit workspace's store; with none
+        // running it stays on disk. After any handoff under way, which
+        // begins no more now the session is closed: an app it reached has
+        // opened the store before this tells it to delete it.
+        if let Some(store) = &ws.webkit_store {
+            let _handoffs = ws.rehosting.lock().await;
+            let launcher = lock(&self.webkit).clone();
+            if let Some(launcher) = launcher {
+                launcher.forget(store).await;
+            }
         }
     }
 

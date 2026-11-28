@@ -647,12 +647,15 @@ every tab again by its URL, and the pages find their logins. A call that
 reaches the service before it notices the lost host answers
 `host_unavailable` and can be retried.
 
-Ending the workspace deletes its store: the app deletes it once its host
-connection closes, or, when no app hosted the workspace then, a running app
-is told with `forget <store>`. The app clears the store's data before it
-deletes the files, since a store object a closed view still holds keeps
-cookies in memory. With no app running at the end, the store stays on disk;
-so does the store of a workspace whose app and service both went away.
+Ending the workspace deletes its store: the service tells the running app
+with `forget <store>`, after any handoff under way. Only that request
+deletes a store. A closed host connection does not, since it may be a host
+the service dropped for missing a deadline, whose workspace it hands to an
+app again. The app attaches before it opens a store, so a refused handoff
+creates none, and it clears the store's data before deleting the files,
+since a store object a closed view still holds keeps cookies in memory.
+With no app running at the end, the store stays on disk; so does the store
+of a workspace whose app and service both went away.
 
 `crates/service/tests/webkit.rs` covers the handoff, the second handoff and
 `forget` with a stand-in app; `crates/shell/tests/engine_host.rs` covers the

@@ -7,10 +7,11 @@
 //!
 //! A workspace's cookies and site storage live in the persistent WebKit
 //! store the service names with it, so the next app to host it, after this
-//! one quit, finds them. The store goes when the service ends the
-//! workspace: here once the host connection closes, or by
-//! [`Request::Forget`](crate::instance::Request::Forget) when no app hosted
-//! it then.
+//! one quit, finds them. The store goes only when the service ends the
+//! workspace and says so
+//! ([`Request::Forget`](crate::instance::Request::Forget)): a closed host
+//! connection may also be a host the service dropped for missing a
+//! deadline, whose workspace it hands to an app again.
 
 use clast_browser_sdk::{Endpoint, Error};
 use clast_browser_view::{AppKitHost, StoreId, ViewEvent};
@@ -44,7 +45,6 @@ pub(super) fn host(
         endpoint.state_dir.as_deref(),
         store,
     ));
-    let runtime = runtime.clone();
     cx.spawn(async move |_| {
         let mut host = match connect.await {
             Ok(Ok(host)) => host,
@@ -71,14 +71,10 @@ pub(super) fn host(
                     }
                 }
                 Ok(_) => {}
-                // The service ended the workspace; dropping the host
-                // disposes of its views, and then its store goes.
+                // The service ended the workspace or dropped this host;
+                // dropping the host disposes of its views.
                 Err(RecvError::Closed) => break,
             }
-        }
-        drop(host);
-        if let Some(store) = store {
-            remove(&runtime, mtm, store).await;
         }
     })
     .detach();
