@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
@@ -18,6 +19,3 @@ workspace = true
 [features]
 # An in-memory engine for tests of the service and SDK.
 fake = []
-
-[dev-dependencies]
-serde_json.workspace = true
