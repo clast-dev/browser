@@ -1954,6 +1954,24 @@ impl<E: Engine> Service<E> {
             }
             (
                 Grant::Owner,
+                Op::Evidence {
+                    handle,
+                    session: Some(session),
+                },
+            ) => {
+                let entry = match self.find_session(&session).await {
+                    Ok(entry) => entry,
+                    Err(e) => return (Err(e), None),
+                };
+                let grant = Grant::Workspace(entry, Access::Owner);
+                let op = Op::Evidence {
+                    handle,
+                    session: Some(session),
+                };
+                return Box::pin(self.run_op(&grant, conn, op, dispatched)).await;
+            }
+            (
+                Grant::Owner,
                 Op::JournalSave {
                     session,
                     from,
@@ -2015,6 +2033,15 @@ impl<E: Engine> Service<E> {
             }
             (Grant::Workspace(_, access), Op::RunSaved { .. }) if *access != Access::Owner => {
                 let denied = forbidden("only the owner token replays saved workflows");
+                return (Err(denied), None);
+            }
+            (
+                Grant::Workspace(_, access),
+                Op::Evidence {
+                    session: Some(_), ..
+                },
+            ) if *access != Access::Owner => {
+                let denied = forbidden("only the owner token names a session to read evidence of");
                 return (Err(denied), None);
             }
             // A closed session's connections stay up only while its tabs
@@ -3011,7 +3038,7 @@ impl<E: Engine> Service<E> {
                     other => other,
                 })
             }
-            Op::Evidence { handle } => lock(&entry.evidence)
+            Op::Evidence { handle, .. } => lock(&entry.evidence)
                 .get(epoch, &handle)
                 .map_err(Failure::from),
             // The connection serves it before it gets here, when the

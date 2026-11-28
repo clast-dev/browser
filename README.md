@@ -977,7 +977,9 @@ hold: typed values and select options stay `{value_N}` variables, and
   one the file does not list is `bad_request` before any step runs. Secrets
   (`--var secret_N=VALUE`) behave as a workflow's secrets do. Nothing in the
   file is rewritten, and a run follows the same holds and takeover rules as a
-  workflow. A repeated key in a saved file is refused, and so is a `workflows`
+  workflow. The owner reads a replay's evidence with `Op::Evidence` naming its
+  `session` (SDK: `Client::session_evidence`); `run` prints a failed run's
+  snapshot that way, as untrusted page text. A repeated key in a saved file is refused, and so is a `workflows`
   directory that is a symlink or not the service user's own. MCP does not
   expose it yet.
 

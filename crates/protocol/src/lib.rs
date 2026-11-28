@@ -1376,8 +1376,14 @@ pub enum Op {
     /// [`Reply::Snapshot`] or a [`Reply::Screenshot`]. Handles expire with
     /// the workspace's browser context, and another workspace's handle
     /// answers [`ErrorCode::UnknownEvidence`].
+    ///
+    /// The owner token names the workspace in `session` to read the evidence
+    /// of a replay it ran ([`Op::RunSaved`]); a workspace token that sends
+    /// one is `forbidden`.
     Evidence {
         handle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     /// Starts picking an element on the tab: the page shows a hover
     /// highlight, a click picks the element under the pointer (the page

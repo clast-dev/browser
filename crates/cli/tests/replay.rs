@@ -109,7 +109,11 @@ async fn a_saved_run_replays_from_the_shell_and_a_failed_step_exits_nonzero() {
     assert_eq!(code, 1, "{out}");
     assert!(err.contains("step 2 failed: assertion_failed"), "{err}");
     assert!(
-        out.contains("passed: 1\n") && out.contains("evidence: Snapshot "),
+        out.contains("passed: 1\n")
+            && out.contains("evidence: Snapshot ")
+            && out.contains("snapshot at ")
+            && out.contains("untrusted-page-content")
+            && out.contains("Fake button"),
         "{out}"
     );
 

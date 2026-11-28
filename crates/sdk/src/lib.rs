@@ -1366,9 +1366,20 @@ impl Client {
 
     /// Evidence a workflow of this workspace captured, by its handle.
     pub async fn evidence(&mut self, handle: &str) -> Result<Evidence> {
+        self.evidence_in(None, handle).await
+    }
+
+    /// Owner only: evidence of a replay ([`Client::run_saved`]) in workspace
+    /// `session`, by its handle.
+    pub async fn session_evidence(&mut self, session: &str, handle: &str) -> Result<Evidence> {
+        self.evidence_in(Some(session), handle).await
+    }
+
+    async fn evidence_in(&mut self, session: Option<&str>, handle: &str) -> Result<Evidence> {
         match self
             .request(Op::Evidence {
                 handle: handle.to_owned(),
+                session: session.map(str::to_owned),
             })
             .await?
         {

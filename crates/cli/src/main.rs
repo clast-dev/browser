@@ -97,8 +97,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clast_browser_sdk::{
-    Area, Client, Endpoint, Error, Gesture, HumanReason, Origin, Provenance, SecretValue,
-    SessionState, SnapshotScope, Tab, Target, Unit, describe_notice, describe_receipt, settings,
+    Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, Origin,
+    Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, describe_notice,
+    describe_receipt, settings,
 };
 
 const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [...] | mcp | [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME --session ID [--tab TAB] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
@@ -604,9 +605,22 @@ async fn replay(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         let steps: Vec<String> = report.not_executed.iter().map(u32::to_string).collect();
         println!("not run: steps {}", steps.join(", "));
     }
-    // The workspace's agent fetches these with `evidence`.
     for e in &report.evidence {
         println!("evidence: {:?} {}", e.kind, e.handle);
+    }
+    // Secrets of the replay are already redacted from it.
+    if let Some(handle) = report
+        .evidence
+        .iter()
+        .find(|e| e.kind == EvidenceKind::Snapshot)
+        && let Ok(Evidence::Snapshot(snapshot)) =
+            owner.session_evidence(&session, &handle.handle).await
+    {
+        println!(
+            "snapshot at {}:\n{}",
+            snapshot.url,
+            snapshot.content.marked()
+        );
     }
     Err(Failure::Replay(format!(
         "step {} failed: {}",

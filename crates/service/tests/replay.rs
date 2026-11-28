@@ -9,7 +9,8 @@ use std::sync::Arc;
 use clast_browser_engine::fake::{KeyLog, LoggingEngine};
 use clast_browser_sdk::settings::{self, Setting};
 use clast_browser_sdk::{
-    Client, Error, ErrorCode, Gesture, Origin, SecretValue, Tab, Unit, UploadSource, WorkflowStep,
+    Client, Error, ErrorCode, Evidence, EvidenceKind, Gesture, Origin, SecretValue, Tab, Unit,
+    UploadSource, WorkflowStep,
 };
 use clast_browser_service::{Config, Service};
 use serde_json::{Value, json};
@@ -784,4 +785,51 @@ async fn the_last_saved_step_waits_for_where_the_next_retained_event_acts() {
         json!({"url": "https://fixture.test/start"}),
         "{file}"
     );
+}
+
+#[tokio::test]
+async fn the_owner_reads_a_failed_replays_snapshot_with_its_session() {
+    let mut service = start("").await;
+    let (mut agent, session) = service.agent().await;
+    let page = tab(&mut agent, "https://fixture.test/start").await;
+    service.write(
+        "absent",
+        json!([{"step": "assert", "text": "Absent"}]),
+        &[],
+        &[],
+    );
+    let report = service
+        .owner
+        .run_saved(
+            &session,
+            Some(&page),
+            "absent",
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    assert!(report.failed.is_some(), "{report:?}");
+    let handle = &report
+        .evidence
+        .iter()
+        .find(|e| e.kind == EvidenceKind::Snapshot)
+        .expect("a snapshot was captured")
+        .handle;
+    let Evidence::Snapshot(snapshot) = service
+        .owner
+        .session_evidence(&session, handle)
+        .await
+        .unwrap()
+    else {
+        panic!("not a snapshot")
+    };
+    assert!(snapshot.content.text.contains("Fake button"));
+    // Without a session the owner has no workspace to read from, and a
+    // workspace token may not name one.
+    assert!(service.owner.evidence(handle).await.is_err());
+    let refused = agent.session_evidence(&session, handle).await.unwrap_err();
+    assert_eq!(code(refused), ErrorCode::Forbidden);
+    // Its own evidence stays readable by the workspace.
+    assert!(agent.evidence(handle).await.is_ok());
 }
