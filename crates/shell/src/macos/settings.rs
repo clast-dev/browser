@@ -12,7 +12,7 @@ use gpui::{
     AnyElement, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    Icon, Placement, Sizable as _,
+    Disableable as _, Icon, Placement, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState},
@@ -49,8 +49,20 @@ pub(super) struct SettingsUi {
     typed: HashSet<String>,
     /// The files' modification times when last read.
     read: [Option<SystemTime>; 2],
+    pub(super) restart: Restart,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
+}
+
+/// Where Restart browser stands.
+#[derive(Debug, Default, PartialEq)]
+pub(super) enum Restart {
+    #[default]
+    Idle,
+    /// Asked; the window connects again once the service is back.
+    Running,
+    /// The service refused, naming the sessions that keep it running.
+    Refused(String),
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -158,6 +170,42 @@ impl Shell {
         // The service's own values show which file values wait for a restart.
         self.send(Command::Settings, cx);
         cx.notify();
+    }
+
+    /// Restart browser: stops the service, sparing only this window's own
+    /// workspace, and connects again with the same tabs.
+    pub(super) fn restart_browser(&mut self, cx: &mut Context<Self>) {
+        let Some(ui) = &mut self.settings else {
+            return;
+        };
+        if ui.restart == Restart::Running {
+            return;
+        }
+        if self.send(Command::Restart, cx) {
+            // Nothing else is sent until the window is ready again.
+            self.restarting = true;
+            if let Some(ui) = &mut self.settings {
+                ui.restart = Restart::Running;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn restart_refused(&mut self, message: String) {
+        self.restarting = false;
+        if let Some(ui) = &mut self.settings {
+            ui.restart = Restart::Refused(message);
+        }
+    }
+
+    /// After a connection is ready: an open view reads the new service's
+    /// values, so settings that waited for the restart stop saying so.
+    pub(super) fn reconnected(&mut self, cx: &mut Context<Self>) {
+        self.restarting = false;
+        if let Some(ui) = &mut self.settings {
+            ui.restart = Restart::Idle;
+            self.send(Command::Settings, cx);
+        }
     }
 
     pub(super) fn show_running_settings(
@@ -272,6 +320,7 @@ impl Shell {
             errors: HashMap::new(),
             typed: HashSet::new(),
             read: [None; 2],
+            restart: Restart::Idle,
             _subscriptions: subscriptions,
             _poll: poll,
         };
@@ -537,6 +586,7 @@ impl Shell {
                         )
                     }),
             )
+            .children(self.restart_row(ui, rows, cx))
             .child(
                 div()
                     .px(px(14.))
@@ -549,6 +599,57 @@ impl Shell {
                     )),
             )
             .into_any_element()
+    }
+
+    /// Restart browser, offered while a saved value waits for a restart.
+    fn restart_row(
+        &self,
+        ui: &SettingsUi,
+        rows: &[ServiceRow],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let waiting = rows.iter().filter(|row| row.pending.is_some()).count();
+        if waiting == 0 && ui.restart == Restart::Idle {
+            return None;
+        }
+        let running = ui.restart == Restart::Running;
+        let hint = match waiting {
+            0 => None,
+            1 => Some("1 saved setting waits for a restart. Your tabs open again after it.".into()),
+            n => Some(format!(
+                "{n} saved settings wait for a restart. Your tabs open again after it."
+            )),
+        };
+        let error = match &ui.restart {
+            Restart::Refused(message) => {
+                let mut chars = message.chars();
+                let first = chars.next().map(|c| c.to_uppercase().collect::<String>());
+                Some(format!(
+                    "{}{}. End those sessions or revoke those agents, then restart.",
+                    first.unwrap_or_default(),
+                    chars.as_str()
+                ))
+            }
+            _ => None,
+        };
+        let button = Button::new("restart-browser")
+            .small()
+            .icon(IconName::RotateCcw)
+            .label(if running {
+                "Restarting…"
+            } else {
+                "Restart browser"
+            })
+            .loading(running)
+            .disabled(running || !self.can_act())
+            .on_click(cx.listener(|shell, _, _, cx| shell.restart_browser(cx)));
+        Some(setting_row(
+            "Restart browser",
+            hint,
+            None,
+            error,
+            button.into_any_element(),
+        ))
     }
 
     fn cursor_controls(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
