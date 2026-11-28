@@ -57,6 +57,7 @@ async fn ticks(agent: &mut Client, tab: &Tab) -> Option<u64> {
 
 #[tokio::test]
 async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() {
+    let _one = STORES.lock().await;
     let shell = env!("CARGO_BIN_EXE_clast-browser-shell");
     let (_daemon, endpoint) = daemon::start().await;
     // The daemon looks for the app beside itself.
@@ -69,14 +70,11 @@ async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() 
 
     let _host = EngineHost(endpoint.socket.with_extension("shell.sock"));
 
+    let before = stores();
     let owner =
         std::fs::read_to_string(endpoint.state_dir.as_ref().unwrap().join("owner-token")).unwrap();
-    let grant = Client::connect(&endpoint.socket, &owner)
-        .await
-        .unwrap()
-        .create_webkit_workspace()
-        .await
-        .unwrap();
+    let mut owner = Client::connect(&endpoint.socket, &owner).await.unwrap();
+    let grant = owner.create_webkit_workspace().await.unwrap();
     assert_eq!(grant.host_token, "", "no client hosts this workspace");
 
     let mut agent = Client::connect(&endpoint.socket, &grant.token)
@@ -107,6 +105,137 @@ async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() 
         rate >= 20.0,
         "{rate:.1} frames/s; a parked page holds 20 or more"
     );
+    // The app is killed after the test; ending the workspace first deletes
+    // its store.
+    owner.end_session(&grant.workspace).await.unwrap();
+    timeout(Duration::from_secs(60), async {
+        while stores() != before {
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("ending the workspace deleted its store");
+}
+
+/// The process id behind the app's instance socket, if one listens.
+async fn app_pid(instance: &Path) -> Option<i32> {
+    let stream = tokio::net::UnixStream::connect(instance).await.ok()?;
+    stream.peer_cred().ok()?.pid()
+}
+
+/// Serves `/set`, which sets a persistent cookie, and every other path,
+/// which shows the cookie the request carried.
+async fn cookie_server() -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = stream.read(&mut request).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..n]).into_owned();
+            let cookie = request
+                .lines()
+                .find_map(|l| l.strip_prefix("Cookie: "))
+                .unwrap_or("none")
+                .to_owned();
+            let set = if request.starts_with("GET /set ") {
+                "Set-Cookie: login=kept; Max-Age=3600; Path=/\r\n"
+            } else {
+                ""
+            };
+            let body = format!("<title>Cookie</title><p>cookie {cookie}</p>");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{set}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+    base
+}
+
+/// Held by each test that creates a WebKit workspace, so one test's new
+/// store is the only one that appears while it runs.
+static STORES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The app's persistent WebKit stores, by directory name.
+fn stores() -> std::collections::BTreeSet<String> {
+    let dir = std::env::home_dir()
+        .unwrap()
+        .join("Library/WebKit/clast-browser-shell/WebsiteDataStore");
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The app quits: the next call starts it again, and the workspace's
+/// cookie is still there. Ending the workspace deletes its store.
+#[tokio::test]
+async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
+    let _one = STORES.lock().await;
+    let (_daemon, endpoint) = daemon::start().await;
+    let instance = endpoint.socket.with_extension("shell.sock");
+    let _host = EngineHost(instance.clone());
+    let base = cookie_server().await;
+    let before = stores();
+
+    let owner =
+        std::fs::read_to_string(endpoint.state_dir.as_ref().unwrap().join("owner-token")).unwrap();
+    let mut owner = Client::connect(&endpoint.socket, &owner).await.unwrap();
+    let grant = owner.create_webkit_workspace().await.unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    agent.open_tab(Some(&format!("{base}/set"))).await.unwrap();
+    let first = app_pid(&instance)
+        .await
+        .expect("the daemon started the app");
+    let ours: Vec<_> = stores().difference(&before).cloned().collect();
+    assert_eq!(ours.len(), 1, "one new store: {ours:?}");
+
+    std::process::Command::new("kill")
+        .arg(first.to_string())
+        .status()
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while app_pid(&instance).await == Some(first) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the app quit");
+
+    // The service may still be noticing the lost host: retry until the
+    // workspace was handed to a new app.
+    let read = format!("{base}/read");
+    let text = timeout(Duration::from_secs(60), async {
+        loop {
+            if let Ok(tab) = agent.open_tab(Some(&read)).await {
+                return agent.snapshot(&tab).await.unwrap().content.text;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("a new app hosts the workspace");
+    assert!(text.contains("cookie login=kept"), "{text}");
+    let second = app_pid(&instance).await.expect("an app hosts it");
+    assert_ne!(second, first, "a new app process");
+
+    owner.end_session(&grant.workspace).await.unwrap();
+    timeout(Duration::from_secs(60), async {
+        while stores().contains(&ours[0]) {
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("ending the workspace deleted its store");
 }
 
 /// The page's timer ticks and animation frames, read from its paragraph.

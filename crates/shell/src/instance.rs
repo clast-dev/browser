@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 /// How long a later launch waits for the running shell to listen and answer.
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
 /// Longest request line accepted from a connecting launch: fits a `host`
-/// request's 64-character token.
+/// request's 64-character token and 32-digit store.
 const MAX_LINE: usize = 128;
 
 /// What a launch, or the service, asks of the shell.
@@ -31,8 +31,15 @@ pub enum Request {
     /// Run without a window, from the menu bar.
     Background,
     /// Host the WebKit workspace whose host token is `token`, with no
-    /// window the person sees. Only the service sends it.
-    Host { token: String },
+    /// window the person sees, its site data in the persistent WebKit
+    /// store `store` (32 hex digits) when given. Only the service sends it.
+    Host {
+        token: String,
+        store: Option<String>,
+    },
+    /// Delete persistent WebKit store `store`: its workspace ended while
+    /// no host of it was attached. Only the service sends it.
+    Forget { store: String },
 }
 
 impl std::fmt::Debug for Request {
@@ -44,6 +51,7 @@ impl std::fmt::Debug for Request {
             }
             Request::Background => f.write_str("Background"),
             Request::Host { .. } => f.write_str("Host"),
+            Request::Forget { .. } => f.write_str("Forget"),
         }
     }
 }
@@ -73,21 +81,38 @@ impl Request {
             Request::Open { activate: false } => "open".into(),
             Request::Open { activate: true } => "open activate".into(),
             Request::Background => "background".into(),
-            Request::Host { token } => format!("host {token}"),
+            Request::Host { token, store: None } => format!("host {token}"),
+            Request::Host {
+                token,
+                store: Some(store),
+            } => format!("host {token} {store}"),
+            Request::Forget { store } => format!("forget {store}"),
         }
     }
 
     fn parse(line: &str) -> Option<Self> {
+        let word = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric());
+        let store = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
         match line.trim_end() {
             "open" => Some(Request::Open { activate: false }),
             "open activate" => Some(Request::Open { activate: true }),
             "background" => Some(Request::Background),
             line => {
-                let token = line.strip_prefix("host ")?;
-                (!token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| {
-                    Request::Host {
-                        token: token.to_owned(),
-                    }
+                if let Some(s) = line.strip_prefix("forget ") {
+                    return store(s).then(|| Request::Forget {
+                        store: s.to_owned(),
+                    });
+                }
+                let mut words = line.strip_prefix("host ")?.split(' ');
+                let token = words.next().filter(|t| word(t))?;
+                let s = match words.next() {
+                    None => None,
+                    Some(s) if store(s) => Some(s.to_owned()),
+                    Some(_) => return None,
+                };
+                words.next().is_none().then(|| Request::Host {
+                    token: token.to_owned(),
+                    store: s,
                 })
             }
         }
@@ -261,6 +286,14 @@ mod tests {
             Request::Background,
             Request::Host {
                 token: "ab".repeat(32),
+                store: None,
+            },
+            Request::Host {
+                token: "ab".repeat(32),
+                store: Some("0f".repeat(16)),
+            },
+            Request::Forget {
+                store: "0f".repeat(16),
             },
         ] {
             let line = format!("{}\n", request.line());
@@ -270,13 +303,19 @@ mod tests {
         assert_eq!(Request::parse("quit\n"), None);
         assert_eq!(Request::parse("host \n"), None);
         assert_eq!(Request::parse("host a b\n"), None);
+        let store = "0f".repeat(16);
+        assert_eq!(Request::parse(&format!("host a {store} c\n")), None);
+        assert_eq!(Request::parse("forget 0f\n"), None);
+        assert_eq!(Request::parse(&format!("forget {store}x\n")), None);
     }
 
     #[test]
     fn a_host_request_never_shows_its_token() {
         let request = Request::Host {
             token: "secret0".into(),
+            store: Some("5ec2e7".repeat(5) + "00"),
         };
+        assert!(!format!("{request:?}").contains("5ec2e7"));
         assert!(!format!("{request:?}").contains("secret0"));
     }
 

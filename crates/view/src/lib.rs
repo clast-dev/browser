@@ -15,6 +15,8 @@ mod hosted;
 pub use actions::AgentAction;
 #[cfg(target_os = "macos")]
 pub use appkit::{AppKitHost, ViewEvent, ViewNavigation};
+#[cfg(target_os = "macos")]
+pub use clast_browser_engine_webkit::StoreId;
 use clast_browser_sdk::Tab;
 #[cfg(target_os = "macos")]
 pub use cursor::AgentCursorState;

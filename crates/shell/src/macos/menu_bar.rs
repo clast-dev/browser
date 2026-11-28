@@ -277,9 +277,10 @@ fn handle(cx: &mut App, request: Request) {
     let activate = match request {
         Request::Open { activate } => activate,
         Request::Background => return,
-        Request::Host { token } => {
-            return super::engine_host::host(cx, &runtime, endpoint(), &token);
+        Request::Host { token, store } => {
+            return super::engine_host::host(cx, &runtime, endpoint(), &token, store.as_deref());
         }
+        Request::Forget { store } => return super::engine_host::forget(cx, &runtime, &store),
     };
     cx.set_activation_policy(ActivationPolicy::Regular);
     match cx.windows().into_iter().next() {

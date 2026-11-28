@@ -12,7 +12,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSView, NSWindow};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSDate, NSError, NSPoint, NSRect, NSSize};
 use objc2_web_kit::{
     WKMediaCaptureState, WKMediaPlaybackState, WKWebView, WKWebViewConfiguration,
     WKWebsiteDataStore,
@@ -20,7 +20,7 @@ use objc2_web_kit::{
 use tokio::sync::{broadcast, oneshot};
 
 use crate::{
-    WebKitContext,
+    StoreId, WebKitContext,
     dialog::{self, DialogDelegate, Shown},
     metadata::{Metadata, TabMetadata},
     navigation::{Navigation, NavigationDelegate},
@@ -28,6 +28,9 @@ use crate::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// How often, and how far apart, a refused store removal is tried.
+const REMOVE_TRIES: u32 = 20;
+const REMOVE_RETRY: Duration = Duration::from_millis(250);
 
 thread_local! {
     static CONTEXTS: RefCell<HashMap<u64, Rc<NativeContext>>> = RefCell::default();
@@ -306,16 +309,31 @@ pub(super) async fn answer_dialog(
     .await
 }
 
-pub(super) async fn create_context() -> Result<WebKitContext> {
-    request("create context", |mtm, reply| {
+/// Persistent stores by identifier, which WebKit has from macOS 14.
+fn persistent_stores() -> bool {
+    objc2::available!(macos = 14.0)
+}
+
+/// A context in the persistent store `store`, created on first use, or in
+/// a store of its own that ends with it when `None` or before macOS 14.
+pub(super) async fn create_context(store: Option<StoreId>) -> Result<WebKitContext> {
+    let store = store.filter(|_| persistent_stores());
+    request("create context", move |mtm, reply| {
         let Some(id) = NEXT_CONTEXT.with(next_id) else {
             let _ = reply.send(Err(EngineError::Engine(
                 "WebKit context IDs exhausted".into(),
             )));
             return;
         };
-        // SAFETY: WebKit's store constructor requires main-thread access.
-        let store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
+        // SAFETY: WebKit's store constructors require main-thread access;
+        // a `StoreId` is never all zeros, which `dataStoreForIdentifier`
+        // throws on.
+        let store = match store {
+            Some(store) => unsafe {
+                WKWebsiteDataStore::dataStoreForIdentifier(&store.uuid(), mtm)
+            },
+            None => unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) },
+        };
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let (metadata, _) = broadcast::channel(EVENT_BUFFER);
         let dialogs = Dialogs::default();
@@ -338,6 +356,66 @@ pub(super) async fn create_context() -> Result<WebKitContext> {
         }));
     })
     .await
+}
+
+/// Deletes persistent store `store` once no view uses it. Its data is
+/// cleared first: a store object a dropped view still holds keeps its
+/// cookies in memory, and the next context in that store would get that
+/// object back even after the files are gone. Removal is queued behind the
+/// drops of the contexts that used it, but their web content processes may
+/// still hold it for a moment, so a refusal is retried for a few seconds.
+pub(super) async fn remove_store(store: StoreId) -> Result<()> {
+    if !persistent_stores() {
+        return Ok(());
+    }
+    request("clear a data store", move |mtm, reply| {
+        let reply = Cell::new(Some(reply));
+        let done = RcBlock::new(move || {
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(Ok(()));
+            }
+        });
+        // SAFETY: on the main thread, with a non-zero identifier.
+        unsafe {
+            WKWebsiteDataStore::dataStoreForIdentifier(&store.uuid(), mtm)
+                .removeDataOfTypes_modifiedSince_completionHandler(
+                    &WKWebsiteDataStore::allWebsiteDataTypes(mtm),
+                    &NSDate::distantPast(),
+                    &done,
+                );
+        }
+    })
+    .await?;
+    let mut last = String::new();
+    for _ in 0..REMOVE_TRIES {
+        let removed = request("remove a data store", move |mtm, reply| {
+            let reply = Cell::new(Some(reply));
+            let done = RcBlock::new(move |error: *mut NSError| {
+                // SAFETY: WebKit passes a valid error or null.
+                let error = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(Ok(error));
+                }
+            });
+            // SAFETY: on the main thread, with a non-zero identifier.
+            unsafe {
+                WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(
+                    &store.uuid(),
+                    &done,
+                    mtm,
+                );
+            }
+        })
+        .await?;
+        match removed {
+            None => return Ok(()),
+            Some(error) => last = error,
+        }
+        tokio::time::sleep(REMOVE_RETRY).await;
+    }
+    Err(EngineError::Engine(format!(
+        "WebKit kept the data store: {last}"
+    )))
 }
 
 pub(super) fn drop_context(id: u64) {

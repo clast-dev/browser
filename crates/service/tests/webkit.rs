@@ -46,17 +46,33 @@ impl Env {
     }
 }
 
-/// Answers one `host <token>` request on `instance` with `ok`; the token.
-async fn take_host_request(listener: &UnixListener) -> String {
+/// Answers one request line on `instance` with `ok`; the line.
+async fn take_request(listener: &UnixListener) -> String {
     let (stream, _) = listener.accept().await.unwrap();
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
     BufReader::new(read).read_line(&mut line).await.unwrap();
     write.write_all(b"ok\n").await.unwrap();
-    line.strip_prefix("host ")
+    line.trim_end().to_owned()
+}
+
+/// Answers one `host <token> <store>` request with `ok`; the token and
+/// the store.
+async fn take_host_and_store(listener: &UnixListener) -> (String, String) {
+    let line = take_request(listener).await;
+    let (token, store) = line
+        .strip_prefix("host ")
         .expect("a host request")
-        .trim_end()
-        .to_owned()
+        .split_once(' ')
+        .expect("a WebKit workspace names its store");
+    assert_eq!(store.len(), 32, "{store}");
+    assert!(store.bytes().all(|b| b.is_ascii_hexdigit()), "{store}");
+    (token.to_owned(), store.to_owned())
+}
+
+/// Answers one `host <token> <store>` request with `ok`; the token.
+async fn take_host_request(listener: &UnixListener) -> String {
+    take_host_and_store(listener).await.0
 }
 
 /// The app's side: takes the token, then attaches as the workspace's host.
@@ -89,6 +105,84 @@ async fn a_running_app_hosts_the_workspace_and_no_client_gets_its_host_token() {
     assert!(agent.list_tabs().await.unwrap().is_empty());
 }
 
+/// The app quits: the next call hands the workspace to an app again, with
+/// a fresh host token and the same store, so its site data comes back.
+#[tokio::test]
+async fn a_workspace_whose_app_quit_is_handed_again_with_its_store() {
+    let env = start().await;
+    env.service
+        .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
+    let listener = UnixListener::bind(env.instance()).unwrap();
+    let mut owner = env.owner().await;
+    let create = tokio::spawn(async move { owner.create_webkit_workspace().await });
+    let (first, store) = take_host_and_store(&listener).await;
+    let host = Host::connect(&env.socket, &first, "webkit", &["open"])
+        .await
+        .unwrap();
+    let grant = create.await.unwrap().unwrap();
+    let mut agent = Client::connect(&env.socket, &grant.token).await.unwrap();
+    assert!(agent.list_tabs().await.unwrap().is_empty());
+
+    drop(host);
+    let socket = env.socket.clone();
+    let app = tokio::spawn(async move {
+        let (token, again) = take_host_and_store(&listener).await;
+        let host = Host::connect(&socket, &token, "webkit", &["open"])
+            .await
+            .unwrap();
+        (token, again, host, listener)
+    });
+    // The host's loss reaches the service a moment after the hang-up.
+    let tabs = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(tabs) = agent.list_tabs().await
+                && app.is_finished()
+            {
+                return tabs;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the workspace was handed again");
+    assert!(tabs.is_empty());
+    let (second, again, _host, _listener) = app.await.unwrap();
+    assert_eq!(again, store, "the same store");
+    assert_ne!(second, first, "a fresh host token");
+    let stale = Host::connect(&env.socket, &first, "webkit", &["open"]).await;
+    assert!(stale.is_err(), "the first host token is gone");
+}
+
+/// A workspace that ends with no app hosting it has its store deleted by
+/// the running app.
+#[tokio::test]
+async fn ending_a_workspace_with_no_host_tells_the_app_to_forget_its_store() {
+    let env = start().await;
+    env.service
+        .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
+    env.service.set_end_grace(Duration::ZERO);
+    let listener = UnixListener::bind(env.instance()).unwrap();
+    let mut owner = env.owner().await;
+    let create = tokio::spawn(async move { owner.create_webkit_workspace().await });
+    let (token, store) = take_host_and_store(&listener).await;
+    let host = Host::connect(&env.socket, &token, "webkit", &["open"])
+        .await
+        .unwrap();
+    let grant = create.await.unwrap().unwrap();
+    drop(host);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    env.owner()
+        .await
+        .end_session(&grant.workspace)
+        .await
+        .unwrap();
+    let line = tokio::time::timeout(Duration::from_secs(5), take_request(&listener))
+        .await
+        .expect("the app was told");
+    assert_eq!(line, format!("forget {store}"));
+}
+
 #[tokio::test]
 async fn with_no_app_running_the_service_starts_one_windowless() {
     let env = start().await;
@@ -104,14 +198,14 @@ async fn with_no_app_running_the_service_starts_one_windowless() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let started = std::fs::read_to_string(&marker).unwrap();
-        fake_app(UnixListener::bind(&instance).unwrap(), socket)
+        let host = fake_app(UnixListener::bind(&instance).unwrap(), socket)
             .await
             .unwrap();
-        started
+        (started, host)
     });
 
     let grant = env.owner().await.create_webkit_workspace().await.unwrap();
-    let started = listening.await.unwrap();
+    let (started, _host) = listening.await.unwrap();
     let mut lines = started.lines();
     assert_eq!(lines.next(), Some("--engine-host"), "{started}");
     assert_eq!(

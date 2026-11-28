@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use clast_browser_engine::Engine;
-use clast_browser_engine_webkit::{Backstage, WebKitEngine, inspector};
+use clast_browser_engine_webkit::{Backstage, StoreId, WebKitEngine, inspector};
 use clast_browser_sdk::{Tab, host::Host};
 use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
@@ -85,12 +85,30 @@ impl AppKitHost {
         token: &str,
         state_dir: Option<&Path>,
     ) -> impl Future<Output = Result<Self>> + Send + 'static {
+        Self::connect_in_store(mtm, socket, token, state_dir, None)
+    }
+
+    /// [`AppKitHost::connect_with_state_dir`], with the workspace's cookies
+    /// and site storage in persistent store `store` when given, so a later
+    /// host of the workspace, in this process or the next, finds them.
+    /// Remove it with [`AppKitHost::remove_store`] once the workspace ends.
+    pub fn connect_in_store(
+        mtm: MainThreadMarker,
+        socket: &Path,
+        token: &str,
+        state_dir: Option<&Path>,
+        store: Option<StoreId>,
+    ) -> impl Future<Output = Result<Self>> + Send + 'static {
         let engine = WebKitEngine::new(mtm);
         let socket = socket.to_owned();
         let token = token.to_owned();
         let state_dir = state_dir.map(Path::to_owned);
         async move {
-            let context = engine.create_context().await.map_err(engine_error)?;
+            let context = match store {
+                Some(store) => engine.create_context_in(store).await,
+                None => engine.create_context().await,
+            }
+            .map_err(engine_error)?;
             // The app shows one tab at a time; input to the others, which
             // are detached, would change a page the person cannot see.
             context.require_window_for_input();
@@ -108,6 +126,16 @@ impl AppKitHost {
                 task,
             })
         }
+    }
+
+    /// Deletes persistent store `store` and everything in it. Drop every
+    /// host in it first.
+    pub fn remove_store(
+        mtm: MainThreadMarker,
+        store: StoreId,
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        let engine = WebKitEngine::new(mtm);
+        async move { engine.remove_store(store).await.map_err(engine_error) }
     }
 
     /// Take the lifecycle receiver once. It buffers up to 64 events from

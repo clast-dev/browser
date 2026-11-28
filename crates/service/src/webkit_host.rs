@@ -12,8 +12,8 @@
 //!
 //! The app is not the service's child to keep: it may also be the person's
 //! own shell, and it outlives the service. If it goes away, the
-//! workspace's calls answer `host_unavailable`, as for any hosted
-//! workspace whose app quit.
+//! workspace's next call hands it to an app again; the workspace's
+//! persistent store, named on the `host` line, keeps its site data.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -58,18 +58,23 @@ impl Launcher {
         }
     }
 
-    /// Asks the app to host the workspace whose host token is `token`,
-    /// starting the app first when none answers. Returns once the app took
-    /// the request; it attaches on its own after that.
-    pub(crate) async fn hand(&self, token: &str) -> Result<(), String> {
-        if send(&self.instance, token).await.is_ok() {
+    /// Asks the app to host the workspace whose host token is `token`, with
+    /// its site data in persistent store `store` when given, starting the
+    /// app first when none answers. Returns once the app took the request;
+    /// it attaches on its own after that.
+    pub(crate) async fn hand(&self, token: &str, store: Option<&str>) -> Result<(), String> {
+        let line = match store {
+            Some(store) => format!("host {token} {store}"),
+            None => format!("host {token}"),
+        };
+        if send(&self.instance, &line).await.is_ok() {
             return Ok(());
         }
         self.start()
             .map_err(|e| format!("start {}: {e}", self.app.display()))?;
         let deadline = Instant::now() + self.listen_within;
         loop {
-            match send(&self.instance, token).await {
+            match send(&self.instance, &line).await {
                 Ok(()) => return Ok(()),
                 Err(e) if Instant::now() >= deadline => {
                     return Err(format!("the app did not take the workspace: {e}"));
@@ -102,17 +107,25 @@ impl Launcher {
         std::thread::spawn(move || child.wait());
         Ok(())
     }
+
+    /// Tells a running app to delete persistent store `store`, whose
+    /// workspace ended while no app hosted it. Starts no app: with none
+    /// running, the store stays on disk.
+    pub(crate) async fn forget(&self, store: &str) {
+        let _ = send(&self.instance, &format!("forget {store}")).await;
+    }
 }
 
-/// One `host <token>` request on the app's instance socket; `ok` is taken.
-async fn send(instance: &Path, token: &str) -> Result<(), &'static str> {
+/// One request line (`host <token> [<store>]` or `forget <store>`) on the
+/// app's instance socket; `ok` is taken.
+async fn send(instance: &Path, line: &str) -> Result<(), &'static str> {
     // SAFETY: geteuid(2) cannot fail.
-    send_to(instance, token, unsafe { libc::geteuid() }).await
+    send_to(instance, line, unsafe { libc::geteuid() }).await
 }
 
-/// [`send`], to a listener that must run as `uid`: the token goes to no
+/// [`send`], to a listener that must run as `uid`: a host token goes to no
 /// other user's process. Errors are fixed text, never the peer's words.
-async fn send_to(instance: &Path, token: &str, uid: u32) -> Result<(), &'static str> {
+async fn send_to(instance: &Path, line: &str, uid: u32) -> Result<(), &'static str> {
     let exchange = async {
         let mut stream = UnixStream::connect(instance)
             .await
@@ -124,7 +137,7 @@ async fn send_to(instance: &Path, token: &str, uid: u32) -> Result<(), &'static 
             return Err("the listener is another user's");
         }
         stream
-            .write_all(format!("host {token}\n").as_bytes())
+            .write_all(format!("{line}\n").as_bytes())
             .await
             .map_err(|_| "the app hung up")?;
         let mut reply = String::new();
@@ -158,21 +171,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_running_app_takes_the_token_on_one_line() {
+    async fn a_running_app_takes_the_token_and_store_on_one_line() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("browser.sock");
         let launcher = Launcher::new(dir.path().join("missing-app"), socket, None);
         let listener = UnixListener::bind(&launcher.instance).unwrap();
         let app = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut line = String::new();
-            BufReader::new(read).read_line(&mut line).await.unwrap();
-            write.write_all(b"ok\n").await.unwrap();
-            line
+            let mut lines = Vec::new();
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                write.write_all(b"ok\n").await.unwrap();
+                lines.push(line);
+            }
+            lines
         });
-        launcher.hand("abc").await.unwrap();
-        assert_eq!(app.await.unwrap(), "host abc\n");
+        launcher.hand("abc", None).await.unwrap();
+        launcher.hand("abc", Some("0f")).await.unwrap();
+        launcher.forget("0f").await;
+        assert_eq!(
+            app.await.unwrap(),
+            ["host abc\n", "host abc 0f\n", "forget 0f\n"]
+        );
+    }
+
+    #[tokio::test]
+    async fn forget_starts_no_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("browser.sock");
+        let app = dir.path().join("app");
+        let started = dir.path().join("started");
+        std::fs::write(&app, format!("#!/bin/sh\ntouch {}\n", started.display())).unwrap();
+        std::fs::set_permissions(&app, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        Launcher::new(app, socket, None).forget("0f").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!started.exists(), "forget started the app");
     }
 
     #[tokio::test]
