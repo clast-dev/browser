@@ -271,7 +271,15 @@ available. Workflow steps can include a CSS selector or navigation URL.
 Dialog answers record whether the agent accepted or dismissed the dialog.
 Values typed, filled, pasted or entered in a prompt use session-local
 placeholders such as `{value_1}`. Workflow secrets use `[secret]` across the
-session. The journal omits locator names containing a typed value and records
+session. Events and workflow steps also carry what a replay needs, each
+field only when it applies: `key` for `press`, `key_down` and `key_up`, only
+for named keys (Enter, Tab, ArrowDown and the like) and chords with
+Control, Alt or Meta, never a letter, digit or space or Shift with one;
+`option` for `select_option`, as a `{value_N}` variable; `gesture`, `origin`
+and `unit` for `pointer`; `ms` for `sleep`; and for `wait` and `assert`,
+`until` (`kind` of `text`, `url`, `visible` or `gone`, plus `text` for the
+first two, with typed values as variables and secrets as `[secret]`) and
+`timeout_ms`. The journal omits locator names containing a typed value and records
 only the file count for uploads. URLs default to origins. Full URLs omit
 credentials and redact known input values. URLs without a network origin are
 omitted.

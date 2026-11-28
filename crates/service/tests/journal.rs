@@ -372,3 +372,147 @@ async fn an_unwritable_journal_does_not_fail_the_agent_action() {
         Some(ErrorCode::Engine)
     );
 }
+
+#[tokio::test]
+async fn replay_fields_record_keys_options_gestures_and_conditions_without_input() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+
+    let state = tempfile::tempdir().unwrap();
+    let mut service = start(state.path(), vec![]).await;
+    let grant = service.owner.create_workspace().await.unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent
+        .open_tab(Some("https://fixture.test/path?q=journal-private-input"))
+        .await
+        .unwrap();
+    agent.snapshot(&tab).await.unwrap();
+    const PLAIN: &str = "journal-private-input";
+    const SECRET: &str = "workflow-password";
+    agent.paste(&tab, None, PLAIN).await.unwrap();
+    for key in ["Enter", "Ctrl+A", "a", "Shift+a", "Space", "nonsense"] {
+        agent.press(&tab, None, key).await.unwrap_or(());
+    }
+    agent.key_down(&tab, "Control").await.unwrap();
+    agent.key_up(&tab, "Control").await.unwrap();
+    agent.key_down(&tab, "b").await.unwrap();
+    agent.key_up(&tab, "b").await.unwrap();
+    agent.select_option(&tab, "e1", PLAIN).await.unwrap();
+    agent
+        .pointer(
+            &tab,
+            "e1",
+            Gesture::Click { x: 0.5, y: 0.25 },
+            Origin::Border,
+            Unit::Frac,
+        )
+        .await
+        .unwrap();
+    let steps: Vec<WorkflowStep> = serde_json::from_value(json!([
+        {"step":"press", "key":"Tab"},
+        {"step":"press", "key":"x"},
+        {"step":"select_option", "ref":"e1", "option":PLAIN},
+        {"step":"pointer", "ref":"e1", "gesture":{"kind":"hover","x":1.0,"y":2.0}},
+        {"step":"sleep", "ms":5},
+        {"step":"wait", "url":format!("q={PLAIN}"), "timeout_ms":1000},
+        {"step":"assert", "text":"Fake"},
+        {"step":"assert", "visible":{"ref":"e1"}}
+    ]))
+    .unwrap();
+    let report = agent.workflow(&tab, steps).await.unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    agent
+        .navigate(&tab, &format!("https://fixture.test/path?q={SECRET}"))
+        .await
+        .unwrap();
+    let steps: Vec<WorkflowStep> =
+        serde_json::from_value(json!([{"step":"assert", "url":SECRET}])).unwrap();
+    let secrets = [("pw".into(), clast_browser_sdk::SecretValue(SECRET.into()))].into();
+    let report = agent
+        .workflow_with_secrets(&tab, steps, secrets)
+        .await
+        .unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    service.service.flush_journal().await;
+    let (events, _) = service
+        .owner
+        .journal_show(&grant.workspace, None)
+        .await
+        .unwrap();
+    let ops = |op: &str| events.iter().filter(|e| e.op == op).collect::<Vec<_>>();
+    let keys = |op: &str| ops(op).iter().map(|e| e.key.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        keys("press"),
+        [
+            Some("Enter".into()),
+            Some("Ctrl+A".into()),
+            None,
+            None,
+            None
+        ],
+        "named keys and Control chords only"
+    );
+    assert_eq!(keys("key_down"), [Some("Control".into()), None]);
+    assert_eq!(keys("key_up"), [Some("Control".into()), None]);
+    let paste = ops("paste")[0].value.clone();
+    assert_eq!(paste.as_deref(), Some("{value_1}"));
+    assert_eq!(ops("select_option")[0].option, paste);
+    let pointer = ops("pointer")[0];
+    assert_eq!(pointer.gesture, Some(Gesture::Click { x: 0.5, y: 0.25 }));
+    assert_eq!(pointer.origin, Some(Origin::Border));
+    assert_eq!(pointer.unit, Some(Unit::Frac));
+    let workflows = ops("workflow");
+    let steps = workflows[0].steps.as_ref().unwrap();
+    let names: Vec<_> = steps.iter().map(|s| s.step.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "press",
+            "press",
+            "select_option",
+            "pointer",
+            "sleep",
+            "wait",
+            "assert",
+            "assert"
+        ]
+    );
+    assert_eq!(steps[0].key.as_deref(), Some("Tab"));
+    assert_eq!(steps[1].key, None);
+    assert_eq!(steps[2].option, paste);
+    assert_eq!(steps[3].gesture, Some(Gesture::Hover { x: 1.0, y: 2.0 }));
+    assert_eq!(steps[3].origin, Some(Origin::Content));
+    assert_eq!(steps[4].ms, Some(5));
+    assert_eq!(steps[5].timeout_ms, Some(1000));
+    let until = |i: usize| steps[i].until.as_ref().unwrap();
+    assert_eq!(until(5).kind, "url");
+    assert_eq!(until(5).text.as_deref(), Some("q={value_1}"));
+    assert_eq!(
+        (until(6).kind.as_str(), until(6).text.as_deref()),
+        ("text", Some("Fake"))
+    );
+    assert_eq!(until(7).kind, "visible");
+    assert!(steps[7].target.is_some());
+    let secret = workflows[1].steps.as_ref().unwrap();
+    assert_eq!(
+        secret[0].until.as_ref().unwrap().text.as_deref(),
+        Some("[secret]")
+    );
+    drop(agent);
+    let file = fs::read_dir(state.path().join("journal"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let lines = fs::read_to_string(file.path()).unwrap();
+    assert!(!lines.contains(PLAIN) && !lines.contains(SECRET), "{lines}");
+}
+
+#[test]
+fn a_line_written_before_the_replay_fields_still_decodes() {
+    let line = r##"{"id":"a","at":1,"session":"w1","op":"workflow","steps":[{"step":"wait","target":{"css":"#x"}}],"outcome":"done","duration_ms":2}"##;
+    let event: JournalEvent = serde_json::from_str(line).unwrap();
+    let step = &event.steps.unwrap()[0];
+    assert!(event.key.is_none() && step.until.is_none() && step.ms.is_none());
+}

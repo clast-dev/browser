@@ -43,7 +43,8 @@ use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply
 pub use clast_browser_protocol::{DevServer, DevServerProject};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 pub use clast_browser_protocol::{
-    JournalCursor, JournalDay, JournalEvent, JournalOutcome, JournalStep, JournalTarget,
+    JournalCondition, JournalCursor, JournalDay, JournalEvent, JournalOutcome, JournalStep,
+    JournalTarget,
 };
 pub use clast_browser_protocol::{
     MAX_ACTION_ID, MAX_RECEIPTS, RECEIPT_TTL_MS, Receipt, ReceiptState,
