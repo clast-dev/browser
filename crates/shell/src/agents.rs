@@ -67,7 +67,9 @@ impl Agent {
 
     fn remove_args(self) -> &'static [&'static str] {
         match self {
-            Agent::Claude => &["mcp", "remove", "-s", "user", SERVER],
+            // No scope: the CLI removes the entry from whichever scope
+            // `mcp get` found it in (user, local or project).
+            Agent::Claude => &["mcp", "remove", SERVER],
             Agent::Codex => &["mcp", "remove", SERVER],
         }
     }
@@ -151,6 +153,8 @@ pub struct Entry {
     pub args: Vec<String>,
     /// Names of the environment variables the entry sets or forwards.
     pub env: Vec<String>,
+    /// Turned off in the agent's config (Codex's `enabled = false`).
+    pub disabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +165,8 @@ pub enum Problem {
     Args(Vec<String>),
     /// Pins `CLAST_BROWSER_TOKEN`.
     PinnedToken,
+    /// Registered but turned off, so the agent never starts it.
+    Disabled,
 }
 
 impl Problem {
@@ -174,6 +180,7 @@ impl Problem {
             Problem::PinnedToken => {
                 "It pins CLAST_BROWSER_TOKEN, which a reinstall invalidates".into()
             }
+            Problem::Disabled => "It is turned off, so the agent never starts it".into(),
         }
     }
 }
@@ -282,6 +289,9 @@ pub fn judge(entry: &Entry, link: &Path) -> Status {
     if entry.env.iter().any(|name| name == TOKEN_ENV) {
         problems.push(Problem::PinnedToken);
     }
+    if entry.disabled {
+        problems.push(Problem::Disabled);
+    }
     if problems.is_empty() {
         Status::Current
     } else {
@@ -389,6 +399,7 @@ fn parse_codex(text: &str) -> Option<Entry> {
             .to_owned(),
         args: strings(transport.get("args")),
         env,
+        disabled: value.get("enabled").and_then(|v| v.as_bool()) == Some(false),
     })
 }
 
@@ -405,6 +416,7 @@ mod tests {
             command: command.into(),
             args: args.iter().map(|s| s.to_string()).collect(),
             env: env.iter().map(|s| s.to_string()).collect(),
+            disabled: false,
         }
     }
 
@@ -457,6 +469,8 @@ mod tests {
         let null_env = "{\"transport\":{\"command\":\"/x\",\"args\":[],\"env\":null}}";
         assert_eq!(parse_codex(null_env), Some(entry("/x", &[], &[])));
         assert_eq!(parse_codex("{}"), None);
+        let off = "{\"enabled\":false,\"transport\":{\"command\":\"/x\",\"args\":[]}}";
+        assert!(parse_codex(off).unwrap().disabled);
     }
 
     #[test]
@@ -497,7 +511,7 @@ case "$2" in
 get) [ -f "$s" ] || { echo "No MCP server named \"$3\". Run claude mcp add"; exit 1; }
   echo "$3:"; echo "  Scope: User config (available in all your projects)"
   echo "  Status: x Failed to connect"; cat "$s"; echo; echo "To remove this server, run: claude mcp remove";;
-remove) [ "$3 $4 $5" = "-s user clast-browser" ] || exit 2
+remove) [ "$3" = clast-browser ] && [ $# = 3 ] || exit 2
   [ -f "$s" ] || { echo "No MCP server named x" >&2; exit 1; }; rm "$s";;
 add) shift 2; env=""
   while [ $# -gt 0 ]; do case "$1" in
@@ -527,7 +541,7 @@ add) shift 2; name=$1; shift; envj=null
     *) shift;; esac; done
   [ "$name" = clast-browser ] || exit 2
   cmd=$1; shift; a=""; for x in "$@"; do a="$a${a:+,}\"$x\""; done
-  printf '{"name":"clast-browser","transport":{"type":"stdio","command":"%s","args":[%s],"env":%s,"env_vars":[]}}' "$cmd" "$a" "$envj" > "$s";;
+  printf '{"name":"clast-browser","enabled":true,"transport":{"type":"stdio","command":"%s","args":[%s],"env":%s,"env_vars":[]}}' "$cmd" "$a" "$envj" > "$s";;
 *) exit 2;;
 esac
 "#;
@@ -667,6 +681,21 @@ esac
             act(agent, Action::Fix, &fx.env).unwrap();
             assert_eq!(state(&fx, agent).status, Status::Current, "{agent:?}");
         }
+    }
+
+    #[test]
+    fn fix_turns_a_disabled_codex_entry_back_on() {
+        let fx = fixture(&[Agent::Codex], true);
+        act(Agent::Codex, Action::Connect, &fx.env).unwrap();
+        let store = fx.env.home.join("codex.store");
+        let on = fs::read_to_string(&store).unwrap();
+        fs::write(&store, on.replace("\"enabled\":true", "\"enabled\":false")).unwrap();
+        assert_eq!(
+            state(&fx, Agent::Codex).status,
+            Status::NeedsFix(vec![Problem::Disabled])
+        );
+        act(Agent::Codex, Action::Fix, &fx.env).unwrap();
+        assert_eq!(state(&fx, Agent::Codex).status, Status::Current);
     }
 
     #[test]

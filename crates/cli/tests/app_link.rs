@@ -94,6 +94,34 @@ fn reinstalling_replaces_an_older_link() {
 }
 
 #[test]
+fn a_relative_install_directory_links_absolutely() {
+    let install = install();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/mac-app-install.sh");
+    let out = Command::new(script)
+        .current_dir(install.applications.parent().unwrap())
+        .arg("--yes")
+        .arg(&install.app)
+        .arg("Applications")
+        .env("CLAST_BROWSER_LINK_DIR", &install.link_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(fs::read_link(install.link()).unwrap().is_absolute());
+    assert!(
+        Command::new(install.link())
+            .arg("--version")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn a_regular_file_is_never_replaced() {
     let install = install();
     fs::create_dir_all(&install.link_dir).unwrap();

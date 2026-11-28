@@ -19,6 +19,9 @@ if [ "${1:-}" = --yes ]; then
 fi
 app=${1:?usage: mac-app-install.sh [--yes] <app> [dir]}
 dir=${2:-/Applications}
+[ -d "$dir" ] || { echo "mac-app-install.sh: no directory $dir" >&2; exit 1; }
+# Absolute, so the link resolves from anywhere.
+dir=$(cd "$dir" && pwd)
 dest="$dir/Clast Browser.app"
 link_dir=${CLAST_BROWSER_LINK_DIR:-$HOME/.local/bin}
 link="$link_dir/clast-browser"
