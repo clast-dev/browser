@@ -325,6 +325,13 @@ async fn killing_the_host_takes_firefox_with_it() {
 
     until_host_lost(&mut ws, &tab).await;
     gone(&below, "Firefox").await;
+    // Nothing is left to serve it: the owner cannot keep it from ending.
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let session = owner.list_sessions().await.unwrap()[0].id.clone();
+    let kept = owner.cancel_end(&session).await.unwrap_err();
+    assert_eq!(kept.code(), Some(clast_browser_sdk::ErrorCode::BadRequest));
 }
 
 #[tokio::test]

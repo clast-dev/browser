@@ -355,6 +355,8 @@ struct WorkspaceEntry<C> {
     hosted: Option<Arc<HostedContext>>,
     /// The process hosting a Firefox workspace; dropping it ends it.
     host_process: std::sync::Mutex<Option<firefox_host::HostProcess>>,
+    /// That process is gone: the workspace can only end.
+    host_lost: AtomicBool,
     /// Who may ask to join, who is asking, and the grants approved.
     pairing: pairing::Pairing,
     /// File contents staged for `upload`.
@@ -3977,6 +3979,7 @@ impl<E: Engine> Service<E> {
             selecting: Arc::default(),
             hosted,
             host_process: std::sync::Mutex::new(None),
+            host_lost: AtomicBool::new(false),
             pairing: pairing::Pairing::default(),
             uploads: uploads::Uploads::default(),
             receipts: receipts::Receipts::default(),
@@ -4040,6 +4043,7 @@ impl<E: Engine> Service<E> {
             .spawn(host_token, move || {
                 flag.store(true, Ordering::SeqCst);
                 if let (Some(service), Some(ws)) = (service.upgrade(), weak.upgrade()) {
+                    ws.host_lost.store(true, Ordering::SeqCst);
                     service.begin_end(&ws);
                 }
             })
@@ -4161,6 +4165,10 @@ impl<E: Engine> Service<E> {
 
     async fn cancel_end(&self, id: &str) -> Result<(), ErrorBody> {
         let ws = self.find_session(id).await?;
+        if ws.host_lost.load(Ordering::SeqCst) {
+            let why = "that session's Firefox host is gone; it can only end";
+            return Err(err(ErrorCode::BadRequest, why));
+        }
         ws.session
             .cancel_end()
             .map_err(|_| err(ErrorCode::BadRequest, "that session is not ending"))
