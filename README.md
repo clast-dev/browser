@@ -906,12 +906,14 @@ at most 32 MiB in all.
 
 An owner picks a passing part of a recorded run and saves it as a workflow
 that replays without an agent, so repeated checks cost no model calls
-(SDK: `Client::journal_save` with the owner token, `Client::run_saved`):
+(SDK: `Client::journal_save` and `Client::run_saved`, both with the owner
+token, as a saved file holds another session's URLs and actions; a workspace
+token is `forbidden`):
 
 ```sh
 clast-browser journal show w2 --json             # find the event ids
 clast-browser journal save w2 --from EV1 --to EV9 --name checkout   # [--force] to replace
-clast-browser run checkout --var value_1=Medium [--tab t3]          # no --tab: a new tab
+clast-browser run checkout --session w2 --var value_1=Medium [--tab t3]   # no --tab: a new tab
 ```
 
 `journal save` reads the session's retained events from `--from` to `--to`
@@ -944,14 +946,19 @@ hold: typed values and select options stay `{value_N}` variables, and
 
 - Steps are today's workflow steps, with `candidates` in place of `ref` or
   `selector`, plus `back`, `forward` and `reload`. A candidate is a
-  `test_id` (the page's `data-testid`, `data-test` or `data-cy`), a `css`
+  `test_id` (the page's `data-testid`, `data-test` or `data-cy`; saved only
+  when it has no whitespace and fewer than 64 characters, since the engine
+  collapses and cuts what it records), a `css`
   selector, or a `role` with its exact `name` (found in a fresh snapshot of
   the tab), in that order. The journal's records give the candidates; a step
   whose target has none makes the save fail, naming the event.
 - A step's `post` is what must hold before the next step: the page URL of
-  the next event when it acted on a page (the URL must contain it), else the
-  next event's target visible. The last step has none, and a navigation's
-  own URL is never one, as it says where the page goes.
+  the next event when it acted on a page (the URL must contain it), else an
+  element of the next event's target is visible (at least one match: that
+  the target is the one element is for the step that acts on it to judge).
+  The last step takes it from the first retained event after `--to` on the
+  same tab, if any. A navigation's own URL is never one, as it says where the
+  page goes.
 - Save converts `navigate`, `open_tab` with a URL, `click`, `type`, `fill`,
   `press` (only a recorded named key or Control, Alt or Meta chord),
   `paste`, `select_option`, `pointer` (not `down`, `move` or `up`), `back`,
@@ -959,7 +966,7 @@ hold: typed values and select options stay `{value_N}` variables, and
   the event for anything else (`upload`, `answer_dialog`, `key_down`,
   `key_up`, picks), for events from more than one tab, and for a navigation
   recorded as an origin only: turn on `journal.full_urls` and record again.
-- `run` replays on one tab and answers a workflow's receipt, with the failing
+- `run` replays in workspace `--session` on one tab and answers a workflow's receipt, with the failing
   step and a snapshot. Each element step tries every candidate. A candidate
   counts only when it matches exactly one element, as workflow selectors do.
   If the counting candidates name different elements, the step stops with
@@ -970,7 +977,9 @@ hold: typed values and select options stay `{value_N}` variables, and
   one the file does not list is `bad_request` before any step runs. Secrets
   (`--var secret_N=VALUE`) behave as a workflow's secrets do. Nothing in the
   file is rewritten, and a run follows the same holds and takeover rules as a
-  workflow. MCP does not expose it yet.
+  workflow. A repeated key in a saved file is refused, and so is a `workflows`
+  directory that is a symlink or not the service user's own. MCP does not
+  expose it yet.
 
 ## Action receipts
 
