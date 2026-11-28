@@ -5452,15 +5452,24 @@ async fn save_all(
     session: &str,
     name: &str,
 ) -> clast_browser_sdk::SavedWorkflow {
-    let mut ids = Vec::new();
-    let mut cursor = None;
+    // The journal's writer is asynchronous: read until it has caught up.
+    let mut ids: Vec<String> = Vec::new();
     loop {
-        let (events, next) = owner.journal_show(session, cursor).await.unwrap();
-        ids.extend(events.into_iter().map(|e| e.id));
-        match next {
-            Some(next) => cursor = Some(next),
-            None => break,
+        let mut now = Vec::new();
+        let mut cursor = None;
+        loop {
+            let (events, next) = owner.journal_show(session, cursor).await.unwrap();
+            now.extend(events.into_iter().map(|e| e.id));
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
         }
+        if now == ids {
+            break;
+        }
+        ids = now;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
     let (first, last) = (ids.first().unwrap(), ids.last().unwrap());
     owner
