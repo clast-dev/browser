@@ -283,7 +283,8 @@ pub fn judge(entry: &Entry, link: &Path) -> Status {
     let mut problems = Vec::new();
     if Some(entry.command.as_str()) != link.to_str() {
         problems.push(Problem::Command(entry.command.clone()));
-    } else if entry.args != ["mcp"] {
+    } else if entry.args.first().map(String::as_str) != Some("mcp") {
+        // Options after `mcp`, such as `--engine firefox`, are the user's.
         problems.push(Problem::Args(entry.args.clone()));
     }
     if entry.env.iter().any(|name| name == TOKEN_ENV) {
@@ -424,6 +425,10 @@ mod tests {
     fn judges_entries() {
         let link = Path::new(LINK);
         assert_eq!(judge(&entry(LINK, &["mcp"], &[]), link), Status::Current);
+        assert_eq!(
+            judge(&entry(LINK, &["mcp", "--engine", "firefox"], &[]), link),
+            Status::Current
+        );
         assert_eq!(
             judge(&entry(LINK, &["mcp"], &["OTHER"]), link),
             Status::Current
