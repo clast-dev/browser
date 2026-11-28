@@ -5,6 +5,7 @@ mod menu_bar;
 mod notes;
 mod page_slot;
 mod pairing;
+mod sessions;
 mod settings;
 mod sidebar;
 mod theme;
@@ -40,6 +41,7 @@ use self::{
     notes::NotesUi,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
     pairing::{JOINED_NOTICE_FOR, PairingCommand, PairingUi, PairingUpdate},
+    sessions::{SessionCommand, SessionsUi},
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::sleep::IdleTabs;
@@ -126,6 +128,8 @@ enum Update {
     Disconnected(String),
     /// The service's effective settings; `None` when it did not answer.
     Settings(Option<Vec<clast_browser_sdk::settings::Setting>>),
+    /// Every workspace as the service lists it; `None` when it did not answer.
+    Sessions(Option<Vec<clast_browser_sdk::SessionInfo>>),
 }
 
 enum Command {
@@ -133,6 +137,7 @@ enum Command {
     Pairing(PairingCommand),
     /// Read the service's effective settings for the settings view.
     Settings,
+    Sessions(SessionCommand),
 }
 
 impl From<Action> for Command {
@@ -205,6 +210,25 @@ async fn drive(
                         Some(Command::Settings) => {
                             let running = endpoint.settings().await.ok();
                             if updates.send(Update::Settings(running)).await.is_err() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        Some(Command::Sessions(command)) => {
+                            match command {
+                                SessionCommand::Refresh => {}
+                                SessionCommand::End(id) => {
+                                    let _ = endpoint.end_session(&id).await;
+                                }
+                                SessionCommand::CancelEnd(id) => {
+                                    let _ = endpoint.cancel_end(&id).await;
+                                }
+                                SessionCommand::Revive(id) => {
+                                    let _ = endpoint.revive_session(&id).await;
+                                }
+                            }
+                            let sessions = endpoint.list_sessions().await.ok();
+                            if updates.send(Update::Sessions(sessions)).await.is_err() {
                                 return Ok(());
                             }
                             continue;
@@ -420,6 +444,7 @@ pub struct Shell {
     /// Where the sidebar setting is saved; `None` keeps it for this launch.
     preferences: Option<PathBuf>,
     sidebar_collapsed: bool,
+    sessions: SessionsUi,
     /// The expanded sidebar's width in points.
     sidebar_width: f32,
     /// The pointer's x and the width when a sidebar resize started.
@@ -475,6 +500,20 @@ impl Shell {
             }
         })
         .detach();
+        cx.spawn(async move |shell, cx| {
+            loop {
+                if shell
+                    .update(cx, |shell, _| shell.refresh_sessions())
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(crate::sessions::POLL_EVERY)
+                    .await;
+            }
+        })
+        .detach();
         let page = PageSlot::new(
             preferences
                 .as_deref()
@@ -511,6 +550,12 @@ impl Shell {
                     .unwrap_or(sidebar::SIDEBAR_WIDTH),
             ),
             sidebar_resize: None,
+            sessions: SessionsUi {
+                open: preferences
+                    .as_deref()
+                    .is_some_and(crate::sessions::section_open),
+                ..SessionsUi::default()
+            },
             preferences,
             drag_window: false,
             _address_events: address_events,
@@ -719,6 +764,7 @@ impl Shell {
                 self.report_focus(window, cx);
                 self.page.host = Some(host);
                 self.workspace_token = token;
+                self.refresh_sessions();
                 frame
             }
             Update::Changed(frame) | Update::Selected(frame) | Update::SelectedByAgent(frame) => {
@@ -766,6 +812,10 @@ impl Shell {
                     self.wake_selected_tab(cx);
                 }
                 cx.notify();
+                return;
+            }
+            Update::Sessions(list) => {
+                self.set_sessions(list, cx);
                 return;
             }
             Update::Settings(running) => {
@@ -1593,6 +1643,77 @@ mod tests {
             .stringForType(unsafe { NSPasteboardTypeString })
             .unwrap();
         assert_eq!(text.to_string(), token);
+    }
+
+    fn sessions_list() -> Vec<clast_browser_sdk::SessionInfo> {
+        let session = |id: &str, state: &str| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "created_ms": 0, "agents": 0, "tabs": 1,
+                "provenance": "explicit", "state": state,
+            }))
+            .unwrap()
+        };
+        vec![
+            session("w1", "active"),
+            session("w2", "active"),
+            session("w3", "settled"),
+        ]
+    }
+
+    #[gpui::test]
+    fn sessions_section_ends_undoes_revives_and_reopens_as_left(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let open = |cx: &mut gpui::TestAppContext| {
+            let preferences = Some(dir.path().to_owned());
+            let (actions, commands) = mpsc::channel(8);
+            let window = cx.add_window(move |window, cx| {
+                let (_, updates) = mpsc::channel(1);
+                Shell::new(window, cx, actions, updates, preferences)
+            });
+            (window, commands)
+        };
+        let (window, mut commands) = open(cx);
+        let counts = Shell::session_counts;
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(!shell.sessions.open, "collapsed by default");
+                shell.connected = true;
+                shell.update(Update::Sessions(Some(sessions_list())), window, cx);
+                assert_eq!(counts(shell), (2, 1));
+
+                shell.end_session("w1".into(), cx);
+                assert_eq!(counts(shell), (1, 1), "End removes the row");
+                shell.undo_end(cx);
+                assert_eq!(counts(shell), (2, 1), "Undo brings it back");
+
+                shell.revive_session("w3".into(), cx);
+                shell.toggle_sessions(cx);
+                assert!(shell.error.is_none());
+            })
+            .unwrap();
+        let mut sent = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            let Command::Sessions(command) = command else {
+                panic!("only session commands were sent");
+            };
+            sent.push(match command {
+                SessionCommand::Refresh => "refresh".to_owned(),
+                SessionCommand::End(id) => format!("end {id}"),
+                SessionCommand::CancelEnd(id) => format!("cancel_end {id}"),
+                SessionCommand::Revive(id) => format!("revive {id}"),
+            });
+        }
+        // The window's poll may also have asked for a refresh.
+        sent.retain(|command| command != "refresh");
+        assert_eq!(sent, ["end w1", "cancel_end w1", "revive w3"]);
+
+        let (relaunched, _) = open(cx);
+        relaunched
+            .update(cx, |shell, _, _| {
+                assert!(shell.sessions.open, "the section stays open");
+            })
+            .unwrap();
     }
 
     #[gpui::test]

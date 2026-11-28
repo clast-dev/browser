@@ -126,6 +126,17 @@ shell, or pass the daemon's socket as `CLAST_BROWSER_SOCKET`. The agent's
 `tabs` command lists the shell's tabs, and its navigation and clicks run in
 those same views.
 
+The sidebar's **Browser sessions** section, closed until you open it (the
+shell saves that as `shell-sessions`), lists the service's sessions, read every
+5 seconds. **Active** rows show the session's color and glyph, its agent label
+or worktree, its tab count, an "idle" hint after 10 minutes without an agent
+call and a "needs you" marker while it has an open request. **Settled** rows
+say when an `mcp_auto` session ends, or that an explicit one is kept until you
+end it, and have **Revive**. The close button ends a session: its row goes at
+once and **Undo** stays for 10 seconds, until the service closes it. Hover a row
+for its agent, worktree, branch, pid (reported, verified or mismatched), tabs
+and age. The rail hides the section.
+
 Choose **Take control** (the hand in the toolbar) or a tab's context menu to pause
 agent actions on that tab. A person icon marks tabs you hold in the sidebar.
 Agents can still read those tabs. Choose **Hand back** to let agents act
@@ -203,6 +214,15 @@ BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
   cargo test --locked -p clast-browser-shell --test tab_sleep
 BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
   cargo test --locked -p clast-browser-engine-webkit --test native_fixtures
+```
+
+The `sessions` suite runs the Browser sessions section against its own
+service: the groups' counts, End with and without Undo, and Revive. It saves
+`sessions-section.png` to `CLAST_SHELL_CAPTURE_DIR`.
+
+```sh
+BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
+  cargo test --locked -p clast-browser-shell --test sessions
 ```
 
 Leave `CLAST_NATIVE_FOCUS_TESTS` unset for agent runs. Each suite watches

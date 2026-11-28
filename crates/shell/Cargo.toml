@@ -50,5 +50,9 @@ harness = false
 name = "menu_bar"
 harness = false
 
+[[test]]
+name = "sessions"
+harness = false
+
 [lints]
 workspace = true

@@ -5,6 +5,7 @@ pub mod instance;
 pub mod launch;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod sessions;
 pub mod settings;
 #[cfg(target_os = "macos")]
 pub use macos::{

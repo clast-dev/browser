@@ -196,6 +196,9 @@ pub struct Service<E: Engine> {
     join_timeout: std::sync::Mutex<Duration>,
     /// `sessions.auto_allow_join`: a join request is granted with no prompt.
     auto_allow_join: std::sync::atomic::AtomicBool,
+    /// `sessions.keep_settled` in milliseconds as the settling pass last
+    /// saw it; `u64::MAX` before one ran.
+    keep_settled_ms: std::sync::atomic::AtomicU64,
     /// Names each approved join's grant.
     next_grant: std::sync::atomic::AtomicU64,
     /// How long a key hold lasts without key input.
@@ -708,6 +711,7 @@ impl<E: Engine> Service<E> {
             host_timing: std::sync::Mutex::new(Timing::default()),
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
             auto_allow_join: pairing::auto_allow_join(&config.settings).into(),
+            keep_settled_ms: u64::MAX.into(),
             next_grant: std::sync::atomic::AtomicU64::new(1),
             hold_timeout: std::sync::Mutex::new(holds::HOLD_TIMEOUT),
             receipt_limits: std::sync::Mutex::default(),
@@ -3792,10 +3796,16 @@ impl<E: Engine> Service<E> {
     async fn list_sessions(&self) -> Reply {
         let mut all = workspaces(&*self.grants.read().await);
         all.sort_by(|a, b| (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id)));
+        let keep = self
+            .keep_settled_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
         let sessions = all
             .iter()
             .map(|w| {
                 let (agents, last_call_ms, state) = w.session.report();
+                let ends_ms = (w.session.provenance == Provenance::McpAuto && keep != u64::MAX)
+                    .then(|| w.session.ends_at_ms(keep))
+                    .flatten();
                 // Tabs before requests, the order `held` takes them in.
                 let tabs = lock(&w.tabs);
                 let human_requests = w.events.human.list(|t| tabs.is_open(t));
@@ -3810,6 +3820,7 @@ impl<E: Engine> Service<E> {
                     identity: Some(w.session.identity()),
                     agent: w.session.agent(),
                     human_requests,
+                    ends_ms,
                 }
             })
             .collect();
@@ -3935,6 +3946,10 @@ impl<E: Engine> Service<E> {
     pub async fn settle_once(&self, after: Duration, keep: Duration) {
         // Not under the grants lock: a slow unload must not hold up token
         // lookups or a session closing.
+        self.keep_settled_ms.store(
+            u64::try_from(keep.as_millis()).unwrap_or(u64::MAX - 1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let all = workspaces(&*self.grants.read().await);
         for w in all {
             if let Some(settled) = w.session.settled_for() {
