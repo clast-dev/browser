@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use clast_browser_engine::geometry::{Answer, Frame, GEOMETRY, answer_error, script};
-use clast_browser_engine::{EngineError, Result};
+use clast_browser_engine::{EngineError, Result, from_page_json};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, Imp, Sel};
 use objc2::{ClassType as _, msg_send, sel};
@@ -146,8 +146,8 @@ pub(crate) fn place(
     );
     evaluate_async_script(view, &source, move |result| {
         let placed = result.and_then(|json| {
-            let answer: Answer = serde_json::from_str(&json)
-                .map_err(|e| page_error(format!("pointer check: {e}")))?;
+            let answer: Answer =
+                from_page_json(&json).map_err(|e| page_error(format!("pointer check: {e}")))?;
             match answer_error(&reference, &answer, INPUT) {
                 Some(EngineError::StaleRef(r)) if !previously_issued => {
                     Err(EngineError::UnknownRef(r))
@@ -265,7 +265,7 @@ fn delivered(
             Ok(json) => json,
             Err(e) => return done(Err(e)),
         };
-        let fresh = serde_json::from_str::<Option<(String, f64, f64, u64, String)>>(&seen)
+        let fresh = from_page_json::<Option<(String, f64, f64, u64, String)>>(&seen)
             .ok()
             .flatten()
             .filter(|(kind, x, y, seq, doc)| {

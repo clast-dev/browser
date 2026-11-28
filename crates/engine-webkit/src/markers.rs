@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use clast_browser_engine::{EngineError, MarkerPlacement, MarkerTarget, Result};
+use clast_browser_engine::{EngineError, MarkerPlacement, MarkerTarget, Result, from_page_json};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::NSObjectProtocol;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
@@ -136,7 +136,7 @@ impl Markers {
         page::evaluate(view, "markers", argument, move |result| {
             if let Some(view) = weak_view.load() {
                 let result = result.and_then(|json| {
-                    serde_json::from_str(&json).map_err(|e| EngineError::Engine(e.to_string()))
+                    from_page_json(&json).map_err(|e| EngineError::Engine(e.to_string()))
                 });
                 finish(&view, Some(generation), result);
             }
@@ -148,7 +148,7 @@ impl Markers {
     /// so only a new marker set can tell whether its note is missing.
     pub(super) fn update(&self, view: &WKWebView, json: &str) -> bool {
         let before = self.anchored.get();
-        serde_json::from_str(json)
+        from_page_json(json)
             .ok()
             .and_then(|report| self.apply(view, report).ok())
             .is_some_and(|_| self.anchored.get() < before)
