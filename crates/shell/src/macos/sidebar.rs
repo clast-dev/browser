@@ -161,37 +161,37 @@ impl Shell {
                 self.window_drag_area("sidebar-titlebar", cx)
                     .h(px(TOOLBAR_HEIGHT)),
             )
+            .when(self.settings_open(), |sidebar| {
+                sidebar
+                    .child(section_header("SETTINGS", collapsed))
+                    .child(self.settings_nav(cx))
+            })
+            .when(!self.settings_open(), |sidebar| self.tab_list(sidebar, cx))
+            .child(self.usage_footer())
+            .child(self.settings_entry(cx))
+            .when(!collapsed, |sidebar| sidebar.child(self.resize_handle(cx)))
+    }
+
+    fn tab_list(
+        &self,
+        sidebar: gpui::Stateful<gpui::Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        sidebar
             .child(
-                div()
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .map(|header| {
-                        if collapsed {
-                            header.justify_center()
-                        } else {
-                            header
-                                .justify_between()
-                                .pl(px(14.))
-                                .pr(px(9.))
-                                .text_size(theme::TEXT_XS)
-                                .text_color(theme::FG_3)
-                                .child("TABS")
-                        }
-                    })
-                    .child(
-                        Button::new("new-tab")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .tooltip("New tab (⌘T)")
-                            .tooltip_placement(Placement::Right)
-                            .accessibility_label("New tab")
-                            .disabled(!self.can_act())
-                            .on_click(cx.listener(|shell, _, _, cx| {
-                                shell.send(Action::Open, cx);
-                            })),
-                    ),
+                section_header("TABS", self.sidebar_collapsed).child(
+                    Button::new("new-tab")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .tooltip("New tab (⌘T)")
+                        .tooltip_placement(Placement::Right)
+                        .accessibility_label("New tab")
+                        .disabled(!self.can_act())
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.send(Action::Open, cx);
+                        })),
+                ),
             )
             .child(
                 div()
@@ -206,8 +206,6 @@ impl Shell {
                     .track_scroll(&self.tab_scroll)
                     .children(self.frame.tabs().iter().map(|tab| self.tab_row(tab, cx))),
             )
-            .child(self.usage_footer())
-            .when(!collapsed, |sidebar| sidebar.child(self.resize_handle(cx)))
     }
 
     fn tab_row(&self, tab: &FrameTab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -406,6 +404,28 @@ impl Shell {
                 }),
             )
     }
+}
+
+/// The small caps label over the sidebar's list; the rail shows none.
+fn section_header(label: &'static str, collapsed: bool) -> gpui::Div {
+    div()
+        .h(px(28.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .map(|header| {
+            if collapsed {
+                header.justify_center()
+            } else {
+                header
+                    .justify_between()
+                    .pl(px(14.))
+                    .pr(px(9.))
+                    .text_size(theme::TEXT_XS)
+                    .text_color(theme::FG_3)
+                    .child(label)
+            }
+        })
 }
 
 pub(super) fn clamp_width(width: f32) -> f32 {

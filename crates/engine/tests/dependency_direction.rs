@@ -54,9 +54,14 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "clast-browser-mcp",
         ],
     ),
+    // The settings view (#27) edits the cursor's settings file directly.
     (
         "clast-browser-shell",
-        &["clast-browser-sdk", "clast-browser-view"],
+        &[
+            "clast-browser-sdk",
+            "clast-browser-view",
+            "clast-browser-cursor",
+        ],
     ),
     // The memory bench (#613) drives running daemons as a client.
     ("clast-browser-bench", &["clast-browser-sdk"]),

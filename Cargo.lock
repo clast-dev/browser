@@ -987,6 +987,7 @@ name = "clast-browser-shell"
 version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
+ "clast-browser-cursor",
  "clast-browser-sdk",
  "clast-browser-view",
  "dispatch2",
