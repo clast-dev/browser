@@ -181,16 +181,18 @@ impl Shell {
         if ui.restart == Restart::Running {
             return;
         }
-        ui.restart = Restart::Running;
-        if !self.send(Command::Restart, cx)
-            && let Some(ui) = &mut self.settings
-        {
-            ui.restart = Restart::Idle;
+        if self.send(Command::Restart, cx) {
+            // Nothing else is sent until the window is ready again.
+            self.restarting = true;
+            if let Some(ui) = &mut self.settings {
+                ui.restart = Restart::Running;
+            }
         }
         cx.notify();
     }
 
     pub(super) fn restart_refused(&mut self, message: String) {
+        self.restarting = false;
         if let Some(ui) = &mut self.settings {
             ui.restart = Restart::Refused(message);
         }
@@ -199,6 +201,7 @@ impl Shell {
     /// After a connection is ready: an open view reads the new service's
     /// values, so settings that waited for the restart stop saying so.
     pub(super) fn reconnected(&mut self, cx: &mut Context<Self>) {
+        self.restarting = false;
         if let Some(ui) = &mut self.settings {
             ui.restart = Restart::Idle;
             self.send(Command::Settings, cx);

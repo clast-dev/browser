@@ -535,6 +535,10 @@ pub struct Shell {
     workspace_token: Option<String>,
     actions: mpsc::Sender<Command>,
     connected: bool,
+    /// From the Restart browser click until the window is ready again or
+    /// the restart is refused: no action may name a tab of the old
+    /// workspace, whose ids the new one reuses.
+    restarting: bool,
     error: Option<String>,
     notice: Option<&'static str>,
     menus_show_inspectable: bool,
@@ -636,6 +640,7 @@ impl Shell {
             workspace_token: None,
             actions,
             connected: false,
+            restarting: false,
             error: None,
             notice: None,
             menus_show_inspectable: false,
@@ -709,17 +714,18 @@ impl Shell {
     }
 
     fn can_act(&self) -> bool {
-        self.connected
+        self.connected && !self.restarting
     }
 
     /// Drops everything tied to the connection; `None` while connecting
     /// again after a restart, which keeps the restart in progress until the
     /// window is ready or fails.
     fn disconnect(&mut self, error: Option<String>) {
-        if error.is_some()
-            && let Some(ui) = &mut self.settings
-        {
-            ui.restart = settings::Restart::Idle;
+        if error.is_some() {
+            self.restarting = false;
+            if let Some(ui) = &mut self.settings {
+                ui.restart = settings::Restart::Idle;
+            }
         }
         self.connected = false;
         self.workspace_token = None;
@@ -2063,6 +2069,10 @@ mod tests {
                     shell.settings.as_ref().unwrap().restart,
                     settings::Restart::Running
                 );
+                // A tab action now could reach the restarted service, whose
+                // tab ids name other tabs.
+                assert!(!shell.send(Action::Open, cx));
+                assert!(commands.try_recv().is_err());
 
                 let refusal = "sessions keep the service running: w2".to_owned();
                 shell.update(Update::RestartRefused(refusal.clone()), window, cx);
@@ -2071,6 +2081,11 @@ mod tests {
                     settings::Restart::Refused(refusal)
                 );
                 assert!(shell.connected, "a refusal keeps the connection");
+                assert!(shell.send(Action::Open, cx), "and the window acts again");
+                assert!(matches!(
+                    commands.try_recv(),
+                    Ok(Command::Browser(Action::Open))
+                ));
 
                 shell.restart_browser(cx);
                 assert!(matches!(commands.try_recv(), Ok(Command::Restart)));
