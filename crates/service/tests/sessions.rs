@@ -422,13 +422,26 @@ async fn a_settled_mcp_auto_session_reports_when_it_ends() {
     assert_eq!(env.session(&auto.workspace).await.unwrap().ends_ms, None);
 
     tokio::time::sleep(after * 2).await;
+    let unix_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let keep_ms = keep.as_millis() as u64;
+    // The service reads its clock between these two reads and rounds to
+    // whole milliseconds, so `ends` lies within them plus `keep`, give or
+    // take one rounding millisecond.
+    let before = unix_ms();
     env.service.settle_once(after, keep).await;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
     let ends = env.session(&auto.workspace).await.unwrap().ends_ms.unwrap();
-    assert!(ends > now + 3_500_000 && ends <= now + 3_600_000, "{ends}");
+    let later = unix_ms();
+    assert!(ends + 1 >= before + keep_ms, "{ends} < {before} + keep");
+    assert!(ends <= later + keep_ms, "{ends} > {later} + keep");
+    assert!(
+        ends <= before + keep_ms + 1000,
+        "{ends} is over a second late"
+    );
     let explicit = env.session(&explicit.workspace).await.unwrap();
     assert_eq!(explicit.state, SessionState::Settled);
     assert_eq!(explicit.ends_ms, None);
