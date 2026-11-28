@@ -2,15 +2,14 @@
 //! the page area shows one section's controls over `settings.toml` and
 //! `agent-cursor.json` (`crate::settings`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use clast_browser_cursor::{Knob, Settings as CursorSettings};
 use clast_browser_sdk::settings::{self as service, Key, Setting};
 use gpui::{
-    AnyElement, Context, Entity, Focusable as _, SharedString, Subscription, Task, Window, div,
-    prelude::*, px,
+    AnyElement, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::{
     Icon, Placement, Sizable as _,
@@ -43,6 +42,11 @@ pub(super) struct SettingsUi {
     /// The last refused value's message, by key (`tabs.max_loaded`,
     /// `glass.frost`).
     errors: HashMap<String, String>,
+    /// Text fields the person typed in since their value was last saved.
+    /// Only these keep their text over the file's, and only these save on
+    /// blur, so a field that was merely focused never writes back a value
+    /// the file has since moved past.
+    typed: HashSet<String>,
     /// The files' modification times when last read.
     read: [Option<SystemTime>; 2],
     _subscriptions: Vec<Subscription>,
@@ -65,8 +69,8 @@ impl SettingsUi {
         self.rows.as_ref().ok()?.iter().find(|row| row.key == key)
     }
 
-    /// Reads both files again and shows their values in every control the
-    /// person is not typing in.
+    /// Reads both files again and shows their values in every control
+    /// without unsaved typing.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
         self.read = self.stamps();
         self.rows = model::service_rows(&self.state_dir, self.running.as_deref());
@@ -76,12 +80,16 @@ impl SettingsUi {
             .filter_map(|&key| Some((key.name(), self.row(key)?.value.clone())))
             .collect();
         for (name, value) in values {
-            if let Some(input) = self.inputs.get(name) {
-                set_unless_focused(input, &value, window, cx);
+            if let Some(input) = self.inputs.get(name)
+                && !self.typed.contains(name)
+            {
+                show(input, &value, window, cx);
             }
         }
         let cursor = self.cursor.clone().unwrap_or_default();
-        set_unless_focused(&self.tint, &cursor.colour.tint.to_string(), window, cx);
+        if !self.typed.contains(TINT) {
+            show(&self.tint, &cursor.colour.tint.to_string(), window, cx);
+        }
         for (knob, slider) in &self.sliders {
             let value = cursor.get(knob);
             slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
@@ -89,17 +97,30 @@ impl SettingsUi {
     }
 }
 
-fn set_unless_focused(
-    input: &Entity<InputState>,
-    value: &str,
-    window: &mut Window,
-    cx: &mut Context<Shell>,
-) {
+const TINT: &str = "colour.tint";
+
+/// Sets a field's text; `set_value` emits no `Change`, so this does not
+/// count as typing.
+fn show(input: &Entity<InputState>, value: &str, window: &mut Window, cx: &mut Context<Shell>) {
     input.update(cx, |input, cx| {
-        if !input.focus_handle(cx).is_focused(window) && input.value() != value {
+        if input.value() != value {
             input.set_value(value.to_owned(), window, cx);
         }
     });
+}
+
+/// Whether `event` on the field `id` saves it: Enter always, blur only
+/// after typing. Typing marks the field.
+fn saves(ui: &mut SettingsUi, id: &str, event: &InputEvent) -> bool {
+    match event {
+        InputEvent::Change => {
+            ui.typed.insert(id.to_owned());
+            false
+        }
+        InputEvent::PressEnter { .. } => true,
+        InputEvent::Blur => ui.typed.contains(id),
+        InputEvent::Focus => false,
+    }
 }
 
 fn section_icon(section: Section) -> IconName {
@@ -169,7 +190,10 @@ impl Shell {
                 &input,
                 window,
                 move |shell, input, event, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let Some(ui) = &mut shell.settings else {
+                        return;
+                    };
+                    if saves(ui, key.name(), event) {
                         let text = input.read(cx).value();
                         shell.set_service(key, &text, window, cx);
                     }
@@ -180,11 +204,12 @@ impl Shell {
         let tint = cx.new(|cx| InputState::new(window, cx).placeholder("#8ccaff"));
         subscriptions.push(
             cx.subscribe_in(&tint, window, |shell, input, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let Some(ui) = &mut shell.settings else {
+                    return;
+                };
+                if saves(ui, TINT, event) {
                     let text = input.read(cx).value();
-                    shell.edit_settings("colour.tint", window, cx, |dir| {
-                        model::set_tint(dir, &text)
-                    });
+                    shell.edit_settings(TINT, window, cx, |dir| model::set_tint(dir, &text));
                 }
             }),
         );
@@ -223,8 +248,10 @@ impl Shell {
                         return false;
                     };
                     if ui.stamps() != ui.read {
-                        // A refusal was about the value the file then held.
+                        // A refusal, and the typing it refused, were about
+                        // the value the file then held.
                         ui.errors.clear();
+                        ui.typed.clear();
                         ui.reload(window, cx);
                         cx.notify();
                     }
@@ -245,6 +272,7 @@ impl Shell {
             sliders,
             tint,
             errors: HashMap::new(),
+            typed: HashSet::new(),
             read: [None; 2],
             _subscriptions: subscriptions,
             _poll: poll,
@@ -262,6 +290,7 @@ impl Shell {
         if unchanged {
             if let Some(ui) = &mut self.settings {
                 ui.errors.remove(key.name());
+                ui.typed.remove(key.name());
                 cx.notify();
             }
             return;
@@ -286,7 +315,11 @@ impl Shell {
         match write(&ui.state_dir) {
             Ok(()) => {
                 ui.errors.remove(id);
+                ui.typed.remove(id);
                 ui.reload(window, cx);
+                // The running service's values change only for settings
+                // it reads live; ask again so their notes stay true.
+                self.send(Command::Settings, cx);
             }
             Err(error) => {
                 ui.errors.insert(id.to_owned(), error);
