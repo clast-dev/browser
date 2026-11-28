@@ -1,25 +1,52 @@
 #[cfg(target_os = "macos")]
 fn main() {
-    let activate = std::env::args_os().any(|arg| arg == "--activate");
+    use clast_browser_shell::instance::{Claim, Request, claim};
+
+    let request = Request::from_args(std::env::args_os().skip(1));
+    let endpoint = clast_browser_sdk::Endpoint::from_env();
+    // One shell per service: a later launch hands over and exits. A launch
+    // that reopens a given workspace by its host token runs on its own,
+    // since a handed-over request cannot carry the token.
+    let service = endpoint
+        .as_ref()
+        .ok()
+        .filter(|endpoint| endpoint.host_token.is_none())
+        .map(|endpoint| endpoint.socket.clone());
+    let instance = match service.map(|socket| claim(&socket, request)) {
+        Some(Ok(Claim::Handed)) => return,
+        Some(Ok(Claim::First(instance))) => Some(instance),
+        Some(Err(error)) => {
+            eprintln!("{error}; starting without handing later launches to this shell");
+            None
+        }
+        None => None,
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("start SDK runtime");
+    let launches = instance.and_then(|instance| {
+        let _entered = runtime.enter();
+        instance
+            .serve()
+            .inspect_err(|error| eprintln!("could not take later launches: {error}"))
+            .ok()
+    });
     let handle = runtime.handle().clone();
-    gpui_platform::application()
-        .with_quit_mode(gpui::QuitMode::LastWindowClosed)
-        .with_assets(clast_browser_shell::ShellAssets)
-        .run(move |cx| {
-            clast_browser_shell::open_shell(
-                cx,
-                &handle,
-                clast_browser_sdk::Endpoint::from_env(),
-                activate,
-            );
-            if activate {
-                cx.activate(true);
-            }
-        });
+    let app = gpui_platform::application().with_assets(clast_browser_shell::ShellAssets);
+    // Without a window the app starts as an accessory: no Dock icon, and it
+    // never becomes active.
+    let app = if request == Request::Background {
+        app.with_windowing(gpui::WindowingRequest::Headless)
+    } else {
+        app
+    };
+    // Opening the running app again, from Finder or the Dock.
+    app.on_reopen(clast_browser_shell::open_browser);
+    app.run(move |cx| {
+        let endpoint = std::rc::Rc::new(clast_browser_sdk::Endpoint::from_env);
+        clast_browser_shell::run_app(cx, &handle, endpoint, request, launches);
+    });
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
 }
 
