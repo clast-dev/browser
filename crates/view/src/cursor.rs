@@ -67,6 +67,9 @@ struct State {
     epoch: u64,
     /// The service tab the cursor is in, and its native page.
     owner: Option<(String, TabId)>,
+    /// The page the cursor is drawn over; kept while a cleared cursor
+    /// fades out.
+    page: Option<TabId>,
     ref_action: bool,
     cursor: Cursor,
 }
@@ -146,6 +149,7 @@ impl AgentCursor {
                 state.cursor.clear();
                 state.epoch += 1;
                 state.owner = Some((tab.to_owned(), page.clone()));
+                state.page = Some(page.clone());
             }
             state.ref_action = ref_action;
             let point = |[x, y]: [f64; 2]| [x as f32, y as f32];
@@ -176,7 +180,7 @@ impl AgentCursor {
     pub(crate) fn hide_ref(&self, tab: &str) {
         let mut state = self.state();
         if state.ref_action && state.owner.as_ref().is_some_and(|(owner, _)| owner == tab) {
-            state.hide();
+            state.hide(self.now());
             drop(state);
             self.wake();
         }
@@ -191,7 +195,7 @@ impl AgentCursor {
             if state.owner.as_ref().is_none_or(|(owner, _)| owner != tab) {
                 return;
             }
-            state.hide();
+            state.hide(self.now());
         }
         self.wake();
     }
@@ -219,9 +223,13 @@ impl AgentCursor {
 }
 
 impl State {
-    fn hide(&mut self) {
+    /// The cursor fades out over its page; for events it is gone at once.
+    /// The backdrop is dropped all the same: the fade is drawn from the
+    /// glass's lighting alone. (Keeping it broke hosted drags right after a
+    /// clear in `embedded_view`'s `sdk_pointer_reaches_the_hosted_view`.)
+    fn hide(&mut self, now: f64) {
         self.owner = None;
-        self.cursor.clear();
+        self.cursor.hide(now);
         self.epoch += 1;
     }
 }
@@ -490,11 +498,12 @@ impl Overlay {
         let settings = *self.settings.borrow().settings();
         let still = reduce_motion();
         let (pose, wait, page, epoch, target) = {
-            let state = cursor.state();
+            let mut state = cursor.state();
+            state.cursor.tune(&settings.motion);
             (
                 state.cursor.pose(now, &settings, still),
                 state.cursor.next_frame(now, &settings, still),
-                state.owner.as_ref().map(|(_, page)| page.clone()),
+                state.page.clone(),
                 state.epoch,
                 state.cursor.target(),
             )

@@ -54,6 +54,9 @@ this repository existed; its full history is in `git log`.
 - `Clast Browser.app` (`scripts/mac-app.sh`): a dark GPUI shell with tabs in a
   resizable sidebar, live pages in hosted WebKit views, a docked Web Inspector,
   sleeping tabs behind a last-look screenshot, and a glass agent cursor.
+- The agent cursor glides between targets, fades in and out instead of
+  popping, jumps under Reduce Motion, and takes every timing from
+  `agent-cursor.json` without a restart.
 - Agents join the visible shell by approval; the default now needs no click.
   A host token controls who may join.
 - An embedded view API lets other macOS apps host the same tabs.

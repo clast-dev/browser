@@ -197,6 +197,30 @@ group! {
         ripple_center = 0.0 in 0.0..=1.0,
         /// How far the cursor shrinks toward its tip while pressed.
         press_dip = 0.07 in 0.0..=0.25,
+        /// The shortest glide between two points, in seconds.
+        glide_min = 0.14 in 0.0..=1.0,
+        /// Points per second a glide covers beyond its shortest time.
+        glide_speed = 2200.0 in 200.0..=10000.0,
+        /// The longest glide, in seconds.
+        glide_max = 0.4 in 0.0..=2.0,
+        /// How long the cursor takes to follow one drag step, in seconds.
+        drag_step = 0.08 in 0.0..=0.5,
+        /// The dip on press, in seconds.
+        dip_in = 0.07 in 0.01..=0.5,
+        /// The spring back on release, in seconds.
+        dip_out = 0.2 in 0.01..=1.0,
+        /// The fade in on first appearance, in seconds.
+        fade_in = 0.12 in 0.0..=1.0,
+        /// The fade out when the cursor is cleared, in seconds.
+        fade_out = 0.15 in 0.0..=1.0,
+        /// How long the target's outline stays after the last event, in seconds.
+        outline_hold = 0.6 in 0.0..=3.0,
+        /// The outline's fade out, in seconds.
+        outline_fade = 0.3 in 0.0..=1.0,
+        /// How long the cursor rests before it starts to breathe, in seconds.
+        idle_rest = 1.0 in 0.0..=5.0,
+        /// How long the breath takes to ease in, in seconds.
+        idle_ease = 0.4 in 0.01..=2.0,
     }
 }
 
@@ -574,7 +598,7 @@ mod tests {
     #[test]
     fn every_knob_reads_its_own_field() {
         let knobs: Vec<_> = Settings::knobs().collect();
-        assert_eq!(knobs.len(), 36);
+        assert_eq!(knobs.len(), 48);
         let defaults = Settings::default();
         for knob in &knobs {
             assert_eq!(
