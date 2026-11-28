@@ -283,7 +283,8 @@ fn overlay(id: u64) -> Option<Rc<Overlay>> {
 /// The settings the host's overlay draws with: its file as last read,
 /// which happens while the cursor shows.
 pub(crate) fn drawn_settings(views: &HostedViews) -> Option<clast_browser_cursor::Settings> {
-    overlay(views.cursor.id).map(|overlay| *overlay.settings.borrow().settings())
+    overlay(views.cursor.id)?;
+    Some(*views.cursor.state().settings.settings())
 }
 
 define_class!(
