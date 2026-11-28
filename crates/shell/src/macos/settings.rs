@@ -618,14 +618,15 @@ impl Shell {
             )),
         };
         let error = match &ui.restart {
-            Restart::Refused(message) => Some(
-                match message.strip_prefix("sessions keep the service running: ") {
-                    Some(ids) => format!(
-                        "Agent sessions {ids} still use the browser. End them in Sessions, then restart."
-                    ),
-                    None => message.clone(),
-                },
-            ),
+            Restart::Refused(message) => {
+                let mut chars = message.chars();
+                let first = chars.next().map(|c| c.to_uppercase().collect::<String>());
+                Some(format!(
+                    "{}{}. End those sessions or revoke those agents, then restart.",
+                    first.unwrap_or_default(),
+                    chars.as_str()
+                ))
+            }
             _ => None,
         };
         let button = Button::new("restart-browser")

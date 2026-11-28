@@ -272,7 +272,13 @@ async fn drive(
                             // The service ends this workspace with it, so
                             // the next connection opens the tabs again.
                             let message = match endpoint.stop_service().await {
-                                Ok(()) => return Ok(Some(reopen)),
+                                Ok(()) => {
+                                    // Sent during the stop, they name tabs of
+                                    // the old workspace, whose ids the new one
+                                    // reuses for other tabs.
+                                    while actions.try_recv().is_ok() {}
+                                    return Ok(Some(reopen));
+                                }
                                 Err(Error::Service(error)) => error.message,
                                 Err(error) => error.to_string(),
                             };
@@ -706,8 +712,15 @@ impl Shell {
         self.connected
     }
 
-    /// Drops everything tied to the connection; `None` while connecting again.
+    /// Drops everything tied to the connection; `None` while connecting
+    /// again after a restart, which keeps the restart in progress until the
+    /// window is ready or fails.
     fn disconnect(&mut self, error: Option<String>) {
+        if error.is_some()
+            && let Some(ui) = &mut self.settings
+        {
+            ui.restart = settings::Restart::Idle;
+        }
         self.connected = false;
         self.workspace_token = None;
         self.page.unmount();
@@ -1686,7 +1699,11 @@ pub fn open_shell_with_idle_timeout(
             );
             match runtime.spawn(run).await {
                 Ok(Some((back, tabs))) => (endpoint, commands, reopen) = (Ok(next), back, tabs),
-                _ => return,
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = updates.send(Update::Disconnected(error.to_string())).await;
+                    return;
+                }
             }
         }
     })
@@ -2060,6 +2077,19 @@ mod tests {
                 shell.update(Update::Restarting, window, cx);
                 assert!(!shell.connected);
                 assert!(shell.error.is_none(), "restarting is not an error");
+                assert_eq!(
+                    shell.settings.as_ref().unwrap().restart,
+                    settings::Restart::Running
+                );
+
+                // A service that does not come back ends the restart with
+                // its error, so the button works again.
+                shell.update(Update::Disconnected("no service".into()), window, cx);
+                assert_eq!(
+                    shell.settings.as_ref().unwrap().restart,
+                    settings::Restart::Idle
+                );
+                assert_eq!(shell.error.as_deref(), Some("no service"));
             })
             .unwrap();
     }
