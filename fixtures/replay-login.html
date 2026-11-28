@@ -1,0 +1,11 @@
+<!doctype html>
+<title>Replay login</title>
+<label>User <input id="user" data-testid="user" /></label>
+<label>Password <input id="pw" type="password" /></label>
+<button id="go" data-testid="signin">Sign in</button>
+<script>
+	go.addEventListener('click', () => {
+		sessionStorage.setItem('login', user.value + ':' + pw.value.length);
+		setTimeout(() => (location.href = 'replay-welcome.html'), 50);
+	});
+</script>

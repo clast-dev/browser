@@ -1,0 +1,18 @@
+<!doctype html>
+<title>Replay form</title>
+<label>Name <input id="who" data-testid="who" /></label>
+<button id="save" data-testid="save">Save</button>
+<button id="save-all" data-testid="save-all">Save all</button>
+<button id="dup">Add another Save</button>
+<div id="log" style="min-height: 1em"></div>
+<script>
+	const log = (text) => (document.getElementById('log').textContent += text + ';');
+	save.onclick = () => log('save:' + who.value);
+	document.getElementById('save-all').onclick = () => log('decoy');
+	// The page changes: a second element now matches the saved locators.
+	dup.onclick = () => {
+		const twin = save.cloneNode(true);
+		twin.onclick = () => log('decoy');
+		save.after(twin);
+	};
+</script>

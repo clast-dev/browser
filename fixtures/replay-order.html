@@ -1,0 +1,28 @@
+<!doctype html>
+<title>Replay order</title>
+<label
+	>Size
+	<select id="size" data-testid="size">
+		<option>Small</option>
+		<option>Medium</option>
+		<option>Large</option>
+	</select>
+</label>
+<div id="buttons"></div>
+<div id="log" style="min-height: 1em"></div>
+<script>
+	const log = (text) => (document.getElementById('log').textContent += text + ';');
+	// The decoys come in a different order on each load.
+	const buttons = [
+		['Order', () => log('order:' + size.value)],
+		['Order later', () => log('decoy')],
+		['Order all', () => log('decoy')],
+		['Reorder', () => log('decoy')]
+	].sort(() => Math.random() - 0.5);
+	for (const [name, click] of buttons) {
+		const button = document.createElement('button');
+		button.textContent = name;
+		button.onclick = click;
+		document.getElementById('buttons').append(button);
+	}
+</script>
