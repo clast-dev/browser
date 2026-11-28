@@ -439,27 +439,26 @@ impl Session {
         let Some(tab) = self.tabs.get_mut(name) else {
             return Ok(());
         };
+        let within = deadline.min(tokio::time::Instant::now() + PUBLISH_WITHIN);
+        // No time left to read: a later poll tries, at no cost to its retries.
+        if within <= tokio::time::Instant::now() {
+            return Ok(());
+        }
         tab.refreshes -= 1;
         let page = tab.page.clone();
-        let within = deadline.min(tokio::time::Instant::now() + PUBLISH_WITHIN);
-        match tokio::time::timeout_at(within, self.context.tab_info(&page)).await {
-            Ok(Ok(info)) => {
-                if info.url != "about:blank"
-                    && let Some(tab) = self.tabs.get_mut(name)
-                {
-                    tab.refreshes = 0;
-                }
-                self.publish(name, within.max(tokio::time::Instant::now()))
-                    .await?;
-            }
-            // Not readable yet: the next poll reads it again.
-            Ok(Err(_)) => {}
-            Err(_) => {
-                if let Some(tab) = self.tabs.get_mut(name) {
-                    tab.refreshes = 0;
-                }
-            }
+        // Not readable yet, or too slow this time: the next poll reads it
+        // again, until its retries run out.
+        let Ok(Ok(info)) = tokio::time::timeout_at(within, self.context.tab_info(&page)).await
+        else {
+            return Ok(());
+        };
+        if info.url != "about:blank"
+            && let Some(tab) = self.tabs.get_mut(name)
+        {
+            tab.refreshes = 0;
         }
+        self.publish(name, within.max(tokio::time::Instant::now()))
+            .await?;
         Ok(())
     }
 
