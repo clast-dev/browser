@@ -127,6 +127,10 @@ pub(crate) enum Post {
     Url(String),
     /// An element the candidates name is visible.
     Visible(Vec<Candidate>),
+    /// As `Visible`, but not the element the step acted on: the recording's
+    /// next step acted on another one, so the step's own target matching
+    /// still is the page before the step's effect.
+    Another(Vec<Candidate>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,6 +140,8 @@ struct RawPost {
     url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     visible: Option<Vec<Candidate>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    another: bool,
 }
 
 impl Serialize for Post {
@@ -144,10 +150,12 @@ impl Serialize for Post {
             Self::Url(url) => RawPost {
                 url: Some(url.clone()),
                 visible: None,
+                another: false,
             },
-            Self::Visible(candidates) => RawPost {
+            Self::Visible(candidates) | Self::Another(candidates) => RawPost {
                 url: None,
                 visible: Some(candidates.clone()),
+                another: matches!(self, Self::Another(_)),
             },
         }
         .serialize(s)
@@ -160,11 +168,17 @@ impl<'de> Deserialize<'de> for Post {
             RawPost {
                 url: Some(url),
                 visible: None,
+                another: false,
             } => Ok(Self::Url(url)),
             RawPost {
                 url: None,
                 visible: Some(c),
-            } if !c.is_empty() => Ok(Self::Visible(c)),
+                another,
+            } if !c.is_empty() => Ok(if another {
+                Self::Another(c)
+            } else {
+                Self::Visible(c)
+            }),
             _ => Err(serde::de::Error::custom(
                 "a post is a url, or visible with at least one candidate",
             )),
@@ -552,6 +566,8 @@ struct Parts<'a> {
     until: Option<&'a JournalCondition>,
     /// The page the event acted on, from the event's own URL.
     page: Option<&'a str>,
+    /// The element it acted on: its document revision and ref.
+    element: Option<(u64, &'a str)>,
 }
 
 impl<'a> Parts<'a> {
@@ -574,10 +590,18 @@ impl<'a> Parts<'a> {
             timeout_ms: None,
             until: None,
             page: e.url.as_deref().filter(|_| acts),
+            element: e
+                .revision
+                .zip(e.target.as_ref().and_then(|t| t.r#ref.as_deref())),
         }
     }
 
-    fn of_step(s: &'a JournalStep) -> Self {
+    fn owned_element(&self) -> Option<(u64, String)> {
+        self.element.map(|(revision, r)| (revision, r.to_owned()))
+    }
+
+    /// A step of a workflow event recorded at `revision`.
+    fn of_step(s: &'a JournalStep, revision: Option<u64>) -> Self {
         Self {
             op: &s.step,
             target: s.target.as_ref(),
@@ -592,6 +616,7 @@ impl<'a> Parts<'a> {
             timeout_ms: s.timeout_ms,
             until: s.until.as_ref(),
             page: None,
+            element: revision.zip(s.target.as_ref().and_then(|t| t.r#ref.as_deref())),
         }
     }
 }
@@ -889,7 +914,7 @@ pub(crate) fn convert(
     for event in events {
         let mut add = |parts: Parts<'_>, what: String| {
             match builder.one(&parts) {
-                Ok(Some(draft)) => drafts.push(draft),
+                Ok(Some(draft)) => drafts.push((draft, parts.owned_element())),
                 Ok(None) => {}
                 Err(why) => return Err(format!("event {what}: {why}")),
             }
@@ -898,7 +923,7 @@ pub(crate) fn convert(
         if event.op == "workflow" {
             for (i, step) in event.steps.iter().flatten().enumerate() {
                 let what = format!("{} (workflow step {}, {})", event.id, i + 1, step.step);
-                add(Parts::of_step(step), what)?;
+                add(Parts::of_step(step, event.revision), what)?;
             }
         } else {
             add(
@@ -915,27 +940,37 @@ pub(crate) fn convert(
         .and_then(|event| {
             let step = event.steps.iter().flatten().next();
             let parts = match (event.op.as_str(), step) {
-                ("workflow", Some(step)) => Parts::of_step(step),
+                ("workflow", Some(step)) => Parts::of_step(step, event.revision),
                 ("workflow", None) => return None,
                 _ => Parts::of_event(event),
             };
-            Builder::default().one(&parts).ok().flatten()
+            let draft = Builder::default().one(&parts).ok().flatten()?;
+            Some((draft, parts.owned_element()))
         });
     // A step ends when the next one can act: on its page, or on an element
     // it needs. A navigation's URL is where it goes, not where the step before
     // ends, so it is not used.
     for i in 0..drafts.len() {
-        let Some(next) = drafts.get(i + 1).or(after.as_ref()) else {
+        let Some((next, next_element)) = drafts.get(i + 1).or(after.as_ref()) else {
             continue;
         };
-        let post = match (&next.page, next.waitable) {
-            (Some(url), _) if is_full_url(url) => Some(Post::Url(builder.plain(url))),
-            (_, true) => Some(Post::Visible(next.planned.candidates.clone())),
+        // When the recording shows the next step acting on another element
+        // than this one, this step's own target is no sign of its effect: a
+        // wizard's pages can share a test id at one URL.
+        let another = matches!((&drafts[i].1, next_element), (Some(a), Some(b)) if a != b);
+        // Nor is the URL the step was already on.
+        let url = next.page.as_deref().filter(|url| {
+            is_full_url(url) && !(another && drafts[i].0.page.as_deref() == Some(*url))
+        });
+        let post = match (url, next.waitable) {
+            (Some(url), _) => Some(Post::Url(builder.plain(url))),
+            (None, true) if another => Some(Post::Another(next.planned.candidates.clone())),
+            (None, true) => Some(Post::Visible(next.planned.candidates.clone())),
             _ => None,
         };
-        drafts[i].planned.post = post;
+        drafts[i].0.planned.post = post;
     }
-    let steps: Vec<Planned> = drafts.into_iter().map(|d| d.planned).collect();
+    let steps: Vec<Planned> = drafts.into_iter().map(|(d, _)| d.planned).collect();
     if steps.is_empty() {
         return Err("the events hold no step to replay".into());
     }
@@ -1260,6 +1295,47 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// A step whose next step acted on another element with the same
+    /// locator, at the same URL, waits for that other element; one that
+    /// acted on the same element again (a counter's button) waits as before.
+    #[test]
+    fn a_post_skips_the_acted_element_when_the_recording_moved_on() {
+        let click = |r: &str| {
+            JournalEvent {
+            revision: Some(1),
+            url: Some("https://fixture.test/wizard".into()),
+            target: Some(JournalTarget {
+                test_id: Some("next".into()),
+                r#ref: Some(r.into()),
+                ..JournalTarget::default()
+            }),
+            ..serde_json::from_str(
+                r#"{"id":"e","at":0,"session":"w1","tab":"t1","op":"click","outcome":"done","duration_ms":0}"#,
+            )
+            .unwrap()
+        }
+        };
+        let events = [click("e1"), click("e2"), click("e2")];
+        let saved = convert(&events, &[], "wizard", "w1").unwrap();
+        let next = vec![Candidate::TestId("next".into())];
+        let posts: Vec<_> = saved.steps.iter().map(|s| s.post.clone()).collect();
+        assert_eq!(
+            posts,
+            [
+                Some(Post::Another(next)),
+                Some(Post::Url("https://fixture.test/wizard".into())),
+                None
+            ]
+        );
+        let file = serde_json::to_value(&saved.steps[0]).unwrap();
+        assert_eq!(
+            file["post"],
+            json!({"visible": [{"test_id": "next"}], "another": true})
+        );
+        let back: Planned = serde_json::from_value(file).unwrap();
+        assert_eq!(back, saved.steps[0]);
     }
 
     #[test]

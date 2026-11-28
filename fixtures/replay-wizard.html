@@ -1,0 +1,25 @@
+<!doctype html>
+<title>Replay wizard</title>
+<main id="page"></main>
+<div id="log" style="min-height: 1em"></div>
+<script>
+	const log = (text) => (document.getElementById('log').textContent += text + ';');
+	// Every page has its own Next with the same test id, at the same URL. The
+	// next page replaces this one a moment after the click, so the page
+	// before the click's effect still shows a Next.
+	const show = (n) => {
+		const section = document.createElement('section');
+		const heading = document.createElement('h1');
+		heading.textContent = 'Page ' + n;
+		const next = document.createElement('button');
+		next.dataset.testid = 'next';
+		next.textContent = 'Next';
+		next.onclick = () => {
+			log('next:' + n);
+			setTimeout(() => show(n + 1), 300);
+		};
+		section.append(heading, next);
+		document.getElementById('page').replaceChildren(section);
+	};
+	show(1);
+</script>

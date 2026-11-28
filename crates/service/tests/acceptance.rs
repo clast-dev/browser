@@ -5601,6 +5601,21 @@ async fn record(flow: &str, agent: &mut Client, base: &str, note: &str) -> Tab {
                     .unwrap();
             }
         }
+        "wizard" => {
+            let mut snap = snap;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for n in 1..=3 {
+                while !snap.contains(&format!("Page {n}")) {
+                    assert!(Instant::now() < deadline, "page {n} never showed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    snap = agent.snapshot(&tab).await.unwrap().content.text;
+                }
+                agent
+                    .click(&tab, &ref_named(&snap, "button", "Next"))
+                    .await
+                    .unwrap();
+            }
+        }
         other => panic!("no flow {other}"),
     }
     tab
@@ -5644,6 +5659,7 @@ fn replay_values(
             format!("note:{note};add;add;")
         }
         "drift" => "go;".into(),
+        "wizard" => "next:1;next:2;next:3;".into(),
         other => panic!("no flow {other}"),
     };
     (vars, secrets, expected)
@@ -5771,6 +5787,36 @@ async fn candidates_that_name_different_elements_stop_the_step_without_clicking(
     assert_eq!(page_log(&mut agent, &tab).await, "", "nothing was clicked");
 }
 
+/// A wizard whose pages share a Next test id at one URL: each saved step
+/// waits for the next page's Next, not the one it just clicked, so no page's
+/// button is clicked twice (#38).
+#[tokio::test]
+async fn a_wizard_replays_without_clicking_a_page_twice() {
+    let (service, base) = (journaling_service().await, fixtures().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    let recorded = record("wizard", &mut agent, &base, "").await;
+    assert_eq!(
+        page_log(&mut agent, &recorded).await,
+        "next:1;next:2;next:3;"
+    );
+    let saved = save_all(&mut owner, &session, "wizard").await;
+    let file = std::fs::read_to_string(&saved.path).unwrap();
+    assert!(file.contains(r#""another""#), "{file}");
+    let tab = agent.open_tab(None).await.unwrap();
+    let report = owner
+        .run_saved(
+            &session,
+            Some(&tab),
+            "wizard",
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    assert_eq!(page_log(&mut agent, &tab).await, "next:1;next:2;next:3;");
+}
+
 #[tokio::test]
 async fn a_test_id_the_engine_normalized_never_picks_the_twin() {
     let (service, base) = (journaling_service().await, fixtures().await);
@@ -5835,7 +5881,9 @@ async fn reliability_of_saved_workflows() {
         .await
         .unwrap();
     let (mut passed, mut wrong, mut total) = (0, 0, 0);
-    for flow in ["form", "order", "login", "decoys", "counter", "drift"] {
+    for flow in [
+        "form", "order", "login", "decoys", "counter", "drift", "wizard",
+    ] {
         // Each flow is its own session, so its journal holds only it.
         let session = agent_session(&mut owner, &service).await;
         let (mut agent, session) = (session.0, session.1);
