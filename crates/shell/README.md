@@ -101,8 +101,10 @@ terminal with **Ctrl+C**; stop one the shell started with
 `settings.toml` and `agent-cursor.json`. Under Service, **Start at login**
 registers the app's launch agent with macOS, which then starts the shell
 with `--background` when you log in; macOS keeps that setting, and may ask
-you to allow it under System Settings → General → Login Items. It works in
-`Clast Browser.app` only, since a build run from `target` has no agent. Service settings the running service
+you to allow it under System Settings → General → Login Items. The agent
+only starts the shell, so turning the setting off leaves a running shell
+open. It works in `Clast Browser.app` only, since a build run from `target`
+has no agent. Service settings the running service
 only reads at start say so. While one waits, **Restart browser** stops the
 service and starts it again, then reopens the window's tabs at their
 addresses and shows the tab that was shown; each page loads afresh, so

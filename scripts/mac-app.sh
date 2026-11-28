@@ -57,8 +57,15 @@ exec "${0%/*}/clast-browser-shell" --activate "$@"
 EOF
 chmod +x "$app/Contents/MacOS/launch-clast-browser"
 # Start at login (Settings → Service) registers this agent with
-# SMAppService; launchd then starts the shell in the menu bar. The name is
-# AGENT_PLIST in crates/shell/src/login.rs.
+# SMAppService; at login launchd runs login-clast-browser, which starts the
+# shell in the menu bar and exits. The shell is not the agent's process, so
+# turning the setting off (unregister ends a running agent) never quits it.
+# The plist name is AGENT_PLIST in crates/shell/src/login.rs.
+cat >"$app/Contents/MacOS/login-clast-browser" <<'EOF'
+#!/bin/sh
+"${0%/*}/clast-browser-shell" --background </dev/null >/dev/null 2>&1 &
+EOF
+chmod +x "$app/Contents/MacOS/login-clast-browser"
 mkdir -p "$app/Contents/Library/LaunchAgents"
 agent="$app/Contents/Library/LaunchAgents/dev.clast.browser.login.plist"
 cat >"$agent" <<'EOF'
@@ -69,13 +76,15 @@ cat >"$agent" <<'EOF'
   <key>Label</key>
   <string>dev.clast.browser.login</string>
   <key>BundleProgram</key>
-  <string>Contents/MacOS/clast-browser-shell</string>
+  <string>Contents/MacOS/login-clast-browser</string>
   <key>ProgramArguments</key>
   <array>
-    <string>clast-browser-shell</string>
-    <string>--background</string>
+    <string>login-clast-browser</string>
   </array>
   <key>RunAtLoad</key>
+  <true/>
+  <!-- The shell outlives the launcher's exit. -->
+  <key>AbandonProcessGroup</key>
   <true/>
   <key>LimitLoadToSessionType</key>
   <string>Aqua</string>
@@ -134,6 +143,7 @@ plutil -lint "$app/Contents/Info.plist" >/dev/null
 codesign --force --sign - "$app/Contents/MacOS/clast-browser"
 codesign --force --sign - "$app/Contents/MacOS/clast-browserd"
 codesign --force --sign - "$app/Contents/MacOS/clast-browser-shell"
+codesign --force --sign - "$app/Contents/MacOS/login-clast-browser"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 echo "wrote $PWD/$app"
