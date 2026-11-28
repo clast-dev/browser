@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use clast_browser_avatar::{Shape, avatar};
 use clast_browser_sdk::{
     BrowserMode, PidCheck, Provenance, SESSION_COLORS, SessionInfo, SessionState, Stats, TabStats,
 };
@@ -24,6 +25,9 @@ pub struct Row {
     /// The session's chip color, as `0xRRGGBB`.
     pub color: u32,
     pub glyph: String,
+    /// The session's avatar (#20), or `None` for a recipe this shell does
+    /// not draw; the chip then stands alone.
+    pub avatar: Option<Vec<Shape>>,
     pub label: String,
     pub tabs: u64,
     /// No agent call for [`IDLE_AFTER`].
@@ -128,6 +132,10 @@ fn row(session: &SessionInfo, now_ms: u64) -> Row {
         id: session.id.clone(),
         color: u32::from_str_radix(color.trim_start_matches('#'), 16).unwrap_or(0x8C8C8C),
         glyph,
+        avatar: session
+            .identity
+            .as_ref()
+            .and_then(|i| avatar(&i.avatar_seed, i.silhouette, i.recipe)),
         label,
         tabs: session.tabs,
         idle,
@@ -479,6 +487,24 @@ mod tests {
     fn chip_uses_the_session_color_and_glyph() {
         let row = &groups(&three(), NOW, &[]).active[0];
         assert_eq!((row.color, row.glyph.as_str()), (0x009E73, "Ab"));
+    }
+
+    #[test]
+    fn the_avatar_draws_every_silhouette_the_service_assigns() {
+        assert_eq!(
+            clast_browser_avatar::SILHOUETTES,
+            clast_browser_sdk::SILHOUETTES
+        );
+    }
+
+    #[test]
+    fn the_avatar_follows_the_identity_and_skips_an_unknown_recipe() {
+        let mut sessions = three();
+        let row = |sessions: &[SessionInfo]| groups(sessions, NOW, &[]).active[0].avatar.clone();
+        assert_eq!(row(&sessions), avatar("00", 0, 1));
+        assert!(row(&sessions).is_some());
+        sessions[0].identity.as_mut().unwrap().recipe = 99;
+        assert_eq!(row(&sessions), None);
     }
 
     #[test]

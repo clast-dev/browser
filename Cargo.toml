@@ -14,6 +14,7 @@ publish = false
 # Exact pins; bump deliberately with Cargo.lock.
 [workspace.dependencies]
 clast-browser-protocol = { path = "crates/protocol" }
+clast-browser-avatar = { path = "crates/avatar" }
 clast-browser-cursor = { path = "crates/cursor" }
 clast-browser-engine = { path = "crates/engine" }
 clast-browser-engine-chromium = { path = "crates/engine-chromium" }

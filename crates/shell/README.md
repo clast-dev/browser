@@ -142,14 +142,16 @@ those same views.
 
 The sidebar's **Browser sessions** section, closed until you open it (the
 shell saves that as `shell-sessions`), lists the service's sessions, read every
-5 seconds. **Active** rows show the session's color and glyph, its agent label
+5 seconds. **Active** rows show the session's avatar with its glyph, its agent label
 or worktree, its tab count, an "idle" hint after 10 minutes without an agent
 call and a "needs you" marker while it has an open request. **Settled** rows
 say when an `mcp_auto` session ends, or that an explicit one is kept until you
 end it, and have **Revive**. The close button ends a session: its row goes at
 once and **Undo** stays for 10 seconds, until the service closes it. Hover a row
-for its agent, worktree, branch, pid (reported, verified or mismatched), tabs
-and age. While the section is open, the shell also reads `stats`: the card
+for a larger avatar and its agent, worktree, branch, pid (reported, verified or
+mismatched), tabs and age. Avatars come from `crates/avatar` and show at 24 px
+and larger; a session whose recipe the shell does not know shows its color and
+glyph chip instead. While the section is open, the shell also reads `stats`: the card
 lists each tab as unloaded, loaded, or with its JavaScript heap, and so does
 each **Tab N** button's tooltip. A footer under the list shows the agent
 browser's CPU and memory summed over its processes, such as

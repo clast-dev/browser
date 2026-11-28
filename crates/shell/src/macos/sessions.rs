@@ -3,6 +3,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use clast_browser_avatar::{GRID, Ink, Shape};
 use clast_browser_sdk::{SessionInfo, Stats, Tab};
 use gpui::{Context, SharedString, div, prelude::*, px};
 use gpui_component::{
@@ -17,6 +18,10 @@ use crate::sessions::{self, Ended, Row, UNDO_FOR};
 
 /// The most the open section takes from the tab list.
 const LIST_HEIGHT: f32 = 220.;
+
+/// Avatar sizes; smaller places keep the color and glyph chip (#20).
+const ROW_AVATAR: f32 = 24.;
+const CARD_AVATAR: f32 = 40.;
 
 pub(super) enum SessionCommand {
     /// Read the list again.
@@ -337,7 +342,8 @@ impl Shell {
         settled: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let card: SharedString = row.card.join("\n").into();
+        let card = row.card.clone();
+        let (avatar, color) = (row.avatar.clone(), row.color);
         let (end_id, revive_id) = (row.id.clone(), row.id.clone());
         div()
             .id(SharedString::from(format!("session-{}", row.id)))
@@ -350,21 +356,29 @@ impl Shell {
             .rounded(theme::RADIUS_SM)
             .hover(|row| row.bg(theme::SURFACE))
             .when(settled, |row| row.opacity(0.7))
-            .tooltip(move |window, cx| Tooltip::new(card.clone()).build(window, cx))
-            .child(
-                div()
-                    .size(px(18.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(theme::RADIUS_XS)
-                    .bg(gpui::rgb(row.color))
-                    .text_color(gpui::rgb(0x111111))
-                    .text_size(px(9.))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .child(row.glyph.clone()),
-            )
+            .tooltip(move |window, cx| {
+                let (card, avatar) = (card.clone(), avatar.clone());
+                Tooltip::element(move |_, _| {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .when_some(avatar.as_deref(), |line, shapes| {
+                            line.child(avatar_view(shapes, CARD_AVATAR, color))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .children(card.iter().map(|line| div().child(line.clone()))),
+                        )
+                })
+                .build(window, cx)
+            })
+            .child(match &row.avatar {
+                Some(shapes) => avatar_view(shapes, ROW_AVATAR, row.color),
+                None => glyph_chip(row.color, &row.glyph).size(px(18.)),
+            })
             .child(
                 div()
                     .flex_1()
@@ -373,10 +387,21 @@ impl Shell {
                     .flex_col()
                     .child(
                         div()
-                            .truncate()
-                            .text_size(theme::TEXT_SM)
-                            .text_color(theme::FG)
-                            .child(row.label.clone()),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            // Beside an avatar the glyph moves next to the
+                            // label, where it stays legible.
+                            .when(row.avatar.is_some(), |line| {
+                                line.child(glyph_chip(row.color, &row.glyph).h(px(14.)).px(px(3.)))
+                            })
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(theme::TEXT_SM)
+                                    .text_color(theme::FG)
+                                    .child(row.label.clone()),
+                            ),
                     )
                     .child(
                         div()
@@ -424,6 +449,47 @@ impl Shell {
                     })),
             )
     }
+}
+
+/// The session's color with its glyph, sized by the caller.
+fn glyph_chip(color: u32, glyph: &str) -> gpui::Div {
+    div()
+        .text_size(px(9.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::RADIUS_XS)
+        .bg(gpui::rgb(color))
+        .text_color(gpui::rgb(0x111111))
+        .font_weight(gpui::FontWeight::BOLD)
+        .child(glyph.to_owned())
+}
+
+/// Paints an avatar's shapes in a `size`-pixel square (#20); `color` is
+/// the session's.
+fn avatar_view(shapes: &[Shape], size: f32, color: u32) -> gpui::Div {
+    let unit = size / f32::from(GRID);
+    let at = |v: u8| px(f32::from(v) * unit);
+    div()
+        .relative()
+        .flex_shrink_0()
+        .size(px(size))
+        .children(shapes.iter().map(|shape| {
+            let fill: gpui::Fill = match shape.ink {
+                Ink::Session => gpui::rgb(color).into(),
+                Ink::Body => theme::BG.into(),
+                Ink::Eye => theme::FG.into(),
+            };
+            div()
+                .absolute()
+                .left(at(shape.x))
+                .top(at(shape.y))
+                .w(at(shape.w))
+                .h(at(shape.h))
+                .rounded(at(shape.radius))
+                .bg(fill)
+        }))
 }
 
 impl From<SessionCommand> for Command {
