@@ -8,8 +8,9 @@
 //! windows so they cannot occlude it, and joins every Space, so the person
 //! never sees or reaches it and the app never comes to the front.
 //!
-//! Parked pages still slow down over time; `docs/view-hosting.md` ("Hidden
-//! WebKit tabs") has the measurements.
+//! WebKit still throttles a parked page once the app's windows stop
+//! changing or something covers this one; `unthrottle` switches that off.
+//! `docs/view-hosting.md` ("Hidden WebKit tabs") has the measurements.
 
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};

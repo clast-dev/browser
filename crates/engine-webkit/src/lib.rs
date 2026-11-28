@@ -14,6 +14,7 @@ mod navigation;
 mod page;
 mod picker;
 mod pointer;
+mod unthrottle;
 
 use clast_browser_engine::{
     Area, Capability, Chord, Context, Described, Dialog, Engine, EngineError, Located,
@@ -33,6 +34,7 @@ pub use backstage::Backstage;
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 pub use page::{CapturedElement, CapturedShot};
 pub use pointer::{Mouse, Placement};
+pub use unthrottle::{HiddenThrottling, hidden_throttling};
 
 /// An async handle to native WebKit contexts on the process's main thread.
 ///

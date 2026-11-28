@@ -14,11 +14,14 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use clast_browser_engine::{Area, Context, Engine, TabId};
-use clast_browser_engine_webkit::{Backstage, WebKitContext, WebKitEngine};
+use clast_browser_engine_webkit::{
+    Backstage, HiddenThrottling, WebKitContext, WebKitEngine, hidden_throttling,
+};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSColor, NSEventMask, NSWindow, NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSColor, NSEventMask, NSScreenSaverWindowLevel, NSWindow,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop, NSSize};
 use tokio::runtime::Runtime;
@@ -67,6 +70,8 @@ pub(super) fn run() {
             }
             tabs
         });
+        // Fails when a macOS update drops or changes a WebKit switch.
+        assert_eq!(hidden_throttling(), HiddenThrottling::Full);
 
         let backstage = Backstage::new(mtm);
         let views: Vec<_> = tabs
@@ -77,14 +82,17 @@ pub(super) fn run() {
             backstage.park(view, PAGE);
             assert!(backstage.holds(view));
         }
-        // An ordinary window over the backstage must not occlude it.
+        // An opaque window above the backstage occludes it, as the screen
+        // saver or lock screen would.
         let cover = window(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(200.0, 200.0)));
         cover.setBackgroundColor(Some(&NSColor::blackColor()));
+        cover.setLevel(NSScreenSaverWindowLevel);
         cover.orderFrontRegardless();
 
-        // Each window of the run must hold 1 Hz, not just the average. An
-        // idle page's timers fire on whole seconds, so one tick may fall
-        // just outside a window.
+        // Each window of the run must stay near full speed, not just the
+        // average: the page asks for 10 timer ticks a second, and WebKit
+        // before 627 halves frames to 30 a second once the app's windows
+        // stop changing. Throttled pages fall to 1 tick a second.
         let window_seconds = seconds.min(10);
         let began = Instant::now();
         let (mut tabs, mut before) = on_worker(&runtime, &run_loop, all_counters(tabs));
@@ -94,7 +102,7 @@ pub(super) fn run() {
                 pump(&run_loop);
             }
             let elapsed = start.elapsed().as_secs_f64();
-            let least = elapsed.floor() as u64 - 1;
+            let (least_timers, least_frames) = (5.0 * elapsed, 20.0 * elapsed);
             let (next_tabs, after) = on_worker(&runtime, &run_loop, all_counters(tabs));
             tabs = next_tabs;
             for (index, (now, then)) in after.iter().zip(&before).enumerate() {
@@ -106,8 +114,8 @@ pub(super) fn run() {
                     frames as f64 / elapsed
                 );
                 assert!(
-                    timers >= least && frames >= least,
-                    "tab {index} fell below 1 Hz: {timers} ticks, {frames} frames in {elapsed:.1} s"
+                    timers as f64 >= least_timers && frames as f64 >= least_frames,
+                    "tab {index} was throttled: {timers} ticks, {frames} frames in {elapsed:.1} s"
                 );
             }
             before = after;
