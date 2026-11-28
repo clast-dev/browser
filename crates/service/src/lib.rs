@@ -437,7 +437,7 @@ struct WorkspaceEntry<C> {
     webkit_store: Option<String>,
     /// Held while the Mac app is handed a WebKit workspace again, so
     /// concurrent calls start one handoff.
-    rehosting: tokio::sync::Mutex<()>,
+    rehosting: Arc<tokio::sync::Mutex<()>>,
     /// How starting the workspace ended, `None` while it runs: a resume
     /// waits for it, so a token never precedes a host that can serve it.
     startup: tokio::sync::watch::Sender<Startup>,
@@ -4260,7 +4260,7 @@ impl<E: Engine> Service<E> {
             service_host: service_host(engine),
             webkit_store: (engine == Some(WorkspaceEngine::Webkit))
                 .then(|| random_hex()[..32].into()),
-            rehosting: tokio::sync::Mutex::default(),
+            rehosting: Arc::default(),
             startup: tokio::sync::watch::channel(match engine {
                 Some(WorkspaceEngine::Firefox | WorkspaceEngine::Webkit) => None,
                 _ => Some(Ok(())),
@@ -4427,7 +4427,7 @@ impl<E: Engine> Service<E> {
         if hosted.capabilities().is_some() {
             return Ok(());
         }
-        let _one = ws.rehosting.lock().await;
+        let one = ws.rehosting.clone().lock_owned().await;
         let started = matches!(*ws.startup.borrow(), Some(Ok(())));
         if !started || hosted.capabilities().is_some() || ws.session.is_closed() {
             return Ok(());
@@ -4446,7 +4446,20 @@ impl<E: Engine> Service<E> {
                 Grant::Workspace(ws.clone(), Access::Host),
             );
         }
-        self.host_webkit(ws, &host_token).await
+        // The handoff runs on its own, holding the lock: a call dropped
+        // mid-handoff (its client or the session hung up) must not let a
+        // `forget` overtake an app that is still opening the store.
+        let (service, ws) = (self.me.clone(), ws.clone());
+        let handoff = tokio::spawn(async move {
+            let _one = one;
+            match service.upgrade() {
+                Some(service) => service.host_webkit(&ws, &host_token).await,
+                None => Ok(()),
+            }
+        });
+        handoff
+            .await
+            .unwrap_or_else(|_| Err(err(ErrorCode::Engine, "the WebKit handoff failed")))
     }
 
     /// Lets this service make WebKit workspaces, hosted by the Mac app

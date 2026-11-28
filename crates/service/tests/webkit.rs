@@ -203,6 +203,57 @@ async fn ending_tells_the_app_to_forget(attached: bool) {
     assert_eq!(line, format!("forget {store}"));
 }
 
+/// A call that started a second handoff hangs up mid-handoff, and the
+/// workspace ends: `forget` still waits for that handoff (here, its attach
+/// deadline), so it never reaches an app that is still opening the store.
+#[tokio::test]
+async fn forget_waits_for_a_handoff_whose_call_hung_up() {
+    let env = start().await;
+    env.service
+        .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
+    env.service.set_end_grace(Duration::ZERO);
+    let listener = UnixListener::bind(env.instance()).unwrap();
+    let mut owner = env.owner().await;
+    let create = tokio::spawn(async move { owner.create_webkit_workspace().await });
+    let (token, store) = take_host_and_store(&listener).await;
+    let host = Host::connect(&env.socket, &token, "webkit", &["open"])
+        .await
+        .unwrap();
+    let grant = create.await.unwrap().unwrap();
+    drop(host);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let attach = Duration::from_millis(800);
+    env.service
+        .set_webkit_host_timing(Duration::from_secs(5), attach);
+
+    let agent_token = grant.token.clone();
+    let socket = env.socket.clone();
+    let call = tokio::spawn(async move {
+        let mut agent = Client::connect(&socket, &agent_token).await.unwrap();
+        agent.list_tabs().await
+    });
+    // The app takes the second handoff but never attaches.
+    take_host_and_store(&listener).await;
+    let handed = std::time::Instant::now();
+    call.abort();
+    let _ = call.await;
+
+    env.owner()
+        .await
+        .end_session(&grant.workspace)
+        .await
+        .unwrap();
+    let line = tokio::time::timeout(Duration::from_secs(5), take_request(&listener))
+        .await
+        .expect("the app was told");
+    assert_eq!(line, format!("forget {store}"));
+    assert!(
+        handed.elapsed() >= attach - Duration::from_millis(100),
+        "forget came {:?} after the handoff, before its attach deadline",
+        handed.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn with_no_app_running_the_service_starts_one_windowless() {
     let env = start().await;
