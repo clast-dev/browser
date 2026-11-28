@@ -151,6 +151,34 @@ async fn an_app_that_never_attaches_leaves_no_workspace() {
 }
 
 #[tokio::test]
+async fn a_creator_that_hangs_up_before_the_app_attaches_leaves_no_workspace() {
+    let env = start().await;
+    env.service
+        .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
+    env.service
+        .set_webkit_host_timing(Duration::from_millis(200), Duration::from_secs(60));
+    let listener = UnixListener::bind(env.instance()).unwrap();
+    let mut owner = env.owner().await;
+    let create = tokio::spawn(async move { owner.create_webkit_workspace().await });
+    let host_token = take_host_request(&listener).await;
+    // The creator hangs up while the service waits for the app to attach.
+    create.abort();
+    let _ = create.await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let attach = Host::connect(&env.socket, &host_token, "webkit", &["open"]).await;
+            if attach.is_err() && env.owner().await.list_sessions().await.unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the workspace went with its creator, long before the attach deadline");
+}
+
+#[tokio::test]
 async fn an_app_that_cannot_start_is_an_engine_error() {
     let env = start().await;
     env.service

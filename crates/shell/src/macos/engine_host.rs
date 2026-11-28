@@ -47,7 +47,13 @@ pub(super) fn host(cx: &mut App, runtime: &Handle, endpoint: Result<Endpoint, Er
                         eprintln!("clast-browser-shell: cannot park tab {}: {error}", tab.0);
                     }
                 }
-                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                // Missed `Ready` events: park whatever view they named.
+                Err(RecvError::Lagged(_)) => {
+                    if let Err(error) = host.park_unmounted() {
+                        eprintln!("clast-browser-shell: cannot park missed tabs: {error}");
+                    }
+                }
+                Ok(_) => {}
                 // The service ended the workspace; dropping the host
                 // disposes of its views.
                 Err(RecvError::Closed) => break,

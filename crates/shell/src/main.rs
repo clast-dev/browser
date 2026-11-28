@@ -3,6 +3,9 @@ fn main() {
     use clast_browser_shell::instance::{Claim, Request, claim};
 
     let request = Request::from_args(std::env::args_os().skip(1));
+    // Started by the service, which hands it workspaces only through the
+    // instance socket: without one it would run for nothing.
+    let engine_host = std::env::args_os().any(|arg| arg == "--engine-host");
     let endpoint = clast_browser_sdk::Endpoint::from_env();
     // One shell per service: a later launch hands over and exits. A launch
     // that reopens a given workspace by its host token runs on its own,
@@ -15,10 +18,15 @@ fn main() {
     let instance = match service.map(|socket| claim(&socket, request.clone())) {
         Some(Ok(Claim::Handed)) => return,
         Some(Ok(Claim::First(instance))) => Some(instance),
+        Some(Err(error)) if engine_host => {
+            eprintln!("{error}; an engine host without its instance socket exits");
+            return;
+        }
         Some(Err(error)) => {
             eprintln!("{error}; starting without handing later launches to this shell");
             None
         }
+        None if engine_host => return,
         None => None,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()

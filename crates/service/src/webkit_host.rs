@@ -105,28 +105,41 @@ impl Launcher {
 }
 
 /// One `host <token>` request on the app's instance socket; `ok` is taken.
-async fn send(instance: &Path, token: &str) -> Result<(), String> {
+async fn send(instance: &Path, token: &str) -> Result<(), &'static str> {
+    // SAFETY: geteuid(2) cannot fail.
+    send_to(instance, token, unsafe { libc::geteuid() }).await
+}
+
+/// [`send`], to a listener that must run as `uid`: the token goes to no
+/// other user's process. Errors are fixed text, never the peer's words.
+async fn send_to(instance: &Path, token: &str, uid: u32) -> Result<(), &'static str> {
     let exchange = async {
         let mut stream = UnixStream::connect(instance)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "no app listens")?;
+        let peer = stream
+            .peer_cred()
+            .map_err(|_| "the app's user is unknown")?;
+        if peer.uid() != uid {
+            return Err("the listener is another user's");
+        }
         stream
             .write_all(format!("host {token}\n").as_bytes())
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "the app hung up")?;
         let mut reply = String::new();
         BufReader::new(stream)
             .read_line(&mut reply)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "the app hung up")?;
         match reply.trim_end() {
             "ok" => Ok(()),
-            other => Err(format!("the app answered {other:?}")),
+            _ => Err("the app refused the workspace"),
         }
     };
     tokio::time::timeout(ANSWER_WITHIN, exchange)
         .await
-        .unwrap_or_else(|_| Err("the app did not answer".to_owned()))
+        .unwrap_or(Err("the app did not answer"))
 }
 
 #[cfg(test)]
@@ -170,9 +183,33 @@ mod tests {
         let listener = UnixListener::bind(&instance).unwrap();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let _ = stream.write_all(b"unknown request\n").await;
+                let _ = stream.write_all(b"page text \x1b[31m\n").await;
             }
         });
-        assert!(send(&instance, "abc").await.is_err());
+        // Fixed text: nothing the listener wrote reaches the service log.
+        assert_eq!(
+            send(&instance, "abc").await,
+            Err("the app refused the workspace")
+        );
+    }
+
+    #[tokio::test]
+    async fn another_users_listener_never_gets_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let instance = dir.path().join("browser.shell.sock");
+        let listener = UnixListener::bind(&instance).unwrap();
+        let heard = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut heard = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut heard).await;
+            heard
+        });
+        // SAFETY: geteuid(2) cannot fail.
+        let other = unsafe { libc::geteuid() }.wrapping_add(1);
+        assert_eq!(
+            send_to(&instance, "abc", other).await,
+            Err("the listener is another user's")
+        );
+        assert!(heard.await.unwrap().is_empty(), "no byte was written");
     }
 }

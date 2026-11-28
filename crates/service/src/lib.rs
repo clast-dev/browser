@@ -290,6 +290,24 @@ impl Drop for StartupGuard<'_> {
     }
 }
 
+/// Removes a service-hosted workspace whose start did not finish, unless
+/// disarmed once it did.
+struct Unstarted(Option<Box<dyn FnOnce() + Send>>);
+
+impl Unstarted {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        if let Some(remove) = self.0.take() {
+            remove();
+        }
+    }
+}
+
 /// Waits until a workspace has started; its failure otherwise.
 async fn started(mut startup: tokio::sync::watch::Receiver<Startup>) -> Result<(), ErrorBody> {
     let gone = || err(ErrorCode::Engine, "the workspace ended while it started");
@@ -4073,6 +4091,26 @@ impl<E: Engine> Service<E> {
         );
         drop(grants);
         if service_host(engine) {
+            // Also when this call is dropped mid-start (its client hung
+            // up): nothing reached the client, so the workspace never was.
+            let unstarted = {
+                let (service, ws) = (self.me.clone(), entry.clone());
+                Unstarted(Some(Box::new(move || {
+                    lock(&ws.host_process).take();
+                    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                        return;
+                    };
+                    runtime.spawn(async move {
+                        if let Some(service) = service.upgrade() {
+                            service.grants.write().await.retain(
+                                |_, g| !matches!(g, Grant::Workspace(w, _) if Arc::ptr_eq(w, &ws)),
+                            );
+                        }
+                    });
+                })))
+            };
+            // Declared after `unstarted`, so dropped first: a resume hears
+            // the failure before the grants go.
             let guard = StartupGuard(&entry.startup);
             let started = if engine == Some(WorkspaceEngine::Webkit) {
                 self.host_webkit(&entry, &host_token).await
@@ -4091,6 +4129,7 @@ impl<E: Engine> Service<E> {
                 lock(&entry.host_process).take();
                 return Err(e);
             }
+            unstarted.disarm();
             // The service is this workspace's host; no client may be.
             host_token.clear();
         }

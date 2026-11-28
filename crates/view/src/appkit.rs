@@ -169,6 +169,20 @@ impl AppKitHost {
         Ok(())
     }
 
+    /// [`AppKitHost::park`] for every live view that is in no window: after
+    /// missed [`ViewEvent::Ready`] events (`Lagged`), so none stays hidden.
+    /// Views the app mounted, and parked ones, stay where they are.
+    pub fn park_unmounted(&self) -> Result<()> {
+        let views = self.views.upgrade().ok_or(Error::Disconnected)?;
+        for tab in views.with_views().into_iter().map(Tab) {
+            // A view closed or slept meanwhile has nothing to park.
+            if self.view(&tab).is_ok_and(|view| view.window().is_none()) {
+                self.park(&tab)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The compressed viewport PNG retained for a sleeping tab.
     pub fn last_look(&self, tab: &Tab) -> Option<Arc<[u8]>> {
         self.views.upgrade()?.last_look(&tab.0)

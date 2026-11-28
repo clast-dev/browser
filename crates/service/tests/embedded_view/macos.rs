@@ -59,8 +59,18 @@ pub(super) fn run() {
     assert_eq!(events.try_recv(), Ok(ViewEvent::Ready(clients.tab.clone())));
     let window = test_window(mtm, NSWindowStyleMask::Titled);
     let parent = window.contentView().unwrap();
+    // After missed `Ready` events: a view in no window is parked, and the
+    // app still mounts it from there.
+    host.park_unmounted().unwrap();
     host.mount(&clients.tab, &parent, FRAME).unwrap();
     assert_eq!(parent.subviews().count(), 1);
+    // A mounted view stays where the app put it.
+    host.park_unmounted().unwrap();
+    assert_eq!(
+        parent.subviews().count(),
+        1,
+        "parking left the mounted view"
+    );
     resize_focus_inspect_and_detach(&host, &clients.tab, &window, &parent, &daemon);
 
     let revision = drive(
