@@ -255,12 +255,14 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
         return;
     };
     match method {
+        // The tab's URL stays whole: a snapshot compares it with the
+        // document's, and a long data: URL is still that document.
         "browsingContext.navigationCommitted" if top_level => {
             page.revision += 1;
-            page.url = text(&p["url"]);
+            page.url = p["url"].as_str().unwrap_or_default().to_owned();
         }
         "browsingContext.historyUpdated" | "browsingContext.fragmentNavigated" if top_level => {
-            page.url = text(&p["url"]);
+            page.url = p["url"].as_str().unwrap_or_default().to_owned();
         }
         "log.entryAdded" => {
             let level = match p["level"].as_str() {
@@ -436,18 +438,16 @@ enum BoxResult {
     Hidden,
 }
 
-/// The viewport box of a snapshot node, scrolled into view.
+/// The document box of a snapshot node, so a capture of the document
+/// holds all of an element larger than the viewport.
 const ELEMENT_BOX: &str = "(number) => {
     const node = globalThis.__clastPage?.nodes.get(number);
     if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
-    node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
     const r = node.getBoundingClientRect();
     if (!r.width || !r.height) return JSON.stringify({ status: 'hidden' });
-    return JSON.stringify({ status: 'ok', rect: [r.x, r.y, r.width, r.height] });
+    const rect = [r.x + scrollX, r.y + scrollY, r.width, r.height];
+    return JSON.stringify({ status: 'ok', rect });
 }";
-
-const TAB_INFO: &str = "JSON.stringify([document.title, \
-    Boolean(window.navigation?.canGoBack), Boolean(window.navigation?.canGoForward)])";
 
 impl FirefoxContext {
     /// The browsing context behind `tab`, if it is still open.
@@ -711,16 +711,21 @@ impl Context for FirefoxContext {
 
     async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
         let context = self.context(tab)?;
-        let (title, can_go_back, can_go_forward): (String, bool, bool) =
-            from_page_json(&self.evaluate(&context, TAB_INFO.to_owned()).await?)
-                .map_err(|e| engine(format!("invalid tab info: {e}")))?;
+        let title = from_page_json(
+            &self
+                .evaluate(&context, "JSON.stringify(document.title)".into())
+                .await?,
+        )
+        .map_err(|e| engine(format!("invalid title: {e}")))?;
         let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
+        // This engine has no back or forward (no History capability), and a
+        // page's own history API cannot see entries of other origins.
         Ok(TabInfo {
             url,
             title,
             revision,
-            can_go_back,
-            can_go_forward,
+            can_go_back: false,
+            can_go_forward: false,
         })
     }
 
@@ -843,6 +848,7 @@ impl Context for FirefoxContext {
                         ));
                     }
                 };
+                params["origin"] = json!("document");
                 params["clip"] =
                     json!({ "type": "box", "x": x, "y": y, "width": width, "height": height });
             }

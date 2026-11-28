@@ -1,4 +1,6 @@
 //! The pinned Firefox, downloaded on first run, against local fixtures.
+//! Linux only: there is no pinned build for other platforms.
+#![cfg(target_os = "linux")]
 
 use std::time::Duration;
 
@@ -211,6 +213,29 @@ async fn screenshots_console_and_network_are_read_from_the_tab() {
             .unwrap();
         assert!(image.info().width > 100, "{area:?}");
     }
+}
+
+#[tokio::test]
+async fn a_long_url_snapshots_and_a_tall_element_is_captured_whole() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    // Over 8 KiB of URL, and a button three viewports tall.
+    let padding = "x".repeat(10_000);
+    let url = format!(
+        "data:text/html,<button style='height:3000px;width:200px'>Tall</button><!--{padding}-->"
+    );
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let page = context.snapshot(&tab).await.unwrap();
+    assert_eq!(page.url, url);
+    let tall = ref_of(&page.text, r#"button "Tall""#);
+    let shot = context
+        .screenshot(&tab, &Area::Element(tall))
+        .await
+        .unwrap();
+    let image = png::Decoder::new(std::io::Cursor::new(&shot.png))
+        .read_info()
+        .unwrap();
+    assert_eq!((image.info().width, image.info().height), (200, 3000));
 }
 
 #[tokio::test]
