@@ -40,17 +40,19 @@
 //! clast-browser journal save ID --from EVENT --to EVENT --name NAME [--force]
 //!     # saves those events (inclusive) as workflows/NAME.json; prints its path
 //!     # and the variables a replay needs
-//! clast-browser run NAME --session ID [--tab TAB] [--var KEY=VALUE]...
-//!     # replays a saved workflow without an agent, in workspace ID, on TAB
-//!     # or a new tab; with the owner token, like journal save
+//! clast-browser run NAME [--session ID [--tab TAB]] [--var KEY=VALUE]...
+//!     # replays a saved workflow without an agent, with the owner token like
+//!     # journal save: in workspace ID, on TAB or a new tab; with no --session,
+//!     # in a workspace of its own that ends afterwards
 //! clast-browser notes watch [--tab TAB] [--once] [--json]
 //!     # a line per note sent or reopened; see watch.rs
 //! ```
 //!
 //! `journal save` names events by the ids `journal show --json` prints. It
-//! needs `journal.full_urls` on when the run navigated, and it refuses an event
-//! a replay cannot repeat, naming it. `run` needs a `--var value_N=TEXT` for
-//! each variable the file lists, and `--var secret_N=VALUE` for each secret
+//! refuses an event a replay cannot repeat, naming it. A navigation recorded
+//! as an origin only (`journal.full_urls` off) is saved as a `url_N` variable,
+//! listed in the output: `run` needs a `--var url_N=https://...` for it, as it
+//! needs a `--var value_N=TEXT` for each other variable the file lists, and `--var secret_N=VALUE` for each secret
 //! (a value on a command line shows in the process list; keep real secrets
 //! out of shared machines). It prints the workflow's receipt, with the evidence
 //! handles when a step failed, and exits 1 then. A missing variable stops
@@ -98,11 +100,11 @@ use std::process::ExitCode;
 
 use clast_browser_sdk::{
     Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, Origin,
-    Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, describe_notice,
-    describe_receipt, settings,
+    Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, WorkflowReport,
+    describe_notice, describe_receipt, settings,
 };
 
-const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [...] | mcp | [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME --session ID [--tab TAB] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [...] | mcp | [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB]] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -229,7 +231,7 @@ fn valid(args: &[&str]) -> bool {
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
         || matches!(args, ["notes", "watch", options @ ..] if watch::options(options).is_some())
         || matches!(args, ["journal", "save", _, options @ ..] if save_options(options).is_some())
-        || matches!(args, ["run", name, options @ ..] if !name.starts_with('-') && run_options(options).is_some_and(|o| o.session.is_some()))
+        || matches!(args, ["run", name, options @ ..] if !name.starts_with('-') && run_options(options).is_some_and(|o| o.session.is_some() || o.tab.is_none()))
 }
 
 /// `journal save`'s options.
@@ -575,12 +577,35 @@ async fn replay(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         unreachable!("checked by valid()")
     };
     let o = run_options(options).expect("checked by valid()");
-    let session = o.session.expect("checked by valid()");
     let mut owner = endpoint.journal().await?;
+    // Without a session the replay gets a workspace of its own, ended once
+    // its receipt is printed.
+    let (session, throwaway) = match o.session {
+        Some(session) => (session, false),
+        None => (owner.create_workspace().await?.workspace, true),
+    };
     let tab = o.tab.map(Tab);
-    let report = owner
+    let ran = owner
         .run_saved(&session, tab.as_ref(), name, o.vars, o.secrets)
-        .await?;
+        .await;
+    let printed = match &ran {
+        Ok(report) => receipt(&mut owner, &session, report).await,
+        Err(_) => Ok(()),
+    };
+    if throwaway {
+        owner.end_session(&session).await?;
+    }
+    ran?;
+    printed
+}
+
+/// Prints a replay's receipt; a failed step is the error, after the
+/// snapshot it captured.
+async fn receipt(
+    owner: &mut Client,
+    session: &str,
+    report: &WorkflowReport,
+) -> Result<(), Failure> {
     let code = |e: &clast_browser_sdk::ErrorBody| {
         let code = serde_json::to_value(e.code).unwrap_or_default();
         format!("{}: {}", code.as_str().unwrap_or("unknown"), e.message)
@@ -614,7 +639,7 @@ async fn replay(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         .iter()
         .find(|e| e.kind == EvidenceKind::Snapshot)
         && let Ok(Evidence::Snapshot(snapshot)) =
-            owner.session_evidence(&session, &handle.handle).await
+            owner.session_evidence(session, &handle.handle).await
     {
         println!(
             "snapshot at {}:\n{}",
@@ -694,6 +719,9 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         println!("steps\t{}", saved.steps);
         for name in &saved.variables {
             println!("variable\t{name}");
+            if name.starts_with("url_") {
+                eprintln!("clast-browser: pass --var {name}=https://... when running it");
+            }
         }
         for name in &saved.secrets {
             println!("secret\t{name}");

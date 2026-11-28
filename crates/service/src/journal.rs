@@ -177,6 +177,8 @@ impl Journal {
                 "invalid journal session or cursor",
             ));
         }
+        // An action that just finished is in the read.
+        self.flush().await;
         let unavailable = || crate::err(ErrorCode::Engine, "journal is unavailable");
         let dir = self.dir.clone();
         let retention = self.settings.retention;
@@ -188,10 +190,8 @@ impl Journal {
 }
 
 impl Journal {
-    /// Every retained event of `session`, oldest first, once the writer has
-    /// caught up.
+    /// Every retained event of `session`, oldest first.
     pub(crate) async fn events(&self, session: &str) -> Result<Vec<JournalEvent>, ErrorBody> {
-        self.flush().await;
         let mut all = Vec::new();
         let mut cursor = None;
         loop {

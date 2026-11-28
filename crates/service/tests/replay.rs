@@ -319,25 +319,59 @@ async fn save_refuses_what_it_cannot_replay_and_names_the_event() {
 }
 
 #[tokio::test]
-async fn a_navigate_recorded_as_an_origin_asks_for_full_urls() {
+async fn a_navigate_recorded_as_an_origin_is_saved_as_a_url_variable() {
     let mut service = start("").await;
     let (mut agent, session) = service.agent().await;
     tab(&mut agent, "https://fixture.test/start").await;
+    agent
+        .navigate(&Tab("t1".into()), "https://fixture.test/second")
+        .await
+        .unwrap();
     service.service.flush_journal().await;
     let (events, _) = service.owner.journal_show(&session, None).await.unwrap();
-    let id = &events[0].id;
-    let error = service
-        .owner
-        .journal_save(&session, id, id, "origin", false)
+    let (first, last) = (&events[0].id, &events.last().unwrap().id);
+    let saved = save(&mut service.owner, &session, first, last, "origin")
         .await
-        .unwrap_err();
-    let Error::Service(body) = error else {
-        panic!("{error:?}")
-    };
-    assert!(
-        body.message.contains("journal.full_urls") && body.message.contains(id),
-        "{}",
-        body.message
+        .unwrap();
+    // The two navigations are of one origin: one variable.
+    assert_eq!(saved.variables, ["url_1"]);
+    let file: Value = serde_json::from_slice(&std::fs::read(&saved.path).unwrap()).unwrap();
+    assert_eq!(
+        file["steps"][0],
+        json!({"step": "navigate", "url": "{url_1}"})
+    );
+
+    // A replay names the URL; without it the run stops at the step.
+    let page = agent.open_tab(None).await.unwrap();
+    let report = service
+        .owner
+        .run_saved(
+            &session,
+            Some(&page),
+            "origin",
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    let failed = report.failed.expect("a missing url stops the run");
+    assert_eq!((failed.step, failed.error.code), (1, ErrorCode::BadRequest));
+    assert!(failed.error.message.contains("url_1"), "{failed:?}");
+    let report = service
+        .owner
+        .run_saved(
+            &session,
+            Some(&page),
+            "origin",
+            vars(&[("url_1", "https://fixture.test/elsewhere")]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    assert_eq!(
+        report.url.as_deref(),
+        Some("https://fixture.test/elsewhere")
     );
 }
 
@@ -428,6 +462,14 @@ async fn candidates_that_disagree_or_match_wrongly_stop_the_step_before_any_inpu
             json!([{"role": "button", "name": "Fake button"}, {"css": "twin"}]),
             ErrorCode::AmbiguousMatch,
             "disagree",
+        ),
+        // A stronger locator now matches two elements while a weaker one
+        // still matches one: the page changed, so nothing is clicked.
+        (
+            "stronger-ambiguous",
+            json!([{"css": "twins"}, {"css": "button"}]),
+            ErrorCode::AmbiguousMatch,
+            "stronger saved locator",
         ),
         // The page changed: the selector now matches several elements.
         (
@@ -832,4 +874,19 @@ async fn the_owner_reads_a_failed_replays_snapshot_with_its_session() {
     assert_eq!(code(refused), ErrorCode::Forbidden);
     // Its own evidence stays readable by the workspace.
     assert!(agent.evidence(handle).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_read_includes_the_action_that_just_finished() {
+    let mut service = start("").await;
+    let (mut agent, session) = service.agent().await;
+    let page = tab(&mut agent, "https://fixture.test/start").await;
+    for n in 1..=25 {
+        agent.select_option(&page, "e1", "x").await.unwrap();
+        // No flush of the writer in between: the read does it.
+        let (events, _) = service.owner.journal_show(&session, None).await.unwrap();
+        assert_eq!(events.len(), n + 1, "after action {n}");
+    }
+    let days = service.owner.journal_list().await.unwrap();
+    assert_eq!(days[0].events, 26);
 }

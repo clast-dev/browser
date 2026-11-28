@@ -45,9 +45,8 @@ fn bad_commands_print_usage_without_touching_the_service() {
             "--observation",
         ],
         &["run"],
+        &["run", "flow", "--tab", "t1"],
         &["run", "--var", "a=1"],
-        &["run", "flow"],
-        &["run", "flow", "--var", "a=1"],
         &["run", "flow", "--session", "w1", "--var", "novalue"],
         &[
             "run",

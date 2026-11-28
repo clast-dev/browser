@@ -471,12 +471,18 @@ fn bad(message: impl Into<String>) -> ErrorBody {
     }
 }
 
-/// The variable `value_N` a `{value_N}` at the start of `tail` names.
+/// The variable a `{value_N}` or `{url_N}` at the start of `tail` names.
 fn name_at(tail: &str) -> Option<&str> {
     let rest = tail.strip_prefix('{')?;
     let end = rest.find('}')?;
-    let digits = rest[..end].strip_prefix("value_")?;
-    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| &rest[..end])
+    let name = &rest[..end];
+    (numbered(name, "value_") || numbered(name, "url_")).then_some(name)
+}
+
+/// Whether `name` is `prefix` and digits.
+fn numbered(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The `{value_N}` placeholders in `text`, as `value_N`.
@@ -601,6 +607,8 @@ struct Draft {
 #[derive(Default)]
 struct Builder {
     variables: Vec<String>,
+    /// The origins `{url_N}` stand for, in order.
+    origins: Vec<String>,
     secrets: Vec<String>,
 }
 
@@ -621,6 +629,21 @@ impl Builder {
         }
         self.scan(raw);
         Text::Plain(raw.to_owned())
+    }
+
+    /// The `{url_N}` variable standing for a URL recorded as an origin only,
+    /// the same one for the same origin.
+    fn origin(&mut self, origin: &str) -> String {
+        let at = self.origins.iter().position(|o| o == origin);
+        let n = at.unwrap_or_else(|| {
+            self.origins.push(origin.to_owned());
+            self.origins.len() - 1
+        }) + 1;
+        let name = format!("url_{n}");
+        if !self.variables.contains(&name) {
+            self.variables.push(name.clone());
+        }
+        format!("{{{name}}}")
     }
 
     fn plain(&mut self, raw: &str) -> String {
@@ -676,16 +699,15 @@ impl Builder {
                     }
                     return Err("its URL was not recorded".into());
                 };
-                if !is_full_url(url) {
-                    return Err("its URL was recorded as an origin only; turn on \
-                         journal.full_urls and record the run again"
-                        .into());
-                }
+                // An origin only (`journal.full_urls` was off) has no path to
+                // replay: the replay supplies the whole URL.
+                let url = if is_full_url(url) {
+                    self.plain(url)
+                } else {
+                    self.origin(url)
+                };
                 Draft {
-                    planned: Step::Navigate {
-                        url: self.plain(url),
-                    }
-                    .into(),
+                    planned: Step::Navigate { url }.into(),
                     page: None,
                     waitable: false,
                 }
@@ -1062,9 +1084,13 @@ pub(crate) fn load(state: &Path, name: &str) -> Result<Saved, ErrorBody> {
         n.strip_prefix(prefix)
             .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
     };
-    if let Some(n) = saved.variables.iter().find(|n| !variable(n, "value_")) {
+    if let Some(n) = saved
+        .variables
+        .iter()
+        .find(|n| !variable(n, "value_") && !variable(n, "url_"))
+    {
         return Err(bad(format!(
-            "saved workflow {name}: {n:?} is not a value_N variable"
+            "saved workflow {name}: {n:?} is not a value_N or url_N variable"
         )));
     }
     if let Some(n) = saved.secrets.iter().find(|n| !variable(n, "secret_")) {

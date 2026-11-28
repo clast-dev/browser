@@ -134,3 +134,52 @@ async fn a_saved_run_replays_from_the_shell_and_a_failed_step_exits_nonzero() {
     assert_eq!(code, 1);
     assert!(err.contains("no variable value_9"), "{err}");
 }
+
+#[tokio::test]
+async fn run_without_a_session_uses_a_workspace_of_its_own_and_ends_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (service, token) = Service::new(FakeEngine, state.to_owned());
+    std::fs::write(state.join("owner-token"), &token).unwrap();
+    let socket = state.join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(service.serve(listener));
+    std::fs::create_dir_all(state.join("workflows")).unwrap();
+    let write = |name: &str, step: serde_json::Value| {
+        let file = json!({"version": 1, "name": name,
+            "source": {"session": "w1", "from": "a", "to": "b"},
+            "variables": [], "secrets": [], "steps": [step]});
+        std::fs::write(
+            state.join(format!("workflows/{name}.json")),
+            serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
+    };
+    write("fine", json!({"step": "assert", "text": "Fake"}));
+    write("broken", json!({"step": "assert", "text": "Absent"}));
+
+    let (code, out, err) = run(state, &token, &["run", "fine"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("tab: t1\n") && out.contains("passed: 1\n"),
+        "{out}"
+    );
+    let (code, out, err) = run(state, &token, &["run", "broken"]).await;
+    assert_eq!(code, 1, "{out}");
+    assert!(err.contains("step 1 failed: assertion_failed"), "{err}");
+    assert!(
+        out.contains("snapshot at ") && out.contains("Fake button"),
+        "{out}"
+    );
+    // Both throwaway workspaces are ending.
+    let (code, out, _) = run(state, &token, &["sessions", "list"]).await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        out.lines().filter(|l| l.contains("\tending\t")).count(),
+        2,
+        "{out}"
+    );
+    // A tab names a workspace that exists.
+    let (code, _, _) = run(state, &token, &["run", "fine", "--tab", "t1"]).await;
+    assert_eq!(code, 2);
+}

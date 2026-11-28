@@ -648,19 +648,36 @@ impl<C: Context> Runner<'_, C> {
     /// ones, stop the step: neither is known to be the right one.
     async fn resolve(&self, candidates: &[Candidate]) -> Result<String, Failure> {
         let mut refs: Vec<String> = Vec::new();
-        let mut several = false;
-        for candidate in candidates {
+        // The positions of the first candidate that matched one element and
+        // of the first that matched several.
+        let (mut unique, mut several) = (None, None);
+        for (i, candidate) in candidates.iter().enumerate() {
             match self.find(candidate).await? {
-                Some((r, false)) => refs.push(r),
-                Some((_, true)) => several = true,
+                Some((r, false)) => {
+                    refs.push(r);
+                    unique.get_or_insert(i);
+                }
+                Some((_, true)) => {
+                    several.get_or_insert(i);
+                }
                 None => {}
             }
         }
         refs.sort_unstable();
         refs.dedup();
+        let several_first = several.is_some_and(|s| unique.is_none_or(|u| s < u));
         match refs.as_slice() {
+            // A weaker candidate that still matches one element is not
+            // enough when a stronger one stopped: the page changed.
+            [_] if several_first && unique.is_some() => Err(ErrorBody {
+                code: ErrorCode::AmbiguousMatch,
+                message: "a stronger saved locator became ambiguous: it now matches more than \
+                          one element, though a weaker one still matches one"
+                    .into(),
+            }
+            .into()),
             [one] => Ok(one.clone()),
-            [] if several => Err(ErrorBody {
+            [] if several.is_some() => Err(ErrorBody {
                 code: ErrorCode::AmbiguousMatch,
                 message: "more than one element matches each saved candidate that matches at all"
                     .into(),
