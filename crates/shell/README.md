@@ -153,7 +153,8 @@ and age. While the section is open, the shell also reads `stats`: the card
 lists each tab as unloaded, loaded, or with its JavaScript heap, and a footer
 under the list shows the browser's CPU and memory summed over its processes
 (`Browser asleep` while none runs). Hover the footer for the engine. All of
-these are estimates: CPU is sampled over 1 s, memory is proportional, and a
+these are estimates: CPU is sampled over 1 s, memory is the physical
+footprint (Activity Monitor's "Memory"), and a
 tab's heap is its renderer's, which other tabs can share. The rail hides the
 section.
 

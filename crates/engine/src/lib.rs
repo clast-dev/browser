@@ -526,8 +526,9 @@ pub struct ProcessStats {
     /// Percent of one core over the sample; `None` where the engine cannot
     /// tell.
     pub cpu_percent: Option<f64>,
-    /// Proportional memory: pages shared with other processes count in
-    /// part. `None` where the platform's figure is not read yet.
+    /// Proportional memory on Linux, where pages shared with other
+    /// processes count in part; the physical footprint on macOS. `None`
+    /// where the platform's figure is not read yet.
     pub memory_bytes: Option<u64>,
 }
 

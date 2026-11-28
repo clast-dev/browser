@@ -1963,12 +1963,14 @@ impl Context for HostedContext {
         })
     }
 
-    /// Whether each tab is loaded, from what the host reported. WebKit has
+    /// Whether each tab is loaded, from what the host reported: none is
+    /// while no host is attached, since its views went with it. WebKit has
     /// no heap figure to read, so the heap is absent.
     async fn tab_stats(&self) -> Result<Vec<(TabId, TabStats)>> {
         let st = self.shared.lock();
+        let hosted = st.host.is_some();
         let stats = |t: &Tab| TabStats {
-            loaded: !t.asleep,
+            loaded: hosted && !t.asleep,
             js_heap_used_bytes: None,
             js_heap_total_bytes: None,
         };
@@ -2157,7 +2159,26 @@ mod tests {
                 state: wire::ViewState::Asleep,
             },
         );
-        assert_eq!(ctx.tab_stats().await.unwrap(), vec![(tab, loaded(false))]);
+        assert_eq!(
+            ctx.tab_stats().await.unwrap(),
+            vec![(tab.clone(), loaded(false))]
+        );
+        session.event(
+            &tab.0,
+            wire::HostEvent::View {
+                state: wire::ViewState::Mounted,
+            },
+        );
+        assert_eq!(
+            ctx.tab_stats().await.unwrap(),
+            vec![(tab.clone(), loaded(true))]
+        );
+        drop(session);
+        assert_eq!(
+            ctx.tab_stats().await.unwrap(),
+            vec![(tab, loaded(false))],
+            "the view went with its host"
+        );
     }
 
     /// Two calls on a sleeping tab wake it once: the second waits for the

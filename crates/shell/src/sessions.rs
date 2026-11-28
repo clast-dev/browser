@@ -210,7 +210,7 @@ pub const HEAP_NOTE: &str = "Estimates: a tab's heap is its renderer's and can b
 
 /// The footer's note on what the browser's totals mean.
 pub const TOTALS_NOTE: &str =
-    "estimates: CPU is sampled over 1 s (100% is one core); memory is proportional";
+    "estimates: CPU is sampled over 1 s (100% is one core); memory is the physical footprint";
 
 /// Adds each session's tabs and heap from `stats` to its hover card, after
 /// its tab count. A session `stats` does not list keeps its card.

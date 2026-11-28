@@ -143,6 +143,16 @@ enum Update {
     Watch(Arc<FrameSlot>, WatchUpdate),
 }
 
+/// A stats read in flight; dropping it cancels the read, so no figure from
+/// an ended connection arrives after it.
+struct StatsRead(tokio::task::JoinHandle<()>);
+
+impl Drop for StatsRead {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 enum Command {
     Browser(Action),
     Pairing(PairingCommand),
@@ -269,8 +279,8 @@ async fn drive(
         // Ends with this connection: dropping it unwatches.
         let mut _watch: Option<Stream> = None;
         // A stats read samples CPU for a second, so it runs beside the
-        // loop, one at a time.
-        let mut stats: Option<tokio::task::JoinHandle<()>> = None;
+        // loop, one at a time, and ends with this connection.
+        let mut stats: Option<StatsRead> = None;
         loop {
             let frame = session.frame();
             let active = frame.active().map(|tab| tab.tab.clone());
@@ -309,12 +319,12 @@ async fn drive(
                             continue;
                         }
                         Some(Command::Sessions(SessionCommand::Stats)) => {
-                            if stats.as_ref().is_none_or(|read| read.is_finished()) {
+                            if stats.as_ref().is_none_or(|read| read.0.is_finished()) {
                                 let (endpoint, updates) = (endpoint.clone(), updates.clone());
-                                stats = Some(tokio::spawn(async move {
+                                stats = Some(StatsRead(tokio::spawn(async move {
                                     let read = endpoint.stats().await.ok();
                                     let _ = updates.send(Update::Stats(read)).await;
-                                }));
+                                })));
                             }
                             continue;
                         }
@@ -781,6 +791,7 @@ impl Shell {
         self.notes = NotesUi::default();
         self.pairing = PairingUi::default();
         self.sessions.list = None;
+        self.sessions.stats = None;
         // The connection's end took the stream with it.
         self.watching = None;
         self.watch_view.clear();
