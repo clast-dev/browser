@@ -167,6 +167,18 @@ impl Journal {
         }
     }
 
+    /// Lets the writer save what it has queued, so an action that just
+    /// finished is in a read. A read never waits on a writer that cannot
+    /// take the request, or that is slow: it then shows what is saved.
+    async fn settle(&self) {
+        if let Some(writer) = self.writer.get() {
+            let (tx, rx) = oneshot::channel();
+            if writer.try_send(Command::Flush(tx)).is_ok() {
+                let _ = tokio::time::timeout(ENQUEUE_TIMEOUT, rx).await;
+            }
+        }
+    }
+
     pub(crate) async fn read(&self, query: Query) -> Result<Reply, ErrorBody> {
         if let Query::Show(session, cursor) = &query
             && (workspace_number(session).is_none()
@@ -177,8 +189,7 @@ impl Journal {
                 "invalid journal session or cursor",
             ));
         }
-        // An action that just finished is in the read.
-        self.flush().await;
+        self.settle().await;
         let unavailable = || crate::err(ErrorCode::Engine, "journal is unavailable");
         let dir = self.dir.clone();
         let retention = self.settings.retention;
