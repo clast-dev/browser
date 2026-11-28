@@ -3381,6 +3381,39 @@ async fn a_crash_reaches_every_workspace_once_and_the_next_call_runs_in_a_new_br
     }
 }
 
+/// #12: a renderer stuck in a script leaves only its own tab's heap
+/// unknown, within the read deadline, not the 30 s CDP timeout.
+#[tokio::test]
+async fn stats_do_not_wait_on_a_hung_tab() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut ws = service.workspace().await;
+    let hung = ws
+        .open_tab(Some(&format!("{base}/hang.html")))
+        .await
+        .unwrap();
+    let hang = ref_of(
+        &ws.snapshot(&hung).await.unwrap().content.text,
+        r#"button "Hang""#,
+    );
+    ws.click(&hung, &hang).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = Instant::now();
+    let stats = owner.stats().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    let session = &stats.sessions[0];
+    let tab = &session.tabs.as_ref().unwrap()[0];
+    assert!(tab.loaded);
+    assert_eq!(tab.js_heap_used_bytes, None, "{tab:?}");
+    assert_eq!(session.js_heap_used_bytes, None, "unknown, not understated");
+}
+
 #[tokio::test]
 async fn a_call_in_flight_when_the_browser_dies_is_its_crash_report() {
     let (service, base) = (Service::start().await, fixtures().await);

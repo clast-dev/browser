@@ -20,16 +20,19 @@ pub(crate) async fn processes(cdp: &Cdp) -> Result<Vec<ProcessStats>> {
     Ok(after
         .into_iter()
         .map(|(pid, kind, cpu)| ProcessStats {
-            // A process that started during the sample spent all its time in it.
-            cpu_percent: Some({
-                let was = before.iter().find(|(p, k, _)| *p == pid && *k == kind);
-                (cpu - was.map_or(0.0, |w| w.2)).max(0.0) / elapsed * 100.0
-            }),
+            cpu_percent: Some(cpu_percent(&before, pid, &kind, cpu, elapsed)),
             memory_bytes: memory(pid),
             pid,
             kind,
         })
         .collect())
+}
+
+/// Percent of one core (above 100 on several) a process used since
+/// `before`. One that started during the sample spent all its time in it.
+fn cpu_percent(before: &[(u32, String, f64)], pid: u32, kind: &str, cpu: f64, secs: f64) -> f64 {
+    let was = before.iter().find(|(p, k, _)| *p == pid && k == kind);
+    (cpu - was.map_or(0.0, |w| w.2)).max(0.0) / secs * 100.0
 }
 
 /// Each process's pid, type and CPU seconds so far.
@@ -84,6 +87,15 @@ mod tests {
                     SwapPss:            2 kB\n";
         assert_eq!(parse_smaps_rollup(text), Some(42 * 1024));
         assert_eq!(parse_smaps_rollup("Rss: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn cpu_is_the_share_of_one_core_over_the_sample() {
+        let before = [(7, "renderer".to_owned(), 1.0)];
+        assert_eq!(cpu_percent(&before, 7, "renderer", 1.5, 1.0), 50.0);
+        assert_eq!(cpu_percent(&before, 7, "renderer", 3.0, 1.0), 200.0);
+        assert_eq!(cpu_percent(&before, 9, "renderer", 0.25, 1.0), 25.0, "new");
+        assert_eq!(cpu_percent(&before, 7, "GPU", 0.1, 0.5), 20.0, "pid reused");
     }
 
     #[test]

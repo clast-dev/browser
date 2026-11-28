@@ -85,6 +85,9 @@ const MAX_KEPT_BODY: u64 = 8 << 20;
 /// Default deadline for one CDP reply.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long `stats` waits for one tab's heap; past it the heap is unknown.
+const HEAP_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Runs on the clicked element, in an isolated world the page's scripts
 /// cannot patch, after the pointer moved onto it: is the element still
 /// attached, and is it what the pointer hits? Only then is the press sent.
@@ -2234,14 +2237,25 @@ impl Context for ChromiumContext {
             })
             .collect();
         tabs.sort_by_key(|(id, _)| tab_number(id));
+        // All at once, each with a short deadline: a renderer busy in a
+        // script answers nothing until it is done (council on #63).
+        let reads: Vec<_> = (tabs.iter())
+            .map(|(_, session)| {
+                let (cdp, session) = (self.cdp.clone(), session.clone()?);
+                Some(tokio::spawn(async move {
+                    // Not an `InUse`: reading the heap is no use of the tab.
+                    let read = cdp.call(Some(&session), "Runtime.getHeapUsage", json!({}));
+                    tokio::time::timeout(HEAP_READ_TIMEOUT, read)
+                        .await
+                        .ok()?
+                        .ok()
+                }))
+            })
+            .collect();
         let mut stats = Vec::with_capacity(tabs.len());
-        for (id, session) in tabs {
-            // Not an `InUse`: reading the heap is no use of the tab.
-            let heap = match &session {
-                Some(s) => {
-                    let heap = self.cdp.call(Some(s), "Runtime.getHeapUsage", json!({}));
-                    heap.await.ok()
-                }
+        for ((id, session), read) in tabs.into_iter().zip(reads) {
+            let heap = match read {
+                Some(read) => read.await.ok().flatten(),
                 None => None,
             };
             let size = |key| {

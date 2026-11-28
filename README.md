@@ -257,11 +257,13 @@ clast-browser stats                     # what the browser and each session cost
 ```
 
 `stats` (owner token) prints tab-separated rows: `process pid kind cpu%
-memory` for each browser process, `browser engine cpu% memory` for their
-total (`browser asleep` while no browser runs), `session id loaded tabs heap`
-and `tab session tab loaded|unloaded heap_used heap_total`. Sizes are bytes,
-`-` where the engine reports nothing. Values are estimates: CPU is sampled
-over 1 s, memory is proportional (Linux `Pss` + `SwapPss`), and a tab's heap
+memory` for each process Chromium lists (not its zygote or crash handler),
+`browser engine cpu% memory` for their total (`browser asleep` while no
+browser runs), `session id loaded tabs heap` and `tab session tab
+loaded|unloaded heap_used heap_total`. Sizes are bytes, `-` where the engine
+reports nothing, including a heap not read within 2 s. Values are
+estimates: CPU is sampled over 1 s (percent of one core, so above 100 on
+several), memory is proportional (Linux `Pss` + `SwapPss`), and a tab's heap
 is its renderer's, which other tabs can share. It never starts the browser
 or loads, wakes or uses a tab; `usage` is unchanged.
 

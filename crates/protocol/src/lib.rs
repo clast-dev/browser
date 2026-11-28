@@ -3020,7 +3020,9 @@ pub struct Stats {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BrowserStats {
     pub engine: String,
-    /// Absent when the engine cannot report its processes.
+    /// The processes the engine lists (Chromium: not its zygote or crash
+    /// handler), so their sum understates the browser a little. Absent
+    /// when the engine cannot report its processes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processes: Option<Vec<ProcessStats>>,
 }
