@@ -477,6 +477,44 @@ impl Drop for Browser {
     }
 }
 
+/// Chromium writes a lone UTF-16 surrogate from page text as an escape such
+/// as `\uD800`, which `serde_json` refuses. Rewrites each unpaired surrogate
+/// escape in `json` to `�` in place; returns whether it changed any.
+fn replace_lone_surrogates(json: &mut [u8]) -> bool {
+    let unit = |json: &[u8], at: usize| -> Option<u16> {
+        let escape = json.get(at..at + 6)?;
+        let hex = escape.strip_prefix(b"\\u")?;
+        if !hex.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    };
+    let mut changed = false;
+    let mut i = 0;
+    while i < json.len() {
+        if json[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        i += match unit(json, i) {
+            // Any other escape, `\\` included, is two bytes.
+            None => 2,
+            Some(0xD800..=0xDBFF)
+                if unit(json, i + 6).is_some_and(|low| (0xDC00..=0xDFFF).contains(&low)) =>
+            {
+                12
+            }
+            Some(0xD800..=0xDFFF) => {
+                json[i + 2..i + 6].copy_from_slice(b"FFFD");
+                changed = true;
+                6
+            }
+            Some(_) => 6,
+        };
+    }
+    changed
+}
+
 fn read_loop(
     mut reader: impl BufRead,
     pending: Pending,
@@ -495,7 +533,14 @@ fn read_loop(
         if buf.last() == Some(&0) {
             buf.pop();
         }
-        let Ok(mut msg) = serde_json::from_slice::<Value>(&buf) else {
+        let parsed = serde_json::from_slice::<Value>(&buf).or_else(|e| {
+            if replace_lone_surrogates(&mut buf) {
+                serde_json::from_slice(&buf)
+            } else {
+                Err(e)
+            }
+        });
+        let Ok(mut msg) = parsed else {
             continue;
         };
         if let Some(id) = msg.get("id").and_then(Value::as_u64) {
@@ -676,6 +721,27 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lone_surrogate_escapes_become_replacement_characters() {
+        let fixed = |raw: &str| {
+            let mut json = raw.as_bytes().to_vec();
+            let changed = replace_lone_surrogates(&mut json);
+            (String::from_utf8(json).unwrap(), changed)
+        };
+        let (json, changed) = fixed(r#"{"a":"x\ud800y","b":"\uDC00","c":"z\uDBFF"}"#);
+        assert!(changed);
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["a"], "x\u{FFFD}y");
+        assert_eq!(value["b"], "\u{FFFD}");
+        assert_eq!(value["c"], "z\u{FFFD}");
+        // A pair, an escaped backslash before `u` and other escapes stay.
+        let kept = r#"{"a":"\ud83d\ude00","b":"\\ud800","c":"\n\u00e9"}"#;
+        assert_eq!(fixed(kept), (kept.to_owned(), false));
+        // A high surrogate before a non-low escape is still lone.
+        let (json, _) = fixed(r#""\ud800\u0041""#);
+        assert_eq!(serde_json::from_str::<String>(&json).unwrap(), "\u{FFFD}A");
+    }
 
     /// A `Cdp` with no browser behind it, and the event sender its reader
     /// would hold.

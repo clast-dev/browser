@@ -7,7 +7,7 @@
 	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀
 </button>
 <button onclick="this.remove()">Remove me</button>
-<!-- In an attribute only: page text with one hangs the accessibility tree. -->
+<!-- The test id holds a lone surrogate. -->
 <button id="lone">Lone surrogate</button>
 <script>
 	lone.dataset.testid = 'x\uD800y';
