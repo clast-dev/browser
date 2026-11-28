@@ -47,7 +47,9 @@ impl Section {
 
     pub fn description(self) -> &'static str {
         match self {
-            Section::Tabs => "When idle tabs and the browser sleep, and how many tabs stay loaded.",
+            Section::Tabs => {
+                "When idle tabs freeze and sleep, when the browser sleeps, and how many tabs stay loaded."
+            }
             Section::Sessions => "How long an agent session lives once no agent is connected.",
             Section::Agents => "How agents join this window and how their actions show.",
             Section::Journal => "What the browser records of agent actions, and for how long.",
