@@ -219,6 +219,9 @@ const EVENTS: &[&str] = &[
     "browsingContext.contextDestroyed",
     "log.entryAdded",
     "network.beforeRequestSent",
+    // Headers arrive here, so a stream that never completes still has
+    // its status.
+    "network.responseStarted",
     "network.responseCompleted",
     "network.fetchError",
 ];
@@ -301,7 +304,7 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
                 },
             );
         }
-        "network.responseCompleted" | "network.fetchError" => {
+        "network.responseStarted" | "network.responseCompleted" | "network.fetchError" => {
             let id = p["request"]["request"].as_str().unwrap_or_default();
             let Some(entry) = page.requests.iter_mut().rev().find(|r| r.id == id) else {
                 return;
@@ -978,9 +981,10 @@ mod tests {
             "network.beforeRequestSent",
             &json!({ "context": "top", "request": request }),
         );
+        // Headers alone give the status: a stream may never complete.
         record(
             &mut tabs,
-            "network.responseCompleted",
+            "network.responseStarted",
             &json!({ "context": "top", "request": request,
                     "response": { "status": 404, "mimeType": "text/html" } }),
         );
