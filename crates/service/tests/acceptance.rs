@@ -3034,6 +3034,36 @@ async fn a_touched_tab_stays_frozen_and_an_untouched_one_unloads() {
     );
 }
 
+/// #19: a workflow wakes a frozen tab as it starts, so a first `sleep`
+/// step lets the page run instead of keeping it frozen until the next call.
+#[tokio::test]
+async fn a_workflow_wakes_a_frozen_tab_before_its_first_step() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--freeze-after", "1s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/busy.html")))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let sleep = serde_json::from_value::<Vec<Step>>(serde_json::json!([
+        { "step": "sleep", "ms": 1000 }
+    ]))
+    .unwrap();
+    assert_eq!(ws.workflow(&tab, sleep).await.unwrap().passed, 1);
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    let since: u64 = snap
+        .split("since resume: ")
+        .nth(1)
+        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no resume count in\n{snap}"));
+    assert!(since >= 20, "only {since} frames since the wake:\n{snap}");
+}
+
 /// #19: a recorded tab is never frozen, as it is never unloaded.
 #[tokio::test]
 async fn a_tab_being_recorded_is_never_frozen() {

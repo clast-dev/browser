@@ -2764,6 +2764,8 @@ impl<E: Engine> Service<E> {
             } => {
                 workflow::check(&steps, &secrets)?;
                 let _counted = Counted::enter(&entry.workflows);
+                // A sleep step runs no call, and the page must run meanwhile.
+                let _ = ws.wake(&TabId(tab.clone())).await;
                 let redactor = secrets::Redactor::new(&secrets);
                 // Held until the report is built: events meanwhile, and a
                 // moment after, are redacted too.
@@ -2877,7 +2879,8 @@ impl<E: Engine> Service<E> {
                 if entry.leases.holder(&client) == Some(conn) {
                     return Ok(Reply::Done);
                 }
-                release_locked(entry, Some((ws, TabId(tab))), &client, holds::Only::Any).await;
+                let raw = TabId(tab);
+                release_locked(entry, Some((ws, raw.clone())), &client, holds::Only::Any).await;
                 // Free records of tabs that are gone (closed by the page, or
                 // in an earlier browser) go, so they never pile up.
                 let open: HashSet<String> = ws
@@ -2894,6 +2897,8 @@ impl<E: Engine> Service<E> {
                 entry
                     .leases
                     .take(conn, &client, || entry.events.send(taken))?;
+                // Held from here on, so no freeze pass freezes it again.
+                let _ = ws.wake(&raw).await;
                 let events = &entry.events;
                 let taken_over = clast_browser_protocol::HumanRequestEnd::TakenOver;
                 events.human.end(&client, taken_over, |e| events.send(e));
@@ -3042,12 +3047,15 @@ impl<E: Engine> Service<E> {
                     .open(&client, reason, detail, |e| events.send(e))?;
                 // A close recorded between the check and the open found no
                 // request to end: look again, as a note claim does.
+                let raw = TabId(tab_id);
                 if let Err(e @ (EngineError::UnknownTab(_) | EngineError::Crashed(_))) =
-                    ws.tab_info(&TabId(tab_id)).await
+                    ws.tab_info(&raw).await
                 {
                     events.human.close_tab(&client);
                     return Err(fail(e));
                 }
+                // Held from here on, so no freeze pass freezes it again.
+                let _ = ws.wake(&raw).await;
                 Ok(Reply::HumanRequest { request })
             }
             Op::NoteRelease { tab } => {
@@ -3314,15 +3322,25 @@ impl<E: Engine> Service<E> {
         };
         let workspaces = workspaces(&*self.grants.read().await);
         let mut frozen = 0;
+        let awake = |w: &WorkspaceEntry<_>| w.held() || w.workflows.load(Ordering::Relaxed) > 0;
         for w in workspaces {
-            if w.held() || w.workflows.load(Ordering::Relaxed) > 0 {
+            if awake(&w) {
                 continue;
             }
             let context = match &w.binding.lock().await.context {
                 Some((g, c)) if *g == generation => c.clone(),
                 _ => continue,
             };
-            frozen += context.freeze_idle(idle).await.map_or(0, |t| t.len());
+            let tabs = context.freeze_idle(idle).await.unwrap_or_default();
+            // Held, or a workflow started, while the pass ran: what started
+            // before this check missed the freeze and wakes nothing itself.
+            if awake(&w) {
+                for tab in &tabs {
+                    let _ = context.wake(tab).await;
+                }
+                continue;
+            }
+            frozen += tabs.len();
         }
         frozen
     }

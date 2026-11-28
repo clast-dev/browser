@@ -925,7 +925,7 @@ impl Shared {
     /// The loaded tab in use, woken first if it was frozen.
     async fn awake(&self, tab: Arc<Tab>) -> Result<InUse> {
         let tab = InUse(tab);
-        self.wake(&tab).await?;
+        self.thaw(&tab).await?;
         Ok(tab)
     }
 
@@ -1336,10 +1336,12 @@ impl Shared {
         if *frozen || picking || !unused_but(tab, idle, 1) {
             return Ok(false);
         }
+        // Marked first: a freeze whose reply times out may still reach the
+        // page, and waking a page that is awake does no harm.
+        *frozen = true;
         let state = json!({ "state": "frozen" });
         self.call_any(tab, "Page.setWebLifecycleState", state)
             .await?;
-        *frozen = true;
         Ok(true)
     }
 
@@ -1347,7 +1349,7 @@ impl Shared {
     /// page, and making it active again leaves it hidden, its timers
     /// throttled and no animation frames running; focus emulation shows it
     /// again, as headless pages are shown before any freeze.
-    async fn wake(&self, tab: &Tab) -> Result<()> {
+    async fn thaw(&self, tab: &Tab) -> Result<()> {
         let mut frozen = tab.frozen.lock().await;
         if !*frozen {
             return Ok(());
@@ -2135,25 +2137,39 @@ impl Shared {
 
 impl Context for ChromiumContext {
     async fn freeze_idle(&self, idle: Duration) -> Result<Vec<TabId>> {
-        let mut idle_tabs: Vec<(String, Arc<Tab>)> = self
+        let mut idle_tabs: Vec<String> = self
             .tabs
             .lock()
             .await
             .iter()
             .filter_map(|(id, slot)| match slot {
-                Slot::Live(t) if unused(t, idle) => Some((id.clone(), t.clone())),
+                Slot::Live(t) if unused(t, idle) => Some(id.clone()),
                 _ => None,
             })
             .collect();
-        idle_tabs.sort_by_key(|(id, _)| tab_number(id));
+        idle_tabs.sort_by_key(|id| tab_number(id));
         let mut frozen = Vec::new();
-        for (id, tab) in idle_tabs {
+        for id in idle_tabs {
+            // One reference at a time: a tab this pass holds cannot be
+            // unloaded for the loaded-tab cap meanwhile.
+            let tab = TabId(id);
+            let live = |s: &Slot| match s {
+                Slot::Live(t) => Some(t.clone()),
+                Slot::Unloaded(_) => None,
+            };
+            let Ok(Some(live)) = self.slot(&tab, live).await else {
+                continue;
+            };
             // A tab that closed meanwhile fails its freeze; the rest go on.
-            if self.freeze(&tab, idle).await.unwrap_or(false) {
-                frozen.push(TabId(id));
+            if self.freeze(&live, idle).await.unwrap_or(false) {
+                frozen.push(tab);
             }
         }
         Ok(frozen)
+    }
+
+    async fn wake(&self, tab: &TabId) -> Result<()> {
+        self.live_tab(tab).await.map(drop)
     }
 
     async fn unload_idle(&self, idle: Duration) -> Result<Vec<TabId>> {

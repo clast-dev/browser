@@ -11,6 +11,8 @@
 	let frames = 0;
 	let freezes = 0;
 	let resumes = 0;
+	// Frames drawn since the last resume; none before the first.
+	let sinceResume = "none";
 	const show = () => {
 		state.textContent = `Freezes: ${freezes}, resumes: ${resumes}`;
 	};
@@ -20,11 +22,13 @@
 	});
 	document.addEventListener("resume", () => {
 		resumes++;
+		sinceResume = 0;
 		show();
 	});
 	const ctx = c.getContext("2d");
 	const draw = (t) => {
 		frames++;
+		if (sinceResume !== "none") sinceResume++;
 		for (let i = 0; i < 500; i++) {
 			ctx.fillStyle = `hsl(${(t / 10 + i) % 360} 80% 50%)`;
 			ctx.fillRect((i * 37) % 400, (i * 91) % 300, 20, 20);
@@ -37,6 +41,7 @@
 		for (let i = 0; i < 2e5; i++) s += i;
 	}, 50);
 	setInterval(() => {
-		document.getElementById("frames").textContent = "Frames: " + frames;
+		document.getElementById("frames").textContent =
+			`Frames: ${frames}, since resume: ${sinceResume}`;
 	}, 100);
 </script>

@@ -84,6 +84,7 @@ impl<C: Context> Context for Ctx<C> {
         network(tab: &TabId) -> Recorded<NetworkRequest>;
         unload_idle(idle: Duration) -> Vec<TabId>;
         freeze_idle(idle: Duration) -> Vec<TabId>;
+        wake(tab: &TabId) -> ();
         pick_start(tab: &TabId) -> ();
         pick_cancel(tab: &TabId) -> ();
         picking(tab: &TabId) -> bool;

@@ -1056,6 +1056,14 @@ pub trait Context: Send + Sync + 'static {
         async { Ok(Vec::new()) }
     }
 
+    /// Wakes the tab if [`Context::freeze_idle`] froze it, for work that
+    /// needs the page running without a call on it (a workflow's sleep, a
+    /// person taking over). Does nothing for an unloaded or awake tab.
+    fn wake(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Ok(()) }
+    }
+
     /// What this context hands to a context of the next engine when its
     /// engine sleeps ([`Context::adopt_unloaded`]). For an engine that can
     /// unload tabs ([`Capability::Budget`]).
