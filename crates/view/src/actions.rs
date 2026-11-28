@@ -1,0 +1,241 @@
+//! The agent's recent actions on each hosted tab and how each one ended,
+//! for the app's per-tab action log. Entries name the action, never the
+//! text an agent typed or the page's content.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use clast_browser_sdk::ErrorCode;
+use clast_browser_sdk::host::{HostOp, MouseEvent};
+
+/// How many actions each tab keeps; older ones drop off.
+const ACTIONS_KEPT: usize = 50;
+
+/// One agent action as the action log shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentAction {
+    /// What the agent did, such as `Click` or `Type 5 characters`.
+    pub action: String,
+    /// `None` when the action succeeded; otherwise why it failed.
+    pub failure: Option<String>,
+    /// The same action repeated in a row this many times, at least 1.
+    pub count: u32,
+}
+
+/// Each tab's recent agent actions, oldest first.
+#[derive(Default)]
+pub(crate) struct ActionLog {
+    tabs: Mutex<HashMap<String, VecDeque<AgentAction>>>,
+    recorded: AtomicU64,
+}
+
+impl ActionLog {
+    /// Records `op`'s outcome in `tab`'s log; `false` when the log shows no
+    /// such operation (reads the service makes for itself, tab lifecycle).
+    pub(crate) fn record(&self, tab: &str, op: &HostOp, failure: Option<ErrorCode>) -> bool {
+        let Some(action) = describe(op) else {
+            return false;
+        };
+        let failure = failure.map(failure_text);
+        let mut tabs = self.tabs.lock().unwrap();
+        self.recorded.fetch_add(1, Ordering::Relaxed);
+        let log = tabs.entry(tab.to_owned()).or_default();
+        if let Some(last) = log.back_mut()
+            && last.action == action
+            && last.failure == failure
+        {
+            last.count = last.count.saturating_add(1);
+            return true;
+        }
+        if log.len() == ACTIONS_KEPT {
+            log.pop_front();
+        }
+        log.push_back(AgentAction {
+            action,
+            failure,
+            count: 1,
+        });
+        true
+    }
+
+    /// `tab`'s actions, newest first.
+    pub(crate) fn recent(&self, tab: &str) -> Vec<AgentAction> {
+        self.tabs
+            .lock()
+            .unwrap()
+            .get(tab)
+            .map(|log| log.iter().rev().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// How many actions were recorded in any tab so far.
+    pub(crate) fn recorded(&self) -> u64 {
+        self.recorded.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn forget(&self, tab: &str) {
+        self.tabs.lock().unwrap().remove(tab);
+    }
+}
+
+/// The log's name for an agent operation, or `None` for one it skips.
+fn describe(op: &HostOp) -> Option<String> {
+    let text = match op {
+        HostOp::Navigate { url } => format!("Go to {}", short_url(url)),
+        HostOp::Back => "Go back".into(),
+        HostOp::Forward => "Go forward".into(),
+        HostOp::Reload => "Reload".into(),
+        HostOp::Click { .. } => "Click".into(),
+        HostOp::Type { text, .. } => format!("Type {}", characters(text)),
+        HostOp::Fill { text, .. } => format!("Fill in {}", characters(text)),
+        HostOp::Paste { text, .. } => format!("Paste {}", characters(text)),
+        HostOp::Press { key, .. } => format!("Press {key}"),
+        HostOp::SelectOption { .. } => "Choose an option".into(),
+        HostOp::AnswerDialog { accept: true, .. } => "Accept a dialog".into(),
+        HostOp::AnswerDialog { accept: false, .. } => "Dismiss a dialog".into(),
+        HostOp::Screenshot { .. } => "Take a screenshot".into(),
+        HostOp::SelectTab => "Show this tab".into(),
+        HostOp::Mouse { event } => match event {
+            // A drag moves in many small steps; its press and release say enough.
+            MouseEvent::Move { .. } => return None,
+            MouseEvent::Down { .. } => "Press the pointer".into(),
+            MouseEvent::Up { .. } => "Release the pointer".into(),
+            MouseEvent::Wheel { .. } => "Scroll".into(),
+        },
+        _ => return None,
+    };
+    Some(text)
+}
+
+fn characters(text: &str) -> String {
+    match text.chars().count() {
+        1 => "1 character".into(),
+        n => format!("{n} characters"),
+    }
+}
+
+/// The URL without its scheme, query or fragment, which may carry secrets,
+/// or an opaque URL's data (`data:text/html,…` as `data:text/html`).
+fn short_url(url: &str) -> String {
+    const LONGEST: usize = 80;
+    let (rest, cut) = match url.split_once("://") {
+        Some((_, rest)) => (rest, &['?', '#'][..]),
+        None => (url, &['?', '#', ','][..]),
+    };
+    let end = rest.find(cut).unwrap_or(rest.len());
+    let short = rest[..end].trim_end_matches('/');
+    match short.char_indices().nth(LONGEST) {
+        Some((at, _)) => format!("{}…", &short[..at]),
+        None => short.to_owned(),
+    }
+}
+
+/// `StaleRevision` as `stale revision`.
+fn failure_text(code: ErrorCode) -> String {
+    let mut text = String::new();
+    for c in format!("{code:?}").chars() {
+        if c.is_uppercase() && !text.is_empty() {
+            text.push(' ');
+        }
+        text.extend(c.to_lowercase());
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn click() -> HostOp {
+        HostOp::Click { r#ref: "e1".into() }
+    }
+
+    #[test]
+    fn typed_text_is_counted_never_shown() {
+        let log = ActionLog::default();
+        let typed = HostOp::Type {
+            r#ref: "e1".into(),
+            text: "hunter2".into(),
+        };
+        assert!(log.record("t1", &typed, None));
+        let recent = log.recent("t1");
+        assert_eq!(recent[0].action, "Type 7 characters");
+        assert!(!format!("{recent:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn navigation_drops_query_and_fragment() {
+        let log = ActionLog::default();
+        let url = "https://example.com/login/?token=abc#top".into();
+        log.record("t1", &HostOp::Navigate { url }, None);
+        assert_eq!(log.recent("t1")[0].action, "Go to example.com/login");
+        let url = "data:text/html,%3Ch1%3Esecret%3C/h1%3E".into();
+        log.record("t1", &HostOp::Navigate { url }, None);
+        assert_eq!(log.recent("t1")[0].action, "Go to data:text/html");
+        let url = format!("https://example.com/{}", "a".repeat(200));
+        log.record("t1", &HostOp::Navigate { url }, None);
+        assert_eq!(
+            log.recent("t1")[0].action.chars().count(),
+            "Go to ".len() + 81
+        );
+    }
+
+    #[test]
+    fn newest_first_with_outcome() {
+        let log = ActionLog::default();
+        log.record("t1", &HostOp::Reload, None);
+        log.record("t1", &click(), Some(ErrorCode::StaleRevision));
+        let recent = log.recent("t1");
+        assert_eq!(recent[0].action, "Click");
+        assert_eq!(recent[0].failure.as_deref(), Some("stale revision"));
+        assert_eq!(recent[1].action, "Reload");
+        assert_eq!(recent[1].failure, None);
+    }
+
+    #[test]
+    fn repeats_collapse_into_a_count() {
+        let log = ActionLog::default();
+        for _ in 0..3 {
+            log.record("t1", &click(), None);
+        }
+        log.record("t1", &click(), Some(ErrorCode::Covered));
+        let recent = log.recent("t1");
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[1].count, 3);
+        assert_eq!(recent[0].count, 1);
+        assert_eq!(log.recorded(), 4, "a repeat changes the log too");
+    }
+
+    #[test]
+    fn drag_steps_and_service_reads_are_skipped() {
+        let log = ActionLog::default();
+        let step = HostOp::Mouse {
+            event: MouseEvent::Move {
+                x: 1.,
+                y: 1.,
+                held: true,
+            },
+        };
+        assert!(!log.record("t1", &step, None));
+        assert!(!log.record("t1", &HostOp::Snapshot { root: None }, None));
+        assert!(log.recent("t1").is_empty());
+        assert_eq!(log.recorded(), 0, "nothing for the app to redraw");
+    }
+
+    #[test]
+    fn keeps_the_newest_actions_per_tab() {
+        let log = ActionLog::default();
+        for i in 0..=ACTIONS_KEPT {
+            let key = format!("F{i}");
+            log.record("t1", &HostOp::Press { r#ref: None, key }, None);
+        }
+        log.record("t2", &click(), None);
+        let recent = log.recent("t1");
+        assert_eq!(recent.len(), ACTIONS_KEPT);
+        assert_eq!(recent[0].action, format!("Press F{ACTIONS_KEPT}"));
+        assert_eq!(log.recent("t2").len(), 1);
+        log.forget("t1");
+        assert!(log.recent("t1").is_empty());
+    }
+}
