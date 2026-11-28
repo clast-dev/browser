@@ -498,7 +498,13 @@ impl Pending {
         });
         let snapshots = lock(&session.snapshots);
         let snapshot = tab.and_then(|t| snapshots.get(t));
-        let reference = |r: &str| snapshot.and_then(|s| s.refs.get(r)).cloned();
+        let reference = |r: &str| {
+            let target = snapshot.and_then(|s| s.refs.get(r)).cloned()?;
+            Some(JournalTarget {
+                r#ref: Some(r.to_owned()),
+                ..target
+            })
+        };
         let mut event = JournalEvent {
             id: crate::random_hex()[..32].to_owned(),
             at: 0,
@@ -934,7 +940,12 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
             // Page-controlled and cut short, as label and text are.
             input_field(&mut t.test_id, true);
             css_field(&mut t.css);
-            if *t == JournalTarget::default() {
+            // A ref alone names no element a replay can find.
+            if (JournalTarget {
+                r#ref: None,
+                ..t.clone()
+            }) == JournalTarget::default()
+            {
                 *target = None;
             }
         }

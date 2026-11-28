@@ -287,7 +287,9 @@ Control, Alt or Meta, never a letter, digit or space or Shift with one;
 and `unit` for `pointer`; `ms` for `sleep`; and for `wait` and `assert`,
 `until` (`kind` of `text`, `url`, `visible` or `gone`, plus `text` for the
 first two, with typed values as variables and secrets as `[secret]`) and
-`timeout_ms`. The journal omits locator names containing a typed value and records
+`timeout_ms`. A target named by a ref keeps that `ref`, which with the
+event's `revision` tells whether two events acted on the same element.
+The journal omits locator names containing a typed value and records
 only the file count for uploads. URLs default to origins. Full URLs omit
 credentials and redact known input values. URLs without a network origin are
 omitted.
@@ -959,7 +961,15 @@ hold: typed values and select options stay `{value_N}` variables, and
   the target is the one element is for the step that acts on it to judge).
   The last step takes it from the first retained event after `--to` on the
   same tab, if any. A navigation's own URL is never one, as it says where the
-  page goes.
+  page goes. When the journal shows the next event acting on another element
+  than this step did (its target's `ref` or the event's `revision` differs),
+  the post is `{ "visible": [...], "another": true }`: the match must not be
+  the element the step acted on, and that holds in place of a URL post when
+  the URL stayed the same. So a wizard whose pages share a test id at one URL
+  waits for the next page's button instead of clicking the same one twice,
+  while a step that acted on the same element again (an Add button pressed
+  twice) waits as before. A candidate whose first match is still the acted
+  element does not count, even if it matches more.
 - Save converts `navigate`, `open_tab` with a URL, `click`, `type`, `fill`,
   `press` (only a recorded named key or Control, Alt or Meta chord),
   `paste`, `select_option`, `pointer` (not `down`, `move` or `up`), `back`,
@@ -997,8 +1007,10 @@ hold: typed values and select options stay `{value_N}` variables, and
   like the journal.
 - Known limits. A step whose only candidate is a role and name can click a
   stale but unique match: another element that now has that role and name.
-  Post-conditions are a URL or "the next target exists", which proves little
-  on a single-page app that changes without navigating (tracked in #38).
+  Post-conditions are a URL or "the next target exists". On a single-page
+  app whose framework reuses the same element for the next page, the
+  recording sees one element, so the post cannot tell the page before the
+  step from the page after it.
 
 ## Action receipts
 

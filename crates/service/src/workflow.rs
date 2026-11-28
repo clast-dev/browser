@@ -246,12 +246,12 @@ pub(crate) async fn run_planned<C: Context>(
             ) {
                 holds.check_button_up(client)?;
             }
-            let read = runner
+            let (read, acted) = runner
                 .planned(item.action.clone(), &item.candidates)
                 .await?;
             drop(gate_guard);
             if let Some(post) = &item.post {
-                runner.post(post).await?;
+                runner.post(post, acted.as_deref()).await?;
             }
             Ok(read)
         }
@@ -493,13 +493,13 @@ impl<C: Context> Runner<'_, C> {
         &self,
         action: Action,
         candidates: &[Candidate],
-    ) -> Result<Option<(String, String)>, Failure> {
+    ) -> Result<(Option<(String, String)>, Option<String>), Failure> {
         let step = match action {
-            Action::History(history) => return self.history(history).await.map(|()| None),
+            Action::History(history) => return self.history(history).await.map(|()| (None, None)),
             Action::Step(WorkflowStep { step, .. }) => step,
         };
         if candidates.is_empty() {
-            return self.step(step).await;
+            return Ok((self.step(step).await?, None));
         }
         match step {
             // A saved condition with candidates is a visible or gone one.
@@ -512,12 +512,12 @@ impl<C: Context> Runner<'_, C> {
                     Check::Candidates(candidates, visible),
                 )
                 .await
-                .map(|()| None)
+                .map(|()| (None, None))
             }
             Step::Assert { that } => {
                 let visible = matches!(that, Condition::Visible(_));
                 if self.holds_candidates(candidates, visible).await? {
-                    return Ok(None);
+                    return Ok((None, None));
                 }
                 Err(ErrorBody {
                     code: ErrorCode::AssertionFailed,
@@ -528,8 +528,8 @@ impl<C: Context> Runner<'_, C> {
             mut step => {
                 let r = self.resolve(candidates).await?;
                 *target_mut(&mut step).expect("candidates belong to a step with a target") =
-                    Target::Ref(r);
-                self.step(step).await
+                    Target::Ref(r.clone());
+                Ok((self.step(step).await?, Some(r)))
             }
         }
     }
@@ -550,7 +550,7 @@ impl<C: Context> Runner<'_, C> {
             Check::Candidates(candidates, visible) => {
                 self.holds_candidates(candidates, *visible).await
             }
-            Check::Exists(candidates) => self.exists(candidates).await,
+            Check::Exists(candidates, besides) => self.exists(candidates, *besides).await,
         }
     }
 
@@ -596,8 +596,8 @@ impl<C: Context> Runner<'_, C> {
     }
 
     /// A saved step's post-condition, which must hold within the default
-    /// wait.
-    async fn post(&self, post: &Post) -> Result<(), Failure> {
+    /// wait. `acted` is the ref of the element the step acted on.
+    async fn post(&self, post: &Post, acted: Option<&str>) -> Result<(), Failure> {
         let waited = match post {
             Post::Url(part) => {
                 let until = Condition::Url(part.clone());
@@ -608,7 +608,17 @@ impl<C: Context> Runner<'_, C> {
                 self.poll(
                     DEFAULT_WAIT,
                     describe_candidates(true),
-                    Check::Exists(candidates),
+                    Check::Exists(candidates, None),
+                )
+                .await
+            }
+            Post::Another(candidates) => {
+                self.poll(
+                    DEFAULT_WAIT,
+                    "an element matching a saved candidate, other than the one the step acted \
+                     on, to be visible"
+                        .into(),
+                    Check::Exists(candidates, acted),
                 )
                 .await
             }
@@ -699,12 +709,18 @@ impl<C: Context> Runner<'_, C> {
         }
     }
 
-    /// Whether some candidate matches a visible element. A post-condition
-    /// only asks that the next step's target exists; whether it is the one
-    /// element is for that step to judge.
-    async fn exists(&self, candidates: &[Candidate]) -> Result<bool, Failure> {
+    /// Whether some candidate matches a visible element, `besides` aside. A
+    /// post-condition only asks that the next step's target exists; whether
+    /// it is the one element is for that step to judge. A candidate whose
+    /// first match is `besides` does not count, even if it matches more.
+    async fn exists(
+        &self,
+        candidates: &[Candidate],
+        besides: Option<&str>,
+    ) -> Result<bool, Failure> {
         for candidate in candidates {
             if let Some((r, _)) = self.find(candidate).await?
+                && besides != Some(r.as_str())
                 && self
                     .ctx
                     .is_visible(self.tab, &r)
@@ -835,8 +851,9 @@ fn navigating(e: &ErrorBody, condition: &Condition) -> bool {
 enum Check<'a> {
     Condition(&'a Condition),
     Candidates(&'a [Candidate], bool),
-    /// Some candidate matches a visible element.
-    Exists(&'a [Candidate]),
+    /// Some candidate matches a visible element, other than the one with
+    /// this ref when there is one.
+    Exists(&'a [Candidate], Option<&'a str>),
 }
 
 impl Check<'_> {
@@ -846,7 +863,7 @@ impl Check<'_> {
     fn navigating(&self, e: &ErrorBody) -> bool {
         match self {
             Check::Condition(condition) => navigating(e, condition),
-            Check::Candidates(..) | Check::Exists(_) => match e.code {
+            Check::Candidates(..) | Check::Exists(..) => match e.code {
                 ErrorCode::Engine => e.message.contains("navigated"),
                 ErrorCode::StaleRef => true,
                 _ => false,
