@@ -1,0 +1,726 @@
+//! Connecting coding agents to this browser's MCP server: which agents are
+//! installed, whether each has the right `clast-browser` entry, and the
+//! changes that put it right. Everything goes through the agent's own CLI
+//! (`claude mcp`, `codex mcp`); their config files are never touched.
+//!
+//! The right entry runs `<link> mcp`, where the link is
+//! `~/.local/bin/clast-browser`, which `scripts/mac-app-install.sh` points at
+//! the installed app's copy. Updating the app then updates what agents run.
+//! An entry for any other program, or one pinning `CLAST_BROWSER_TOKEN` (a
+//! token a reinstall invalidates; joining the window needs none), is wrong.
+//!
+//! The functions block on child processes; run them off the UI thread.
+
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+/// The name the entry is registered under.
+pub const SERVER: &str = "clast-browser";
+const TOKEN_ENV: &str = "CLAST_BROWSER_TOKEN";
+/// The link's directory, when set; otherwise `~/.local/bin`.
+pub const LINK_DIR_ENV: &str = "CLAST_BROWSER_LINK_DIR";
+
+/// A coding agent with an `mcp` subcommand. Add a variant here, then
+/// teach `Agent::get`, `Agent::add` and `Agent::remove` its CLI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agent {
+    Claude,
+    Codex,
+}
+
+impl Agent {
+    pub const ALL: [Agent; 2] = [Agent::Claude, Agent::Codex];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+        }
+    }
+
+    fn program(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+        }
+    }
+
+    fn get_args(self) -> &'static [&'static str] {
+        match self {
+            Agent::Claude => &["mcp", "get", SERVER],
+            Agent::Codex => &["mcp", "get", SERVER, "--json"],
+        }
+    }
+
+    fn add_args(self, link: &Path) -> Vec<OsString> {
+        let head: &[&str] = match self {
+            Agent::Claude => &["mcp", "add", "-s", "user", SERVER, "--"],
+            Agent::Codex => &["mcp", "add", SERVER, "--"],
+        };
+        let mut args: Vec<OsString> = head.iter().map(OsString::from).collect();
+        args.push(link.into());
+        args.push("mcp".into());
+        args
+    }
+
+    fn remove_args(self) -> &'static [&'static str] {
+        match self {
+            // No scope: the CLI removes the entry from whichever scope
+            // `mcp get` found it in (user, local or project).
+            Agent::Claude => &["mcp", "remove", SERVER],
+            Agent::Codex => &["mcp", "remove", SERVER],
+        }
+    }
+
+    fn parse(self, output: &str) -> Option<Entry> {
+        match self {
+            Agent::Claude => parse_claude(output),
+            Agent::Codex => parse_codex(output),
+        }
+    }
+}
+
+/// Where to find agents and the link, and the home directory their CLIs
+/// read. Passed in, so tests need not touch the process environment.
+#[derive(Clone, Debug)]
+pub struct Env {
+    pub path: OsString,
+    pub home: PathBuf,
+    /// The stable path the entry must run.
+    pub link: PathBuf,
+}
+
+impl Env {
+    /// The process's environment. A window started from the Dock has only
+    /// the system `PATH`, so the usual install directories are added.
+    pub fn from_process() -> Option<Env> {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let link_dir = std::env::var_os(LINK_DIR_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/bin"));
+        let mut dirs: Vec<PathBuf> =
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        dirs.extend([
+            home.join(".local/bin"),
+            "/opt/homebrew/bin".into(),
+            "/usr/local/bin".into(),
+        ]);
+        Some(Env {
+            path: std::env::join_paths(dirs).ok()?,
+            link: link_dir.join(SERVER),
+            home,
+        })
+    }
+
+    fn find(&self, program: &str) -> Option<PathBuf> {
+        std::env::split_paths(&self.path)
+            .map(|dir| dir.join(program))
+            .find(|path| {
+                path.metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+    }
+
+    fn run(&self, program: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Output, String> {
+        Command::new(program)
+            .args(args)
+            .env("PATH", &self.path)
+            .env("HOME", &self.home)
+            .current_dir(&self.home)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("could not run {}: {e}", program.display()))
+    }
+
+    fn link_ready(&self) -> bool {
+        self.link.exists()
+    }
+
+    /// What the link reports for `--version`: the build it runs.
+    fn build(&self) -> Option<String> {
+        let out = self.run(&self.link, &["--version"]).ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (out.status.success() && !text.is_empty()).then_some(text)
+    }
+}
+
+/// One registered `clast-browser` entry, as the agent's CLI shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Entry {
+    pub command: String,
+    pub args: Vec<String>,
+    /// Names of the environment variables the entry sets or forwards.
+    pub env: Vec<String>,
+    /// Turned off in the agent's config (Codex's `enabled = false`).
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// Runs another program than the link (or none, for a remote server).
+    Command(String),
+    /// Runs the link without `mcp`.
+    Args(Vec<String>),
+    /// Pins `CLAST_BROWSER_TOKEN`.
+    PinnedToken,
+    /// Registered but turned off, so the agent never starts it.
+    Disabled,
+}
+
+impl Problem {
+    pub fn describe(&self) -> String {
+        match self {
+            Problem::Command(command) if command.is_empty() => {
+                "It does not run a local command".into()
+            }
+            Problem::Command(command) => format!("It runs {command}, not the app's link"),
+            Problem::Args(args) => format!("It runs the link with `{}`, not `mcp`", args.join(" ")),
+            Problem::PinnedToken => {
+                "It pins CLAST_BROWSER_TOKEN, which a reinstall invalidates".into()
+            }
+            Problem::Disabled => "It is turned off, so the agent never starts it".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// The agent's program is not on `PATH`.
+    NotDetected,
+    NotRegistered,
+    Current,
+    NeedsFix(Vec<Problem>),
+    /// The agent's CLI failed or printed what this does not parse.
+    Unknown(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Connect,
+    Fix,
+    Remove,
+}
+
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::Connect => "Connect",
+            Action::Fix => "Fix",
+            Action::Remove => "Remove",
+        }
+    }
+}
+
+/// An agent's state, as the settings view shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub agent: Agent,
+    pub status: Status,
+    /// The path an entry must run.
+    pub link: PathBuf,
+    /// Whether the link exists; without it Connect and Fix have no target.
+    pub link_ready: bool,
+    /// The build the link runs (`clast-browser --version`).
+    pub build: Option<String>,
+}
+
+impl Report {
+    pub fn actions(&self) -> Vec<Action> {
+        match (&self.status, self.link_ready) {
+            (Status::NotRegistered, true) => vec![Action::Connect],
+            (Status::NeedsFix(_), true) => vec![Action::Fix, Action::Remove],
+            (Status::NeedsFix(_), false) | (Status::Current, _) => vec![Action::Remove],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Reads one agent's state through its CLI.
+pub fn report(agent: Agent, env: &Env) -> Report {
+    Report {
+        agent,
+        status: status(agent, env),
+        link: env.link.clone(),
+        link_ready: env.link_ready(),
+        build: env.build(),
+    }
+}
+
+fn status(agent: Agent, env: &Env) -> Status {
+    let Some(program) = env.find(agent.program()) else {
+        return Status::NotDetected;
+    };
+    let out = match env.run(&program, agent.get_args()) {
+        Ok(out) => out,
+        Err(error) => return Status::Unknown(error),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return if stdout.contains("No MCP server named") || stderr.contains("No MCP server named") {
+            Status::NotRegistered
+        } else {
+            Status::Unknown(first_line(&stderr).unwrap_or("the CLI failed").to_owned())
+        };
+    }
+    match agent.parse(&stdout) {
+        Some(entry) => judge(&entry, &env.link),
+        None => Status::Unknown(format!(
+            "could not read `{} mcp get` output",
+            agent.program()
+        )),
+    }
+}
+
+fn first_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+/// Whether `entry` is the one `link` calls for.
+pub fn judge(entry: &Entry, link: &Path) -> Status {
+    let mut problems = Vec::new();
+    if Some(entry.command.as_str()) != link.to_str() {
+        problems.push(Problem::Command(entry.command.clone()));
+    } else if entry.args.first().map(String::as_str) != Some("mcp") {
+        // Options after `mcp`, such as `--engine firefox`, are the user's.
+        problems.push(Problem::Args(entry.args.clone()));
+    }
+    if entry.env.iter().any(|name| name == TOKEN_ENV) {
+        problems.push(Problem::PinnedToken);
+    }
+    if entry.disabled {
+        problems.push(Problem::Disabled);
+    }
+    if problems.is_empty() {
+        Status::Current
+    } else {
+        Status::NeedsFix(problems)
+    }
+}
+
+/// Runs `action` through the agent's CLI. Fix removes the entry, then adds
+/// the right one.
+pub fn act(agent: Agent, action: Action, env: &Env) -> Result<(), String> {
+    let program = env
+        .find(agent.program())
+        .ok_or_else(|| format!("{} is not installed", agent.label()))?;
+    let call = |args: &[OsString]| -> Result<(), String> {
+        let out = env.run(&program, args)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Err(first_line(&stderr)
+            .or_else(|| first_line(&stdout))
+            .unwrap_or("the command failed")
+            .to_owned())
+    };
+    let remove = || {
+        let args: Vec<OsString> = agent.remove_args().iter().map(OsString::from).collect();
+        call(&args)
+    };
+    let add = || {
+        if !env.link_ready() {
+            return Err(format!(
+                "{} does not exist; install the app with scripts/mac-app.sh --install",
+                env.link.display()
+            ));
+        }
+        call(&agent.add_args(&env.link))
+    };
+    match action {
+        Action::Connect => add(),
+        Action::Fix => {
+            if !env.link_ready() {
+                return add();
+            }
+            remove()?;
+            add()
+        }
+        Action::Remove => remove(),
+    }
+}
+
+/// `claude mcp get`: indented `Command:`, `Args:` (space-joined) and an
+/// `Environment:` block of `NAME=value` lines.
+fn parse_claude(text: &str) -> Option<Entry> {
+    let mut entry = Entry::default();
+    let mut seen = false;
+    let mut in_env = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if in_env {
+            if let (true, Some((name, _))) = (line.starts_with("    "), trimmed.split_once('=')) {
+                entry.env.push(name.to_owned());
+                continue;
+            }
+            in_env = false;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Command:") {
+            entry.command = rest.trim().to_owned();
+            seen = true;
+        } else if let Some(rest) = trimmed.strip_prefix("Args:") {
+            entry.args = rest.split_whitespace().map(str::to_owned).collect();
+        } else if trimmed == "Environment:" {
+            in_env = true;
+        } else if trimmed.starts_with("Type:") {
+            seen = true;
+        }
+    }
+    seen.then_some(entry)
+}
+
+/// `codex mcp get --json`; warnings may precede the object.
+fn parse_codex(text: &str) -> Option<Entry> {
+    let value: serde_json::Value = serde_json::from_str(&text[text.find('{')?..]).ok()?;
+    let transport = value.get("transport")?;
+    let strings = |value: Option<&serde_json::Value>| -> Vec<String> {
+        value
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    let mut env: Vec<String> = transport
+        .get("env")
+        .and_then(|v| v.as_object())
+        .into_iter()
+        .flat_map(|map| map.keys().cloned())
+        .collect();
+    env.extend(strings(transport.get("env_vars")));
+    Some(Entry {
+        command: transport
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        args: strings(transport.get("args")),
+        env,
+        disabled: value.get("enabled").and_then(|v| v.as_bool()) == Some(false),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    const LINK: &str = "/home/u/.local/bin/clast-browser";
+
+    fn entry(command: &str, args: &[&str], env: &[&str]) -> Entry {
+        Entry {
+            command: command.into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            env: env.iter().map(|s| s.to_string()).collect(),
+            disabled: false,
+        }
+    }
+
+    #[test]
+    fn judges_entries() {
+        let link = Path::new(LINK);
+        assert_eq!(judge(&entry(LINK, &["mcp"], &[]), link), Status::Current);
+        assert_eq!(
+            judge(&entry(LINK, &["mcp", "--engine", "firefox"], &[]), link),
+            Status::Current
+        );
+        assert_eq!(
+            judge(&entry(LINK, &["mcp"], &["OTHER"]), link),
+            Status::Current
+        );
+        assert_eq!(
+            judge(&entry(LINK, &["mcp"], &[TOKEN_ENV]), link),
+            Status::NeedsFix(vec![Problem::PinnedToken])
+        );
+        let cargo = "/home/u/.cargo/bin/clast-browser-mcp";
+        assert_eq!(
+            judge(&entry(cargo, &[], &[TOKEN_ENV]), link),
+            Status::NeedsFix(vec![Problem::Command(cargo.into()), Problem::PinnedToken])
+        );
+        assert_eq!(
+            judge(&entry(LINK, &[], &[]), link),
+            Status::NeedsFix(vec![Problem::Args(vec![])])
+        );
+    }
+
+    #[test]
+    fn parses_claude_output() {
+        let text = "clast-browser:\n  Scope: User config (available in all your projects)\n  Status: ✘ Failed to connect\n  Type: stdio\n  Command: /a b/clast-browser\n  Args: mcp\n  Environment:\n    CLAST_BROWSER_TOKEN=abc\n    X=1\n\nTo remove this server, run: claude mcp remove clast-browser -s user\n";
+        assert_eq!(
+            parse_claude(text),
+            Some(entry(
+                "/a b/clast-browser",
+                &["mcp"],
+                &["CLAST_BROWSER_TOKEN", "X"]
+            ))
+        );
+        let none = "  Type: stdio\n  Command: /x\n  Args:\n  Environment:\n\nTo remove";
+        assert_eq!(parse_claude(none), Some(entry("/x", &[], &[])));
+        assert_eq!(parse_claude("nonsense"), None);
+    }
+
+    #[test]
+    fn parses_codex_output() {
+        let text = "WARNING: x\n{\"name\":\"clast-browser\",\"transport\":{\"type\":\"stdio\",\"command\":\"/x\",\"args\":[\"mcp\"],\"env\":{\"CLAST_BROWSER_TOKEN\":\"t\"},\"env_vars\":[\"Y\"]}}";
+        assert_eq!(
+            parse_codex(text),
+            Some(entry("/x", &["mcp"], &["CLAST_BROWSER_TOKEN", "Y"]))
+        );
+        let null_env = "{\"transport\":{\"command\":\"/x\",\"args\":[],\"env\":null}}";
+        assert_eq!(parse_codex(null_env), Some(entry("/x", &[], &[])));
+        assert_eq!(parse_codex("{}"), None);
+        let off = "{\"enabled\":false,\"transport\":{\"command\":\"/x\",\"args\":[]}}";
+        assert!(parse_codex(off).unwrap().disabled);
+    }
+
+    #[test]
+    fn actions_follow_status() {
+        let report = |status, link_ready| Report {
+            agent: Agent::Claude,
+            status,
+            link: LINK.into(),
+            link_ready,
+            build: None,
+        };
+        let wrong = Status::NeedsFix(vec![Problem::PinnedToken]);
+        assert!(report(Status::NotDetected, true).actions().is_empty());
+        assert!(
+            report(Status::Unknown("x".into()), true)
+                .actions()
+                .is_empty()
+        );
+        assert_eq!(
+            report(Status::NotRegistered, true).actions(),
+            [Action::Connect]
+        );
+        assert!(report(Status::NotRegistered, false).actions().is_empty());
+        assert_eq!(report(Status::Current, true).actions(), [Action::Remove]);
+        assert_eq!(
+            report(wrong.clone(), true).actions(),
+            [Action::Fix, Action::Remove]
+        );
+        assert_eq!(report(wrong, false).actions(), [Action::Remove]);
+    }
+
+    /// A stand-in `claude` and `codex` that keep one entry in `$HOME` and
+    /// print what the real CLIs print for it.
+    const CLAUDE: &str = r#"#!/bin/sh
+s="$HOME/claude.store"
+[ "$1" = mcp ] || exit 2
+case "$2" in
+get) [ -f "$s" ] || { echo "No MCP server named \"$3\". Run claude mcp add"; exit 1; }
+  echo "$3:"; echo "  Scope: User config (available in all your projects)"
+  echo "  Status: x Failed to connect"; cat "$s"; echo; echo "To remove this server, run: claude mcp remove";;
+remove) [ "$3" = clast-browser ] && [ $# = 3 ] || exit 2
+  [ -f "$s" ] || { echo "No MCP server named x" >&2; exit 1; }; rm "$s";;
+add) shift 2; env=""
+  while [ $# -gt 0 ]; do case "$1" in
+    -s) [ "$2" = user ] || exit 2; shift 2;;
+    -e) env="$env    $2
+"; shift 2;;
+    --) shift; break;;
+    *) name=$1; shift;; esac; done
+  [ "$name" = clast-browser ] || exit 2
+  cmd=$1; shift
+  { echo "  Type: stdio"; echo "  Command: $cmd"; echo "  Args: $*"; echo "  Environment:"; printf %s "$env"; } > "$s";;
+*) exit 2;;
+esac
+"#;
+
+    const CODEX: &str = r#"#!/bin/sh
+s="$HOME/codex.store"
+[ "$1" = mcp ] || exit 2
+case "$2" in
+get) [ -f "$s" ] || { echo "Error: No MCP server named '$3' found." >&2; exit 1; }
+  echo "WARNING: noise" >&2; cat "$s";;
+remove) [ -f "$s" ] || { echo "Error: No MCP server named" >&2; exit 1; }; rm "$s";;
+add) shift 2; name=$1; shift; envj=null
+  while [ $# -gt 0 ]; do case "$1" in
+    --env) envj="{\"${2%%=*}\":\"${2#*=}\"}"; shift 2;;
+    --) shift; break;;
+    *) shift;; esac; done
+  [ "$name" = clast-browser ] || exit 2
+  cmd=$1; shift; a=""; for x in "$@"; do a="$a${a:+,}\"$x\""; done
+  printf '{"name":"clast-browser","enabled":true,"transport":{"type":"stdio","command":"%s","args":[%s],"env":%s,"env_vars":[]}}' "$cmd" "$a" "$envj" > "$s";;
+*) exit 2;;
+esac
+"#;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        env: Env,
+        bin: PathBuf,
+    }
+
+    fn script(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `agents` get a stub on `PATH`; the link exists when `link` is set.
+    fn fixture(agents: &[Agent], link: bool) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        for agent in agents {
+            let body = match agent {
+                Agent::Claude => CLAUDE,
+                Agent::Codex => CODEX,
+            };
+            script(&bin.join(agent.program()), body);
+        }
+        let link_path = home.join(".local/bin/clast-browser");
+        if link {
+            script(
+                &link_path,
+                "#!/bin/sh\n[ \"$1\" = --version ] && echo build-42\n",
+            );
+        }
+        let env = Env {
+            path: format!("{}:/usr/bin:/bin", bin.display()).into(),
+            home,
+            link: link_path,
+        };
+        Fixture {
+            _dir: dir,
+            env,
+            bin,
+        }
+    }
+
+    /// Registers an entry through the stub's own `add`, as a user would.
+    fn seed(fx: &Fixture, agent: Agent, command: &str, token: bool) {
+        let mut args: Vec<OsString> = match agent {
+            Agent::Claude => vec!["mcp", "add", "-s", "user", SERVER],
+            Agent::Codex => vec!["mcp", "add", SERVER],
+        }
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        if token {
+            args.extend(
+                match agent {
+                    Agent::Claude => ["-e", "CLAST_BROWSER_TOKEN=old"],
+                    Agent::Codex => ["--env", "CLAST_BROWSER_TOKEN=old"],
+                }
+                .map(OsString::from),
+            );
+        }
+        args.extend(["--".into(), command.into(), "mcp".into()]);
+        let out = fx.env.run(&fx.bin.join(agent.program()), &args).unwrap();
+        assert!(out.status.success());
+    }
+
+    fn state(fx: &Fixture, agent: Agent) -> Report {
+        report(agent, &fx.env)
+    }
+
+    #[test]
+    fn undetected_agent_has_no_actions() {
+        let fx = fixture(&[Agent::Codex], true);
+        let claude = state(&fx, Agent::Claude);
+        assert_eq!(claude.status, Status::NotDetected);
+        assert!(claude.actions().is_empty());
+        assert!(act(Agent::Claude, Action::Connect, &fx.env).is_err());
+        // The other agent is unaffected.
+        assert_eq!(state(&fx, Agent::Codex).status, Status::NotRegistered);
+    }
+
+    #[test]
+    fn connect_registers_the_link_without_a_token() {
+        for agent in Agent::ALL {
+            let fx = fixture(&[agent], true);
+            let before = state(&fx, agent);
+            assert_eq!(before.status, Status::NotRegistered, "{agent:?}");
+            assert_eq!(before.actions(), [Action::Connect]);
+            assert_eq!(before.build.as_deref(), Some("build-42"));
+
+            act(agent, Action::Connect, &fx.env).unwrap();
+
+            let stored =
+                fs::read_to_string(fx.env.home.join(format!("{}.store", agent.program()))).unwrap();
+            assert!(stored.contains(fx.env.link.to_str().unwrap()), "{stored}");
+            assert!(!stored.contains(TOKEN_ENV), "{stored}");
+            let after = state(&fx, agent);
+            assert_eq!(after.status, Status::Current, "{agent:?}");
+            assert_eq!(after.actions(), [Action::Remove]);
+        }
+    }
+
+    #[test]
+    fn fix_replaces_a_pinned_token() {
+        for agent in Agent::ALL {
+            let fx = fixture(&[agent], true);
+            seed(&fx, agent, fx.env.link.to_str().unwrap(), true);
+            let wrong = state(&fx, agent);
+            assert_eq!(
+                wrong.status,
+                Status::NeedsFix(vec![Problem::PinnedToken]),
+                "{agent:?}"
+            );
+            assert_eq!(wrong.actions(), [Action::Fix, Action::Remove]);
+
+            act(agent, Action::Fix, &fx.env).unwrap();
+            assert_eq!(state(&fx, agent).status, Status::Current, "{agent:?}");
+        }
+    }
+
+    #[test]
+    fn fix_replaces_a_cargo_install() {
+        for agent in Agent::ALL {
+            let fx = fixture(&[agent], true);
+            let cargo = "/home/u/.cargo/bin/clast-browser-mcp";
+            seed(&fx, agent, cargo, true);
+            assert_eq!(
+                state(&fx, agent).status,
+                Status::NeedsFix(vec![Problem::Command(cargo.into()), Problem::PinnedToken]),
+                "{agent:?}"
+            );
+            act(agent, Action::Fix, &fx.env).unwrap();
+            assert_eq!(state(&fx, agent).status, Status::Current, "{agent:?}");
+        }
+    }
+
+    #[test]
+    fn fix_turns_a_disabled_codex_entry_back_on() {
+        let fx = fixture(&[Agent::Codex], true);
+        act(Agent::Codex, Action::Connect, &fx.env).unwrap();
+        let store = fx.env.home.join("codex.store");
+        let on = fs::read_to_string(&store).unwrap();
+        fs::write(&store, on.replace("\"enabled\":true", "\"enabled\":false")).unwrap();
+        assert_eq!(
+            state(&fx, Agent::Codex).status,
+            Status::NeedsFix(vec![Problem::Disabled])
+        );
+        act(Agent::Codex, Action::Fix, &fx.env).unwrap();
+        assert_eq!(state(&fx, Agent::Codex).status, Status::Current);
+    }
+
+    #[test]
+    fn remove_unregisters() {
+        for agent in Agent::ALL {
+            let fx = fixture(&[agent], true);
+            act(agent, Action::Connect, &fx.env).unwrap();
+            act(agent, Action::Remove, &fx.env).unwrap();
+            assert_eq!(state(&fx, agent).status, Status::NotRegistered, "{agent:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_link_nothing_points_at_it() {
+        let fx = fixture(&[Agent::Claude], false);
+        let before = state(&fx, Agent::Claude);
+        assert_eq!(before.status, Status::NotRegistered);
+        assert!(before.actions().is_empty());
+        assert_eq!(before.build, None);
+        let error = act(Agent::Claude, Action::Connect, &fx.env).unwrap_err();
+        assert!(error.contains("mac-app.sh --install"), "{error}");
+    }
+}

@@ -6,6 +6,10 @@
 # Asks before installing, and before replacing an existing copy, unless --yes
 # is given. Refuses while the installed app is open. `dir` defaults to
 # /Applications.
+#
+# Then links `clast-browser` in $CLAST_BROWSER_LINK_DIR (default
+# ~/.local/bin) to the installed app's copy, replacing an older link. A
+# regular file at that path is never replaced.
 set -euo pipefail
 
 yes=0
@@ -15,7 +19,12 @@ if [ "${1:-}" = --yes ]; then
 fi
 app=${1:?usage: mac-app-install.sh [--yes] <app> [dir]}
 dir=${2:-/Applications}
+[ -d "$dir" ] || { echo "mac-app-install.sh: no directory $dir" >&2; exit 1; }
+# Absolute, so the link resolves from anywhere.
+dir=$(cd "$dir" && pwd)
 dest="$dir/Clast Browser.app"
+link_dir=${CLAST_BROWSER_LINK_DIR:-$HOME/.local/bin}
+link="$link_dir/clast-browser"
 [ -d "$app" ] || { echo "mac-app-install.sh: no app at $app" >&2; exit 1; }
 
 if [ "$yes" = 0 ]; then
@@ -40,6 +49,11 @@ if pgrep -f "$dest/Contents/MacOS/clast-browser-shell" >/dev/null; then
 fi
 [ -w "$dir" ] || { echo "mac-app-install.sh: cannot write to $dir" >&2; exit 1; }
 
+if [ -e "$link" ] && [ ! -L "$link" ]; then
+  echo "mac-app-install.sh: $link is not a link; move it away, then run again" >&2
+  exit 1
+fi
+
 # Copy beside the old app first, so a failed copy leaves it in place.
 staging="$dir/.Clast Browser.app.installing"
 rm -rf "$staging"
@@ -47,6 +61,9 @@ ditto "$app" "$staging"
 rm -rf "$dest"
 mv "$staging" "$dest"
 echo "installed $dest"
+mkdir -p "$link_dir"
+ln -sfn "$dest/Contents/MacOS/clast-browser" "$link"
+echo "linked $link"
 
 # Quitting the app leaves its service running, now on the replaced binary.
 # Builds before #928 ran it as clast-browserd.

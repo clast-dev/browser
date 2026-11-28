@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clast_browser_sdk::{Client, Gesture, Origin, Snapshot, Tab, Unit};
+use clast_browser_shell::agents::{Action, Agent, Status};
 use clast_browser_shell::{AGENT_CURSOR_FILE, Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, Window, WindowHandle};
 use gpui_component::Root;
@@ -320,6 +321,8 @@ async fn check_settings_view(
     .await;
     gear_at_foot(cx, &chrome, &shell, SIDEBAR_WIDTH, "gear-0-tabs").await;
 
+    agent_apps_connect_and_fix(cx, window, &chrome, &shell).await;
+
     agent_cursor_follows_the_view(
         cx,
         window,
@@ -330,6 +333,114 @@ async fn check_settings_view(
         runtime,
     )
     .await;
+}
+
+/// A stand-in `claude` keeping one entry in `$CLAST_STUB_DIR`, printing
+/// what `claude mcp get` prints for it.
+const STUB_CLAUDE: &str = r#"#!/bin/sh
+s="$CLAST_STUB_DIR/claude.store"
+case "$2" in
+get) [ -f "$s" ] || { echo "No MCP server named \"$3\"."; exit 1; }
+  echo "$3:"; echo "  Type: stdio"; cat "$s";;
+remove) rm -f "$s";;
+add) shift 2; env=""
+  while [ $# -gt 0 ]; do case "$1" in
+    -s) shift 2;; -e) env="$env    $2
+"; shift 2;; --) shift; break;; *) shift;; esac; done
+  cmd=$1; shift
+  { echo "  Command: $cmd"; echo "  Args: $*"; echo "  Environment:"; printf %s "$env"; } > "$s";;
+esac
+"#;
+
+/// Points the agent apps at stand-ins before the shell reads them: a
+/// `claude` that starts with a stale entry, and a link. Returns the stub
+/// directory.
+fn stub_agents() -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap().keep();
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, STUB_CLAUDE).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = dir.join("link/clast-browser");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::fs::write(&link, "#!/bin/sh\necho build-native\n").unwrap();
+    std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.join("claude.store"),
+        "  Command: /home/u/.cargo/bin/clast-browser-mcp\n  Args:\n  Environment:\n    CLAST_BROWSER_TOKEN=old\n",
+    )
+    .unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
+    // SAFETY: before the application starts any thread that reads them.
+    unsafe {
+        std::env::set_var("PATH", path);
+        std::env::set_var("CLAST_STUB_DIR", &dir);
+        std::env::set_var("CLAST_BROWSER_LINK_DIR", link.parent().unwrap());
+    }
+    dir
+}
+
+/// The Agents section reads the agents through their CLIs; Fix replaces the
+/// stale entry with the link and no token, off the UI thread.
+async fn agent_apps_connect_and_fix(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    chrome: &NSView,
+    shell: &Entity<Shell>,
+) {
+    let stub = PathBuf::from(std::env::var_os("CLAST_STUB_DIR").unwrap());
+    let foot = chrome.bounds().size.height - GEAR_FROM_BOTTOM;
+    click(chrome, SIDEBAR_WIDTH / 2., foot);
+    wait_for(cx, "the gear to open settings", |cx| {
+        settings_open(cx, shell).then_some(())
+    })
+    .await;
+    window
+        .update(cx, |_, _, cx| {
+            shell.update(cx, |shell, cx| shell.show_agent_apps(cx))
+        })
+        .unwrap();
+    let claude = |cx: &mut AsyncApp| {
+        cx.read_entity(shell, |shell, _| {
+            shell
+                .agent_reports()?
+                .into_iter()
+                .find(|report| report.agent == Agent::Claude)
+        })
+    };
+    let report = wait_for(cx, "the agents to be read", claude).await;
+    assert!(matches!(report.status, Status::NeedsFix(_)), "{report:?}");
+    assert_eq!(report.build.as_deref(), Some("build-native"));
+    assert_eq!(report.actions(), [Action::Fix, Action::Remove]);
+    capture(cx, &chrome.window().unwrap(), "settings-agents-needs-fix").await;
+
+    window
+        .update(cx, |_, _, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.change_agent(Agent::Claude, Action::Fix, cx)
+            })
+        })
+        .unwrap();
+    let report = wait_for(cx, "Fix to finish", |cx| {
+        claude(cx).filter(|report| report.status == Status::Current)
+    })
+    .await;
+    assert_eq!(report.actions(), [Action::Remove]);
+    let stored = std::fs::read_to_string(stub.join("claude.store")).unwrap();
+    assert!(stored.contains("link/clast-browser"), "{stored}");
+    assert!(!stored.contains("CLAST_BROWSER_TOKEN"), "{stored}");
+    capture(cx, &chrome.window().unwrap(), "settings-agents-connected").await;
+
+    click(chrome, SIDEBAR_WIDTH / 2., foot);
+    wait_for(cx, "the tabs to come back", |cx| {
+        (!settings_open(cx, shell)).then_some(())
+    })
+    .await;
+    println!("ok agent_apps_fix_replaces_a_stale_entry");
 }
 
 /// The agent hovers the pad; returns the client.
@@ -450,6 +561,7 @@ async fn agent_cursor_follows_the_view(
 pub(crate) fn run() {
     let focus_tests = crate::native_focus::focus_tests_enabled();
     let activation_watch = (!focus_tests).then(crate::native_focus::ActivationWatch::start);
+    stub_agents();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
     let socket = endpoint.socket.clone();

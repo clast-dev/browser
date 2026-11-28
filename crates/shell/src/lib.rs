@@ -1,6 +1,7 @@
 //! Browser chrome state and its SDK session.
 #![cfg(unix)]
 
+pub mod agents;
 pub mod instance;
 pub mod launch;
 pub mod login;

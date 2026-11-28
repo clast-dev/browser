@@ -38,7 +38,7 @@ pub use clast_browser_protocol::{
     Snapshot, SnapshotScope, Step, Target, TraceSummary, Untrusted, Usage, WORKFLOW_DEADLINE_MS,
     WorkflowReport, WorkflowStep, WorkspaceEngine, same_page,
 };
-pub use clast_browser_protocol::{BrowserMode, CloseReason, ReplyIdentity};
+pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 pub use clast_browser_protocol::{DevServer, DevServerProject};
