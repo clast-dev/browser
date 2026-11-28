@@ -90,6 +90,9 @@ pub(super) enum WatchUpdate {
     Driving,
     /// The service refused the person's input; the tab is not driven.
     DriveFailed(String),
+    /// The input landed and opened a dialog the view cannot show; the tab
+    /// stays driven. True when it was the input that took the tab.
+    Dialog(bool, String),
     /// The stream ended: the tab closed, its session ended, or the service
     /// refused or went away.
     Ended(String),
@@ -156,6 +159,11 @@ impl Stream {
                             };
                             match sent.await {
                                 Ok(()) => first.then_some(WatchUpdate::Driving),
+                                // The input landed and the page opened a
+                                // dialog: the person keeps the tab.
+                                Err(clast_browser_sdk::Error::DialogOpened(dialog)) => {
+                                    Some(WatchUpdate::Dialog(first, dialog_notice(dialog.kind)))
+                                }
                                 Err(error) => {
                                     driver = None;
                                     Some(WatchUpdate::DriveFailed(drive_failed(&error)))
@@ -201,6 +209,17 @@ fn ended_message(error: &clast_browser_sdk::Error) -> String {
         Some(ErrorCode::UnknownSession) => "The watched session ended.".into(),
         _ => format!("Watching stopped: {error}"),
     }
+}
+
+fn dialog_notice(kind: clast_browser_sdk::DialogKind) -> String {
+    use clast_browser_sdk::DialogKind;
+    let kind = match kind {
+        DialogKind::Alert => "an alert",
+        DialogKind::Confirm => "a confirm dialog",
+        DialogKind::Prompt => "a prompt",
+        DialogKind::BeforeUnload => "a leave-page dialog",
+    };
+    format!("The page opened {kind}. Hand the tab back so an agent can answer it.")
 }
 
 fn drive_failed(error: &clast_browser_sdk::Error) -> String {
@@ -506,6 +525,10 @@ impl Shell {
                 }
             }
             WatchUpdate::Driving => watching.driving = true,
+            WatchUpdate::Dialog(took, message) => {
+                watching.driving |= took;
+                self.error = Some(message);
+            }
             WatchUpdate::DriveFailed(message) => {
                 watching.driving = false;
                 self.watch_view.blur();
