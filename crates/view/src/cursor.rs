@@ -247,6 +247,12 @@ fn overlay(id: u64) -> Option<Rc<Overlay>> {
     OVERLAYS.with(|overlays| overlays.borrow().get(&id).cloned())
 }
 
+/// The settings the host's overlay draws with: its file as last read,
+/// which happens while the cursor shows.
+pub(crate) fn drawn_settings(views: &HostedViews) -> Option<clast_browser_cursor::Settings> {
+    overlay(views.cursor.id).map(|overlay| *overlay.settings.borrow().settings())
+}
+
 define_class!(
     // SAFETY: NSView permits subclassing and all access is on AppKit's thread.
     #[unsafe(super(NSView))]
@@ -519,12 +525,13 @@ impl Overlay {
         self.warm();
         let web = views.context.view(mtm, &page).ok();
         let window = self.view.window();
-        let here = web
-            .zip(window)
-            .filter(|(web, window)| web.window().as_deref() == Some(&**window));
+        let here = web.zip(window).filter(|(web, window)| {
+            web.window().as_deref() == Some(&**window) && !web.isHiddenOrHasHiddenAncestor()
+        });
         if here.is_none() {
-            // The page is in no window, or in another one: its cursor does
-            // not stay behind here. Drawn again when the page is back.
+            // The page is in no window, in another one, or hidden while the
+            // app shows something in its place: its cursor does not stay
+            // behind here. Drawn again when the page is back.
             self.view.setHidden(true);
             self.dirty.set(true);
         }

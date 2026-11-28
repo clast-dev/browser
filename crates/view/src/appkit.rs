@@ -186,6 +186,12 @@ impl AppKitHost {
         self.views.upgrade()?.cursor.shown()
     }
 
+    /// The settings the agent cursor draws with, once its view exists: the
+    /// settings file as last read, which happens while the cursor shows.
+    pub fn agent_cursor_settings(&self) -> Option<clast_browser_cursor::Settings> {
+        crate::cursor::drawn_settings(&*self.views.upgrade()?)
+    }
+
     /// The agents' recent actions on `tab` and how each ended, newest
     /// first. A closed tab's log is gone.
     pub fn agent_actions(&self, tab: &Tab) -> Vec<AgentAction> {
