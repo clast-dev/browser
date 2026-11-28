@@ -131,7 +131,7 @@ async fn open_window(
 }
 
 #[tokio::test]
-async fn a_grant_of_a_window_that_quit_is_forgotten() {
+async fn a_grant_outlives_the_window_it_joined() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();
     let (service, owner) = Service::new(FakeEngine, state.join("files"));
@@ -148,12 +148,11 @@ async fn a_grant_of_a_window_that_quit_is_forgotten() {
     assert_eq!(finished(first).await.0, 0);
 
     // The window quits while the service keeps running, and a new one
-    // opens: the next run asks the new window instead of the old one.
+    // opens: the grant still reaches the agent's own workspace (#21), so
+    // the next run asks nobody.
     drop((host, requests, person));
-    let (_host, mut requests, mut person) = open_window(&socket, &mut owner).await;
-    let again = run(state, &["tabs"]).await;
-    let asked = request(&mut requests).await.expect("asks the new window");
-    person.answer_join(asked, true).await.unwrap();
-    let (code, _, err) = finished(again).await;
+    let (_host, mut requests, _person) = open_window(&socket, &mut owner).await;
+    let (code, _, err) = finished(run(state, &["tabs"]).await).await;
     assert_eq!(code, 0, "{err}");
+    assert_eq!(request(&mut requests).await, None, "no new request");
 }

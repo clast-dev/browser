@@ -324,6 +324,24 @@ impl Drop for Unstarted {
     }
 }
 
+/// Revokes an approved join grant whose workspace never became reachable,
+/// unless disarmed once its token works.
+struct Unjoined<'a>(&'a pairing::Pairing, Option<String>);
+
+impl Unjoined<'_> {
+    fn disarm(mut self) {
+        self.1 = None;
+    }
+}
+
+impl Drop for Unjoined<'_> {
+    fn drop(&mut self) {
+        if let Some(grant) = self.1.take() {
+            let _ = self.0.revoke(&grant);
+        }
+    }
+}
+
 /// Waits until a workspace has started; its failure otherwise.
 async fn started(mut startup: tokio::sync::watch::Receiver<Startup>) -> Result<(), ErrorBody> {
     let gone = || err(ErrorCode::Engine, "the workspace ended while it started");
@@ -436,7 +454,10 @@ struct WorkspaceEntry<C> {
     /// waits for it, so a token never precedes a host that can serve it.
     startup: tokio::sync::watch::Sender<Startup>,
     /// Who may ask to join, who is asking, and the grants approved.
-    pairing: pairing::Pairing,
+    pairing: Arc<pairing::Pairing>,
+    /// For an agent's own workspace made by a join (#21): the joined
+    /// window's pairing, which lists and revokes its grant.
+    admitted_by: std::sync::OnceLock<Arc<pairing::Pairing>>,
     /// File contents staged for `upload`.
     uploads: uploads::Uploads,
     /// What became of the changes its clients sent with action ids.
@@ -468,6 +489,12 @@ impl Recorded {
 }
 
 impl<C> WorkspaceEntry<C> {
+    /// The pairing that holds this workspace's join grants: the joined
+    /// window's for an agent's own workspace, else its own.
+    fn admitted_by(&self) -> &pairing::Pairing {
+        self.admitted_by.get().unwrap_or(&self.pairing)
+    }
+
     /// Whether the session must not settle now: a person controls or
     /// watches one of its tabs, one of its tabs is being recorded, or its
     /// agent waits for the person (#911).
@@ -1758,7 +1785,7 @@ impl<E: Engine> Service<E> {
         };
         // A grant revoked between the lookup and here has no watch left.
         let revoked = match &grant {
-            Grant::Workspace(w, Access::Paired(id)) => match w.pairing.watch(id) {
+            Grant::Workspace(w, Access::Paired(id)) => match w.admitted_by().watch(id) {
                 Some(revoked) => Some(revoked),
                 None => return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await,
             },
@@ -4254,7 +4281,8 @@ impl<E: Engine> Service<E> {
                 _ => Some(Ok(())),
             })
             .0,
-            pairing: pairing::Pairing::default(),
+            pairing: Arc::default(),
+            admitted_by: std::sync::OnceLock::new(),
             uploads: uploads::Uploads::default(),
             receipts: receipts::Receipts::default(),
             workflows: AtomicUsize::default(),
@@ -4591,10 +4619,23 @@ impl<E: Engine> Service<E> {
         if !ws.session.close() {
             return;
         }
-        self.grants
-            .write()
-            .await
-            .retain(|_, g| !matches!(g, Grant::Workspace(w, _) if Arc::ptr_eq(w, ws)));
+        let mut joined = Vec::new();
+        self.grants.write().await.retain(|_, g| match g {
+            Grant::Workspace(w, access) if Arc::ptr_eq(w, ws) => {
+                if let Access::Paired(id) = access {
+                    joined.push(id.clone());
+                }
+                false
+            }
+            _ => true,
+        });
+        // An agent's own workspace takes its grant out of the joined
+        // window's list as it ends.
+        if ws.admitted_by.get().is_some() {
+            for id in joined {
+                let _ = ws.admitted_by().revoke(&id);
+            }
+        }
         // Its color is free now, and kept a while for its key's next session.
         if let Some(key) = ws.session.key() {
             lock(&self.recent_colors).freed(key, ws.session.identity().color);
@@ -4719,6 +4760,59 @@ impl<E: Engine> Service<E> {
         }
     }
 
+    /// Gives an agent whose join to `window` was approved as `grant` its
+    /// own workspace (#21), reached by `token`: a WebKit workspace the Mac
+    /// app hosts when this service can make one, else one on the service's
+    /// engine. It never sees the window's tabs, cookies or storage, nor
+    /// another agent's. The grant stays in the window's list, and revoking
+    /// it ends the workspace.
+    async fn join_own_workspace(
+        &self,
+        window: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        grant: String,
+        token: String,
+    ) -> Result<Reply, ErrorBody> {
+        // Until the token works, a failed or abandoned start takes the
+        // grant back out of the window's list.
+        let unjoined = Unjoined(&window.pairing, Some(grant.clone()));
+        let engine = lock(&self.webkit)
+            .is_some()
+            .then_some(WorkspaceEngine::Webkit);
+        let made = self
+            .create_keyed_workspace(engine, Some(Provenance::Explicit), None)
+            .await?;
+        let Reply::Workspace {
+            workspace,
+            token: own,
+            ..
+        } = made
+        else {
+            return Err(err(ErrorCode::Engine, "no workspace was made"));
+        };
+        let mut grants = self.grants.write().await;
+        let Some(Grant::Workspace(entry, _)) = grants.get(&digest(&own)).cloned() else {
+            return Err(err(ErrorCode::Engine, "the workspace ended as it started"));
+        };
+        let _ = entry.admitted_by.set(window.pairing.clone());
+        if window.pairing.watch(&grant).is_none() {
+            // Revoked while the workspace started.
+            drop(grants);
+            self.begin_end(&entry);
+            self.close_session(&entry).await;
+            return Err(err(ErrorCode::JoinDenied, "the grant was revoked"));
+        }
+        grants.insert(
+            digest(&token),
+            Grant::Workspace(entry, Access::Paired(grant.clone())),
+        );
+        unjoined.disarm();
+        Ok(Reply::Joined {
+            workspace,
+            grant,
+            token,
+        })
+    }
+
     /// Serves a pairing connection's request.
     async fn pair(&self, op: Op) -> Result<Reply, ErrorBody> {
         let all = workspaces(&*self.grants.read().await);
@@ -4759,24 +4853,9 @@ impl<E: Engine> Service<E> {
                     .load(std::sync::atomic::Ordering::Relaxed)
                 {
                     let approval = self.mint_grant();
-                    let (grant, token, d) = (
-                        approval.grant.clone(),
-                        approval.token.clone(),
-                        approval.digest,
-                    );
-                    // As for an answered request: the token works before
-                    // the host hears of the join.
-                    let mut grants = self.grants.write().await;
+                    let (grant, token) = (approval.grant.clone(), approval.token.clone());
                     w.pairing.admit(name, approval, &announce)?;
-                    grants.insert(
-                        d,
-                        Grant::Workspace(w.clone(), Access::Paired(grant.clone())),
-                    );
-                    return Ok(Reply::Joined {
-                        workspace,
-                        grant,
-                        token,
-                    });
+                    return self.join_own_workspace(&w, grant, token).await;
                 }
                 let mut waiting = w.pairing.ask(name, &announce)?;
                 let timeout = *lock(&self.join_timeout);
@@ -4794,11 +4873,10 @@ impl<E: Engine> Service<E> {
                         .unwrap_or(pairing::Answer::HostGone),
                 };
                 match answer {
-                    pairing::Answer::Allow { grant, token } => Ok(Reply::Joined {
-                        workspace,
-                        grant,
-                        token,
-                    }),
+                    pairing::Answer::Allow { grant, token } => {
+                        drop(waiting);
+                        self.join_own_workspace(&w, grant, token).await
+                    }
                     pairing::Answer::Deny => {
                         Err(err(ErrorCode::JoinDenied, "the person denied the request"))
                     }
@@ -4851,27 +4929,28 @@ impl<E: Engine> Service<E> {
                 request,
                 allow: true,
             } => {
+                // The requester's own workspace is made on its side
+                // ([`Service::join_own_workspace`]): its start must not hold
+                // up the host that may be the one to attach it.
                 let approval = self.mint_grant();
-                let (grant, d) = (approval.grant.clone(), approval.digest);
-                // The grant is recorded and its token works before anyone
-                // hears of the approval: the requester cannot connect with
-                // the token until this lock is released.
-                let mut grants = self.grants.write().await;
-                match ws.pairing.answer(*request, Some(approval), &announce) {
-                    Ok(true) => {
-                        grants.insert(d, Grant::Workspace(ws.clone(), Access::Paired(grant)));
-                        Ok(Reply::Done)
-                    }
-                    Ok(false) => Ok(Reply::Done),
-                    Err(e) => Err(e),
-                }
+                ws.pairing
+                    .answer(*request, Some(approval), &announce)
+                    .map(|_| Reply::Done)
             }
             Op::ListGrants => Ok(Reply::Grants {
                 grants: ws.pairing.grants(),
             }),
             Op::RevokeGrant { grant } => match ws.pairing.revoke(grant) {
                 Ok(d) => {
-                    self.grants.write().await.remove(&d);
+                    let removed = self.grants.write().await.remove(&d);
+                    // The agent's own workspace ends with its grant, at
+                    // once: a revoke has no Undo to wait for.
+                    if let Some(Grant::Workspace(own, _)) = removed
+                        && !Arc::ptr_eq(&own, ws)
+                    {
+                        self.begin_end(&own);
+                        self.close_session(&own).await;
+                    }
                     Ok(Reply::Done)
                 }
                 Err(e) => Err(e),

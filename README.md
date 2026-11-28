@@ -504,8 +504,9 @@ With the Clast Browser window open, the CLI needs no token: its first run
 joins the window and acts there (see [Joining](#joining-by-approval) for
 the Allow prompt you can turn on). It keeps the
 grant in `<state dir>/cli-grant` (readable by you only), so later runs do
-not ask again. A grant revoked in **File → Manage Approved Agents**, or one
-of a window that is gone, is forgotten and the next run asks again. With no
+not ask again, also after the window it joined quits. A grant revoked in
+**File → Manage Approved Agents**, or one whose session ended, is forgotten
+and the next run asks again. With no
 window open, a run without a token fails instead of using a new, empty
 workspace. For a headless workspace of its own, export a token:
 
@@ -1458,6 +1459,13 @@ An agent with no token asks to join the window a person is looking at.
 When several windows are accepting requests, MCP picks the one that was
 focused most recently.
 
+An approved agent gets a workspace of its own, a session like any other:
+on macOS a WebKit workspace the app hosts, with its own cookies and
+storage; on a service that reaches no app, one on the service's engine.
+It never sees the window's tabs or another agent's. Revoking its grant
+ends that session, and ending the session takes the grant off the window's
+list.
+
 By default (`sessions.auto_allow_join = "on"`) the join is granted at once
 and the window shows a short notice naming the agent. The prompt protects
 nothing: the socket and `owner-token` are readable only by your macOS user,
@@ -1490,9 +1498,10 @@ events on its subscription (agents' subscriptions never do), and answers
 with `answer_join`. A request
 ends `host_gone` when no host subscription is left or the advertising
 connection closes, and ends when its asker hangs up. `list_grants` and
-`revoke_grant` manage approved agents; revoking closes the grant's connections
-and its token stops working. A grant reaches the workspace like the workspace
-token and survives reconnects until revoked.
+`revoke_grant` manage approved agents; revoking closes the grant's connections,
+its token stops working and the agent's session ends. A grant reaches the
+agent's own workspace (`request_join` names it) and survives reconnects
+until revoked or until that session ends.
 
 - No host, or a call that never reached it: `host_unavailable` (retry later).
 - A change (navigate, back, forward, reload, click, type, open or close a

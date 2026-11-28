@@ -357,34 +357,17 @@ async fn mcp_joins_the_focused_host_and_reuses_its_grant_on_reconnect() {
     let request = focused.request().await;
     assert!(focused.requests.list_tabs().await.unwrap().is_empty());
     focused.requests.answer_join(request, true).await.unwrap();
-    let call = focused.next_open().await;
-    focused
-        .sender
-        .reply(call, 1, Ok(HostResult::Done))
-        .await
-        .unwrap();
     let reply = mcp.recv("open in the approved workspace").await;
     assert_eq!(reply["id"], open);
     assert_ne!(reply["result"]["isError"], true, "{reply}");
-    let tabs = focused.requests.list_tabs().await.unwrap();
-    assert_eq!(tabs.len(), 1);
+    // #21: the tab opened in the agent's own workspace, not a window's.
+    assert!(focused.requests.list_tabs().await.unwrap().is_empty());
     assert!(other.requests.list_tabs().await.unwrap().is_empty());
 
-    let cancelled = start_tool(&mut mcp, "open").await;
-    focused.next_open().await;
-    mcp.send(json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/cancelled",
-        "params": { "requestId": cancelled },
-    }))
-    .await;
     let result = tokio::time::timeout(PAIRING_WAIT, mcp.ok("tabs", json!({})))
         .await
-        .expect("reconnect does not ask for approval again");
-    assert!(
-        result.contains(&format!("tab {} at ", tabs[0].tab.0)),
-        "{result}"
-    );
+        .expect("a later call does not ask for approval again");
+    assert!(result.contains("tab t1 at "), "{result}");
     assert_eq!(focused.requests.list_grants().await.unwrap().len(), 1);
 }
 
@@ -403,15 +386,10 @@ async fn with_auto_allow_join_mcp_joins_the_shell_with_no_click() {
     let grants = shown.requests.list_grants().await.unwrap();
     assert_eq!(grants.len(), 1);
     assert_eq!(grant, grants[0].grant);
-    let call = shown.next_open().await;
-    shown
-        .sender
-        .reply(call, 1, Ok(HostResult::Done))
-        .await
-        .unwrap();
-    let reply = mcp.recv("open in the joined workspace").await;
+    let reply = mcp.recv("open in the joined agent's workspace").await;
     assert_eq!(reply["id"], open);
     assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert!(shown.requests.list_tabs().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2169,12 +2147,6 @@ async fn run_saved_is_refused_for_a_paired_agent() {
     let open = start_tool(&mut mcp, "open").await;
     let request = focused.request().await;
     focused.requests.answer_join(request, true).await.unwrap();
-    let call = focused.next_open().await;
-    focused
-        .sender
-        .reply(call, 1, Ok(HostResult::Done))
-        .await
-        .unwrap();
     let reply = mcp.recv("open in the approved workspace").await;
     assert_eq!(reply["id"], open);
     let err = mcp.err("run_saved", json!({ "name": "absent" })).await;

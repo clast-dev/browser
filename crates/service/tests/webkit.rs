@@ -90,6 +90,46 @@ async fn a_running_app_hosts_the_workspace_and_no_client_gets_its_host_token() {
 }
 
 #[tokio::test]
+async fn a_joined_agent_gets_its_own_webkit_workspace_from_the_app() {
+    let env = start().await;
+    env.service
+        .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
+    // The person's window: a workspace whose host made it joinable.
+    let window = env.owner().await.create_workspace().await.unwrap();
+    let _requests = Client::connect(&env.socket, &window.host_token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
+    let mut host = Client::connect(&env.socket, &window.host_token)
+        .await
+        .unwrap();
+    host.set_joinable(Some("Clast Browser")).await.unwrap();
+    let attached = fake_app(
+        UnixListener::bind(env.instance()).unwrap(),
+        env.socket.clone(),
+    );
+
+    let mut pairing = Client::pair(&env.socket).await.unwrap();
+    let joined = pairing
+        .request_join(&window.workspace, "agent")
+        .await
+        .unwrap();
+    let _app = attached.await.unwrap();
+    assert_ne!(joined.workspace, window.workspace);
+    let agent = Client::connect(&env.socket, &joined.token).await.unwrap();
+    let own = clast_browser_sdk::Role::Workspace {
+        workspace: joined.workspace.clone(),
+    };
+    assert_eq!(
+        agent.role(),
+        &own,
+        "the app hosts the agent's own workspace"
+    );
+}
+
+#[tokio::test]
 async fn with_no_app_running_the_service_starts_one_windowless() {
     let env = start().await;
     let marker = env.dir.path().join("started");

@@ -620,7 +620,7 @@ async fn a_disconnect_releases_the_holders_keys() {
 }
 
 #[tokio::test]
-async fn revoking_a_grant_releases_the_keys_its_connection_holds() {
+async fn a_joined_agent_holds_no_keys_in_the_windows_tabs() {
     let env = start().await;
     let mut requests = Client::connect(&env.socket, &env.grant.host_token)
         .await
@@ -645,16 +645,16 @@ async fn revoking_a_grant_releases_the_keys_its_connection_holds() {
     };
     host.answer_join(request, true).await.unwrap();
     let joined = asking.await.unwrap().unwrap();
+    // #21: a joined agent acts in its own workspace, so it can hold no
+    // key in the window's tab; the window's agent can.
     let mut agent = Client::connect(&env.socket, &joined.token).await.unwrap();
-    agent.key_down(&env.tab, "Shift").await.unwrap();
-    let mut other = env.client().await;
     assert_eq!(
-        code(other.key_down(&env.tab, "b").await),
-        Some(ErrorCode::InputBusy)
+        code(agent.key_down(&env.tab, "Shift").await),
+        Some(ErrorCode::UnknownTab)
     );
-
+    let mut other = env.client().await;
+    other.key_down(&env.tab, "Shift").await.unwrap();
     host.revoke_grant(&joined.grant).await.unwrap();
-    env.saw("release_keys t1 ShiftLeft").await;
     other.key_down(&env.tab, "b").await.unwrap();
 }
 

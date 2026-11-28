@@ -2,9 +2,9 @@
 //! (#952): the CLI asks to join the most recently focused Clast Browser
 //! window, as the MCP server does, and the person clicks Allow there. The
 //! grant is kept in `<state dir>/cli-grant` (mode 0600), so later runs act
-//! in the same window without asking. A grant the person revoked in
-//! Manage Approved Agents, or one of a window that is gone, is forgotten
-//! and the next run asks again.
+//! in the agent's own workspace without asking (#21). A grant the person
+//! revoked in Manage Approved Agents, or one whose session ended, is
+//! forgotten and the next run asks again.
 
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -36,19 +36,13 @@ pub(crate) async fn shell_token(endpoint: &Endpoint, name: &str) -> Result<Optio
         },
         None => None,
     };
-    let mut pairing = Client::pair(&endpoint.socket).await?;
-    let discovery = pairing.list_joinable().await?;
-    // A window's workspace stays joinable only while that window is
-    // connected: a grant of a window that quit (or that stopped taking
-    // agents) still authorizes, but no longer reaches the window.
-    if let Some((workspace, token)) = kept
-        && discovery
-            .workspaces
-            .iter()
-            .any(|w| w.workspace == workspace)
-    {
+    // A grant reaches the agent's own workspace (#21) until the person
+    // revokes it or that session ends, whichever window it joined.
+    if let Some((_, token)) = kept {
         return Ok(Some(token));
     }
+    let mut pairing = Client::pair(&endpoint.socket).await?;
+    let discovery = pairing.list_joinable().await?;
     if let Some(file) = &file {
         let _ = std::fs::remove_file(file);
     }

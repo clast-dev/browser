@@ -148,14 +148,15 @@ async fn an_approved_agent_joins_with_its_own_grant() {
     let listed = shown.host.list_grants().await.unwrap();
     assert_eq!(listed.len(), 1);
     let joined = asking.await.unwrap().unwrap();
-    assert_eq!(joined.workspace, shown.grant.workspace);
+    // #21: the agent gets a workspace of its own, not the window's.
+    assert_ne!(joined.workspace, shown.grant.workspace);
     assert_eq!(listed[0].grant, joined.grant);
 
-    // The grant reaches the workspace as an agent, across reconnects.
+    // The grant reaches that workspace as an agent, across reconnects.
     for _ in 0..2 {
         let mut agent = env.client(&joined.token).await;
         let role = Role::Workspace {
-            workspace: shown.grant.workspace.clone(),
+            workspace: joined.workspace.clone(),
         };
         assert_eq!(agent.role(), &role);
         agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
@@ -445,4 +446,104 @@ async fn a_join_name_is_bounded_plain_text() {
         let refused = pairing.request_join(&shown.grant.workspace, name).await;
         assert_eq!(code(refused), ErrorCode::BadRequest, "{name:?}");
     }
+}
+
+/// Joins `shown` by the default auto-allow, as `name`.
+async fn join(env: &Env, shown: &Shown, name: &str) -> clast_browser_sdk::JoinGrant {
+    env.pair()
+        .await
+        .request_join(&shown.grant.workspace, name)
+        .await
+        .unwrap()
+}
+
+/// The session ids the owner sees.
+async fn session_ids(env: &Env) -> Vec<String> {
+    let mut owner = env.client(&env.owner).await;
+    let sessions = owner.list_sessions().await.unwrap();
+    sessions.into_iter().map(|s| s.id).collect()
+}
+
+#[tokio::test]
+async fn joined_agents_never_see_each_others_or_the_persons_tabs() {
+    let env = start_default().await;
+    let mut shown = env.shown("Clast Browser").await;
+    let persons = shown
+        .host
+        .open_tab(Some("http://fixture.test/mine"))
+        .await
+        .unwrap();
+    shown
+        .host
+        .open_tab(Some("http://fixture.test/also-mine"))
+        .await
+        .unwrap();
+
+    let (a, b) = (join(&env, &shown, "A").await, join(&env, &shown, "B").await);
+    assert_ne!(a.workspace, b.workspace);
+    let mut agent_a = env.client(&a.token).await;
+    let mut agent_b = env.client(&b.token).await;
+    let tab_a = agent_a
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .unwrap();
+
+    assert_eq!(agent_a.list_tabs().await.unwrap().len(), 1);
+    assert!(agent_b.list_tabs().await.unwrap().is_empty(), "B sees none");
+    // Neither reaches the person's tabs, nor B agent A's.
+    assert_eq!(agent_a.list_tabs().await.unwrap()[0].tab, tab_a);
+    let second = Tab("t2".into());
+    assert_eq!(
+        code(agent_a.navigate(&second, "http://fixture.test/x").await),
+        ErrorCode::UnknownTab
+    );
+    assert_eq!(
+        code(agent_b.navigate(&tab_a, "http://fixture.test/x").await),
+        ErrorCode::UnknownTab
+    );
+    // The person's window still has its two tabs, untouched.
+    let mine = shown.host.list_tabs().await.unwrap();
+    assert_eq!(mine.len(), 2);
+    assert!(mine.iter().any(|t| t.tab == persons));
+}
+
+#[tokio::test]
+async fn revoking_or_ending_a_joined_agent_closes_its_session_and_tabs() {
+    let env = start_default().await;
+    env.service.set_end_grace(Duration::from_millis(50));
+    let mut shown = env.shown("Clast Browser").await;
+
+    // Revoked in Manage Approved Agents: its own session ends.
+    let revoked = join(&env, &shown, "revoked").await;
+    env.client(&revoked.token)
+        .await
+        .open_tab(None)
+        .await
+        .unwrap();
+    assert!(session_ids(&env).await.contains(&revoked.workspace));
+    shown.host.revoke_grant(&revoked.grant).await.unwrap();
+    gone(&env, &revoked.workspace).await;
+
+    // Ended from the sessions list: its grant leaves the window's list.
+    let ended = join(&env, &shown, "ended").await;
+    env.client(&ended.token).await.open_tab(None).await.unwrap();
+    let mut owner = env.client(&env.owner).await;
+    owner.end_session(&ended.workspace).await.unwrap();
+    gone(&env, &ended.workspace).await;
+    assert!(shown.host.list_grants().await.unwrap().is_empty());
+    let refused = Client::connect(&env.socket, &ended.token).await;
+    assert_eq!(code(refused.map(|_| ())), ErrorCode::Unauthorized);
+    // The window keeps its own session.
+    assert!(session_ids(&env).await.contains(&shown.grant.workspace));
+}
+
+/// Waits until session `id` is no longer listed.
+async fn gone(env: &Env, id: &str) {
+    for _ in 0..100 {
+        if !session_ids(env).await.iter().any(|s| s == id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("session {id} still listed");
 }
