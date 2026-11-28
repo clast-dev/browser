@@ -346,3 +346,42 @@ async fn ending_the_service_stops_the_host_and_firefox() {
     drop(service);
     gone(&everything, "the host and its Firefox").await;
 }
+
+/// A URL whose server accepts the connection and never answers.
+async fn never_answers() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hang", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    url
+}
+
+/// A page that never loads answers `timeout` within the call's deadline,
+/// and the host stays: the workspace keeps working.
+#[tokio::test]
+async fn a_page_that_never_loads_times_out_and_the_workspace_stays() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let tab = ws.open_tab(None).await.unwrap();
+
+    let started = Instant::now();
+    let slow = ws.navigate(&tab, &never_answers().await).await.unwrap_err();
+    assert_eq!(slow.code(), Some(ErrorCode::Timeout), "{slow:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(40),
+        "{:?}",
+        started.elapsed()
+    );
+
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(service.hosts().len(), 1, "the host is still attached");
+    ws.navigate(&tab, &format!("{base}/counter.html"))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains("Count: 0"), "{page}");
+}

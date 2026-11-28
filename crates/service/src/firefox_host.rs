@@ -149,6 +149,10 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
     ended
 }
 
+/// How long before a call's deadline the host stops waiting for Firefox, so
+/// its reply still reaches the service in time.
+const REPLY_MARGIN: Duration = Duration::from_millis(500);
+
 /// What the service was last told of a tab.
 struct Seen {
     url: String,
@@ -170,7 +174,19 @@ struct Session {
 
 impl Session {
     async fn answer(&mut self, call: HostCall) -> clast_browser_sdk::Result<()> {
-        let result = self.run(&call).await;
+        // Answered within the call's own deadline, even when Firefox takes
+        // longer (a page still loading): a host that stays silent past it
+        // is dropped, and the workspace with it.
+        let left = Duration::from_millis(call.remaining_ms)
+            .saturating_sub(call.received.elapsed())
+            .saturating_sub(REPLY_MARGIN);
+        let result = match tokio::time::timeout(left, self.run(&call)).await {
+            Ok(result) => result,
+            Err(_) => Err(EngineError::Timeout(format!(
+                "Firefox did not finish within the call's {} ms",
+                call.remaining_ms
+            ))),
+        };
         // What the call changed reaches the service before its reply.
         let revision = self.publish(&call.tab).await?;
         let (revision, outcome) = match result {
