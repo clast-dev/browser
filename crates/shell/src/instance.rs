@@ -1,11 +1,12 @@
-//! One shell per state directory: a second launch hands its request to the
-//! running shell and exits.
+//! One shell per service: a second launch for the same service socket hands
+//! its request to the running shell and exits.
 //!
-//! The first shell holds an exclusive lock on `shell.lock` for its lifetime
-//! and listens on `shell.sock` beside it. A later launch that finds the lock
-//! held connects to that socket, writes its request as one line and waits
-//! for `ok`. The lock, not the socket file, decides who runs, so a socket
-//! left behind by a crashed shell is replaced instead of answered.
+//! For the service socket `browser.sock`, the first shell holds an exclusive
+//! lock on `browser.shell.lock` for its lifetime and listens on
+//! `browser.shell.sock` beside it. A later launch that finds the lock held
+//! connects to that socket, writes its request as one line and waits for
+//! `ok`. The lock, not the socket file, decides who runs, so a socket left
+//! behind by a crashed shell is replaced instead of answered.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Write};
@@ -16,8 +17,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-const LOCK: &str = "shell.lock";
-const SOCKET: &str = "shell.sock";
 /// How long a later launch waits for the running shell to listen and answer.
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
 /// Longest request line accepted from a connecting launch.
@@ -106,10 +105,13 @@ impl Instance {
         let lock = self._lock;
         tokio::spawn(async move {
             let _lock = lock;
-            while let Ok((stream, _)) = listener.accept().await {
-                if requests.is_closed() {
-                    break;
-                }
+            while !requests.is_closed() {
+                let Ok((stream, _)) = listener.accept().await else {
+                    // Out of descriptors or an aborted connection: keep the
+                    // lock, so no second shell starts, and try again.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
                 let requests = requests.clone();
                 tokio::spawn(async move {
                     let _ = tokio::time::timeout(HANDOFF_TIMEOUT, answer(stream, &requests)).await;
@@ -137,16 +139,18 @@ async fn answer(
     write.write_all(reply.as_bytes()).await
 }
 
-/// Becomes the shell for `dir`, or hands `request` to the shell already
-/// running there.
-pub fn claim(dir: &Path, request: Request) -> Result<Claim, InstanceError> {
+/// Becomes the shell for the service on `service_socket`, or hands `request`
+/// to the shell already running for it.
+pub fn claim(service_socket: &Path, request: Request) -> Result<Claim, InstanceError> {
     let io = |path: &Path| {
         let path = path.to_path_buf();
         move |source| InstanceError::Io { path, source }
     };
-    std::fs::create_dir_all(dir).map_err(io(dir))?;
-    let lock_path = dir.join(LOCK);
-    let socket = dir.join(SOCKET);
+    if let Some(dir) = service_socket.parent() {
+        std::fs::create_dir_all(dir).map_err(io(dir))?;
+    }
+    let lock_path = service_socket.with_extension("shell.lock");
+    let socket = service_socket.with_extension("shell.sock");
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -239,14 +243,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_second_launch_hands_its_request_to_the_first() {
         let dir = tempfile::tempdir().unwrap();
-        let Claim::First(first) = claim(dir.path(), Request::Background).unwrap() else {
+        let service = dir.path().join("browser.sock");
+        let Claim::First(first) = claim(&service, Request::Background).unwrap() else {
             panic!("the first launch runs the shell");
         };
         let mut requests = first.serve().unwrap();
 
-        let path = dir.path().to_path_buf();
         let second =
-            tokio::task::spawn_blocking(move || claim(&path, Request::Open { activate: true }));
+            tokio::task::spawn_blocking(move || claim(&service, Request::Open { activate: true }));
         assert!(matches!(second.await.unwrap().unwrap(), Claim::Handed));
         assert_eq!(
             requests.recv().await,
@@ -255,12 +259,24 @@ mod tests {
     }
 
     #[test]
+    fn each_service_gets_its_own_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = claim(&dir.path().join("browser.sock"), Request::Background).unwrap();
+        assert!(matches!(first, Claim::First(_)));
+        assert!(matches!(
+            claim(&dir.path().join("other.sock"), Request::Background).unwrap(),
+            Claim::First(_)
+        ));
+    }
+
+    #[test]
     fn a_socket_left_by_a_crashed_shell_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
+        let service = dir.path().join("browser.sock");
         // A bound socket nobody accepts on, with no lock held.
-        drop(UnixListener::bind(dir.path().join(SOCKET)).unwrap());
+        drop(UnixListener::bind(dir.path().join("browser.shell.sock")).unwrap());
         assert!(matches!(
-            claim(dir.path(), Request::Background).unwrap(),
+            claim(&service, Request::Background).unwrap(),
             Claim::First(_)
         ));
     }
@@ -268,10 +284,10 @@ mod tests {
     #[test]
     fn the_next_launch_takes_over_once_the_shell_exits() {
         let dir = tempfile::tempdir().unwrap();
-        let first = claim(dir.path(), Request::Background).unwrap();
-        drop(first);
+        let service = dir.path().join("browser.sock");
+        drop(claim(&service, Request::Background).unwrap());
         assert!(matches!(
-            claim(dir.path(), Request::Background).unwrap(),
+            claim(&service, Request::Background).unwrap(),
             Claim::First(_)
         ));
     }

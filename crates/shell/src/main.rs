@@ -4,14 +4,15 @@ fn main() {
 
     let request = Request::from_args(std::env::args_os().skip(1));
     let endpoint = clast_browser_sdk::Endpoint::from_env();
-    // One shell per state directory: a later launch hands over and exits.
-    let dir = endpoint.as_ref().ok().and_then(|endpoint| {
-        endpoint
-            .state_dir
-            .clone()
-            .or_else(|| endpoint.socket.parent().map(Into::into))
-    });
-    let instance = match dir.map(|dir| claim(&dir, request)) {
+    // One shell per service: a later launch hands over and exits. A launch
+    // that reopens a given workspace by its host token runs on its own,
+    // since a handed-over request cannot carry the token.
+    let service = endpoint
+        .as_ref()
+        .ok()
+        .filter(|endpoint| endpoint.host_token.is_none())
+        .map(|endpoint| endpoint.socket.clone());
+    let instance = match service.map(|socket| claim(&socket, request)) {
         Some(Ok(Claim::Handed)) => return,
         Some(Ok(Claim::First(instance))) => Some(instance),
         Some(Err(error)) => {

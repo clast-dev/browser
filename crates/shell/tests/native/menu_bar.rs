@@ -117,7 +117,8 @@ pub(crate) fn run() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
     let launches_dir = tempfile::tempdir().unwrap();
-    let dir: PathBuf = launches_dir.path().into();
+    // Stands for the service socket the shell's launches are keyed on.
+    let dir: PathBuf = launches_dir.path().join("browser.sock");
     let Claim::First(instance) = claim(&dir, Request::Background).unwrap() else {
         panic!("the first launch runs the shell");
     };

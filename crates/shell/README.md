@@ -47,10 +47,12 @@ and has **Open Browser** and **Quit Clast Browser**. Opening a window adds the
 Dock icon. Closing the last window keeps the shell running in the menu bar;
 quit it from the menu bar item or with **⌘Q**.
 
-One shell runs per state directory. A second launch hands its request to the
-running shell and exits: without `--background` it opens a window there, or
-brings the existing one forward with `--activate`. The shell holds
-`shell.lock` and listens on `shell.sock` in the state directory for this.
+One shell runs per service. A second launch for the same service socket hands
+its request to the running shell and exits. Without `--background` it opens a
+window there when none is open, and `--activate` brings the window forward.
+For the socket `browser.sock`, the shell holds `browser.shell.lock` and
+listens on `browser.shell.sock` beside it. A launch with
+`CLAST_BROWSER_HOST_TOKEN` set reopens that workspace in its own shell.
 
 When no service answers on its socket, the shell starts `clast-browser serve`
 itself, on the same default socket and state directory the CLI and MCP server
