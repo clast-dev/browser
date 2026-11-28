@@ -44,6 +44,17 @@ fn bad_commands_print_usage_without_touching_the_service() {
             "{\"kind\":\"hover\",\"x\":1,\"y\":1}",
             "--observation",
         ],
+        &["run"],
+        &["run", "--var", "a=1"],
+        &["run", "flow", "--var", "novalue"],
+        &["run", "flow", "--var", "a=1", "--var", "a=2"],
+        &["run", "flow", "--tab"],
+        &["run", "flow", "--bogus"],
+        &["journal", "save", "w1", "--from", "a", "--to", "b"],
+        &[
+            "journal", "save", "w1", "--from", "a", "--from", "b", "--to", "c", "--name", "n",
+        ],
+        &["journal", "save", "--from", "a", "--to", "b", "--name", "n"],
         &["screenshot", "t1", "shot.png", "--ref"],
         &["screenshot", "t1", "shot.png", "--full", "e1"],
     ] {

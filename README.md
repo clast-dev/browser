@@ -300,6 +300,10 @@ half the cap. Owner reads see entries after the background writer saves them.
 `journal.record = "off"` stops new entries. Existing entries remain
 readable until they expire.
 
+A `run_saved` replay (see [Saved workflows](#saved-workflows)) produces one
+event with `name` set to the saved workflow, and the values it types join the
+session's `{value_N}` placeholders. It lists no steps.
+
 ### Asking for the person
 
 An agent stuck on a login, CAPTCHA or confirmation calls
@@ -897,6 +901,76 @@ belong to the workspace: another workspace's fetch answers
 `unknown_evidence`, as does any handle after the workspace's browser context
 was replaced (idle exit or crash). Each workspace keeps its newest 16 items,
 at most 32 MiB in all.
+
+## Saved workflows
+
+An owner picks a passing part of a recorded run and saves it as a workflow
+that replays without an agent, so repeated checks cost no model calls
+(SDK: `Client::journal_save` with the owner token, `Client::run_saved`):
+
+```sh
+clast-browser journal show w2 --json             # find the event ids
+clast-browser journal save w2 --from EV1 --to EV9 --name checkout   # [--force] to replace
+clast-browser run checkout --var value_1=Medium [--tab t3]          # no --tab: a new tab
+```
+
+`journal save` reads the session's retained events from `--from` to `--to`
+(both included) and writes `<state-dir>/workflows/<name>.json` (directory
+0700, file 0600; the name is 1 to 64 of `a-z`, `0-9`, `_` and `-`, not
+starting with `_` or `-`). It prints the path, the step count and the
+variables and secrets a replay needs. It keeps nothing the journal does not
+hold: typed values and select options stay `{value_N}` variables, and
+`[secret]` values become `secret_N` references.
+
+```json
+{
+	"version": 1,
+	"name": "checkout",
+	"source": { "session": "w2", "from": "EV1", "to": "EV9" },
+	"variables": ["value_1"],
+	"secrets": [],
+	"steps": [
+		{ "step": "navigate", "url": "http://127.0.0.1:8000/shop.html", "post": { "url": "http://127.0.0.1:8000/shop.html" } },
+		{
+			"step": "select_option",
+			"candidates": [{ "test_id": "size" }, { "role": "combobox", "name": "Size" }],
+			"option": "{value_1}",
+			"post": { "visible": [{ "css": "#buy" }] }
+		},
+		{ "step": "click", "candidates": [{ "css": "#buy" }] }
+	]
+}
+```
+
+- Steps are today's workflow steps, with `candidates` in place of `ref` or
+  `selector`, plus `back`, `forward` and `reload`. A candidate is a
+  `test_id` (the page's `data-testid`, `data-test` or `data-cy`), a `css`
+  selector, or a `role` with its exact `name` (found in a fresh snapshot of
+  the tab), in that order. The journal's records give the candidates; a step
+  whose target has none makes the save fail, naming the event.
+- A step's `post` is what must hold before the next step: the page URL of
+  the next event when it acted on a page (the URL must contain it), else the
+  next event's target visible. The last step has none, and a navigation's
+  own URL is never one, as it says where the page goes.
+- Save converts `navigate`, `open_tab` with a URL, `click`, `type`, `fill`,
+  `press` (only a recorded named key or Control, Alt or Meta chord),
+  `paste`, `select_option`, `pointer` (not `down`, `move` or `up`), `back`,
+  `forward`, `reload`, and the steps of a `workflow` event. It fails naming
+  the event for anything else (`upload`, `answer_dialog`, `key_down`,
+  `key_up`, picks), for events from more than one tab, and for a navigation
+  recorded as an origin only: turn on `journal.full_urls` and record again.
+- `run` replays on one tab and answers a workflow's receipt, with the failing
+  step and a snapshot. Each element step tries every candidate. A candidate
+  counts only when it matches exactly one element, as workflow selectors do.
+  If the counting candidates name different elements, the step stops with
+  `ambiguous_match` before any input; if none counts it is `no_match`, or
+  `ambiguous_match` when one matched several. A failed post-condition (5 s)
+  stops at its step with `timeout`. A variable the call omits stops the run at
+  the first step that needs it with `bad_request`, after the earlier steps ran;
+  one the file does not list is `bad_request` before any step runs. Secrets
+  (`--var secret_N=VALUE`) behave as a workflow's secrets do. Nothing in the
+  file is rewritten, and a run follows the same holds and takeover rules as a
+  workflow. MCP does not expose it yet.
 
 ## Action receipts
 
