@@ -233,7 +233,7 @@ pub struct Service<E: Engine> {
     /// Held through each drive call and hand-back on a disconnect, so two
     /// never both take a tab, and none ends another before its input lands.
     driving: tokio::sync::Mutex<()>,
-    /// The driven tab shows a composition the person has not committed
+    /// The driven tab may show a composition the person has not committed
     /// (#14); handing the tab back cancels it, so no agent inherits it.
     composing: std::sync::atomic::AtomicBool,
 }
@@ -3711,9 +3711,12 @@ impl<E: Engine> Service<E> {
         }
         let _gate = entry.input_gate(conn, &client).await?;
         use clast_browser_engine::DriveInput as D;
+        // Text commits a composition. A paste may not (the page can cancel
+        // it), so it leaves the mark: a cancel with nothing composed is
+        // harmless, an inherited composition is not.
         let composing = match &input {
             D::Compose(text) => Some(!text.is_empty()),
-            D::Text(_) | D::Paste(_) => Some(false),
+            D::Text(_) => Some(false),
             _ => None,
         };
         let copied = ws.drive(&TabId(tab), &input).await.map_err(fail)?;

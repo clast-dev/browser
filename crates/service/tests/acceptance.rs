@@ -6430,6 +6430,65 @@ async fn copy_and_cut_read_the_field_focused_inside_a_frame() {
     assert_eq!(pasted, "SHOUT", "the framed field's paste handler ran");
 }
 
+/// Hand back after a paste cancels any composition still open, and the
+/// cancel leaves committed, selected text alone when none is.
+#[tokio::test]
+async fn hand_back_after_a_paste_keeps_the_committed_text() {
+    use clast_browser_sdk::DriveInput;
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = format!("{base}/drive-form.html");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text { text: "ab".into() },
+        DriveInput::Compose { text: "^".into() },
+        DriveInput::Paste { text: "x".into() },
+        DriveInput::Key {
+            key: "Mod+A".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    driver.drive_end(&session, &tab).await.unwrap();
+    let shown = snapshot_with(&mut agent, &tab, r#"textbox "Query""#).await;
+    assert!(
+        shown.contains(r#"textbox "Query" [ref=e1]: "abx""#),
+        "the hand back's cancel changed committed text:\n{shown}"
+    );
+
+    // A composition still open at Hand back is cancelled: the agent gets
+    // only the committed text.
+    let fresh = agent.open_tab(Some(&page)).await.unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text { text: "ok".into() },
+        DriveInput::Compose { text: "^".into() },
+    ] {
+        driver.drive(&session, &fresh, input).await.unwrap();
+    }
+    driver.drive_end(&session, &fresh).await.unwrap();
+    let shown = snapshot_with(&mut agent, &fresh, r#"textbox "Query""#).await;
+    assert!(
+        shown.contains(r#"textbox "Query" [ref=e1]: "ok""#),
+        "the open composition outlived the hand back:\n{shown}"
+    );
+}
+
 /// An email field has no selection API, and a cut whose deletion opens a
 /// dialog still answers with what it cut.
 #[tokio::test]

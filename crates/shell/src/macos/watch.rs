@@ -82,6 +82,10 @@ pub(super) enum DriveCommand {
     /// `None` for a ⌘V pressed while a copy still ran, what the clipboard
     /// holds once the stream takes it: the copied text.
     Paste(Option<String>),
+    /// Cancels the page's composition while the person still drives; never
+    /// takes the tab, so a cancel after Hand back leaves it to the agents
+    /// (the service cancels on hand back itself).
+    CancelComposition,
     HandBack,
 }
 
@@ -197,7 +201,15 @@ impl Stream {
                             done.set();
                             None
                         }
-                        (DriveCommand::Paste(_), None) => None,
+                        (DriveCommand::Paste(_) | DriveCommand::CancelComposition, None) => None,
+                        (DriveCommand::CancelComposition, Some(client)) => {
+                            let cancel = DriveInput::Compose {
+                                text: String::new(),
+                            };
+                            // A failure here surfaces on the next input.
+                            let _ = client.drive(&session, &tab, cancel).await;
+                            None
+                        }
                         (DriveCommand::Copy { cut, done }, Some(client)) => {
                             let copied = client.drive_copy(&session, &tab, cut).await;
                             let update = match copied {
@@ -523,8 +535,8 @@ impl PageKeys {
         // the page, though the page no longer has the keys by then.
         let blur = cx.on_blur(&focus, window, |this, _, _| {
             this.keys.composing.set(false);
-            if let (Some(cancel), Some(drive)) = (this.composer.cancel(), &this.drive) {
-                let _ = drive.send(DriveCommand::Input(cancel));
+            if let (Some(_), Some(drive)) = (this.composer.cancel(), &this.drive) {
+                let _ = drive.send(DriveCommand::CancelComposition);
             }
         });
         Self {

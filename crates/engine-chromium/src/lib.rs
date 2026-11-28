@@ -732,6 +732,9 @@ struct Tab {
     /// A frame stream ([`Context::frames`]) runs; it and a recording share
     /// the tab's one screencast.
     streaming: AtomicBool,
+    /// A person's composition is open in the page (#14): an empty one,
+    /// sent with none open, would delete the selection instead.
+    composing: AtomicBool,
     /// The running element pick, if any ([`pick`]).
     picking: std::sync::Mutex<Option<pick::Picking>>,
     /// Starts and cancels of a pick take turns ([`pick`]).
@@ -1561,6 +1564,7 @@ impl Shared {
             tracing: Default::default(),
             recording: Mutex::default(),
             streaming: AtomicBool::default(),
+            composing: AtomicBool::default(),
             picking: Default::default(),
             pick_gate: Mutex::default(),
             held: Default::default(),
@@ -3115,6 +3119,9 @@ impl Context for ChromiumContext {
         {
             self.call(&tab, "Input.insertText", json!({ "text": text }))
                 .await?;
+            // Inserted text commits a composition; a cancelled paste
+            // leaves it open.
+            tab.composing.store(false, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -3524,6 +3531,8 @@ impl Context for ChromiumContext {
                 self.call(&tab, mouse, button("mousePressed")).await?;
                 release.disarm();
                 self.call(&tab, mouse, button("mouseReleased")).await?;
+                // A click commits a composition, as in a browser.
+                tab.composing.store(false, Ordering::Relaxed);
             }
             DriveInput::Wheel([x, y], [dx, dy]) => {
                 let wheel =
@@ -3533,15 +3542,21 @@ impl Context for ChromiumContext {
             DriveInput::Text(text) => {
                 self.call(&tab, "Input.insertText", json!({ "text": text }))
                     .await?;
+                tab.composing.store(false, Ordering::Relaxed);
             }
             DriveInput::Key(chord) => {
                 return self.press_keys(&tab, chord, busy).await.map(|()| None);
             }
             DriveInput::Compose(text) => {
+                // Cancelling with none open would delete the selection.
+                if text.is_empty() && !tab.composing.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
                 // The caret stays at the composition's end, in UTF-16 units.
                 let end = text.encode_utf16().count();
                 let compose = json!({ "text": text, "selectionStart": end, "selectionEnd": end });
                 self.call(&tab, "Input.imeSetComposition", compose).await?;
+                tab.composing.store(!text.is_empty(), Ordering::Relaxed);
             }
             DriveInput::Paste(_) => unreachable!("pasted above"),
             DriveInput::Copy { cut } => {

@@ -2140,12 +2140,9 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        let cancel = clast_browser_sdk::DriveInput::Compose {
-            text: String::new(),
-        };
         assert_eq!(
             start.drive.try_recv(),
-            Ok(watch::DriveCommand::Input(cancel))
+            Ok(watch::DriveCommand::CancelComposition)
         );
     }
 
