@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_engine::fake::FakeEngine;
-use clast_browser_sdk::{Client, ErrorCode, Provenance, SessionInfo, SessionState, WorkspaceGrant};
+use clast_browser_sdk::{
+    BrowserMode, Client, ErrorCode, Provenance, SessionInfo, SessionState, WorkspaceGrant,
+};
 use clast_browser_service::Service;
 
 struct Env {
@@ -82,8 +84,10 @@ async fn sessions_list_every_workspace_and_only_the_owner_asks() {
 
     let mut agent = env.agent(&explicit).await;
     let second = env.agent(&explicit).await;
-    agent.open_tab(None).await.unwrap();
-    agent.open_tab(None).await.unwrap();
+    let first = agent.open_tab(None).await.unwrap();
+    let closed = agent.open_tab(None).await.unwrap();
+    let third = agent.open_tab(None).await.unwrap();
+    agent.close_tab(&closed).await.unwrap();
     // The person's app is no agent.
     let _host = Client::connect(&env.socket, &auto.host_token)
         .await
@@ -98,6 +102,13 @@ async fn sessions_list_every_workspace_and_only_the_owner_asks() {
         (Provenance::Explicit, 2, 2, SessionState::Active)
     );
     assert!(a.last_call_ms.is_some_and(|t| t >= a.created_ms));
+    // #9: what the shell needs to offer a watch of each tab.
+    assert_eq!(a.open_tabs, [first.0.clone(), third.0.clone()]);
+    assert_eq!(
+        (a.engine.as_deref(), a.mode),
+        (Some("fake"), Some(BrowserMode::Headless))
+    );
+    assert!(b.open_tabs.is_empty());
     assert_eq!(
         (b.provenance, b.agents, b.tabs, b.last_call_ms),
         (Provenance::McpAuto, 0, 0, None)

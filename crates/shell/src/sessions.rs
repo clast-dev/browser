@@ -4,7 +4,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use clast_browser_sdk::{PidCheck, Provenance, SESSION_COLORS, SessionInfo, SessionState};
+use clast_browser_sdk::{
+    BrowserMode, PidCheck, Provenance, SESSION_COLORS, SessionInfo, SessionState,
+};
 
 /// A session with no agent call for this long shows an "idle" hint.
 pub const IDLE_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -32,6 +34,11 @@ pub struct Row {
     pub keeps: Option<String>,
     /// The hover card's lines.
     pub card: Vec<String>,
+    /// The tabs the person can watch live (#9): an active headless
+    /// session's open tabs. A hosted session is already visible.
+    pub watchable: Vec<String>,
+    /// The banner's browser name, "Chromium".
+    pub engine: String,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -128,7 +135,30 @@ fn row(session: &SessionInfo, now_ms: u64) -> Row {
         ending: session.state == SessionState::Ending,
         keeps,
         card,
+        watchable: if session.mode == Some(BrowserMode::Headless)
+            && session.state != SessionState::Settled
+        {
+            session.open_tabs.clone()
+        } else {
+            Vec::new()
+        },
+        engine: engine_name(session.engine.as_deref()),
     }
+}
+
+/// "chromium" as "Chromium"; a browser the service does not name, as
+/// "Browser".
+fn engine_name(engine: Option<&str>) -> String {
+    let mut chars = engine.unwrap_or("browser").chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// The line above a watched tab: "Watching <session> · Chromium".
+pub fn watch_banner(row: &Row) -> String {
+    format!("Watching {} · {}", row.label, row.engine)
 }
 
 fn keeps(session: &SessionInfo, now_ms: u64) -> String {
@@ -282,6 +312,34 @@ mod tests {
             session("w2", "ending", "mcp_auto"),
             session("w3", "settled", "explicit"),
         ]
+    }
+
+    /// #9: an active headless session offers its open tabs to watch; a
+    /// hosted, a settled, or an older service's session offers none.
+    #[test]
+    fn only_active_headless_sessions_offer_their_tabs_to_watch() {
+        let headless = |id, state| {
+            let s = with(session(id, state, "explicit"), "mode", "headless".into());
+            let s = with(s, "engine", "chromium".into());
+            with(s, "open_tabs", serde_json::json!(["t1", "t3"]))
+        };
+        let hosted = with(headless("w2", "active"), "mode", "visible".into());
+        let all = groups(
+            &[
+                headless("w1", "active"),
+                hosted,
+                headless("w3", "settled"),
+                session("w4", "active", "explicit"),
+            ],
+            NOW,
+            &[],
+        );
+        let watchable: Vec<_> = all.active.iter().map(|r| r.watchable.len()).collect();
+        assert_eq!(watchable, [2, 0, 0]);
+        assert_eq!(all.active[0].watchable, ["t1", "t3"]);
+        assert!(all.settled[0].watchable.is_empty());
+        assert_eq!(watch_banner(&all.active[0]), "Watching w1 · Chromium");
+        assert_eq!(all.active[2].engine, "Browser");
     }
 
     #[test]

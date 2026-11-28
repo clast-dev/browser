@@ -3,10 +3,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clast_browser_sdk::SessionInfo;
+use clast_browser_sdk::{SessionInfo, Tab};
 use gpui::{Context, SharedString, div, prelude::*, px};
 use gpui_component::{
-    Disableable as _, Icon, Placement, Sizable as _,
+    Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     tooltip::Tooltip,
 };
@@ -112,7 +112,7 @@ impl Shell {
         self.sessions.open
     }
 
-    fn session_groups(&self) -> sessions::Groups {
+    pub(super) fn session_groups(&self) -> sessions::Groups {
         let hidden = self.sessions.ended.hidden();
         sessions::groups(
             self.sessions.list.as_deref().unwrap_or_default(),
@@ -242,7 +242,43 @@ impl Shell {
                         .child(format!("{title} · {}", rows.len())),
                 )
             })
-            .children(rows.iter().map(|row| self.session_row(row, settled, cx)))
+            .children(rows.iter().map(|row| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(self.session_row(row, settled, cx))
+                    .when(!row.watchable.is_empty(), |group| {
+                        group.child(self.watch_buttons(row, cx))
+                    })
+            }))
+    }
+
+    /// One button per open tab of a headless session: it shows that tab
+    /// live in the page area (#9).
+    fn watch_buttons(&self, row: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let watched = self.watched();
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .pl(px(30.))
+            .pb(px(2.))
+            .children(row.watchable.iter().enumerate().map(|(i, tab)| {
+                let (session, tab) = (row.id.clone(), Tab(tab.clone()));
+                let banner = sessions::watch_banner(row);
+                let selected = watched.is_some_and(|(s, t)| s == session && *t == tab);
+                Button::new(SharedString::from(format!("watch-{}-{}", row.id, tab.0)))
+                    .ghost()
+                    .xsmall()
+                    .label(format!("Tab {}", i + 1))
+                    .selected(selected)
+                    .tooltip(format!("Watch {} live", tab.0))
+                    .accessibility_label(format!("Watch tab {} of {}", i + 1, row.label))
+                    .disabled(!self.can_act())
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.watch_tab(session.clone(), tab.clone(), banner.clone(), cx);
+                    }))
+            }))
     }
 
     fn session_row(

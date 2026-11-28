@@ -9,6 +9,7 @@ mod sessions;
 mod settings;
 mod sidebar;
 mod theme;
+mod watch;
 
 use std::path::PathBuf;
 
@@ -42,6 +43,7 @@ use self::{
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
     pairing::{JOINED_NOTICE_FOR, PairingCommand, PairingUi, PairingUpdate},
     sessions::{SessionCommand, SessionsUi},
+    watch::{FrameSlot, Stream, WatchStart, WatchUpdate, WatchView, Watching},
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::sleep::IdleTabs;
@@ -134,6 +136,8 @@ enum Update {
     Restarting,
     /// The service refused to restart, with its reason (other sessions).
     RestartRefused(String),
+    /// A watched tab's stream, for the watch that owns the slot.
+    Watch(Arc<FrameSlot>, WatchUpdate),
 }
 
 enum Command {
@@ -142,6 +146,8 @@ enum Command {
     /// Read the service's effective settings for the settings view.
     Settings,
     Sessions(SessionCommand),
+    /// Start or stop watching a headless tab (#9).
+    Watch(WatchStart),
     /// Restart the service so startup settings apply, then reconnect.
     Restart,
 }
@@ -257,6 +263,8 @@ async fn drive(
         // A view event reaches the shell before the service records it, so a
         // usage read right after can miss it; the next idle tick reads again.
         let mut usage_stale = false;
+        // Ends with this connection: dropping it unwatches.
+        let mut _watch: Option<Stream> = None;
         loop {
             let frame = session.frame();
             let active = frame.active().map(|tab| tab.tab.clone());
@@ -311,6 +319,10 @@ async fn drive(
                             if updates.send(Update::Sessions(sessions)).await.is_err() {
                                 return Ok(None);
                             }
+                            continue;
+                        }
+                        Some(Command::Watch(start)) => {
+                            _watch = Some(Stream::start(&endpoint, start, updates.clone()));
                             continue;
                         }
                         Some(Command::Pairing(action)) => {
@@ -547,6 +559,9 @@ pub struct Shell {
     preferences: Option<PathBuf>,
     sidebar_collapsed: bool,
     sessions: SessionsUi,
+    /// The headless tab shown live in the page area, if any (#9).
+    watching: Option<Watching>,
+    watch_view: WatchView,
     /// The expanded sidebar's width in points.
     sidebar_width: f32,
     /// The pointer's x and the width when a sidebar resize started.
@@ -659,6 +674,8 @@ impl Shell {
                     .is_some_and(crate::sessions::section_open),
                 ..SessionsUi::default()
             },
+            watching: None,
+            watch_view: WatchView::default(),
             preferences,
             drag_window: false,
             _address_events: address_events,
@@ -748,6 +765,9 @@ impl Shell {
         self.notes = NotesUi::default();
         self.pairing = PairingUi::default();
         self.sessions.list = None;
+        // The connection's end took the stream with it.
+        self.watching = None;
+        self.watch_view.clear();
         for tab in &mut self.frame.tabs {
             tab.held_by_you = false;
         }
@@ -758,7 +778,15 @@ impl Shell {
         if !self.can_act() {
             return false;
         }
-        if let Err(error) = self.actions.try_send(action.into()) {
+        let action = action.into();
+        // An action on the window's page (choosing a tab, the address bar,
+        // Back, Reload, the picker…) shows that page again first.
+        if let Command::Browser(action) = &action
+            && !matches!(action, Action::Wake(_) | Action::Close(_))
+        {
+            self.stop_watching(cx);
+        }
+        if let Err(error) = self.actions.try_send(action) {
             self.error = Some(
                 match error {
                     mpsc::error::TrySendError::Full(_) => {
@@ -984,9 +1012,18 @@ impl Shell {
                 cx.notify();
                 return;
             }
+            Update::Watch(slot, update) => {
+                self.watch_update(&slot, update);
+                cx.notify();
+                return;
+            }
         };
         let selected =
             self.frame.active().map(|tab| &tab.tab) != frame.active().map(|tab| &tab.tab);
+        // Another tab shown in the window replaces the watched one.
+        if selected {
+            self.stop_watching(cx);
+        }
         let url_changed =
             self.frame.active().map(|tab| &tab.url) != frame.active().map(|tab| &tab.url);
         if selected || url_changed {
@@ -1057,7 +1094,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let active = self.frame.active().map(|tab| &tab.tab);
-        let covered = self.frame.shows_new_tab() || self.settings_open();
+        let watching = self.watching.is_some();
+        let covered = self.frame.shows_new_tab() || self.settings_open() || watching;
+        let frame = self.watched_frame().cloned();
+        self.watch_view.layout(window, bounds, frame.as_ref());
         if let Err(error) = self.page.layout(window, bounds, active, covered) {
             self.inspection_failed(&error);
             cx.notify();
@@ -1595,6 +1635,33 @@ impl Render for Shell {
                                 .child(message),
                         )
                     })
+                    .when_some(
+                        self.watching.as_ref().map(|w| w.banner.clone()),
+                        |frame, banner| {
+                            frame.child(
+                                div()
+                                    .id("watch-banner")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_4()
+                                    .py_1()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(div().truncate().child(banner))
+                                    .child(
+                                        Button::new("stop-watching")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Stop watching")
+                                            .on_click(cx.listener(|shell, _, _, cx| {
+                                                shell.stop_watching(cx);
+                                            })),
+                                    ),
+                            )
+                        },
+                    )
                     .when(self.frame.active_reloaded(), |frame| {
                         frame.child(
                             div()
@@ -1877,6 +1944,103 @@ mod tests {
         relaunched
             .update(cx, |shell, _, _| {
                 assert!(shell.sessions.open, "the section stays open");
+            })
+            .unwrap();
+    }
+
+    /// #9: a watch shows only its own stream's newest frame, and ends when
+    /// the person acts on a window tab or the stream ends. Stopping needs
+    /// no queued command.
+    #[gpui::test]
+    fn watching_a_headless_tab_shows_its_frames_until_a_window_tab_is_chosen(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let started = |commands: &mut mpsc::Receiver<Command>| match commands.try_recv() {
+            Ok(Command::Watch(start)) => start,
+            _ => panic!("expected a watch start"),
+        };
+        let stopped = |start: &mut WatchStart| {
+            matches!(
+                start.stop.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            )
+        };
+        let (t1, t2) = (Tab("t1".into()), Tab("t2".into()));
+        let banner = "Watching w1 · Chromium".to_owned();
+        window
+            .update(cx, |shell, _, cx| {
+                shell.connected = true;
+                shell.watch_tab("w1".into(), t1.clone(), banner.clone(), cx);
+                shell.watch_tab("w1".into(), t1.clone(), banner.clone(), cx);
+                assert_eq!(shell.watched(), Some(("w1", &t1)));
+            })
+            .unwrap();
+        let mut start = started(&mut commands);
+        assert_eq!((start.session.as_str(), &start.tab), ("w1", &t1));
+        assert!(commands.try_recv().is_err(), "watching it again is a no-op");
+        let slot = start.slot.clone();
+        window
+            .update(cx, |shell, _, cx| {
+                // Waking a sleeping window tab is no choice of the person's.
+                shell.send(Action::Wake(t2.clone()), cx);
+                assert_eq!(shell.watched(), Some(("w1", &t1)));
+            })
+            .unwrap();
+        assert!(!stopped(&mut start));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Browser(Action::Wake(_)))
+        ));
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(slot.put(Arc::from(&b"old"[..])));
+                assert!(!slot.put(Arc::from(&b"new"[..])), "replaced, not queued");
+                shell.update(Update::Watch(slot.clone(), WatchUpdate::Frame), window, cx);
+                assert_eq!(shell.watched_frame().map(|png| &png[..]), Some(&b"new"[..]));
+
+                let stale = Arc::new(FrameSlot::default());
+                stale.put(Arc::from(&b"stale"[..]));
+                shell.update(Update::Watch(stale, WatchUpdate::Frame), window, cx);
+                assert_eq!(shell.watched_frame().map(|png| &png[..]), Some(&b"new"[..]));
+
+                shell.send(Action::Select(t2.clone()), cx);
+                assert_eq!(shell.watched(), None);
+            })
+            .unwrap();
+        assert!(stopped(&mut start), "choosing a window tab unwatches");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Browser(Action::Select(_)))
+        ));
+
+        // Reload acts on the window's page, so that page shows again first.
+        window
+            .update(cx, |shell, _, cx| {
+                shell.watch_tab("w1".into(), t1.clone(), banner.clone(), cx);
+                shell.send(Action::Reload(t2.clone()), cx);
+                assert_eq!(shell.watched(), None);
+            })
+            .unwrap();
+        assert!(stopped(&mut started(&mut commands)));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Browser(Action::Reload(_)))
+        ));
+
+        window
+            .update(cx, |shell, window, cx| {
+                shell.watch_tab("w1".into(), t2.clone(), banner.clone(), cx);
+                let ended = WatchUpdate::Ended("The watched tab closed.".into());
+                let slot = shell.watching.as_ref().unwrap().slot.clone();
+                shell.update(Update::Watch(slot, ended), window, cx);
+                assert_eq!(shell.watched(), None);
+                assert_eq!(shell.error.as_deref(), Some("The watched tab closed."));
             })
             .unwrap();
     }

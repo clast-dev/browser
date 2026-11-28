@@ -1778,6 +1778,17 @@ pub struct SessionInfo {
     /// every other session, and from a service that does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends_ms: Option<u64>,
+    /// Its browser, as its replies name it; absent until a hosted
+    /// workspace's first host says, and from a service before #9.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// Absent from a service before #9.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<BrowserMode>,
+    /// Its open tabs' addresses, in the order they opened, for
+    /// [`Op::Watch`]. Empty from a service before #9.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_tabs: Vec<String>,
 }
 
 /// The colors the service gives sessions (#907): Okabe-Ito based, so they
@@ -3905,14 +3916,28 @@ mod tests {
             agent: None,
             human_requests: Vec::new(),
             ends_ms: None,
+            engine: None,
+            mode: None,
+            open_tabs: Vec::new(),
         };
         let reply = Reply::Sessions {
-            sessions: vec![info],
+            sessions: vec![info.clone()],
         };
         assert_eq!(
             serde_json::to_string(&reply).unwrap(),
             r#"{"kind":"sessions","sessions":[{"id":"w1","created_ms":5,"agents":1,"tabs":2,"provenance":"explicit","state":"ending"}]}"#
         );
+        let headless = SessionInfo {
+            engine: Some("chromium".into()),
+            mode: Some(BrowserMode::Headless),
+            open_tabs: vec!["t1".into(), "t3".into()],
+            ..info
+        };
+        assert_eq!(
+            serde_json::to_value(&headless).unwrap()["open_tabs"],
+            serde_json::json!(["t1", "t3"])
+        );
+        assert_eq!(serde_json::to_value(&headless).unwrap()["mode"], "headless");
     }
 
     /// `request_human` sends only what it sets; a resolve needs no reason.

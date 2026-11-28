@@ -4033,6 +4033,9 @@ impl<E: Engine> Service<E> {
                     (w.session.provenance == Provenance::McpAuto && keep != u64::MAX && !w.held())
                         .then(|| w.session.ends_at_ms(keep))
                         .flatten();
+                // Before the tabs: a hosted engine name takes the hosted
+                // state's lock, whose tab events then lock the tabs.
+                let browser = self.workspace_identity(w);
                 // Tabs before requests, the order `held` takes them in.
                 let tabs = lock(&w.tabs);
                 let human_requests = w.events.human.list(|t| tabs.is_open(t));
@@ -4048,6 +4051,9 @@ impl<E: Engine> Service<E> {
                     agent: w.session.agent(),
                     human_requests,
                     ends_ms,
+                    engine: browser.engine,
+                    mode: Some(browser.mode),
+                    open_tabs: tabs.open().to_vec(),
                 }
             })
             .collect();

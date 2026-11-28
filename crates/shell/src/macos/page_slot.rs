@@ -346,7 +346,7 @@ pub(super) fn chrome_has_focus(window: &Window) -> bool {
 }
 
 /// GPUI cannot clip a native child view, so the page's layer rounds itself.
-fn round_corners(view: &NSView, radius: f64) {
+pub(super) fn round_corners(view: &NSView, radius: f64) {
     view.setWantsLayer(true);
     // SAFETY: `wantsLayer` gives the view a CALayer; both setters are plain
     // CALayer properties and messaging a nil layer is a no-op.
@@ -357,7 +357,7 @@ fn round_corners(view: &NSView, radius: f64) {
     }
 }
 
-fn slot_frame(slot: gpui::Bounds<Pixels>, parent: NSRect, flipped: bool) -> NSRect {
+pub(super) fn slot_frame(slot: gpui::Bounds<Pixels>, parent: NSRect, flipped: bool) -> NSRect {
     // GPUI lays out in logical pixels, which are AppKit points. AppKit
     // supplies WebKit with the backing scale when the window changes screens.
     let x = f64::from(f32::from(slot.origin.x));
