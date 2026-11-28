@@ -78,10 +78,13 @@
 			const el = labelElement();
 			return el ? textOf(el) : null;
 		};
+		// Only a test id the cut left as it was: a replay selects by it, and
+		// a trimmed or collapsed id can name another element.
 		const testId = () => {
 			for (const name of ['data-testid', 'data-test', 'data-cy']) {
-				const value = cut(attribute(element, name));
-				if (value) return value;
+				const raw = attribute(element, name);
+				const value = cut(raw);
+				if (value) return value === raw ? value : null;
 			}
 			return null;
 		};

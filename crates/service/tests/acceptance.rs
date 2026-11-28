@@ -5721,38 +5721,49 @@ async fn candidates_that_name_different_elements_stop_the_step_without_clicking(
 #[tokio::test]
 async fn a_test_id_the_engine_normalized_never_picks_the_twin() {
     let (service, base) = (journaling_service().await, fixtures().await);
-    let (mut owner, mut agent, session) = journaling(&service).await;
-    let tab = agent.open_tab(None).await.unwrap();
-    agent
-        .navigate(&tab, &format!("{base}/replay-twins.html"))
-        .await
-        .unwrap();
-    let snap = agent.snapshot(&tab).await.unwrap().content.text;
-    agent
-        .click(&tab, &ref_named(&snap, "button", "Item"))
-        .await
-        .unwrap();
-    assert_eq!(page_log(&mut agent, &tab).await, "target;");
-    let saved = save_all(&mut owner, &session, "twins").await;
-    // The journal showed `item id` for the first button, which is also the
-    // second one's id, so only the ambiguous role and name remain.
-    let file = std::fs::read_to_string(&saved.path).unwrap();
-    assert!(!file.contains("test_id"), "{file}");
+    // Collapsed spacing, then a trimmed space.
+    for (page, name) in [("replay-twins", "twins"), ("replay-twins-trim", "trim")] {
+        let (mut owner, mut agent, session) = journaling(&service).await;
+        let tab = agent.open_tab(None).await.unwrap();
+        agent
+            .navigate(&tab, &format!("{base}/{page}.html"))
+            .await
+            .unwrap();
+        let snap = agent.snapshot(&tab).await.unwrap().content.text;
+        agent
+            .click(&tab, &ref_named(&snap, "button", "Item"))
+            .await
+            .unwrap();
+        assert_eq!(page_log(&mut agent, &tab).await, "target;");
+        let saved = save_all(&mut owner, &session, name).await;
+        // The first button's id, cut, is the second one's id, so only the
+        // ambiguous role and name remain.
+        let file = std::fs::read_to_string(&saved.path).unwrap();
+        assert!(!file.contains("test_id"), "{page}: {file}");
 
-    let tab = agent.open_tab(None).await.unwrap();
-    let report = owner
-        .run_saved(
-            &session,
-            Some(&tab),
-            "twins",
-            Default::default(),
-            Default::default(),
-        )
-        .await
-        .unwrap();
-    let failed = report.failed.clone().expect("the replay must stop");
-    assert_eq!(failed.error.code, ErrorCode::AmbiguousMatch, "{report:?}");
-    assert_eq!(page_log(&mut agent, &tab).await, "", "nothing was clicked");
+        let tab = agent.open_tab(None).await.unwrap();
+        let report = owner
+            .run_saved(
+                &session,
+                Some(&tab),
+                name,
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let failed = report.failed.clone().expect("the replay must stop");
+        assert_eq!(
+            failed.error.code,
+            ErrorCode::AmbiguousMatch,
+            "{page}: {report:?}"
+        );
+        assert_eq!(
+            page_log(&mut agent, &tab).await,
+            "",
+            "{page}: nothing was clicked"
+        );
+    }
 }
 
 /// The reliability gate of #13: five flows on the fixture sites, each
