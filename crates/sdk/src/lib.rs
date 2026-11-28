@@ -565,6 +565,15 @@ impl Client {
             .await
     }
 
+    /// Owner only: a new workspace on WebKit with no window the person
+    /// sees, hosted by the Mac app, which the service starts windowless
+    /// when none runs (macOS only; elsewhere [`ErrorCode::Unsupported`]).
+    /// The grant's `host_token` is empty: no client hosts this workspace.
+    pub async fn create_webkit_workspace(&mut self) -> Result<WorkspaceGrant> {
+        self.new_workspace(Some(WorkspaceEngine::Webkit), Provenance::Explicit)
+            .await
+    }
+
     async fn new_workspace(
         &mut self,
         engine: Option<WorkspaceEngine>,
