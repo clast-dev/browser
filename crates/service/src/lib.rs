@@ -1252,7 +1252,10 @@ impl<E: Engine> Service<E> {
             .take()
             .expect("a started watch has its first frame");
         let mut last = first.0.clone();
-        let (frames, mut latest) = tokio::sync::watch::channel(first);
+        // Only `deliver` writes, so the end never cuts into a frame being
+        // written: it replaces any unsent frame and goes out after the one
+        // in flight.
+        let (frames, mut latest) = tokio::sync::watch::channel(Ok(first));
         latest.mark_changed();
         let capture = async {
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -1262,10 +1265,13 @@ impl<E: Engine> Service<E> {
                 match self.watch_frame(&watching, conn).await {
                     Ok(frame) if frame.0 != last => {
                         last.clone_from(&frame.0);
-                        frames.send_replace(frame);
+                        frames.send_modify(|next| *next = Ok(frame));
                     }
                     Ok(_) => {}
-                    Err(e) if ends_watch(e.code) => return e,
+                    Err(e) if ends_watch(e.code) => {
+                        frames.send_modify(|next| *next = Err(e));
+                        return std::future::pending().await;
+                    }
                     // A page between documents, a dialog or a slow engine:
                     // the next tick tries again.
                     Err(_) => {}
@@ -1277,29 +1283,24 @@ impl<E: Engine> Service<E> {
                 if latest.changed().await.is_err() {
                     return Ok::<(), std::io::Error>(());
                 }
-                let (png_base64, revision) = latest.borrow_and_update().clone();
-                let frame = ServerMessage::Frame {
-                    tab: watching.tab.clone(),
-                    png_base64,
-                    revision,
+                let next = latest.borrow_and_update().clone();
+                let message = match next {
+                    Ok((png_base64, revision)) => ServerMessage::Frame {
+                        tab: watching.tab.clone(),
+                        png_base64,
+                        revision,
+                    },
+                    Err(error) => {
+                        return send(write, &ServerMessage::WatchEnded { error }).await;
+                    }
                 };
-                send(write, &frame).await?;
+                send(write, &message).await?;
             }
         };
-        let ended = tokio::select! {
-            error = capture => Some(error),
-            sent = deliver => {
-                sent?;
-                None
-            }
-            read = reader.read_buf(ahead) => {
-                read?;
-                None
-            }
-        };
-        match ended {
-            Some(error) => send(write, &ServerMessage::WatchEnded { error }).await,
-            None => Ok(()),
+        tokio::select! {
+            () = capture => Ok(()),
+            sent = deliver => sent,
+            read = reader.read_buf(ahead) => read.map(drop),
         }
     }
 
