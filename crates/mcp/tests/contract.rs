@@ -254,10 +254,20 @@ const PAIRING_WAIT: Duration = Duration::from_secs(5);
 
 impl PairingFixture {
     async fn start() -> Self {
+        Self::start_with(Vec::new()).await
+    }
+
+    async fn start_with(settings: Vec<clast_browser_sdk::settings::Setting>) -> Self {
         let state = tempfile::tempdir().unwrap();
         let socket = state.path().join("browser.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let (service, owner) = Service::new(FakeEngine, state.path().join("files"));
+        let config = Config {
+            files_dir: state.path().join("files"),
+            max_loaded_tabs: None,
+            relaunch: None,
+            settings,
+        };
+        let (service, owner) = Service::with_config(FakeEngine, config);
         // The fixture answers prompts; `auto_allow_join` turns it back on.
         service.set_auto_allow_join(false);
         std::fs::write(state.path().join("owner-token"), &owner).unwrap();
@@ -654,6 +664,7 @@ async fn lists_the_tools() {
             "network",
             "response_body",
             "workflow",
+            "run_saved",
             "evidence",
             "receipt",
             "notes",
@@ -1299,7 +1310,10 @@ async fn calls_beyond_the_queue_limit_are_refused() {
         );
     }
     let refused = mcp
-        .rpc("tools/call", json!({ "name": "tabs", "arguments": {} }))
+        .rpc(
+            "tools/call",
+            json!({ "name": "snapshot", "arguments": { "tab": "t1" } }),
+        )
         .await;
     assert_eq!(refused["error"]["code"], -32000, "{refused}");
 
@@ -2055,4 +2069,193 @@ async fn the_first_call_starts_the_service() {
         .args(["-TERM", "-f", "--"])
         .arg(format!("--state-dir {}", state.path().display()))
         .status();
+}
+
+/// Records a two-step workflow through `mcp` on its tab t1 and saves it as
+/// `smoke`; returns where the file is.
+async fn save_smoke(fixture: &mut PairingFixture, mcp: &mut Mcp) -> String {
+    mcp.ok("open", json!({})).await;
+    let out = mcp
+        .ok(
+            "workflow",
+            json!({ "tab": "t1", "steps": [
+                { "step": "navigate", "url": "https://fixture.test/shop" },
+                { "step": "assert", "text": "Fake" },
+            ] }),
+        )
+        .await;
+    assert!(out.starts_with("all 2 steps passed"), "{out}");
+    fixture.service.flush_journal().await;
+    let session = fixture.owner.list_sessions().await.unwrap().remove(0).id;
+    let (events, _) = fixture.owner.journal_show(&session, None).await.unwrap();
+    let id = &events.last().unwrap().id;
+    let saved = fixture
+        .owner
+        .journal_save(&session, id, id, "smoke", false)
+        .await
+        .unwrap();
+
+    saved.path
+}
+
+/// #42: an agent replays a saved workflow through `run_saved` and reads the
+/// receipt; a failed step comes back with the snapshot taken then.
+#[tokio::test]
+async fn run_saved_replays_a_workflow_and_returns_the_failing_snapshot() {
+    let journaling =
+        clast_browser_sdk::settings::File::parse("[journal]\nfull_urls = 'on'\n").unwrap();
+    let mut fixture =
+        PairingFixture::start_with(clast_browser_sdk::settings::from_file(&journaling)).await;
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    let path = save_smoke(&mut fixture, &mut mcp).await;
+
+    let out = mcp
+        .ok("run_saved", json!({ "name": "smoke", "tab": "t1" }))
+        .await;
+    assert!(
+        out.starts_with("all 2 steps passed\ntab t1 at https://fixture.test/shop"),
+        "{out}"
+    );
+
+    let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["steps"][1]["text"] = json!("Absent");
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let out = mcp
+        .ok("run_saved", json!({ "name": "smoke", "tab": "t1" }))
+        .await;
+    assert!(
+        out.starts_with("step 2 of 2 failed (1 before it passed)\nassertion_failed: "),
+        "{out}"
+    );
+    assert!(
+        out.contains("snapshot at https://fixture.test/shop:")
+            && out.contains("<<<untrusted-page-content")
+            && out.contains("Fake button"),
+        "{out}"
+    );
+
+    let err = mcp.err("run_saved", json!({ "name": "absent" })).await;
+    assert_eq!(err, "bad_request: no saved workflow named absent");
+}
+
+/// #42: a server given a workspace token may only join, so the protocol's
+/// refusal is the tool's error.
+#[tokio::test]
+async fn run_saved_is_refused_for_a_workspace_token() {
+    let mut fixture = PairingFixture::start().await;
+    let grant = fixture.owner.create_workspace().await.unwrap();
+    let socket = fixture.socket.clone();
+    let mut mcp = Mcp::start_with(|cmd| {
+        cmd.env_clear()
+            .env("CLAST_BROWSER_SOCKET", &socket)
+            .env("CLAST_BROWSER_TOKEN", &grant.token);
+    })
+    .await;
+    let err = mcp.err("run_saved", json!({ "name": "smoke" })).await;
+    assert_eq!(
+        err,
+        "forbidden: only the owner token replays saved workflows"
+    );
+}
+
+/// An agent the person let join through pairing may only join: its replay
+/// gets the protocol's refusal even though the owner token is on disk.
+#[tokio::test]
+async fn run_saved_is_refused_for_a_paired_agent() {
+    let mut fixture = PairingFixture::start().await;
+    let mut focused = fixture.hosted(Some("Focused")).await;
+    focused.requests.focused().await.unwrap();
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    let open = start_tool(&mut mcp, "open").await;
+    let request = focused.request().await;
+    focused.requests.answer_join(request, true).await.unwrap();
+    let call = focused.next_open().await;
+    focused
+        .sender
+        .reply(call, 1, Ok(HostResult::Done))
+        .await
+        .unwrap();
+    let reply = mcp.recv("open in the approved workspace").await;
+    assert_eq!(reply["id"], open);
+    let err = mcp.err("run_saved", json!({ "name": "absent" })).await;
+    assert_eq!(
+        err,
+        "forbidden: only the owner token replays saved workflows"
+    );
+}
+
+/// Cancelling a call starts a new session object; the replay still knows
+/// the workspace this process minted.
+#[tokio::test]
+async fn run_saved_still_replays_in_its_workspace_after_a_cancelled_call() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let pages = browser.pages().await;
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    let first = mcp
+        .request(
+            "tools/call",
+            json!({ "name": "open", "arguments": { "url": format!("{base}/slow") } }),
+        )
+        .await;
+    let deadline = std::time::Instant::now() + REPLY_TIMEOUT;
+    while browser.pages().await == pages {
+        assert!(std::time::Instant::now() < deadline, "open never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    mcp.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": first },
+    }))
+    .await;
+    let err = mcp.err("run_saved", json!({ "name": "absent" })).await;
+    assert_eq!(err, "bad_request: no saved workflow named absent");
+}
+
+/// A replay runs on another connection than the workspace's, so an action
+/// id could not name its receipt: the tool refuses one and says why.
+#[tokio::test]
+async fn run_saved_takes_no_action_id() {
+    let fixture = PairingFixture::start().await;
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    let err = mcp
+        .err(
+            "run_saved",
+            json!({ "name": "smoke", "action": "replay-1" }),
+        )
+        .await;
+    assert!(
+        err.starts_with("bad_request: ") && err.contains("action"),
+        "{err}"
+    );
+    assert!(err.contains("receipt"), "{err}");
+}
+
+/// The replay opened its own tab, so its reply never carries the identity of
+/// the tab the workspace connection last touched.
+#[tokio::test]
+async fn run_saved_reports_the_identity_of_the_replays_own_tab() {
+    let journaling =
+        clast_browser_sdk::settings::File::parse("[journal]\nfull_urls = 'on'\n").unwrap();
+    let mut fixture =
+        PairingFixture::start_with(clast_browser_sdk::settings::from_file(&journaling)).await;
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    save_smoke(&mut fixture, &mut mcp).await;
+    let incarnation =
+        |reply: &Value| reply["result"]["_meta"]["clast.dev/identity"]["incarnation"].clone();
+    let first = mcp
+        .rpc(
+            "tools/call",
+            json!({ "name": "snapshot", "arguments": { "tab": "t1" } }),
+        )
+        .await;
+    let replay = mcp
+        .rpc(
+            "tools/call",
+            json!({ "name": "run_saved", "arguments": { "name": "smoke" } }),
+        )
+        .await;
+    assert_ne!(replay["result"]["isError"], true, "{replay}");
+    assert!(incarnation(&first).is_string(), "{first}");
+    assert_ne!(incarnation(&replay), incarnation(&first), "{replay}");
 }
