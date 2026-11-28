@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use clast_browser_shell::instance::{Claim, Request, claim};
-use clast_browser_shell::{EndpointSource, ShellAssets, run_app};
+use clast_browser_shell::{EndpointSource, ShellAssets, open_settings, run_app};
 use gpui::{AnyWindowHandle, AsyncApp};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSWorkspace};
@@ -107,7 +107,34 @@ async fn background_app_lives_in_the_menu_bar(
     );
 
     launch_again(runtime, dir, Request::Open { activate: false }).await;
-    wait_for(cx, "a window opened from the menu bar", first_window).await;
+    let window = wait_for(cx, "a window opened from the menu bar", first_window).await;
+    assert_eq!(frontmost_pid(), frontmost, "the frontmost app is unchanged");
+
+    // Settings… shows the settings view in the open window, and choosing
+    // it again keeps the view open rather than closing it.
+    delay(cx, Duration::from_secs(1)).await;
+    for _ in 0..2 {
+        assert!(
+            cx.update(|cx| open_settings(cx, false)),
+            "Settings… shows the settings view"
+        );
+        assert_eq!(first_window(cx), Some(window), "and opens no other window");
+    }
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    wait_for(cx, "the last window to close", |cx| {
+        first_window(cx).is_none().then_some(())
+    })
+    .await;
+
+    // From the menu bar alone, Settings… opens a window on the view.
+    assert!(
+        cx.update(|cx| open_settings(cx, false)),
+        "Settings… with no window opens one on the settings view"
+    );
+    assert!(first_window(cx).is_some());
+    assert_eq!(policy(), NSApplicationActivationPolicy::Regular);
     assert_eq!(frontmost_pid(), frontmost, "the frontmost app is unchanged");
 }
 

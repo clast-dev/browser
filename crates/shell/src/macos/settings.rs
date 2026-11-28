@@ -21,6 +21,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
+use super::login::{self, LoginItem};
 use super::{Command, Shell, sidebar, theme};
 use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
 
@@ -50,6 +51,8 @@ pub(super) struct SettingsUi {
     /// The files' modification times when last read.
     read: [Option<SystemTime>; 2],
     pub(super) restart: Restart,
+    /// Start at login, as the system last reported it.
+    login: LoginItem,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -110,6 +113,8 @@ impl SettingsUi {
 }
 
 const TINT: &str = "colour.tint";
+/// The Start at login switch's id and error key.
+const LOGIN: &str = "start-at-login";
 
 /// Sets a field's text; `set_value` emits no `Change`, so this does not
 /// count as typing.
@@ -154,6 +159,15 @@ fn knob_id(knob: &Knob) -> String {
 impl Shell {
     pub(super) fn settings_open(&self) -> bool {
         self.settings.is_some()
+    }
+
+    /// Opens the settings view, or keeps it open, as Settings… does.
+    /// Returns whether it is open.
+    pub fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.settings_open() {
+            self.toggle_settings(window, cx);
+        }
+        self.settings_open()
     }
 
     pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -296,6 +310,14 @@ impl Shell {
                     let Some(ui) = &mut shell.settings else {
                         return false;
                     };
+                    // System Settings can turn the login item off or on.
+                    if ui.section == Section::Service {
+                        let login = login::status();
+                        if login != ui.login {
+                            ui.login = login;
+                            cx.notify();
+                        }
+                    }
                     if ui.stamps() != ui.read {
                         // Unsaved typing, and any refusal of it, stay: the
                         // reload shows the file only in untouched fields.
@@ -322,6 +344,7 @@ impl Shell {
             typed: HashSet::new(),
             read: [None; 2],
             restart: Restart::Idle,
+            login: login::status(),
             _subscriptions: subscriptions,
             _poll: poll,
         };
@@ -399,6 +422,18 @@ impl Shell {
         };
         slider.update(cx, |slider, cx| slider.step_thumb(false, delta, window, cx));
         true
+    }
+
+    fn set_login(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(ui) = &mut self.settings else {
+            return;
+        };
+        match login::set(on) {
+            Ok(()) => ui.errors.remove(LOGIN),
+            Err(error) => ui.errors.insert(LOGIN.to_owned(), error),
+        };
+        ui.login = login::status();
+        cx.notify();
     }
 
     fn select_settings_section(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -569,6 +604,7 @@ impl Shell {
             Err(error) => return problem(error.clone()),
         };
         card()
+            .children((section == Section::Service).then(|| self.login_row(ui, cx)))
             .children(
                 rows.iter()
                     .filter(|row| section.keys().contains(&row.key))
@@ -625,6 +661,32 @@ impl Shell {
                     )),
             )
             .into_any_element()
+    }
+
+    fn login_row(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
+        let shell = cx.entity().downgrade();
+        let control = Switch::new(LOGIN)
+            .checked(matches!(ui.login, LoginItem::On | LoginItem::NeedsApproval))
+            .disabled(ui.login == LoginItem::Unavailable)
+            .accessibility_label("Start at login")
+            .on_click(move |checked, _, cx| {
+                let on = *checked;
+                let _ = shell.update(cx, |shell, cx| shell.set_login(on, cx));
+            });
+        let hint = if ui.login == LoginItem::Unavailable {
+            "Available when you run Clast Browser.app"
+        } else {
+            "Opens Clast Browser in the menu bar when you log in"
+        };
+        let pending = (ui.login == LoginItem::NeedsApproval)
+            .then(|| "Allow Clast Browser in System Settings → General → Login Items".to_owned());
+        setting_row(
+            "Start at login",
+            Some(hint.to_owned()),
+            pending,
+            ui.errors.get(LOGIN).cloned(),
+            control.into_any_element(),
+        )
     }
 
     /// Restart browser, offered while a saved value waits for a restart.
