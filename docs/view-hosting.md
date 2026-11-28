@@ -651,8 +651,10 @@ Ending the workspace deletes its store: the service tells the running app
 with `forget <store>`, after any handoff under way. Only that request
 deletes a store. A closed host connection does not, since it may be a host
 the service dropped for missing a deadline, whose workspace it hands to an
-app again. The app attaches before it opens a store, so a refused handoff
-creates none, and it clears the store's data before deleting the files,
+app again. The app opens the store before it attaches, and the service
+waits for the attach (or its deadline) before it sends `forget`, so a store
+is never opened after it was forgotten. The app clears the store's data
+before deleting the files,
 since a store object a closed view still holds keeps cookies in memory.
 With no app running at the end, the store stays on disk; so does the store
 of a workspace whose app and service both went away.
