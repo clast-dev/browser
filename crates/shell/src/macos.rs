@@ -309,7 +309,7 @@ async fn drive(
                             }
                             let sessions = endpoint.list_sessions().await.ok();
                             if updates.send(Update::Sessions(sessions)).await.is_err() {
-                                return Ok(());
+                                return Ok(None);
                             }
                             continue;
                         }
