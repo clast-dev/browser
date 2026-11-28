@@ -28,13 +28,9 @@
 			value.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (unit) =>
 				unit.length === 2 ? unit : '�'
 			);
-		const cut = (value) =>
-			head(
-				wellFormed(head(value ?? '', 4 * MAX_TEXT))
-					.replace(/\s+/g, ' ')
-					.trim(),
-				MAX_TEXT
-			) || null;
+		const collapse = (value) =>
+			wellFormed(head(value ?? '', 4 * MAX_TEXT)).replace(/\s+/g, ' ');
+		const cut = (value) => head(collapse(value).trim(), MAX_TEXT) || null;
 		// Every node visited counts, so a large subtree without text is
 		// bounded too.
 		const textOf = (el) => {
@@ -78,13 +74,13 @@
 			const el = labelElement();
 			return el ? textOf(el) : null;
 		};
-		// Only a test id the cut left as it was: a replay selects by it, and
-		// a trimmed or collapsed id can name another element.
+		// Not trimmed: a replay selects by the test id, and a trimmed
+		// ` item` would name another element's `item`. Whitespace that stays
+		// tells a saved workflow the id may have been rewritten.
 		const testId = () => {
 			for (const name of ['data-testid', 'data-test', 'data-cy']) {
-				const raw = attribute(element, name);
-				const value = cut(raw);
-				if (value) return value === raw ? value : null;
+				const value = head(collapse(attribute(element, name)), MAX_TEXT);
+				if (value.trim()) return value;
 			}
 			return null;
 		};
