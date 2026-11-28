@@ -168,6 +168,19 @@ impl Endpoint {
         })
     }
 
+    /// [`Endpoint::auto_workspace_token`] for a workspace on the pinned
+    /// Firefox (Linux only; elsewhere [`crate::ErrorCode::Unsupported`]).
+    pub async fn auto_firefox_workspace_token(&self, session_key: Option<&str>) -> Result<String> {
+        if let Some(token) = &self.token {
+            return Ok(token.clone());
+        }
+        let mut owner = self.owner().await?;
+        Ok(match session_key {
+            Some(key) => owner.create_keyed_firefox_workspace(key).await?.token,
+            None => owner.create_auto_firefox_workspace().await?.token,
+        })
+    }
+
     /// A new agent token for the workspace made for harness session
     /// `session_key`, if one is active or settled (#926); the configured
     /// token when there is one.
