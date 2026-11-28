@@ -341,6 +341,29 @@ struct Tab {
 }
 
 impl Tab {
+    fn new(url: &str, ref_epoch: u64) -> Self {
+        Self {
+            url: url.to_owned(),
+            title: String::new(),
+            revision: 0,
+            base: 0,
+            host_revision: 0,
+            ref_epoch,
+            can_go_back: false,
+            can_go_forward: false,
+            asleep: false,
+            reload_owed: false,
+            picking: false,
+            picked: PickedRefs::default(),
+            dialog: None,
+            dialogs_opened: 0,
+            gesture_document: None,
+            pointer_at: None,
+            pointer_held: false,
+            pointer_press: None,
+        }
+    }
+
     fn info(&self) -> TabInfo {
         TabInfo {
             url: self.url.clone(),
@@ -1333,6 +1356,21 @@ impl HostSession {
             return;
         };
         h.heard = Instant::now();
+        if matches!(event, H::Opened) {
+            // A tab the host opened unasked, under the id it chose.
+            let ref_epoch = h.ref_epoch;
+            let own_id = tab
+                .strip_prefix('t')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if tab.is_empty() || tab.len() > 64 || own_id || st.tab(&id).is_ok() {
+                return;
+            }
+            st.tabs
+                .push((id.clone(), Tab::new("about:blank", ref_epoch)));
+            self.shared.lifecycle.emit(&id, TabLifecycleEvent::Opened);
+            self.shared.emit(&id, TabEventKind::Opened);
+            return;
+        }
         let Ok(t) = st.tab(&id) else { return };
         let completes_pick = matches!(&event, H::Picked { .. } | H::PickCancelled);
         let early_pick_result = completes_pick && !std::mem::take(&mut t.picking);
@@ -1376,6 +1414,7 @@ impl HostSession {
                 t.asleep = state == wire::ViewState::Asleep;
                 None
             }
+            H::Opened => None,
             H::Closed => {
                 self.shared.remove_tab(&mut st, &id, CloseReason::Person);
                 None
@@ -1455,26 +1494,7 @@ impl Context for HostedContext {
             };
             st.next_tab += 1;
             let id = TabId(format!("t{}", st.next_tab));
-            let tab = Tab {
-                url: url.unwrap_or("about:blank").to_owned(),
-                title: String::new(),
-                revision: 0,
-                base: 0,
-                host_revision: 0,
-                ref_epoch,
-                can_go_back: false,
-                can_go_forward: false,
-                asleep: false,
-                reload_owed: false,
-                picking: false,
-                picked: PickedRefs::default(),
-                dialog: None,
-                dialogs_opened: 0,
-                gesture_document: None,
-                pointer_at: None,
-                pointer_held: false,
-                pointer_press: None,
-            };
+            let tab = Tab::new(url.unwrap_or("about:blank"), ref_epoch);
             st.tabs.push((id.clone(), tab));
             let queued = match self.enqueue(&mut st, &id, open) {
                 Ok(q) => q,
@@ -2336,6 +2356,33 @@ mod tests {
             call.begin().is_none(),
             "a call the caller took back was begun"
         );
+    }
+
+    /// A tab the host opens unasked is listed and announced under the id the
+    /// host chose; an id that could be the service's own, or one in use, is
+    /// ignored.
+    #[tokio::test]
+    async fn a_tab_the_host_opens_unasked_is_listed_under_its_own_id() {
+        let (ctx, session, tab) = with_tab(Timing::default()).await;
+        let mut seen = ctx.events().unwrap();
+        session.event("p1", wire::HostEvent::Opened);
+        for refused in ["t9", &tab.0, "", &"x".repeat(65)] {
+            session.event(refused, wire::HostEvent::Opened);
+        }
+        let ids: Vec<String> = ctx
+            .list_tabs()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id.0)
+            .collect();
+        assert_eq!(ids, [tab.0.clone(), "p1".to_owned()]);
+        let event = seen.try_recv().unwrap();
+        assert_eq!(
+            (event.tab.0.as_str(), event.kind),
+            ("p1", TabEventKind::Opened)
+        );
+        assert!(seen.try_recv().is_err(), "one announcement");
     }
 
     /// A reopen still queued for a tab that goes away is taken back with it:

@@ -125,10 +125,12 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
         context,
         sender,
         tabs: HashMap::new(),
+        popups: 0,
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("signal handler: {e}"))?;
     let mut watch = tokio::time::interval(Duration::from_millis(250));
+    let mut popups = tokio::time::interval(POPUP_POLL);
     let ended = loop {
         tokio::select! {
             call = calls.next_call() => match call.map_err(|e| e.to_string())? {
@@ -138,6 +140,7 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
             _ = watch.tick() => if firefox.exited() {
                 break Err("firefox exited".to_owned());
             },
+            _ = popups.tick() => session.discover().await.map_err(|e| e.to_string())?,
             _ = term.recv() => break Ok(()),
         }
     };
@@ -152,6 +155,11 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
 /// How long before a call's deadline the host stops waiting for Firefox, so
 /// its reply still reaches the service in time.
 const REPLY_MARGIN: Duration = Duration::from_millis(500);
+
+/// How often the host looks for tabs a page opened or closed on its own.
+const POPUP_POLL: Duration = Duration::from_millis(500);
+/// How long one such look may take; a hung page must not stall the host.
+const DISCOVER_WITHIN: Duration = Duration::from_secs(2);
 
 /// How long `call` may run: until the earliest of its deadlines (from
 /// receipt, on the shared monotonic clock, on the wall clock), so time it
@@ -187,6 +195,8 @@ struct Session {
     context: FirefoxContext,
     sender: HostSender,
     tabs: HashMap<String, Tab>,
+    /// Popups announced so far; names the next one `p<n>`.
+    popups: u64,
 }
 
 impl Session {
@@ -203,6 +213,13 @@ impl Session {
                 call.remaining_ms
             ))),
         };
+        if matches!(call.call, HostOp::Click { .. } | HostOp::Press { .. }) {
+            // A popup the input opened is announced before the reply; when
+            // the budget is spent, the next poll announces it.
+            if let Ok(discovered) = tokio::time::timeout_at(deadline, self.discover()).await {
+                discovered?;
+            }
+        }
         // What the call changed reaches the service before its reply; when
         // the budget is spent, the next call publishes it.
         let revision = self.publish(&call.tab, deadline).await?;
@@ -352,6 +369,36 @@ impl Session {
             other => return Err(EngineError::Unsupported(missing(other))),
         };
         Ok((result, captured))
+    }
+
+    /// Tells the service about tabs a page opened on its own (a popup, as a
+    /// tab named `p<n>`) and tabs that closed without a call.
+    async fn discover(&mut self) -> clast_browser_sdk::Result<()> {
+        let Ok(Ok(listed)) = tokio::time::timeout(DISCOVER_WITHIN, self.context.list_tabs()).await
+        else {
+            return Ok(());
+        };
+        let gone: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|(_, tab)| !listed.iter().any(|(page, _)| *page == tab.page))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in gone {
+            self.tabs.remove(&name);
+            self.sender.event(&name, HostEvent::Closed).await?;
+        }
+        for (page, _) in listed {
+            if self.tabs.values().any(|tab| tab.page == page) {
+                continue;
+            }
+            self.popups += 1;
+            let name = format!("p{}", self.popups);
+            self.tabs.insert(name.clone(), Tab { page, seen: None });
+            self.sender.event(&name, HostEvent::Opened).await?;
+            self.publish(&name).await?;
+        }
+        Ok(())
     }
 
     /// Tells the service what changed in `tab` since it last heard: a new
