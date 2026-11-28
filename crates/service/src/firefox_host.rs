@@ -140,7 +140,10 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
             _ = watch.tick() => if firefox.exited() {
                 break Err("firefox exited".to_owned());
             },
-            _ = popups.tick() => session.discover().await.map_err(|e| e.to_string())?,
+            _ = popups.tick() => {
+                let within = tokio::time::Instant::now() + DISCOVER_WITHIN;
+                session.discover(within).await.map_err(|e| e.to_string())?;
+            }
             _ = term.recv() => break Ok(()),
         }
     };
@@ -216,9 +219,7 @@ impl Session {
         if matches!(call.call, HostOp::Click { .. } | HostOp::Press { .. }) {
             // A popup the input opened is announced before the reply; when
             // the budget is spent, the next poll announces it.
-            if let Ok(discovered) = tokio::time::timeout_at(deadline, self.discover()).await {
-                discovered?;
-            }
+            self.discover(deadline).await?;
         }
         // What the call changed reaches the service before its reply; when
         // the budget is spent, the next call publishes it.
@@ -373,8 +374,11 @@ impl Session {
 
     /// Tells the service about tabs a page opened on its own (a popup, as a
     /// tab named `p<n>`) and tabs that closed without a call.
-    async fn discover(&mut self) -> clast_browser_sdk::Result<()> {
-        let Ok(Ok(listed)) = tokio::time::timeout(DISCOVER_WITHIN, self.context.list_tabs()).await
+    /// Only Firefox reads are bounded (by `deadline`, at most
+    /// [`DISCOVER_WITHIN`] away); event sends are never cut off.
+    async fn discover(&mut self, deadline: tokio::time::Instant) -> clast_browser_sdk::Result<()> {
+        let deadline = deadline.min(tokio::time::Instant::now() + DISCOVER_WITHIN);
+        let Ok(Ok(listed)) = tokio::time::timeout_at(deadline, self.context.list_tabs()).await
         else {
             return Ok(());
         };
@@ -396,7 +400,7 @@ impl Session {
             let name = format!("p{}", self.popups);
             self.tabs.insert(name.clone(), Tab { page, seen: None });
             self.sender.event(&name, HostEvent::Opened).await?;
-            self.publish(&name).await?;
+            self.publish(&name, deadline).await?;
         }
         Ok(())
     }
