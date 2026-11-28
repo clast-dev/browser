@@ -210,11 +210,15 @@ impl Ended {
         now_ms < until
     }
 
-    /// Forgets what is past its Undo and no longer `listed` by the service,
-    /// so a session still closing never comes back as a row.
+    /// Forgets what is past its Undo, unless the service still lists it as
+    /// ending: a session still closing never comes back as a row, and one
+    /// whose end never took effect does.
     pub fn expire(&mut self, now_ms: u64, listed: &[SessionInfo]) {
         self.0.retain(|(id, until)| {
-            now_ms < *until || listed.iter().any(|session| &session.id == id)
+            now_ms < *until
+                || listed
+                    .iter()
+                    .any(|session| &session.id == id && session.state == SessionState::Ending)
         });
     }
 
@@ -441,6 +445,13 @@ mod tests {
             ended.hidden(),
             ["w2"],
             "a session the service still lists while closing stays hidden"
+        );
+        ended.end("w1", NOW);
+        ended.expire(NOW + 10_000, &three());
+        assert_eq!(
+            ended.hidden(),
+            ["w2"],
+            "a session whose end never took effect comes back"
         );
         ended.expire(NOW + 10_000, &[]);
         assert!(

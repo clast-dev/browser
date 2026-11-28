@@ -835,6 +835,7 @@ impl Shell {
                 self.page.host = None;
                 self.notes = NotesUi::default();
                 self.pairing = PairingUi::default();
+                self.sessions.list = None;
                 for tab in &mut self.frame.tabs {
                     tab.held_by_you = false;
                 }

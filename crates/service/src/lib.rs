@@ -3803,9 +3803,12 @@ impl<E: Engine> Service<E> {
             .iter()
             .map(|w| {
                 let (agents, last_call_ms, state) = w.session.report();
-                let ends_ms = (w.session.provenance == Provenance::McpAuto && keep != u64::MAX)
-                    .then(|| w.session.ends_at_ms(keep))
-                    .flatten();
+                // A held session is not ended while held (`settle_once`), so
+                // it has no deadline to report.
+                let ends_ms =
+                    (w.session.provenance == Provenance::McpAuto && keep != u64::MAX && !w.held())
+                        .then(|| w.session.ends_at_ms(keep))
+                        .flatten();
                 // Tabs before requests, the order `held` takes them in.
                 let tabs = lock(&w.tabs);
                 let human_requests = w.events.human.list(|t| tabs.is_open(t));
