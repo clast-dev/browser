@@ -3419,6 +3419,51 @@ async fn the_browser_sleeps_once_no_tab_is_loaded_and_keeps_its_tabs() {
     );
 }
 
+/// #25: two sessions signed in to the same site as different accounts are
+/// still signed in as before once the browser slept and woke: each keeps its
+/// own session cookie and localStorage, and only its own.
+#[tokio::test]
+async fn sessions_keep_their_own_logins_across_a_browser_sleep() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--unload-idle-after", "1s", "--engine-sleep-after", "1s"]);
+    })
+    .await;
+    let mut alice = service.workspace().await;
+    let mut bob = service.workspace().await;
+    for (ws, user) in [(&mut alice, "alice"), (&mut bob, "bob")] {
+        let tab = ws
+            .open_tab(Some(&format!("{base}/storage.html?set={user}")))
+            .await
+            .unwrap();
+        let page = ws.snapshot(&tab).await.unwrap().content.text;
+        let signed_in = format!("cookies: [probe={user}] storage: [{user}]");
+        assert!(page.contains(&signed_in), "{page}");
+    }
+    let first = service.browsers();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !service.browsers().is_empty() {
+        assert!(Instant::now() < deadline, "the idle browser never slept");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // A page that sets nothing reads each session's own account back.
+    for (ws, user) in [(&mut alice, "alice"), (&mut bob, "bob")] {
+        let tab = ws
+            .open_tab(Some(&format!("{base}/storage.html")))
+            .await
+            .unwrap();
+        let page = ws.snapshot(&tab).await.unwrap().content.text;
+        let signed_in = format!("cookies: [probe={user}] storage: [{user}]");
+        assert!(page.contains(&signed_in), "{page}");
+    }
+    let woken = service.browsers();
+    assert!(
+        woken.len() == 1 && woken != first,
+        "{first:?} then {woken:?}"
+    );
+}
+
 /// A workspace that stays asleep while another wakes a browser keeps its
 /// tabs when that browser crashes, and a ref issued before its sleep stays
 /// stale after it wakes (Codex review on #979).

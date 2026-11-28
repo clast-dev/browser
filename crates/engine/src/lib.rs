@@ -520,6 +520,28 @@ pub struct Carried {
     pub tabs: Vec<(TabId, TabInfo, u64)>,
     /// The number the next tab id counts on from.
     pub next_tab: u64,
+    /// The context's cookies and site storage, so its logins survive.
+    pub site_data: SiteData,
+}
+
+/// A context's cookies and localStorage across an engine sleep, in the form
+/// of the engine that saved them; only that engine reads them. They hold
+/// credentials: kept in memory only, and `Debug` shows counts, not values.
+#[derive(Clone, Default, PartialEq)]
+pub struct SiteData {
+    /// Every cookie, session cookies included, as the engine reports it.
+    pub cookies: Vec<serde_json::Value>,
+    /// Each origin's localStorage items, in no particular order.
+    pub local_storage: Vec<(String, Vec<(String, String)>)>,
+}
+
+impl std::fmt::Debug for SiteData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SiteData")
+            .field("cookies", &self.cookies.len())
+            .field("local_storage_origins", &self.local_storage.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1065,8 +1087,9 @@ pub trait Context: Send + Sync + 'static {
     }
 
     /// What this context hands to a context of the next engine when its
-    /// engine sleeps ([`Context::adopt_unloaded`]). For an engine that can
-    /// unload tabs ([`Capability::Budget`]).
+    /// engine sleeps ([`Context::adopt_unloaded`]): its tabs and its
+    /// [`SiteData`]. Fails rather than leave out site data it could not
+    /// read. For an engine that can unload tabs ([`Capability::Budget`]).
     fn carry(&self) -> impl Future<Output = Result<Carried>> + Send {
         async { Err(EngineError::Unsupported(Capability::Budget)) }
     }
@@ -1077,8 +1100,9 @@ pub trait Context: Send + Sync + 'static {
     /// Neither tab ids nor a tab's ref numbers are handed out again, those
     /// of tabs closed before the exit included. Their recorded console and
     /// network entries start empty; the first operation that needs a page
-    /// loads it again, as for any unloaded tab. For an engine that can
-    /// unload tabs ([`Capability::Budget`]).
+    /// loads it again, as for any unloaded tab. The carried site data is in
+    /// place before any of them loads. For an engine that can unload tabs
+    /// ([`Capability::Budget`]).
     fn adopt_unloaded(&self, carried: Carried) -> impl Future<Output = Result<()>> + Send {
         let _ = carried;
         async { Err(EngineError::Unsupported(Capability::Budget)) }

@@ -154,9 +154,12 @@ Limits:
   idle tabs unload after `--unload-idle-after`, and a tab that got input is
   never unloaded by that timer, so it keeps Chromium awake. Sleeping loses
   no tab: each keeps its id, URL and title, and its next call starts
-  Chromium again, loads it and says so (`reloaded`). Its cookies, storage,
-  history, console and network logs and refs are gone (cookies and storage
-  do not persist yet). The sleep itself is not announced. Every idle
+  Chromium again, loads it and says so (`reloaded`). Each session keeps its
+  cookies (session and partitioned ones included) and the localStorage of
+  the sites its tabs visited, so it stays signed in; they stay in the
+  service's memory, never on disk, and go when the session ends. History,
+  console and network logs, refs, sessionStorage, IndexedDB and Cache
+  Storage are gone. The sleep itself is not announced. Every idle
   timer (tab unloading, this sleep, sessions settling) counts only time the
   machine was awake: a laptop that slept for an hour wakes with its clocks
   where they were.

@@ -899,7 +899,6 @@ impl<E: Engine> Service<E> {
         if !bound.is_empty() && !self.capabilities.contains(&Capability::Budget) {
             return false;
         }
-        let mut listed = Vec::new();
         for (_, b) in &bound {
             let Some((_, context)) = &b.context else {
                 continue;
@@ -911,15 +910,25 @@ impl<E: Engine> Service<E> {
                     return false;
                 }
             }
-            match context.carry().await {
-                Ok(carried) => listed.push(carried),
-                Err(_) => return false,
-            }
         }
         // No tab is loaded: the browser sleeps once that has held for `idle`.
         let since = *lock(&self.empty_since).get_or_insert_with(Instant::now);
         if since.elapsed() < idle {
             return false;
+        }
+        // Carried only now: saving cookies and storage opens scratch pages,
+        // which no check before the sleep is due should do. The bindings
+        // stay locked, so no call loads a tab meanwhile. A failed save keeps
+        // the browser awake rather than lose a session's logins.
+        let mut listed = Vec::new();
+        for (_, b) in &bound {
+            let Some((_, context)) = &b.context else {
+                continue;
+            };
+            match context.carry().await {
+                Ok(carried) => listed.push(carried),
+                Err(_) => return false,
+            }
         }
         *lock(&self.empty_since) = None;
         for ((w, mut b), tabs) in bound.into_iter().zip(listed) {
@@ -2043,7 +2052,11 @@ impl<E: Engine> Service<E> {
         if ws.hosted.is_none() && matches!(op, Op::ListTabs | Op::Usage) {
             let b = ws.binding.lock().await;
             if b.context.is_none() {
-                let tabs = b.asleep.clone().unwrap_or_default().tabs;
+                let tabs = b
+                    .asleep
+                    .as_ref()
+                    .map(|c| c.tabs.clone())
+                    .unwrap_or_default();
                 let epoch = b.epoch;
                 drop(b);
                 let reply = match op {
@@ -3700,6 +3713,8 @@ impl<E: Engine> Service<E> {
         let context = {
             let mut b = ws.binding.lock().await;
             b.forwarder = None;
+            // A sleeping session's saved cookies and storage go with it.
+            b.asleep = None;
             b.context.take().map(|(_, c)| c)
         };
         let context = context.or_else(|| ws.hosted.clone().map(|h| Arc::new(Ctx::Hosted(h))));
