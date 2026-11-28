@@ -149,9 +149,17 @@ say when an `mcp_auto` session ends, or that an explicit one is kept until you
 end it, and have **Revive**. The close button ends a session: its row goes at
 once and **Undo** stays for 10 seconds, until the service closes it. Hover a row
 for a larger avatar and its agent, worktree, branch, pid (reported, verified or
-mismatched), tabs and age. The rail hides the section. Avatars come from
-`crates/avatar` and show at 24 px and larger; a session whose recipe the shell
-does not know shows its color and glyph chip instead.
+mismatched), tabs and age. Avatars come from `crates/avatar` and show at 24 px
+and larger; a session whose recipe the shell does not know shows its color and
+glyph chip instead. While the section is open, the shell also reads `stats`: the card
+lists each tab as unloaded, loaded, or with its JavaScript heap, and so does
+each **Tab N** button's tooltip. A footer under the list shows the agent
+browser's CPU and memory summed over its processes, such as
+`CPU ≈6% · Memory ≈67 MB` (`No agent browser running` while none runs). Hover
+the footer for the engine. All of these are estimates (≈): CPU is sampled over
+1 s, memory is the physical footprint (Activity Monitor's "Memory"), and a
+tab's heap is its renderer's, which other tabs can share. The rail hides the
+section.
 
 An active headless session has a **Tab 1**, **Tab 2**… button for each open
 tab. Click one to watch that tab live in the page area, under a "Watching
@@ -265,9 +273,10 @@ The `sessions` suite runs the Browser sessions section against its own
 service: the groups' counts, End with and without Undo, Revive, watching
 a headless Chromium tab through a navigation, and driving it: a click and
 keys sent through the app's own event dispatch type into the page, the
-agent is refused meanwhile, and Hand back frees the tab. It saves
-`sessions-section.png`, `watch-headless-tab.png`, `watch-after-navigation.png`
-and `watch-driving.png` to `CLAST_SHELL_CAPTURE_DIR`.
+agent is refused meanwhile, and Hand back frees the tab. It also checks the
+stats footer and hover card. It saves `sessions-section.png`,
+`watch-headless-tab.png`, `watch-after-navigation.png`, `watch-driving.png`
+and `sessions-stats.png` to `CLAST_SHELL_CAPTURE_DIR`.
 
 ```sh
 BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \

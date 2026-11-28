@@ -2209,6 +2209,24 @@ async fn a_workspace_without_a_host_answers_host_unavailable() {
     assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
 }
 
+#[tokio::test]
+async fn a_hosted_session_lists_its_tabs_in_stats() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let (_agent, tab) = with_tab(&env, &token).await;
+    let mut owner = env.client(&env.owner).await;
+    let stats = owner.stats().await.unwrap();
+    let tabs = stats.sessions[0].tabs.as_ref().expect("the host's tabs");
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
+    assert_eq!(tabs[0].tab, tab.0);
+    assert!(tabs[0].loaded);
+    assert_eq!(
+        tabs[0].js_heap_used_bytes, None,
+        "WebKit has no heap figure"
+    );
+}
+
 /// Opens a tab on `host`'s workspace and returns it with its agent client.
 async fn with_tab(env: &Env, token: &str) -> (Client, Tab) {
     let mut agent = env.client(token).await;

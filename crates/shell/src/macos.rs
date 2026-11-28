@@ -134,12 +134,24 @@ enum Update {
     Settings(Option<Vec<clast_browser_sdk::settings::Setting>>),
     /// Every workspace as the service lists it; `None` when it did not answer.
     Sessions(Option<Vec<clast_browser_sdk::SessionInfo>>),
+    /// What the browser and each session cost; `None` when it did not answer.
+    Stats(Option<clast_browser_sdk::Stats>),
     /// The service stopped for a restart; the window connects again.
     Restarting,
     /// The service refused to restart, with its reason (other sessions).
     RestartRefused(String),
     /// A watched tab's stream, for the watch that owns the slot.
     Watch(Arc<FrameSlot>, WatchUpdate),
+}
+
+/// A stats read in flight; dropping it cancels the read, so no figure from
+/// an ended connection arrives after it.
+struct StatsRead(tokio::task::JoinHandle<()>);
+
+impl Drop for StatsRead {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 enum Command {
@@ -267,6 +279,9 @@ async fn drive(
         let mut usage_stale = false;
         // Ends with this connection: dropping it unwatches.
         let mut _watch: Option<Stream> = None;
+        // A stats read samples CPU for a second, so it runs beside the
+        // loop, one at a time, and ends with this connection.
+        let mut stats: Option<StatsRead> = None;
         loop {
             let frame = session.frame();
             let active = frame.active().map(|tab| tab.tab.clone());
@@ -304,9 +319,19 @@ async fn drive(
                             }
                             continue;
                         }
+                        Some(Command::Sessions(SessionCommand::Stats)) => {
+                            if stats.as_ref().is_none_or(|read| read.0.is_finished()) {
+                                let (endpoint, updates) = (endpoint.clone(), updates.clone());
+                                stats = Some(StatsRead(tokio::spawn(async move {
+                                    let read = endpoint.stats().await.ok();
+                                    let _ = updates.send(Update::Stats(read)).await;
+                                })));
+                            }
+                            continue;
+                        }
                         Some(Command::Sessions(command)) => {
                             match command {
-                                SessionCommand::Refresh => {}
+                                SessionCommand::Refresh | SessionCommand::Stats => {}
                                 SessionCommand::End(id) => {
                                     let _ = endpoint.end_session(&id).await;
                                 }
@@ -767,6 +792,7 @@ impl Shell {
         self.notes = NotesUi::default();
         self.pairing = PairingUi::default();
         self.sessions.list = None;
+        self.sessions.stats = None;
         // The connection's end took the stream with it.
         self.watching = None;
         self.watch_view.clear();
@@ -987,6 +1013,16 @@ impl Shell {
             }
             Update::Sessions(list) => {
                 self.set_sessions(list, cx);
+                return;
+            }
+            Update::Stats(stats) => {
+                // A read that finished as its connection ended belongs to
+                // no connection now.
+                if !self.connected {
+                    return;
+                }
+                self.sessions.stats = stats;
+                cx.notify();
                 return;
             }
             Update::Settings(running) => {
@@ -1918,6 +1954,33 @@ mod tests {
         ]
     }
 
+    /// Stats end with their connection: a disconnect clears them, and a read
+    /// that lands after it is dropped.
+    #[gpui::test]
+    fn stats_do_not_outlive_the_connection(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let window = cx.add_window(|window, cx| {
+            let (actions, _) = mpsc::channel(8);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let stats = || {
+            let stats = serde_json::json!({"sessions": [], "browser": {"engine": "chromium"}});
+            Update::Stats(Some(serde_json::from_value(stats).unwrap()))
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                shell.update(stats(), window, cx);
+                assert!(shell.stats_totals().is_some());
+                shell.disconnect(None);
+                assert_eq!(shell.stats_totals(), None, "cleared");
+                shell.update(stats(), window, cx);
+                assert_eq!(shell.stats_totals(), None, "a late read is dropped");
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn sessions_section_ends_undoes_revives_and_reopens_as_left(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
@@ -1939,6 +2002,13 @@ mod tests {
                 shell.connected = true;
                 shell.update(Update::Sessions(Some(sessions_list())), window, cx);
                 assert_eq!(counts(shell), (2, 1));
+                let stats = serde_json::from_value(serde_json::json!({"sessions": [
+                    {"id": "w1", "tabs": [{"tab": "t1", "loaded": false}]},
+                ]}))
+                .unwrap();
+                shell.update(Update::Stats(Some(stats)), window, cx);
+                let card = shell.session_groups().active[0].card.clone();
+                assert_eq!(card[..2], ["Tabs: 1", "t1: unloaded"], "{card:?}");
 
                 shell.end_session("w1".into(), cx);
                 assert_eq!(counts(shell), (1, 1), "End removes the row");
@@ -1957,13 +2027,14 @@ mod tests {
             };
             sent.push(match command {
                 SessionCommand::Refresh => "refresh".to_owned(),
+                SessionCommand::Stats => "stats".to_owned(),
                 SessionCommand::End(id) => format!("end {id}"),
                 SessionCommand::CancelEnd(id) => format!("cancel_end {id}"),
                 SessionCommand::Revive(id) => format!("revive {id}"),
             });
         }
-        // The window's poll may also have asked for a refresh.
-        sent.retain(|command| command != "refresh");
+        // The window's poll may also have asked for a refresh and stats.
+        sent.retain(|command| command != "refresh" && command != "stats");
         assert_eq!(sent, ["end w1", "cancel_end w1", "revive w3"]);
 
         let (relaunched, _) = open(cx);

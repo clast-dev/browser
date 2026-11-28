@@ -3265,7 +3265,7 @@ async fn stats_report_processes_and_a_heavy_tabs_heap() {
         "{processes:?}"
     );
     assert!(processes.iter().all(|p| p.cpu_percent.is_some()));
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         assert!(processes.iter().all(|p| p.memory_bytes.unwrap() > 0));
     }
     assert!(!heap(&light, &unloaded).loaded, "the budget unloaded it");

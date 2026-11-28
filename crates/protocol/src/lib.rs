@@ -3185,8 +3185,8 @@ pub struct BrowserStats {
     pub processes: Option<Vec<ProcessStats>>,
 }
 
-/// One process of the browser. Its values are estimates: CPU is sampled
-/// and memory is proportional.
+/// One process of the browser. Its values are estimates: CPU is sampled,
+/// and memory is proportional on Linux and the physical footprint on macOS.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProcessStats {
     pub pid: u32,
@@ -3196,9 +3196,11 @@ pub struct ProcessStats {
     /// the engine cannot tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_percent: Option<f64>,
-    /// Proportional memory (Linux: `Pss` plus `SwapPss`): a page shared
-    /// with other processes counts in part, so the processes add up.
-    /// Absent where the platform's figure is not read.
+    /// Linux: proportional memory (`Pss` plus `SwapPss`), where a page
+    /// shared with other processes counts in part, so the processes add up.
+    /// macOS: the physical footprint, which follows the kernel's own
+    /// charging rules instead. Absent where the platform's figure is not
+    /// read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_bytes: Option<u64>,
 }

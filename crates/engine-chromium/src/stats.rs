@@ -1,5 +1,6 @@
 //! What the browser's processes cost: CPU from `SystemInfo.getProcessInfo`
-//! deltas, memory from `/proc/<pid>/smaps_rollup` on Linux.
+//! deltas, memory from `/proc/<pid>/smaps_rollup` on Linux and
+//! `proc_pid_rusage` on macOS.
 
 use std::time::{Duration, Instant};
 
@@ -58,12 +59,27 @@ fn parse_process_info(reply: &Value) -> Vec<(u32, String, f64)> {
         .collect()
 }
 
-/// `Pss` plus `SwapPss`: shared pages count in part, so the processes'
-/// figures add up. `None` off Linux and for a process this user cannot read.
+/// Linux: `Pss` plus `SwapPss`, so shared pages count in part and the
+/// processes' figures add up. `None` for a process this user cannot read.
+#[cfg(not(target_os = "macos"))]
 fn memory(pid: u32) -> Option<u64> {
     parse_smaps_rollup(&std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?)
 }
 
+/// macOS: the physical footprint, Activity Monitor's "Memory". `None` for
+/// a process this user cannot read.
+#[cfg(target_os = "macos")]
+fn memory(pid: u32) -> Option<u64> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: `info` is a `rusage_info_v2`, the struct the V2 flavor fills.
+    let read =
+        unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, info.as_mut_ptr().cast()) };
+    // SAFETY: zero is a valid `rusage_info_v2`, and a successful call filled it.
+    (read == 0).then(|| unsafe { info.assume_init() }.ri_phys_footprint)
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn parse_smaps_rollup(text: &str) -> Option<u64> {
     let kib = |key: &str| {
         text.lines().find_map(|line| {
@@ -87,6 +103,13 @@ mod tests {
                     SwapPss:            2 kB\n";
         assert_eq!(parse_smaps_rollup(text), Some(42 * 1024));
         assert_eq!(parse_smaps_rollup("Rss: 1 kB\n"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_a_processs_footprint_on_macos() {
+        assert!(memory(std::process::id()).is_some_and(|b| b > 0));
+        assert_eq!(memory(u32::MAX), None, "no such process");
     }
 
     #[test]
