@@ -198,6 +198,7 @@ exit_idle_after = "30m"   # --service-exit-idle-after, CLAST_BROWSER_SERVICE_EXI
 
 [view]
 cursor_ref_actions = "on" # "off" shows the cursor only for pointer input
+watch_fps = 5             # frames a second a watched tab sends at most; 1 to 30
 
 [journal]
 record = "all"            # --journal-record, CLAST_BROWSER_JOURNAL_RECORD; "off" disables recording
@@ -234,8 +235,9 @@ it started with. With no daemon running they show the file and the defaults.
 `set` checks the value and replaces the file in one rename, keeping its other
 keys and comments. A bad value leaves the file as it was. Startup settings
 take effect when the daemon next starts. The shell reads
-`view.cursor_ref_actions` before each ref action, and `list` and `get` show
-its current file value. See [Agent cursor](docs/agent-cursor.md).
+`view.cursor_ref_actions` before each ref action and the service reads
+`view.watch_fps` at each watch, so `list` and `get` show their current file
+values. See [Agent cursor](docs/agent-cursor.md).
 
 ## Sessions
 
@@ -263,11 +265,25 @@ is `bad_request`.
 A session with no connected agent for `sessions.settle_after` (60 min)
 becomes `settled`: its tabs that no call used for that long unload (others
 follow with the idle unloader), and its cookies and storage stay in the
-running browser. It does not settle while a person controls one of its tabs,
-one of its tabs is being recorded, or its agent waits for the person. `revive_session` (owner only), or an
+running browser. It does not settle while a person controls or watches one of
+its tabs, one of its tabs is being recorded, or its agent waits for the person. `revive_session` (owner only), or an
 agent connecting with its token, makes it `active` again: its tabs load their
 last URLs on their next use, still signed in; unsaved form input is lost.
 `revive_session` on a session that is not settled is `bad_request`.
+
+### Watching a tab
+
+`watch` (owner only, `Client::watch`) turns a connection into a live view of
+one tab of a headless session: the same tab, nothing copied, and the agent
+keeps working in it. After the reply the service sends the tab's viewport as
+`frame` messages (a PNG and its page revision), at most `view.watch_fps` (5)
+a second and only when the page changed since the last frame, so a still
+page sends nothing. A frame the client has not read yet is replaced by the
+next, never queued. Sending anything or hanging up unwatches; the tab
+closing ends the stream with one `watch_ended` (`unknown_tab`). A watched
+session does not settle. A hosted session's tabs are already visible in its
+app: watching one is `unsupported`. Polling a screenshot at 5 fps costs the
+browser about 10% of a core on an animating 1280×800 page.
 
 ### Agent audit log
 

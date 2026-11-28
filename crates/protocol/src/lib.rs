@@ -235,6 +235,18 @@ pub enum ServerMessage {
     Event {
         event: Event,
     },
+    /// The watched tab's viewport on a connection that sent [`Op::Watch`]:
+    /// a PNG, and the page revision it shows.
+    Frame {
+        tab: String,
+        png_base64: String,
+        revision: u64,
+    },
+    /// The last message of an [`Op::Watch`] stream: the tab closed
+    /// ([`ErrorCode::UnknownTab`]) or its session ended.
+    WatchEnded {
+        error: ErrorBody,
+    },
     /// To a host connection: run one engine call on `tab`'s view. A tab's
     /// calls come in order; the host skips a call once the wall clock passes
     /// `deadline_unix_ms`, when the service stops waiting for the answer (host
@@ -1414,6 +1426,20 @@ pub enum Op {
     /// reads too slowly misses events and gets [`Event::Lagged`]; it never
     /// holds up the service.
     Subscribe,
+    /// Owner only: turns this connection into a live view of a session's
+    /// headless tab (#9). After the [`Reply::Done`], the service sends the
+    /// tab's viewport as [`ServerMessage::Frame`]s at `view.watch_fps`, a
+    /// frame only when the page changed since the last one. A frame the
+    /// client has not read yet is replaced by a newer one, never queued
+    /// behind it. The client sending anything, or hanging up, unwatches.
+    /// The tab closing ends the stream with one [`ServerMessage::WatchEnded`].
+    /// It is the same tab: the agent keeps working in it, and the watched
+    /// session does not settle. A hosted session is already visible in its
+    /// app and answers [`ErrorCode::Unsupported`].
+    Watch {
+        session: String,
+        tab: String,
+    },
     /// Gives this connection control of the tab, for a person to drive it
     /// (the shell sends it). Until the hand-back, other connections'
     /// mutations (navigate, history moves, stop, click, type, close) answer

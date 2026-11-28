@@ -71,7 +71,7 @@ impl Section {
                 Key::MaxLoaded,
             ],
             Section::Sessions => &[Key::SettleAfter, Key::KeepSettled],
-            Section::Agents => &[Key::AutoAllowJoin, Key::CursorRefActions],
+            Section::Agents => &[Key::AutoAllowJoin, Key::CursorRefActions, Key::WatchFps],
             Section::Journal => &[
                 Key::JournalRecord,
                 Key::JournalRetention,
@@ -95,6 +95,7 @@ pub fn key_label(key: Key) -> &'static str {
         Key::KeepSettled => "End settled sessions after",
         Key::AutoAllowJoin => "Let agents join without asking",
         Key::CursorRefActions => "Show the cursor for clicks, typing and fills",
+        Key::WatchFps => "Frames a second for a watched tab",
         Key::JournalRecord => "Record agent actions",
         Key::JournalRetention => "Keep records for",
         Key::JournalMaxSize => "Largest journal size",
@@ -116,6 +117,7 @@ pub fn key_hint(key: Key) -> &'static str {
         Key::JournalRetention => "At least 1m, like 7d",
         Key::JournalMaxSize => "Bytes, KiB, MiB or GiB",
         Key::MaxLoaded => "A whole number, or off",
+        Key::WatchFps => "From 1 to 30",
         Key::AutoAllowJoin | Key::CursorRefActions | Key::JournalFullUrls | Key::ScanPorts => {
             "on or off"
         }
@@ -137,9 +139,10 @@ pub fn switch_values(key: Key) -> Option<(&'static str, &'static str)> {
 
 /// Whether the running service picks a file change up without a restart.
 /// The service reads `settings.toml` at start; the hosted view reads
-/// `view.cursor_ref_actions` for each ref action.
+/// `view.cursor_ref_actions` for each ref action, and the service
+/// `view.watch_fps` for each watch.
 pub fn applies_live(key: Key) -> bool {
-    key == Key::CursorRefActions
+    matches!(key, Key::CursorRefActions | Key::WatchFps)
 }
 
 /// A `settings.toml` key as the view shows it.
@@ -299,7 +302,7 @@ mod tests {
             }
         }
         let live: Vec<_> = Key::ALL.into_iter().filter(|&k| applies_live(k)).collect();
-        assert_eq!(live, [Key::CursorRefActions]);
+        assert_eq!(live, [Key::CursorRefActions, Key::WatchFps]);
     }
 
     #[test]

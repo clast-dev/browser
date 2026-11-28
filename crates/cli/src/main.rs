@@ -843,10 +843,10 @@ async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         .ok_or_else(|| Failure::Config("set CLAST_BROWSER_STATE_DIR or HOME".into()));
     if let ["config", "set", key, value] = args {
         settings::set(state_dir?, key, value).map_err(|e| failed(&e))?;
-        let when = if settings::Key::from_name(key) == Some(settings::Key::CursorRefActions) {
-            "the next hosted ref action"
-        } else {
-            "the next clast-browserd start"
+        let when = match settings::Key::from_name(key) {
+            Some(settings::Key::CursorRefActions) => "the next hosted ref action",
+            Some(settings::Key::WatchFps) => "the next watch",
+            _ => "the next clast-browserd start",
         };
         println!("{key} = {value}; takes effect on {when}");
         return Ok(());

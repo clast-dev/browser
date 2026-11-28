@@ -357,6 +357,8 @@ struct WorkspaceEntry<C> {
     receipts: receipts::Receipts,
     /// Workflows running in it; its tabs are not frozen meanwhile.
     workflows: AtomicUsize,
+    /// Owner connections watching one of its tabs ([`Op::Watch`]).
+    watchers: AtomicUsize,
     /// Its provenance, agents and whether it is ending.
     session: Arc<sessions::Session>,
 }
@@ -380,10 +382,13 @@ impl Recorded {
 }
 
 impl<C> WorkspaceEntry<C> {
-    /// Whether the session must not settle now: a person controls one of
-    /// its tabs, one of its tabs is being recorded, or its agent waits for
-    /// the person (#911). Watching (#909) goes here later.
+    /// Whether the session must not settle now: a person controls or
+    /// watches one of its tabs, one of its tabs is being recorded, or its
+    /// agent waits for the person (#911).
     fn held(&self) -> bool {
+        if self.watchers.load(Ordering::Relaxed) > 0 {
+            return true;
+        }
         let tabs = lock(&self.tabs);
         self.leases.any_held(|t| tabs.is_open(t))
             || self.events.tab_secrets.any_recording()
@@ -1168,6 +1173,136 @@ impl<E: Engine> Service<E> {
         }
     }
 
+    /// Starts an [`Op::Watch`] (#9): the session's first frame of `tab`,
+    /// with the session held from here until the [`Watching`] drops.
+    async fn watch_start(
+        &self,
+        conn: u64,
+        session: &str,
+        tab: &str,
+    ) -> Result<Watching<Ctx<E::Context>>, ErrorBody> {
+        let entry = self.find_session(session).await?;
+        if entry.hosted.is_some() {
+            return Err(err(
+                ErrorCode::Unsupported,
+                "a hosted session's tabs are already visible in its app",
+            ));
+        }
+        entry.watchers.fetch_add(1, Ordering::Relaxed);
+        let mut watching = Watching {
+            entry,
+            tab: tab.to_owned(),
+            first: None,
+        };
+        watching.first = Some(self.watch_frame(&watching, conn).await?);
+        Ok(watching)
+    }
+
+    /// The watched tab's viewport now, as an owner's screenshot in its
+    /// session: a read, so it works while a person or an agent drives the
+    /// tab, and it counts as use of the tab.
+    async fn watch_frame(
+        &self,
+        watching: &Watching<Ctx<E::Context>>,
+        conn: u64,
+    ) -> Result<(String, u64), ErrorBody> {
+        let grant = Grant::Workspace(watching.entry.clone(), Access::Owner);
+        let op = Op::Screenshot {
+            tab: watching.tab.clone(),
+            area: Area::Viewport,
+        };
+        let dispatch = Dispatch::default();
+        match Box::pin(self.run_op(&grant, conn, op, &dispatch)).await.0? {
+            Reply::Screenshot {
+                png_base64,
+                revision,
+                ..
+            } => Ok((png_base64, revision)),
+            other => Err(err(
+                ErrorCode::Engine,
+                &format!("a screenshot answered {other:?}"),
+            )),
+        }
+    }
+
+    /// Serves a started [`Op::Watch`]: a frame at most every `1 /
+    /// view.watch_fps` seconds, only when the page changed, until the client
+    /// sends anything or hangs up, or the tab or session ends. Capturing
+    /// does not wait for the socket: a frame the client has not read yet is
+    /// replaced by the next one.
+    async fn watch_stream(
+        &self,
+        conn: u64,
+        mut watching: Watching<Ctx<E::Context>>,
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        ahead: &mut Vec<u8>,
+        write: &mut tokio::net::unix::OwnedWriteHalf,
+    ) -> std::io::Result<()> {
+        if !ahead.is_empty() {
+            return Ok(());
+        }
+        let file = settings::File::read(&self.files_dir).unwrap_or_default();
+        let fps = match settings::resolve(Key::WatchFps, None, None, &file) {
+            Ok((_, settings::Parsed::Count(Some(n)))) => n,
+            _ => WATCH_FPS,
+        };
+        let period = Duration::from_secs(1) / fps as u32;
+        let first = watching
+            .first
+            .take()
+            .expect("a started watch has its first frame");
+        let mut last = first.0.clone();
+        let (frames, mut latest) = tokio::sync::watch::channel(first);
+        latest.mark_changed();
+        let capture = async {
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                match self.watch_frame(&watching, conn).await {
+                    Ok(frame) if frame.0 != last => {
+                        last.clone_from(&frame.0);
+                        frames.send_replace(frame);
+                    }
+                    Ok(_) => {}
+                    Err(e) if ends_watch(e.code) => return e,
+                    // A page between documents, a dialog or a slow engine:
+                    // the next tick tries again.
+                    Err(_) => {}
+                }
+            }
+        };
+        let deliver = async {
+            loop {
+                if latest.changed().await.is_err() {
+                    return Ok::<(), std::io::Error>(());
+                }
+                let (png_base64, revision) = latest.borrow_and_update().clone();
+                let frame = ServerMessage::Frame {
+                    tab: watching.tab.clone(),
+                    png_base64,
+                    revision,
+                };
+                send(write, &frame).await?;
+            }
+        };
+        let ended = tokio::select! {
+            error = capture => Some(error),
+            sent = deliver => {
+                sent?;
+                None
+            }
+            read = reader.read_buf(ahead) => {
+                read?;
+                None
+            }
+        };
+        match ended {
+            Some(error) => send(write, &ServerMessage::WatchEnded { error }).await,
+            None => Ok(()),
+        }
+    }
+
     /// Serves an [`Op::NoteClaims`] connection (#823): its claim and release
     /// requests, and the workspace's events that concern its claims, on
     /// one socket in the order they happen. Its claims end when it hangs up.
@@ -1717,6 +1852,27 @@ impl<E: Engine> Service<E> {
                 let streams = (events, &mut reader, &mut ahead, &mut write);
                 return self.claim_stream(grant, w, conn, streams).await;
             }
+            if let (Op::Watch { session, tab }, Grant::Owner) = (&op, grant)
+                && action.is_none()
+            {
+                let started = self.watch_start(conn, session, tab).await;
+                let result = match &started {
+                    Ok(_) => Outcome::Ok(Reply::Done),
+                    Err(e) => Outcome::Err(e.clone()),
+                };
+                let reply = ServerMessage::Response {
+                    id,
+                    result,
+                    notice: None,
+                    identity: None,
+                    close_reason: None,
+                };
+                send(&mut write, &reply).await?;
+                let Ok(watching) = started else { continue };
+                return self
+                    .watch_stream(conn, watching, &mut reader, &mut ahead, &mut write)
+                    .await;
+            }
             // A client that hangs up has given up on the reply: drop the
             // request, which releases its tab locks, instead of running it
             // to completion or timeout. Bytes it sends meanwhile are kept
@@ -2046,17 +2202,23 @@ impl<E: Engine> Service<E> {
             }
             (Grant::Owner, Op::Settings) => {
                 let mut values = self.settings.clone();
-                let key = Key::CursorRefActions;
-                values.retain(|setting| setting.key != key.name());
                 let file = settings::File::read(&self.files_dir).unwrap_or_default();
-                if let Ok((value, _)) = settings::resolve(key, None, None, &file) {
-                    values.push(value);
+                // Read when used, not at start: the file holds the value in effect.
+                for key in [Key::CursorRefActions, Key::WatchFps] {
+                    values.retain(|setting| setting.key != key.name());
+                    if let Ok((value, _)) = settings::resolve(key, None, None, &file) {
+                        values.push(value);
+                    }
                 }
                 return (Ok(Reply::Settings { settings: values }), None);
             }
             (Grant::Owner, _) => return (Err(forbidden("an owner token cannot use pages")), None),
             (Grant::Workspace(..), Op::CreateWorkspace { .. }) => {
                 let denied = forbidden("a workspace token cannot create workspaces");
+                return (Err(denied), None);
+            }
+            (Grant::Workspace(..), Op::Watch { .. }) => {
+                let denied = forbidden("only the owner token watches a tab");
                 return (Err(denied), None);
             }
             (Grant::Workspace(..), Op::Settings) => {
@@ -2544,6 +2706,7 @@ impl<E: Engine> Service<E> {
             Op::CreateWorkspace { .. }
             | Op::Settings
             | Op::ListSessions
+            | Op::Watch { .. }
             | Op::JournalList
             | Op::JournalShow { .. }
             | Op::JournalSave { .. }
@@ -3803,6 +3966,7 @@ impl<E: Engine> Service<E> {
             uploads: uploads::Uploads::default(),
             receipts: receipts::Receipts::default(),
             workflows: AtomicUsize::default(),
+            watchers: AtomicUsize::default(),
             session: sessions::Session::new(
                 provenance.unwrap_or(Provenance::Explicit),
                 key,
@@ -4328,6 +4492,37 @@ async fn send(
     let mut line = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
     line.push(b'\n');
     write.write_all(&line).await
+}
+
+/// Frames a second of a watch when `view.watch_fps` cannot be read.
+const WATCH_FPS: usize = 5;
+
+/// An owner's watch of one tab ([`Op::Watch`]): its session counts as held
+/// while this lives.
+struct Watching<C> {
+    entry: Arc<WorkspaceEntry<C>>,
+    tab: String,
+    /// The frame taken when the watch started, until the stream sends it.
+    first: Option<(String, u64)>,
+}
+
+impl<C> Drop for Watching<C> {
+    fn drop(&mut self) {
+        self.entry.watchers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether a failed capture ends a watch: the tab or its session is gone.
+/// Anything else (a page between documents, a dialog, a slow engine) only
+/// skips that frame.
+fn ends_watch(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::UnknownTab
+            | ErrorCode::TabClosed
+            | ErrorCode::UnknownSession
+            | ErrorCode::Unauthorized
+    )
 }
 
 /// Counts one open connection while it lives.
@@ -5120,6 +5315,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         Op::CreateWorkspace { .. }
         | Op::Settings
         | Op::ListSessions
+        | Op::Watch { .. }
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }
@@ -5198,6 +5394,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         Op::CreateWorkspace { .. }
         | Op::Settings
         | Op::ListSessions
+        | Op::Watch { .. }
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }
@@ -5257,6 +5454,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::CreateWorkspace { .. }
         | Op::Settings
         | Op::ListSessions
+        | Op::Watch { .. }
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }
