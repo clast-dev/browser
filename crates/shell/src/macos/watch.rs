@@ -10,7 +10,7 @@ use gpui::{Bounds, Context, Pixels, Window};
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::{NSImage, NSImageScaling, NSImageView, NSWindowOrderingMode};
 use objc2_foundation::NSData;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::page_slot::{self, FILL};
 use super::{Command, Shell, Update};
@@ -38,18 +38,19 @@ impl FrameSlot {
     }
 }
 
-pub(super) enum WatchCommand {
-    Start {
-        session: String,
-        tab: Tab,
-        slot: Arc<FrameSlot>,
-    },
-    Stop,
+/// Starts a watch, replacing the connection's earlier one.
+pub(super) struct WatchStart {
+    pub(super) session: String,
+    pub(super) tab: Tab,
+    pub(super) slot: Arc<FrameSlot>,
+    /// Closes when the shell drops its [`Watching`]: the stream stops
+    /// then, without a command that a full action queue could lose.
+    pub(super) stop: oneshot::Receiver<()>,
 }
 
-impl From<WatchCommand> for Command {
-    fn from(command: WatchCommand) -> Self {
-        Self::Watch(command)
+impl From<WatchStart> for Command {
+    fn from(start: WatchStart) -> Self {
+        Self::Watch(start)
     }
 }
 
@@ -74,14 +75,18 @@ impl Drop for Stream {
 impl Stream {
     pub(super) fn start(
         endpoint: &Endpoint,
-        session: String,
-        tab: Tab,
-        slot: Arc<FrameSlot>,
+        start: WatchStart,
         updates: mpsc::Sender<Update>,
     ) -> Self {
+        let WatchStart {
+            session,
+            tab,
+            slot,
+            stop,
+        } = start;
         let endpoint = endpoint.clone();
         Self(tokio::spawn(async move {
-            let ended = async {
+            let stream = async {
                 let mut watch = endpoint.watch(&session, &tab).await?;
                 while let Some(shot) = watch.next().await? {
                     if slot.put(shot.png.into())
@@ -96,9 +101,12 @@ impl Stream {
                 Ok::<_, clast_browser_sdk::Error>(Some(
                     "The browser service closed the watch.".into(),
                 ))
-            }
-            .await
-            .unwrap_or_else(|error| Some(ended_message(&error)));
+            };
+            // The person stopped: dropping the stream hangs up.
+            let ended = tokio::select! {
+                _ = stop => return,
+                ended = stream => ended.unwrap_or_else(|error| Some(ended_message(&error))),
+            };
             if let Some(message) = ended {
                 let _ = updates
                     .send(Update::Watch(slot, WatchUpdate::Ended(message)))
@@ -125,6 +133,8 @@ pub(super) struct Watching {
     pub(super) banner: String,
     pub(super) slot: Arc<FrameSlot>,
     frame: Option<Arc<[u8]>>,
+    /// Dropping it stops the stream ([`WatchStart::stop`]).
+    _stop: oneshot::Sender<()>,
 }
 
 /// The frame, drawn by AppKit over the page area: a GPUI image would keep
@@ -193,10 +203,12 @@ impl Shell {
             return;
         }
         let slot = Arc::new(FrameSlot::default());
-        let start = WatchCommand::Start {
+        let (stop, stopped) = oneshot::channel();
+        let start = WatchStart {
             session: session.clone(),
             tab: tab.clone(),
             slot: slot.clone(),
+            stop: stopped,
         };
         if self.send(start, cx) {
             self.watching = Some(Watching {
@@ -205,6 +217,7 @@ impl Shell {
                 banner,
                 slot,
                 frame: None,
+                _stop: stop,
             });
         }
     }
@@ -212,7 +225,6 @@ impl Shell {
     /// Stops watching and shows the window's own tab again.
     pub fn stop_watching(&mut self, cx: &mut Context<Self>) {
         if self.watching.take().is_some() {
-            let _ = self.actions.try_send(WatchCommand::Stop.into());
             cx.notify();
         }
     }
