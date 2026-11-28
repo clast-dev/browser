@@ -3227,6 +3227,69 @@ async fn a_tab_past_the_budget_unloads_the_least_recently_used_one() {
     );
 }
 
+/// #12: the owner's `stats` reads the browser's processes and each tab's
+/// heap without loading, waking or using a tab; `usage` stays as it was.
+#[tokio::test]
+async fn stats_report_processes_and_a_heavy_tabs_heap() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--max-loaded-tabs", "2", "--unload-idle-after", "off"])
+            .args(["--freeze-after", "1s"]);
+    })
+    .await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let asleep = owner.stats().await.unwrap();
+    assert_eq!(asleep.browser, None, "stats start no browser");
+
+    let mut ws = service.workspace().await;
+    let unloaded = ws.open_tab(None).await.unwrap();
+    let tab = ws
+        .open_tab(Some(&format!("{base}/other.html")))
+        .await
+        .unwrap();
+    ws.open_tab(None).await.unwrap();
+    let heap = |stats: &clast_browser_sdk::Stats, tab: &Tab| {
+        let tabs = stats.sessions[0].tabs.as_ref().unwrap();
+        tabs.iter().find(|t| t.tab == tab.0).unwrap().clone()
+    };
+    let light = owner.stats().await.unwrap();
+    let processes = light.browser.as_ref().unwrap().processes.clone().unwrap();
+    assert!(
+        processes.iter().any(|p| p.kind == "browser"),
+        "{processes:?}"
+    );
+    assert!(
+        processes.iter().any(|p| p.kind == "renderer"),
+        "{processes:?}"
+    );
+    assert!(processes.iter().all(|p| p.cpu_percent.is_some()));
+    if cfg!(target_os = "linux") {
+        assert!(processes.iter().all(|p| p.memory_bytes.unwrap() > 0));
+    }
+    assert!(!heap(&light, &unloaded).loaded, "the budget unloaded it");
+    assert_eq!(heap(&light, &unloaded).js_heap_used_bytes, None);
+    let before = heap(&light, &tab).js_heap_used_bytes.unwrap();
+
+    ws.navigate(&tab, &format!("{base}/heavy.html"))
+        .await
+        .unwrap();
+    // Past the freeze: a frozen tab still answers, and stays unloaded.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let heavy = tokio::time::timeout(Duration::from_secs(20), owner.stats())
+        .await
+        .expect("a frozen tab does not stall stats")
+        .unwrap();
+    let after = heap(&heavy, &tab).js_heap_used_bytes.unwrap();
+    assert!(after > before + (32 << 20), "{before} -> {after}");
+    let session = &heavy.sessions[0];
+    let summed = session.tabs.as_ref().unwrap();
+    let summed: u64 = summed.iter().filter_map(|t| t.js_heap_used_bytes).sum();
+    assert_eq!(session.js_heap_used_bytes, Some(summed));
+    assert_eq!(ws.usage().await.unwrap(), usage(2, 1, Some(2)));
+}
+
 #[tokio::test]
 async fn a_tab_past_the_budget_is_refused_while_every_loaded_one_is_in_use() {
     let base = fixtures().await;
@@ -3316,6 +3379,39 @@ async fn a_crash_reaches_every_workspace_once_and_the_next_call_runs_in_a_new_br
         assert!(text.contains(r#"heading "Count: 0""#), "{text}");
         assert_eq!(ws.take_notice(), None);
     }
+}
+
+/// #12: a renderer stuck in a script leaves only its own tab's heap
+/// unknown, within the read deadline, not the 30 s CDP timeout.
+#[tokio::test]
+async fn stats_do_not_wait_on_a_hung_tab() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut ws = service.workspace().await;
+    let hung = ws
+        .open_tab(Some(&format!("{base}/hang.html")))
+        .await
+        .unwrap();
+    let hang = ref_of(
+        &ws.snapshot(&hung).await.unwrap().content.text,
+        r#"button "Hang""#,
+    );
+    ws.click(&hung, &hang).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = Instant::now();
+    let stats = owner.stats().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    let session = &stats.sessions[0];
+    let tab = &session.tabs.as_ref().unwrap()[0];
+    assert!(tab.loaded);
+    assert_eq!(tab.js_heap_used_bytes, None, "{tab:?}");
+    assert_eq!(session.js_heap_used_bytes, None, "unknown, not understated");
 }
 
 #[tokio::test]

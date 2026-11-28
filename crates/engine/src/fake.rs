@@ -12,8 +12,8 @@ use tokio::sync::broadcast;
 use crate::{
     Area, Bounds, Capability, Chord, CloseReason, Context, Described, Dialog, DialogKind,
     EVENT_BUFFER, Engine, EngineError, HeldKey, LoadState, Located, PageSnapshot, PointFrame,
-    Pointer, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo,
-    TabLifecycle, TabLifecycleEvent, TabObserver, UploadFile,
+    Pointer, ProcessStats, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId,
+    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, UploadFile,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -91,7 +91,20 @@ impl Engine for FakeEngine {
     async fn create_context(&self) -> Result<FakeContext> {
         Ok(FakeContext::default())
     }
+
+    /// One browser process with fixed figures.
+    async fn process_stats(&self) -> Result<Vec<ProcessStats>> {
+        Ok(vec![ProcessStats {
+            pid: 1,
+            kind: "browser".into(),
+            cpu_percent: Some(2.5),
+            memory_bytes: Some(FAKE_TAB_HEAP),
+        }])
+    }
 }
+
+/// The heap every fake tab reports ([`Context::tab_stats`]).
+pub const FAKE_TAB_HEAP: u64 = 1 << 20;
 
 /// One context: its own tabs in opening order behind its own lock. Opening,
 /// navigating and closing a tab send the events a real page would.
@@ -268,6 +281,25 @@ impl Context for FakeContext {
 
     fn events(&self) -> Result<broadcast::Receiver<TabEvent>> {
         Ok(self.events.subscribe())
+    }
+
+    /// A loaded tab whose URL contains `noheap` reports no heap, as when its
+    /// read fails.
+    async fn tab_stats(&self) -> Result<Vec<(TabId, TabStats)>> {
+        let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+        let stats = |p: &Page| {
+            let read = !p.history[p.index].0.contains("noheap");
+            TabStats {
+                loaded: true,
+                js_heap_used_bytes: read.then_some(FAKE_TAB_HEAP),
+                js_heap_total_bytes: read.then_some(2 * FAKE_TAB_HEAP),
+            }
+        };
+        Ok(tabs
+            .1
+            .iter()
+            .map(|(id, p)| (TabId(id.clone()), stats(p)))
+            .collect())
     }
 
     async fn list_tabs(&self) -> Result<Vec<(TabId, TabInfo)>> {

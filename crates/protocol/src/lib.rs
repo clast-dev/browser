@@ -1043,6 +1043,10 @@ pub enum Op {
     /// Owner only. The service's effective settings and where each came
     /// from ([`settings`]).
     Settings,
+    /// Owner only: what the browser and each session cost now, as
+    /// [`Reply::Stats`]. Takes about a second, the CPU sample. Never starts
+    /// the browser, loads a tab or wakes one.
+    Stats,
     /// Owner only: every workspace, as a [`SessionInfo`]. Settled
     /// sessions live in the service's memory only: a restart of the
     /// service ends them, with their cookies and storage.
@@ -2750,6 +2754,7 @@ pub enum Reply {
     Trace(TraceSummary),
     Recording(Recording),
     Usage(Usage),
+    Stats(Stats),
     Workflow(Box<WorkflowReport>),
     Note(Box<Note>),
     Notes {
@@ -2999,6 +3004,72 @@ pub struct Usage {
     /// Absent when the workspace has no cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_loaded_tabs: Option<u64>,
+}
+
+/// [`Op::Stats`]: the service's browser and every session, active or
+/// settled, in creation order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Stats {
+    /// Absent while no browser runs: before the first page and while it
+    /// sleeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<BrowserStats>,
+    pub sessions: Vec<SessionStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BrowserStats {
+    pub engine: String,
+    /// The processes the engine lists (Chromium: not its zygote or crash
+    /// handler), so their sum understates the browser a little. Absent
+    /// when the engine cannot report its processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processes: Option<Vec<ProcessStats>>,
+}
+
+/// One process of the browser. Its values are estimates: CPU is sampled
+/// and memory is proportional.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcessStats {
+    pub pid: u32,
+    /// As the engine names it: `browser`, `renderer`, `GPU`, …
+    pub kind: String,
+    /// Percent of one core over a sample of about one second. Absent where
+    /// the engine cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f64>,
+    /// Proportional memory (Linux: `Pss` plus `SwapPss`): a page shared
+    /// with other processes counts in part, so the processes add up.
+    /// Absent where the platform's figure is not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionStats {
+    pub id: String,
+    /// Absent when the session's engine cannot report its tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tabs: Option<Vec<TabStats>>,
+    /// The sum of its tabs' `js_heap_used_bytes`. Tabs that share a
+    /// renderer count its heap once each, so this can exceed the memory
+    /// the session holds. Absent when a loaded tab's heap was not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_heap_used_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TabStats {
+    /// The tab's id as the session's clients know it.
+    pub tab: String,
+    /// An unloaded tab holds no page and reports no heap.
+    pub loaded: bool,
+    /// The JavaScript heap of the tab's renderer process, which other tabs
+    /// of the browser can share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_heap_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_heap_total_bytes: Option<u64>,
 }
 
 /// `missed_events`: the service fell behind the browser at least once since

@@ -168,6 +168,9 @@ pub enum Capability {
     /// Read the label, text and test id of the element behind a ref
     /// ([`Context::describe`]).
     Describe,
+    /// Report the engine's processes and its tabs' heaps
+    /// ([`Engine::process_stats`], [`Context::tab_stats`]).
+    Stats,
 }
 
 impl Capability {
@@ -202,6 +205,7 @@ impl Capability {
             Capability::SelectTab => "select_tab",
             Capability::Pointer => "pointer",
             Capability::Describe => "describe",
+            Capability::Stats => "stats",
         }
     }
 }
@@ -513,6 +517,30 @@ pub struct Usage {
     pub max_loaded_tabs: Option<usize>,
 }
 
+/// One process of a running engine ([`Engine::process_stats`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessStats {
+    pub pid: u32,
+    /// As the engine names it: `browser`, `renderer`, `GPU`, …
+    pub kind: String,
+    /// Percent of one core over the sample; `None` where the engine cannot
+    /// tell.
+    pub cpu_percent: Option<f64>,
+    /// Proportional memory: pages shared with other processes count in
+    /// part. `None` where the platform's figure is not read yet.
+    pub memory_bytes: Option<u64>,
+}
+
+/// One tab's cost ([`Context::tab_stats`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabStats {
+    pub loaded: bool,
+    /// The JavaScript heap of the tab's renderer, which other tabs in the
+    /// same process share. `None` for an unloaded tab.
+    pub js_heap_used_bytes: Option<u64>,
+    pub js_heap_total_bytes: Option<u64>,
+}
+
 /// A context's tabs across an engine sleep ([`Context::carry`]).
 #[derive(Debug, Clone, Default)]
 pub struct Carried {
@@ -796,6 +824,12 @@ pub trait Engine: Send + Sync + 'static {
     /// its contexts can do nothing more. The service then starts another.
     fn exited(&self) -> bool {
         false
+    }
+
+    /// Each of the browser's processes, with CPU sampled over about one
+    /// second. Never starts a page or wakes a tab.
+    fn process_stats(&self) -> impl Future<Output = Result<Vec<ProcessStats>>> + Send {
+        async { Err(EngineError::Unsupported(Capability::Stats)) }
     }
 }
 
@@ -1205,6 +1239,12 @@ pub trait Context: Send + Sync + 'static {
     /// The context's loaded and unloaded tabs and its cap.
     fn usage(&self) -> impl Future<Output = Result<Usage>> + Send {
         async { Err(EngineError::Unsupported(Capability::Budget)) }
+    }
+
+    /// Every tab with its heap, in the order they were opened. Reads loaded
+    /// tabs as they are: it neither loads, wakes nor counts as a use.
+    fn tab_stats(&self) -> impl Future<Output = Result<Vec<(TabId, TabStats)>>> + Send {
+        async { Err(EngineError::Unsupported(Capability::Stats)) }
     }
 
     /// The first element in the tab's current document that matches the CSS

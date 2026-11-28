@@ -1,0 +1,7 @@
+<!doctype html>
+<title>Heavy</title>
+<p>Holds about 64 MB of JavaScript objects.</p>
+<script>
+  // Distinct strings, so the heap cannot share or compress them.
+  window.held = Array.from({ length: 1 << 20 }, (_, i) => ({ i, s: "x".repeat(32) + i }));
+</script>

@@ -11,7 +11,7 @@ use clast_browser_engine::{
     Area, Carried, Chord, ConsoleMessage, Context, Described, Dialog, HeldKey, Located,
     MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot, PointFrame, Pointer, Recorded,
     Recording, ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo,
-    TabObserver, TraceSummary, UploadFile, Usage,
+    TabObserver, TabStats, TraceSummary, UploadFile, Usage,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -93,6 +93,7 @@ impl<C: Context> Context for Ctx<C> {
         find_anchor(tab: &TabId, anchor: &str) -> Option<String>;
         set_markers(tab: &TabId, revision: Option<u64>, markers: &[MarkerTarget]) -> MarkerPlacement;
         usage() -> Usage;
+        tab_stats() -> Vec<(TabId, TabStats)>;
         carry() -> Carried;
         adopt_unloaded(carried: Carried) -> ();
         locate(tab: &TabId, selector: &str) -> Option<Located>;

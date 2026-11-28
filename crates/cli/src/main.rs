@@ -104,7 +104,7 @@ use clast_browser_sdk::{
     describe_notice, describe_receipt, settings,
 };
 
-const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [...] | mcp | [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB]] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [...] | mcp | [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB]] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -219,6 +219,7 @@ fn valid(args: &[&str]) -> bool {
             | ["install-service"]
             | ["uninstall-service"]
             | ["sessions", "list"]
+            | ["stats"]
             | ["sessions", "end", _]
             | ["sessions", "cancel-end", _]
             | ["sessions", "revive", _]
@@ -416,6 +417,14 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     if args.first() == Some(&"sessions") {
         endpoint.ensure_service().await?;
         return sessions(&endpoint, args).await;
+    }
+    if args == ["stats"] {
+        endpoint.ensure_service().await?;
+        print!("{}", stats_table(&endpoint.stats().await?));
+        eprintln!(
+            "clast-browser: estimates: cpu is sampled over 1 s and memory is proportional; a tab's heap is its renderer's, which other tabs can share"
+        );
+        return Ok(());
     }
     if args.first() == Some(&"run") {
         endpoint.ensure_service().await?;
@@ -705,6 +714,47 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// `stats` as tab-separated rows, bytes and percents unformatted, `-` for a
+/// value the engine does not report: each browser process, the browser's
+/// total, then each session and its tabs.
+fn stats_table(stats: &clast_browser_sdk::Stats) -> String {
+    use std::fmt::Write as _;
+    let or_dash = |v: Option<String>| v.unwrap_or_else(|| "-".to_owned());
+    let bytes = |b: Option<u64>| or_dash(b.map(|b| b.to_string()));
+    let percent = |p: Option<f64>| or_dash(p.map(|p| format!("{p:.1}")));
+    let mut out = String::new();
+    match &stats.browser {
+        None => out.push_str("browser\tasleep\n"),
+        Some(b) => {
+            let processes = b.processes.as_deref();
+            for p in processes.unwrap_or_default() {
+                let (cpu, memory) = (percent(p.cpu_percent), bytes(p.memory_bytes));
+                let _ = writeln!(out, "process\t{}\t{}\t{cpu}\t{memory}", p.pid, p.kind);
+            }
+            // A total only when every process reported its value.
+            let cpu = processes.and_then(|p| p.iter().map(|p| p.cpu_percent).sum());
+            let memory = processes.and_then(|p| p.iter().map(|p| p.memory_bytes).sum());
+            let (cpu, memory) = (percent(cpu), bytes(memory));
+            let _ = writeln!(out, "browser\t{}\t{cpu}\t{memory}", b.engine);
+        }
+    }
+    for s in &stats.sessions {
+        let Some(tabs) = &s.tabs else {
+            let _ = writeln!(out, "session\t{}\t-\t-\t-", s.id);
+            continue;
+        };
+        let loaded = tabs.iter().filter(|t| t.loaded).count();
+        let heap = bytes(s.js_heap_used_bytes);
+        let _ = writeln!(out, "session\t{}\t{loaded}\t{}\t{heap}", s.id, tabs.len());
+        for t in tabs {
+            let state = if t.loaded { "loaded" } else { "unloaded" };
+            let (used, total) = (bytes(t.js_heap_used_bytes), bytes(t.js_heap_total_bytes));
+            let _ = writeln!(out, "tab\t{}\t{}\t{state}\t{used}\t{total}", s.id, t.tab);
+        }
+    }
+    out
 }
 
 /// `journal list|show`, with the owner token.

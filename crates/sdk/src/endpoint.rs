@@ -225,6 +225,11 @@ impl Endpoint {
         self.owner().await?.list_sessions().await
     }
 
+    /// What the browser and each session cost, with the owner token.
+    pub async fn stats(&self) -> Result<crate::Stats> {
+        self.owner().await?.stats().await
+    }
+
     /// Opens an owner connection for reading the retained session journals.
     pub async fn journal(&self) -> Result<Client> {
         self.owner().await

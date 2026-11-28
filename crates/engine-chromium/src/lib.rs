@@ -13,6 +13,7 @@ mod pointer;
 mod release;
 mod site_data;
 mod snapshot;
+mod stats;
 mod trace;
 
 use std::collections::HashMap;
@@ -28,7 +29,7 @@ use clast_browser_engine::{
     Dialog, DialogKind, ElementShot, Engine, EngineError, HeldKey, Located, NetworkRequest,
     PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, ResponseBody, Result,
     Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TraceSummary, UploadFile, Usage, anchor_expression,
+    TabLifecycleEvent, TabObserver, TabStats, TraceSummary, UploadFile, Usage, anchor_expression,
     describe_expression, from_page_json,
 };
 use serde_json::{Value, json};
@@ -70,6 +71,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Anchor,
     Capability::Takeover,
     Capability::Describe,
+    Capability::Stats,
 ];
 
 use cdp::{Browser, Cdp, CdpError, Routed};
@@ -82,6 +84,9 @@ const MAX_KEPT_BODY: u64 = 8 << 20;
 
 /// Default deadline for one CDP reply.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long `stats` waits for one tab's heap; past it the heap is unknown.
+const HEAP_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Runs on the clicked element, in an isolated world the page's scripts
 /// cannot patch, after the pointer moved onto it: is the element still
@@ -399,6 +404,10 @@ impl Engine for Chromium {
 
     fn exited(&self) -> bool {
         self.browser.cdp.exited()
+    }
+
+    async fn process_stats(&self) -> Result<Vec<clast_browser_engine::ProcessStats>> {
+        stats::processes(&self.browser.cdp).await
     }
 }
 
@@ -2216,6 +2225,54 @@ impl Context for ChromiumContext {
             unloaded_tabs: registry.len() - loaded_tabs,
             max_loaded_tabs,
         })
+    }
+
+    async fn tab_stats(&self) -> Result<Vec<(TabId, TabStats)>> {
+        // Session ids only: a held `Arc<Tab>` would keep the budget from
+        // unloading that tab while the reads run (`unused_but`).
+        let mut tabs: Vec<(String, Option<String>)> = (self.tabs.lock().await.iter())
+            .map(|(id, slot)| match slot {
+                Slot::Live(t) => (id.clone(), Some(t.session.clone())),
+                Slot::Unloaded(_) => (id.clone(), None),
+            })
+            .collect();
+        tabs.sort_by_key(|(id, _)| tab_number(id));
+        // All at once, each with a short deadline: a renderer busy in a
+        // script answers nothing until it is done (council on #63).
+        let reads: Vec<_> = (tabs.iter())
+            .map(|(_, session)| {
+                let (cdp, session) = (self.cdp.clone(), session.clone()?);
+                Some(tokio::spawn(async move {
+                    // Not an `InUse`: reading the heap is no use of the tab.
+                    let read = cdp.call(Some(&session), "Runtime.getHeapUsage", json!({}));
+                    tokio::time::timeout(HEAP_READ_TIMEOUT, read)
+                        .await
+                        .ok()?
+                        .ok()
+                }))
+            })
+            .collect();
+        let mut stats = Vec::with_capacity(tabs.len());
+        for ((id, session), read) in tabs.into_iter().zip(reads) {
+            let heap = match read {
+                Some(read) => read.await.ok().flatten(),
+                None => None,
+            };
+            let size = |key| {
+                heap.as_ref()
+                    .and_then(|h| h.get(key))
+                    .and_then(Value::as_u64)
+            };
+            stats.push((
+                TabId(id),
+                TabStats {
+                    loaded: session.is_some(),
+                    js_heap_used_bytes: size("usedSize"),
+                    js_heap_total_bytes: size("totalSize"),
+                },
+            ));
+        }
+        Ok(stats)
     }
 
     async fn carry(&self) -> Result<Carried> {
