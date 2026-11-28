@@ -105,6 +105,33 @@ async fn a_stop_spares_only_the_callers_own_hosted_workspace() {
     let plain = ask(&socket, json!({ "type": "stop", "token": owner })).await;
     assert_eq!(plain["error"]["code"], "service_busy", "{plain}");
     let message = json!({ "type": "stop", "token": owner, "spare": shell.host_token });
+
+    // An agent that joined the shell's window keeps it, by name, until the
+    // person revokes its grant.
+    let _events = Client::connect(&socket, &shell.host_token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
+    let mut host = Client::connect(&socket, &shell.host_token).await.unwrap();
+    host.set_joinable(Some("Clast Browser")).await.unwrap();
+    let joined = Client::pair(&socket)
+        .await
+        .unwrap()
+        .request_join(&shell.workspace, "Claude Code")
+        .await
+        .unwrap();
+    let busy = ask(&socket, message.clone()).await;
+    assert_eq!(busy["error"]["code"], "service_busy", "{busy}");
+    let text = busy["error"]["message"].as_str().unwrap();
+    assert!(
+        text.contains(&format!("Claude Code ({})", joined.grant)),
+        "{text}"
+    );
+    assert!(!text.contains(&shell.workspace), "{text}");
+    host.revoke_grant(&joined.grant).await.unwrap();
+
     let stopping = ask(&socket, message).await;
     assert_eq!(stopping, json!({ "type": "stopping" }));
     tokio::time::timeout(Duration::from_secs(1), service.stop_requested())

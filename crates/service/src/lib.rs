@@ -762,7 +762,8 @@ impl<E: Engine> Service<E> {
     /// signalled, so no session is created in between. The acknowledgement
     /// is written first: once signalled, the daemon exits and may cancel
     /// this connection. `spare`, a hosted workspace's host token, leaves
-    /// that workspace out of the sessions that refuse the stop.
+    /// that workspace out of the sessions that refuse the stop, unless
+    /// agents joined it: their grants refuse it too, by name.
     async fn stop(
         &self,
         token: &str,
@@ -775,17 +776,42 @@ impl<E: Engine> Service<E> {
         }
         let spared = match spare.map(|t| grants.get(&digest(t))) {
             None => None,
-            Some(Some(Grant::Workspace(w, Access::Host))) if w.hosted.is_some() => Some(&w.id),
+            Some(Some(Grant::Workspace(w, Access::Host))) if w.hosted.is_some() => Some(w),
             Some(_) => {
                 let message = "spare takes a hosted workspace's host token";
                 return reject(write, ErrorCode::Forbidden, message).await;
             }
         };
         let mut ids = session_ids(&grants);
-        ids.retain(|id| Some(id) != spared);
+        ids.retain(|id| Some(id) != spared.map(|w| &w.id));
+        // Agents that joined the spared workspace, or resumed it, use it
+        // as much as an agent session of their own.
+        let mut joined: Vec<String> = spared
+            .map(|w| w.pairing.grants())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| format!("{} ({})", g.name, g.grant))
+            .collect();
+        if grants.values().any(|g| {
+            matches!(g, Grant::Workspace(w, Access::Resumed) if spared.is_some_and(|s| Arc::ptr_eq(s, w)))
+        }) {
+            joined.push("a resumed agent".into());
+        }
+        let mut busy = Vec::new();
         if !ids.is_empty() {
-            let message = format!("sessions keep the service running: {}", ids.join(", "));
-            return reject(write, ErrorCode::ServiceBusy, message).await;
+            busy.push(format!(
+                "sessions keep the service running: {}",
+                ids.join(", ")
+            ));
+        }
+        if !joined.is_empty() {
+            busy.push(format!(
+                "agents joined to this window keep the service running: {}",
+                joined.join(", ")
+            ));
+        }
+        if !busy.is_empty() {
+            return reject(write, ErrorCode::ServiceBusy, busy.join("; ")).await;
         }
         send(write, &ServerMessage::Stopping).await?;
         write.shutdown().await?;

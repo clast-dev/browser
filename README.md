@@ -76,8 +76,9 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
 - An app restarts the service under its own hosted workspace with
   `Endpoint::stop_service` and then starts it again: the stop carries the
   app's host token, so that one workspace does not keep the service running
-  and ends with it. Any other session still refuses it (`service_busy`,
-  naming the sessions).
+  and ends with it. Any other session, and any agent that joined that
+  workspace and still holds its grant, refuses it (`service_busy`, naming
+  them).
 - The service exits on its own after `service.exit_idle_after` (default
   30 minutes, `off` never) with no session and no connected client.
 
