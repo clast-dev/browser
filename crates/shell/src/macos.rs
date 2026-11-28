@@ -1104,8 +1104,9 @@ impl Shell {
         let covered = self.frame.shows_new_tab() || self.settings_open() || watching;
         let frame = self.shown_frame().cloned();
         let drive = self.watch_drive().cloned();
+        let driving = self.driving();
         self.watch_view
-            .layout(window, bounds, frame.as_ref(), drive.as_ref());
+            .layout(window, bounds, frame.as_ref(), drive.as_ref(), driving);
         if let Err(error) = self.page.layout(window, bounds, active, covered) {
             self.inspection_failed(&error);
             cx.notify();

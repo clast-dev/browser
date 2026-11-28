@@ -18,14 +18,14 @@ use gpui::{Bounds, Context, Pixels, Window};
 use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
     NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSImageView,
-    NSWindowOrderingMode,
+    NSResponder, NSWindowOrderingMode,
 };
 use objc2_foundation::NSData;
 use tokio::sync::{mpsc, oneshot};
 
 use super::page_slot::{self, FILL};
 use super::{Command, Shell, Update};
-use crate::drive::{key_input, page_point, wheel_delta};
+use crate::drive::{ViewEvent, ViewFocus, page_point};
 
 /// A frame to draw: the encoded image (PNG or JPEG) and the viewport it
 /// shows, in CSS pixels, when the service said.
@@ -262,8 +262,10 @@ struct Target {
     view: Retained<NSImageView>,
     css_size: Option<[f64; 2]>,
     drive: Option<mpsc::UnboundedSender<DriveCommand>>,
-    /// The person clicked into the frame last, so keys go to the page.
-    focused: bool,
+    focus: ViewFocus,
+    /// The window's first responder when the keys went to the page: keys
+    /// stay with the window once AppKit moves it.
+    responder: Option<Retained<NSResponder>>,
 }
 
 impl Target {
@@ -284,37 +286,39 @@ impl Target {
 
     /// The drive input `event` is, or `None` when the window keeps it.
     fn input(&mut self, event: &NSEvent) -> Option<DriveInput> {
-        let kind = event.r#type();
-        if kind == NSEventType::KeyDown {
-            if !self.focused {
-                return None;
+        let responder = self.view.window().and_then(|w| w.firstResponder());
+        let text;
+        let event = match event.r#type() {
+            NSEventType::KeyDown => {
+                let ptr = |r: &Option<Retained<NSResponder>>| r.as_ref().map(Retained::as_ptr);
+                if ptr(&self.responder) != ptr(&responder) {
+                    self.focus.keys = false;
+                }
+                let held = NSEventModifierFlags::Command | NSEventModifierFlags::Control;
+                text = event
+                    .characters()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                ViewEvent::Key {
+                    code: event.keyCode(),
+                    text: &text,
+                    shortcut: event.modifierFlags().intersects(held),
+                }
             }
-            let held = NSEventModifierFlags::Command | NSEventModifierFlags::Control;
-            let shortcut = event.modifierFlags().intersects(held);
-            let text = event
-                .characters()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            return key_input(event.keyCode(), &text, shortcut);
-        }
-        let point = self.page_point(event);
-        if kind == NSEventType::LeftMouseDown {
-            self.focused = point.is_some();
-        }
-        let [x, y] = point?;
-        if kind == NSEventType::ScrollWheel {
-            let delta = [event.scrollingDeltaX(), event.scrollingDeltaY()];
-            let [delta_x, delta_y] = wheel_delta(delta, event.hasPreciseScrollingDeltas());
-            return Some(DriveInput::Wheel {
-                x,
-                y,
-                delta_x,
-                delta_y,
-            });
-        }
-        // A third click of a triple-click goes nowhere.
-        let count = u8::try_from(event.clickCount()).ok().filter(|n| *n <= 2)?;
-        Some(DriveInput::Click { x, y, count })
+            NSEventType::ScrollWheel => ViewEvent::Scroll {
+                at: self.page_point(event),
+                delta: [event.scrollingDeltaX(), event.scrollingDeltaY()],
+                precise: event.hasPreciseScrollingDeltas(),
+            },
+            _ => {
+                self.responder = responder;
+                ViewEvent::MouseDown {
+                    at: self.page_point(event),
+                    clicks: event.clickCount(),
+                }
+            }
+        };
+        self.focus.input(event)
     }
 
     /// Sends the input `event` is; true when the window must not see it.
@@ -361,13 +365,15 @@ impl Drop for InputMonitor {
 
 impl WatchView {
     /// Shows `frame` over the page area's `slot`, sending the person's
-    /// input there to `drive`, or removes the view.
+    /// input there to `drive`, or removes the view. Scrolls go to the page
+    /// only while the person is `driving` it.
     pub(super) fn layout(
         &mut self,
         window: &Window,
         slot: Bounds<Pixels>,
         frame: Option<&Frame>,
         drive: Option<&mpsc::UnboundedSender<DriveCommand>>,
+        driving: bool,
     ) {
         let (Some(frame), Some(chrome)) = (frame, page_slot::chrome_view(window)) else {
             self.clear();
@@ -378,6 +384,7 @@ impl WatchView {
             let mut target = shown.target.borrow_mut();
             target.css_size = frame.css_size;
             target.drive = drive.cloned();
+            target.focus.driving = driving;
             if target.view.frame() != rect {
                 target.view.setFrame(rect);
             }
@@ -402,7 +409,11 @@ impl WatchView {
                     view,
                     css_size: frame.css_size,
                     drive: drive.cloned(),
-                    focused: false,
+                    focus: ViewFocus {
+                        keys: false,
+                        driving,
+                    },
+                    responder: None,
                 }));
                 let Some(monitor) = InputMonitor::new(target.clone()) else {
                     target.borrow().view.removeFromSuperview();
@@ -425,7 +436,7 @@ impl WatchView {
     /// Keys stay with the window until the person clicks the frame again.
     pub(super) fn blur(&mut self) {
         if let Some(shown) = &self.0 {
-            shown.target.borrow_mut().focused = false;
+            shown.target.borrow_mut().focus.keys = false;
         }
     }
 

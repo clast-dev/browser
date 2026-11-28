@@ -226,7 +226,8 @@ pub struct Service<E: Engine> {
     build: std::sync::Mutex<String>,
     /// The one tab a person drives ([`Op::Drive`]); watches of it stream.
     drive: tokio::sync::watch::Sender<Option<Driven>>,
-    /// Held while a drive changes hands, so two never both take a tab.
+    /// Held through each drive call and hand-back on a disconnect, so two
+    /// never both take a tab, and none ends another before its input lands.
     driving: tokio::sync::Mutex<()>,
 }
 
@@ -3653,9 +3654,11 @@ impl<E: Engine> Service<E> {
             tab: client.clone(),
             conn,
         };
+        // Held until the input is in: no other drive ends this one between
+        // the check that it holds the tab and the dispatch.
+        let _driving = self.driving.lock().await;
         let held = entry.leases.holder(&client) == Some(conn);
         if !held || self.drive.borrow().as_ref() != Some(&driven) {
-            let _driving = self.driving.lock().await;
             // Another connection's hold on this tab refuses the drive before
             // anything is handed back.
             entry.leases.check(conn, &client)?;

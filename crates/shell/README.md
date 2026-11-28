@@ -165,9 +165,10 @@ from the scaled frame to the page. While you drive it, the agent's changes
 of that tab are refused, the banner offers **Hand back**, and frames come
 from Chromium's frame stream at `view.drive_fps` (default 60). Clicks and
 double-clicks, scrolling, typed text, Return, Delete, Tab and the arrow keys
-reach the page; keys go there after a click in the frame and stay with the
-window after a click anywhere else, and ⌘ or ⌃ shortcuts stay with the
-window. The shell reads your input with an event monitor of its own window
+reach the page. Scrolling only watches until a click has taken the tab.
+Keys go to the page after a click in the frame; a click anywhere else, a ⌘
+or ⌃ shortcut, Escape, or focus moving to another view gives them back to
+the window. The shell reads your input with an event monitor of its own window
 and posts no system events. **Hand back** returns the tab to the agent (it
 needs a fresh snapshot) and the frames to the watch rate; stopping the watch
 or closing the shell hands it back too. Driving another watched tab hands

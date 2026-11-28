@@ -30,7 +30,7 @@ pub(crate) fn page_point(point: [f64; 2], view: [f64; 2], css: [f64; 2]) -> Opti
 /// virtual key code, else the plain text it types. `None` for a shortcut
 /// (Command or Control held) or a key that types no text, which the window
 /// keeps.
-pub(crate) fn key_input(key_code: u16, text: &str, shortcut: bool) -> Option<DriveInput> {
+fn key_input(key_code: u16, text: &str, shortcut: bool) -> Option<DriveInput> {
     if shortcut {
         return None;
     }
@@ -58,13 +58,81 @@ pub(crate) fn key_input(key_code: u16, text: &str, shortcut: bool) -> Option<Dri
 /// A scroll in the view as wheel deltas in CSS pixels. AppKit's deltas are
 /// positive when the content moves down, the page's when it scrolls down;
 /// a mouse wheel without precise deltas counts lines.
-pub(crate) fn wheel_delta(delta: [f64; 2], precise: bool) -> [f64; 2] {
+fn wheel_delta(delta: [f64; 2], precise: bool) -> [f64; 2] {
     let unit = if precise { 1.0 } else { LINE };
     [-delta[0] * unit, -delta[1] * unit]
 }
 
 /// CSS pixels a wheel line scrolls.
 const LINE: f64 = 40.0;
+
+/// An event over the watch view, as [`ViewFocus::input`] reads it. `at` is
+/// the page point under the pointer, `None` off the drawn frame.
+pub(crate) enum ViewEvent<'a> {
+    MouseDown {
+        at: Option<[f64; 2]>,
+        clicks: isize,
+    },
+    Scroll {
+        at: Option<[f64; 2]>,
+        delta: [f64; 2],
+        precise: bool,
+    },
+    Key {
+        code: u16,
+        text: &'a str,
+        shortcut: bool,
+    },
+}
+
+/// Which of the person's input in the watch view goes to the page. Only a
+/// click or a key takes the tab: a scroll drives a tab already driven.
+#[derive(Default)]
+pub(crate) struct ViewFocus {
+    /// The person clicked into the frame last, so keys go to the page.
+    pub(crate) keys: bool,
+    /// The person drives the watched tab.
+    pub(crate) driving: bool,
+}
+
+impl ViewFocus {
+    /// The drive input `event` is, or `None` when the window keeps it. A
+    /// key the page does not take (a shortcut, Escape) gives the keyboard
+    /// back to the window, as a click elsewhere does.
+    pub(crate) fn input(&mut self, event: ViewEvent) -> Option<DriveInput> {
+        match event {
+            ViewEvent::MouseDown { at, clicks } => {
+                self.keys = at.is_some();
+                let [x, y] = at?;
+                // A third click of a triple-click goes nowhere.
+                let count = u8::try_from(clicks).ok().filter(|n| (1..=2).contains(n))?;
+                Some(DriveInput::Click { x, y, count })
+            }
+            ViewEvent::Scroll { at, delta, precise } => {
+                let [x, y] = at.filter(|_| self.driving)?;
+                let [delta_x, delta_y] = wheel_delta(delta, precise);
+                Some(DriveInput::Wheel {
+                    x,
+                    y,
+                    delta_x,
+                    delta_y,
+                })
+            }
+            ViewEvent::Key {
+                code,
+                text,
+                shortcut,
+            } => {
+                if !self.keys {
+                    return None;
+                }
+                let input = key_input(code, text, shortcut);
+                self.keys = input.is_some();
+                input
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -105,6 +173,65 @@ mod tests {
         assert_eq!(key_input(0, "a", true), None, "a shortcut");
         assert_eq!(key_input(53, "\u{1b}", false), None, "Escape");
         assert_eq!(key_input(122, "\u{f704}", false), None, "F1");
+    }
+
+    #[test]
+    fn a_click_takes_the_tab_and_a_scroll_only_drives_a_driven_one() {
+        let mut focus = ViewFocus::default();
+        let scroll = |at| ViewEvent::Scroll {
+            at,
+            delta: [0.0, -10.0],
+            precise: true,
+        };
+        assert_eq!(focus.input(scroll(Some([5.0, 6.0]))), None, "only watching");
+        let click = |at, clicks| ViewEvent::MouseDown { at, clicks };
+        assert_eq!(
+            focus.input(click(Some([5.0, 6.0]), 1)),
+            Some(DriveInput::Click {
+                x: 5.0,
+                y: 6.0,
+                count: 1
+            })
+        );
+        assert!(focus.keys);
+        focus.driving = true;
+        let wheel = DriveInput::Wheel {
+            x: 5.0,
+            y: 6.0,
+            delta_x: -0.0,
+            delta_y: 10.0,
+        };
+        assert_eq!(focus.input(scroll(Some([5.0, 6.0]))), Some(wheel));
+        assert_eq!(focus.input(scroll(None)), None, "off the frame");
+        assert_eq!(focus.input(click(Some([5.0, 6.0]), 3)), None);
+        assert_eq!(focus.input(click(None, 1)), None);
+        assert!(!focus.keys, "a click elsewhere keeps the keys");
+    }
+
+    #[test]
+    fn keys_go_to_the_page_until_the_window_takes_them_back() {
+        let mut focus = ViewFocus::default();
+        let key = |code, text| ViewEvent::Key {
+            code,
+            text,
+            shortcut: false,
+        };
+        assert_eq!(focus.input(key(0, "a")), None, "no click in the frame yet");
+        focus.input(ViewEvent::MouseDown {
+            at: Some([1.0, 1.0]),
+            clicks: 1,
+        });
+        let typed = Some(DriveInput::Text { text: "a".into() });
+        assert_eq!(focus.input(key(0, "a")), typed);
+        // A shortcut (⌘L to the address field, say) is the window's, and
+        // so is the typing after it.
+        let shortcut = ViewEvent::Key {
+            code: 37,
+            text: "l",
+            shortcut: true,
+        };
+        assert_eq!(focus.input(shortcut), None);
+        assert_eq!(focus.input(key(0, "a")), None);
     }
 
     #[test]
