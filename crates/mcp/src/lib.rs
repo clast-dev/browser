@@ -1370,7 +1370,17 @@ impl Session {
                     .get("tab")
                     .and_then(Value::as_str)
                     .map(|t| Tab(t.to_owned()));
-                // The workspace this connection is in, as the service named it.
+                // Bind the replay to the workspace this server is in now. A
+                // request on the live connection first: a connection that died
+                // with its daemon fails here (and is retired, so the next call
+                // connects and mints again) instead of lending an id the
+                // restarted daemon may have given to another workspace.
+                // Left open: the protocol names no daemon instance, so a
+                // restart between this request and the owner connection below
+                // is not detected.
+                if owns {
+                    c.list_tabs().await?;
+                }
                 let session = match c.role() {
                     Role::Workspace { workspace } | Role::Host { workspace } => workspace.clone(),
                     _ => return Err(Error::Protocol("the connection has no workspace".into())),
@@ -1387,11 +1397,13 @@ impl Session {
                 let ran = runner
                     .run_saved(&session, tab.as_ref(), arg("name"), vars, secrets_arg(args))
                     .await;
+                // The replay's own notice and identity, before the evidence
+                // request replaces them.
+                main.capture(runner);
                 let text = match &ran {
                     Ok(report) => replay_text(runner, &session, report).await,
                     Err(_) => String::new(),
                 };
-                main.capture(c);
                 ran?;
                 vec![text_item(text)]
             }

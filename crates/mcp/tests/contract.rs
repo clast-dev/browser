@@ -1310,7 +1310,10 @@ async fn calls_beyond_the_queue_limit_are_refused() {
         );
     }
     let refused = mcp
-        .rpc("tools/call", json!({ "name": "tabs", "arguments": {} }))
+        .rpc(
+            "tools/call",
+            json!({ "name": "snapshot", "arguments": { "tab": "t1" } }),
+        )
         .await;
     assert_eq!(refused["error"]["code"], -32000, "{refused}");
 
@@ -2068,15 +2071,9 @@ async fn the_first_call_starts_the_service() {
         .status();
 }
 
-/// #42: an agent replays a saved workflow through `run_saved` and reads the
-/// receipt; a failed step comes back with the snapshot taken then.
-#[tokio::test]
-async fn run_saved_replays_a_workflow_and_returns_the_failing_snapshot() {
-    let journaling =
-        clast_browser_sdk::settings::File::parse("[journal]\nfull_urls = 'on'\n").unwrap();
-    let mut fixture =
-        PairingFixture::start_with(clast_browser_sdk::settings::from_file(&journaling)).await;
-    let mut mcp = Mcp::start(fixture.state.path()).await;
+/// Records a two-step workflow through `mcp` on its tab t1 and saves it as
+/// `smoke`; returns where the file is.
+async fn save_smoke(fixture: &mut PairingFixture, mcp: &mut Mcp) -> String {
     mcp.ok("open", json!({})).await;
     let out = mcp
         .ok(
@@ -2098,6 +2095,20 @@ async fn run_saved_replays_a_workflow_and_returns_the_failing_snapshot() {
         .await
         .unwrap();
 
+    saved.path
+}
+
+/// #42: an agent replays a saved workflow through `run_saved` and reads the
+/// receipt; a failed step comes back with the snapshot taken then.
+#[tokio::test]
+async fn run_saved_replays_a_workflow_and_returns_the_failing_snapshot() {
+    let journaling =
+        clast_browser_sdk::settings::File::parse("[journal]\nfull_urls = 'on'\n").unwrap();
+    let mut fixture =
+        PairingFixture::start_with(clast_browser_sdk::settings::from_file(&journaling)).await;
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    let path = save_smoke(&mut fixture, &mut mcp).await;
+
     let out = mcp
         .ok("run_saved", json!({ "name": "smoke", "tab": "t1" }))
         .await;
@@ -2106,9 +2117,9 @@ async fn run_saved_replays_a_workflow_and_returns_the_failing_snapshot() {
         "{out}"
     );
 
-    let mut file: Value = serde_json::from_slice(&std::fs::read(&saved.path).unwrap()).unwrap();
+    let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     file["steps"][1]["text"] = json!("Absent");
-    std::fs::write(&saved.path, serde_json::to_vec(&file).unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
     let out = mcp
         .ok("run_saved", json!({ "name": "smoke", "tab": "t1" }))
         .await;
@@ -2218,4 +2229,33 @@ async fn run_saved_takes_no_action_id() {
         "{err}"
     );
     assert!(err.contains("receipt"), "{err}");
+}
+
+/// The replay opened its own tab, so its reply never carries the identity of
+/// the tab the workspace connection last touched.
+#[tokio::test]
+async fn run_saved_reports_the_identity_of_the_replays_own_tab() {
+    let journaling =
+        clast_browser_sdk::settings::File::parse("[journal]\nfull_urls = 'on'\n").unwrap();
+    let mut fixture =
+        PairingFixture::start_with(clast_browser_sdk::settings::from_file(&journaling)).await;
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    save_smoke(&mut fixture, &mut mcp).await;
+    let incarnation =
+        |reply: &Value| reply["result"]["_meta"]["clast.dev/identity"]["incarnation"].clone();
+    let first = mcp
+        .rpc(
+            "tools/call",
+            json!({ "name": "snapshot", "arguments": { "tab": "t1" } }),
+        )
+        .await;
+    let replay = mcp
+        .rpc(
+            "tools/call",
+            json!({ "name": "run_saved", "arguments": { "name": "smoke" } }),
+        )
+        .await;
+    assert_ne!(replay["result"]["isError"], true, "{replay}");
+    assert!(incarnation(&first).is_string(), "{first}");
+    assert_ne!(incarnation(&replay), incarnation(&first), "{replay}");
 }
