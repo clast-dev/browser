@@ -1,6 +1,9 @@
 //! App-side presentation of service tabs. Use the SDK's ordinary client
 //! connection for navigation and tab state, and a workspace host for views.
 
+// Platform-independent, so Linux CI runs its tests too.
+#[cfg(any(target_os = "macos", test))]
+mod actions;
 #[cfg(target_os = "macos")]
 mod appkit;
 #[cfg(target_os = "macos")]
@@ -8,6 +11,8 @@ mod cursor;
 #[cfg(target_os = "macos")]
 mod hosted;
 
+#[cfg(target_os = "macos")]
+pub use actions::AgentAction;
 #[cfg(target_os = "macos")]
 pub use appkit::{AppKitHost, ViewEvent, ViewNavigation};
 use clast_browser_sdk::Tab;

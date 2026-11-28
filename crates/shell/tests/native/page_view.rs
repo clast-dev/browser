@@ -43,9 +43,10 @@ const BACK: (f64, f64) = (256., TOOLBAR_Y);
 const FORWARD: (f64, f64) = (288., TOOLBAR_Y);
 const RELOAD: (f64, f64) = (320., TOOLBAR_Y);
 // The icon actions at the header's trailing edge, before its 12-point
-// padding: control, picker, notes.
+// padding: activity, control, picker, notes.
 const PICK_FROM_RIGHT: f64 = 58.;
 const CONTROL_FROM_RIGHT: f64 = 90.;
+const ACTIVITY_FROM_RIGHT: f64 = 122.;
 // Inside the Notes panel's first card, from the window's trailing edge and
 // top: below the panel header and the active tab's title, clear of the
 // card's buttons.
@@ -1253,6 +1254,14 @@ fn drag(view: &NSView, from: (f64, f64), to: (f64, f64)) {
     }
 }
 
+fn toggle_activity(chrome: &NSView) {
+    click(
+        chrome,
+        chrome.bounds().size.width - ACTIVITY_FROM_RIGHT,
+        TOOLBAR_Y,
+    );
+}
+
 fn tab_control(chrome: &NSView) {
     click(
         chrome,
@@ -1854,6 +1863,34 @@ async fn ref_actions_show_the_agent_cursor(
         })
     );
     println!("ok ref_actions_show_the_agent_cursor_with_live_settings_and_clean_screenshots");
+
+    // The action log lists them, newest first, each with its outcome.
+    let activity = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.agent_activity());
+    toggle_activity(&chrome);
+    let actions = wait_for(cx, "the action log to open", |cx| activity(cx)).await;
+    let listed: Vec<_> = actions
+        .iter()
+        .map(|a| (a.action.as_str(), a.failure.is_none()))
+        .collect();
+    assert_eq!(listed.first(), Some(&("Click", true)), "{actions:?}");
+    for action in [
+        "Type 5 characters",
+        "Fill in 6 characters",
+        "Press a",
+        "Choose an option",
+    ] {
+        assert!(listed.contains(&(action, true)), "{action} in {actions:?}");
+    }
+    cx.background_executor()
+        .timer(Duration::from_millis(150))
+        .await;
+    capture(&native, "activity-log");
+    toggle_activity(&chrome);
+    wait_for(cx, "the action log to close", |cx| {
+        activity(cx).is_none().then_some(())
+    })
+    .await;
+    println!("ok the_action_log_lists_the_agents_actions_with_outcomes");
 }
 
 async fn wait_for_lease(cx: &mut AsyncApp, shell: &Entity<Shell>, tab: &Tab, held: bool) {

@@ -1,3 +1,4 @@
+mod activity;
 mod idle;
 mod last_look;
 mod menu_bar;
@@ -34,6 +35,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 pub use self::menu_bar::{EndpointSource, open_browser, run_app};
 use self::{
+    activity::ActivityUi,
     idle::{MemoryPressure, Sweep},
     notes::NotesUi,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
@@ -67,6 +69,7 @@ actions!(
 gpui_kit_assets::icon_assets!(
     HeaderIcons,
     [
+        Activity,
         Bot,
         Hand,
         Lock,
@@ -401,6 +404,7 @@ pub struct Shell {
     settings_scroll: ScrollHandle,
     page: PageSlot,
     notes: NotesUi,
+    activity: ActivityUi,
     pairing: PairingUi,
     wake_on_selection: bool,
     focus_page_on_mount: bool,
@@ -486,6 +490,7 @@ impl Shell {
             settings_scroll: ScrollHandle::new(),
             page,
             notes: NotesUi::default(),
+            activity: ActivityUi::default(),
             pairing: PairingUi::default(),
             wake_on_selection: false,
             focus_page_on_mount: false,
@@ -1344,6 +1349,8 @@ impl Render for Shell {
                                         })
                                         .child(self.address_field()),
                                 )
+                                // Left of the others, which stay at their place from the right.
+                                .child(self.activity_button(cx))
                                 .child(self.control_button(cx))
                                 .child(self.picker_button(cx))
                                 .child(self.notes_button(cx)),
@@ -1458,6 +1465,9 @@ impl Render for Shell {
                                         page.child(self.settings_page(cx))
                                     }),
                             )
+                            .when(self.activity.visible, |content| {
+                                content.child(self.activity_panel(cx))
+                            })
                             .when(self.notes.visible, |content| {
                                 content.child(self.notes_panel(cx))
                             }),
@@ -1622,6 +1632,7 @@ mod tests {
         use gpui::AssetSource as _;
         // An icon missing from the asset source renders as nothing.
         for icon in [
+            IconName::Activity,
             IconName::ArrowLeft,
             IconName::ArrowRight,
             IconName::Bot,
@@ -1797,6 +1808,35 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("allow-join").is_none());
+    }
+
+    #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn activity_panel_opens_and_polls_only_while_open(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-panel").is_none(), "starts hidden");
+        cx.update(|_, cx| shell.update(cx, |shell, cx| shell.show_activity(true, cx)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-panel").is_some());
+        assert!(
+            cx.debug_bounds("activity-empty").is_some(),
+            "no host, no actions"
+        );
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, _| assert!(shell.activity.is_polling()));
+        });
+        cx.update(|_, cx| shell.update(cx, |shell, cx| shell.show_activity(false, cx)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-panel").is_none());
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, _| assert!(!shell.activity.is_polling()));
+        });
     }
 
     #[gpui::test]

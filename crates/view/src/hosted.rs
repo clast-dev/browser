@@ -19,6 +19,7 @@ use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, LoadState, Tab};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
+use crate::actions::ActionLog;
 use crate::cursor::{AgentCursor, Pointer};
 use crate::{Error, Result, ViewEvent, ViewNavigation, engine_error};
 
@@ -90,6 +91,8 @@ pub(super) struct HostedViews {
     pub(super) mounted: Notify,
     /// Where the agents' pointer is, for the app's overlay.
     pub(super) cursor: AgentCursor,
+    /// The agents' recent actions per tab, for the app's action log.
+    pub(super) actions: ActionLog,
     state_dir: Option<PathBuf>,
 }
 
@@ -236,6 +239,7 @@ impl HostedViews {
             dialogs: Mutex::default(),
             mounted: Notify::new(),
             cursor: AgentCursor::new(),
+            actions: ActionLog::default(),
             state_dir,
         }
     }
@@ -567,6 +571,7 @@ impl HostedViews {
                     self.tabs.lock().unwrap().remove(&call.tab);
                     self.dialogs.lock().unwrap().remove(&call.tab);
                     self.cursor.clear(&call.tab);
+                    self.actions.forget(&call.tab);
                 }
                 (revision, Ok(answer.outcome))
             }
@@ -584,6 +589,10 @@ impl HostedViews {
             }
             (_, outcome) => outcome,
         };
+        let failure = outcome.as_ref().err().map(|error| error.code);
+        if self.tabs.lock().unwrap().contains_key(&call.tab) {
+            self.actions.record(&call.tab, &call.call, failure);
+        }
         drop(delivery);
         sender.reply(call.id, revision, outcome).await
     }
