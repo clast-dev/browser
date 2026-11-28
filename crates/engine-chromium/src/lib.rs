@@ -292,12 +292,16 @@ const COPY_SELECTION: &str = "(() => {
         }
     }
     const view = doc.defaultView;
-    const field = focus instanceof view.HTMLTextAreaElement
-        || focus instanceof view.HTMLInputElement && focus.selectionStart !== null;
+    const field = focus instanceof view.HTMLTextAreaElement || focus instanceof view.HTMLInputElement;
     if (field) {
         if (focus.type === 'password') return ['', false];
-        const text = focus.value.slice(focus.selectionStart, focus.selectionEnd);
-        return [text, !focus.readOnly && !focus.disabled];
+        const editable = !focus.readOnly && !focus.disabled;
+        // Email and number fields have no selection API; Chromium's
+        // selection string still holds what is selected in them.
+        const text = focus.selectionStart === null
+            ? String(doc.getSelection())
+            : focus.value.slice(focus.selectionStart, focus.selectionEnd);
+        return [text, editable];
     }
     return [String(doc.getSelection()), !!focus?.isContentEditable];
 })()";
@@ -3566,7 +3570,12 @@ impl Context for ChromiumContext {
                 };
                 if *cut && editable && !text.is_empty() {
                     let delete = "Backspace".parse().expect("a named key");
-                    self.press_keys(&tab, &delete, busy).await?;
+                    match self.press_keys(&tab, &delete, busy).await {
+                        // The selection is gone: its text must still reach
+                        // the clipboard. The dialog shows on the next input.
+                        Ok(()) | Err(EngineError::DialogOpened(_)) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
                 return Ok(Some(text));
             }

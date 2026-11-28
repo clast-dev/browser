@@ -233,6 +233,9 @@ pub struct Service<E: Engine> {
     /// Held through each drive call and hand-back on a disconnect, so two
     /// never both take a tab, and none ends another before its input lands.
     driving: tokio::sync::Mutex<()>,
+    /// The driven tab shows a composition the person has not committed
+    /// (#14); handing the tab back cancels it, so no agent inherits it.
+    composing: std::sync::atomic::AtomicBool,
 }
 
 /// The tab an owner connection drives: its session, the tab's canonical
@@ -818,6 +821,7 @@ impl<E: Engine> Service<E> {
             build: std::sync::Mutex::new(BUILD_ID.to_owned()),
             drive: tokio::sync::watch::Sender::new(None),
             driving: tokio::sync::Mutex::default(),
+            composing: Default::default(),
         });
         (service, owner)
     }
@@ -3495,12 +3499,19 @@ impl<E: Engine> Service<E> {
                     }
                     Some(_) => {}
                 }
-                hand_back(entry, Some((ws, TabId(tab))), client.clone(), false).await?;
-                self.forget_drive(&Driven {
+                let driven = Driven {
                     session: entry.id.clone(),
-                    tab: client,
+                    tab: client.clone(),
                     conn,
-                });
+                };
+                // The person's uncommitted composition goes with them.
+                let ours = self.drive.borrow().as_ref() == Some(&driven);
+                if ours && self.composing.swap(false, Ordering::Relaxed) {
+                    let cancel = clast_browser_engine::DriveInput::Compose(String::new());
+                    let _ = ws.drive(&TabId(tab.clone()), &cancel).await;
+                }
+                hand_back(entry, Some((ws, TabId(tab))), client, false).await?;
+                self.forget_drive(&driven);
                 Ok(Reply::Done)
             }
             Op::Drive { tab, input, .. } => {
@@ -3699,13 +3710,23 @@ impl<E: Engine> Service<E> {
             }
         }
         let _gate = entry.input_gate(conn, &client).await?;
+        use clast_browser_engine::DriveInput as D;
+        let composing = match &input {
+            D::Compose(text) => Some(!text.is_empty()),
+            D::Text(_) | D::Paste(_) => Some(false),
+            _ => None,
+        };
         let copied = ws.drive(&TabId(tab), &input).await.map_err(fail)?;
+        if let Some(composing) = composing {
+            self.composing.store(composing, Ordering::Relaxed);
+        }
         Ok(copied.map_or(Reply::Done, |text| Reply::Copied { text }))
     }
 
     /// Hands back the tab `driven` names, when its connection still holds
     /// it, and forgets the drive.
     async fn end_drive(&self, driven: &Driven, disconnected: bool) -> Result<(), ErrorBody> {
+        let composing = self.composing.swap(false, Ordering::Relaxed);
         if let Ok(entry) = self.find_session(&driven.session).await
             && entry.leases.holder(&driven.tab) == Some(driven.conn)
         {
@@ -3717,6 +3738,12 @@ impl<E: Engine> Service<E> {
                 .as_ref()
                 .zip(engine_tab(&driven.tab, epoch))
                 .map(|((_, ws), id)| (ws, TabId(id)));
+            // The person's uncommitted composition goes with them; a failed
+            // cancel (the tab or page gone) leaves nothing to inherit.
+            if let (true, Some((ws, id))) = (composing, &live) {
+                let cancel = clast_browser_engine::DriveInput::Compose(String::new());
+                let _ = ws.drive(id, &cancel).await;
+            }
             hand_back(&entry, live, driven.tab.clone(), disconnected).await?;
         }
         self.forget_drive(driven);

@@ -6430,6 +6430,44 @@ async fn copy_and_cut_read_the_field_focused_inside_a_frame() {
     assert_eq!(pasted, "SHOUT", "the framed field's paste handler ran");
 }
 
+/// An email field has no selection API, and a cut whose deletion opens a
+/// dialog still answers with what it cut.
+#[tokio::test]
+async fn copy_and_cut_in_an_email_field_whose_emptying_opens_a_dialog() {
+    use clast_browser_sdk::DriveInput;
+    let service = Service::start().await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = "data:text/html,<body style='margin:0'><input type=email aria-label=Mail \
+                style='position:absolute;left:20px;top:40px;width:200px;height:30px' \
+                oninput=\"if(!this.value)alert('emptied')\">";
+    let tab = agent.open_tab(Some(page)).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text {
+            text: "a@b.example".into(),
+        },
+        DriveInput::Key {
+            key: "Mod+A".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    let copied = driver.drive_copy(&session, &tab, false).await.unwrap();
+    assert_eq!(copied, "a@b.example");
+    let cut = driver.drive_copy(&session, &tab, true).await.unwrap();
+    assert_eq!(cut, "a@b.example", "the cut's text survives its dialog");
+}
+
 /// A paste into a cross-origin frame never shows the person's clipboard
 /// text to the parent document, which is another origin.
 #[tokio::test]

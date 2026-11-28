@@ -428,6 +428,42 @@ async fn compositions_shortcuts_and_the_clipboard_reach_the_engine() {
 }
 
 #[tokio::test]
+async fn handing_back_cancels_a_composition_the_person_left_open() {
+    let env = start().await;
+    let mut driver = env.owner().await;
+    for input in [click(10.0, 20.0), DriveInput::Compose { text: "^".into() }] {
+        driver.drive(&env.session, &env.tab, input).await.unwrap();
+    }
+    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    // A committed composition needs no cancel; a disconnect cancels an
+    // open one as Hand back does.
+    for input in [
+        click(10.0, 20.0),
+        DriveInput::Compose { text: "´".into() },
+        DriveInput::Text { text: "é".into() },
+        DriveInput::Compose { text: "^".into() },
+    ] {
+        driver.drive(&env.session, &env.tab, input).await.unwrap();
+    }
+    drop(driver);
+    let cancels = |log: &[String]| log.iter().filter(|l| *l == "drive_compose t1 ").count();
+    until(&env, |log| cancels(log) == 2).await;
+    assert_eq!(
+        env.lines("drive_"),
+        [
+            "drive_click t1 10,20 1",
+            "drive_compose t1 ^",
+            "drive_compose t1 ",
+            "drive_click t1 10,20 1",
+            "drive_compose t1 ´",
+            "drive_text t1 é",
+            "drive_compose t1 ^",
+            "drive_compose t1 ",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_clipboard_chord_or_a_bare_letter_is_refused_as_a_drive_key() {
     let env = start().await;
     let mut driver = env.owner().await;
