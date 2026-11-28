@@ -108,3 +108,81 @@ async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() 
         "{rate:.1} frames/s; a parked page holds 20 or more"
     );
 }
+
+/// The page's timer ticks and animation frames, read from its paragraph.
+async fn counts(agent: &mut Client, tab: &Tab) -> (u64, u64) {
+    let snapshot = agent.snapshot(tab).await.unwrap();
+    let text = &snapshot.content.text;
+    let read = |label: &str| -> u64 {
+        let at = text.find(label).expect("the page shows its counts") + label.len();
+        text[at..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_default()
+    };
+    (read("ticks "), read("frames "))
+}
+
+/// #23's App Nap check: macOS naps only a bundled app, so this runs the
+/// built `Clast Browser.app` (`scripts/mac-app.sh --no-install`), named by
+/// `CLAST_APP`. Its daemon starts the bundle's app as engine host, and a
+/// hidden page must keep 1 timer tick/s and drawing in every 10 s window
+/// for `CLAST_HIDDEN_SECONDS` (default 600). Leave the Mac idle while it
+/// runs: App Nap and WebKit's own throttling start during user idle.
+#[tokio::test]
+#[ignore = "needs a built app bundle in CLAST_APP and ten idle minutes"]
+async fn the_bundled_app_keeps_a_hidden_page_running_while_idle() {
+    let app =
+        std::path::PathBuf::from(std::env::var("CLAST_APP").expect("CLAST_APP names the bundle"));
+    let seconds: u64 = std::env::var("CLAST_HIDDEN_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(600);
+    let (_daemon, endpoint) =
+        daemon::start_from(app.join("Contents/MacOS/clast-browserd"), None).await;
+    let _host = EngineHost(endpoint.socket.with_extension("shell.sock"));
+    let owner =
+        std::fs::read_to_string(endpoint.state_dir.as_ref().unwrap().join("owner-token")).unwrap();
+    let grant = Client::connect(&endpoint.socket, &owner)
+        .await
+        .unwrap()
+        .create_webkit_workspace()
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    let page = "data:text/html,<title>soak</title><p id=p></p><script>\
+                let t=0,f=0;const show=()=>p.textContent='ticks '+t+' frames '+f;\
+                setInterval(()=>{t++;show()},100);\
+                const d=()=>{f++;requestAnimationFrame(d)};requestAnimationFrame(d)</script>";
+    let tab = agent.open_tab(Some(page)).await.unwrap();
+    sleep(Duration::from_secs(2)).await;
+
+    let window = Duration::from_secs(10);
+    let mut slow = Vec::new();
+    let (mut before, mut at) = (counts(&mut agent, &tab).await, Instant::now());
+    for n in 1..=seconds / window.as_secs() {
+        sleep(window).await;
+        let asked = Instant::now();
+        let now = counts(&mut agent, &tab).await;
+        let answered = asked.elapsed();
+        let span = at.elapsed().as_secs_f64();
+        let ticks = (now.0 - before.0) as f64 / span;
+        let frames = (now.1 - before.1) as f64 / span;
+        eprintln!(
+            "{:>4} s: {ticks:.1} ticks/s, {frames:.1} frames/s, snapshot {} ms",
+            n * window.as_secs(),
+            answered.as_millis()
+        );
+        if ticks < 1.0 || frames == 0.0 {
+            slow.push(n * window.as_secs());
+        }
+        (before, at) = (now, Instant::now());
+    }
+    assert!(
+        slow.is_empty(),
+        "throttled in the windows ending at {slow:?} s"
+    );
+}
