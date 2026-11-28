@@ -216,6 +216,36 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         ));
     });
 
+    // The covering element is named by a slice of its id. Cut inside an
+    // emoji, the slice ends in half a surrogate pair.
+    eval(
+        run_loop,
+        &view,
+        // Inline, the cover keeps the place its `#cover` rule gave it.
+        "cover.style.cssText = 'position: absolute; inset: 0'; \
+         cover.id = 'a'.repeat(75) + '\\uD83D\\uDE00'; ''",
+    );
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    let refused = run_on_worker(runtime, run_loop, async move {
+        let text = shared.snapshot(&tab_id).await.unwrap().text;
+        let hidden = line_ref(&text, "button \"Hidden\"");
+        shared
+            .place(&tab_id, &hidden, vec![[0.5, 0.5]], false, true, true)
+            .await
+    });
+    eval(
+        run_loop,
+        &view,
+        "const c = document.querySelector('[id^=aaa]'); c.id = 'cover'; c.style.cssText = ''; ''",
+    );
+    // `div#` and 75 units leave the emoji's high surrogate at unit 80.
+    let by = format!("div#{}\u{FFFD} covers the point", "a".repeat(75));
+    assert!(
+        matches!(&refused, Err(EngineError::PointRefused(_, Refusal::Covered, m)) if m.contains(&by)),
+        "{refused:?}"
+    );
+
     // A wheel over an inner scroller moves just that scrollport.
     let shared = context.clone();
     let tab_id = tab.clone();

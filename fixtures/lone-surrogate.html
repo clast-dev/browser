@@ -1,0 +1,7 @@
+<!doctype html>
+<title>Lone surrogate</title>
+<label>Pick <select id="pick"><option value="v">x</option></select></label>
+<script>
+	// Half an emoji: JSON.stringify writes it as a `\ud800` escape.
+	document.querySelector("option").label = "x\ud800y";
+</script>

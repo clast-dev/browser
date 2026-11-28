@@ -837,7 +837,7 @@ pub(crate) fn describe(
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T> {
-    serde_json::from_str(json)
+    clast_browser_engine::from_page_json(json)
         .map_err(|error| engine(format!("invalid WebKit page script result: {error}")))
 }
 
