@@ -46,8 +46,8 @@ use self::{
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::sleep::IdleTabs;
 use crate::{
-    AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, PickerState, Session,
-    SessionEvent, navigation_url, sidebar_collapsed, sidebar_width,
+    AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, Navigation, PickerState,
+    Session, SessionEvent, navigation_url, sidebar_collapsed, sidebar_width,
 };
 
 actions!(
@@ -130,6 +130,10 @@ enum Update {
     Settings(Option<Vec<clast_browser_sdk::settings::Setting>>),
     /// Every workspace as the service lists it; `None` when it did not answer.
     Sessions(Option<Vec<clast_browser_sdk::SessionInfo>>),
+    /// The service stopped for a restart; the window connects again.
+    Restarting,
+    /// The service refused to restart, with its reason (other sessions).
+    RestartRefused(String),
 }
 
 enum Command {
@@ -138,6 +142,8 @@ enum Command {
     /// Read the service's effective settings for the settings view.
     Settings,
     Sessions(SessionCommand),
+    /// Restart the service so startup settings apply, then reconnect.
+    Restart,
 }
 
 impl From<Action> for Command {
@@ -152,6 +158,53 @@ impl From<PairingCommand> for Command {
     }
 }
 
+/// The window's tabs by address, and which one it showed, kept across a
+/// restart of the service: the restarted service has none of them.
+#[derive(Debug, Default, PartialEq)]
+struct Reopen {
+    urls: Vec<String>,
+    active: Option<usize>,
+}
+
+impl Reopen {
+    fn of(frame: &Frame) -> Self {
+        let tabs = frame.tabs();
+        Self {
+            urls: tabs.iter().map(|tab| tab.url.clone()).collect(),
+            active: frame
+                .active()
+                .and_then(|active| tabs.iter().position(|tab| tab.tab == active.tab)),
+        }
+    }
+
+    /// Opens the tabs again in order and shows the one that was shown. Each
+    /// loads its exact address, which may be one the address bar refuses
+    /// (an agent's `data:` page). A page that fails to load leaves its tab
+    /// open on the error.
+    async fn run(&self, session: &mut Session) -> Result<(), ActionError> {
+        let mut opened = Vec::with_capacity(self.urls.len());
+        for url in &self.urls {
+            session.act(Action::Open).await?;
+            let tab = session.frame().active().expect("an opened tab").tab.clone();
+            if url != "about:blank" {
+                let load = Navigation::Submit(url.clone());
+                match session.start_load(tab.clone(), load).await {
+                    Ok(()) | Err(Error::Service(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            opened.push(tab);
+        }
+        if let Some(tab) = self.active.and_then(|i| opened.get(i)) {
+            session.act(Action::Select(tab.clone())).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Runs one connection to the service until the window closes, the
+/// connection fails, or the person restarts the service. Then it hands
+/// back the window's commands and the tabs to open again.
 async fn drive(
     endpoint: Endpoint,
     token: Option<String>,
@@ -159,7 +212,8 @@ async fn drive(
     mut actions: mpsc::Receiver<Command>,
     updates: mpsc::Sender<Update>,
     timeout: Duration,
-) {
+    reopen: Reopen,
+) -> Option<(mpsc::Receiver<Command>, Reopen)> {
     async fn run(
         endpoint: Endpoint,
         token: Option<String>,
@@ -167,14 +221,20 @@ async fn drive(
         actions: &mut mpsc::Receiver<Command>,
         updates: &mpsc::Sender<Update>,
         timeout: Duration,
-    ) -> Result<(), ActionError> {
+        reopen: Reopen,
+    ) -> Result<Option<Reopen>, ActionError> {
         let mut view_events = host.take_view_events().expect("new host receiver");
         let mut session = Session::connect(&endpoint).await?;
-        if session.frame().active().is_none() && session.frame().browser_exit_message().is_none() {
+        let fresh =
+            session.frame().active().is_none() && session.frame().browser_exit_message().is_none();
+        if fresh && reopen.urls.is_empty() {
             session.act(Action::Open).await?;
         }
         let host = Arc::new(host);
         session.host = Some(host.clone());
+        if fresh {
+            reopen.run(&mut session).await?;
+        }
         session.requests.set_joinable(Some(WINDOW_TITLE)).await?;
         if updates
             .send(Update::Ready(
@@ -185,7 +245,7 @@ async fn drive(
             .await
             .is_err()
         {
-            return Ok(());
+            return Ok(None);
         }
         let pressure = Arc::new(Notify::new());
         let _pressure = (!timeout.is_zero()).then(|| MemoryPressure::new(pressure.clone()));
@@ -205,12 +265,26 @@ async fn drive(
             let update = tokio::select! {
                 action = actions.recv() => {
                     let action = match action {
-                        None => return Ok(()),
+                        None => return Ok(None),
                         Some(Command::Browser(action)) => action,
+                        Some(Command::Restart) => {
+                            let reopen = Reopen::of(session.frame());
+                            // The service ends this workspace with it, so
+                            // the next connection opens the tabs again.
+                            let message = match endpoint.stop_service().await {
+                                Ok(()) => return Ok(Some(reopen)),
+                                Err(Error::Service(error)) => error.message,
+                                Err(error) => error.to_string(),
+                            };
+                            if updates.send(Update::RestartRefused(message)).await.is_err() {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
                         Some(Command::Settings) => {
                             let running = endpoint.settings().await.ok();
                             if updates.send(Update::Settings(running)).await.is_err() {
-                                return Ok(());
+                                return Ok(None);
                             }
                             continue;
                         }
@@ -243,7 +317,7 @@ async fn drive(
                                 Err(error) => return Err(error.into()),
                             };
                             if updates.send(update).await.is_err() {
-                                return Ok(());
+                                return Ok(None);
                             }
                             continue;
                         }
@@ -284,7 +358,7 @@ async fn drive(
                             session.apply_event(event).await?;
                             session.requests.set_joinable(Some(WINDOW_TITLE)).await?;
                             if updates.send(Update::Pairing(PairingUpdate::ClearRequests)).await.is_err() {
-                                return Ok(());
+                                return Ok(None);
                             }
                         } else {
                             session.apply_event(event).await?;
@@ -307,7 +381,7 @@ async fn drive(
                         }
                         SessionEvent::Browser(Event::TabOpened { .. } | Event::TabClosed { .. }) => {
                             if updates.send(Update::Changed(session.frame().clone())).await.is_err() {
-                                return Ok(());
+                                return Ok(None);
                             }
                             session.refresh_usage().await?;
                             Update::Changed(session.frame().clone())
@@ -316,7 +390,7 @@ async fn drive(
                         // count after a browser exit keeps the old footer, not the session.
                         SessionEvent::Browser(Event::Lagged { .. } | Event::BrowserExited { .. }) => {
                             if updates.send(Update::Changed(session.frame().clone())).await.is_err() {
-                                return Ok(());
+                                return Ok(None);
                             }
                             let _ = session.refresh_usage().await;
                             Update::Changed(session.frame().clone())
@@ -336,7 +410,7 @@ async fn drive(
                         // skipped by the sweep, so touching it is harmless.
                         idle.touched(&tab, Instant::now());
                         if updates.send(Update::ViewChanged(Some(tab))).await.is_err() {
-                            return Ok(());
+                            return Ok(None);
                         }
                         // Waking and sleeping change the loaded tab count.
                         session.refresh_usage().await?;
@@ -376,7 +450,7 @@ async fn drive(
                     Ok(ViewEvent::Attached) | Err(broadcast::error::RecvError::Lagged(_)) => Update::ViewChanged(None),
                     Err(broadcast::error::RecvError::Closed) => {
                         let _ = updates.send(Update::Disconnected("The workspace host disconnected.".into())).await;
-                        return Ok(());
+                        return Ok(None);
                     }
                 },
                 () = Sweep::wait(sweep.as_mut()), if sweep.is_some() => {
@@ -392,7 +466,7 @@ async fn drive(
                     if std::mem::take(&mut usage_stale) {
                         let _ = session.refresh_usage().await;
                         if updates.send(Update::Changed(session.frame().clone())).await.is_err() {
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
                     let now = Instant::now();
@@ -407,12 +481,30 @@ async fn drive(
                 sweep = None;
             }
             if updates.send(update).await.is_err() {
-                return Ok(());
+                return Ok(None);
             }
         }
     }
-    if let Err(error) = run(endpoint, token, host, &mut actions, &updates, timeout).await {
-        let _ = updates.send(Update::Disconnected(error.to_string())).await;
+    match run(
+        endpoint,
+        token,
+        host,
+        &mut actions,
+        &updates,
+        timeout,
+        reopen,
+    )
+    .await
+    {
+        Ok(Some(reopen)) => {
+            let _ = updates.send(Update::Restarting).await;
+            Some((actions, reopen))
+        }
+        Ok(None) => None,
+        Err(error) => {
+            let _ = updates.send(Update::Disconnected(error.to_string())).await;
+            None
+        }
     }
 }
 
@@ -614,6 +706,21 @@ impl Shell {
         self.connected
     }
 
+    /// Drops everything tied to the connection; `None` while connecting again.
+    fn disconnect(&mut self, error: Option<String>) {
+        self.connected = false;
+        self.workspace_token = None;
+        self.page.unmount();
+        self.page.host = None;
+        self.notes = NotesUi::default();
+        self.pairing = PairingUi::default();
+        self.sessions.list = None;
+        for tab in &mut self.frame.tabs {
+            tab.held_by_you = false;
+        }
+        self.error = error;
+    }
+
     fn send(&mut self, action: impl Into<Command>, cx: &mut Context<Self>) -> bool {
         if !self.can_act() {
             return false;
@@ -765,6 +872,7 @@ impl Shell {
                 self.page.host = Some(host);
                 self.workspace_token = token;
                 self.refresh_sessions();
+                self.reconnected(cx);
                 frame
             }
             Update::Changed(frame) | Update::Selected(frame) | Update::SelectedByAgent(frame) => {
@@ -828,18 +936,18 @@ impl Shell {
                 cx.notify();
                 return;
             }
+            Update::RestartRefused(message) => {
+                self.restart_refused(message);
+                cx.notify();
+                return;
+            }
+            Update::Restarting => {
+                self.disconnect(None);
+                cx.notify();
+                return;
+            }
             Update::Disconnected(error) => {
-                self.connected = false;
-                self.workspace_token = None;
-                self.page.unmount();
-                self.page.host = None;
-                self.notes = NotesUi::default();
-                self.pairing = PairingUi::default();
-                self.sessions.list = None;
-                for tab in &mut self.frame.tabs {
-                    tab.held_by_you = false;
-                }
-                self.error = Some(error);
+                self.disconnect(Some(error));
                 cx.notify();
                 return;
             }
@@ -1552,17 +1660,36 @@ pub fn open_shell_with_idle_timeout(
         .as_ref()
         .ok()
         .and_then(|endpoint| endpoint.state_dir.clone());
-    cx.spawn(
-        async move |_| match connect_workspace(endpoint, &runtime, &updates).await {
-            Ok(Some((endpoint, token, host))) => {
-                runtime.spawn(drive(endpoint, token, host, commands, updates, timeout));
+    cx.spawn(async move |_| {
+        let (mut endpoint, mut commands, mut reopen) = (endpoint, commands, Reopen::default());
+        loop {
+            let (connected, token, host) =
+                match connect_workspace(endpoint, &runtime, &updates).await {
+                    Ok(Some(connection)) => connection,
+                    Ok(None) => return,
+                    Err(error) => {
+                        let _ = updates.send(Update::Disconnected(error)).await;
+                        return;
+                    }
+                };
+            // The restarted service knows none of this workspace's tokens.
+            let mut next = connected.clone();
+            (next.token, next.host_token) = (None, None);
+            let run = drive(
+                connected,
+                token,
+                host,
+                commands,
+                updates.clone(),
+                timeout,
+                reopen,
+            );
+            match runtime.spawn(run).await {
+                Ok(Some((back, tabs))) => (endpoint, commands, reopen) = (Ok(next), back, tabs),
+                _ => return,
             }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = updates.send(Update::Disconnected(error)).await;
-            }
-        },
-    )
+        }
+    })
     .detach();
 
     if !cx.has_global::<Installed>() {
@@ -1862,6 +1989,77 @@ mod tests {
                 shell.open_fresh_workspace(cx);
                 assert!(shell.error.is_none());
                 assert_eq!(requested.try_recv(), Ok(()));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_restart_keeps_the_tabs_in_order_and_the_shown_one() {
+        let mut frame = Frame::default();
+        for (id, url) in [
+            ("t1", "https://a.test/"),
+            ("t2", "about:blank"),
+            ("t3", "https://c.test/x"),
+        ] {
+            frame.opened(Tab(id.into()));
+            frame.tab_mut(id).unwrap().url = url.into();
+        }
+        frame.active = Some(Tab("t3".into()));
+        assert_eq!(
+            Reopen::of(&frame),
+            Reopen {
+                urls: vec![
+                    "https://a.test/".into(),
+                    "about:blank".into(),
+                    "https://c.test/x".into()
+                ],
+                active: Some(2),
+            }
+        );
+        assert_eq!(Reopen::of(&Frame::default()), Reopen::default());
+    }
+
+    /// Restart browser asks the drive loop once, says it is restarting
+    /// until the window is connected again, and shows a refusal with the
+    /// sessions it names.
+    #[gpui::test]
+    fn restart_browser_waits_for_the_service_and_shows_a_refusal(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let (actions, mut commands) = mpsc::channel(8);
+        let preferences = Some(dir.path().to_owned());
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                shell.toggle_settings(window, cx);
+                assert!(matches!(commands.try_recv(), Ok(Command::Settings)));
+
+                shell.restart_browser(cx);
+                shell.restart_browser(cx);
+                assert!(matches!(commands.try_recv(), Ok(Command::Restart)));
+                assert!(commands.try_recv().is_err(), "one restart at a time");
+                assert_eq!(
+                    shell.settings.as_ref().unwrap().restart,
+                    settings::Restart::Running
+                );
+
+                let refusal = "sessions keep the service running: w2".to_owned();
+                shell.update(Update::RestartRefused(refusal.clone()), window, cx);
+                assert_eq!(
+                    shell.settings.as_ref().unwrap().restart,
+                    settings::Restart::Refused(refusal)
+                );
+                assert!(shell.connected, "a refusal keeps the connection");
+
+                shell.restart_browser(cx);
+                assert!(matches!(commands.try_recv(), Ok(Command::Restart)));
+                shell.update(Update::Restarting, window, cx);
+                assert!(!shell.connected);
+                assert!(shell.error.is_none(), "restarting is not an error");
             })
             .unwrap();
     }

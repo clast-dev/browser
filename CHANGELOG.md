@@ -60,6 +60,10 @@ this repository existed; its full history is in `git log`.
 - `--background` runs the shell from a menu-bar item with no window or Dock
   icon. Closing the last window returns it there, and a second launch hands
   its request to the running shell.
+- **Settings…** (⌘, or the sidebar gear) edits `settings.toml` and the agent
+  cursor. **Restart browser** applies settings that wait for a restart and
+  reopens the window's tabs; agent sessions still using the browser refuse it
+  and are named.
 
 ### Benchmarks
 
