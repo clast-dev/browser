@@ -396,6 +396,14 @@ mod tests {
     }
 
     #[test]
+    fn the_avatar_draws_every_silhouette_the_service_assigns() {
+        assert_eq!(
+            clast_browser_avatar::SILHOUETTES,
+            clast_browser_sdk::SILHOUETTES
+        );
+    }
+
+    #[test]
     fn the_avatar_follows_the_identity_and_skips_an_unknown_recipe() {
         let mut sessions = three();
         let row = |sessions: &[SessionInfo]| groups(sessions, NOW, &[]).active[0].avatar.clone();

@@ -89,6 +89,27 @@ fn the_seeds_reach_every_eye_and_mark_style() {
 }
 
 #[test]
+fn the_eyes_and_the_mark_share_one_axis() {
+    // Twice the axis: the left edge of the first shape plus the right edge
+    // of the last.
+    let axis = |shapes: &[&Shape]| {
+        let (first, last) = (shapes[0], shapes[shapes.len() - 1]);
+        first.x + last.x + last.w
+    };
+    for silhouette in 0..SILHOUETTES {
+        for seed in SEEDS {
+            let shapes = avatar(seed, silhouette, 1).unwrap();
+            let eyes: Vec<_> = shapes.iter().filter(|s| s.ink == Ink::Eye).collect();
+            let mark: Vec<_> = shapes[1..]
+                .iter()
+                .filter(|s| s.ink == Ink::Session)
+                .collect();
+            assert_eq!(axis(&eyes), axis(&mark), "{silhouette} {seed}");
+        }
+    }
+}
+
+#[test]
 fn silhouettes_differ() {
     let figures: std::collections::HashSet<_> = (0..SILHOUETTES)
         .map(|s| {

@@ -257,15 +257,17 @@ fn eyes(face: &Face, style: u8) -> [Shape; 2] {
         2 => (4, 2, 1),
         _ => (2, 4, 1),
     };
-    let at = |c: u8| Shape {
-        x: c - w / 2,
+    let at = |x: u8| Shape {
+        x,
         y: face.eyes - h / 2,
         w,
         h,
         radius,
         ink: Ink::Eye,
     };
-    [at(face.cx - face.dx), at(face.cx + face.dx)]
+    // The right eye mirrors the left about `cx`, also for odd widths.
+    let left = face.cx - face.dx - w / 2;
+    [at(left), at(2 * face.cx - w - left)]
 }
 
 /// A small mark under the eyes in the session's color.
@@ -288,7 +290,7 @@ fn mark(face: &Face, style: u8) -> Vec<Shape> {
             ink(cx + face.dx - 1, y - 1, 2, 2),
         ],
         // A dot.
-        2 => vec![ink(cx - 1, y - 1, 3, 3)],
+        2 => vec![ink(cx - 2, y - 1, 4, 3)],
         // Fangs.
         _ => vec![ink(cx - 3, y, 2, 3), ink(cx + 1, y, 2, 3)],
     }

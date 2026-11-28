@@ -326,20 +326,8 @@ impl Shell {
                 .build(window, cx)
             })
             .child(match &row.avatar {
-                Some(shapes) => avatar_view(shapes, ROW_AVATAR, row.color).child(
-                    glyph_chip(row.color, &row.glyph)
-                        .absolute()
-                        .right(px(-3.))
-                        .bottom(px(-3.))
-                        .h(px(11.))
-                        .px(px(2.))
-                        .border_1()
-                        .border_color(theme::BG)
-                        .text_size(px(7.)),
-                ),
-                None => glyph_chip(row.color, &row.glyph)
-                    .size(px(18.))
-                    .text_size(px(9.)),
+                Some(shapes) => avatar_view(shapes, ROW_AVATAR, row.color),
+                None => glyph_chip(row.color, &row.glyph).size(px(18.)),
             })
             .child(
                 div()
@@ -349,10 +337,21 @@ impl Shell {
                     .flex_col()
                     .child(
                         div()
-                            .truncate()
-                            .text_size(theme::TEXT_SM)
-                            .text_color(theme::FG)
-                            .child(row.label.clone()),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            // Beside an avatar the glyph moves next to the
+                            // label, where it stays legible.
+                            .when(row.avatar.is_some(), |line| {
+                                line.child(glyph_chip(row.color, &row.glyph).h(px(14.)).px(px(3.)))
+                            })
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(theme::TEXT_SM)
+                                    .text_color(theme::FG)
+                                    .child(row.label.clone()),
+                            ),
                     )
                     .child(
                         div()
@@ -405,6 +404,7 @@ impl Shell {
 /// The session's color with its glyph, sized by the caller.
 fn glyph_chip(color: u32, glyph: &str) -> gpui::Div {
     div()
+        .text_size(px(9.))
         .flex_shrink_0()
         .flex()
         .items_center()

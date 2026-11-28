@@ -53,7 +53,7 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
 
 pub use clast_browser_protocol::{
-    AgentContext, AgentInfo, PeerProcess, PidCheck, SESSION_COLORS, SessionIdentity,
+    AgentContext, AgentInfo, PeerProcess, PidCheck, SESSION_COLORS, SILHOUETTES, SessionIdentity,
 };
 pub use clast_browser_protocol::{
     HUMAN_DETAIL_MAX, HumanReason, HumanRequestEnd, HumanRequestInfo,
