@@ -5,7 +5,7 @@
 use clast_browser_engine::geometry::{
     Answer, FRAME, Frame, GEOMETRY, SETTLE_TRIES, answer_error, interpolate, script,
 };
-use clast_browser_engine::{EngineError, PointFrame, Pointer, Refusal, Result};
+use clast_browser_engine::{EngineError, PointFrame, Pointer, Refusal, Result, from_page_json};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -437,7 +437,7 @@ impl Shared {
                 json!({ "objectGroup": group }),
             )
             .await;
-        let answer: Answer = serde_json::from_str(&got?)
+        let answer: Answer = from_page_json(&got?)
             .map_err(|e| EngineError::Engine(format!("pointer check: {e}")))?;
         match answer_error(r, &answer, "cdp") {
             Some(e) => Err(e),
@@ -461,7 +461,7 @@ impl Shared {
                 json!({ "objectGroup": group }),
             )
             .await;
-        serde_json::from_str::<Option<Observed>>(&got?)
+        from_page_json::<Option<Observed>>(&got?)
             .map_err(|e| EngineError::Engine(format!("element observation: {e}")))?
             .ok_or_else(|| EngineError::StaleRef(r.to_owned()))
     }
@@ -480,7 +480,7 @@ impl Shared {
                 json!({ "objectGroup": group }),
             )
             .await;
-        serde_json::from_str::<Option<Frame>>(&got?)
+        from_page_json::<Option<Frame>>(&got?)
             .map_err(|e| EngineError::Engine(format!("pointer frame: {e}")))?
             .ok_or_else(|| EngineError::StaleRef(r.to_owned()))
     }

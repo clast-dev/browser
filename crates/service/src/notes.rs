@@ -514,7 +514,7 @@ pub(crate) struct Markers<'a> {
 /// ancestor it is under, as `div "Project settings" under heading
 /// "Projects"`. Names are JSON-quoted, as in snapshot lines.
 pub(crate) fn dom_label(anchor: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(anchor).ok()?;
+    let v: serde_json::Value = clast_browser_engine::from_page_json(anchor).ok()?;
     let text = |v: &serde_json::Value| {
         v.as_str()
             .filter(|t| !t.is_empty())
@@ -592,6 +592,18 @@ mod tests {
             "canvas"
         );
         assert_eq!(dom_label("not json"), None);
+    }
+
+    /// `anchor.js` cuts text at 64 UTF-16 units; a cut through an emoji
+    /// leaves half its pair, which `JSON.stringify` writes as an escape.
+    #[test]
+    fn a_label_cut_inside_an_emoji_is_kept() {
+        let text = format!("{}\\ud83d", "a".repeat(63));
+        let anchor = format!(r#"{{"tag":"p","text":"{text}","context":null}}"#);
+        assert_eq!(
+            dom_label(&anchor).as_deref(),
+            Some(format!("p \"{}\u{FFFD}\"", "a".repeat(63)).as_str())
+        );
     }
 
     #[test]

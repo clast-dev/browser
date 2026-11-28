@@ -15,8 +15,10 @@ use std::time::Duration;
 pub mod fake;
 pub mod geometry;
 mod keys;
+mod page_json;
 
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
+pub use page_json::{from_page_json, replace_lone_surrogates};
 
 /// Opaque tab id, unique within its context.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

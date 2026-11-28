@@ -177,7 +177,8 @@ fn page_event(method: &str, p: &Value, main: &str) -> Option<TabEventKind> {
         "Page.javascriptDialogOpening" => TabEventKind::DialogOpened(crate::cdp::dialog_of(p)?),
         "Page.javascriptDialogClosed" => TabEventKind::DialogClosed,
         "Runtime.bindingCalled" if str_at(p, "/name") == Some(TITLE_BINDING) => {
-            let report: Value = serde_json::from_str(str_at(p, "/payload")?).ok()?;
+            let report: Value =
+                clast_browser_engine::from_page_json(str_at(p, "/payload")?).ok()?;
             TabEventKind::TitleChanged {
                 url: bounded(str_at(&report, "/url")?),
                 title: bounded(str_at(&report, "/title")?),

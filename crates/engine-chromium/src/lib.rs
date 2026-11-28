@@ -28,7 +28,7 @@ use clast_browser_engine::{
     PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, ResponseBody, Result,
     Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
     TabLifecycleEvent, TabObserver, TraceSummary, UploadFile, Usage, anchor_expression,
-    describe_expression,
+    describe_expression, from_page_json,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -1567,7 +1567,7 @@ impl Shared {
         {
             self.after_dialog(tab, release.0, release.1);
         }
-        let reply: Value = serde_json::from_str(&reply?)
+        let reply: Value = from_page_json(&reply?)
             .map_err(|_| EngineError::Engine("could not set the file input".into()))?;
         // A commit that ran succeeded, even if the page's change handler
         // then navigated: a retry would set the files again.
@@ -2637,7 +2637,7 @@ impl Context for ChromiumContext {
         if tab.revision.get() != revision || json == "detached" {
             return Err(EngineError::StaleRef(r.to_owned()));
         }
-        serde_json::from_str(&json)
+        from_page_json(&json)
             .map_err(|e| EngineError::Engine(format!("invalid describe result: {e}")))
     }
 
@@ -2832,7 +2832,7 @@ impl Context for ChromiumContext {
                 json!({ "objectGroup": group }),
             )
             .await;
-        let reply: Value = serde_json::from_str(&reply?)
+        let reply: Value = from_page_json(&reply?)
             .map_err(|_| EngineError::Engine("could not read the select".into()))?;
         if tab.revision.get() != revision {
             return Err(EngineError::StaleRef(r.to_owned()));
