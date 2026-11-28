@@ -17,8 +17,9 @@ this repository existed; its full history is in `git log`.
   endpoint.
 - The service starts fast and loads Chromium only when needed. MCP and the CLI
   start it on demand, and launchd and systemd units can start it on the
-  first connection. Idle tabs unload, a tab that got input is spared, and engines
-  sleep when no tab is loaded.
+  first connection. Idle tabs freeze after 60 s and stop using CPU, idle tabs
+  unload, a tab that got input is spared, and engines sleep when no tab is
+  loaded.
 - Settings live in `settings.toml` (`clast-browser config`).
 - Every agent action is recorded in a local audit journal, with the label, text
   and test id of its target.
@@ -53,9 +54,19 @@ this repository existed; its full history is in `git log`.
 - `Clast Browser.app` (`scripts/mac-app.sh`): a dark GPUI shell with tabs in a
   resizable sidebar, live pages in hosted WebKit views, a docked Web Inspector,
   sleeping tabs behind a last-look screenshot, and a glass agent cursor.
+- The agent cursor glides between targets, fades in and out instead of
+  popping, jumps under Reduce Motion, and takes every timing from
+  `agent-cursor.json` without a restart.
 - Agents join the visible shell by approval; the default now needs no click.
   A host token controls who may join.
 - An embedded view API lets other macOS apps host the same tabs.
+- `--background` runs the shell from a menu-bar item with no window or Dock
+  icon. Closing the last window returns it there, and a second launch hands
+  its request to the running shell.
+- **Settings…** (⌘, or the sidebar gear) edits `settings.toml` and the agent
+  cursor. **Restart browser** applies settings that wait for a restart and
+  reopens the window's tabs; agent sessions still using the browser refuse it
+  and are named.
 
 ### Benchmarks
 

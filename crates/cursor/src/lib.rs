@@ -14,4 +14,7 @@ mod shape;
 
 pub use motion::{Cursor, IDLE_FRAME, Point, Pose, Rect};
 pub use renderer::{Backdrop, Renderer, Scene, SurfaceTargetUnsafe, backdrop_side};
-pub use settings::{Colour, Glass, Light, Motion, Settings, SettingsFile, Tint, Visibility};
+pub use settings::{
+    Colour, Glass, Knob, Light, Motion, Settings, SettingsFile, Tint, Visibility,
+    write as write_settings,
+};

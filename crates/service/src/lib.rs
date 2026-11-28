@@ -12,12 +12,12 @@
 //! context there. Tab ids of a workspace's earlier browsers stay retired.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -33,7 +33,10 @@ use clast_browser_protocol::{
     ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine,
     monotonic_now_ms,
 };
-use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
+use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
+use clast_browser_protocol::{
+    Contributor, LoadTimings, LongTask, Recording, SecretValue, TraceSummary,
+};
 use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 use clast_browser_protocol::{
     Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep, Target, WorkflowReport,
@@ -50,6 +53,7 @@ mod activation;
 mod claims;
 pub mod daemon;
 mod dev_servers;
+mod firefox_host;
 mod holds;
 mod hosted;
 mod human;
@@ -57,6 +61,7 @@ mod identity;
 mod install;
 mod journal;
 mod lease;
+mod saved;
 
 pub use install::{Installer, Progress};
 mod notes;
@@ -190,9 +195,15 @@ pub struct Service<E: Engine> {
     max_loaded_tabs: Option<usize>,
     /// How long a host gets to answer a call, for each new hosted workspace.
     host_timing: std::sync::Mutex<Timing>,
+    /// How to start a Firefox workspace's host; unset in a service that
+    /// cannot ([`Service::set_firefox_host`]).
+    firefox: std::sync::Mutex<Option<firefox_host::Launcher>>,
     join_timeout: std::sync::Mutex<Duration>,
     /// `sessions.auto_allow_join`: a join request is granted with no prompt.
     auto_allow_join: std::sync::atomic::AtomicBool,
+    /// `sessions.keep_settled` in milliseconds as the settling pass last
+    /// saw it; `u64::MAX` before one ran.
+    keep_settled_ms: std::sync::atomic::AtomicU64,
     /// Names each approved join's grant.
     next_grant: std::sync::atomic::AtomicU64,
     /// How long a key hold lasts without key input.
@@ -237,6 +248,9 @@ enum Access {
     Host,
     /// An agent the person approved, by grant id.
     Paired(String),
+    /// The owner token acting in a workspace for one call
+    /// ([`Op::RunSaved`]); never stored in the token map.
+    Owner,
 }
 
 impl<W> Clone for Grant<W> {
@@ -302,6 +316,22 @@ impl Drop for Active {
     }
 }
 
+/// Counts one in `count` for as long as it lives.
+struct Counted<'a>(&'a AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct WorkspaceEntry<C> {
     id: String,
     binding: tokio::sync::Mutex<Binding<C>>,
@@ -324,12 +354,20 @@ struct WorkspaceEntry<C> {
     /// Set for a workspace whose tabs live in a host app (#676): it has no
     /// context in the browser, and its tabs outlive any one host.
     hosted: Option<Arc<HostedContext>>,
+    /// The process hosting a Firefox workspace; dropping it ends it.
+    host_process: std::sync::Mutex<Option<firefox_host::HostProcess>>,
+    /// That process is gone: the workspace can only end.
+    host_lost: AtomicBool,
     /// Who may ask to join, who is asking, and the grants approved.
     pairing: pairing::Pairing,
     /// File contents staged for `upload`.
     uploads: uploads::Uploads,
     /// What became of the changes its clients sent with action ids.
     receipts: receipts::Receipts,
+    /// Workflows running in it; its tabs are not frozen meanwhile.
+    workflows: AtomicUsize,
+    /// Owner connections watching one of its tabs ([`Op::Watch`]).
+    watchers: AtomicUsize,
     /// Its provenance, agents and whether it is ending.
     session: Arc<sessions::Session>,
 }
@@ -353,10 +391,13 @@ impl Recorded {
 }
 
 impl<C> WorkspaceEntry<C> {
-    /// Whether the session must not settle now: a person controls one of
-    /// its tabs, one of its tabs is being recorded, or its agent waits for
-    /// the person (#911). Watching (#909) goes here later.
+    /// Whether the session must not settle now: a person controls or
+    /// watches one of its tabs, one of its tabs is being recorded, or its
+    /// agent waits for the person (#911).
     fn held(&self) -> bool {
+        if self.watchers.load(Ordering::Relaxed) > 0 {
+            return true;
+        }
         let tabs = lock(&self.tabs);
         self.leases.any_held(|t| tabs.is_open(t))
             || self.events.tab_secrets.any_recording()
@@ -682,8 +723,10 @@ impl<E: Engine> Service<E> {
             files_dir: config.files_dir,
             max_loaded_tabs: config.max_loaded_tabs,
             host_timing: std::sync::Mutex::new(Timing::default()),
+            firefox: std::sync::Mutex::new(None),
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
             auto_allow_join: pairing::auto_allow_join(&config.settings).into(),
+            keep_settled_ms: u64::MAX.into(),
             next_grant: std::sync::atomic::AtomicU64::new(1),
             hold_timeout: std::sync::Mutex::new(holds::HOLD_TIMEOUT),
             receipt_limits: std::sync::Mutex::default(),
@@ -743,20 +786,57 @@ impl<E: Engine> Service<E> {
     /// session exists. The grants stay read-locked until the stop is
     /// signalled, so no session is created in between. The acknowledgement
     /// is written first: once signalled, the daemon exits and may cancel
-    /// this connection.
+    /// this connection. `spare`, a hosted workspace's host token, leaves
+    /// that workspace out of the sessions that refuse the stop, unless
+    /// agents joined it: their grants refuse it too, by name.
     async fn stop(
         &self,
         token: &str,
+        spare: Option<&str>,
         write: &mut tokio::net::unix::OwnedWriteHalf,
     ) -> std::io::Result<()> {
         let grants = self.grants.read().await;
         if !matches!(grants.get(&digest(token)), Some(Grant::Owner)) {
             return reject(write, ErrorCode::Unauthorized, "stop needs the owner token").await;
         }
-        let ids = session_ids(&grants);
+        let spared = match spare.map(|t| grants.get(&digest(t))) {
+            None => None,
+            Some(Some(Grant::Workspace(w, Access::Host))) if w.hosted.is_some() => Some(w),
+            Some(_) => {
+                let message = "spare takes a hosted workspace's host token";
+                return reject(write, ErrorCode::Forbidden, message).await;
+            }
+        };
+        let mut ids = session_ids(&grants);
+        ids.retain(|id| Some(id) != spared.map(|w| &w.id));
+        // Agents that joined the spared workspace, or resumed it, use it
+        // as much as an agent session of their own.
+        let mut joined: Vec<String> = spared
+            .map(|w| w.pairing.grants())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| format!("{} ({})", g.name, g.grant))
+            .collect();
+        if grants.values().any(|g| {
+            matches!(g, Grant::Workspace(w, Access::Resumed) if spared.is_some_and(|s| Arc::ptr_eq(s, w)))
+        }) {
+            joined.push("a resumed agent".into());
+        }
+        let mut busy = Vec::new();
         if !ids.is_empty() {
-            let message = format!("sessions keep the service running: {}", ids.join(", "));
-            return reject(write, ErrorCode::ServiceBusy, message).await;
+            busy.push(format!(
+                "sessions keep the service running: {}",
+                ids.join(", ")
+            ));
+        }
+        if !joined.is_empty() {
+            busy.push(format!(
+                "agents joined to this window keep the service running: {}",
+                joined.join(", ")
+            ));
+        }
+        if !busy.is_empty() {
+            return reject(write, ErrorCode::ServiceBusy, busy.join("; ")).await;
         }
         send(write, &ServerMessage::Stopping).await?;
         write.shutdown().await?;
@@ -881,7 +961,6 @@ impl<E: Engine> Service<E> {
         if !bound.is_empty() && !self.capabilities.contains(&Capability::Budget) {
             return false;
         }
-        let mut listed = Vec::new();
         for (_, b) in &bound {
             let Some((_, context)) = &b.context else {
                 continue;
@@ -893,15 +972,25 @@ impl<E: Engine> Service<E> {
                     return false;
                 }
             }
-            match context.carry().await {
-                Ok(carried) => listed.push(carried),
-                Err(_) => return false,
-            }
         }
         // No tab is loaded: the browser sleeps once that has held for `idle`.
         let since = *lock(&self.empty_since).get_or_insert_with(Instant::now);
         if since.elapsed() < idle {
             return false;
+        }
+        // Carried only now: saving cookies and storage opens scratch pages,
+        // which no check before the sleep is due should do. The bindings
+        // stay locked, so no call loads a tab meanwhile. A failed save keeps
+        // the browser awake rather than lose a session's logins.
+        let mut listed = Vec::new();
+        for (_, b) in &bound {
+            let Some((_, context)) = &b.context else {
+                continue;
+            };
+            match context.carry().await {
+                Ok(carried) => listed.push(carried),
+                Err(_) => return false,
+            }
         }
         *lock(&self.empty_since) = None;
         for ((w, mut b), tabs) in bound.into_iter().zip(listed) {
@@ -1091,6 +1180,137 @@ impl<E: Engine> Service<E> {
                     return Ok(());
                 }
             }
+        }
+    }
+
+    /// Starts an [`Op::Watch`] (#9): the session's first frame of `tab`,
+    /// with the session held from here until the [`Watching`] drops.
+    async fn watch_start(
+        &self,
+        conn: u64,
+        session: &str,
+        tab: &str,
+    ) -> Result<Watching<Ctx<E::Context>>, ErrorBody> {
+        let entry = self.find_session(session).await?;
+        if entry.hosted.is_some() {
+            return Err(err(
+                ErrorCode::Unsupported,
+                "a hosted session's tabs are already visible in its app",
+            ));
+        }
+        entry.watchers.fetch_add(1, Ordering::Relaxed);
+        let mut watching = Watching {
+            entry,
+            tab: tab.to_owned(),
+            first: None,
+        };
+        watching.first = Some(self.watch_frame(&watching, conn).await?);
+        Ok(watching)
+    }
+
+    /// The watched tab's viewport now, as an owner's screenshot in its
+    /// session: a read, so it works while a person or an agent drives the
+    /// tab, and it counts as use of the tab.
+    async fn watch_frame(
+        &self,
+        watching: &Watching<Ctx<E::Context>>,
+        conn: u64,
+    ) -> Result<(String, u64), ErrorBody> {
+        let grant = Grant::Workspace(watching.entry.clone(), Access::Owner);
+        let op = Op::Screenshot {
+            tab: watching.tab.clone(),
+            area: Area::Viewport,
+        };
+        let dispatch = Dispatch::default();
+        match Box::pin(self.run_op(&grant, conn, op, &dispatch)).await.0? {
+            Reply::Screenshot {
+                png_base64,
+                revision,
+                ..
+            } => Ok((png_base64, revision)),
+            other => Err(err(
+                ErrorCode::Engine,
+                &format!("a screenshot answered {other:?}"),
+            )),
+        }
+    }
+
+    /// Serves a started [`Op::Watch`]: a frame at most every `1 /
+    /// view.watch_fps` seconds, only when the page changed, until the client
+    /// sends anything or hangs up, or the tab or session ends. Capturing
+    /// does not wait for the socket: a frame the client has not read yet is
+    /// replaced by the next one.
+    async fn watch_stream(
+        &self,
+        conn: u64,
+        mut watching: Watching<Ctx<E::Context>>,
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        ahead: &mut Vec<u8>,
+        write: &mut tokio::net::unix::OwnedWriteHalf,
+    ) -> std::io::Result<()> {
+        if !ahead.is_empty() {
+            return Ok(());
+        }
+        let file = settings::File::read(&self.files_dir).unwrap_or_default();
+        let fps = match settings::resolve(Key::WatchFps, None, None, &file) {
+            Ok((_, settings::Parsed::Count(Some(n)))) => n,
+            _ => WATCH_FPS,
+        };
+        let period = Duration::from_secs(1) / fps as u32;
+        let first = watching
+            .first
+            .take()
+            .expect("a started watch has its first frame");
+        let mut last = first.0.clone();
+        // Only `deliver` writes, so the end never cuts into a frame being
+        // written: it replaces any unsent frame and goes out after the one
+        // in flight.
+        let (frames, mut latest) = tokio::sync::watch::channel(Ok(first));
+        latest.mark_changed();
+        let capture = async {
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                match self.watch_frame(&watching, conn).await {
+                    Ok(frame) if frame.0 != last => {
+                        last.clone_from(&frame.0);
+                        frames.send_modify(|next| *next = Ok(frame));
+                    }
+                    Ok(_) => {}
+                    Err(e) if ends_watch(e.code) => {
+                        frames.send_modify(|next| *next = Err(e));
+                        return std::future::pending().await;
+                    }
+                    // A page between documents, a dialog or a slow engine:
+                    // the next tick tries again.
+                    Err(_) => {}
+                }
+            }
+        };
+        let deliver = async {
+            loop {
+                if latest.changed().await.is_err() {
+                    return Ok::<(), std::io::Error>(());
+                }
+                let next = latest.borrow_and_update().clone();
+                let message = match next {
+                    Ok((png_base64, revision)) => ServerMessage::Frame {
+                        tab: watching.tab.clone(),
+                        png_base64,
+                        revision,
+                    },
+                    Err(error) => {
+                        return send(write, &ServerMessage::WatchEnded { error }).await;
+                    }
+                };
+                send(write, &message).await?;
+            }
+        };
+        tokio::select! {
+            () = capture => Ok(()),
+            sent = deliver => sent,
+            read = reader.read_buf(ahead) => read.map(drop),
         }
     }
 
@@ -1343,7 +1563,9 @@ impl<E: Engine> Service<E> {
                 send(&mut write, &status).await?;
                 return write.shutdown().await;
             }
-            Some(Ok(ClientMessage::Stop { token })) => return self.stop(&token, &mut write).await,
+            Some(Ok(ClientMessage::Stop { token, spare })) => {
+                return self.stop(&token, spare.as_deref(), &mut write).await;
+            }
             Some(Ok(_)) => {
                 return reject(
                     &mut write,
@@ -1641,6 +1863,27 @@ impl<E: Engine> Service<E> {
                 let streams = (events, &mut reader, &mut ahead, &mut write);
                 return self.claim_stream(grant, w, conn, streams).await;
             }
+            if let (Op::Watch { session, tab }, Grant::Owner) = (&op, grant)
+                && action.is_none()
+            {
+                let started = self.watch_start(conn, session, tab).await;
+                let result = match &started {
+                    Ok(_) => Outcome::Ok(Reply::Done),
+                    Err(e) => Outcome::Err(e.clone()),
+                };
+                let reply = ServerMessage::Response {
+                    id,
+                    result,
+                    notice: None,
+                    identity: None,
+                    close_reason: None,
+                };
+                send(&mut write, &reply).await?;
+                let Ok(watching) = started else { continue };
+                return self
+                    .watch_stream(conn, watching, &mut reader, &mut ahead, &mut write)
+                    .await;
+            }
             // A client that hangs up has given up on the reply: drop the
             // request, which releases its tab locks, instead of running it
             // to completion or timeout. Bytes it sends meanwhile are kept
@@ -1663,7 +1906,26 @@ impl<E: Engine> Service<E> {
                     "action ids name a workspace's changes",
                 )),
             };
+            // The workspace an owner's replay runs in, whose journal records it.
+            let replay_ws = match (grant, &op) {
+                (Grant::Owner, Op::RunSaved { session, .. }) => {
+                    self.find_session(session).await.ok()
+                }
+                _ => None,
+            };
             let audit = match grant {
+                Grant::Owner if self.journal.recording() && replay_ws.is_some() => {
+                    let w = replay_ws.as_ref().expect("checked");
+                    journal::Pending::new(
+                        &self.journal,
+                        &w.events.journal,
+                        &w.id,
+                        tab.as_deref(),
+                        &op,
+                        None,
+                        None,
+                    )
+                }
                 Grant::Workspace(w, access)
                     if *access != Access::Host
                         && self.journal.recording()
@@ -1684,7 +1946,7 @@ impl<E: Engine> Service<E> {
                 Grant::Workspace(w, Access::Host)
                     if self.journal.recording() && receipt.is_ok() =>
                 {
-                    if let Op::Workflow { secrets, .. } = &op {
+                    if let Some(secrets) = workflow_secrets(&op) {
                         w.events.journal.remember_secrets(secrets.values());
                     }
                     None
@@ -1731,7 +1993,11 @@ impl<E: Engine> Service<E> {
             if let Some(pending) = pending {
                 pending.finish(&result, dispatched.reached.load(Ordering::Relaxed));
             }
-            if let (Grant::Workspace(w, _), Some(mut audit)) = (grant, audit) {
+            let audited = match grant {
+                Grant::Workspace(w, _) => Some(w),
+                _ => replay_ws.as_ref(),
+            };
+            if let (Some(w), Some(mut audit)) = (audited, audit) {
                 if let Some(described) = lock(&dispatched.described).take() {
                     audit.describe(described);
                 }
@@ -1824,10 +2090,7 @@ impl<E: Engine> Service<E> {
         mut op: Op,
         dispatched: &Dispatch,
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
-        let workflow = match &op {
-            Op::Workflow { secrets, .. } => secrets::Redactor::new(secrets),
-            _ => None,
-        };
+        let workflow = workflow_secrets(&op).and_then(secrets::Redactor::new);
         let tab = tab_of(&mut op).map(|t| canonical_tab(t));
         let (mut result, mut notice) = self.run_op(grant, conn, op, dispatched).await;
         // The tab's retained values as of the answer, with the workflow's:
@@ -1873,6 +2136,7 @@ impl<E: Engine> Service<E> {
                 return (resumed.ok_or_else(unknown), None);
             }
             (Grant::Owner, Op::ListSessions) => return (Ok(self.list_sessions().await), None),
+            (Grant::Owner, Op::Stats) => return (Ok(self.stats().await), None),
             (Grant::Owner, Op::JournalList) => {
                 return (self.journal.read(journal::Query::List).await, None);
             }
@@ -1883,6 +2147,61 @@ impl<E: Engine> Service<E> {
                         .await,
                     None,
                 );
+            }
+            (
+                Grant::Owner,
+                Op::RunSaved {
+                    session,
+                    tab,
+                    name,
+                    vars,
+                    secrets,
+                },
+            ) => {
+                let entry = match self.find_session(&session).await {
+                    Ok(entry) => entry,
+                    Err(e) => return (Err(e), None),
+                };
+                let grant = Grant::Workspace(entry, Access::Owner);
+                let op = Op::RunSaved {
+                    session,
+                    tab,
+                    name,
+                    vars,
+                    secrets,
+                };
+                return Box::pin(self.run_op(&grant, conn, op, dispatched)).await;
+            }
+            (
+                Grant::Owner,
+                Op::Evidence {
+                    handle,
+                    session: Some(session),
+                },
+            ) => {
+                let entry = match self.find_session(&session).await {
+                    Ok(entry) => entry,
+                    Err(e) => return (Err(e), None),
+                };
+                let grant = Grant::Workspace(entry, Access::Owner);
+                let op = Op::Evidence {
+                    handle,
+                    session: Some(session),
+                };
+                return Box::pin(self.run_op(&grant, conn, op, dispatched)).await;
+            }
+            (
+                Grant::Owner,
+                Op::JournalSave {
+                    session,
+                    from,
+                    to,
+                    name,
+                    force,
+                },
+            ) => {
+                let saved = self.journal_save(&session, &from, &to, &name, force);
+                return (saved.await, None);
             }
             (Grant::Owner, Op::EndSession { id }) => {
                 return (self.end_session(&id).await.map(|()| Reply::Done), None);
@@ -1895,11 +2214,13 @@ impl<E: Engine> Service<E> {
             }
             (Grant::Owner, Op::Settings) => {
                 let mut values = self.settings.clone();
-                let key = Key::CursorRefActions;
-                values.retain(|setting| setting.key != key.name());
                 let file = settings::File::read(&self.files_dir).unwrap_or_default();
-                if let Ok((value, _)) = settings::resolve(key, None, None, &file) {
-                    values.push(value);
+                // Read when used, not at start: the file holds the value in effect.
+                for key in [Key::CursorRefActions, Key::WatchFps] {
+                    values.retain(|setting| setting.key != key.name());
+                    if let Ok((value, _)) = settings::resolve(key, None, None, &file) {
+                        values.push(value);
+                    }
                 }
                 return (Ok(Reply::Settings { settings: values }), None);
             }
@@ -1908,11 +2229,22 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("a workspace token cannot create workspaces");
                 return (Err(denied), None);
             }
+            (Grant::Workspace(..), Op::Watch { .. }) => {
+                let denied = forbidden("only the owner token watches a tab");
+                return (Err(denied), None);
+            }
             (Grant::Workspace(..), Op::Settings) => {
                 let denied = forbidden("only the owner token reads the service's settings");
                 return (Err(denied), None);
             }
-            (Grant::Workspace(..), Op::JournalList | Op::JournalShow { .. }) => {
+            (Grant::Workspace(..), Op::Stats) => {
+                let denied = forbidden("only the owner token reads the browser's stats");
+                return (Err(denied), None);
+            }
+            (
+                Grant::Workspace(..),
+                Op::JournalList | Op::JournalShow { .. } | Op::JournalSave { .. },
+            ) => {
                 return (
                     Err(forbidden("only the owner token reads the journal")),
                     None,
@@ -1927,6 +2259,19 @@ impl<E: Engine> Service<E> {
                 | Op::ResumeSession { .. },
             ) => {
                 let denied = forbidden("only the owner token manages sessions");
+                return (Err(denied), None);
+            }
+            (Grant::Workspace(_, access), Op::RunSaved { .. }) if *access != Access::Owner => {
+                let denied = forbidden("only the owner token replays saved workflows");
+                return (Err(denied), None);
+            }
+            (
+                Grant::Workspace(_, access),
+                Op::Evidence {
+                    session: Some(_), ..
+                },
+            ) if *access != Access::Owner => {
+                let denied = forbidden("only the owner token names a session to read evidence of");
                 return (Err(denied), None);
             }
             // A closed session's connections stay up only while its tabs
@@ -2025,7 +2370,11 @@ impl<E: Engine> Service<E> {
         if ws.hosted.is_none() && matches!(op, Op::ListTabs | Op::Usage) {
             let b = ws.binding.lock().await;
             if b.context.is_none() {
-                let tabs = b.asleep.clone().unwrap_or_default().tabs;
+                let tabs = b
+                    .asleep
+                    .as_ref()
+                    .map(|c| c.tabs.clone())
+                    .unwrap_or_default();
                 let epoch = b.epoch;
                 drop(b);
                 let reply = match op {
@@ -2073,7 +2422,8 @@ impl<E: Engine> Service<E> {
         let mutates = lease::mutates(&op);
         // A dialog refuses every change but its answer, and a tab's close.
         // A workflow is refused whole: it would stop at its first step.
-        let refused_by_dialog = (mutates || matches!(op, Op::Workflow { .. }))
+        let refused_by_dialog = (mutates
+            || matches!(op, Op::Workflow { .. } | Op::RunSaved { .. }))
             && !matches!(op, Op::AnswerDialog { .. } | Op::CloseTab { .. })
             && caps.contains(&Capability::Dialogs);
         let closes = matches!(op, Op::CloseTab { .. });
@@ -2212,6 +2562,153 @@ impl<E: Engine> Service<E> {
         err(ErrorCode::DialogOpen, &message)
     }
 
+    /// [`Op::JournalSave`]: the retained events of `session` from `from` to
+    /// `to`, written as the saved workflow `name`.
+    async fn journal_save(
+        &self,
+        session: &str,
+        from: &str,
+        to: &str,
+        name: &str,
+        force: bool,
+    ) -> Result<Reply, ErrorBody> {
+        let bad = |message: &str| err(ErrorCode::BadRequest, message);
+        if !saved::valid_name(name) {
+            return Err(bad(
+                "a workflow name is 1 to 64 of a-z, 0-9, _ and -, not starting with _ or -",
+            ));
+        }
+        let events = self.journal.events(session).await?;
+        let find = |id: &str| {
+            events
+                .iter()
+                .position(|e| e.id == id)
+                .ok_or_else(|| bad(&format!("no retained event {id} in session {session}")))
+        };
+        let (first, last) = (find(from)?, find(to)?);
+        if last < first {
+            return Err(bad("the --to event comes before the --from event"));
+        }
+        let saved = saved::convert(&events[first..=last], &events[last + 1..], name, session)
+            .map_err(|why| bad(&why))?;
+        let state = self.files_dir.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let path = saved::write(&state, &saved, force);
+            (path, saved)
+        })
+        .await
+        .map_err(|_| err(ErrorCode::Engine, "the workflow could not be written"))?;
+        match written {
+            (Ok(path), saved) => Ok(saved::saved_reply(&saved, &path)),
+            (Err(e), _) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(bad(&format!(
+                "a saved workflow named {name} exists; replace it with force"
+            ))),
+            (Err(e), _) => Err(err(
+                ErrorCode::Engine,
+                &format!("the workflow could not be written: {e}"),
+            )),
+        }
+    }
+
+    /// Runs `items` on the tab as one workflow, with its secrets redacted
+    /// from everything it answers and emits meanwhile.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_steps(
+        &self,
+        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        ws: &Arc<Ctx<E::Context>>,
+        epoch: u32,
+        conn: u64,
+        tab: String,
+        items: Vec<saved::Planned>,
+        secrets: BTreeMap<String, SecretValue>,
+    ) -> Result<Reply, Failure> {
+        let _counted = Counted::enter(&entry.workflows);
+        // A sleep step runs no call, and the page must run meanwhile.
+        let _ = ws.wake(&TabId(tab.clone())).await;
+        let redactor = secrets::Redactor::new(&secrets);
+        // Held until the report is built: events meanwhile, and a
+        // moment after, are redacted too.
+        let _redacting = redactor.clone().map(|r| entry.events.secrets.hold(r));
+        let client = client_tab(tab.clone(), epoch);
+        // Not while the tab is recorded, nor while a recording starts
+        // or stops; and its logs stay redacted.
+        let _running = match &redactor {
+            None => None,
+            Some(r) => {
+                let _ordered = entry.events.tab_secrets.recording.lock().await;
+                Some(entry.events.tab_secrets.run(&client, r)?)
+            }
+        };
+        let mark = entry.leases.mark(&client);
+        // Input steps also wait for a hold or a picker, as direct
+        // calls do; reads and navigation do not.
+        let held = |input: bool, press: Option<&Chord>| {
+            entry.leases.check_since(conn, &client, mark)?;
+            if input {
+                entry.check_input(conn, &client)?;
+            }
+            if let Some(chord) = press {
+                entry.holds.check_press(conn, &client, chord)?;
+            }
+            Ok(())
+        };
+        let tab = TabId(tab);
+        let caps = self.caps(entry);
+        let snapshot = |snap: &clast_browser_engine::PageSnapshot| {
+            if self.journal.recording() {
+                entry.events.journal.snapshot(&client, snap, false);
+            }
+        };
+        let ran = Box::pin(workflow::run_planned(
+            ws.as_ref(),
+            &caps,
+            &tab,
+            &held,
+            &entry.holds,
+            &client,
+            items,
+            &secrets,
+            &snapshot,
+        ))
+        .await;
+        let failed = ran.failed.map(|(step, failure)| FailedStep {
+            step,
+            error: self.failed(failure),
+        });
+        let skipped = ran
+            .skipped
+            .into_iter()
+            .map(|(step, error)| FailedStep { step, error })
+            .collect();
+        let extracted = ran
+            .extracted
+            .into_iter()
+            .map(|read| Extracted {
+                step: read.step,
+                text: self.untrusted(&read.url, read.text),
+                truncated: read.truncated,
+            })
+            .collect();
+        let info = ws.tab_info(&tab).await.ok();
+        let evidence = self.capture(entry, ws, epoch, &tab, redactor.clone()).await;
+        let report = WorkflowReport {
+            passed: ran.passed,
+            failed,
+            skipped,
+            not_executed: ran.not_executed,
+            extracted,
+            title: info
+                .as_ref()
+                .map(|i| self.untrusted(&i.url, i.title.clone())),
+            url: info.map(|i| i.url),
+            tab: None,
+            evidence,
+        };
+        // Service::run redacts the report.
+        Ok(Reply::Workflow(Box::new(report)))
+    }
+
     async fn execute(
         &self,
         entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
@@ -2224,9 +2721,12 @@ impl<E: Engine> Service<E> {
         match op {
             Op::CreateWorkspace { .. }
             | Op::Settings
+            | Op::Stats
             | Op::ListSessions
+            | Op::Watch { .. }
             | Op::JournalList
             | Op::JournalShow { .. }
+            | Op::JournalSave { .. }
             | Op::ReportContext { .. }
             | Op::EndSession { .. }
             | Op::CancelEnd { .. }
@@ -2745,88 +3245,36 @@ impl<E: Engine> Service<E> {
                 secrets,
             } => {
                 workflow::check(&steps, &secrets)?;
-                let redactor = secrets::Redactor::new(&secrets);
-                // Held until the report is built: events meanwhile, and a
-                // moment after, are redacted too.
-                let _redacting = redactor.clone().map(|r| entry.events.secrets.hold(r));
-                let client = client_tab(tab.clone(), epoch);
-                // Not while the tab is recorded, nor while a recording starts
-                // or stops; and its logs stay redacted.
-                let _running = match &redactor {
-                    None => None,
-                    Some(r) => {
-                        let _ordered = entry.events.tab_secrets.recording.lock().await;
-                        Some(entry.events.tab_secrets.run(&client, r)?)
-                    }
-                };
-                let mark = entry.leases.mark(&client);
-                // Input steps also wait for a hold or a picker, as direct
-                // calls do; reads and navigation do not.
-                let held = |input: bool, press: Option<&Chord>| {
-                    entry.leases.check_since(conn, &client, mark)?;
-                    if input {
-                        entry.check_input(conn, &client)?;
-                    }
-                    if let Some(chord) = press {
-                        entry.holds.check_press(conn, &client, chord)?;
-                    }
-                    Ok(())
-                };
-                let tab = TabId(tab);
-                let caps = self.caps(entry);
-                let snapshot = |snap: &clast_browser_engine::PageSnapshot| {
-                    if self.journal.recording() {
-                        entry.events.journal.snapshot(&client, snap, false);
-                    }
-                };
-                let ran = Box::pin(workflow::run(
-                    ws.as_ref(),
-                    &caps,
-                    &tab,
-                    &held,
-                    &entry.holds,
-                    &client,
-                    steps,
-                    &secrets,
-                    &snapshot,
-                ))
-                .await;
-                let failed = ran.failed.map(|(step, failure)| FailedStep {
-                    step,
-                    error: self.failed(failure),
-                });
-                let skipped = ran
-                    .skipped
-                    .into_iter()
-                    .map(|(step, error)| FailedStep { step, error })
-                    .collect();
-                let extracted = ran
-                    .extracted
-                    .into_iter()
-                    .map(|read| Extracted {
-                        step: read.step,
-                        text: self.untrusted(&read.url, read.text),
-                        truncated: read.truncated,
-                    })
-                    .collect();
-                let info = ws.tab_info(&tab).await.ok();
-                let evidence = self.capture(entry, ws, epoch, &tab, redactor.clone()).await;
-                let report = WorkflowReport {
-                    passed: ran.passed,
-                    failed,
-                    skipped,
-                    not_executed: ran.not_executed,
-                    extracted,
-                    title: info
-                        .as_ref()
-                        .map(|i| self.untrusted(&i.url, i.title.clone())),
-                    url: info.map(|i| i.url),
-                    evidence,
-                };
-                // Service::run redacts the report.
-                Ok(Reply::Workflow(Box::new(report)))
+                let items = steps.into_iter().map(saved::Planned::from).collect();
+                self.run_steps(entry, ws, epoch, conn, tab, items, secrets)
+                    .await
             }
-            Op::Evidence { handle } => lock(&entry.evidence)
+            Op::RunSaved {
+                tab,
+                name,
+                vars,
+                secrets,
+                ..
+            } => {
+                let saved = saved::load(&self.files_dir, &name)?;
+                let items = saved::plan(saved, &vars, &secrets)?;
+                let tab = match tab {
+                    Some(tab) => tab,
+                    None => ws.open_tab(None).await.map_err(fail)?.0,
+                };
+                let shown = client_tab(tab.clone(), epoch);
+                let ran = self
+                    .run_steps(entry, ws, epoch, conn, tab, items, secrets)
+                    .await?;
+                Ok(match ran {
+                    Reply::Workflow(mut report) => {
+                        report.tab = Some(shown);
+                        Reply::Workflow(report)
+                    }
+                    other => other,
+                })
+            }
+            Op::Evidence { handle, .. } => lock(&entry.evidence)
                 .get(epoch, &handle)
                 .map_err(Failure::from),
             // The connection serves it before it gets here, when the
@@ -2858,7 +3306,8 @@ impl<E: Engine> Service<E> {
                 if entry.leases.holder(&client) == Some(conn) {
                     return Ok(Reply::Done);
                 }
-                release_locked(entry, Some((ws, TabId(tab))), &client, holds::Only::Any).await;
+                let raw = TabId(tab);
+                release_locked(entry, Some((ws, raw.clone())), &client, holds::Only::Any).await;
                 // Free records of tabs that are gone (closed by the page, or
                 // in an earlier browser) go, so they never pile up.
                 let open: HashSet<String> = ws
@@ -2875,6 +3324,8 @@ impl<E: Engine> Service<E> {
                 entry
                     .leases
                     .take(conn, &client, || entry.events.send(taken))?;
+                // Held from here on, so no freeze pass freezes it again.
+                let _ = ws.wake(&raw).await;
                 let events = &entry.events;
                 let taken_over = clast_browser_protocol::HumanRequestEnd::TakenOver;
                 events.human.end(&client, taken_over, |e| events.send(e));
@@ -3023,12 +3474,15 @@ impl<E: Engine> Service<E> {
                     .open(&client, reason, detail, |e| events.send(e))?;
                 // A close recorded between the check and the open found no
                 // request to end: look again, as a note claim does.
+                let raw = TabId(tab_id);
                 if let Err(e @ (EngineError::UnknownTab(_) | EngineError::Crashed(_))) =
-                    ws.tab_info(&TabId(tab_id)).await
+                    ws.tab_info(&raw).await
                 {
                     events.human.close_tab(&client);
                     return Err(fail(e));
                 }
+                // Held from here on, so no freeze pass freezes it again.
+                let _ = ws.wake(&raw).await;
                 Ok(Reply::HumanRequest { request })
             }
             Op::NoteRelease { tab } => {
@@ -3273,6 +3727,51 @@ impl<E: Engine> Service<E> {
         }
     }
 
+    /// Freezes, in every workspace, the tabs no call has used for `idle`,
+    /// so idle pages stop using CPU long before they unload. Checks every
+    /// quarter of `idle`, at least every minute; runs until dropped.
+    pub async fn freeze_idle_tabs(self: Arc<Self>, idle: Duration) {
+        let mut tick = tokio::time::interval(check_period(idle));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.freeze_idle_once(idle).await;
+        }
+    }
+
+    /// One pass of [`Service::freeze_idle_tabs`]; returns how many tabs it
+    /// froze. A session that is held (a person controls a tab, a tab is
+    /// recorded, its agent waits for the person) or runs a workflow keeps
+    /// every tab awake. Never starts a browser.
+    pub async fn freeze_idle_once(&self, idle: Duration) -> usize {
+        let Some(generation) = self.current_generation().await else {
+            return 0;
+        };
+        let workspaces = workspaces(&*self.grants.read().await);
+        let mut frozen = 0;
+        let awake = |w: &WorkspaceEntry<_>| w.held() || w.workflows.load(Ordering::Relaxed) > 0;
+        for w in workspaces {
+            if awake(&w) {
+                continue;
+            }
+            let context = match &w.binding.lock().await.context {
+                Some((g, c)) if *g == generation => c.clone(),
+                _ => continue,
+            };
+            let tabs = context.freeze_idle(idle).await.unwrap_or_default();
+            // Held, or a workflow started, while the pass ran: what started
+            // before this check missed the freeze and wakes nothing itself.
+            if awake(&w) {
+                for tab in &tabs {
+                    let _ = context.wake(tab).await;
+                }
+                continue;
+            }
+            frozen += tabs.len();
+        }
+        frozen
+    }
+
     /// One tab as `list_tabs` answers it, before its id gets the epoch.
     fn tab_entry(
         &self,
@@ -3434,7 +3933,13 @@ impl<E: Engine> Service<E> {
                 };
                 (binding, None)
             }
-            Some(WorkspaceEngine::Hosted) => {
+            Some(kind @ (WorkspaceEngine::Hosted | WorkspaceEngine::Firefox)) => {
+                if kind == WorkspaceEngine::Firefox
+                    && !(cfg!(target_os = "linux") && lock(&self.firefox).is_some())
+                {
+                    let why = "Firefox workspaces run on Linux, in a service that can start one";
+                    return Err(err(ErrorCode::Unsupported, why));
+                }
                 let timing = *lock(&self.host_timing);
                 let context = HostedEngine(timing).create_context().await.map_err(error)?;
                 let context = Arc::new(context);
@@ -3480,26 +3985,101 @@ impl<E: Engine> Service<E> {
             holds: holds::Holds::default(),
             selecting: Arc::default(),
             hosted,
+            host_process: std::sync::Mutex::new(None),
+            host_lost: AtomicBool::new(false),
             pairing: pairing::Pairing::default(),
             uploads: uploads::Uploads::default(),
             receipts: receipts::Receipts::default(),
+            workflows: AtomicUsize::default(),
+            watchers: AtomicUsize::default(),
             session: sessions::Session::new(
                 provenance.unwrap_or(Provenance::Explicit),
                 key,
                 identity,
             ),
         });
-        let (token, host_token) = (random_hex(), random_hex());
+        let (token, mut host_token) = (random_hex(), random_hex());
         grants.insert(
             digest(&token),
             Grant::Workspace(entry.clone(), Access::Agent),
         );
-        grants.insert(digest(&host_token), Grant::Workspace(entry, Access::Host));
+        grants.insert(
+            digest(&host_token),
+            Grant::Workspace(entry.clone(), Access::Host),
+        );
+        drop(grants);
+        if engine == Some(WorkspaceEngine::Firefox) {
+            if let Err(e) = self.host_firefox(&entry, &host_token).await {
+                // Nothing reached the client: the workspace never was.
+                self.grants
+                    .write()
+                    .await
+                    .retain(|_, g| !matches!(g, Grant::Workspace(w, _) if Arc::ptr_eq(w, &entry)));
+                lock(&entry.host_process).take();
+                return Err(e);
+            }
+            // The service is this workspace's host; no client may be.
+            host_token.clear();
+        }
         Ok(Reply::Workspace {
             workspace: id,
             token,
             host_token,
         })
+    }
+
+    /// Starts the process that hosts Firefox workspace `ws` and waits for it
+    /// to attach, which includes a first run's download.
+    async fn host_firefox(
+        &self,
+        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        host_token: &str,
+    ) -> Result<(), ErrorBody> {
+        let launcher = lock(&self.firefox).clone();
+        let (Some(launcher), Some(hosted)) = (launcher, ws.hosted.clone()) else {
+            return Err(err(
+                ErrorCode::Unsupported,
+                "this service starts no Firefox",
+            ));
+        };
+        let exited = Arc::new(AtomicBool::new(false));
+        // The host's end is the workspace's: a gone Firefox leaves nothing
+        // to serve, and its calls answer `host_unavailable` meanwhile.
+        let (service, weak, flag) = (self.me.clone(), Arc::downgrade(ws), exited.clone());
+        let process = launcher
+            .spawn(host_token, move || {
+                flag.store(true, Ordering::SeqCst);
+                if let (Some(service), Some(ws)) = (service.upgrade(), weak.upgrade()) {
+                    ws.host_lost.store(true, Ordering::SeqCst);
+                    service.begin_end(&ws);
+                }
+            })
+            .await
+            .map_err(|e| err(ErrorCode::Engine, &format!("start the Firefox host: {e}")))?;
+        *lock(&ws.host_process) = Some(process);
+        let deadline = Instant::now() + firefox_host::ATTACH_WITHIN;
+        while hosted.engine().is_none() {
+            if exited.load(Ordering::SeqCst) {
+                let why = "the Firefox host exited before it attached; the service log says why";
+                return Err(err(ErrorCode::Engine, why));
+            }
+            if Instant::now() >= deadline {
+                let why = "the Firefox host did not attach in time";
+                return Err(err(ErrorCode::Timeout, why));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    /// Lets this service start Firefox workspaces: `exe` is the binary
+    /// that runs `firefox-host`, which connects back on `socket`.
+    pub fn set_firefox_host(&self, exe: PathBuf, socket: PathBuf, cache_dir: PathBuf) {
+        *lock(&self.firefox) = Some(firefox_host::Launcher {
+            exe,
+            socket,
+            cache_dir,
+        });
     }
 
     /// How long an ending session waits for [`Op::CancelEnd`] (10 s unless
@@ -3528,10 +4108,22 @@ impl<E: Engine> Service<E> {
     async fn list_sessions(&self) -> Reply {
         let mut all = workspaces(&*self.grants.read().await);
         all.sort_by(|a, b| (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id)));
+        let keep = self
+            .keep_settled_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
         let sessions = all
             .iter()
             .map(|w| {
                 let (agents, last_call_ms, state) = w.session.report();
+                // A held session is not ended while held (`settle_once`), so
+                // it has no deadline to report.
+                let ends_ms =
+                    (w.session.provenance == Provenance::McpAuto && keep != u64::MAX && !w.held())
+                        .then(|| w.session.ends_at_ms(keep))
+                        .flatten();
+                // Before the tabs: a hosted engine name takes the hosted
+                // state's lock, whose tab events then lock the tabs.
+                let browser = self.workspace_identity(w);
                 // Tabs before requests, the order `held` takes them in.
                 let tabs = lock(&w.tabs);
                 let human_requests = w.events.human.list(|t| tabs.is_open(t));
@@ -3546,10 +4138,48 @@ impl<E: Engine> Service<E> {
                     identity: Some(w.session.identity()),
                     agent: w.session.agent(),
                     human_requests,
+                    ends_ms,
+                    engine: browser.engine,
+                    mode: Some(browser.mode),
+                    open_tabs: tabs.open().to_vec(),
                 }
             })
             .collect();
         Reply::Sessions { sessions }
+    }
+
+    /// What the running browser and every session cost ([`Op::Stats`]),
+    /// without starting a browser or touching a tab.
+    async fn stats(&self) -> Reply {
+        let running = self.browser.lock().await.running.clone();
+        let browser = async {
+            let running = running.filter(|r| !r.engine.exited())?;
+            Some(BrowserStats {
+                engine: self.engine_name.to_owned(),
+                processes: running.engine.process_stats().await.ok().map(|p| {
+                    p.into_iter()
+                        .map(|p| ProcessStats {
+                            pid: p.pid,
+                            kind: p.kind,
+                            cpu_percent: p.cpu_percent,
+                            memory_bytes: p.memory_bytes,
+                        })
+                        .collect()
+                }),
+            })
+        };
+        let mut all = workspaces(&*self.grants.read().await);
+        all.sort_by(|a, b| (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id)));
+        let sessions = async {
+            let mut sessions = Vec::with_capacity(all.len());
+            for w in &all {
+                sessions.push(session_stats(w).await);
+            }
+            sessions
+        };
+        // The CPU sample's second runs while the sessions are read.
+        let (browser, sessions) = tokio::join!(browser, sessions);
+        Reply::Stats(Stats { browser, sessions })
     }
 
     /// Stores what an agent says of itself, checked against its
@@ -3582,6 +4212,10 @@ impl<E: Engine> Service<E> {
 
     async fn cancel_end(&self, id: &str) -> Result<(), ErrorBody> {
         let ws = self.find_session(id).await?;
+        if ws.host_lost.load(Ordering::SeqCst) {
+            let why = "that session's Firefox host is gone; it can only end";
+            return Err(err(ErrorCode::BadRequest, why));
+        }
         ws.session
             .cancel_end()
             .map_err(|_| err(ErrorCode::BadRequest, "that session is not ending"))
@@ -3627,6 +4261,8 @@ impl<E: Engine> Service<E> {
         let context = {
             let mut b = ws.binding.lock().await;
             b.forwarder = None;
+            // A sleeping session's saved cookies and storage go with it.
+            b.asleep = None;
             b.context.take().map(|(_, c)| c)
         };
         let context = context.or_else(|| ws.hosted.clone().map(|h| Arc::new(Ctx::Hosted(h))));
@@ -3650,6 +4286,8 @@ impl<E: Engine> Service<E> {
         };
         let _ = tokio::time::timeout(sessions::CLOSE_TABS_WITHIN, close_tabs).await;
         ws.session.hang_up();
+        // Stops the host process, and so Firefox, of a Firefox workspace.
+        lock(&ws.host_process).take();
     }
 
     /// Settles every session no agent has been connected to for `after`,
@@ -3671,6 +4309,10 @@ impl<E: Engine> Service<E> {
     pub async fn settle_once(&self, after: Duration, keep: Duration) {
         // Not under the grants lock: a slow unload must not hold up token
         // lookups or a session closing.
+        self.keep_settled_ms.store(
+            u64::try_from(keep.as_millis()).unwrap_or(u64::MAX - 1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let all = workspaces(&*self.grants.read().await);
         for w in all {
             if let Some(settled) = w.session.settled_for() {
@@ -3905,6 +4547,55 @@ fn agent_called<C>(grant: &Grant<C>) {
     }
 }
 
+/// One session's tabs as [`Op::Stats`] reports them. A sleeping
+/// workspace's tabs are all unloaded, and a hosted one answers what its
+/// app can.
+async fn session_stats<C: Context>(w: &WorkspaceEntry<Ctx<C>>) -> SessionStats {
+    let (tabs, epoch) = if let Some(h) = &w.hosted {
+        (h.tab_stats().await.ok(), 0)
+    } else {
+        let b = w.binding.lock().await;
+        let epoch = b.epoch;
+        match b.context.as_ref().map(|(_, c)| c.clone()) {
+            Some(c) => {
+                drop(b);
+                (c.tab_stats().await.ok(), epoch)
+            }
+            None => {
+                let unloaded = clast_browser_engine::TabStats {
+                    loaded: false,
+                    js_heap_used_bytes: None,
+                    js_heap_total_bytes: None,
+                };
+                let asleep = b.asleep.iter().flat_map(|c| &c.tabs);
+                (
+                    Some(asleep.map(|(t, ..)| (t.clone(), unloaded)).collect()),
+                    epoch,
+                )
+            }
+        }
+    };
+    let tabs: Option<Vec<_>> = tabs.map(|tabs| {
+        tabs.into_iter()
+            .map(|(tab, s)| TabStats {
+                tab: client_tab(tab.0, epoch),
+                loaded: s.loaded,
+                js_heap_used_bytes: s.js_heap_used_bytes,
+                js_heap_total_bytes: s.js_heap_total_bytes,
+            })
+            .collect()
+    });
+    SessionStats {
+        id: w.id.clone(),
+        // Unknown when a loaded tab's heap could not be read.
+        js_heap_used_bytes: tabs.as_ref().and_then(|t| {
+            let loaded = t.iter().filter(|t| t.loaded);
+            loaded.map(|t| t.js_heap_used_bytes).sum()
+        }),
+        tabs,
+    }
+}
+
 /// Completes when `watch` turns true; never without one.
 async fn flagged(watch: Option<tokio::sync::watch::Receiver<bool>>) {
     match watch {
@@ -3992,6 +4683,37 @@ async fn send(
     let mut line = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
     line.push(b'\n');
     write.write_all(&line).await
+}
+
+/// Frames a second of a watch when `view.watch_fps` cannot be read.
+const WATCH_FPS: usize = 5;
+
+/// An owner's watch of one tab ([`Op::Watch`]): its session counts as held
+/// while this lives.
+struct Watching<C> {
+    entry: Arc<WorkspaceEntry<C>>,
+    tab: String,
+    /// The frame taken when the watch started, until the stream sends it.
+    first: Option<(String, u64)>,
+}
+
+impl<C> Drop for Watching<C> {
+    fn drop(&mut self) {
+        self.entry.watchers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether a failed capture ends a watch: the tab or its session is gone.
+/// Anything else (a page between documents, a dialog, a slow engine) only
+/// skips that frame.
+fn ends_watch(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::UnknownTab
+            | ErrorCode::TabClosed
+            | ErrorCode::UnknownSession
+            | ErrorCode::Unauthorized
+    )
 }
 
 /// Counts one open connection while it lives.
@@ -4267,7 +4989,7 @@ pub(crate) fn fail(e: EngineError) -> Failure {
     }
 }
 
-fn error(e: EngineError) -> ErrorBody {
+pub(crate) fn error(e: EngineError) -> ErrorBody {
     let code = match &e {
         EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
         EngineError::InvalidSelector(_) => ErrorCode::BadRequest,
@@ -4731,6 +5453,14 @@ pub(crate) struct Dispatch {
 /// slower engine leaves the event with role and name only.
 const DESCRIBE_DEADLINE: Duration = Duration::from_millis(500);
 
+/// The secrets a workflow, or a replay of a saved one, sends.
+pub(crate) fn workflow_secrets(op: &Op) -> Option<&BTreeMap<String, SecretValue>> {
+    match op {
+        Op::Workflow { secrets, .. } | Op::RunSaved { secrets, .. } => Some(secrets),
+        _ => None,
+    }
+}
+
 /// The tab an operation names.
 fn tab_of(op: &mut Op) -> Option<&mut String> {
     match op {
@@ -4772,11 +5502,15 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::NoteRelease { tab }
         | Op::RequestHuman { tab, .. }
         | Op::SelectTab { tab } => Some(tab),
+        Op::RunSaved { tab, .. } => tab.as_mut(),
         Op::CreateWorkspace { .. }
         | Op::Settings
+        | Op::Stats
         | Op::ListSessions
+        | Op::Watch { .. }
         | Op::JournalList
         | Op::JournalShow { .. }
+        | Op::JournalSave { .. }
         | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
@@ -4839,6 +5573,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::SetNoteMarkers { tab, .. }
         // Selecting a sleeping view wakes it, which reloads the page.
         | Op::SelectTab { tab } => Some(tab),
+        Op::RunSaved { tab, .. } => tab.as_deref(),
         // A note's answer reloads the note's tab; `run` names it.
         Op::NoteAnswer { .. }
         | Op::NoteSend { .. }
@@ -4850,9 +5585,12 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteClaims { .. } => None,
         Op::CreateWorkspace { .. }
         | Op::Settings
+        | Op::Stats
         | Op::ListSessions
+        | Op::Watch { .. }
         | Op::JournalList
         | Op::JournalShow { .. }
+        | Op::JournalSave { .. }
         | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
@@ -4908,9 +5646,12 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Receipt { .. } => return None,
         Op::CreateWorkspace { .. }
         | Op::Settings
+        | Op::Stats
         | Op::ListSessions
+        | Op::Watch { .. }
         | Op::JournalList
         | Op::JournalShow { .. }
+        | Op::JournalSave { .. }
         | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
@@ -4918,6 +5659,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::ReviveSession { .. }
         | Op::ResumeSession { .. }
         | Op::Workflow { .. }
+        | Op::RunSaved { .. }
         | Op::Evidence { .. }
         | Op::NoteSend { .. }
         | Op::NoteList { .. }
@@ -5032,7 +5774,7 @@ fn dir_error(dir: &Path) -> impl Fn(std::io::Error) -> ErrorBody + '_ {
     }
 }
 
-fn level(l: clast_browser_engine::Level) -> Level {
+pub(crate) fn level(l: clast_browser_engine::Level) -> Level {
     use clast_browser_engine::Level as L;
     match l {
         L::Debug => Level::Debug,

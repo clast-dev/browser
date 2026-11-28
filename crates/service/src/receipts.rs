@@ -248,7 +248,11 @@ fn rank(state: ReceiptState) -> u8 {
 
 /// Whether `op` is a change that may carry an action id.
 pub(crate) fn takes_action(op: &Op) -> bool {
-    crate::lease::mutates(op) || matches!(op, Op::OpenTab { .. } | Op::Workflow { .. })
+    crate::lease::mutates(op)
+        || matches!(
+            op,
+            Op::OpenTab { .. } | Op::Workflow { .. } | Op::RunSaved { .. }
+        )
 }
 
 fn check_id(action: &str) -> Result<(), ErrorBody> {
@@ -433,6 +437,7 @@ mod tests {
             skipped: skipped.iter().map(|&c| step(2, c)).collect(),
             not_executed: Vec::new(),
             extracted: Vec::new(),
+            tab: None,
             url: None,
             title: None,
             evidence: Vec::new(),

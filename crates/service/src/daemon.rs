@@ -10,7 +10,7 @@
 //! call downloads again.
 //!
 //! ```text
-//! clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
+//! clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
 //! clast-browser serve --install [--cache-dir DIR]
 //! clast-browser serve --update MANIFEST-URL [--cache-dir DIR]
 //! ```
@@ -28,6 +28,11 @@
 //! installs its build when it is newer; see `docs/chromium.md`. Starting
 //! never fetches a manifest, and a build past its update window only warns.
 //! `--window-size` sets the viewport of new tabs (Chromium's default is 800x600).
+//! `--freeze-after` freezes a tab no call has used for that long (default
+//! `60s`, `off` never): its page stops running timers, animation frames
+//! and scripts but keeps its state, and its next call wakes it. A session
+//! that is held, or runs a workflow, keeps its tabs awake. A frozen tab that
+//! got input stays frozen; one that did not still unloads.
 //! `--unload-idle-after` unloads a tab no call has used for that long
 //! (`500ms`, `90s`, `10m`; default `10m`, `off` never); its next call
 //! reloads it and says so. A tab that got input since its last navigation
@@ -42,8 +47,10 @@
 //! running. A touched tab never unloads by `--unload-idle-after`, so it keeps
 //! Chromium awake. The workspaces keep their tabs: each is listed with the
 //! URL and title it had, under the same id, and its next call loads it again
-//! and says so (`reloaded`). Cookies and storage, console and network logs
-//! and refs of a tab are gone; a tab's history is too. A crashed Chromium is
+//! and says so (`reloaded`). Each workspace keeps its cookies and the
+//! localStorage of the sites its tabs visited, in memory only (#25). A
+//! tab's console and network logs, refs and history are gone, and so are
+//! sessionStorage, IndexedDB and Cache Storage. A crashed Chromium is
 //! started again in fresh contexts: the workspaces keep their tokens but
 //! lose their tabs, cookies and storage, and each hears of the crash once,
 //! as a `browser_crashed` error.
@@ -87,6 +94,49 @@ use clast_browser_engine_chromium::{
 };
 use clast_browser_protocol::settings::{self, Key, Parsed, Setting};
 
+/// `clast-browser firefox-host`, which the service starts for each Firefox
+/// workspace: the host of that workspace, on the pinned Firefox. Not for
+/// people; the host token arrives on stdin.
+pub fn firefox_host(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let usage = "usage: clast-browser firefox-host --socket PATH --cache-dir DIR";
+    let (mut socket, mut cache_dir) = (None, None);
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        let slot = match flag.to_str() {
+            Some("--socket") => &mut socket,
+            Some("--cache-dir") => &mut cache_dir,
+            _ => {
+                eprintln!("unknown argument {flag:?}\n{usage}");
+                return ExitCode::from(2);
+            }
+        };
+        *slot = args.next().map(PathBuf::from);
+    }
+    let (Some(socket), Some(cache_dir)) = (socket, cache_dir) else {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("clast-browser firefox-host: runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(crate::firefox_host::run(&socket, cache_dir));
+    runtime.shutdown_background();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("clast-browser firefox-host: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 enum Mode {
     Install { cache_dir: PathBuf },
     Update { cache_dir: PathBuf, url: String },
@@ -102,7 +152,7 @@ struct Args {
     settings: Settings,
 }
 
-const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off] [--auto-allow-join on|off]
+const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off] [--auto-allow-join on|off]
        clast-browser serve --install [--cache-dir DIR]
        clast-browser serve --update MANIFEST-URL [--cache-dir DIR]";
 
@@ -110,6 +160,7 @@ const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [-
 /// `settings.toml` in the state directory, else its default. A bad value
 /// anywhere refuses the start with `config_invalid`, naming it.
 struct Settings {
+    freeze_after: Option<Duration>,
     unload_idle_after: Option<Duration>,
     max_loaded_tabs: Option<usize>,
     engine_sleep_after: Option<Duration>,
@@ -125,6 +176,7 @@ fn resolve_settings(
 ) -> Result<Settings, String> {
     let file = settings::File::read(state_dir).map_err(|e| e.to_string())?;
     let mut out = Settings {
+        freeze_after: None,
         unload_idle_after: None,
         max_loaded_tabs: None,
         engine_sleep_after: None,
@@ -142,6 +194,7 @@ fn resolve_settings(
         let (setting, parsed) = settings::resolve(key, flag.as_deref(), env.as_deref(), &file)
             .map_err(|e| e.to_string())?;
         match (key, parsed) {
+            (Key::FreezeAfter, Parsed::Time(t)) => out.freeze_after = t,
             (Key::UnloadIdleAfter, Parsed::Time(t)) => out.unload_idle_after = t,
             (Key::EngineSleepAfter, Parsed::Time(t)) => out.engine_sleep_after = t,
             (Key::MaxLoaded, Parsed::Count(n)) => out.max_loaded_tabs = n,
@@ -395,7 +448,7 @@ async fn run(
                 .map_err(|e| format!("{}: {e}", path.display()))?,
         ),
         None => {
-            let cache_dir = args.cache_dir;
+            let cache_dir = args.cache_dir.clone();
             Installer::new(move |progress| {
                 hold_chrome_reporting(&cache_dir, progress)
                     .map_err(|e| std::io::Error::other(format!("chrome-headless-shell: {e}")))
@@ -426,6 +479,10 @@ async fn run(
         settings: args.settings.report,
     };
     let (service, owner_token) = Service::unstarted(NAME, CAPABILITIES, config);
+    // Firefox workspaces run their host as this same binary.
+    if let Ok(exe) = std::env::current_exe() {
+        service.set_firefox_host(exe, args.socket.clone(), args.cache_dir.clone());
+    }
     // Read now: an update may replace the file while this daemon runs.
     if let Some(build) = std::env::current_exe()
         .ok()
@@ -470,6 +527,12 @@ async fn run(
     // temporary profile; SIGKILL leaves the profile behind.
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("signal handler: {e}"))?;
+    let freezing = async {
+        match args.settings.freeze_after {
+            Some(idle) => service.clone().freeze_idle_tabs(idle).await,
+            None => std::future::pending().await,
+        }
+    };
     let unloading = async {
         match args.settings.unload_idle_after {
             Some(idle) => service.clone().unload_idle_tabs(idle).await,
@@ -505,6 +568,7 @@ async fn run(
             eprintln!("clast-browserd: stopped by a client of another build");
             Ok(())
         }
+        () = freezing => Ok(()),
         () = unloading => Ok(()),
         () = exiting => Ok(()),
         () = settling => Ok(()),
@@ -524,6 +588,7 @@ mod tests {
     fn no_file_and_no_flags_keep_the_old_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let tabs = resolve_settings(dir.path(), Default::default()).unwrap();
+        assert_eq!(tabs.freeze_after, Some(Duration::from_secs(60)));
         assert_eq!(tabs.unload_idle_after, Some(Duration::from_secs(600)));
         assert_eq!(tabs.engine_sleep_after, Some(Duration::from_secs(120)));
         assert_eq!(tabs.max_loaded_tabs, None);
@@ -549,7 +614,8 @@ mod tests {
         )
         .unwrap();
         let mut flags: [Option<String>; Key::ALL.len()] = Default::default();
-        flags[2] = Some("5".into());
+        let max_loaded = Key::ALL.iter().position(|k| *k == Key::MaxLoaded).unwrap();
+        flags[max_loaded] = Some("5".into());
         let tabs = resolve_settings(dir.path(), flags).unwrap();
         assert_eq!(tabs.max_loaded_tabs, Some(5));
         assert_eq!(tabs.engine_sleep_after, None);
@@ -557,8 +623,8 @@ mod tests {
         assert_eq!(
             sources,
             [
-                "default", "file", "flag", "default", "default", "default", "default", "default",
-                "default", "default", "default", "default", "default"
+                "default", "default", "file", "flag", "default", "default", "default", "default",
+                "default", "default", "default", "default", "default", "default"
             ]
         );
     }

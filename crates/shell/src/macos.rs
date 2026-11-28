@@ -1,10 +1,16 @@
+mod activity;
 mod idle;
 mod last_look;
+mod login;
+mod menu_bar;
 mod notes;
 mod page_slot;
 mod pairing;
+mod sessions;
+mod settings;
 mod sidebar;
 mod theme;
+mod watch;
 
 use std::path::PathBuf;
 
@@ -30,17 +36,21 @@ use objc2_app_kit::{NSApplication, NSPasteboard, NSPasteboardItem, NSPasteboardT
 use objc2_foundation::{NSArray, NSData, NSString};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
+pub use self::menu_bar::{EndpointSource, open_browser, open_settings, run_app};
 use self::{
+    activity::ActivityUi,
     idle::{MemoryPressure, Sweep},
     notes::NotesUi,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
     pairing::{JOINED_NOTICE_FOR, PairingCommand, PairingUi, PairingUpdate},
+    sessions::{SessionCommand, SessionsUi},
+    watch::{FrameSlot, Stream, WatchStart, WatchUpdate, WatchView, Watching},
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::sleep::IdleTabs;
 use crate::{
-    AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, PickerState, Session,
-    SessionEvent, navigation_url, sidebar_collapsed, sidebar_width,
+    AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, Navigation, PickerState,
+    Session, SessionEvent, navigation_url, sidebar_collapsed, sidebar_width,
 };
 
 actions!(
@@ -55,6 +65,7 @@ actions!(
         InspectPage,
         ToggleInspection,
         ToggleSidebar,
+        OpenSettings,
         Quit
     ]
 );
@@ -62,7 +73,20 @@ actions!(
 // The default asset source embeds only the component library's own icons.
 gpui_kit_assets::icon_assets!(
     HeaderIcons,
-    [Bot, Hand, Lock, SquareMousePointer, StickyNote]
+    [
+        Activity,
+        Bot,
+        Hand,
+        Lock,
+        MousePointer2,
+        PanelsTopLeft,
+        RotateCcw,
+        ScrollText,
+        Server,
+        SquareMousePointer,
+        StickyNote,
+        Users
+    ]
 );
 
 /// The component icons plus the ones the shell's header adds. Register it
@@ -105,11 +129,28 @@ enum Update {
     ViewChanged(Option<Tab>),
     WorkspaceRejected(&'static str, Option<oneshot::Sender<()>>),
     Disconnected(String),
+    /// The service's effective settings; `None` when it did not answer.
+    Settings(Option<Vec<clast_browser_sdk::settings::Setting>>),
+    /// Every workspace as the service lists it; `None` when it did not answer.
+    Sessions(Option<Vec<clast_browser_sdk::SessionInfo>>),
+    /// The service stopped for a restart; the window connects again.
+    Restarting,
+    /// The service refused to restart, with its reason (other sessions).
+    RestartRefused(String),
+    /// A watched tab's stream, for the watch that owns the slot.
+    Watch(Arc<FrameSlot>, WatchUpdate),
 }
 
 enum Command {
     Browser(Action),
     Pairing(PairingCommand),
+    /// Read the service's effective settings for the settings view.
+    Settings,
+    Sessions(SessionCommand),
+    /// Start or stop watching a headless tab (#9).
+    Watch(WatchStart),
+    /// Restart the service so startup settings apply, then reconnect.
+    Restart,
 }
 
 impl From<Action> for Command {
@@ -124,6 +165,53 @@ impl From<PairingCommand> for Command {
     }
 }
 
+/// The window's tabs by address, and which one it showed, kept across a
+/// restart of the service: the restarted service has none of them.
+#[derive(Debug, Default, PartialEq)]
+struct Reopen {
+    urls: Vec<String>,
+    active: Option<usize>,
+}
+
+impl Reopen {
+    fn of(frame: &Frame) -> Self {
+        let tabs = frame.tabs();
+        Self {
+            urls: tabs.iter().map(|tab| tab.url.clone()).collect(),
+            active: frame
+                .active()
+                .and_then(|active| tabs.iter().position(|tab| tab.tab == active.tab)),
+        }
+    }
+
+    /// Opens the tabs again in order and shows the one that was shown. Each
+    /// loads its exact address, which may be one the address bar refuses
+    /// (an agent's `data:` page). A page that fails to load leaves its tab
+    /// open on the error.
+    async fn run(&self, session: &mut Session) -> Result<(), ActionError> {
+        let mut opened = Vec::with_capacity(self.urls.len());
+        for url in &self.urls {
+            session.act(Action::Open).await?;
+            let tab = session.frame().active().expect("an opened tab").tab.clone();
+            if url != "about:blank" {
+                let load = Navigation::Submit(url.clone());
+                match session.start_load(tab.clone(), load).await {
+                    Ok(()) | Err(Error::Service(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            opened.push(tab);
+        }
+        if let Some(tab) = self.active.and_then(|i| opened.get(i)) {
+            session.act(Action::Select(tab.clone())).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Runs one connection to the service until the window closes, the
+/// connection fails, or the person restarts the service. Then it hands
+/// back the window's commands and the tabs to open again.
 async fn drive(
     endpoint: Endpoint,
     token: Option<String>,
@@ -131,7 +219,8 @@ async fn drive(
     mut actions: mpsc::Receiver<Command>,
     updates: mpsc::Sender<Update>,
     timeout: Duration,
-) {
+    reopen: Reopen,
+) -> Option<(mpsc::Receiver<Command>, Reopen)> {
     async fn run(
         endpoint: Endpoint,
         token: Option<String>,
@@ -139,14 +228,20 @@ async fn drive(
         actions: &mut mpsc::Receiver<Command>,
         updates: &mpsc::Sender<Update>,
         timeout: Duration,
-    ) -> Result<(), ActionError> {
+        reopen: Reopen,
+    ) -> Result<Option<Reopen>, ActionError> {
         let mut view_events = host.take_view_events().expect("new host receiver");
         let mut session = Session::connect(&endpoint).await?;
-        if session.frame().active().is_none() && session.frame().browser_exit_message().is_none() {
+        let fresh =
+            session.frame().active().is_none() && session.frame().browser_exit_message().is_none();
+        if fresh && reopen.urls.is_empty() {
             session.act(Action::Open).await?;
         }
         let host = Arc::new(host);
         session.host = Some(host.clone());
+        if fresh {
+            reopen.run(&mut session).await?;
+        }
         session.requests.set_joinable(Some(WINDOW_TITLE)).await?;
         if updates
             .send(Update::Ready(
@@ -157,7 +252,7 @@ async fn drive(
             .await
             .is_err()
         {
-            return Ok(());
+            return Ok(None);
         }
         let pressure = Arc::new(Notify::new());
         let _pressure = (!timeout.is_zero()).then(|| MemoryPressure::new(pressure.clone()));
@@ -169,6 +264,8 @@ async fn drive(
         // A view event reaches the shell before the service records it, so a
         // usage read right after can miss it; the next idle tick reads again.
         let mut usage_stale = false;
+        // Ends with this connection: dropping it unwatches.
+        let mut _watch: Option<Stream> = None;
         loop {
             let frame = session.frame();
             let active = frame.active().map(|tab| tab.tab.clone());
@@ -177,8 +274,58 @@ async fn drive(
             let update = tokio::select! {
                 action = actions.recv() => {
                     let action = match action {
-                        None => return Ok(()),
+                        None => return Ok(None),
                         Some(Command::Browser(action)) => action,
+                        Some(Command::Restart) => {
+                            let reopen = Reopen::of(session.frame());
+                            // The service ends this workspace with it, so
+                            // the next connection opens the tabs again.
+                            let message = match endpoint.stop_service().await {
+                                Ok(()) => {
+                                    // Sent during the stop, they name tabs of
+                                    // the old workspace, whose ids the new one
+                                    // reuses for other tabs.
+                                    while actions.try_recv().is_ok() {}
+                                    return Ok(Some(reopen));
+                                }
+                                Err(Error::Service(error)) => error.message,
+                                Err(error) => error.to_string(),
+                            };
+                            if updates.send(Update::RestartRefused(message)).await.is_err() {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                        Some(Command::Settings) => {
+                            let running = endpoint.settings().await.ok();
+                            if updates.send(Update::Settings(running)).await.is_err() {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                        Some(Command::Sessions(command)) => {
+                            match command {
+                                SessionCommand::Refresh => {}
+                                SessionCommand::End(id) => {
+                                    let _ = endpoint.end_session(&id).await;
+                                }
+                                SessionCommand::CancelEnd(id) => {
+                                    let _ = endpoint.cancel_end(&id).await;
+                                }
+                                SessionCommand::Revive(id) => {
+                                    let _ = endpoint.revive_session(&id).await;
+                                }
+                            }
+                            let sessions = endpoint.list_sessions().await.ok();
+                            if updates.send(Update::Sessions(sessions)).await.is_err() {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                        Some(Command::Watch(start)) => {
+                            _watch = Some(Stream::start(&endpoint, start, updates.clone()));
+                            continue;
+                        }
                         Some(Command::Pairing(action)) => {
                             let update = match action.run(&mut session.requests).await {
                                 Ok(Some(update)) => Update::Pairing(update),
@@ -189,7 +336,7 @@ async fn drive(
                                 Err(error) => return Err(error.into()),
                             };
                             if updates.send(update).await.is_err() {
-                                return Ok(());
+                                return Ok(None);
                             }
                             continue;
                         }
@@ -230,7 +377,7 @@ async fn drive(
                             session.apply_event(event).await?;
                             session.requests.set_joinable(Some(WINDOW_TITLE)).await?;
                             if updates.send(Update::Pairing(PairingUpdate::ClearRequests)).await.is_err() {
-                                return Ok(());
+                                return Ok(None);
                             }
                         } else {
                             session.apply_event(event).await?;
@@ -253,7 +400,7 @@ async fn drive(
                         }
                         SessionEvent::Browser(Event::TabOpened { .. } | Event::TabClosed { .. }) => {
                             if updates.send(Update::Changed(session.frame().clone())).await.is_err() {
-                                return Ok(());
+                                return Ok(None);
                             }
                             session.refresh_usage().await?;
                             Update::Changed(session.frame().clone())
@@ -262,7 +409,7 @@ async fn drive(
                         // count after a browser exit keeps the old footer, not the session.
                         SessionEvent::Browser(Event::Lagged { .. } | Event::BrowserExited { .. }) => {
                             if updates.send(Update::Changed(session.frame().clone())).await.is_err() {
-                                return Ok(());
+                                return Ok(None);
                             }
                             let _ = session.refresh_usage().await;
                             Update::Changed(session.frame().clone())
@@ -282,7 +429,7 @@ async fn drive(
                         // skipped by the sweep, so touching it is harmless.
                         idle.touched(&tab, Instant::now());
                         if updates.send(Update::ViewChanged(Some(tab))).await.is_err() {
-                            return Ok(());
+                            return Ok(None);
                         }
                         // Waking and sleeping change the loaded tab count.
                         session.refresh_usage().await?;
@@ -322,7 +469,7 @@ async fn drive(
                     Ok(ViewEvent::Attached) | Err(broadcast::error::RecvError::Lagged(_)) => Update::ViewChanged(None),
                     Err(broadcast::error::RecvError::Closed) => {
                         let _ = updates.send(Update::Disconnected("The workspace host disconnected.".into())).await;
-                        return Ok(());
+                        return Ok(None);
                     }
                 },
                 () = Sweep::wait(sweep.as_mut()), if sweep.is_some() => {
@@ -338,7 +485,7 @@ async fn drive(
                     if std::mem::take(&mut usage_stale) {
                         let _ = session.refresh_usage().await;
                         if updates.send(Update::Changed(session.frame().clone())).await.is_err() {
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
                     let now = Instant::now();
@@ -353,12 +500,30 @@ async fn drive(
                 sweep = None;
             }
             if updates.send(update).await.is_err() {
-                return Ok(());
+                return Ok(None);
             }
         }
     }
-    if let Err(error) = run(endpoint, token, host, &mut actions, &updates, timeout).await {
-        let _ = updates.send(Update::Disconnected(error.to_string())).await;
+    match run(
+        endpoint,
+        token,
+        host,
+        &mut actions,
+        &updates,
+        timeout,
+        reopen,
+    )
+    .await
+    {
+        Ok(Some(reopen)) => {
+            let _ = updates.send(Update::Restarting).await;
+            Some((actions, reopen))
+        }
+        Ok(None) => None,
+        Err(error) => {
+            let _ = updates.send(Update::Disconnected(error.to_string())).await;
+            None
+        }
     }
 }
 
@@ -369,8 +534,12 @@ pub struct Shell {
     synced_address: String,
     focus: FocusHandle,
     tab_scroll: ScrollHandle,
+    /// The settings view, while it is open.
+    settings: Option<settings::SettingsUi>,
+    settings_scroll: ScrollHandle,
     page: PageSlot,
     notes: NotesUi,
+    activity: ActivityUi,
     pairing: PairingUi,
     wake_on_selection: bool,
     focus_page_on_mount: bool,
@@ -379,6 +548,10 @@ pub struct Shell {
     workspace_token: Option<String>,
     actions: mpsc::Sender<Command>,
     connected: bool,
+    /// From the Restart browser click until the window is ready again or
+    /// the restart is refused: no action may name a tab of the old
+    /// workspace, whose ids the new one reuses.
+    restarting: bool,
     error: Option<String>,
     notice: Option<&'static str>,
     menus_show_inspectable: bool,
@@ -386,6 +559,10 @@ pub struct Shell {
     /// Where the sidebar setting is saved; `None` keeps it for this launch.
     preferences: Option<PathBuf>,
     sidebar_collapsed: bool,
+    sessions: SessionsUi,
+    /// The headless tab shown live in the page area, if any (#9).
+    watching: Option<Watching>,
+    watch_view: WatchView,
     /// The expanded sidebar's width in points.
     sidebar_width: f32,
     /// The pointer's x and the width when a sidebar resize started.
@@ -441,6 +618,20 @@ impl Shell {
             }
         })
         .detach();
+        cx.spawn(async move |shell, cx| {
+            loop {
+                if shell
+                    .update(cx, |shell, _| shell.refresh_sessions())
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(crate::sessions::POLL_EVERY)
+                    .await;
+            }
+        })
+        .detach();
         let page = PageSlot::new(
             preferences
                 .as_deref()
@@ -452,8 +643,11 @@ impl Shell {
             synced_address: String::new(),
             focus: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
+            settings: None,
+            settings_scroll: ScrollHandle::new(),
             page,
             notes: NotesUi::default(),
+            activity: ActivityUi::default(),
             pairing: PairingUi::default(),
             wake_on_selection: false,
             focus_page_on_mount: false,
@@ -462,6 +656,7 @@ impl Shell {
             workspace_token: None,
             actions,
             connected: false,
+            restarting: false,
             error: None,
             notice: None,
             menus_show_inspectable: false,
@@ -474,6 +669,14 @@ impl Shell {
                     .unwrap_or(sidebar::SIDEBAR_WIDTH),
             ),
             sidebar_resize: None,
+            sessions: SessionsUi {
+                open: preferences
+                    .as_deref()
+                    .is_some_and(crate::sessions::section_open),
+                ..SessionsUi::default()
+            },
+            watching: None,
+            watch_view: WatchView::default(),
             preferences,
             drag_window: false,
             _address_events: address_events,
@@ -515,9 +718,20 @@ impl Shell {
         self.page.host.as_ref()?.agent_cursor()
     }
 
+    /// The settings the agent cursor draws with (`agent-cursor.json` as
+    /// last read), once its overlay exists.
+    pub fn agent_cursor_settings(&self) -> Option<clast_browser_cursor::Settings> {
+        self.page.host.as_ref()?.agent_cursor_settings()
+    }
+
     /// Whether the tab sidebar is collapsed to its rail.
     pub fn sidebar_is_collapsed(&self) -> bool {
         self.sidebar_collapsed
+    }
+
+    /// Whether the settings view is open in place of the tabs.
+    pub fn settings_are_open(&self) -> bool {
+        self.settings_open()
     }
 
     /// Release a tab's native view while retaining its service state.
@@ -529,14 +743,51 @@ impl Shell {
     }
 
     fn can_act(&self) -> bool {
-        self.connected
+        self.connected && !self.restarting
+    }
+
+    /// Drops everything tied to the connection; `None` while connecting
+    /// again after a restart, which keeps the restart in progress until the
+    /// window is ready or fails.
+    fn disconnect(&mut self, error: Option<String>) {
+        if error.is_some() {
+            self.restarting = false;
+            if let Some(ui) = &mut self.settings {
+                ui.restart = settings::Restart::Idle;
+            }
+        }
+        self.connected = false;
+        self.workspace_token = None;
+        self.page.unmount();
+        self.page.host = None;
+        // A later connection is a new workspace, whose tab ids name other
+        // pages: inspection allowed here must not follow an id there.
+        self.page.retain_inspectable(|_| false);
+        self.notes = NotesUi::default();
+        self.pairing = PairingUi::default();
+        self.sessions.list = None;
+        // The connection's end took the stream with it.
+        self.watching = None;
+        self.watch_view.clear();
+        for tab in &mut self.frame.tabs {
+            tab.held_by_you = false;
+        }
+        self.error = error;
     }
 
     fn send(&mut self, action: impl Into<Command>, cx: &mut Context<Self>) -> bool {
         if !self.can_act() {
             return false;
         }
-        if let Err(error) = self.actions.try_send(action.into()) {
+        let action = action.into();
+        // An action on the window's page (choosing a tab, the address bar,
+        // Back, Reload, the picker…) shows that page again first.
+        if let Command::Browser(action) = &action
+            && !matches!(action, Action::Wake(_) | Action::Close(_))
+        {
+            self.stop_watching(cx);
+        }
+        if let Err(error) = self.actions.try_send(action) {
             self.error = Some(
                 match error {
                     mpsc::error::TrySendError::Full(_) => {
@@ -682,6 +933,8 @@ impl Shell {
                 self.report_focus(window, cx);
                 self.page.host = Some(host);
                 self.workspace_token = token;
+                self.refresh_sessions();
+                self.reconnected(cx);
                 frame
             }
             Update::Changed(frame) | Update::Selected(frame) | Update::SelectedByAgent(frame) => {
@@ -731,29 +984,47 @@ impl Shell {
                 cx.notify();
                 return;
             }
+            Update::Sessions(list) => {
+                self.set_sessions(list, cx);
+                return;
+            }
+            Update::Settings(running) => {
+                self.show_running_settings(running, window, cx);
+                return;
+            }
             Update::WorkspaceRejected(message, retry) => {
                 self.retry_workspace = retry;
                 self.error = Some(message.into());
                 cx.notify();
                 return;
             }
+            Update::RestartRefused(message) => {
+                self.restart_refused(message);
+                cx.notify();
+                return;
+            }
+            Update::Restarting => {
+                self.disconnect(None);
+                cx.notify();
+                return;
+            }
             Update::Disconnected(error) => {
-                self.connected = false;
-                self.workspace_token = None;
-                self.page.unmount();
-                self.page.host = None;
-                self.notes = NotesUi::default();
-                self.pairing = PairingUi::default();
-                for tab in &mut self.frame.tabs {
-                    tab.held_by_you = false;
-                }
-                self.error = Some(error);
+                self.disconnect(Some(error));
+                cx.notify();
+                return;
+            }
+            Update::Watch(slot, update) => {
+                self.watch_update(&slot, update);
                 cx.notify();
                 return;
             }
         };
         let selected =
             self.frame.active().map(|tab| &tab.tab) != frame.active().map(|tab| &tab.tab);
+        // Another tab shown in the window replaces the watched one.
+        if selected {
+            self.stop_watching(cx);
+        }
         let url_changed =
             self.frame.active().map(|tab| &tab.url) != frame.active().map(|tab| &tab.url);
         if selected || url_changed {
@@ -824,7 +1095,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let active = self.frame.active().map(|tab| &tab.tab);
-        let covered = self.frame.shows_new_tab();
+        let watching = self.watching.is_some();
+        let covered = self.frame.shows_new_tab() || self.settings_open() || watching;
+        let frame = self.watched_frame().cloned();
+        self.watch_view.layout(window, bounds, frame.as_ref());
         if let Err(error) = self.page.layout(window, bounds, active, covered) {
             self.inspection_failed(&error);
             cx.notify();
@@ -1109,7 +1383,11 @@ fn copy_token(board: &NSPasteboard, token: &str) {
 fn install_menus(cx: &App, inspectable: bool) {
     // AppKit needs menu equivalents when WebKit owns the first responder.
     cx.set_menus([
-        Menu::new("Clast Browser").items([MenuItem::action("Quit Clast Browser", Quit)]),
+        Menu::new("Clast Browser").items([
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit Clast Browser", Quit),
+        ]),
         Menu::new("File").items([
             MenuItem::action("New Tab", NewTab),
             MenuItem::action("Close Tab", CloseTab),
@@ -1233,6 +1511,9 @@ impl Render for Shell {
                     )
             })
             .on_action(cx.listener(|shell, _: &ToggleSidebar, _, cx| shell.toggle_sidebar(cx)))
+            .on_action(cx.listener(|shell, _: &OpenSettings, window, cx| {
+                shell.show_settings(window, cx);
+            }))
             // A resize keeps the pointer's events while it crosses the page.
             .on_mouse_move(cx.listener(|shell, event: &gpui::MouseMoveEvent, _, cx| {
                 shell.resize_sidebar(event, cx);
@@ -1249,56 +1530,63 @@ impl Render for Shell {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(
-                        self.window_drag_area("toolbar", cx)
-                            .h(px(sidebar::TOOLBAR_HEIGHT))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .pl(px(10.
-                                + (sidebar::TRAFFIC_LIGHTS_END - self.sidebar_width())
-                                    .max(0.)))
-                            .pr(px(12.))
-                            .border_b_1()
-                            .border_color(theme::LINE)
-                            .child(self.sidebar_button(cx))
-                            .child(self.navigation_button(
-                                "Back",
-                                IconName::ArrowLeft,
-                                back,
-                                Action::Back,
-                                cx,
-                            ))
-                            .child(self.navigation_button(
-                                "Forward",
-                                IconName::ArrowRight,
-                                forward,
-                                Action::Forward,
-                                cx,
-                            ))
-                            .child(self.navigation_button(
-                                label,
-                                icon,
-                                active.is_some(),
-                                action,
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .id("address")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .mx_1()
-                                    // Selecting text in the field must not move the window.
-                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .child(self.address_field()),
-                            )
-                            .child(self.control_button(cx))
-                            .child(self.picker_button(cx))
-                            .child(self.notes_button(cx)),
-                    )
+                    .map(|column| {
+                        if self.settings_open() {
+                            return column.child(self.settings_header(cx));
+                        }
+                        column.child(
+                            self.window_drag_area("toolbar", cx)
+                                .h(px(sidebar::TOOLBAR_HEIGHT))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .pl(px(10.
+                                    + (sidebar::TRAFFIC_LIGHTS_END - self.sidebar_width())
+                                        .max(0.)))
+                                .pr(px(12.))
+                                .border_b_1()
+                                .border_color(theme::LINE)
+                                .child(self.sidebar_button(cx))
+                                .child(self.navigation_button(
+                                    "Back",
+                                    IconName::ArrowLeft,
+                                    back,
+                                    Action::Back,
+                                    cx,
+                                ))
+                                .child(self.navigation_button(
+                                    "Forward",
+                                    IconName::ArrowRight,
+                                    forward,
+                                    Action::Forward,
+                                    cx,
+                                ))
+                                .child(self.navigation_button(
+                                    label,
+                                    icon,
+                                    active.is_some(),
+                                    action,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .id("address")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .mx_1()
+                                        // Selecting text in the field must not move the window.
+                                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .child(self.address_field()),
+                                )
+                                // Left of the others, which stay at their place from the right.
+                                .child(self.activity_button(cx))
+                                .child(self.control_button(cx))
+                                .child(self.picker_button(cx))
+                                .child(self.notes_button(cx)),
+                        )
+                    })
                     .when_some(self.join_prompt(cx), |frame, prompt| frame.child(prompt))
                     .when_some(self.join_notice(cx), |frame, notice| frame.child(notice))
                     .when_some(self.approved_agents(cx), |frame, agents| {
@@ -1346,6 +1634,33 @@ impl Render for Shell {
                                 .child(message),
                         )
                     })
+                    .when_some(
+                        self.watching.as_ref().map(|w| w.banner.clone()),
+                        |frame, banner| {
+                            frame.child(
+                                div()
+                                    .id("watch-banner")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_4()
+                                    .py_1()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(div().truncate().child(banner))
+                                    .child(
+                                        Button::new("stop-watching")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Stop watching")
+                                            .on_click(cx.listener(|shell, _, _, cx| {
+                                                shell.stop_watching(cx);
+                                            })),
+                                    ),
+                            )
+                        },
+                    )
                     .when(self.frame.active_reloaded(), |frame| {
                         frame.child(
                             div()
@@ -1400,10 +1715,17 @@ impl Render for Shell {
                                         .left_0()
                                         .size_full(),
                                     )
-                                    .when(self.frame.shows_new_tab(), |page| {
-                                        page.child(self.new_tab_page(cx))
+                                    .when(
+                                        self.frame.shows_new_tab() && !self.settings_open(),
+                                        |page| page.child(self.new_tab_page(cx)),
+                                    )
+                                    .when(self.settings_open(), |page| {
+                                        page.child(self.settings_page(cx))
                                     }),
                             )
+                            .when(self.activity.visible, |content| {
+                                content.child(self.activity_panel(cx))
+                            })
                             .when(self.notes.visible, |content| {
                                 content.child(self.notes_panel(cx))
                             }),
@@ -1437,35 +1759,46 @@ pub fn open_shell_with_idle_timeout(
         .as_ref()
         .ok()
         .and_then(|endpoint| endpoint.state_dir.clone());
-    cx.spawn(
-        async move |_| match connect_workspace(endpoint, &runtime, &updates).await {
-            Ok(Some((endpoint, token, host))) => {
-                runtime.spawn(drive(endpoint, token, host, commands, updates, timeout));
+    cx.spawn(async move |_| {
+        let (mut endpoint, mut commands, mut reopen) = (endpoint, commands, Reopen::default());
+        loop {
+            let (connected, token, host) =
+                match connect_workspace(endpoint, &runtime, &updates).await {
+                    Ok(Some(connection)) => connection,
+                    Ok(None) => return,
+                    Err(error) => {
+                        let _ = updates.send(Update::Disconnected(error)).await;
+                        return;
+                    }
+                };
+            // The restarted service knows none of this workspace's tokens.
+            let mut next = connected.clone();
+            (next.token, next.host_token) = (None, None);
+            let run = drive(
+                connected,
+                token,
+                host,
+                commands,
+                updates.clone(),
+                timeout,
+                reopen,
+            );
+            match runtime.spawn(run).await {
+                Ok(Some((back, tabs))) => (endpoint, commands, reopen) = (Ok(next), back, tabs),
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = updates.send(Update::Disconnected(error.to_string())).await;
+                    return;
+                }
             }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = updates.send(Update::Disconnected(error)).await;
-            }
-        },
-    )
+        }
+    })
     .detach();
 
-    gpui_component::init(cx);
-    theme::install(cx);
-    cx.bind_keys([
-        KeyBinding::new("cmd-l", FocusAddress, Some("BrowserShell")),
-        KeyBinding::new("cmd-shift-l", FocusPage, Some("BrowserShell")),
-        KeyBinding::new("cmd-t", NewTab, Some("BrowserShell")),
-        KeyBinding::new("cmd-w", CloseTab, Some("BrowserShell")),
-        // macOS's standard Show Sidebar shortcut; ⌘S stays free for saving.
-        KeyBinding::new("ctrl-cmd-s", ToggleSidebar, Some("BrowserShell")),
-        // gpui-component binds ⌥⌘I to its own element inspector.
-        KeyBinding::new("cmd-alt-i", gpui::NoAction, None),
-        KeyBinding::new("cmd-alt-i", InspectPage, Some("BrowserShell")),
-        KeyBinding::new("cmd-q", Quit, None),
-    ]);
-    install_menus(cx, false);
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    if !cx.has_global::<Installed>() {
+        install(cx);
+        cx.set_global(Installed);
+    }
     cx.open_window(
         WindowOptions {
             focus,
@@ -1493,6 +1826,31 @@ pub fn open_shell_with_idle_timeout(
     .expect("open Clast Browser window")
 }
 
+/// Marks the app-wide setup done, so a later window does not repeat it.
+struct Installed;
+
+impl gpui::Global for Installed {}
+
+fn install(cx: &mut gpui::App) {
+    gpui_component::init(cx);
+    theme::install(cx);
+    cx.bind_keys([
+        KeyBinding::new("cmd-l", FocusAddress, Some("BrowserShell")),
+        KeyBinding::new("cmd-shift-l", FocusPage, Some("BrowserShell")),
+        KeyBinding::new("cmd-t", NewTab, Some("BrowserShell")),
+        KeyBinding::new("cmd-,", OpenSettings, Some("BrowserShell")),
+        KeyBinding::new("cmd-w", CloseTab, Some("BrowserShell")),
+        // macOS's standard Show Sidebar shortcut; ⌘S stays free for saving.
+        KeyBinding::new("ctrl-cmd-s", ToggleSidebar, Some("BrowserShell")),
+        // gpui-component binds ⌥⌘I to its own element inspector.
+        KeyBinding::new("cmd-alt-i", gpui::NoAction, None),
+        KeyBinding::new("cmd-alt-i", InspectPage, Some("BrowserShell")),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
+    install_menus(cx, false);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1516,6 +1874,174 @@ mod tests {
             .stringForType(unsafe { NSPasteboardTypeString })
             .unwrap();
         assert_eq!(text.to_string(), token);
+    }
+
+    fn sessions_list() -> Vec<clast_browser_sdk::SessionInfo> {
+        let session = |id: &str, state: &str| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "created_ms": 0, "agents": 0, "tabs": 1,
+                "provenance": "explicit", "state": state,
+            }))
+            .unwrap()
+        };
+        vec![
+            session("w1", "active"),
+            session("w2", "active"),
+            session("w3", "settled"),
+        ]
+    }
+
+    #[gpui::test]
+    fn sessions_section_ends_undoes_revives_and_reopens_as_left(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let open = |cx: &mut gpui::TestAppContext| {
+            let preferences = Some(dir.path().to_owned());
+            let (actions, commands) = mpsc::channel(8);
+            let window = cx.add_window(move |window, cx| {
+                let (_, updates) = mpsc::channel(1);
+                Shell::new(window, cx, actions, updates, preferences)
+            });
+            (window, commands)
+        };
+        let (window, mut commands) = open(cx);
+        let counts = Shell::session_counts;
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(!shell.sessions.open, "collapsed by default");
+                shell.connected = true;
+                shell.update(Update::Sessions(Some(sessions_list())), window, cx);
+                assert_eq!(counts(shell), (2, 1));
+
+                shell.end_session("w1".into(), cx);
+                assert_eq!(counts(shell), (1, 1), "End removes the row");
+                shell.undo_end(cx);
+                assert_eq!(counts(shell), (2, 1), "Undo brings it back");
+
+                shell.revive_session("w3".into(), cx);
+                shell.toggle_sessions(cx);
+                assert!(shell.error.is_none());
+            })
+            .unwrap();
+        let mut sent = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            let Command::Sessions(command) = command else {
+                panic!("only session commands were sent");
+            };
+            sent.push(match command {
+                SessionCommand::Refresh => "refresh".to_owned(),
+                SessionCommand::End(id) => format!("end {id}"),
+                SessionCommand::CancelEnd(id) => format!("cancel_end {id}"),
+                SessionCommand::Revive(id) => format!("revive {id}"),
+            });
+        }
+        // The window's poll may also have asked for a refresh.
+        sent.retain(|command| command != "refresh");
+        assert_eq!(sent, ["end w1", "cancel_end w1", "revive w3"]);
+
+        let (relaunched, _) = open(cx);
+        relaunched
+            .update(cx, |shell, _, _| {
+                assert!(shell.sessions.open, "the section stays open");
+            })
+            .unwrap();
+    }
+
+    /// #9: a watch shows only its own stream's newest frame, and ends when
+    /// the person acts on a window tab or the stream ends. Stopping needs
+    /// no queued command.
+    #[gpui::test]
+    fn watching_a_headless_tab_shows_its_frames_until_a_window_tab_is_chosen(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let started = |commands: &mut mpsc::Receiver<Command>| match commands.try_recv() {
+            Ok(Command::Watch(start)) => start,
+            _ => panic!("expected a watch start"),
+        };
+        let stopped = |start: &mut WatchStart| {
+            matches!(
+                start.stop.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            )
+        };
+        let (t1, t2) = (Tab("t1".into()), Tab("t2".into()));
+        let banner = "Watching w1 · Chromium".to_owned();
+        window
+            .update(cx, |shell, _, cx| {
+                shell.connected = true;
+                shell.watch_tab("w1".into(), t1.clone(), banner.clone(), cx);
+                shell.watch_tab("w1".into(), t1.clone(), banner.clone(), cx);
+                assert_eq!(shell.watched(), Some(("w1", &t1)));
+            })
+            .unwrap();
+        let mut start = started(&mut commands);
+        assert_eq!((start.session.as_str(), &start.tab), ("w1", &t1));
+        assert!(commands.try_recv().is_err(), "watching it again is a no-op");
+        let slot = start.slot.clone();
+        window
+            .update(cx, |shell, _, cx| {
+                // Waking a sleeping window tab is no choice of the person's.
+                shell.send(Action::Wake(t2.clone()), cx);
+                assert_eq!(shell.watched(), Some(("w1", &t1)));
+            })
+            .unwrap();
+        assert!(!stopped(&mut start));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Browser(Action::Wake(_)))
+        ));
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(slot.put(Arc::from(&b"old"[..])));
+                assert!(!slot.put(Arc::from(&b"new"[..])), "replaced, not queued");
+                shell.update(Update::Watch(slot.clone(), WatchUpdate::Frame), window, cx);
+                assert_eq!(shell.watched_frame().map(|png| &png[..]), Some(&b"new"[..]));
+
+                let stale = Arc::new(FrameSlot::default());
+                stale.put(Arc::from(&b"stale"[..]));
+                shell.update(Update::Watch(stale, WatchUpdate::Frame), window, cx);
+                assert_eq!(shell.watched_frame().map(|png| &png[..]), Some(&b"new"[..]));
+
+                shell.send(Action::Select(t2.clone()), cx);
+                assert_eq!(shell.watched(), None);
+            })
+            .unwrap();
+        assert!(stopped(&mut start), "choosing a window tab unwatches");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Browser(Action::Select(_)))
+        ));
+
+        // Reload acts on the window's page, so that page shows again first.
+        window
+            .update(cx, |shell, _, cx| {
+                shell.watch_tab("w1".into(), t1.clone(), banner.clone(), cx);
+                shell.send(Action::Reload(t2.clone()), cx);
+                assert_eq!(shell.watched(), None);
+            })
+            .unwrap();
+        assert!(stopped(&mut started(&mut commands)));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Browser(Action::Reload(_)))
+        ));
+
+        window
+            .update(cx, |shell, window, cx| {
+                shell.watch_tab("w1".into(), t2.clone(), banner.clone(), cx);
+                let ended = WatchUpdate::Ended("The watched tab closed.".into());
+                let slot = shell.watching.as_ref().unwrap().slot.clone();
+                shell.update(Update::Watch(slot, ended), window, cx);
+                assert_eq!(shell.watched(), None);
+                assert_eq!(shell.error.as_deref(), Some("The watched tab closed."));
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -1555,6 +2081,7 @@ mod tests {
         use gpui::AssetSource as _;
         // An icon missing from the asset source renders as nothing.
         for icon in [
+            IconName::Activity,
             IconName::ArrowLeft,
             IconName::ArrowRight,
             IconName::Bot,
@@ -1666,6 +2193,106 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn a_restart_keeps_the_tabs_in_order_and_the_shown_one() {
+        let mut frame = Frame::default();
+        for (id, url) in [
+            ("t1", "https://a.test/"),
+            ("t2", "about:blank"),
+            ("t3", "https://c.test/x"),
+        ] {
+            frame.opened(Tab(id.into()));
+            frame.tab_mut(id).unwrap().url = url.into();
+        }
+        frame.active = Some(Tab("t3".into()));
+        assert_eq!(
+            Reopen::of(&frame),
+            Reopen {
+                urls: vec![
+                    "https://a.test/".into(),
+                    "about:blank".into(),
+                    "https://c.test/x".into()
+                ],
+                active: Some(2),
+            }
+        );
+        assert_eq!(Reopen::of(&Frame::default()), Reopen::default());
+    }
+
+    /// Restart browser asks the drive loop once, says it is restarting
+    /// until the window is connected again, and shows a refusal with the
+    /// sessions it names.
+    #[gpui::test]
+    fn restart_browser_waits_for_the_service_and_shows_a_refusal(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let (actions, mut commands) = mpsc::channel(8);
+        let preferences = Some(dir.path().to_owned());
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                shell.toggle_settings(window, cx);
+                assert!(matches!(commands.try_recv(), Ok(Command::Settings)));
+
+                shell.restart_browser(cx);
+                shell.restart_browser(cx);
+                assert!(matches!(commands.try_recv(), Ok(Command::Restart)));
+                assert!(commands.try_recv().is_err(), "one restart at a time");
+                assert_eq!(
+                    shell.settings.as_ref().unwrap().restart,
+                    settings::Restart::Running
+                );
+                // A tab action now could reach the restarted service, whose
+                // tab ids name other tabs.
+                assert!(!shell.send(Action::Open, cx));
+                assert!(commands.try_recv().is_err());
+
+                let refusal = "sessions keep the service running: w2".to_owned();
+                shell.update(Update::RestartRefused(refusal.clone()), window, cx);
+                assert_eq!(
+                    shell.settings.as_ref().unwrap().restart,
+                    settings::Restart::Refused(refusal)
+                );
+                assert!(shell.connected, "a refusal keeps the connection");
+                assert!(shell.send(Action::Open, cx), "and the window acts again");
+                assert!(matches!(
+                    commands.try_recv(),
+                    Ok(Command::Browser(Action::Open))
+                ));
+
+                let inspected = Tab("t2".into());
+                shell.page.set_inspectable(&inspected, true).unwrap();
+                assert!(shell.page.is_inspectable(&inspected));
+                shell.restart_browser(cx);
+                assert!(matches!(commands.try_recv(), Ok(Command::Restart)));
+                shell.update(Update::Restarting, window, cx);
+                assert!(!shell.connected);
+                assert!(shell.error.is_none(), "restarting is not an error");
+                assert!(
+                    !shell.page.is_inspectable(&inspected),
+                    "t2 names another page after the restart"
+                );
+                assert_eq!(
+                    shell.settings.as_ref().unwrap().restart,
+                    settings::Restart::Running
+                );
+
+                // A service that does not come back ends the restart with
+                // its error, so the button works again.
+                shell.update(Update::Disconnected("no service".into()), window, cx);
+                assert_eq!(
+                    shell.settings.as_ref().unwrap().restart,
+                    settings::Restart::Idle
+                );
+                assert_eq!(shell.error.as_deref(), Some("no service"));
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn full_action_queue_reports_the_dropped_action(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
@@ -1730,6 +2357,35 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("allow-join").is_none());
+    }
+
+    #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn activity_panel_opens_and_polls_only_while_open(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-panel").is_none(), "starts hidden");
+        cx.update(|_, cx| shell.update(cx, |shell, cx| shell.show_activity(true, cx)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-panel").is_some());
+        assert!(
+            cx.debug_bounds("activity-empty").is_some(),
+            "no host, no actions"
+        );
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, _| assert!(shell.activity.is_polling()));
+        });
+        cx.update(|_, cx| shell.update(cx, |shell, cx| shell.show_activity(false, cx)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-panel").is_none());
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, _| assert!(!shell.activity.is_polling()));
+        });
     }
 
     #[gpui::test]

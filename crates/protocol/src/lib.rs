@@ -183,8 +183,16 @@ pub enum ClientMessage {
     /// [`ServerMessage::Stopping`], or rejected with
     /// [`ErrorCode::ServiceBusy`] while any session, active or settled,
     /// exists. Stable like [`ClientMessage::Status`].
+    ///
+    /// `spare` is the host token of the caller's own hosted workspace, as
+    /// the shell sends it to restart the service under itself: that one
+    /// workspace does not keep the service running, and ends with it. Any
+    /// other token there is [`ErrorCode::Forbidden`]. A service from before
+    /// `spare` ignores it and counts that workspace too.
     Stop {
         token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spare: Option<String>,
     },
 }
 
@@ -226,6 +234,18 @@ pub enum ServerMessage {
     /// One event on a connection that sent [`Op::Subscribe`].
     Event {
         event: Event,
+    },
+    /// The watched tab's viewport on a connection that sent [`Op::Watch`]:
+    /// a PNG, and the page revision it shows.
+    Frame {
+        tab: String,
+        png_base64: String,
+        revision: u64,
+    },
+    /// The last message of an [`Op::Watch`] stream: the tab closed
+    /// ([`ErrorCode::UnknownTab`]) or its session ended.
+    WatchEnded {
+        error: ErrorBody,
     },
     /// To a host connection: run one engine call on `tab`'s view. A tab's
     /// calls come in order; the host skips a call once the wall clock passes
@@ -1001,7 +1021,8 @@ pub enum Role {
 pub enum Op {
     /// Owner only. `engine` absent: a workspace on the service's own
     /// engine. `hosted`: one whose tabs live in an app that connects as its
-    /// host ([`ClientMessage::HostHello`]).
+    /// host ([`ClientMessage::HostHello`]). `firefox`: one the service
+    /// hosts itself on Firefox; it needs no host from the client.
     CreateWorkspace {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         engine: Option<WorkspaceEngine>,
@@ -1023,6 +1044,10 @@ pub enum Op {
     /// Owner only. The service's effective settings and where each came
     /// from ([`settings`]).
     Settings,
+    /// Owner only: what the browser and each session cost now, as
+    /// [`Reply::Stats`]. Takes about a second, the CPU sample. Never starts
+    /// the browser, loads a tab or wakes one.
+    Stats,
     /// Owner only: every workspace, as a [`SessionInfo`]. Settled
     /// sessions live in the service's memory only: a restart of the
     /// service ends them, with their cookies and storage.
@@ -1034,6 +1059,21 @@ pub enum Op {
         session: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<JournalCursor>,
+    },
+    /// Owner only: saves the retained events of `session` from event id
+    /// `from` to `to`, both included, as the workflow `name` in the
+    /// service's `workflows` directory, and answers [`Reply::JournalSaved`].
+    /// An event that cannot be replayed (see [`SAVED_WORKFLOW_VERSION`]) or a
+    /// missing or misordered id is `bad_request`. `name` is 1 to 64 of
+    /// `a-z`, `0-9`, `_` and `-`, not starting with `_` or `-`; a saved
+    /// workflow of that name is kept unless `force`.
+    JournalSave {
+        session: String,
+        from: String,
+        to: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
     },
     /// A workspace connection says who it is (#907): its fields are stored
     /// on the session as reported, and the pid is checked against the
@@ -1326,6 +1366,29 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         secrets: BTreeMap<String, SecretValue>,
     },
+    /// Owner only, like [`Op::JournalSave`], as a saved workflow holds URLs
+    /// and actions of another session. Runs the workflow saved as `name` in
+    /// workspace `session` on `tab` (a new tab when absent; the report's
+    /// `tab` names it), as [`Op::Workflow`] would, and answers
+    /// [`Reply::Workflow`]. `vars`
+    /// gives each `value_N` variable its text and `secrets` each `secret_N`
+    /// its value; a name the saved workflow does not list is `bad_request`
+    /// before any step runs, but a variable it lists and the call omits
+    /// stops the run at the first step that needs it, `bad_request`. Each
+    /// element step tries its saved candidates in order and stops without
+    /// input when the ones that match one element each name different
+    /// elements, or none match one; a step's saved post-condition must hold
+    /// before the next step.
+    RunSaved {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        vars: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        secrets: BTreeMap<String, SecretValue>,
+    },
     /// What became of the change the caller sent with `action` (see
     /// [`ClientMessage::Request`]) in the last [`RECEIPT_TTL_MS`]: answers
     /// [`Reply::Receipt`], with [`ReceiptState::NotFound`] for an id this
@@ -1338,8 +1401,14 @@ pub enum Op {
     /// [`Reply::Snapshot`] or a [`Reply::Screenshot`]. Handles expire with
     /// the workspace's browser context, and another workspace's handle
     /// answers [`ErrorCode::UnknownEvidence`].
+    ///
+    /// The owner token names the workspace in `session` to read the evidence
+    /// of a replay it ran ([`Op::RunSaved`]); a workspace token that sends
+    /// one is `forbidden`.
     Evidence {
         handle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     /// Starts picking an element on the tab: the page shows a hover
     /// highlight, a click picks the element under the pointer (the page
@@ -1362,6 +1431,20 @@ pub enum Op {
     /// reads too slowly misses events and gets [`Event::Lagged`]; it never
     /// holds up the service.
     Subscribe,
+    /// Owner only: turns this connection into a live view of a session's
+    /// headless tab (#9). After the [`Reply::Done`], the service sends the
+    /// tab's viewport as [`ServerMessage::Frame`]s at `view.watch_fps`, a
+    /// frame only when the page changed since the last one. A frame the
+    /// client has not read yet is replaced by a newer one, never queued
+    /// behind it. The client sending anything, or hanging up, unwatches.
+    /// The tab closing ends the stream with one [`ServerMessage::WatchEnded`].
+    /// It is the same tab: the agent keeps working in it, and the watched
+    /// session does not settle. A hosted session is already visible in its
+    /// app and answers [`ErrorCode::Unsupported`].
+    Watch {
+        session: String,
+        tab: String,
+    },
     /// Gives this connection control of the tab, for a person to drive it
     /// (the shell sends it). Until the hand-back, other connections'
     /// mutations (navigate, history moves, stop, click, type, close) answer
@@ -1556,7 +1639,7 @@ pub struct JournalCursor {
 }
 
 /// An allowlisted record of a completed agent action.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct JournalEvent {
     pub id: String,
     /// Unix milliseconds, UTC.
@@ -1575,12 +1658,25 @@ pub struct JournalEvent {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gesture: Option<Gesture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<Unit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accept: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<JournalStep>>,
+    /// The saved workflow a `run_saved` event ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub outcome: JournalOutcome,
     pub duration_ms: u64,
 }
@@ -1591,7 +1687,7 @@ pub enum JournalOutcome {
     Done,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct JournalStep {
     pub step: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1600,6 +1696,34 @@ pub struct JournalStep {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gesture: Option<Gesture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<Unit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<JournalCondition>,
+}
+
+/// The condition of a workflow `wait` or `assert` step. A `visible` or
+/// `gone` condition's target is the step's `target`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JournalCondition {
+    /// `text`, `visible`, `url` or `gone`.
+    pub kind: String,
+    /// The text a `text` or `url` condition looks for, with typed values
+    /// as `{value_N}` variables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1616,6 +1740,10 @@ pub struct JournalTarget {
     pub test_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub css: Option<String>,
+    /// The ref the change acted through, in the event's `revision`: two
+    /// targets with the same ref and revision are the same element.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub r#ref: Option<String>,
 }
 
 /// A workspace as [`Op::ListSessions`] reports it.
@@ -1646,6 +1774,22 @@ pub struct SessionInfo {
     /// the order they were made. While any is open the session is held.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub human_requests: Vec<HumanRequestInfo>,
+    /// For a settled `mcp_auto` session: when it ends unless an agent
+    /// connects or a person takes a tab, in Unix milliseconds. Absent for
+    /// every other session, and from a service that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_ms: Option<u64>,
+    /// Its browser, as its replies name it; absent until a hosted
+    /// workspace's first host says, and from a service before #9.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// Absent from a service before #9.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<BrowserMode>,
+    /// Its open tabs' addresses, in the order they opened, for
+    /// [`Op::Watch`]. Empty from a service before #9.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_tabs: Vec<String>,
 }
 
 /// The colors the service gives sessions (#907): Okabe-Ito based, so they
@@ -1775,6 +1919,10 @@ pub enum JoinEnd {
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceEngine {
     Hosted,
+    /// A workspace the service hosts itself on the pinned Firefox
+    /// (`docs/firefox.md`). Linux only; elsewhere it answers
+    /// [`ErrorCode::Unsupported`].
+    Firefox,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2032,6 +2180,9 @@ pub const SECRET_MARK: &str = "[secret]";
 /// Most secrets one workflow names, and the longest value of one, in bytes.
 pub const MAX_SECRETS: usize = 16;
 pub const MAX_SECRET_BYTES: usize = 4096;
+
+/// The `version` of a saved workflow file ([`Op::JournalSave`]).
+pub const SAVED_WORKFLOW_VERSION: u32 = 1;
 
 /// Longest [`Step::Sleep`].
 pub const MAX_SLEEP_MS: u64 = 5_000;
@@ -2518,6 +2669,16 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<JournalCursor>,
     },
+    /// What [`Op::JournalSave`] wrote.
+    JournalSaved {
+        /// The file, on the service's machine.
+        path: String,
+        steps: u32,
+        /// The `value_N` variables the workflow needs at replay, in order.
+        variables: Vec<String>,
+        /// The `secret_N` references it needs at replay, in order.
+        secrets: Vec<String>,
+    },
     /// The tab's open request for the person ([`Op::RequestHuman`]).
     HumanRequest {
         request: String,
@@ -2609,6 +2770,7 @@ pub enum Reply {
     Trace(TraceSummary),
     Recording(Recording),
     Usage(Usage),
+    Stats(Stats),
     Workflow(Box<WorkflowReport>),
     Note(Box<Note>),
     Notes {
@@ -2731,6 +2893,9 @@ pub struct WorkflowReport {
     /// What each extract step that passed read, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extracted: Vec<Extracted>,
+    /// The tab a [`Op::RunSaved`] ran on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
     /// The tab's URL and title after the last step that ran; absent when
     /// they could not be read (the tab closed, the browser crashed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2855,6 +3020,72 @@ pub struct Usage {
     /// Absent when the workspace has no cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_loaded_tabs: Option<u64>,
+}
+
+/// [`Op::Stats`]: the service's browser and every session, active or
+/// settled, in creation order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Stats {
+    /// Absent while no browser runs: before the first page and while it
+    /// sleeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<BrowserStats>,
+    pub sessions: Vec<SessionStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BrowserStats {
+    pub engine: String,
+    /// The processes the engine lists (Chromium: not its zygote or crash
+    /// handler), so their sum understates the browser a little. Absent
+    /// when the engine cannot report its processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processes: Option<Vec<ProcessStats>>,
+}
+
+/// One process of the browser. Its values are estimates: CPU is sampled
+/// and memory is proportional.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcessStats {
+    pub pid: u32,
+    /// As the engine names it: `browser`, `renderer`, `GPU`, …
+    pub kind: String,
+    /// Percent of one core over a sample of about one second. Absent where
+    /// the engine cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f64>,
+    /// Proportional memory (Linux: `Pss` plus `SwapPss`): a page shared
+    /// with other processes counts in part, so the processes add up.
+    /// Absent where the platform's figure is not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionStats {
+    pub id: String,
+    /// Absent when the session's engine cannot report its tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tabs: Option<Vec<TabStats>>,
+    /// The sum of its tabs' `js_heap_used_bytes`. Tabs that share a
+    /// renderer count its heap once each, so this can exceed the memory
+    /// the session holds. Absent when a loaded tab's heap was not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_heap_used_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TabStats {
+    /// The tab's id as the session's clients know it.
+    pub tab: String,
+    /// An unloaded tab holds no page and reports no heap.
+    pub loaded: bool,
+    /// The JavaScript heap of the tab's renderer process, which other tabs
+    /// of the browser can share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_heap_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_heap_total_bytes: Option<u64>,
 }
 
 /// `missed_events`: the service fell behind the browser at least once since
@@ -3488,6 +3719,14 @@ mod tests {
         let line = serde_json::to_string(&hosted).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"hosted"}"#);
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), hosted);
+        let firefox = Op::CreateWorkspace {
+            engine: Some(WorkspaceEngine::Firefox),
+            provenance: None,
+            session_key: None,
+        };
+        let line = serde_json::to_string(&firefox).unwrap();
+        assert_eq!(line, r#"{"op":"create_workspace","engine":"firefox"}"#);
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), firefox);
 
         let hello = ClientMessage::HostHello {
             protocol: PROTOCOL_VERSION,
@@ -3689,14 +3928,29 @@ mod tests {
             identity: None,
             agent: None,
             human_requests: Vec::new(),
+            ends_ms: None,
+            engine: None,
+            mode: None,
+            open_tabs: Vec::new(),
         };
         let reply = Reply::Sessions {
-            sessions: vec![info],
+            sessions: vec![info.clone()],
         };
         assert_eq!(
             serde_json::to_string(&reply).unwrap(),
             r#"{"kind":"sessions","sessions":[{"id":"w1","created_ms":5,"agents":1,"tabs":2,"provenance":"explicit","state":"ending"}]}"#
         );
+        let headless = SessionInfo {
+            engine: Some("chromium".into()),
+            mode: Some(BrowserMode::Headless),
+            open_tabs: vec!["t1".into(), "t3".into()],
+            ..info
+        };
+        assert_eq!(
+            serde_json::to_value(&headless).unwrap()["open_tabs"],
+            serde_json::json!(["t1", "t3"])
+        );
+        assert_eq!(serde_json::to_value(&headless).unwrap()["mode"], "headless");
     }
 
     /// `request_human` sends only what it sets; a resolve needs no reason.
@@ -3760,8 +4014,18 @@ mod tests {
         for (message, line) in [
             (ClientMessage::Status, r#"{"type":"status"}"#),
             (
-                ClientMessage::Stop { token: "o".into() },
+                ClientMessage::Stop {
+                    token: "o".into(),
+                    spare: None,
+                },
                 r#"{"type":"stop","token":"o"}"#,
+            ),
+            (
+                ClientMessage::Stop {
+                    token: "o".into(),
+                    spare: Some("h".into()),
+                },
+                r#"{"type":"stop","token":"o","spare":"h"}"#,
             ),
         ] {
             assert_eq!(serde_json::to_string(&message).unwrap(), line);

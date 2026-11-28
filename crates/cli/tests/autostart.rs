@@ -286,6 +286,9 @@ async fn the_service_outlives_the_agent_scope_that_started_it() {
         answers(&socket).await
     })
     .await;
+    // The client logs the start once `systemd-run` returns, which can be
+    // after the service already answers (#58).
+    wait_for("the agent to log the start", async || starts(state, "") > 0).await;
     assert_eq!(
         starts(state, "systemd user unit"),
         1,

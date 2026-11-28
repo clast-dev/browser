@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_engine::fake::FakeEngine;
-use clast_browser_sdk::{Client, ErrorCode, Provenance, SessionInfo, SessionState, WorkspaceGrant};
+use clast_browser_sdk::{
+    BrowserMode, Client, ErrorCode, Provenance, SessionInfo, SessionState, WorkspaceGrant,
+};
 use clast_browser_service::Service;
 
 struct Env {
@@ -82,8 +84,10 @@ async fn sessions_list_every_workspace_and_only_the_owner_asks() {
 
     let mut agent = env.agent(&explicit).await;
     let second = env.agent(&explicit).await;
-    agent.open_tab(None).await.unwrap();
-    agent.open_tab(None).await.unwrap();
+    let first = agent.open_tab(None).await.unwrap();
+    let closed = agent.open_tab(None).await.unwrap();
+    let third = agent.open_tab(None).await.unwrap();
+    agent.close_tab(&closed).await.unwrap();
     // The person's app is no agent.
     let _host = Client::connect(&env.socket, &auto.host_token)
         .await
@@ -98,6 +102,13 @@ async fn sessions_list_every_workspace_and_only_the_owner_asks() {
         (Provenance::Explicit, 2, 2, SessionState::Active)
     );
     assert!(a.last_call_ms.is_some_and(|t| t >= a.created_ms));
+    // #9: what the shell needs to offer a watch of each tab.
+    assert_eq!(a.open_tabs, [first.0.clone(), third.0.clone()]);
+    assert_eq!(
+        (a.engine.as_deref(), a.mode),
+        (Some("fake"), Some(BrowserMode::Headless))
+    );
+    assert!(b.open_tabs.is_empty());
     assert_eq!(
         (b.provenance, b.agents, b.tabs, b.last_call_ms),
         (Provenance::McpAuto, 0, 0, None)
@@ -395,4 +406,30 @@ async fn a_cancelled_end_does_not_take_the_key_back() {
     }
     let kept = env.session(&old.workspace).await.unwrap();
     assert_eq!(kept.state, SessionState::Active, "reachable by its token");
+}
+
+/// A settled `mcp_auto` session says when it ends; an explicit one, and an
+/// active one, say nothing.
+#[tokio::test]
+async fn a_settled_mcp_auto_session_reports_when_it_ends() {
+    let mut env = start().await;
+    let explicit = env.owner.create_workspace().await.unwrap();
+    let auto = env.owner.create_auto_workspace().await.unwrap();
+    let keep = Duration::from_secs(3600);
+    let after = Duration::from_millis(50);
+
+    env.service.settle_once(Duration::from_secs(60), keep).await;
+    assert_eq!(env.session(&auto.workspace).await.unwrap().ends_ms, None);
+
+    tokio::time::sleep(after * 2).await;
+    env.service.settle_once(after, keep).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let ends = env.session(&auto.workspace).await.unwrap().ends_ms.unwrap();
+    assert!(ends > now + 3_500_000 && ends <= now + 3_600_000, "{ends}");
+    let explicit = env.session(&explicit.workspace).await.unwrap();
+    assert_eq!(explicit.state, SessionState::Settled);
+    assert_eq!(explicit.ends_ms, None);
 }

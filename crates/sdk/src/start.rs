@@ -220,7 +220,7 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
             Plan::Use => return Ok(Ensured::Running),
             Plan::Outdated(_) => return Err(outdated(&status)),
             Plan::Restart => {
-                if !stop(socket, state_dir).await? {
+                if stop(socket, state_dir, None).await?.is_err() {
                     // A session appeared after the status: keep this one
                     // if it can, as with sessions from the start.
                     return match probe(socket).await? {
@@ -254,12 +254,17 @@ fn autostart_off() -> bool {
 }
 
 /// Asks the service to exit and waits until its socket stops answering, or
-/// answers for a new service the service manager started. `false` when
-/// sessions keep it running.
-pub(crate) async fn stop(socket: &Path, state_dir: &Path) -> Result<bool> {
-    let token = match request_stop(socket, state_dir).await? {
+/// answers for a new service the service manager started. `spare` is the
+/// caller's own hosted workspace's host token ([`ClientMessage::Stop`]).
+/// The refusal naming the sessions when they keep it running.
+pub(crate) async fn stop(
+    socket: &Path,
+    state_dir: &Path,
+    spare: Option<&str>,
+) -> Result<std::result::Result<(), ErrorBody>> {
+    let token = match request_stop(socket, state_dir, spare).await? {
         Ok(token) => token,
-        Err(_busy) => return Ok(false),
+        Err(busy) => return Ok(Err(busy)),
     };
     let deadline = Instant::now() + START_TIMEOUT;
     // A probe that races the old listener's teardown can fail mid-exchange
@@ -284,7 +289,7 @@ pub(crate) async fn stop(socket: &Path, state_dir: &Path) -> Result<bool> {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    Ok(true)
+    Ok(Ok(()))
 }
 
 /// Asks the service to exit; the service refuses while it holds sessions,
@@ -293,11 +298,13 @@ pub(crate) async fn stop(socket: &Path, state_dir: &Path) -> Result<bool> {
 pub(crate) async fn request_stop(
     socket: &Path,
     state_dir: &Path,
+    spare: Option<&str>,
 ) -> Result<std::result::Result<String, ErrorBody>> {
     let token = tokio::fs::read_to_string(state_dir.join("owner-token")).await?;
     let stream = UnixStream::connect(socket).await?;
     let message = ClientMessage::Stop {
         token: token.trim().to_owned(),
+        spare: spare.map(str::to_owned),
     };
     match round_trip(stream, &message).await? {
         Some(ServerMessage::Stopping) => Ok(Ok(token)),

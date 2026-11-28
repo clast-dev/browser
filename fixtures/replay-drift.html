@@ -1,0 +1,13 @@
+<!doctype html>
+<title>Replay drift</title>
+<!-- After "Upgrade" in this browser, the page ships a new test id for Go. -->
+<button id="upgrade" onclick="localStorage.setItem('drift', '1'); log('upgrade')">Upgrade</button>
+<button id="go" data-testid="go-v1">Go</button>
+<button id="go-later" data-testid="later">Go later</button>
+<div id="log" style="min-height: 1em"></div>
+<script>
+	const log = (text) => (document.getElementById('log').textContent += text + ';');
+	if (localStorage.getItem('drift')) go.dataset.testid = 'go-v2';
+	go.onclick = () => log('go');
+	document.getElementById('go-later').onclick = () => log('go-later');
+</script>

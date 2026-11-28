@@ -1,0 +1,409 @@
+//! The settings view's model: its sections and the rows each shows, over
+//! `settings.toml` and `agent-cursor.json` in the service's state directory.
+//! The files stay the source of truth: every read goes to them, and every
+//! write goes through the same checks as `clast-browser config set`.
+
+use std::path::{Path, PathBuf};
+
+use clast_browser_cursor::{Knob, Settings as CursorSettings, Tint, write_settings};
+use clast_browser_sdk::settings::{self, Key, Setting, Source};
+
+use crate::AGENT_CURSOR_FILE;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Section {
+    #[default]
+    Tabs,
+    Sessions,
+    Agents,
+    Journal,
+    NewTab,
+    Service,
+    AgentCursor,
+}
+
+impl Section {
+    pub const ALL: [Section; 7] = [
+        Section::Tabs,
+        Section::Sessions,
+        Section::Agents,
+        Section::Journal,
+        Section::NewTab,
+        Section::Service,
+        Section::AgentCursor,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::Tabs => "Tabs",
+            Section::Sessions => "Sessions",
+            Section::Agents => "Agents",
+            Section::Journal => "Journal",
+            Section::NewTab => "New tab",
+            Section::Service => "Service",
+            Section::AgentCursor => "Agent cursor",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Section::Tabs => {
+                "When idle tabs freeze and sleep, when the browser sleeps, and how many tabs stay loaded."
+            }
+            Section::Sessions => "How long an agent session lives once no agent is connected.",
+            Section::Agents => "How agents join this window and how their actions show.",
+            Section::Journal => "What the browser records of agent actions, and for how long.",
+            Section::NewTab => "The local dev servers a new tab lists.",
+            Section::Service => {
+                "Whether the browser starts when you log in, and when its service stops on its own."
+            }
+            Section::AgentCursor => {
+                "The glass cursor shown while an agent points. Changes apply to the next cursor."
+            }
+        }
+    }
+
+    /// The `settings.toml` keys it shows; none for the agent cursor.
+    pub fn keys(self) -> &'static [Key] {
+        match self {
+            Section::Tabs => &[
+                Key::FreezeAfter,
+                Key::UnloadIdleAfter,
+                Key::EngineSleepAfter,
+                Key::MaxLoaded,
+            ],
+            Section::Sessions => &[Key::SettleAfter, Key::KeepSettled],
+            Section::Agents => &[Key::AutoAllowJoin, Key::CursorRefActions, Key::WatchFps],
+            Section::Journal => &[
+                Key::JournalRecord,
+                Key::JournalRetention,
+                Key::JournalMaxSize,
+                Key::JournalFullUrls,
+            ],
+            Section::NewTab => &[Key::ScanPorts, Key::PortRange],
+            Section::Service => &[Key::ServiceExitIdleAfter],
+            Section::AgentCursor => &[],
+        }
+    }
+}
+
+pub fn key_label(key: Key) -> &'static str {
+    match key {
+        Key::FreezeAfter => "Freeze idle tabs after",
+        Key::UnloadIdleAfter => "Sleep idle tabs after",
+        Key::EngineSleepAfter => "Let the browser sleep after",
+        Key::MaxLoaded => "Most loaded tabs",
+        Key::SettleAfter => "Settle unattended sessions after",
+        Key::KeepSettled => "End settled sessions after",
+        Key::AutoAllowJoin => "Let agents join without asking",
+        Key::CursorRefActions => "Show the cursor for clicks, typing and fills",
+        Key::WatchFps => "Frames a second for a watched tab",
+        Key::JournalRecord => "Record agent actions",
+        Key::JournalRetention => "Keep records for",
+        Key::JournalMaxSize => "Largest journal size",
+        Key::JournalFullUrls => "Record full URLs",
+        Key::ScanPorts => "List local dev servers",
+        Key::PortRange => "Ports to scan",
+        Key::ServiceExitIdleAfter => "Stop the service when unused after",
+    }
+}
+
+pub fn key_hint(key: Key) -> &'static str {
+    match key {
+        Key::FreezeAfter
+        | Key::UnloadIdleAfter
+        | Key::EngineSleepAfter
+        | Key::SettleAfter
+        | Key::ServiceExitIdleAfter => "500ms, 90s, 10m, 24h or off",
+        Key::KeepSettled => "From 1h to 30d",
+        Key::JournalRetention => "At least 1m, like 7d",
+        Key::JournalMaxSize => "Bytes, KiB, MiB or GiB",
+        Key::MaxLoaded => "A whole number, or off",
+        Key::WatchFps => "From 1 to 30",
+        Key::AutoAllowJoin | Key::CursorRefActions | Key::JournalFullUrls | Key::ScanPorts => {
+            "on or off"
+        }
+        Key::JournalRecord => "all or off",
+        Key::PortRange => "Like 3000-9999",
+    }
+}
+
+/// The values a switch writes, on then off; `None` for a text field.
+pub fn switch_values(key: Key) -> Option<(&'static str, &'static str)> {
+    match key {
+        Key::AutoAllowJoin | Key::CursorRefActions | Key::JournalFullUrls | Key::ScanPorts => {
+            Some(("on", "off"))
+        }
+        Key::JournalRecord => Some(("all", "off")),
+        _ => None,
+    }
+}
+
+/// Whether the running service picks a file change up without a restart.
+/// The service reads `settings.toml` at start; the hosted view reads
+/// `view.cursor_ref_actions` for each ref action, and the service
+/// `view.watch_fps` for each watch.
+pub fn applies_live(key: Key) -> bool {
+    matches!(key, Key::CursorRefActions | Key::WatchFps)
+}
+
+/// A `settings.toml` key as the view shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceRow {
+    pub key: Key,
+    /// The file's value, else the default.
+    pub value: String,
+    /// What the running service uses instead, and why.
+    pub pending: Option<String>,
+}
+
+/// A row for every key, in [`Key::ALL`]'s order. `running` is the
+/// service's effective settings, when it answered.
+pub fn service_rows(
+    state_dir: &Path,
+    running: Option<&[Setting]>,
+) -> Result<Vec<ServiceRow>, String> {
+    let file = settings::File::read(state_dir).map_err(|e| e.to_string())?;
+    let shown = settings::from_file(&file);
+    Ok(Key::ALL
+        .iter()
+        .map(|&key| {
+            let value = shown
+                .iter()
+                .find(|s| s.key == key.name())
+                .map_or(key.default_text(), |s| s.value.as_str())
+                .to_owned();
+            let live = running.and_then(|all| all.iter().find(|s| s.key == key.name()));
+            let pending = live.and_then(|live| match live.source {
+                Source::Flag => Some(format!(
+                    "{} {} overrides this",
+                    key.flag().unwrap_or(key.name()),
+                    live.value
+                )),
+                Source::Env => Some(format!(
+                    "{}={} overrides this",
+                    key.env().unwrap_or(key.name()),
+                    live.value
+                )),
+                _ if live.value != value => Some(format!(
+                    "Applies when the service restarts; it uses {} now",
+                    live.value
+                )),
+                _ => None,
+            });
+            ServiceRow {
+                key,
+                value,
+                pending,
+            }
+        })
+        .collect())
+}
+
+/// Writes `key = text` to `settings.toml`, as `clast-browser config set`
+/// does. The error is that command's message, and the file then stays as
+/// it was.
+pub fn set_service(state_dir: &Path, key: Key, text: &str) -> Result<(), String> {
+    settings::set(state_dir, key.name(), text.trim()).map_err(|e| e.to_string())
+}
+
+pub fn cursor_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(AGENT_CURSOR_FILE)
+}
+
+/// The cursor's settings as the file gives them; a missing file means the
+/// defaults, a broken one is an error naming it.
+pub fn cursor_settings(state_dir: &Path) -> Result<CursorSettings, String> {
+    let path = cursor_path(state_dir);
+    match std::fs::read_to_string(&path) {
+        Ok(json) => {
+            CursorSettings::from_json(&json).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CursorSettings::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Sets one knob, to three decimals as the design lab writes them; `None`
+/// returns it to its default.
+pub fn set_knob(state_dir: &Path, knob: &Knob, value: Option<f32>) -> Result<(), String> {
+    let value = value.map(|v| (f64::from(v.clamp(knob.min, knob.max)) * 1000.).round() / 1000.);
+    write_settings(
+        &cursor_path(state_dir),
+        knob.group,
+        knob.name,
+        value.map(Into::into),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Sets the glass tint from `#rrggbb`; an empty text returns the default.
+pub fn set_tint(state_dir: &Path, text: &str) -> Result<(), String> {
+    let text = text.trim();
+    let tint = (!text.is_empty())
+        .then(|| text.parse::<Tint>())
+        .transpose()?;
+    write_settings(
+        &cursor_path(state_dir),
+        "colour",
+        "tint",
+        tint.map(|t| t.to_string().into()),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The cursor groups in the file's order, with their headings.
+pub const CURSOR_GROUPS: [(&str, &str); 5] = [
+    ("glass", "Glass"),
+    ("colour", "Colour"),
+    ("light", "Light"),
+    ("visibility", "Visibility"),
+    ("motion", "Motion"),
+];
+
+/// `spec_width` → `Spec width`.
+pub fn knob_label(knob: &Knob) -> String {
+    let name = knob.name.strip_suffix("_px").unwrap_or(knob.name);
+    let mut label = name.replace('_', " ");
+    if let Some(first) = label.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    label
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running(key: Key, value: &str, source: Source) -> Setting {
+        Setting {
+            key: key.name().into(),
+            value: value.into(),
+            source,
+        }
+    }
+
+    #[test]
+    fn every_service_key_has_one_section() {
+        let mut shown: Vec<_> = Section::ALL.iter().flat_map(|s| s.keys()).collect();
+        shown.sort_by_key(|k| k.name());
+        let mut all: Vec<_> = Key::ALL.iter().collect();
+        all.sort_by_key(|k| k.name());
+        assert_eq!(shown, all);
+    }
+
+    #[test]
+    fn a_switch_writes_only_values_its_key_accepts() {
+        for key in Key::ALL {
+            if let Some((on, off)) = switch_values(key) {
+                assert!(key.parse(on).is_ok() && key.parse(off).is_ok(), "{key:?}");
+                assert!(
+                    [on, off].contains(&key.default_text()),
+                    "{key:?} defaults to a value its switch can show"
+                );
+            }
+        }
+        let live: Vec<_> = Key::ALL.into_iter().filter(|&k| applies_live(k)).collect();
+        assert_eq!(live, [Key::CursorRefActions, Key::WatchFps]);
+    }
+
+    #[test]
+    fn a_change_writes_the_file_keeps_its_comments_and_config_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let path = settings::path(state);
+        std::fs::write(
+            &path,
+            "# mine\n[tabs]\nunload_idle_after = \"5m\" # short\n",
+        )
+        .unwrap();
+
+        set_service(state, Key::MaxLoaded, " 6 ").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# mine") && text.contains("# short"),
+            "{text}"
+        );
+        // What `clast-browser config get` shows with no service running.
+        let file = settings::File::read(state).unwrap();
+        let shown = settings::from_file(&file);
+        let max = shown.iter().find(|s| s.key == "tabs.max_loaded").unwrap();
+        assert_eq!((max.value.as_str(), max.source), ("6", Source::File));
+
+        let rows = service_rows(state, None).unwrap();
+        let tabs = rows
+            .iter()
+            .filter(|r| Section::Tabs.keys().contains(&r.key));
+        let values: Vec<_> = tabs.map(|r| r.value.as_str()).collect();
+        assert_eq!(values, ["60s", "5m", "2m", "6"]);
+    }
+
+    #[test]
+    fn an_invalid_value_is_refused_with_the_config_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let path = settings::path(state);
+        std::fs::write(&path, "[tabs]\nmax_loaded = 4 # cap\n").unwrap();
+        let error = set_service(state, Key::MaxLoaded, "0").unwrap_err();
+        let config = settings::set(state, "tabs.max_loaded", "0").unwrap_err();
+        assert_eq!(error, config.to_string());
+        assert!(
+            error.starts_with("config_invalid: tabs.max_loaded: "),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[tabs]\nmax_loaded = 4 # cap\n"
+        );
+    }
+
+    #[test]
+    fn a_value_the_service_does_not_use_yet_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        set_service(state, Key::MaxLoaded, "4").unwrap();
+        let live = [
+            running(Key::UnloadIdleAfter, "10m", Source::Default),
+            running(Key::EngineSleepAfter, "1m", Source::Env),
+            running(Key::MaxLoaded, "off", Source::Default),
+        ];
+        let rows = service_rows(state, Some(&live)).unwrap();
+        let pending: Vec<_> = rows.iter().map(|r| r.pending.as_deref()).collect();
+        assert_eq!(
+            pending[..5],
+            [
+                None,
+                None,
+                Some("CLAST_BROWSER_ENGINE_SLEEP_AFTER=1m overrides this"),
+                Some("Applies when the service restarts; it uses off now"),
+                None,
+            ],
+            "a key the service did not report shows no note"
+        );
+    }
+
+    #[test]
+    fn a_knob_is_written_rounded_and_reset_to_its_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let knob = CursorSettings::knobs()
+            .find(|k| k.name == "size_px")
+            .unwrap();
+        set_knob(state, knob, Some(40.123_456)).unwrap();
+        assert_eq!(cursor_settings(state).unwrap().get(knob), 40.123);
+        set_knob(state, knob, Some(999.)).unwrap();
+        assert_eq!(cursor_settings(state).unwrap().get(knob), knob.max);
+        set_knob(state, knob, None).unwrap();
+        assert_eq!(cursor_settings(state).unwrap(), CursorSettings::default());
+
+        set_tint(state, "#102030").unwrap();
+        assert_eq!(
+            cursor_settings(state).unwrap().colour.tint,
+            Tint([16, 32, 48])
+        );
+        assert!(set_tint(state, "blue").is_err());
+        set_tint(state, "").unwrap();
+        assert_eq!(cursor_settings(state).unwrap(), CursorSettings::default());
+        assert_eq!(knob_label(knob), "Size");
+    }
+}

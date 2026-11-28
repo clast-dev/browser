@@ -694,6 +694,31 @@ async fn a_failing_step_stops_the_workflow_and_is_named() {
     assert_eq!(failed(r), ErrorCode::Unsupported);
 }
 
+/// #19: a running workflow keeps its session's tabs awake, even through a
+/// sleep step; the fake engine reports every tab it is asked to freeze.
+#[tokio::test]
+async fn a_running_workflow_keeps_its_tabs_from_freezing() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
+    tokio::spawn(service.clone().serve(listener));
+    let running = Running {
+        socket,
+        owner,
+        _dir: dir,
+    };
+    let mut ws = running.workspace().await;
+    let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+
+    let sleep = steps(json!([{ "step": "sleep", "ms": 500 }]));
+    let workflow = tokio::spawn(async move { ws.workflow(&tab, sleep).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(service.freeze_idle_once(Duration::ZERO).await, 0);
+    assert_eq!(workflow.await.unwrap().passed, 1);
+    assert_eq!(service.freeze_idle_once(Duration::ZERO).await, 1);
+}
+
 #[tokio::test]
 async fn a_malformed_workflow_runs_no_step() {
     let service = start().await;

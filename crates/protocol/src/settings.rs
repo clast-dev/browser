@@ -1,9 +1,11 @@
 //! `settings.toml` in the service's state directory: the settings
 //! `clast-browser config` edits. The daemon reads its settings at start.
-//! The hosted view reads `view.cursor_ref_actions` for each ref action.
+//! The hosted view reads `view.cursor_ref_actions` for each ref action, and
+//! the service reads `view.watch_fps` for each `watch`.
 //!
 //! ```toml
 //! [tabs]
+//! freeze_after = "60s"        # an idle tab's page stops running; or "off"
 //! unload_idle_after = "10m"   # 500ms, 90s, 10m, 24h, 2d, or "off"
 //! engine_sleep_after = "2m"      # Chromium exits once no tab is loaded that long
 //! max_loaded = 4              # or "off": no cap
@@ -24,6 +26,7 @@
 //!
 //! [view]
 //! cursor_ref_actions = "on"  # or "off": show the cursor only for pointer input
+//! watch_fps = 5              # frames a second a watched tab sends at most; 1 to 30
 //! ```
 //!
 //! The sections are `sessions`, `tabs`, `journal`, `view`, `newtab` and
@@ -50,6 +53,7 @@ const RETIRED: [&str; 1] = ["tabs.exit_idle_after"];
 /// One setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
+    FreezeAfter,
     UnloadIdleAfter,
     EngineSleepAfter,
     MaxLoaded,
@@ -59,6 +63,7 @@ pub enum Key {
     PortRange,
     ServiceExitIdleAfter,
     CursorRefActions,
+    WatchFps,
     JournalRecord,
     JournalRetention,
     JournalMaxSize,
@@ -67,7 +72,8 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 14] = [
+    pub const ALL: [Key; 16] = [
+        Key::FreezeAfter,
         Key::UnloadIdleAfter,
         Key::EngineSleepAfter,
         Key::MaxLoaded,
@@ -77,6 +83,7 @@ impl Key {
         Key::PortRange,
         Key::ServiceExitIdleAfter,
         Key::CursorRefActions,
+        Key::WatchFps,
         Key::JournalRecord,
         Key::JournalRetention,
         Key::JournalMaxSize,
@@ -87,6 +94,7 @@ impl Key {
     /// `section.key`, as the file and `clast-browser config` name it.
     pub fn name(self) -> &'static str {
         match self {
+            Key::FreezeAfter => "tabs.freeze_after",
             Key::UnloadIdleAfter => "tabs.unload_idle_after",
             Key::EngineSleepAfter => "tabs.engine_sleep_after",
             Key::MaxLoaded => "tabs.max_loaded",
@@ -96,6 +104,7 @@ impl Key {
             Key::PortRange => "newtab.port_range",
             Key::ServiceExitIdleAfter => "service.exit_idle_after",
             Key::CursorRefActions => "view.cursor_ref_actions",
+            Key::WatchFps => "view.watch_fps",
             Key::JournalRecord => "journal.record",
             Key::JournalRetention => "journal.retention",
             Key::JournalMaxSize => "journal.max_size",
@@ -107,6 +116,7 @@ impl Key {
     /// The `clast-browserd` flag that sets it.
     pub fn flag(self) -> Option<&'static str> {
         Some(match self {
+            Key::FreezeAfter => "--freeze-after",
             Key::UnloadIdleAfter => "--unload-idle-after",
             Key::EngineSleepAfter => "--engine-sleep-after",
             Key::MaxLoaded => "--max-loaded-tabs",
@@ -115,7 +125,7 @@ impl Key {
             Key::ScanPorts => "--scan-ports",
             Key::PortRange => "--port-range",
             Key::ServiceExitIdleAfter => "--service-exit-idle-after",
-            Key::CursorRefActions => return None,
+            Key::CursorRefActions | Key::WatchFps => return None,
             Key::JournalRecord => "--journal-record",
             Key::JournalRetention => "--journal-retention",
             Key::JournalMaxSize => "--journal-max-size",
@@ -127,6 +137,7 @@ impl Key {
     /// The environment variable that sets it.
     pub fn env(self) -> Option<&'static str> {
         Some(match self {
+            Key::FreezeAfter => "CLAST_BROWSER_FREEZE_AFTER",
             Key::UnloadIdleAfter => "CLAST_BROWSER_UNLOAD_IDLE_AFTER",
             Key::EngineSleepAfter => "CLAST_BROWSER_ENGINE_SLEEP_AFTER",
             Key::MaxLoaded => "CLAST_BROWSER_MAX_LOADED_TABS",
@@ -135,7 +146,7 @@ impl Key {
             Key::ScanPorts => "CLAST_BROWSER_SCAN_PORTS",
             Key::PortRange => "CLAST_BROWSER_PORT_RANGE",
             Key::ServiceExitIdleAfter => "CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER",
-            Key::CursorRefActions => return None,
+            Key::CursorRefActions | Key::WatchFps => return None,
             Key::JournalRecord => "CLAST_BROWSER_JOURNAL_RECORD",
             Key::JournalRetention => "CLAST_BROWSER_JOURNAL_RETENTION",
             Key::JournalMaxSize => "CLAST_BROWSER_JOURNAL_MAX_SIZE",
@@ -146,6 +157,7 @@ impl Key {
 
     pub fn default_text(self) -> &'static str {
         match self {
+            Key::FreezeAfter => "60s",
             Key::UnloadIdleAfter => "10m",
             Key::EngineSleepAfter => "2m",
             Key::MaxLoaded => "off",
@@ -154,6 +166,7 @@ impl Key {
             Key::ScanPorts | Key::CursorRefActions | Key::AutoAllowJoin => "on",
             Key::PortRange => "3000-9999",
             Key::ServiceExitIdleAfter => "30m",
+            Key::WatchFps => "5",
             Key::JournalRecord => "all",
             Key::JournalRetention => "7d",
             Key::JournalMaxSize => "512MiB",
@@ -168,7 +181,8 @@ impl Key {
     /// Checks `text` for this key.
     pub fn parse(self, text: &str) -> Result<Parsed, String> {
         match self {
-            Key::UnloadIdleAfter
+            Key::FreezeAfter
+            | Key::UnloadIdleAfter
             | Key::EngineSleepAfter
             | Key::SettleAfter
             | Key::ServiceExitIdleAfter => parse_time(text).map(Parsed::Time),
@@ -179,6 +193,12 @@ impl Key {
                 _ => Err(format!("wants a time from 1h to 30d; got {text:?}")),
             },
             Key::MaxLoaded => parse_count(text).map(Parsed::Count),
+            Key::WatchFps => match text.parse::<usize>() {
+                Ok(n) if (1..=WATCH_FPS_MAX).contains(&n) => Ok(Parsed::Count(Some(n))),
+                _ => Err(format!(
+                    "wants a whole number from 1 to {WATCH_FPS_MAX}; got {text:?}"
+                )),
+            },
             Key::ScanPorts | Key::CursorRefActions | Key::JournalFullUrls | Key::AutoAllowJoin => {
                 match text {
                     "on" => Ok(Parsed::Switch(true)),
@@ -202,6 +222,9 @@ impl Key {
         }
     }
 }
+
+/// The most frames a second `view.watch_fps` allows.
+pub const WATCH_FPS_MAX: usize = 30;
 
 const KEEP_SETTLED_MIN: Duration = Duration::from_secs(3600);
 const KEEP_SETTLED_MAX: Duration = Duration::from_secs(30 * 86400);
@@ -499,10 +522,18 @@ pub fn set(state_dir: &Path, name: &str, text: &str) -> Result<(), SetError> {
     if !doc.contains_key(section) {
         doc.insert(section, toml_edit::table());
     }
-    doc[section][field] = match parsed {
+    let mut value = match parsed {
         Parsed::Count(Some(n)) => toml_edit::value(i64::try_from(n).unwrap_or(i64::MAX)),
         _ => toml_edit::value(text),
     };
+    // A comment after the old value stays after the new one.
+    if let (Some(old), Some(new)) = (
+        doc[section].get(field).and_then(toml_edit::Item::as_value),
+        value.as_value_mut(),
+    ) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    doc[section][field] = value;
     let new = doc.to_string();
     File::parse(&new).map_err(SetError::Invalid)?;
     write_atomically(state_dir, &path, &new).map_err(SetError::Io)
@@ -711,6 +742,10 @@ mod tests {
         let file = File::parse(&text).unwrap();
         assert_eq!(file.get(Key::UnloadIdleAfter), Some("90s"));
         assert_eq!(file.get(Key::MaxLoaded), Some("4"));
+
+        // The changed key keeps its own comment and spacing too.
+        set(&state, "tabs.max_loaded", "6").unwrap();
+        assert!(read().contains("max_loaded = 6 # cap\n"), "{}", read());
 
         let before = read();
         for (key, value, named) in [

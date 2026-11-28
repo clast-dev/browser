@@ -77,6 +77,13 @@ pub(super) fn run() {
         // SAFETY: the fixture owns the AppKit thread.
         assert_eq!(unsafe { visible.title() }.unwrap().to_string(), "Second");
     }
+    let actions = host.agent_actions(&clients.tab);
+    assert!(
+        actions
+            .iter()
+            .any(|a| a.action == "Go to data:text/html" && a.failure.is_none()),
+        "the action log records the agent's navigation: {actions:?}"
+    );
     println!("embedded_tab_navigates_through_the_sdk passed");
     let revision = two_clients_keep_the_same_tab_across_view_sleep(
         &runtime,

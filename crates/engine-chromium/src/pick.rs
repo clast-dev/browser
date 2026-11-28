@@ -17,7 +17,7 @@ use std::sync::{Arc, Weak};
 
 use clast_browser_engine::{
     Bounds, EngineError, MAX_ANCHOR, Result, TabEvent, TabEventKind, TabId, anchor_expression,
-    picker_expression, report_reload, reporting_reload,
+    from_page_json, picker_expression, report_reload, reporting_reload,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -472,7 +472,7 @@ async fn inside(cdp: &Cdp, session: &str, context: i64, hit: i64, object: &str) 
 /// The overlay's report: `Some` for a pick. The numbers are page-controlled
 /// (an element's own geometry), so anything not finite becomes 0.
 fn parse(payload: &str) -> Option<(Bounds, Option<(f64, f64)>)> {
-    let v: Value = serde_json::from_str(payload).ok()?;
+    let v: Value = from_page_json(payload).ok()?;
     if str_at(&v, "/kind") != Some("pick") {
         return None;
     }

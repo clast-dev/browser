@@ -40,6 +40,20 @@ Open `Clast Browser.app` to bring it to the foreground, or pass
 `--activate` when launching the binary (`cargo run --locked --bin
 clast-browser-shell -- --activate`).
 
+Pass `--background` to start the shell with no window and no Dock icon; it
+never becomes the active app. A globe item in the menu bar shows how many
+sessions are active and settled, lists each agent's open request for you,
+and has **Open Browser**, **Settings…** and **Quit Clast Browser**. Opening a window adds the
+Dock icon. Closing the last window keeps the shell running in the menu bar;
+quit it from the menu bar item or with **⌘Q**.
+
+One shell runs per service. A second launch for the same service socket hands
+its request to the running shell and exits. Without `--background` it opens a
+window there when none is open, and `--activate` brings the window forward.
+For the socket `browser.sock`, the shell holds `browser.shell.lock` and
+listens on `browser.shell.sock` beside it. A launch with
+`CLAST_BROWSER_HOST_TOKEN` set reopens that workspace in its own shell.
+
 When no service answers on its socket, the shell starts `clast-browser serve`
 itself, on the same default socket and state directory the CLI and MCP server
 use. It looks for `clast-browser` next to its own executable, then on `PATH`. The
@@ -83,6 +97,20 @@ close the active tab. Quit with **⌘Q**. Stop a service you started in a
 terminal with **Ctrl+C**; stop one the shell started with
 `pkill -f 'clast-browser serve --socket'`.
 
+**Settings…** (**⌘,**, the app menu, the menu-bar item or the sidebar's gear) edits
+`settings.toml` and `agent-cursor.json`. Under Service, **Start at login**
+registers the app's launch agent with macOS, which then starts the shell
+with `--background` when you log in; macOS keeps that setting, and may ask
+you to allow it under System Settings → General → Login Items. The agent
+only starts the shell, so turning the setting off leaves a running shell
+open. It works in `Clast Browser.app` only, since a build run from `target`
+has no agent. Service settings the running service
+only reads at start say so. While one waits, **Restart browser** stops the
+service and starts it again, then reopens the window's tabs at their
+addresses and shows the tab that was shown; each page loads afresh, so
+unsaved form input is gone. Agent sessions refuse the restart
+and are named; end them under Sessions first.
+
 When an agent moves a pointer in the page, a glass cursor shows where it is,
 when it presses and which element it acts in. It never takes your clicks and
 goes away when you take the tab over. Its look is set in `agent-cursor.json`
@@ -111,6 +139,25 @@ process. Set its `CLAST_BROWSER_STATE_DIR` to the same directory as the
 shell, or pass the daemon's socket as `CLAST_BROWSER_SOCKET`. The agent's
 `tabs` command lists the shell's tabs, and its navigation and clicks run in
 those same views.
+
+The sidebar's **Browser sessions** section, closed until you open it (the
+shell saves that as `shell-sessions`), lists the service's sessions, read every
+5 seconds. **Active** rows show the session's color and glyph, its agent label
+or worktree, its tab count, an "idle" hint after 10 minutes without an agent
+call and a "needs you" marker while it has an open request. **Settled** rows
+say when an `mcp_auto` session ends, or that an explicit one is kept until you
+end it, and have **Revive**. The close button ends a session: its row goes at
+once and **Undo** stays for 10 seconds, until the service closes it. Hover a row
+for its agent, worktree, branch, pid (reported, verified or mismatched), tabs
+and age. The rail hides the section.
+
+An active headless session has a **Tab 1**, **Tab 2**… button for each open
+tab. Click one to watch that tab live in the page area, under a "Watching
+<session> · Chromium" banner. It is the same tab, nothing is copied, and the
+agent keeps working; the session does not settle while you watch. The view
+follows the tab's navigations. **Stop watching**, choosing a window tab, opening
+Settings, or the tab closing ends it. Frames come at `view.watch_fps` (default
+5). A hosted session's tabs are already in its window and have no buttons.
 
 Choose **Take control** (the hand in the toolbar) or a tab's context menu to pause
 agent actions on that tab. A person icon marks tabs you hold in the sidebar.
@@ -147,7 +194,8 @@ The script runs on Apple silicon Macs and builds an arm64 app for macOS 13 or
 later, the minimum for the daemon's pinned Chromium. Raise `min_macos` in the
 script when a Chromium update raises it. It always builds `aarch64-apple-darwin` into `target`, whatever
 `CARGO_TARGET_DIR` or a Cargo `build.target` says. The app allows plain-HTTP pages in its web views
-(`NSAllowsArbitraryLoadsInWebContent`). It has no icon yet and no login item.
+(`NSAllowsArbitraryLoadsInWebContent`). It has no icon yet. Its launch agent for Start at login is
+`Contents/Library/LaunchAgents/dev.clast.browser.login.plist`.
 
 Ad-hoc signing is for local use: Gatekeeper blocks the app on other Macs. To
 distribute it, sign both executables with a Developer ID Application
@@ -195,6 +243,17 @@ BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
 
 `hidden_host` runs its tabs unseen for 10 s; set `CLAST_HIDDEN_SECONDS=600`
 for the 10-minute soak.
+
+The `sessions` suite runs the Browser sessions section against its own
+service: the groups' counts, End with and without Undo, Revive, and watching
+a headless Chromium tab through a navigation. It saves `sessions-section.png`,
+`watch-headless-tab.png` and `watch-after-navigation.png` to
+`CLAST_SHELL_CAPTURE_DIR`.
+
+```sh
+BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
+  cargo test --locked -p clast-browser-shell --test sessions
+```
 
 Leave `CLAST_NATIVE_FOCUS_TESTS` unset for agent runs. Each suite watches
 workspace activation notifications and fails if its own process becomes

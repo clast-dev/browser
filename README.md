@@ -12,6 +12,7 @@ Licensed under [Apache-2.0](LICENSE). Bug reports and pull requests are welcome.
 | `crates/protocol`        | Socket messages: `hello` with a token, then one response per request, or events after `subscribe`.         |
 | `crates/engine`          | The portable engine trait over browser contexts, capability declarations, a fake engine (`fake`).          |
 | `crates/engine-chromium` | Pinned `chrome-headless-shell`: download and SHA-256 check, CDP over a pipe, snapshots and refs.           |
+| `crates/engine-firefox`  | Pinned Firefox on Linux: download and SHA-256 check, WebDriver BiDi ([docs](docs/firefox.md)).             |
 | `crates/engine-webkit`   | Standalone macOS engine backed by `WKWebView`.                                                             |
 | `crates/engine-hosted`   | Backend that forwards a workspace's calls to the app hosting its page views (host role, below).            |
 | `crates/cursor`          | The agent cursor shown over a hosted page: settings, motion, wgpu renderer ([docs](docs/agent-cursor.md)). |
@@ -73,6 +74,12 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
   the client uses it while their protocols overlap, and otherwise fails
   with `service_outdated` naming the sessions. A service that speaks a
   newer protocol than the client is never replaced by it.
+- An app restarts the service under its own hosted workspace with
+  `Endpoint::stop_service` and then starts it again: the stop carries the
+  app's host token, so that one workspace does not keep the service running
+  and ends with it. Any other session, and any agent that joined that
+  workspace and still holds its grant, refuses it (`service_busy`, naming
+  them).
 - The service exits on its own after `service.exit_idle_after` (default
   30 minutes, `off` never) with no session and no connected client.
 
@@ -119,6 +126,13 @@ Limits:
 - Each browser call has a deadline (`CLAST_BROWSER_CDP_TIMEOUT_MS`, default
   30 s). A page stuck in script fails with `timeout` instead of hanging its
   client.
+- A tab no call has used for 60 seconds is frozen (`--freeze-after 30s`, or
+  `off`): its page stops running timers, animation frames and scripts, so
+  an idle tab stops using CPU, but it keeps its page state. The next call
+  that needs the page wakes it first, with no notice. A session where a
+  person controls a tab, a tab is recorded, the agent waits for the person
+  or a workflow runs keeps its tabs awake; so does a tab being traced or
+  picked from, or one with keys held down or a dialog open.
 - A tab no call has used for 10 minutes is unloaded to free its memory
   (`--unload-idle-after 90s`, or `off`). A tab that got input since its
   last navigation (a click, typing, a key, an upload) is never unloaded by
@@ -147,9 +161,12 @@ Limits:
   idle tabs unload after `--unload-idle-after`, and a tab that got input is
   never unloaded by that timer, so it keeps Chromium awake. Sleeping loses
   no tab: each keeps its id, URL and title, and its next call starts
-  Chromium again, loads it and says so (`reloaded`). Its cookies, storage,
-  history, console and network logs and refs are gone (cookies and storage
-  do not persist yet). The sleep itself is not announced. Every idle
+  Chromium again, loads it and says so (`reloaded`). Each session keeps its
+  cookies (session and partitioned ones included) and the localStorage of
+  the sites its tabs visited, so it stays signed in; they stay in the
+  service's memory, never on disk, and go when the session ends. History,
+  console and network logs, refs, sessionStorage, IndexedDB, Cache Storage
+  and the localStorage of embedded third-party frames are gone. The sleep itself is not announced. Every idle
   timer (tab unloading, this sleep, sessions settling) counts only time the
   machine was awake: a laptop that slept for an hour wakes with its clocks
   where they were.
@@ -167,6 +184,7 @@ at start:
 
 ```toml
 [tabs]
+freeze_after = "30s"      # --freeze-after, CLAST_BROWSER_FREEZE_AFTER; "off" never
 unload_idle_after = "90s" # --unload-idle-after, CLAST_BROWSER_UNLOAD_IDLE_AFTER
 engine_sleep_after = "off"   # --engine-sleep-after, CLAST_BROWSER_ENGINE_SLEEP_AFTER
 max_loaded = 4            # --max-loaded-tabs, CLAST_BROWSER_MAX_LOADED_TABS; "off" for no cap
@@ -181,6 +199,7 @@ exit_idle_after = "30m"   # --service-exit-idle-after, CLAST_BROWSER_SERVICE_EXI
 
 [view]
 cursor_ref_actions = "on" # "off" shows the cursor only for pointer input
+watch_fps = 5             # frames a second a watched tab sends at most; 1 to 30
 
 [journal]
 record = "all"            # --journal-record, CLAST_BROWSER_JOURNAL_RECORD; "off" disables recording
@@ -217,8 +236,9 @@ it started with. With no daemon running they show the file and the defaults.
 `set` checks the value and replaces the file in one rename, keeping its other
 keys and comments. A bad value leaves the file as it was. Startup settings
 take effect when the daemon next starts. The shell reads
-`view.cursor_ref_actions` before each ref action, and `list` and `get` show
-its current file value. See [Agent cursor](docs/agent-cursor.md).
+`view.cursor_ref_actions` before each ref action and the service reads
+`view.watch_fps` at each watch, so `list` and `get` show their current file
+values. See [Agent cursor](docs/agent-cursor.md).
 
 ## Sessions
 
@@ -233,7 +253,19 @@ clast-browser sessions list             # id state provenance agents tabs create
 clast-browser sessions end w2
 clast-browser sessions cancel-end w2
 clast-browser sessions revive w2
+clast-browser stats                     # what the browser and each session cost
 ```
+
+`stats` (owner token) prints tab-separated rows: `process pid kind cpu%
+memory` for each process Chromium lists (not its zygote or crash handler),
+`browser engine cpu% memory` for their total (`browser asleep` while no
+browser runs), `session id loaded tabs heap` and `tab session tab
+loaded|unloaded heap_used heap_total`. Sizes are bytes, `-` where the engine
+reports nothing, including a heap not read within 2 s. Values are
+estimates: CPU is sampled over 1 s (percent of one core, so above 100 on
+several), memory is proportional (Linux `Pss` + `SwapPss`), and a tab's heap
+is its renderer's, which other tabs can share. It never starts the browser
+or loads, wakes or uses a tab; `usage` is unchanged.
 
 Times are Unix milliseconds, `-` for no agent call yet. `end_session` puts
 the session in `ending` for 10 s; calls keep working and `cancel_end`
@@ -246,11 +278,25 @@ is `bad_request`.
 A session with no connected agent for `sessions.settle_after` (60 min)
 becomes `settled`: its tabs that no call used for that long unload (others
 follow with the idle unloader), and its cookies and storage stay in the
-running browser. It does not settle while a person controls one of its tabs,
-one of its tabs is being recorded, or its agent waits for the person. `revive_session` (owner only), or an
+running browser. It does not settle while a person controls or watches one of
+its tabs, one of its tabs is being recorded, or its agent waits for the person. `revive_session` (owner only), or an
 agent connecting with its token, makes it `active` again: its tabs load their
 last URLs on their next use, still signed in; unsaved form input is lost.
 `revive_session` on a session that is not settled is `bad_request`.
+
+### Watching a tab
+
+`watch` (owner only, `Client::watch`) turns a connection into a live view of
+one tab of a headless session: the same tab, nothing copied, and the agent
+keeps working in it. After the reply the service sends the tab's viewport as
+`frame` messages (a PNG and its page revision), at most `view.watch_fps` (5)
+a second and only when the page changed since the last frame, so a still
+page sends nothing. A frame the client has not read yet is replaced by the
+next, never queued. Sending anything or hanging up unwatches; the tab
+closing ends the stream with one `watch_ended` (`unknown_tab`). A watched
+session does not settle. A hosted session's tabs are already visible in its
+app: watching one is `unsupported`. Polling a screenshot at 5 fps costs the
+browser about 10% of a core on an animating 1280×800 page.
 
 ### Agent audit log
 
@@ -271,7 +317,17 @@ available. Workflow steps can include a CSS selector or navigation URL.
 Dialog answers record whether the agent accepted or dismissed the dialog.
 Values typed, filled, pasted or entered in a prompt use session-local
 placeholders such as `{value_1}`. Workflow secrets use `[secret]` across the
-session. The journal omits locator names containing a typed value and records
+session. Events and workflow steps also carry what a replay needs, each
+field only when it applies: `key` for `press`, `key_down` and `key_up`, only
+for named keys (Enter, Tab, ArrowDown and the like) and chords with
+Control, Alt or Meta, never a letter, digit or space or Shift with one;
+`option` for `select_option`, as a `{value_N}` variable; `gesture`, `origin`
+and `unit` for `pointer`; `ms` for `sleep`; and for `wait` and `assert`,
+`until` (`kind` of `text`, `url`, `visible` or `gone`, plus `text` for the
+first two, with typed values as variables and secrets as `[secret]`) and
+`timeout_ms`. A target named by a ref keeps that `ref`, which with the
+event's `revision` tells whether two events acted on the same element.
+The journal omits locator names containing a typed value and records
 only the file count for uploads. URLs default to origins. Full URLs omit
 credentials and redact known input values. URLs without a network origin are
 omitted.
@@ -283,6 +339,10 @@ file alone exceeds the cap, it keeps the newest complete lines that fit in
 half the cap. Owner reads see entries after the background writer saves them.
 `journal.record = "off"` stops new entries. Existing entries remain
 readable until they expire.
+
+A `run_saved` replay (see [Saved workflows](#saved-workflows)) produces one
+event with `name` set to the saved workflow, and the values it types join the
+session's `{value_N}` placeholders. It lists no steps.
 
 ### Asking for the person
 
@@ -882,6 +942,120 @@ belong to the workspace: another workspace's fetch answers
 was replaced (idle exit or crash). Each workspace keeps its newest 16 items,
 at most 32 MiB in all.
 
+## Saved workflows
+
+An owner picks a passing part of a recorded run and saves it as a workflow
+that replays without an agent, so repeated checks cost no model calls
+(SDK: `Client::journal_save` and `Client::run_saved`, both with the owner
+token, as a saved file holds another session's URLs and actions; a workspace
+token is `forbidden`):
+
+```sh
+clast-browser journal show w2 --json             # find the event ids
+clast-browser journal save w2 --from EV1 --to EV9 --name checkout   # [--force] to replace
+clast-browser run checkout --var value_1=Medium                    # in a workspace of its own
+clast-browser run checkout --session w2 --var value_1=Medium [--tab t3]   # no --tab: a new tab
+```
+
+`journal save` reads the session's retained events from `--from` to `--to`
+(both included) and writes `<state-dir>/workflows/<name>.json` (directory
+0700, file 0600; the name is 1 to 64 of `a-z`, `0-9`, `_` and `-`, not
+starting with `_` or `-`). It prints the path, the step count and the
+variables and secrets a replay needs. It keeps nothing the journal does not
+hold: typed values and select options stay `{value_N}` variables, and
+`[secret]` values become `secret_N` references.
+
+```json
+{
+	"version": 1,
+	"name": "checkout",
+	"source": { "session": "w2", "from": "EV1", "to": "EV9" },
+	"variables": ["value_1"],
+	"secrets": [],
+	"steps": [
+		{ "step": "navigate", "url": "http://127.0.0.1:8000/shop.html", "post": { "url": "http://127.0.0.1:8000/shop.html" } },
+		{
+			"step": "select_option",
+			"candidates": [{ "test_id": "size" }, { "role": "combobox", "name": "Size" }],
+			"option": "{value_1}",
+			"post": { "visible": [{ "css": "#buy" }] }
+		},
+		{ "step": "click", "candidates": [{ "css": "#buy" }] }
+	]
+}
+```
+
+- Steps are today's workflow steps, with `candidates` in place of `ref` or
+  `selector`, plus `back`, `forward` and `reload`. A candidate is a
+  `test_id` (the page's `data-testid`, `data-test` or `data-cy`; saved only
+  when it has no whitespace and fewer than 64 characters, since the engine
+  collapses and cuts what it records), a `css`
+  selector, or a `role` with its exact `name` (found in a fresh snapshot of
+  the tab), in that order. The journal's records give the candidates; a step
+  whose target has none makes the save fail, naming the event.
+- A step's `post` is what must hold before the next step: the page URL of
+  the next event when it acted on a page (the URL must contain it), else an
+  element of the next event's target is visible (at least one match: that
+  the target is the one element is for the step that acts on it to judge).
+  The last step takes it from the first retained event after `--to` on the
+  same tab, if any. A navigation's own URL is never one, as it says where the
+  page goes. When the journal shows the next event acting on another element
+  than this step did (its target's `ref` or the event's `revision` differs),
+  the post is `{ "visible": [...], "another": true }`: the match must not be
+  the element the step acted on, and that holds in place of a URL post when
+  the URL stayed the same. So a wizard whose pages share a test id at one URL
+  waits for the next page's button instead of clicking the same one twice,
+  while a step that acted on the same element again (an Add button pressed
+  twice) waits as before. A candidate whose first match is still the acted
+  element does not count, even if it matches more.
+- Save converts `navigate`, `open_tab` with a URL, `click`, `type`, `fill`,
+  `press` (only a recorded named key or Control, Alt or Meta chord),
+  `paste`, `select_option`, `pointer` (not `down`, `move` or `up`), `back`,
+  `forward`, `reload`, and the steps of a `workflow` event. It fails naming
+  the event for anything else (`upload`, `answer_dialog`, `key_down`,
+  `key_up`, picks), and for events from more than one tab. A navigation the
+  journal recorded as an origin only (`journal.full_urls` is off by default)
+  is saved as `"url": "{url_1}"`, one `url_N` variable per origin, which
+  `journal save` lists and prints; pass `--var url_1=https://...` at replay.
+  A replay that omits it stops at that step, as for any variable.
+- `run` replays on one tab and answers a workflow's receipt, with the failing
+  step and a snapshot. With `--session ID` it runs in that workspace (on
+  `--tab`, or a new tab); without, in a workspace of its own that it ends
+  after printing the receipt. Each element step tries every candidate. A
+  candidate counts only when it matches exactly one element, as workflow
+  selectors do. If the counting candidates name different elements, the step
+  stops with `ambiguous_match` before any input; so it does when a candidate
+  before the chosen one now matches several elements (a stronger locator
+  became ambiguous: a page change), though a unique stronger one beside an
+  ambiguous role and name is fine. If none counts it is `no_match`, or
+  `ambiguous_match` when one matched several. A failed post-condition (5 s)
+  stops at its step with `timeout`. A variable the call omits stops the run at
+  the first step that needs it with `bad_request`, after the earlier steps ran;
+  one the file does not list is `bad_request` before any step runs. Secrets
+  (`--var secret_N=VALUE`) behave as a workflow's secrets do. Nothing in the
+  file is rewritten, and a run follows the same holds and takeover rules as a
+  workflow. The owner reads a replay's evidence with `Op::Evidence` naming its
+  `session` (SDK: `Client::session_evidence`); `run` prints a failed run's
+  snapshot that way, as untrusted page text. A repeated key in a saved file is refused, and so is a `workflows`
+  directory that is a symlink or not the service user's own. MCP exposes it
+  as `run_saved` (`name`, `vars`, `secrets`, optional `tab`), owner only: it
+  works for an MCP server that minted or resumed its own workspace with the
+  owner token and answers `forbidden` for one given `CLAST_BROWSER_TOKEN` or
+  admitted through a join. It returns the receipt and, for a failed step, the
+  snapshot taken then. It takes no action id: the replay runs on another
+  connection than the workspace's, so `receipt` could not find it.
+- Saved files persist until you delete them: there is no retention or
+  expiry. They hold what the journal holds, and so full URLs (paths and
+  queries) when `journal.full_urls` is on; treat the `workflows` directory
+  like the journal.
+- Known limits. A step whose only candidate is a role and name can click a
+  stale but unique match: another element that now has that role and name.
+  Post-conditions are a URL or "the next target exists". On a single-page
+  app whose framework reuses the same element for the next page, the
+  recording sees one element, so the post cannot tell the page before the
+  step from the page after it. Nor can it for a step recorded with a
+  selector instead of a ref, which the journal keeps no ref for.
+
 ## Action receipts
 
 A change can carry an action id the client picks, so a lost reply does not
@@ -1218,6 +1392,26 @@ on the same socket, `host_hello`), receives each engine call as a `host_call`
 `view`, `picked`, ...). The app's own client uses the host token too; agents
 use the workspace token or a grant. One host per workspace: a second gets
 `host_taken`. `docs/view-hosting.md` has the design.
+
+### Firefox workspaces
+
+On Linux an owner can create a workspace on the pinned Firefox with
+`create_workspace{engine: "firefox"}` (SDK: `Client::create_firefox_workspace`).
+Agents use it like any workspace: open, navigate, snapshot, click, type, fill,
+press, select_option, screenshot, console and network work, and replies name
+the engine `firefox` in their identity. Every other operation (pointer, paste,
+upload, dialogs, history, picking, notes markers, Chromium trace and recording)
+answers `unsupported`. On other systems the whole engine answers `unsupported`.
+
+It is a hosted workspace whose host the service starts itself: a
+`clast-browser firefox-host` process runs Firefox headless over WebDriver BiDi
+and connects with the workspace's host token, which the reply leaves empty so
+no client can host it. The first workspace downloads Firefox (see
+[docs/firefox.md](docs/firefox.md)); the create call waits up to 60 seconds for
+the host to attach and otherwise answers an error and cleans up. When Firefox
+or the host process dies, the workspace ends: its calls answer
+`host_unavailable` at once, and the host process and Firefox are stopped. Ending
+the workspace or the service stops them too.
 
 ### Joining by approval
 

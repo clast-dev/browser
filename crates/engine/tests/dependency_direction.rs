@@ -19,6 +19,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-engine", &[]),
     ("clast-browser-engine-chromium", &["clast-browser-engine"]),
     ("clast-browser-engine-webkit", &["clast-browser-engine"]),
+    ("clast-browser-engine-firefox", &["clast-browser-engine"]),
     (
         "clast-browser-engine-hosted",
         &["clast-browser-engine", "clast-browser-protocol"],
@@ -30,6 +31,11 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "clast-browser-engine",
             "clast-browser-engine-chromium",
             "clast-browser-engine-hosted",
+            // A Firefox workspace's host process (`firefox-host`) is the
+            // service's own binary: it runs the engine and speaks the host
+            // role of the SDK.
+            "clast-browser-engine-firefox",
+            "clast-browser-sdk",
         ],
     ),
     ("clast-browser-sdk", &["clast-browser-protocol"]),
@@ -54,24 +60,26 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "clast-browser-mcp",
         ],
     ),
+    // The settings view (#27) edits the cursor's settings file directly.
     (
         "clast-browser-shell",
-        &["clast-browser-sdk", "clast-browser-view"],
+        &[
+            "clast-browser-sdk",
+            "clast-browser-view",
+            "clast-browser-cursor",
+        ],
     ),
     // The memory bench (#613) drives running daemons as a client.
     ("clast-browser-bench", &["clast-browser-sdk"]),
 ];
 
 /// Extra workspace crates allowed as dev-dependencies only: the service's
-/// tests drive it through the SDK, fake engine and native view host. The MCP
+/// tests drive it with a fake engine and the native view host. The MCP
 /// adapter's and the CLI's tests run a real service in-process. The view's
 /// tests check its host hello against what the hosted backend accepts (#947).
 const DEV_ONLY: &[(&str, &[&str])] = &[
     ("clast-browser-view", &["clast-browser-engine-hosted"]),
-    (
-        "clast-browser-service",
-        &["clast-browser-sdk", "clast-browser-view"],
-    ),
+    ("clast-browser-service", &["clast-browser-view"]),
     (
         "clast-browser-mcp",
         &[
@@ -81,6 +89,11 @@ const DEV_ONLY: &[(&str, &[&str])] = &[
         ],
     ),
     ("clast-browser-cli", &["clast-browser-engine"]),
+    // Its tests install Firefox in the cache directory Chromium uses.
+    (
+        "clast-browser-engine-firefox",
+        &["clast-browser-engine-chromium"],
+    ),
 ];
 
 fn dev_only(name: &str) -> &'static [&'static str] {

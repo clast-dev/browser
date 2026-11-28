@@ -15,8 +15,10 @@ use std::time::Duration;
 pub mod fake;
 pub mod geometry;
 mod keys;
+mod page_json;
 
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
+pub use page_json::{from_page_json, replace_lone_surrogates};
 
 /// Opaque tab id, unique within its context.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -166,6 +168,9 @@ pub enum Capability {
     /// Read the label, text and test id of the element behind a ref
     /// ([`Context::describe`]).
     Describe,
+    /// Report the engine's processes and its tabs' heaps
+    /// ([`Engine::process_stats`], [`Context::tab_stats`]).
+    Stats,
 }
 
 impl Capability {
@@ -200,6 +205,7 @@ impl Capability {
             Capability::SelectTab => "select_tab",
             Capability::Pointer => "pointer",
             Capability::Describe => "describe",
+            Capability::Stats => "stats",
         }
     }
 }
@@ -511,6 +517,30 @@ pub struct Usage {
     pub max_loaded_tabs: Option<usize>,
 }
 
+/// One process of a running engine ([`Engine::process_stats`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessStats {
+    pub pid: u32,
+    /// As the engine names it: `browser`, `renderer`, `GPU`, …
+    pub kind: String,
+    /// Percent of one core over the sample; `None` where the engine cannot
+    /// tell.
+    pub cpu_percent: Option<f64>,
+    /// Proportional memory: pages shared with other processes count in
+    /// part. `None` where the platform's figure is not read yet.
+    pub memory_bytes: Option<u64>,
+}
+
+/// One tab's cost ([`Context::tab_stats`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabStats {
+    pub loaded: bool,
+    /// The JavaScript heap of the tab's renderer, which other tabs in the
+    /// same process share. `None` for an unloaded tab.
+    pub js_heap_used_bytes: Option<u64>,
+    pub js_heap_total_bytes: Option<u64>,
+}
+
 /// A context's tabs across an engine sleep ([`Context::carry`]).
 #[derive(Debug, Clone, Default)]
 pub struct Carried {
@@ -518,6 +548,28 @@ pub struct Carried {
     pub tabs: Vec<(TabId, TabInfo, u64)>,
     /// The number the next tab id counts on from.
     pub next_tab: u64,
+    /// The context's cookies and site storage, so its logins survive.
+    pub site_data: SiteData,
+}
+
+/// A context's cookies and localStorage across an engine sleep, in the form
+/// of the engine that saved them; only that engine reads them. They hold
+/// credentials: kept in memory only, and `Debug` shows counts, not values.
+#[derive(Clone, Default, PartialEq)]
+pub struct SiteData {
+    /// Every cookie, session cookies included, as the engine reports it.
+    pub cookies: Vec<serde_json::Value>,
+    /// Each origin's localStorage items, in no particular order.
+    pub local_storage: Vec<(String, Vec<(String, String)>)>,
+}
+
+impl std::fmt::Debug for SiteData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SiteData")
+            .field("cookies", &self.cookies.len())
+            .field("local_storage_origins", &self.local_storage.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -772,6 +824,12 @@ pub trait Engine: Send + Sync + 'static {
     /// its contexts can do nothing more. The service then starts another.
     fn exited(&self) -> bool {
         false
+    }
+
+    /// Each of the browser's processes, with CPU sampled over about one
+    /// second. Never starts a page or wakes a tab.
+    fn process_stats(&self) -> impl Future<Output = Result<Vec<ProcessStats>>> + Send {
+        async { Err(EngineError::Unsupported(Capability::Stats)) }
     }
 }
 
@@ -1043,9 +1101,29 @@ pub trait Context: Send + Sync + 'static {
         async { Ok(Vec::new()) }
     }
 
+    /// Freezes every loaded tab that no call has used for `idle` and that no
+    /// call is using now, so its page stops running timers, animation
+    /// frames and scripts; a tab that records, traces, picks, holds keys
+    /// down or shows a dialog stays awake. A frozen tab keeps its page
+    /// state, and the next operation that needs its page wakes it first.
+    /// Returns the tabs it froze.
+    fn freeze_idle(&self, idle: Duration) -> impl Future<Output = Result<Vec<TabId>>> + Send {
+        let _ = idle;
+        async { Ok(Vec::new()) }
+    }
+
+    /// Wakes the tab if [`Context::freeze_idle`] froze it, for work that
+    /// needs the page running without a call on it (a workflow's sleep, a
+    /// person taking over). Does nothing for an unloaded or awake tab.
+    fn wake(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Ok(()) }
+    }
+
     /// What this context hands to a context of the next engine when its
-    /// engine sleeps ([`Context::adopt_unloaded`]). For an engine that can
-    /// unload tabs ([`Capability::Budget`]).
+    /// engine sleeps ([`Context::adopt_unloaded`]): its tabs and its
+    /// [`SiteData`]. Fails rather than leave out site data it could not
+    /// read. For an engine that can unload tabs ([`Capability::Budget`]).
     fn carry(&self) -> impl Future<Output = Result<Carried>> + Send {
         async { Err(EngineError::Unsupported(Capability::Budget)) }
     }
@@ -1056,8 +1134,9 @@ pub trait Context: Send + Sync + 'static {
     /// Neither tab ids nor a tab's ref numbers are handed out again, those
     /// of tabs closed before the exit included. Their recorded console and
     /// network entries start empty; the first operation that needs a page
-    /// loads it again, as for any unloaded tab. For an engine that can
-    /// unload tabs ([`Capability::Budget`]).
+    /// loads it again, as for any unloaded tab. The carried site data is in
+    /// place before any of them loads. For an engine that can unload tabs
+    /// ([`Capability::Budget`]).
     fn adopt_unloaded(&self, carried: Carried) -> impl Future<Output = Result<()>> + Send {
         let _ = carried;
         async { Err(EngineError::Unsupported(Capability::Budget)) }
@@ -1160,6 +1239,12 @@ pub trait Context: Send + Sync + 'static {
     /// The context's loaded and unloaded tabs and its cap.
     fn usage(&self) -> impl Future<Output = Result<Usage>> + Send {
         async { Err(EngineError::Unsupported(Capability::Budget)) }
+    }
+
+    /// Every tab with its heap, in the order they were opened. Reads loaded
+    /// tabs as they are: it neither loads, wakes nor counts as a use.
+    fn tab_stats(&self) -> impl Future<Output = Result<Vec<(TabId, TabStats)>>> + Send {
+        async { Err(EngineError::Unsupported(Capability::Stats)) }
     }
 
     /// The first element in the tab's current document that matches the CSS

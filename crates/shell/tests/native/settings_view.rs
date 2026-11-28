@@ -1,0 +1,493 @@
+//! #27: the settings gear stays at the sidebar's foot however many tabs it
+//! lists and however narrow it is, and an agent-cursor value changed in the
+//! view reaches the next cursor without a restart.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clast_browser_sdk::{Client, Gesture, Origin, Snapshot, Tab, Unit};
+use clast_browser_shell::{AGENT_CURSOR_FILE, Shell, open_shell};
+use gpui::{AppContext as _, AsyncApp, Entity, Window, WindowHandle};
+use gpui_component::Root;
+use objc2::{
+    MainThreadMarker,
+    rc::Retained,
+    runtime::{AnyClass, NSObjectProtocol as _},
+};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow};
+use objc2_foundation::{NSPoint, NSSize, NSString};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+type ShellWindow = WindowHandle<Root>;
+
+/// The window's content size: 50 tabs overflow its sidebar.
+const WINDOW: (f64, f64) = (740., 520.);
+/// The sidebar's default and narrowest widths, and its rail.
+const SIDEBAR_WIDTH: f64 = 200.;
+const NARROWEST: f64 = 160.;
+const RAIL: f64 = 52.;
+/// The gear's row is 36 points tall at the sidebar's foot.
+const GEAR_FROM_BOTTOM: f64 = 18.;
+/// A page that is one large button, for the agent's pointer.
+const PAD: &str =
+    "data:text/html,%3Cbutton%20style%3D%22width%3A400px%3Bheight%3A300px%22%3EPad%3C%2Fbutton%3E";
+
+fn chrome(window: &Window) -> &NSView {
+    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).unwrap().as_raw()
+    else {
+        panic!("the native harness needs an AppKit window");
+    };
+    // SAFETY: GPUI owns the live AppKit view for this window borrow.
+    unsafe { handle.ns_view.cast::<NSView>().as_ref() }
+}
+
+async fn wait_for<T>(
+    cx: &mut AsyncApp,
+    label: &str,
+    mut check: impl FnMut(&mut AsyncApp) -> Option<T>,
+) -> T {
+    for _ in 0..800 {
+        if let Some(result) = check(cx) {
+            return result;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    panic!("timed out waiting for {label}");
+}
+
+async fn delay(cx: &mut AsyncApp, time: Duration) {
+    cx.background_executor().timer(time).await;
+}
+
+/// A click at `(x, y)` points from the view's top-left corner.
+fn click(view: &NSView, x: f64, y: f64) {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let window = view.window().unwrap();
+    let y = if view.isFlipped() {
+        y
+    } else {
+        view.bounds().size.height - y
+    };
+    let point = view.convertPoint_toView(NSPoint::new(x, y), None);
+    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 1, 1, 1.,
+        )
+        .unwrap();
+        app.sendEvent(&event);
+    }
+}
+
+/// A left-button drag in `view`'s points, as AppKit delivers one.
+fn drag(view: &NSView, from: (f64, f64), to: (f64, f64)) {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let window = view.window().unwrap();
+    let at = |(x, y): (f64, f64)| {
+        let y = if view.isFlipped() {
+            y
+        } else {
+            view.bounds().size.height - y
+        };
+        view.convertPoint_toView(NSPoint::new(x, y), None)
+    };
+    let steps = [
+        (NSEventType::LeftMouseDown, from),
+        (
+            NSEventType::LeftMouseDragged,
+            ((from.0 + to.0) / 2., (from.1 + to.1) / 2.),
+        ),
+        (NSEventType::LeftMouseDragged, to),
+        (NSEventType::LeftMouseUp, to),
+    ];
+    for (kind, point) in steps {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, at(point), NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 1, 1, 1.,
+        )
+        .unwrap();
+        app.sendEvent(&event);
+    }
+}
+
+/// ⌃⌘S, which collapses the sidebar to its rail and back.
+fn toggle_sidebar(window: &NSWindow) {
+    let chars = NSString::from_str("s");
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown,
+        NSPoint::ZERO,
+        NSEventModifierFlags::Control | NSEventModifierFlags::Command,
+        0.,
+        window.windowNumber(),
+        None,
+        &chars,
+        &chars,
+        false,
+        1,
+    )
+    .unwrap();
+    if crate::native_focus::focus_tests_enabled() {
+        NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
+    } else if !window.performKeyEquivalent(&event) {
+        window.firstResponder().unwrap().keyDown(&event);
+    }
+}
+
+/// Save the window to `$CLAST_SHELL_CAPTURE_DIR/<name>.png` for PR evidence.
+async fn capture(cx: &mut AsyncApp, window: &NSWindow, name: &str) {
+    let Some(dir) = std::env::var_os("CLAST_SHELL_CAPTURE_DIR") else {
+        return;
+    };
+    // Let GPUI and WebKit draw the change first.
+    delay(cx, Duration::from_millis(500)).await;
+    let path = PathBuf::from(dir).join(format!("{name}.png"));
+    let status = std::process::Command::new("screencapture")
+        .args(["-x", "-o", "-l", &window.windowNumber().to_string()])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "screencapture {name}: {status}");
+}
+
+fn settings_open(cx: &mut AsyncApp, shell: &Entity<Shell>) -> bool {
+    cx.read_entity(shell, |shell, _| shell.settings_are_open())
+}
+
+fn tab_count(cx: &mut AsyncApp, shell: &Entity<Shell>) -> usize {
+    cx.read_entity(shell, |shell, _| shell.frame().tabs().len())
+}
+
+/// A click at the foot of a sidebar `width` points wide opens the settings
+/// view, and a second one there returns to the tabs.
+async fn gear_at_foot(
+    cx: &mut AsyncApp,
+    chrome: &NSView,
+    shell: &Entity<Shell>,
+    width: f64,
+    name: &str,
+) {
+    let native = chrome.window().unwrap();
+    capture(cx, &native, name).await;
+    let foot = chrome.bounds().size.height - GEAR_FROM_BOTTOM;
+    assert!(!settings_open(cx, shell));
+    click(chrome, width / 2., foot);
+    wait_for(
+        cx,
+        &format!("the gear at the foot opens settings ({name})"),
+        |cx| settings_open(cx, shell).then_some(()),
+    )
+    .await;
+    click(chrome, width / 2., foot);
+    wait_for(
+        cx,
+        &format!("the same spot returns to the tabs ({name})"),
+        |cx| (!settings_open(cx, shell)).then_some(()),
+    )
+    .await;
+    println!("ok settings_gear_at_sidebar_foot ({name})");
+}
+
+fn cursor_overlay(chrome: &NSView) -> Option<Retained<NSView>> {
+    let overlay = AnyClass::get(c"ClastAgentCursorOverlay")?;
+    chrome
+        .subviews()
+        .to_vec()
+        .into_iter()
+        .find(|view| view.isKindOfClass(overlay))
+}
+
+fn snapshot_ref<'a>(snapshot: &'a Snapshot, node: &str) -> &'a str {
+    snapshot
+        .content
+        .text
+        .lines()
+        .filter(|line| line.contains(node))
+        .find_map(|line| line.split_once("[ref=")?.1.split_once(']').map(|(r, _)| r))
+        .unwrap_or_else(|| panic!("missing ref for {node} in {:?}", snapshot.content.text))
+}
+
+/// A page titled "Tab `n`". Blank tabs would show the new-tab page, which
+/// lists this machine's dev servers in the captures.
+fn tab_page(n: usize) -> String {
+    format!("data:text/html,%3Ctitle%3ETab%20{n}%3C%2Ftitle%3E")
+}
+
+/// Opens tabs `numbers`; tab 1 is the launch tab, which is navigated.
+async fn open_tabs(
+    agent: &mut Option<Client>,
+    runtime: &tokio::runtime::Runtime,
+    numbers: std::ops::RangeInclusive<usize>,
+) {
+    let mut client = agent.take().unwrap();
+    let client = runtime
+        .spawn(async move {
+            for n in numbers {
+                if n == 1 {
+                    let launch = client.list_tabs().await.unwrap().remove(0).tab;
+                    client.navigate(&launch, &tab_page(n)).await.unwrap();
+                } else {
+                    client.open_tab(Some(&tab_page(n))).await.unwrap();
+                }
+            }
+            client
+        })
+        .await
+        .unwrap();
+    *agent = Some(client);
+}
+
+async fn check_settings_view(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: Entity<Shell>,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    // An occluded GPUI window does not draw.
+    native.orderFrontRegardless();
+    native.setContentSize(NSSize::new(WINDOW.0, WINDOW.1));
+    let token = wait_for(cx, "the shell to connect to a hosted workspace", |cx| {
+        cx.read_entity(&shell, |shell, _| {
+            shell.workspace_token().map(str::to_owned)
+        })
+    })
+    .await;
+    wait_for(cx, "the launch tab", |cx| {
+        (tab_count(cx, &shell) == 1).then_some(())
+    })
+    .await;
+    let agent_socket = socket.clone();
+    let mut agent = Some(
+        runtime
+            .spawn(async move { Client::connect(agent_socket, &token).await.unwrap() })
+            .await
+            .unwrap(),
+    );
+
+    // 5 and 50 tabs: the list grows, and with 50 it scrolls above the gear.
+    open_tabs(&mut agent, runtime, 1..=5).await;
+    wait_for(cx, "5 tabs", |cx| {
+        (tab_count(cx, &shell) == 5).then_some(())
+    })
+    .await;
+    gear_at_foot(cx, &chrome, &shell, SIDEBAR_WIDTH, "gear-5-tabs").await;
+    open_tabs(&mut agent, runtime, 6..=50).await;
+    wait_for(cx, "50 tabs", |cx| {
+        (tab_count(cx, &shell) == 50).then_some(())
+    })
+    .await;
+    gear_at_foot(cx, &chrome, &shell, SIDEBAR_WIDTH, "gear-50-tabs").await;
+
+    // The narrowest sidebar: a drag past its minimum stops there.
+    drag(&chrome, (SIDEBAR_WIDTH, 200.), (40., 200.));
+    gear_at_foot(cx, &chrome, &shell, NARROWEST, "gear-50-tabs-narrowest").await;
+    toggle_sidebar(&native);
+    wait_for(cx, "⌃⌘S to collapse the sidebar to its rail", |cx| {
+        cx.read_entity(&shell, |shell, _| shell.sidebar_is_collapsed())
+            .then_some(())
+    })
+    .await;
+    gear_at_foot(cx, &chrome, &shell, RAIL, "gear-50-tabs-rail").await;
+    toggle_sidebar(&native);
+    wait_for(cx, "⌃⌘S to expand it again", |cx| {
+        (!cx.read_entity(&shell, |shell, _| shell.sidebar_is_collapsed())).then_some(())
+    })
+    .await;
+    drag(&chrome, (NARROWEST, 200.), (SIDEBAR_WIDTH, 200.));
+
+    // No tabs at all.
+    let client = agent.take().unwrap();
+    agent = Some(
+        runtime
+            .spawn(async move {
+                let mut client = client;
+                for tab in client.list_tabs().await.unwrap() {
+                    client.close_tab(&tab.tab).await.unwrap();
+                }
+                client
+            })
+            .await
+            .unwrap(),
+    );
+    wait_for(cx, "no tabs", |cx| {
+        (tab_count(cx, &shell) == 0).then_some(())
+    })
+    .await;
+    gear_at_foot(cx, &chrome, &shell, SIDEBAR_WIDTH, "gear-0-tabs").await;
+
+    agent_cursor_follows_the_view(
+        cx,
+        window,
+        &chrome,
+        &shell,
+        &socket,
+        agent.take().unwrap(),
+        runtime,
+    )
+    .await;
+}
+
+/// The agent hovers the pad; returns the client.
+async fn hover(runtime: &tokio::runtime::Runtime, client: Client, tab: Tab, x: f64) -> Client {
+    runtime
+        .spawn(async move {
+            let mut client = client;
+            let snapshot = client.snapshot(&tab).await.unwrap();
+            let pad = snapshot_ref(&snapshot, "button \"Pad\"").to_owned();
+            client
+                .pointer(
+                    &tab,
+                    &pad,
+                    Gesture::Hover { x, y: 120. },
+                    Origin::Border,
+                    Unit::Px,
+                )
+                .await
+                .unwrap();
+            client
+        })
+        .await
+        .unwrap()
+}
+
+async fn agent_cursor_follows_the_view(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    chrome: &NSView,
+    shell: &Entity<Shell>,
+    socket: &std::path::Path,
+    client: Client,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let native = chrome.window().unwrap();
+    let file = socket.parent().unwrap().join(AGENT_CURSOR_FILE);
+    let (client, tab) = runtime
+        .spawn(async move {
+            let mut client = client;
+            let tab = client.open_tab(Some(PAD)).await.unwrap();
+            client.select_tab(&tab).await.unwrap();
+            (client, tab)
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the pad tab to be active", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            shell
+                .frame()
+                .active()
+                .and_then(|row| (row.tab == tab && !row.loading).then_some(()))
+        })
+    })
+    .await;
+    let client = hover(runtime, client, tab.clone(), 100.).await;
+    let size = |cx: &mut AsyncApp| {
+        cx.read_entity(shell, |shell, _| {
+            shell
+                .agent_cursor_settings()
+                .map(|settings| settings.visibility.size_px)
+        })
+    };
+    let before = wait_for(cx, "the cursor to draw with the default size", |cx| {
+        size(cx).filter(|&size| size == 26.)
+    })
+    .await;
+    let overlay = wait_for(cx, "the overlay to show the cursor", |_| {
+        cursor_overlay(chrome).filter(|overlay| !overlay.isHidden())
+    })
+    .await;
+    capture(cx, &native, "agent-cursor-before").await;
+
+    // The view's slider, moved as an arrow key moves it, writes the file.
+    let foot = chrome.bounds().size.height - GEAR_FROM_BOTTOM;
+    click(chrome, SIDEBAR_WIDTH / 2., foot);
+    wait_for(cx, "the gear to open settings", |cx| {
+        settings_open(cx, shell).then_some(())
+    })
+    .await;
+    let moved = window
+        .update(cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.step_cursor_slider("visibility.size_px", 18., window, cx)
+            })
+        })
+        .unwrap();
+    assert!(moved, "the view has a Size slider");
+    // The settings view covers the page, and its cursor with it.
+    wait_for(cx, "the cursor to hide under the settings view", |_| {
+        overlay.isHidden().then_some(())
+    })
+    .await;
+    let written = wait_for(cx, "the view to write agent-cursor.json", |_| {
+        let json = std::fs::read_to_string(&file).ok()?;
+        let settings = clast_browser_cursor::Settings::from_json(&json).ok()?;
+        (settings.visibility.size_px > 40.).then_some(settings.visibility.size_px)
+    })
+    .await;
+    capture(cx, &native, "settings-agent-cursor").await;
+
+    // Back to the tabs: the next cursor draws with the new size, from the
+    // same service and window.
+    click(chrome, SIDEBAR_WIDTH / 2., foot);
+    wait_for(cx, "the tabs to come back", |cx| {
+        (!settings_open(cx, shell)).then_some(())
+    })
+    .await;
+    let _client = hover(runtime, client, tab, 140.).await;
+    wait_for(cx, "the next cursor to draw with the view's size", |cx| {
+        size(cx).filter(|&size| size == written)
+    })
+    .await;
+    assert!(!overlay.isHidden(), "the cursor is back over its page");
+    capture(cx, &native, "agent-cursor-after").await;
+    println!("ok cursor_value_from_the_view_reaches_the_next_cursor ({before} to {written})");
+}
+
+pub(crate) fn run() {
+    let focus_tests = crate::native_focus::focus_tests_enabled();
+    let activation_watch = (!focus_tests).then(crate::native_focus::ActivationWatch::start);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
+    let socket = endpoint.socket.clone();
+
+    gpui_platform::application()
+        .with_assets(clast_browser_shell::ShellAssets)
+        .run(move |cx| {
+            let window = open_shell(cx, runtime.handle(), Ok(endpoint), focus_tests);
+            let shell = window
+                .update(cx, |root, _, _| {
+                    root.view().clone().downcast().ok().unwrap()
+                })
+                .unwrap();
+            if focus_tests {
+                cx.activate(true);
+            }
+            cx.spawn(async move |cx| {
+                let result = {
+                    let mut test = std::pin::pin!(async {
+                        check_settings_view(cx, window, shell, socket, &runtime).await;
+                        if let Some(watch) = &activation_watch {
+                            watch.assert_inactive();
+                        }
+                    });
+                    std::future::poll_fn(|cx| {
+                        catch_unwind(AssertUnwindSafe(|| test.as_mut().poll(cx))).map_or_else(
+                            |panic| std::task::Poll::Ready(Err(panic)),
+                            |poll| poll.map(Ok),
+                        )
+                    })
+                    .await
+                };
+                drop(daemon);
+                if result.is_err() {
+                    std::process::exit(1);
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+}

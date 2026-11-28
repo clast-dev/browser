@@ -1,0 +1,440 @@
+//! Firefox workspaces: a hosted workspace whose host is a process the
+//! service starts itself. `clast-browser firefox-host` runs the pinned
+//! Firefox (`docs/firefox.md`) and serves the workspace's calls over the
+//! ordinary host connection ([`clast_browser_sdk::host`]); the service stays
+//! the one authority for tab ids, revisions and notes, as for any host.
+//!
+//! The host's end is [`run`]; the service's is [`Launcher`] and
+//! [`HostProcess`].
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use base64::Engine as _;
+use clast_browser_engine::{
+    Area as EngineArea, Capability, Chord, Context, Engine, EngineError, TabId,
+};
+use clast_browser_engine_firefox::{CAPABILITIES, Firefox, FirefoxContext, ensure_firefox};
+use clast_browser_protocol::{Area, LoadState, NetworkRequest, monotonic_now_ms};
+use clast_browser_sdk::host::{
+    Host, HostCall, HostConsoleMessage, HostEvent, HostOp, HostResult, HostSender,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
+
+/// How long a host gets to start Firefox (a first run downloads it) and
+/// attach, before the workspace is refused.
+pub(crate) const ATTACH_WITHIN: Duration = Duration::from_secs(60);
+/// How long a host gets to exit after SIGTERM before it is killed.
+const TERMINATE_WITHIN: Duration = Duration::from_secs(5);
+
+/// How the service starts a Firefox workspace's host.
+#[derive(Clone)]
+pub(crate) struct Launcher {
+    pub exe: PathBuf,
+    pub socket: PathBuf,
+    pub cache_dir: PathBuf,
+}
+
+/// A running host process. Dropping it ends the process: SIGTERM, then
+/// SIGKILL, and the process is reaped.
+pub(crate) struct HostProcess {
+    _kill: oneshot::Sender<()>,
+}
+
+impl Launcher {
+    /// Starts the host for the workspace whose host token is `token`.
+    /// `exited` runs once the process is gone, however it ended.
+    pub(crate) async fn spawn(
+        &self,
+        token: &str,
+        exited: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<HostProcess> {
+        let mut child = Command::new(&self.exe)
+            .arg("firefox-host")
+            .arg("--socket")
+            .arg(&self.socket)
+            .arg("--cache-dir")
+            .arg(&self.cache_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        // The token goes over stdin, not argv or the environment, so no
+        // process list shows it and Firefox does not inherit it.
+        let mut stdin = child.stdin.take().expect("piped");
+        let sent = stdin.write_all(format!("{token}\n").as_bytes()).await;
+        drop(stdin);
+        if let Err(e) = sent {
+            let _ = child.kill().await;
+            return Err(e);
+        }
+        let (kill, killed) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = child.wait() => {}
+                _ = killed => terminate(&mut child).await,
+            }
+            exited();
+        });
+        Ok(HostProcess { _kill: kill })
+    }
+}
+
+/// SIGTERM, so the host stops Firefox itself; SIGKILL after a grace.
+async fn terminate(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        // SAFETY: kill(2) on a process this task has not yet reaped.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+    if tokio::time::timeout(TERMINATE_WITHIN, child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
+}
+
+/// `clast-browser firefox-host`: runs Firefox for the workspace whose host
+/// token arrives on stdin, until the service hangs up or Firefox exits.
+pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String> {
+    let mut token = String::new();
+    std::io::stdin()
+        .read_line(&mut token)
+        .map_err(|e| format!("host token: {e}"))?;
+    let token = token.trim();
+    let exe = tokio::task::spawn_blocking(move || ensure_firefox(&cache_dir))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("firefox: {e}"))?;
+    let firefox = Firefox::launch(&exe)
+        .await
+        .map_err(|e| format!("start firefox: {e}"))?;
+    let context = firefox
+        .create_context()
+        .await
+        .map_err(|e| format!("firefox context: {e}"))?;
+    let names: Vec<&str> = CAPABILITIES.iter().map(|c| c.name()).collect();
+    let (mut calls, sender) = Host::connect(socket, token, "firefox", &names)
+        .await
+        .map_err(|e| format!("attach: {e}"))?;
+    let mut session = Session {
+        context,
+        sender,
+        tabs: HashMap::new(),
+    };
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| format!("signal handler: {e}"))?;
+    let mut watch = tokio::time::interval(Duration::from_millis(250));
+    let ended = loop {
+        tokio::select! {
+            call = calls.next_call() => match call.map_err(|e| e.to_string())? {
+                Some(call) => session.answer(call).await.map_err(|e| e.to_string())?,
+                None => break Ok(()),
+            },
+            _ = watch.tick() => if firefox.exited() {
+                break Err("firefox exited".to_owned());
+            },
+            _ = term.recv() => break Ok(()),
+        }
+    };
+    // Stops Firefox: its process ends with the engine, whose kill task needs
+    // the runtime a moment longer.
+    drop(session);
+    drop(firefox);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ended
+}
+
+/// How long before a call's deadline the host stops waiting for Firefox, so
+/// its reply still reaches the service in time.
+const REPLY_MARGIN: Duration = Duration::from_millis(500);
+
+/// How long `call` may run: until the earliest of its deadlines (from
+/// receipt, on the shared monotonic clock, on the wall clock), so time it
+/// spent unread behind another call counts, less [`REPLY_MARGIN`].
+fn budget(call: &HostCall) -> Duration {
+    let mut left = Duration::from_millis(call.remaining_ms).saturating_sub(call.received.elapsed());
+    if let (Some(deadline), Some(now)) = (call.deadline_mono_ms, monotonic_now_ms()) {
+        left = left.min(Duration::from_millis(deadline.saturating_sub(now)));
+    }
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    left = left.min(Duration::from_millis(
+        call.deadline_unix_ms.saturating_sub(wall),
+    ));
+    left.saturating_sub(REPLY_MARGIN)
+}
+
+/// What the service was last told of a tab.
+struct Seen {
+    url: String,
+    title: String,
+    revision: u64,
+}
+
+struct Tab {
+    page: TabId,
+    seen: Option<Seen>,
+}
+
+/// The workspace's tabs: host tab id (the service's) to Firefox tab.
+struct Session {
+    context: FirefoxContext,
+    sender: HostSender,
+    tabs: HashMap<String, Tab>,
+}
+
+impl Session {
+    async fn answer(&mut self, call: HostCall) -> clast_browser_sdk::Result<()> {
+        // Answered within the call's own deadline, even when Firefox takes
+        // longer (a page still loading): a host that stays silent past it
+        // is dropped, and the workspace with it.
+        // The call and the state it publishes share one budget.
+        let deadline = tokio::time::Instant::now() + budget(&call);
+        let result = match tokio::time::timeout_at(deadline, self.run(&call)).await {
+            Ok(result) => result,
+            Err(_) => Err(EngineError::Timeout(format!(
+                "Firefox did not finish within the call's {} ms",
+                call.remaining_ms
+            ))),
+        };
+        // What the call changed reaches the service before its reply; when
+        // the budget is spent, the next call publishes it.
+        let revision = self.publish(&call.tab, deadline).await?;
+        let failed = result.is_err();
+        let (revision, outcome) = match result {
+            Ok((result, captured)) => (captured.or(revision).unwrap_or(0), Ok(result)),
+            Err(e) => (0, Err(crate::error(e))),
+        };
+        self.sender.reply(call.id, revision, outcome).await?;
+        // A failed open leaves no tab: the service forgot it with the error.
+        if failed
+            && matches!(call.call, HostOp::OpenTab { .. })
+            && let Some(tab) = self.tabs.remove(&call.tab)
+        {
+            let closing = self.context.close_tab(&tab.page);
+            let _ = tokio::time::timeout(Duration::from_secs(5), closing).await;
+        }
+        Ok(())
+    }
+
+    /// Runs `call`; the revision is that of the page a read captured.
+    async fn run(&mut self, call: &HostCall) -> Result<(HostResult, Option<u64>), EngineError> {
+        if call.expired() {
+            return Err(EngineError::HostUnavailable(
+                "the call expired before it ran".into(),
+            ));
+        }
+        match &call.call {
+            HostOp::OpenTab { url } => {
+                // Registered blank before it loads, so an open cut short by
+                // the deadline still leaves a tab `answer` can close.
+                let page = self.context.open_tab(None).await?;
+                let tab = Tab {
+                    page: page.clone(),
+                    seen: None,
+                };
+                if let Some(old) = self.tabs.insert(call.tab.clone(), tab) {
+                    let _ = self.context.close_tab(&old.page).await;
+                }
+                if let Some(url) = url {
+                    self.context.navigate(&page, url).await?;
+                }
+                return Ok((HostResult::Done, None));
+            }
+            HostOp::CloseTab => {
+                if let Some(tab) = self.tabs.remove(&call.tab) {
+                    self.context.close_tab(&tab.page).await?;
+                }
+                return Ok((HostResult::Done, None));
+            }
+            HostOp::Wake => return Ok((HostResult::Done, None)),
+            _ => {}
+        }
+        let page = match self.tabs.get(&call.tab) {
+            Some(tab) => tab.page.clone(),
+            None => return Err(EngineError::UnknownTab(call.tab.clone())),
+        };
+        if let Some(expected) = call.revision
+            && self.context.tab_info(&page).await?.revision != expected
+        {
+            return Err(EngineError::StaleRevision("the page changed".into()));
+        }
+        let ctx = &self.context;
+        let mut captured = None;
+        let result = match &call.call {
+            HostOp::Navigate { url } => {
+                ctx.navigate(&page, url).await.map(|()| HostResult::Done)?
+            }
+            HostOp::Snapshot { root } => {
+                let snapshot = match root {
+                    Some(r) => ctx.snapshot_root(&page, r).await?,
+                    None => ctx.snapshot(&page).await?,
+                };
+                captured = Some(snapshot.revision);
+                HostResult::Snapshot {
+                    url: snapshot.url,
+                    content: snapshot.text,
+                }
+            }
+            HostOp::Click { r#ref } => ctx.click(&page, r#ref).await.map(|()| HostResult::Done)?,
+            HostOp::Type { r#ref, text } => {
+                ctx.type_text(&page, r#ref, text).await?;
+                HostResult::Done
+            }
+            HostOp::Press { r#ref, key } => {
+                let key: Chord = key.parse().map_err(EngineError::Engine)?;
+                ctx.press(&page, r#ref.as_deref(), &key).await?;
+                HostResult::Done
+            }
+            HostOp::Fill { r#ref, text } => HostResult::Filled {
+                value: ctx.fill(&page, r#ref, text).await?,
+            },
+            HostOp::SelectOption { r#ref, option } => {
+                let selected = ctx.select_option(&page, r#ref, option).await?;
+                HostResult::Selected {
+                    value: selected.value,
+                    label: selected.label,
+                }
+            }
+            HostOp::Screenshot { area } => {
+                let area = match area {
+                    Area::Viewport => EngineArea::Viewport,
+                    Area::FullPage => EngineArea::FullPage,
+                    Area::Element(r) => EngineArea::Element(r.clone()),
+                };
+                let shot = ctx.screenshot(&page, &area).await?;
+                captured = Some(shot.revision);
+                HostResult::Screenshot {
+                    png_base64: base64::engine::general_purpose::STANDARD.encode(shot.png),
+                    element: None,
+                }
+            }
+            HostOp::Console => {
+                let log = ctx.console(&page).await?;
+                HostResult::Console {
+                    messages: log
+                        .entries
+                        .into_iter()
+                        .map(|m| HostConsoleMessage {
+                            level: crate::level(m.level),
+                            text: m.text,
+                            url: m.url,
+                        })
+                        .collect(),
+                    missed_events: log.missed_events,
+                }
+            }
+            HostOp::Network => {
+                let log = ctx.network(&page).await?;
+                HostResult::Network {
+                    requests: log
+                        .entries
+                        .into_iter()
+                        .map(|r| NetworkRequest {
+                            id: r.id,
+                            method: r.method,
+                            url: r.url,
+                            resource_type: r.resource_type,
+                            status: r.status,
+                            mime_type: r.mime_type,
+                            failure: r.failure,
+                        })
+                        .collect(),
+                    missed_events: log.missed_events,
+                }
+            }
+            other => return Err(EngineError::Unsupported(missing(other))),
+        };
+        Ok((result, captured))
+    }
+
+    /// Tells the service what changed in `tab` since it last heard: a new
+    /// document, a URL or title, or that Firefox closed it. Returns the
+    /// tab's revision, or `None` when it is gone.
+    async fn publish(
+        &mut self,
+        tab: &str,
+        deadline: tokio::time::Instant,
+    ) -> clast_browser_sdk::Result<Option<u64>> {
+        let Some(open) = self.tabs.get_mut(tab) else {
+            return Ok(None);
+        };
+        // Only the read is bounded: an event cut off mid-write would break
+        // the host's line protocol.
+        let read = tokio::time::timeout_at(deadline, self.context.tab_info(&open.page)).await;
+        let info = match read {
+            Ok(Ok(info)) => info,
+            Ok(Err(EngineError::UnknownTab(_))) => {
+                self.tabs.remove(tab);
+                self.sender.event(tab, HostEvent::Closed).await?;
+                return Ok(None);
+            }
+            // A failing or late read changes nothing the service has heard;
+            // the next call publishes it.
+            Ok(Err(_)) | Err(_) => return Ok(open.seen.as_ref().map(|s| s.revision)),
+        };
+        let previous = open.seen.take();
+        if previous
+            .as_ref()
+            .is_none_or(|p| p.revision != info.revision)
+        {
+            let committed = HostEvent::Committed {
+                url: info.url.clone(),
+                revision_hint: info.revision,
+                can_go_back: false,
+                can_go_forward: false,
+            };
+            self.sender.event(tab, committed).await?;
+            let state = HostEvent::LoadState {
+                state: LoadState::Complete,
+            };
+            self.sender.event(tab, state).await?;
+        } else if previous.as_ref().is_some_and(|p| p.url != info.url) {
+            let moved = HostEvent::UrlChanged {
+                url: info.url.clone(),
+                can_go_back: None,
+                can_go_forward: None,
+            };
+            self.sender.event(tab, moved).await?;
+        }
+        if previous.as_ref().is_none_or(|p| p.title != info.title) {
+            let title = HostEvent::Title {
+                url: info.url.clone(),
+                title: info.title.clone(),
+            };
+            self.sender.event(tab, title).await?;
+        }
+        // Recorded once every event is out; a send that failed leaves the
+        // tab unrecorded, so the next call sends them all again.
+        if let Some(open) = self.tabs.get_mut(tab) {
+            open.seen = Some(Seen {
+                url: info.url,
+                title: info.title,
+                revision: info.revision,
+            });
+        }
+        Ok(Some(info.revision))
+    }
+}
+
+/// The capability an operation this host does not run belongs to.
+fn missing(op: &HostOp) -> Capability {
+    match op {
+        HostOp::Back | HostOp::Forward | HostOp::Reload | HostOp::Stop => Capability::History,
+        HostOp::Paste { .. } => Capability::Paste,
+        HostOp::AnswerDialog { .. } => Capability::Dialogs,
+        HostOp::PickStart | HostOp::PickCancel => Capability::Pick,
+        HostOp::SetMarkers { .. } => Capability::Markers,
+        HostOp::FindAnchor { .. } => Capability::Anchor,
+        HostOp::Locate { .. } | HostOp::IsVisible { .. } => Capability::Locate,
+        HostOp::Describe { .. } => Capability::Describe,
+        HostOp::SelectTab => Capability::SelectTab,
+        _ => Capability::Pointer,
+    }
+}

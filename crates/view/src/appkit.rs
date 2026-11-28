@@ -13,6 +13,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_web_kit::WKWebView;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::actions::AgentAction;
 use crate::cursor::{AgentCursorState, Overlay};
 use crate::hosted::{HostedViews, NavigateRequest, SleepGuard, SleepRequest, ViewWork};
 use crate::{Bounds, Error, Result, ViewHost, engine_error};
@@ -183,6 +184,30 @@ impl AppKitHost {
     /// Where the agent cursor is shown, if it is.
     pub fn agent_cursor(&self) -> Option<AgentCursorState> {
         self.views.upgrade()?.cursor.shown()
+    }
+
+    /// The settings the agent cursor draws with, once its view exists: the
+    /// settings file as last read, which happens while the cursor shows.
+    pub fn agent_cursor_settings(&self) -> Option<clast_browser_cursor::Settings> {
+        crate::cursor::drawn_settings(&*self.views.upgrade()?)
+    }
+
+    /// The agents' recent actions on `tab` and how each ended, newest
+    /// first. A closed tab's log is gone.
+    pub fn agent_actions(&self, tab: &Tab) -> Vec<AgentAction> {
+        self.views
+            .upgrade()
+            .map(|views| views.actions.recent(&tab.0))
+            .unwrap_or_default()
+    }
+
+    /// Counts the actions recorded in any tab, so an app showing a log
+    /// can poll this and read [`AppKitHost::agent_actions`] only when it
+    /// moved. Recording sends no event: a pointer drag is many actions.
+    pub fn agent_actions_recorded(&self) -> u64 {
+        self.views
+            .upgrade()
+            .map_or(0, |views| views.actions.recorded())
     }
 
     /// Hides the agent cursor in `tab`: call it when a person takes the

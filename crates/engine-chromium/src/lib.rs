@@ -11,7 +11,9 @@ mod navigation;
 mod pick;
 mod pointer;
 mod release;
+mod site_data;
 mod snapshot;
+mod stats;
 mod trace;
 
 use std::collections::HashMap;
@@ -27,8 +29,8 @@ use clast_browser_engine::{
     Dialog, DialogKind, ElementShot, Engine, EngineError, HeldKey, Located, NetworkRequest,
     PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, ResponseBody, Result,
     Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TraceSummary, UploadFile, Usage, anchor_expression,
-    describe_expression,
+    TabLifecycleEvent, TabObserver, TabStats, TraceSummary, UploadFile, Usage, anchor_expression,
+    describe_expression, from_page_json,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -69,6 +71,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Anchor,
     Capability::Takeover,
     Capability::Describe,
+    Capability::Stats,
 ];
 
 use cdp::{Browser, Cdp, CdpError, Routed};
@@ -81,6 +84,9 @@ const MAX_KEPT_BODY: u64 = 8 << 20;
 
 /// Default deadline for one CDP reply.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long `stats` waits for one tab's heap; past it the heap is unknown.
+const HEAP_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Runs on the clicked element, in an isolated world the page's scripts
 /// cannot patch, after the pointer moved onto it: is the element still
@@ -380,6 +386,9 @@ impl Engine for Chromium {
             )
             .await
             .map_err(engine)?;
+        let events = tokio::sync::broadcast::channel(clast_browser_engine::EVENT_BUFFER).0;
+        let origins = Arc::new(site_data::Origins::default());
+        site_data::watch(events.subscribe(), Arc::downgrade(&origins));
         Ok(ChromiumContext(Arc::new(Shared {
             cdp,
             context: str_field(&reply, "browserContextId")?,
@@ -387,13 +396,18 @@ impl Engine for Chromium {
             gone: std::sync::Mutex::default(),
             next_tab: AtomicU64::new(1),
             budget: std::sync::Mutex::default(),
-            events: tokio::sync::broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
+            events,
             lifecycle: TabLifecycle::default(),
+            origins,
         })))
     }
 
     fn exited(&self) -> bool {
         self.browser.cdp.exited()
+    }
+
+    async fn process_stats(&self) -> Result<Vec<clast_browser_engine::ProcessStats>> {
+        stats::processes(&self.browser.cdp).await
     }
 }
 
@@ -433,6 +447,8 @@ mod shared {
         /// Tab events for [`Context::events`], from each tab's watcher.
         pub(crate) events: tokio::sync::broadcast::Sender<TabEvent>,
         pub(crate) lifecycle: TabLifecycle,
+        /// Where its tabs have been, for the localStorage a sleep carries.
+        pub(crate) origins: Arc<site_data::Origins>,
     }
 
     /// Created with `disposeOnDetach: false`, a context outlives its
@@ -652,6 +668,10 @@ struct Tab {
     /// The revision that last got input ([`Tab::mark_input`]); `u64::MAX`
     /// for none. The idle timer never unloads a touched tab (#939).
     input_at: AtomicU64,
+    /// Whether the page is frozen ([`Context::freeze_idle`]). Held while a
+    /// freeze or a wake is sent, so a call that wakes the tab never runs
+    /// on a page a freeze reaches after it.
+    frozen: Mutex<bool>,
     /// A trace runs in this tab's session; unloading would lose it.
     tracing: std::sync::atomic::AtomicBool,
     /// The running recording, if any; unloading would end it.
@@ -906,11 +926,23 @@ impl Shared {
     }
 
     async fn live_tab(&self, tab: &TabId) -> Result<Option<InUse>> {
-        self.slot(tab, |s| match s {
-            Slot::Live(t) => Some(InUse(t.clone())),
-            Slot::Unloaded(_) => None,
-        })
-        .await
+        let live = self
+            .slot(tab, |s| match s {
+                Slot::Live(t) => Some(t.clone()),
+                Slot::Unloaded(_) => None,
+            })
+            .await?;
+        match live {
+            Some(t) => self.awake(t).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The loaded tab in use, woken first if it was frozen.
+    async fn awake(&self, tab: Arc<Tab>) -> Result<InUse> {
+        let tab = InUse(tab);
+        self.thaw(&tab).await?;
+        Ok(tab)
     }
 
     async fn traverse_tab(&self, tab: &TabId, offset: isize) -> Result<()> {
@@ -952,7 +984,7 @@ impl Shared {
         let restoring = match self.slot(tab, state).await? {
             Ok(t) => {
                 t.touch();
-                return Ok((InUse(t), false));
+                return self.awake(t).await.map(|t| (t, false));
             }
             Err(lock) => lock,
         };
@@ -967,7 +999,7 @@ impl Shared {
         {
             Err(t) => {
                 t.touch();
-                return Ok((InUse(t), false));
+                return self.awake(t).await.map(|t| (t, false));
             }
             Ok(parked) => parked,
         };
@@ -1307,6 +1339,47 @@ impl Shared {
             .await;
     }
 
+    /// Freezes the page if it is still unused, with the caller holding the
+    /// one other reference; returns whether it froze. A running pick waits
+    /// for a click, so its page stays awake.
+    async fn freeze(&self, tab: &Arc<Tab>, idle: Duration) -> Result<bool> {
+        let mut frozen = tab.frozen.lock().await;
+        let picking = tab
+            .picking
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if *frozen || picking || !unused_but(tab, idle, 1) {
+            return Ok(false);
+        }
+        // Marked first: a freeze whose reply times out may still reach the
+        // page, and waking a page that is awake does no harm.
+        *frozen = true;
+        let state = json!({ "state": "frozen" });
+        self.call_any(tab, "Page.setWebLifecycleState", state)
+            .await?;
+        Ok(true)
+    }
+
+    /// Wakes a frozen page before a call uses it. Freezing also hides the
+    /// page, and making it active again leaves it hidden, its timers
+    /// throttled and no animation frames running; focus emulation shows it
+    /// again, as headless pages are shown before any freeze.
+    async fn thaw(&self, tab: &Tab) -> Result<()> {
+        let mut frozen = tab.frozen.lock().await;
+        if !*frozen {
+            return Ok(());
+        }
+        let active = json!({ "state": "active" });
+        self.call_any(tab, "Page.setWebLifecycleState", active)
+            .await?;
+        let shown = json!({ "enabled": true });
+        self.call_any(tab, "Emulation.setFocusEmulationEnabled", shown)
+            .await?;
+        *frozen = false;
+        Ok(())
+    }
+
     /// A call on the tab's page, [`Shared::unless_dialog`].
     async fn call(&self, tab: &Tab, method: &str, params: Value) -> Result<Value> {
         let sent = self.cdp.call(Some(&tab.session), method, params);
@@ -1428,6 +1501,7 @@ impl Shared {
             recorder,
             last_used: std::sync::Mutex::new(Instant::now()),
             input_at: AtomicU64::new(u64::MAX),
+            frozen: Mutex::default(),
             tracing: Default::default(),
             recording: Mutex::default(),
             picking: Default::default(),
@@ -1567,7 +1641,7 @@ impl Shared {
         {
             self.after_dialog(tab, release.0, release.1);
         }
-        let reply: Value = serde_json::from_str(&reply?)
+        let reply: Value = from_page_json(&reply?)
             .map_err(|_| EngineError::Engine("could not set the file input".into()))?;
         // A commit that ran succeeded, even if the page's change handler
         // then navigated: a retry would set the files again.
@@ -2078,6 +2152,42 @@ impl Shared {
 }
 
 impl Context for ChromiumContext {
+    async fn freeze_idle(&self, idle: Duration) -> Result<Vec<TabId>> {
+        let mut idle_tabs: Vec<String> = self
+            .tabs
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(id, slot)| match slot {
+                Slot::Live(t) if unused(t, idle) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        idle_tabs.sort_by_key(|id| tab_number(id));
+        let mut frozen = Vec::new();
+        for id in idle_tabs {
+            // One reference at a time: a tab this pass holds cannot be
+            // unloaded for the loaded-tab cap meanwhile.
+            let tab = TabId(id);
+            let live = |s: &Slot| match s {
+                Slot::Live(t) => Some(t.clone()),
+                Slot::Unloaded(_) => None,
+            };
+            let Ok(Some(live)) = self.slot(&tab, live).await else {
+                continue;
+            };
+            // A tab that closed meanwhile fails its freeze; the rest go on.
+            if self.freeze(&live, idle).await.unwrap_or(false) {
+                frozen.push(tab);
+            }
+        }
+        Ok(frozen)
+    }
+
+    async fn wake(&self, tab: &TabId) -> Result<()> {
+        self.live_tab(tab).await.map(drop)
+    }
+
     async fn unload_idle(&self, idle: Duration) -> Result<Vec<TabId>> {
         let mut idle_tabs: Vec<(String, String)> = self
             .tabs
@@ -2117,6 +2227,54 @@ impl Context for ChromiumContext {
         })
     }
 
+    async fn tab_stats(&self) -> Result<Vec<(TabId, TabStats)>> {
+        // Session ids only: a held `Arc<Tab>` would keep the budget from
+        // unloading that tab while the reads run (`unused_but`).
+        let mut tabs: Vec<(String, Option<String>)> = (self.tabs.lock().await.iter())
+            .map(|(id, slot)| match slot {
+                Slot::Live(t) => (id.clone(), Some(t.session.clone())),
+                Slot::Unloaded(_) => (id.clone(), None),
+            })
+            .collect();
+        tabs.sort_by_key(|(id, _)| tab_number(id));
+        // All at once, each with a short deadline: a renderer busy in a
+        // script answers nothing until it is done (council on #63).
+        let reads: Vec<_> = (tabs.iter())
+            .map(|(_, session)| {
+                let (cdp, session) = (self.cdp.clone(), session.clone()?);
+                Some(tokio::spawn(async move {
+                    // Not an `InUse`: reading the heap is no use of the tab.
+                    let read = cdp.call(Some(&session), "Runtime.getHeapUsage", json!({}));
+                    tokio::time::timeout(HEAP_READ_TIMEOUT, read)
+                        .await
+                        .ok()?
+                        .ok()
+                }))
+            })
+            .collect();
+        let mut stats = Vec::with_capacity(tabs.len());
+        for ((id, session), read) in tabs.into_iter().zip(reads) {
+            let heap = match read {
+                Some(read) => read.await.ok().flatten(),
+                None => None,
+            };
+            let size = |key| {
+                heap.as_ref()
+                    .and_then(|h| h.get(key))
+                    .and_then(Value::as_u64)
+            };
+            stats.push((
+                TabId(id),
+                TabStats {
+                    loaded: session.is_some(),
+                    js_heap_used_bytes: size("usedSize"),
+                    js_heap_total_bytes: size("totalSize"),
+                },
+            ));
+        }
+        Ok(stats)
+    }
+
     async fn carry(&self) -> Result<Carried> {
         let listed = self.list_tabs().await?;
         let registry = self.tabs.lock().await;
@@ -2129,13 +2287,19 @@ impl Context for ChromiumContext {
             };
             tabs.push((id, info, next_ref));
         }
+        drop(registry);
+        let urls = tabs.iter().map(|(_, info, _)| info.url.as_str());
+        let site_data = site_data::save(&self.cdp, &self.context, &self.origins, urls).await?;
         Ok(Carried {
             tabs,
             next_tab: self.next_tab.load(Ordering::Relaxed),
+            site_data,
         })
     }
 
     async fn adopt_unloaded(&self, carried: Carried) -> Result<()> {
+        // Before any tab can load: its page finds its logins in place.
+        site_data::restore(&self.cdp, &self.context, &self.origins, &carried.site_data).await?;
         let mut registry = self.tabs.lock().await;
         // Ids are never reused, closed tabs' included.
         self.next_tab.fetch_max(carried.next_tab, Ordering::Relaxed);
@@ -2637,7 +2801,7 @@ impl Context for ChromiumContext {
         if tab.revision.get() != revision || json == "detached" {
             return Err(EngineError::StaleRef(r.to_owned()));
         }
-        serde_json::from_str(&json)
+        from_page_json(&json)
             .map_err(|e| EngineError::Engine(format!("invalid describe result: {e}")))
     }
 
@@ -2832,7 +2996,7 @@ impl Context for ChromiumContext {
                 json!({ "objectGroup": group }),
             )
             .await;
-        let reply: Value = serde_json::from_str(&reply?)
+        let reply: Value = from_page_json(&reply?)
             .map_err(|_| EngineError::Engine("could not read the select".into()))?;
         if tab.revision.get() != revision {
             return Err(EngineError::StaleRef(r.to_owned()));
@@ -3121,7 +3285,7 @@ impl Context for ChromiumContext {
             )));
         };
         // Reading bodies uses the page: idle counts from when it ends.
-        let tab = InUse(tab);
+        let tab = self.awake(tab).await?;
         let unknown = || EngineError::UnknownRequest(request.to_owned());
         // Only ids this tab recorded: never a request of another tab.
         let url = tab
@@ -3438,7 +3602,13 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// none has needed its page for `idle`, no trace or recording runs in it,
 /// and no key is held down in it nor dialog open: unloading would drop them.
 fn unused(tab: &Arc<Tab>, idle: Duration) -> bool {
-    Arc::strong_count(tab) == 1
+    unused_but(tab, idle, 0)
+}
+
+/// [`unused`], with `others` references besides the registry's held by
+/// the caller.
+fn unused_but(tab: &Arc<Tab>, idle: Duration, others: usize) -> bool {
+    Arc::strong_count(tab) == 1 + others
         && lock_held(tab).is_empty()
         && tab.idle_for(Instant::now()) >= idle
         && !tab.tracing.load(Ordering::Relaxed)
@@ -4138,6 +4308,123 @@ mod tests {
         let context = Arc::new(chromium.create_context().await.unwrap());
         context.set_max_loaded_tabs(Some(max)).unwrap();
         (chromium, context)
+    }
+
+    /// #25: every kind of cookie a context holds comes back as it was in a
+    /// context of the next browser, and in no other context there.
+    #[tokio::test]
+    async fn carried_cookies_come_back_as_they_were_in_the_next_browser() {
+        let (first, context) = capped_context(4).await;
+        let cookies = json!([
+            { "name": "host", "value": "1", "url": "http://a.test:8080/p", "httpOnly": true },
+            { "name": "dom", "value": "2", "domain": ".a.test", "path": "/", "expires": 4e9 },
+            { "name": "strict", "value": "3", "url": "https://a.test/", "secure": true, "sameSite": "Strict" },
+            // Set over HTTPS on another port without `Secure`: HTTP gets it too.
+            {
+                "name": "port", "value": "5", "url": "http://a.test/", "secure": false,
+                "sourceScheme": "Secure", "sourcePort": 8443,
+            },
+            {
+                "name": "part", "value": "4", "url": "https://b.test/", "secure": true, "sameSite": "None",
+                "sourceScheme": "Secure", "sourcePort": 8444,
+                "partitionKey": { "topLevelSite": "https://a.test", "hasCrossSiteAncestor": true },
+            },
+        ]);
+        let jar = |cdp: Arc<Cdp>, context: String| async move {
+            let reply = cdp
+                .call(
+                    None,
+                    "Storage.getCookies",
+                    json!({ "browserContextId": context }),
+                )
+                .await
+                .unwrap();
+            let fields = [
+                "name", "value", "domain", "path", "expires", "httpOnly", "secure",
+            ];
+            let more = [
+                "session",
+                "sameSite",
+                "partitionKey",
+                "sourceScheme",
+                "sourcePort",
+            ];
+            let mut list: Vec<Value> = reply["cookies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    let keep = fields.iter().chain(&more);
+                    keep.map(|k| (k.to_string(), c.get(*k).cloned().unwrap_or(Value::Null)))
+                        .collect::<serde_json::Map<_, _>>()
+                        .into()
+                })
+                .collect();
+            list.sort_by_key(|c: &Value| c["name"].as_str().unwrap().to_owned());
+            list
+        };
+        context
+            .cdp
+            .call(
+                None,
+                "Storage.setCookies",
+                json!({ "cookies": cookies, "browserContextId": context.context }),
+            )
+            .await
+            .unwrap();
+        let before = jar(context.cdp.clone(), context.context.clone()).await;
+        assert_eq!(before.len(), 5, "{before:#?}");
+        let port = before.iter().find(|c| c["name"] == "port").unwrap();
+        let seeded = (&port["secure"], &port["sourceScheme"], &port["sourcePort"]);
+        assert_eq!(seeded, (&json!(false), &json!("Secure"), &json!(8443)));
+        let part = before.iter().find(|c| c["name"] == "part").unwrap();
+        assert_eq!(part["sourcePort"], 8444);
+        // Keys a `Storage` object shadows with its own members count too.
+        let items = vec![
+            ("length".to_owned(), "1".to_owned()),
+            ("getItem".to_owned(), "2".to_owned()),
+            ("user".to_owned(), "alice".to_owned()),
+        ];
+        let stored = clast_browser_engine::SiteData {
+            cookies: Vec::new(),
+            local_storage: vec![("https://a.test".to_owned(), items.clone())],
+        };
+        let (cdp, id) = (context.cdp.clone(), context.context.clone());
+        site_data::restore(&cdp, &id, &context.origins, &stored)
+            .await
+            .unwrap();
+        let mut carried = context.carry().await.unwrap();
+        drop((context, first));
+        let [(origin, got)] = &mut carried.site_data.local_storage[..] else {
+            panic!("{:?}", carried.site_data);
+        };
+        got.sort();
+        let mut want = items;
+        want.sort();
+        assert_eq!((origin.as_str(), &*got), ("https://a.test", &want));
+
+        let (next, adopting) = capped_context(4).await;
+        let other = next.create_context().await.unwrap();
+        adopting.adopt_unloaded(carried.clone()).await.unwrap();
+        let after = jar(adopting.cdp.clone(), adopting.context.clone()).await;
+        assert_eq!(after, before);
+        // Another context of the same browser gets none of it.
+        assert!(
+            jar(other.cdp.clone(), other.context.clone())
+                .await
+                .is_empty()
+        );
+        let again = adopting.carry().await.unwrap();
+        assert_eq!(again.site_data.local_storage.len(), 1);
+
+        // A cookie the browser refuses costs only itself.
+        let mut bad = carried;
+        bad.site_data
+            .cookies
+            .push(json!({ "name": "", "value": "", "domain": "", "path": "", "session": true }));
+        let third = next.create_context().await.unwrap();
+        third.adopt_unloaded(bad).await.unwrap();
+        assert_eq!(jar(third.cdp.clone(), third.context.clone()).await, before);
     }
 
     /// Dropping the last handle disposes the context in the browser, so an

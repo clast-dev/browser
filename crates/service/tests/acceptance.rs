@@ -2913,6 +2913,177 @@ async fn a_tab_being_recorded_is_never_unloaded() {
     );
 }
 
+/// CPU seconds Chromium's processes used over `window`, idle meanwhile.
+#[cfg(target_os = "linux")]
+async fn browser_cpu(service: &Service, window: Duration) -> f64 {
+    let ticks = || -> u64 {
+        service
+            .browser_tree()
+            .iter()
+            .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok())
+            .filter_map(|stat| {
+                // Fields after the parenthesized name; utime and stime are
+                // the 14th and 15th of the whole line.
+                let rest = stat.rsplit_once(") ")?.1;
+                let f: Vec<_> = rest.split_whitespace().collect();
+                Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
+            })
+            .sum()
+    };
+    let before = ticks();
+    tokio::time::sleep(window).await;
+    // Linux reports in clock ticks of 1/100 s (USER_HZ).
+    ticks().saturating_sub(before) as f64 / 100.0
+}
+
+fn heading_of(snapshot: &str) -> &str {
+    snapshot
+        .lines()
+        .find(|l| l.contains("Freezes:"))
+        .unwrap_or_else(|| panic!("no freeze line in\n{snapshot}"))
+}
+
+fn frames_of(snapshot: &str) -> u64 {
+    let line = snapshot
+        .lines()
+        .find(|l| l.contains("Frames: "))
+        .unwrap_or_else(|| panic!("no frames line in\n{snapshot}"));
+    let n = line.split("Frames: ").nth(1).unwrap();
+    n.trim_end_matches('"')
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// #19: an idle animating tab freezes after `--freeze-after` and stops
+/// using CPU; its next call wakes it, with its page state, and it runs
+/// again.
+#[tokio::test]
+async fn an_idle_tab_freezes_and_its_next_call_wakes_it() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--freeze-after", "3s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/busy.html")))
+        .await
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    let running = {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        browser_cpu(&service, Duration::from_secs(2)).await
+    };
+    // Frozen within a check period (a quarter of `--freeze-after`).
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    #[cfg(target_os = "linux")]
+    {
+        let frozen = browser_cpu(&service, Duration::from_secs(2)).await;
+        assert!(
+            frozen < 0.1 && frozen * 4.0 < running,
+            "frozen {frozen}s against running {running}s of CPU in 2s"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let woken = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        heading_of(&woken).contains("Freezes: 1, resumes: 1"),
+        "{woken}"
+    );
+    assert_eq!(ws.take_notice(), None, "woken, not reloaded");
+    // Shown and animating again, not only resumed.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let later = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(frames_of(&later) > frames_of(&woken), "{woken}\n{later}");
+}
+
+/// #19: a touched tab rests frozen and never unloads by the timer; an
+/// untouched one freezes and still unloads.
+#[tokio::test]
+async fn a_touched_tab_stays_frozen_and_an_untouched_one_unloads() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--freeze-after", "1s", "--unload-idle-after", "3s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let url = format!("{base}/busy.html");
+    let (touched, untouched) = (
+        ws.open_tab(Some(&url)).await.unwrap(),
+        ws.open_tab(Some(&url)).await.unwrap(),
+    );
+    let snap = ws.snapshot(&touched).await.unwrap().content.text;
+    ws.click(&touched, &ref_of(&snap, r#"button "Click""#))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let kept = ws.snapshot(&touched).await.unwrap().content.text;
+    assert_eq!(ws.take_notice(), None, "touched: frozen, still loaded");
+    assert!(kept.contains("Clicks: 1"), "{kept}");
+    assert!(heading_of(&kept).contains("Freezes: 1"), "{kept}");
+    ws.snapshot(&untouched).await.unwrap();
+    assert!(
+        matches!(ws.take_notice(), Some(Notice::Reloaded { .. })),
+        "untouched: unloaded"
+    );
+}
+
+/// #19: a workflow wakes a frozen tab as it starts, so a first `sleep`
+/// step lets the page run instead of keeping it frozen until the next call.
+#[tokio::test]
+async fn a_workflow_wakes_a_frozen_tab_before_its_first_step() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--freeze-after", "1s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/busy.html")))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let sleep = serde_json::from_value::<Vec<Step>>(serde_json::json!([
+        { "step": "sleep", "ms": 1000 }
+    ]))
+    .unwrap();
+    assert_eq!(ws.workflow(&tab, sleep).await.unwrap().passed, 1);
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    let since: u64 = snap
+        .split("since resume: ")
+        .nth(1)
+        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no resume count in\n{snap}"));
+    assert!(since >= 20, "only {since} frames since the wake:\n{snap}");
+}
+
+/// #19: a recorded tab is never frozen, as it is never unloaded.
+#[tokio::test]
+async fn a_tab_being_recorded_is_never_frozen() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--freeze-after", "1s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/busy.html")))
+        .await
+        .unwrap();
+    ws.chromium_record_start(&tab).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    ws.chromium_record_stop(&tab).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(heading_of(&snap).contains("Freezes: 0"), "{snap}");
+}
+
 #[tokio::test]
 async fn an_idle_tab_unloads_and_its_next_call_reloads_it() {
     let base = fixtures().await;
@@ -3056,6 +3227,69 @@ async fn a_tab_past_the_budget_unloads_the_least_recently_used_one() {
     );
 }
 
+/// #12: the owner's `stats` reads the browser's processes and each tab's
+/// heap without loading, waking or using a tab; `usage` stays as it was.
+#[tokio::test]
+async fn stats_report_processes_and_a_heavy_tabs_heap() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--max-loaded-tabs", "2", "--unload-idle-after", "off"])
+            .args(["--freeze-after", "1s"]);
+    })
+    .await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let asleep = owner.stats().await.unwrap();
+    assert_eq!(asleep.browser, None, "stats start no browser");
+
+    let mut ws = service.workspace().await;
+    let unloaded = ws.open_tab(None).await.unwrap();
+    let tab = ws
+        .open_tab(Some(&format!("{base}/other.html")))
+        .await
+        .unwrap();
+    ws.open_tab(None).await.unwrap();
+    let heap = |stats: &clast_browser_sdk::Stats, tab: &Tab| {
+        let tabs = stats.sessions[0].tabs.as_ref().unwrap();
+        tabs.iter().find(|t| t.tab == tab.0).unwrap().clone()
+    };
+    let light = owner.stats().await.unwrap();
+    let processes = light.browser.as_ref().unwrap().processes.clone().unwrap();
+    assert!(
+        processes.iter().any(|p| p.kind == "browser"),
+        "{processes:?}"
+    );
+    assert!(
+        processes.iter().any(|p| p.kind == "renderer"),
+        "{processes:?}"
+    );
+    assert!(processes.iter().all(|p| p.cpu_percent.is_some()));
+    if cfg!(target_os = "linux") {
+        assert!(processes.iter().all(|p| p.memory_bytes.unwrap() > 0));
+    }
+    assert!(!heap(&light, &unloaded).loaded, "the budget unloaded it");
+    assert_eq!(heap(&light, &unloaded).js_heap_used_bytes, None);
+    let before = heap(&light, &tab).js_heap_used_bytes.unwrap();
+
+    ws.navigate(&tab, &format!("{base}/heavy.html"))
+        .await
+        .unwrap();
+    // Past the freeze: a frozen tab still answers, and stays unloaded.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let heavy = tokio::time::timeout(Duration::from_secs(20), owner.stats())
+        .await
+        .expect("a frozen tab does not stall stats")
+        .unwrap();
+    let after = heap(&heavy, &tab).js_heap_used_bytes.unwrap();
+    assert!(after > before + (32 << 20), "{before} -> {after}");
+    let session = &heavy.sessions[0];
+    let summed = session.tabs.as_ref().unwrap();
+    let summed: u64 = summed.iter().filter_map(|t| t.js_heap_used_bytes).sum();
+    assert_eq!(session.js_heap_used_bytes, Some(summed));
+    assert_eq!(ws.usage().await.unwrap(), usage(2, 1, Some(2)));
+}
+
 #[tokio::test]
 async fn a_tab_past_the_budget_is_refused_while_every_loaded_one_is_in_use() {
     let base = fixtures().await;
@@ -3145,6 +3379,39 @@ async fn a_crash_reaches_every_workspace_once_and_the_next_call_runs_in_a_new_br
         assert!(text.contains(r#"heading "Count: 0""#), "{text}");
         assert_eq!(ws.take_notice(), None);
     }
+}
+
+/// #12: a renderer stuck in a script leaves only its own tab's heap
+/// unknown, within the read deadline, not the 30 s CDP timeout.
+#[tokio::test]
+async fn stats_do_not_wait_on_a_hung_tab() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut ws = service.workspace().await;
+    let hung = ws
+        .open_tab(Some(&format!("{base}/hang.html")))
+        .await
+        .unwrap();
+    let hang = ref_of(
+        &ws.snapshot(&hung).await.unwrap().content.text,
+        r#"button "Hang""#,
+    );
+    ws.click(&hung, &hang).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = Instant::now();
+    let stats = owner.stats().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    let session = &stats.sessions[0];
+    let tab = &session.tabs.as_ref().unwrap()[0];
+    assert!(tab.loaded);
+    assert_eq!(tab.js_heap_used_bytes, None, "{tab:?}");
+    assert_eq!(session.js_heap_used_bytes, None, "unknown, not understated");
 }
 
 #[tokio::test]
@@ -3245,6 +3512,51 @@ async fn the_browser_sleeps_once_no_tab_is_loaded_and_keeps_its_tabs() {
         !seen.iter().any(|e| matches!(e, Event::BrowserExited { .. })
             || matches!(e, Event::TabClosed { tab: t, .. } if *t == tab.0)),
         "{seen:#?}"
+    );
+}
+
+/// #25: two sessions signed in to the same site as different accounts are
+/// still signed in as before once the browser slept and woke: each keeps its
+/// own session cookie and localStorage, and only its own.
+#[tokio::test]
+async fn sessions_keep_their_own_logins_across_a_browser_sleep() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--unload-idle-after", "1s", "--engine-sleep-after", "1s"]);
+    })
+    .await;
+    let mut alice = service.workspace().await;
+    let mut bob = service.workspace().await;
+    for (ws, user) in [(&mut alice, "alice"), (&mut bob, "bob")] {
+        let tab = ws
+            .open_tab(Some(&format!("{base}/storage.html?set={user}")))
+            .await
+            .unwrap();
+        let page = ws.snapshot(&tab).await.unwrap().content.text;
+        let signed_in = format!("cookies: [probe={user}] storage: [{user}]");
+        assert!(page.contains(&signed_in), "{page}");
+    }
+    let first = service.browsers();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !service.browsers().is_empty() {
+        assert!(Instant::now() < deadline, "the idle browser never slept");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // A page that sets nothing reads each session's own account back.
+    for (ws, user) in [(&mut alice, "alice"), (&mut bob, "bob")] {
+        let tab = ws
+            .open_tab(Some(&format!("{base}/storage.html")))
+            .await
+            .unwrap();
+        let page = ws.snapshot(&tab).await.unwrap().content.text;
+        let signed_in = format!("cookies: [probe={user}] storage: [{user}]");
+        assert!(page.contains(&signed_in), "{page}");
+    }
+    let woken = service.browsers();
+    assert!(
+        woken.len() == 1 && woken != first,
+        "{first:?} then {woken:?}"
     );
 }
 
@@ -5237,4 +5549,703 @@ async fn a_navigation_mid_drag_releases_the_button_and_interrupts_the_drag() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(log, "up trusted");
+}
+
+// Saved workflows (#13): a recorded run saved from the journal and replayed.
+
+/// A service that journals full URLs, with an owner connection and a new
+/// workspace: the owner, the agent, and the workspace's session id.
+async fn journaling(service: &Service) -> (Client, Client, String) {
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    (owner, agent, grant.workspace)
+}
+
+async fn journaling_service() -> Service {
+    Service::start_with(&[("CLAST_BROWSER_JOURNAL_FULL_URLS", "on")]).await
+}
+
+/// The ref of the snapshot line `role "name" [ref=`.
+fn ref_named(snapshot: &str, role: &str, name: &str) -> String {
+    ref_of(snapshot, &format!(r#"{role} "{name}" [ref="#))
+}
+
+/// What the page's `log` element says: its events, as the fixtures write
+/// them: each clickable element logs its own id.
+async fn page_log(agent: &mut Client, tab: &Tab) -> String {
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+        { "step": "extract", "selector": "#log" }
+    ]))
+    .unwrap();
+    let report = agent.workflow(tab, steps).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    report.extracted[0].text.text.trim().to_owned()
+}
+
+/// Saves everything the session did so far as `name`.
+async fn save_all(
+    owner: &mut Client,
+    session: &str,
+    name: &str,
+) -> clast_browser_sdk::SavedWorkflow {
+    // A read flushes the journal's writer, so the last action is in it.
+    let mut ids: Vec<String> = Vec::new();
+    let mut cursor = None;
+    loop {
+        let (events, next) = owner.journal_show(session, cursor).await.unwrap();
+        ids.extend(events.into_iter().map(|e| e.id));
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let (first, last) = (ids.first().unwrap(), ids.last().unwrap());
+    owner
+        .journal_save(session, first, last, name, false)
+        .await
+        .unwrap()
+}
+
+/// Records the flow `flow` on a new tab of `agent`, with `base` the fixture
+/// server and `note` the text it types.
+async fn record(flow: &str, agent: &mut Client, base: &str, note: &str) -> Tab {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let tab = agent.open_tab(None).await.unwrap();
+    agent
+        .navigate(&tab, &format!("{base}/replay-{flow}.html"))
+        .await
+        .unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap().content.text;
+    match flow {
+        "form" => {
+            agent
+                .fill(&tab, &ref_named(&snap, "textbox", "Name"), note)
+                .await
+                .unwrap();
+            agent
+                .click(&tab, &ref_named(&snap, "button", "Save"))
+                .await
+                .unwrap();
+        }
+        "order" => {
+            agent
+                .select_option(&tab, &ref_of(&snap, r#"combobox "Size""#), note)
+                .await
+                .unwrap();
+            agent
+                .click(&tab, &ref_named(&snap, "button", "Order"))
+                .await
+                .unwrap();
+        }
+        "login" => {
+            agent
+                .fill(&tab, &ref_named(&snap, "textbox", "User"), note)
+                .await
+                .unwrap();
+            let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+                { "step": "fill", "selector": "#pw", "secret": "pw" }
+            ]))
+            .unwrap();
+            let secrets = [("pw".into(), SecretValue("recorded-password".into()))].into();
+            let report = agent
+                .workflow_with_secrets(&tab, steps, secrets)
+                .await
+                .unwrap();
+            assert_eq!(report.failed, None, "{report:?}");
+            agent
+                .click(&tab, &ref_named(&snap, "button", "Sign in"))
+                .await
+                .unwrap();
+            let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
+                { "step": "wait", "url": "replay-welcome", "timeout_ms": 5000 }
+            ]))
+            .unwrap();
+            let report = agent.workflow(&tab, steps).await.unwrap();
+            assert_eq!(report.failed, None, "{report:?}");
+        }
+        "decoys" => {
+            agent
+                .fill(&tab, &ref_named(&snap, "textbox", "Note"), note)
+                .await
+                .unwrap();
+            agent
+                .click(&tab, &ref_named(&snap, "button", "Delete"))
+                .await
+                .unwrap();
+        }
+        "drift" => {
+            agent
+                .click(&tab, &ref_named(&snap, "button", "Go"))
+                .await
+                .unwrap();
+        }
+        "counter" => {
+            let field = ref_named(&snap, "textbox", "Note");
+            agent.fill(&tab, &field, note).await.unwrap();
+            agent.press(&tab, Some(&field), "Enter").await.unwrap();
+            let add = ref_named(&snap, "button", "Add");
+            for _ in 0..2 {
+                let click = Gesture::Click { x: 0.5, y: 0.5 };
+                agent
+                    .pointer(&tab, &add, click, Origin::Content, Unit::Frac)
+                    .await
+                    .unwrap();
+            }
+        }
+        "wizard" => {
+            let mut snap = snap;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for n in 1..=3 {
+                while !snap.contains(&format!("Page {n}")) {
+                    assert!(Instant::now() < deadline, "page {n} never showed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    snap = agent.snapshot(&tab).await.unwrap().content.text;
+                }
+                agent
+                    .click(&tab, &ref_named(&snap, "button", "Next"))
+                    .await
+                    .unwrap();
+            }
+        }
+        other => panic!("no flow {other}"),
+    }
+    tab
+}
+
+/// The flow's log after one replay with the value number `n`, and the
+/// variables and secrets that replay passes.
+fn replay_values(
+    flow: &str,
+    n: usize,
+) -> (
+    std::collections::BTreeMap<String, String>,
+    std::collections::BTreeMap<String, SecretValue>,
+    String,
+) {
+    let mut vars = std::collections::BTreeMap::new();
+    let mut secrets = std::collections::BTreeMap::new();
+    let note = format!("note{n}");
+    let expected = match flow {
+        "form" => {
+            vars.insert("value_1".into(), note.clone());
+            format!("save:{note};")
+        }
+        "order" => {
+            let size = ["Small", "Medium", "Large"][n % 3];
+            vars.insert("value_1".into(), size.into());
+            format!("order:{size};")
+        }
+        "login" => {
+            let password = "p".repeat(n + 3);
+            vars.insert("value_1".into(), note.clone());
+            secrets.insert("secret_1".into(), SecretValue(password.clone()));
+            format!("welcome:{note}:{};", password.len())
+        }
+        "decoys" => {
+            vars.insert("value_1".into(), note.clone());
+            format!("delete:{note};")
+        }
+        "counter" => {
+            vars.insert("value_1".into(), note.clone());
+            format!("note:{note};add;add;")
+        }
+        "drift" => "go;".into(),
+        "wizard" => "next:1;next:2;next:3;".into(),
+        other => panic!("no flow {other}"),
+    };
+    (vars, secrets, expected)
+}
+
+#[tokio::test]
+async fn a_saved_run_replays_on_a_fixture_site_with_another_value() {
+    let (service, base) = (journaling_service().await, fixtures().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    let recorded = record("form", &mut agent, &base, "Ada").await;
+    let saved = save_all(&mut owner, &session, "form").await;
+    assert_eq!(page_log(&mut agent, &recorded).await, "save:Ada;");
+    assert_eq!(saved.variables, ["value_1"]);
+    assert_eq!(saved.steps, 3);
+    let file = std::fs::read_to_string(&saved.path).unwrap();
+    assert!(!file.contains("Ada"), "{file}");
+
+    let tab = agent.open_tab(None).await.unwrap();
+    let vars = [("value_1".to_owned(), "Grace".to_owned())].into();
+    let report = owner
+        .run_saved(&session, Some(&tab), "form", vars, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    assert_eq!(report.passed, 3);
+    assert_eq!(page_log(&mut agent, &tab).await, "save:Grace;");
+
+    // A variable the call leaves out stops the run at its step, before any
+    // input; the navigation before it ran.
+    let tab = agent.open_tab(None).await.unwrap();
+    let report = owner
+        .run_saved(
+            &session,
+            Some(&tab),
+            "form",
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let failed = report.failed.clone().unwrap();
+    assert_eq!(failed.step, 2, "{report:?}");
+    assert_eq!(failed.error.code, ErrorCode::BadRequest);
+    assert!(failed.error.message.contains("value_1"), "{failed:?}");
+    assert_eq!(page_log(&mut agent, &tab).await, "");
+}
+
+#[tokio::test]
+async fn a_replay_stops_without_clicking_when_the_page_made_the_target_ambiguous() {
+    let (service, base) = (journaling_service().await, fixtures().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    record("form", &mut agent, &base, "Ada").await;
+    let saved = save_all(&mut owner, &session, "form").await;
+    // Only its click, replayed on the page as it stands.
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&saved.path).unwrap()).unwrap();
+    let click = file["steps"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(click["step"], "click");
+    file["steps"] = serde_json::json!([click]);
+    file["variables"] = serde_json::json!([]);
+    std::fs::write(
+        Path::new(&saved.path).with_file_name("click.json"),
+        serde_json::to_vec(&file).unwrap(),
+    )
+    .unwrap();
+
+    let tab = agent
+        .open_tab(Some(&format!("{base}/replay-form.html")))
+        .await
+        .unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap().content.text;
+    // The page changes: a second "Save" appears.
+    agent
+        .click(&tab, &ref_named(&snap, "button", "Add another Save"))
+        .await
+        .unwrap();
+    let report = owner
+        .run_saved(
+            &session,
+            Some(&tab),
+            "click",
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let failed = report.failed.clone().unwrap();
+    assert_eq!(failed.step, 1, "{report:?}");
+    assert_eq!(failed.error.code, ErrorCode::AmbiguousMatch);
+    assert_eq!(page_log(&mut agent, &tab).await, "", "nothing was clicked");
+}
+
+#[tokio::test]
+async fn candidates_that_name_different_elements_stop_the_step_without_clicking() {
+    let (service, base) = (journaling_service().await, fixtures().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    let file = serde_json::json!({
+        "version": 1, "name": "split",
+        "source": {"session": "w1", "from": "a", "to": "b"},
+        "variables": [], "secrets": [],
+        "steps": [{"step": "click", "candidates": [
+            {"test_id": "save"}, {"role": "button", "name": "Save all"}
+        ]}]
+    });
+    let dir = service.state.path().join("state/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("split.json"), serde_json::to_vec(&file).unwrap()).unwrap();
+    let tab = agent
+        .open_tab(Some(&format!("{base}/replay-form.html")))
+        .await
+        .unwrap();
+    let report = owner
+        .run_saved(
+            &session,
+            Some(&tab),
+            "split",
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let failed = report.failed.clone().unwrap();
+    assert_eq!(failed.error.code, ErrorCode::AmbiguousMatch, "{report:?}");
+    assert!(failed.error.message.contains("disagree"), "{failed:?}");
+    assert_eq!(page_log(&mut agent, &tab).await, "", "nothing was clicked");
+}
+
+/// A wizard whose pages share a Next test id at one URL: each saved step
+/// waits for the next page's Next, not the one it just clicked, so no page's
+/// button is clicked twice (#38).
+#[tokio::test]
+async fn a_wizard_replays_without_clicking_a_page_twice() {
+    let (service, base) = (journaling_service().await, fixtures().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    let recorded = record("wizard", &mut agent, &base, "").await;
+    assert_eq!(
+        page_log(&mut agent, &recorded).await,
+        "next:1;next:2;next:3;"
+    );
+    let saved = save_all(&mut owner, &session, "wizard").await;
+    let file = std::fs::read_to_string(&saved.path).unwrap();
+    assert!(file.contains(r#""another""#), "{file}");
+    let tab = agent.open_tab(None).await.unwrap();
+    let report = owner
+        .run_saved(
+            &session,
+            Some(&tab),
+            "wizard",
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    assert_eq!(page_log(&mut agent, &tab).await, "next:1;next:2;next:3;");
+}
+
+#[tokio::test]
+async fn a_test_id_the_engine_normalized_never_picks_the_twin() {
+    let (service, base) = (journaling_service().await, fixtures().await);
+    // Collapsed spacing, then a trimmed space.
+    for (page, name) in [("replay-twins", "twins"), ("replay-twins-trim", "trim")] {
+        let (mut owner, mut agent, session) = journaling(&service).await;
+        let tab = agent.open_tab(None).await.unwrap();
+        agent
+            .navigate(&tab, &format!("{base}/{page}.html"))
+            .await
+            .unwrap();
+        let snap = agent.snapshot(&tab).await.unwrap().content.text;
+        agent
+            .click(&tab, &ref_named(&snap, "button", "Item"))
+            .await
+            .unwrap();
+        assert_eq!(page_log(&mut agent, &tab).await, "item-first;");
+        let saved = save_all(&mut owner, &session, name).await;
+        // The first button's id, cut, is the second one's id, so only the
+        // ambiguous role and name remain.
+        let file = std::fs::read_to_string(&saved.path).unwrap();
+        assert!(!file.contains("test_id"), "{page}: {file}");
+
+        let tab = agent.open_tab(None).await.unwrap();
+        let report = owner
+            .run_saved(
+                &session,
+                Some(&tab),
+                name,
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let failed = report.failed.clone().expect("the replay must stop");
+        assert_eq!(
+            failed.error.code,
+            ErrorCode::AmbiguousMatch,
+            "{page}: {report:?}"
+        );
+        assert_eq!(
+            page_log(&mut agent, &tab).await,
+            "",
+            "{page}: nothing was clicked"
+        );
+    }
+}
+
+/// The reliability gate of #13: six flows on the fixture sites, each
+/// recorded once and replayed ten times with other values; `drift` replays
+/// on a page whose test id for the target changed since the recording. Every
+/// clickable element logs its own id, and a replay passes when its log is
+/// the expected sequence. At least 90% of the replays must pass and no click
+/// may land on another element than the flow's own. Run with
+/// `cargo test --locked -p clast-browser-service --test acceptance
+/// reliability_of_saved_workflows -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "runs 60 replays in Chromium; run on demand"]
+async fn reliability_of_saved_workflows() {
+    let (service, base) = (journaling_service().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut passed, mut wrong, mut total) = (0, 0, 0);
+    for flow in [
+        "form", "order", "login", "decoys", "counter", "drift", "wizard",
+    ] {
+        // Each flow is its own session, so its journal holds only it.
+        let session = agent_session(&mut owner, &service).await;
+        let (mut agent, session) = (session.0, session.1);
+        let note = if flow == "order" { "Large" } else { "recorded" };
+        let recorded = record(flow, &mut agent, &base, note).await;
+        let saved = save_all(&mut owner, &session, flow).await;
+        if flow == "drift" {
+            let file = std::fs::read_to_string(&saved.path).unwrap();
+            assert!(file.contains("go-v1"), "the stale locator is saved: {file}");
+        }
+        println!(
+            "{flow} recorded: {:?}",
+            page_log(&mut agent, &recorded).await
+        );
+        if flow == "drift" {
+            // The page ships a new test id for the target.
+            let page = agent.open_tab(None).await.unwrap();
+            agent
+                .navigate(&page, &format!("{base}/replay-drift.html"))
+                .await
+                .unwrap();
+            let snap = agent.snapshot(&page).await.unwrap().content.text;
+            agent
+                .click(&page, &ref_named(&snap, "button", "Upgrade"))
+                .await
+                .unwrap();
+            agent.close_tab(&page).await.unwrap();
+        }
+        let (mut flow_passed, mut flow_wrong) = (0, 0);
+        for n in 0..10 {
+            let (vars, secrets, expected) = replay_values(flow, n);
+            let tab = agent.open_tab(None).await.unwrap();
+            let report = owner
+                .run_saved(&session, Some(&tab), flow, vars, secrets)
+                .await
+                .unwrap();
+            let log = page_log(&mut agent, &tab).await;
+            // A log that is not (a start of) the expected sequence has a
+            // click the flow never made.
+            if !expected.starts_with(&log) {
+                flow_wrong += 1;
+            }
+            if report.failed.is_none() && log == expected {
+                flow_passed += 1;
+            } else {
+                println!(
+                    "{flow} replay {n}: log {log:?}, expected {expected:?}, {:?}",
+                    report.failed
+                );
+            }
+            agent.close_tab(&tab).await.unwrap();
+        }
+        println!("reliability {flow}: {flow_passed}/10 passed, {flow_wrong} wrong clicks");
+        passed += flow_passed;
+        wrong += flow_wrong;
+        total += 10;
+    }
+    println!("reliability total: {passed}/{total} passed, {wrong} wrong clicks");
+    assert!(passed * 10 >= total * 9, "{passed}/{total} passed");
+    assert_eq!(wrong, 0, "a click landed on another element");
+}
+
+/// A new workspace of `service`: its agent connection and session id.
+async fn agent_session(owner: &mut Client, service: &Service) -> (Client, String) {
+    let grant = owner.create_workspace().await.unwrap();
+    let agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    (agent, grant.workspace)
+}
+
+// #9: the owner watches an agent's headless tab live.
+
+/// The frame `watch` sends next, or `None` when none comes within `wait`.
+async fn frame_within(watch: &mut clast_browser_sdk::Watch, wait: Duration) -> Option<Vec<u8>> {
+    match tokio::time::timeout(wait, watch.next()).await {
+        Ok(frame) => Some(frame.unwrap().expect("the watch is open").png),
+        Err(_) => None,
+    }
+}
+
+#[tokio::test]
+async fn a_watcher_gets_a_frame_when_the_page_changes_and_none_while_it_is_still() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let tab = agent
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let button = ref_of(
+        &agent.snapshot(&tab).await.unwrap().content.text,
+        r#"button "Add one""#,
+    );
+
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let first = frame_within(&mut watch, Duration::from_secs(2))
+        .await
+        .expect("the first frame comes at once");
+    assert!(first.starts_with(b"\x89PNG"), "a PNG");
+    // Whatever the page still paints after loading, then quiet.
+    while frame_within(&mut watch, Duration::from_secs(1))
+        .await
+        .is_some()
+    {}
+    assert!(
+        frame_within(&mut watch, Duration::from_secs(5))
+            .await
+            .is_none(),
+        "a still page sends no frames"
+    );
+
+    // The same tab: the agent keeps working in it while it is watched.
+    agent.click(&tab, &button).await.unwrap();
+    let clicked = Instant::now();
+    let changed = frame_within(&mut watch, Duration::from_secs(2))
+        .await
+        .expect("a frame after the change");
+    let latency = clicked.elapsed();
+    assert!(latency < Duration::from_millis(500), "{latency:?}");
+    assert_ne!(changed, first);
+
+    agent.close_tab(&tab).await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match watch.next().await {
+                Ok(Some(_)) => continue,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .expect("the watch ends with its tab");
+    assert_eq!(ended.unwrap_err().code(), Some(ErrorCode::UnknownTab));
+}
+
+#[tokio::test]
+async fn only_the_owner_watches_and_hanging_up_lets_the_session_settle() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--session-settle-after", "500ms"]);
+    })
+    .await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let session = grant.workspace.clone();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+
+    for token in [&grant.token, &grant.host_token] {
+        let other = Client::connect(&service.socket, token).await.unwrap();
+        let refused = other.watch(&session, &tab).await.err().unwrap();
+        assert_eq!(refused.code(), Some(ErrorCode::Forbidden));
+    }
+    let hosted = owner.create_hosted_workspace().await.unwrap();
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let refused = watcher.watch(&hosted.workspace, &tab).await.err().unwrap();
+    assert_eq!(refused.code(), Some(ErrorCode::Unsupported));
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let refused = watcher.watch(&session, &Tab("t999".into())).await.err();
+    assert_eq!(refused.unwrap().code(), Some(ErrorCode::UnknownTab));
+
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let watch = watcher.watch(&session, &tab).await.unwrap();
+    drop(agent);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let state = session_state(&mut owner, &session).await;
+    assert_eq!(state, SessionState::Active, "watched: held");
+
+    drop(watch);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while session_state(&mut owner, &session).await != SessionState::Settled {
+        assert!(
+            Instant::now() < deadline,
+            "the unwatched session never settled"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn session_state(owner: &mut Client, id: &str) -> SessionState {
+    let all = owner.list_sessions().await.unwrap();
+    all.into_iter().find(|s| s.id == id).unwrap().state
+}
+
+/// CPU time the browser's whole process tree used, in clock ticks.
+#[cfg(target_os = "linux")]
+fn browser_ticks(service: &Service) -> u64 {
+    service
+        .browser_tree()
+        .iter()
+        .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok())
+        .filter_map(|stat| {
+            // After the parenthesised command: fields 14 and 15 are utime, stime.
+            let rest = &stat[stat.rfind(')')? + 2..];
+            let fields: Vec<_> = rest.split_whitespace().collect();
+            Some(fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?)
+        })
+        .sum()
+}
+
+/// The browser's CPU use while watching an animating 1280×800 page, over
+/// its unwatched baseline. A measurement for the PR, not a CI gate: shared
+/// runners vary too much. Run with `--ignored --nocapture`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore]
+async fn watching_an_animating_page_costs_little_cpu() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--window-size", "1280x800"]);
+    })
+    .await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let tab = agent
+        .open_tab(Some(&format!("{base}/animating.html")))
+        .await
+        .unwrap();
+    let ticks = || async {
+        let start = browser_ticks(&service);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        browser_ticks(&service) - start
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let baseline = ticks().await;
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let frames = tokio::spawn(async move {
+        let mut n = 0;
+        while let Ok(Some(_)) = watch.next().await {
+            n += 1;
+        }
+        n
+    });
+    let watched = ticks().await;
+    frames.abort();
+    // `sysconf(_SC_CLK_TCK)` is 100 on Linux: ticks over 10 s are % of a core / 10.
+    let core = |t: u64| t as f64 / 10.0;
+    println!(
+        "browser CPU over 10 s: unwatched {:.1}% of a core, watched {:.1}%, +{:.1}%",
+        core(baseline),
+        core(watched),
+        core(watched) - core(baseline)
+    );
+    assert!(core(watched) - core(baseline) < 15.0);
 }

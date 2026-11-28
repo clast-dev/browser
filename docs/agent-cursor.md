@@ -9,9 +9,12 @@ outlines the element the pointer acts in.
 
 The cursor is chrome, not page content. It is drawn in its own view above the
 page, so the page cannot see or change it, clicks pass through it to the page,
-and screenshots never contain it. It goes away when a person takes the tab
-over, when the page navigates to another document, and when the tab's view
-leaves the window (another tab is selected, the tab sleeps or closes).
+and screenshots never contain it. It fades in where it first appears and glides
+from one target to the next, also between consecutive ref actions. It fades
+out when a person takes the tab over and when the page navigates to another
+document, and goes away at once when the tab's view leaves the window (another
+tab is selected, the tab sleeps or closes). With Reduce Motion on, it jumps
+to each target instead of gliding and still fades in and out.
 
 By default, `click`, `type`, `fill`, `press`, `select_option` and `paste`
 with a ref also show the cursor. It briefly aims at the element's centre
@@ -90,7 +93,19 @@ The defaults are the approved "merge5" design:
 		"ripple_width": 3.0,
 		"ripple_strength": 0.085,
 		"ripple_center": 0.0,
-		"press_dip": 0.07
+		"press_dip": 0.07,
+		"glide_min": 0.14,
+		"glide_speed": 2200.0,
+		"glide_max": 0.4,
+		"drag_step": 0.08,
+		"dip_in": 0.07,
+		"dip_out": 0.2,
+		"fade_in": 0.12,
+		"fade_out": 0.15,
+		"outline_hold": 0.6,
+		"outline_fade": 0.3,
+		"idle_rest": 1.0,
+		"idle_ease": 0.4
 	}
 }
 ```
@@ -138,9 +153,22 @@ The defaults are the approved "merge5" design:
 |              | `ripple_strength` | 0 to 1.5    | The ring's strength                                     |
 |              | `ripple_center`   | 0 to 1      | Where the ring is centred: 0 the body, 1 the tip        |
 |              | `press_dip`       | 0 to 0.25   | How far the cursor shrinks toward its tip while pressed |
+|              | `glide_min`       | 0 to 1      | The shortest glide, in seconds                          |
+|              | `glide_speed`     | 200 to 10000 | Points per second a glide covers beyond `glide_min`    |
+|              | `glide_max`       | 0 to 2      | The longest glide, in seconds                           |
+|              | `drag_step`       | 0 to 0.5    | Seconds to follow one drag step                         |
+|              | `dip_in`          | 0.01 to 0.5 | The dip on press, in seconds                            |
+|              | `dip_out`         | 0.01 to 1   | The spring back on release, in seconds                  |
+|              | `fade_in`         | 0 to 1      | The fade in on first appearance, in seconds             |
+|              | `fade_out`        | 0 to 1      | The fade out when the cursor is cleared, in seconds     |
+|              | `outline_hold`    | 0 to 3      | Seconds the outline stays after the last event          |
+|              | `outline_fade`    | 0 to 1      | The outline's fade out, in seconds                      |
+|              | `idle_rest`       | 0 to 5      | Seconds at rest before the cursor breathes              |
+|              | `idle_ease`       | 0.01 to 2   | Seconds the breath takes to ease in                     |
 
-The glide's duration, the press and release timing and the target outline are
-not settings.
+A glide takes `glide_min` plus the distance over `glide_speed`, at most
+`glide_max`. A timing of 0 makes that step instant. A new timing applies to
+the next event; one already under way keeps its times.
 
 ## How it is drawn
 
@@ -163,7 +191,7 @@ alone and the two looks cross-fade.
 
 The overlay draws only when the picture changes: every frame while the cursor
 moves, 30 times a second while it only breathes, not at all while it holds
-still. With Reduce Motion on, it never breathes. Nothing is drawn while the
+still. With Reduce Motion on, it never glides or breathes. Nothing is drawn while the
 window is not visible, and while no cursor is shown the surface is hidden and
 its memory released.
 

@@ -39,11 +39,13 @@ pub use clast_browser_protocol::{
     WorkflowReport, WorkflowStep, WorkspaceEngine, same_page,
 };
 pub use clast_browser_protocol::{BrowserMode, CloseReason, ReplyIdentity};
+pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 pub use clast_browser_protocol::{DevServer, DevServerProject};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 pub use clast_browser_protocol::{
-    JournalCursor, JournalDay, JournalEvent, JournalOutcome, JournalStep, JournalTarget,
+    JournalCondition, JournalCursor, JournalDay, JournalEvent, JournalOutcome, JournalStep,
+    JournalTarget,
 };
 pub use clast_browser_protocol::{
     MAX_ACTION_ID, MAX_RECEIPTS, RECEIPT_TTL_MS, Receipt, ReceiptState,
@@ -286,6 +288,18 @@ pub struct TabInfo {
     pub can_go_forward: bool,
 }
 
+/// What [`Client::journal_save`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedWorkflow {
+    /// The file, on the service's machine.
+    pub path: String,
+    pub steps: u32,
+    /// The `value_N` variables a replay needs.
+    pub variables: Vec<String>,
+    /// The `secret_N` references a replay needs.
+    pub secrets: Vec<String>,
+}
+
 /// PNG bytes and the tab-local page revision they show.
 #[derive(Debug, Clone)]
 pub struct Screenshot {
@@ -516,6 +530,15 @@ impl Client {
             .await
     }
 
+    /// Owner only: a new workspace on the pinned Firefox, which the service
+    /// starts and hosts itself (Linux only; elsewhere
+    /// [`ErrorCode::Unsupported`]). The grant's `host_token` is empty: no
+    /// client hosts this workspace.
+    pub async fn create_firefox_workspace(&mut self) -> Result<WorkspaceGrant> {
+        self.new_workspace(Some(WorkspaceEngine::Firefox), Provenance::Explicit)
+            .await
+    }
+
     async fn new_workspace(
         &mut self,
         engine: Option<WorkspaceEngine>,
@@ -568,6 +591,15 @@ impl Client {
         }
     }
 
+    /// Owner only: what the browser's processes and each session's tabs
+    /// cost. Takes about a second, the CPU sample.
+    pub async fn stats(&mut self) -> Result<Stats> {
+        match self.request(Op::Stats).await? {
+            Reply::Stats(stats) => Ok(stats),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Owner only: the UTC days and event counts of retained session journals.
     pub async fn journal_list(&mut self) -> Result<Vec<JournalDay>> {
         match self.request(Op::JournalList).await? {
@@ -590,6 +622,41 @@ impl Client {
             .await?
         {
             Reply::JournalShow { events, next } => Ok((events, next)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: saves the retained events of `session` from event id
+    /// `from` to `to` as the replayable workflow `name`.
+    pub async fn journal_save(
+        &mut self,
+        session: &str,
+        from: &str,
+        to: &str,
+        name: &str,
+        force: bool,
+    ) -> Result<SavedWorkflow> {
+        match self
+            .request(Op::JournalSave {
+                session: session.to_owned(),
+                from: from.to_owned(),
+                to: to.to_owned(),
+                name: name.to_owned(),
+                force,
+            })
+            .await?
+        {
+            Reply::JournalSaved {
+                path,
+                steps,
+                variables,
+                secrets,
+            } => Ok(SavedWorkflow {
+                path,
+                steps,
+                variables,
+                secrets,
+            }),
             other => Err(unexpected(other)),
         }
     }
@@ -1287,11 +1354,51 @@ impl Client {
         }
     }
 
+    /// Owner only: runs the workflow saved as `name` in workspace `session`
+    /// on the tab (a new one when `None`, named by the report's `tab`),
+    /// without an agent: its report is a [`Client::workflow`]'s. `vars` gives each `value_N` its
+    /// text, `secrets` each `secret_N` its value (shown as `[secret]`
+    /// everywhere, as a workflow's are). A variable left out stops the run at
+    /// the step that needs it, as a failed step.
+    pub async fn run_saved(
+        &mut self,
+        session: &str,
+        tab: Option<&Tab>,
+        name: &str,
+        vars: BTreeMap<String, String>,
+        secrets: BTreeMap<String, SecretValue>,
+    ) -> Result<WorkflowReport> {
+        match self
+            .request(Op::RunSaved {
+                session: session.to_owned(),
+                tab: tab.map(|t| t.0.clone()),
+                name: name.to_owned(),
+                vars,
+                secrets,
+            })
+            .await?
+        {
+            Reply::Workflow(report) => Ok(*report),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Evidence a workflow of this workspace captured, by its handle.
     pub async fn evidence(&mut self, handle: &str) -> Result<Evidence> {
+        self.evidence_in(None, handle).await
+    }
+
+    /// Owner only: evidence of a replay ([`Client::run_saved`]) in workspace
+    /// `session`, by its handle.
+    pub async fn session_evidence(&mut self, session: &str, handle: &str) -> Result<Evidence> {
+        self.evidence_in(Some(session), handle).await
+    }
+
+    async fn evidence_in(&mut self, session: Option<&str>, handle: &str) -> Result<Evidence> {
         match self
             .request(Op::Evidence {
                 handle: handle.to_owned(),
+                session: session.map(str::to_owned),
             })
             .await?
         {
@@ -1313,6 +1420,26 @@ impl Client {
     pub async fn subscribe(mut self) -> Result<Subscription> {
         self.done(Op::Subscribe).await?;
         Ok(Subscription {
+            reader: self.reader,
+            partial: Vec::new(),
+            _writer: self.writer,
+        })
+    }
+
+    /// Owner only: turns this connection into a live view of `tab` in the
+    /// headless session `session` (#9). [`Watch::next`] returns the tab's
+    /// viewport each time the page changes, at most `view.watch_fps` times
+    /// a second; a frame not read in time is replaced by a newer one. The
+    /// agent keeps working in the tab, and the session does not settle
+    /// while watched. Dropping the [`Watch`] unwatches. A hosted session
+    /// answers [`ErrorCode::Unsupported`].
+    pub async fn watch(mut self, session: &str, tab: &Tab) -> Result<Watch> {
+        let op = Op::Watch {
+            session: session.to_owned(),
+            tab: tab.0.clone(),
+        };
+        self.done(op).await?;
+        Ok(Watch {
             reader: self.reader,
             partial: Vec::new(),
             _writer: self.writer,
@@ -1552,6 +1679,42 @@ impl Subscription {
         match message {
             ServerMessage::Event { event } => Ok(Some(event)),
             other => Err(Error::Protocol(format!("expected an event, got {other:?}"))),
+        }
+    }
+}
+
+/// A live view of one tab, from [`Client::watch`]. Dropping it unwatches.
+pub struct Watch {
+    reader: BufReader<OwnedReadHalf>,
+    /// The part of the next line read so far, kept across a cancelled
+    /// [`Watch::next`].
+    partial: Vec<u8>,
+    /// Kept open: the service ends the watch when this side closes.
+    _writer: OwnedWriteHalf,
+}
+
+impl Watch {
+    /// The next frame: a PNG of the tab's viewport that differs from the
+    /// one before. The tab closing or its session ending is the error the
+    /// last capture met ([`ErrorCode::UnknownTab`] for a closed tab);
+    /// `None` once the service closed the connection. Cancellation safe.
+    pub async fn next(&mut self) -> Result<Option<Screenshot>> {
+        if self.reader.read_until(b'\n', &mut self.partial).await? == 0 && self.partial.is_empty() {
+            return Ok(None);
+        }
+        let line = std::mem::take(&mut self.partial);
+        let message = serde_json::from_slice(&line).map_err(|e| {
+            let line = String::from_utf8_lossy(&line);
+            Error::Protocol(format!("{e}: {line}"))
+        })?;
+        match message {
+            ServerMessage::Frame {
+                png_base64,
+                revision,
+                ..
+            } => Screenshot::decode(png_base64, revision, None).map(Some),
+            ServerMessage::WatchEnded { error } => Err(Error::Service(error)),
+            other => Err(Error::Protocol(format!("expected a frame, got {other:?}"))),
         }
     }
 }

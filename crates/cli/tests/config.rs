@@ -32,7 +32,8 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out,
-        "tabs.unload_idle_after\t10m\tdefault\n\
+        "tabs.freeze_after\t60s\tdefault\n\
+         tabs.unload_idle_after\t10m\tdefault\n\
          tabs.engine_sleep_after\t2m\tdefault\n\
          tabs.max_loaded\toff\tdefault\n\
          sessions.settle_after\t60m\tdefault\n\
@@ -41,6 +42,7 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
          newtab.port_range\t3000-9999\tdefault\n\
          service.exit_idle_after\t30m\tdefault\n\
          view.cursor_ref_actions\ton\tdefault\n\
+         view.watch_fps\t5\tdefault\n\
          journal.record\tall\tdefault\n\
          journal.retention\t7d\tdefault\n\
          journal.max_size\t512MiB\tdefault\n\
@@ -120,7 +122,8 @@ async fn list_asks_a_running_service_for_its_effective_values() {
          tabs.max_loaded\t2\tflag\n\
          sessions.settle_after\t60m\tdefault\n\
          sessions.keep_settled\t24h\tdefault\n\
-         view.cursor_ref_actions\ton\tdefault\n"
+         view.cursor_ref_actions\ton\tdefault\n\
+         view.watch_fps\t5\tdefault\n"
     );
     assert!(err.is_empty(), "{err}");
     let (code, out, _) = run(state, &["config", "get", "tabs.max_loaded"]).await;

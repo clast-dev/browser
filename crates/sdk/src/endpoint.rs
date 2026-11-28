@@ -102,6 +102,24 @@ impl Endpoint {
         }
     }
 
+    /// Stops the running service and waits until it is gone, so that
+    /// [`Endpoint::ensure_service`] starts a fresh one: how an app restarts
+    /// the service to apply startup settings. The workspace of this
+    /// endpoint's host token, an app's own hosted workspace, does not keep
+    /// the service running and ends with it; any other session refuses the
+    /// stop with [`crate::ErrorCode::ServiceBusy`], whose message names
+    /// them. A host token that is not a hosted workspace's is
+    /// [`crate::ErrorCode::Forbidden`]. Needs the state dir for the owner
+    /// token.
+    pub async fn stop_service(&self) -> Result<()> {
+        let state_dir = self.state_dir.as_deref().ok_or_else(no_state_dir)?;
+        let _lock = start::StartLock::take(state_dir).await?;
+        let spare = self.host_token.as_deref();
+        start::stop(&self.socket, state_dir, spare)
+            .await?
+            .map_err(Error::Service)
+    }
+
     /// Installs launchd or systemd units that hold the socket and start
     /// `clast-browser serve` on its first connection (#933), and checks that
     /// one does. Returns the files written.
@@ -207,6 +225,11 @@ impl Endpoint {
         self.owner().await?.list_sessions().await
     }
 
+    /// What the browser and each session cost, with the owner token.
+    pub async fn stats(&self) -> Result<crate::Stats> {
+        self.owner().await?.stats().await
+    }
+
     /// Opens an owner connection for reading the retained session journals.
     pub async fn journal(&self) -> Result<Client> {
         self.owner().await
@@ -220,6 +243,12 @@ impl Endpoint {
     /// Restores the ending session `id`, with the owner token.
     pub async fn cancel_end(&self, id: &str) -> Result<()> {
         self.owner().await?.cancel_end(id).await
+    }
+
+    /// Watches `tab` in the headless session `session` live, on its own
+    /// owner connection ([`Client::watch`]).
+    pub async fn watch(&self, session: &str, tab: &crate::Tab) -> Result<crate::Watch> {
+        self.owner().await?.watch(session, tab).await
     }
 
     /// Revives the settled session `id`, with the owner token.

@@ -130,6 +130,13 @@ impl Session {
         (st.agents == 0 && matches!(st.life, Life::Active)).then(|| st.idle_since.elapsed())
     }
 
+    /// When a settled session ends if it stays settled for `keep_ms`, in
+    /// Unix milliseconds.
+    pub(crate) fn ends_at_ms(&self, keep_ms: u64) -> Option<u64> {
+        let settled_ms = self.settled_for()?.as_millis() as u64;
+        Some(unix_ms().saturating_sub(settled_ms).saturating_add(keep_ms))
+    }
+
     /// How long a settled session has been settled.
     pub(crate) fn settled_for(&self) -> Option<Duration> {
         match self.state().life {
@@ -388,6 +395,10 @@ mod tests {
         ws.leases.take(7, &tab, || {}).unwrap();
         service.settle_once(Duration::ZERO, Duration::ZERO).await;
         assert_eq!(ws.session.report().2, SessionState::Settled);
+        let crate::Reply::Sessions { sessions } = service.list_sessions().await else {
+            panic!("not a session list");
+        };
+        assert_eq!(sessions[0].ends_ms, None, "no deadline while held");
         ws.leases.release(&tab, || {});
         service.settle_once(Duration::ZERO, Duration::ZERO).await;
         assert_eq!(ws.session.report().2, SessionState::Ending);

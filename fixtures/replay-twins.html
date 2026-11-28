@@ -1,0 +1,9 @@
+<!doctype html>
+<title>Replay twins</title>
+<!-- The test ids differ only in the spacing a description collapses. -->
+<button data-testid="item  id" onclick="log('item-first')">Item</button>
+<button data-testid="item id" onclick="log('item-second')">Item</button>
+<div id="log" style="min-height: 1em"></div>
+<script>
+	const log = (text) => (document.getElementById('log').textContent += text + ';');
+</script>

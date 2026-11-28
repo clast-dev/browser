@@ -298,6 +298,23 @@ async fn select_option_chooses_by_value_or_label_with_change_events(engine: &Web
         .unwrap();
     let stale = context.select_option(&tab, &size, "s").await;
     assert!(matches!(stale, Err(EngineError::StaleRef(_))), "{stale:?}");
+
+    // A label holding half a surrogate pair reads back with U+FFFD.
+    context
+        .navigate(&tab, &fixture_url("lone-surrogate.html"))
+        .await
+        .unwrap();
+    let text = context.snapshot(&tab).await.unwrap().text;
+    let pick = text
+        .lines()
+        .find(|line| line.contains("combobox"))
+        .map(|line| ref_of(line).to_owned())
+        .unwrap_or_else(|| panic!("no select: {text}"));
+    let chosen = context.select_option(&tab, &pick, "v").await.unwrap();
+    assert_eq!(
+        (chosen.value.as_str(), chosen.label.as_str()),
+        ("v", "x\u{FFFD}y")
+    );
     context.close_tab(&tab).await.unwrap();
     println!("select_option_chooses_by_value_or_label_with_change_events passed");
 }

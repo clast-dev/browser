@@ -12,8 +12,8 @@ use tokio::sync::broadcast;
 use crate::{
     Area, Bounds, Capability, Chord, CloseReason, Context, Described, Dialog, DialogKind,
     EVENT_BUFFER, Engine, EngineError, HeldKey, LoadState, Located, PageSnapshot, PointFrame,
-    Pointer, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo,
-    TabLifecycle, TabLifecycleEvent, TabObserver, UploadFile,
+    Pointer, ProcessStats, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId,
+    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, UploadFile,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -91,7 +91,20 @@ impl Engine for FakeEngine {
     async fn create_context(&self) -> Result<FakeContext> {
         Ok(FakeContext::default())
     }
+
+    /// One browser process with fixed figures.
+    async fn process_stats(&self) -> Result<Vec<ProcessStats>> {
+        Ok(vec![ProcessStats {
+            pid: 1,
+            kind: "browser".into(),
+            cpu_percent: Some(2.5),
+            memory_bytes: Some(FAKE_TAB_HEAP),
+        }])
+    }
 }
+
+/// The heap every fake tab reports ([`Context::tab_stats`]).
+pub const FAKE_TAB_HEAP: u64 = 1 << 20;
 
 /// One context: its own tabs in opening order behind its own lock. Opening,
 /// navigating and closing a tab send the events a real page would.
@@ -270,6 +283,25 @@ impl Context for FakeContext {
         Ok(self.events.subscribe())
     }
 
+    /// A loaded tab whose URL contains `noheap` reports no heap, as when its
+    /// read fails.
+    async fn tab_stats(&self) -> Result<Vec<(TabId, TabStats)>> {
+        let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+        let stats = |p: &Page| {
+            let read = !p.history[p.index].0.contains("noheap");
+            TabStats {
+                loaded: true,
+                js_heap_used_bytes: read.then_some(FAKE_TAB_HEAP),
+                js_heap_total_bytes: read.then_some(2 * FAKE_TAB_HEAP),
+            }
+        };
+        Ok(tabs
+            .1
+            .iter()
+            .map(|(id, p)| (TabId(id.clone()), stats(p)))
+            .collect())
+    }
+
     async fn list_tabs(&self) -> Result<Vec<(TabId, TabInfo)>> {
         // A tab whose URL contains `slowlist` stalls the listing until it
         // navigates away, so tests can hold a takeover midway.
@@ -289,6 +321,13 @@ impl Context for FakeContext {
             .iter()
             .map(|(id, page)| (TabId(id.clone()), page.info()))
             .collect())
+    }
+
+    /// Every tab counts as idle: answers all of them, so tests see which
+    /// workspaces the service asks to freeze.
+    async fn freeze_idle(&self, _idle: std::time::Duration) -> Result<Vec<TabId>> {
+        let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(tabs.1.iter().map(|(id, _)| TabId(id.clone())).collect())
     }
 
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
@@ -383,6 +422,16 @@ impl Context for FakeContext {
             "button" => Ok(Some(Located {
                 r#ref: page.button_ref(),
                 more: false,
+            })),
+            // Another element than the button, and a selector two elements
+            // match: for saved workflows whose candidates disagree.
+            "twin" => Ok(Some(Located {
+                r#ref: "e900".into(),
+                more: false,
+            })),
+            "twins" => Ok(Some(Located {
+                r#ref: page.button_ref(),
+                more: true,
             })),
             s if s.contains("((") => Err(EngineError::InvalidSelector(s.into())),
             _ => Ok(None),

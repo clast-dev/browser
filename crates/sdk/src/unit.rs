@@ -163,7 +163,7 @@ async fn free(socket: &Path, state_dir: &Path, units: &Units) -> Result<()> {
     }
     match start::probe(socket).await? {
         Probe::Absent => Ok(()),
-        Probe::Running(_) => match start::request_stop(socket, state_dir).await? {
+        Probe::Running(_) => match start::request_stop(socket, state_dir, None).await? {
             Ok(_) => wait_gone(socket).await,
             Err(refused) => Err(busy(refused)),
         },
@@ -186,7 +186,7 @@ async fn stop_installed(socket: &Path, state_dir: &Path, units: &Units) -> Resul
         // Wake it first: a service the manager starts on this connection
         // writes a new owner token, and the stop must carry that one.
         let _ = start::probe(socket).await;
-        let token = match start::request_stop(socket, state_dir).await {
+        let token = match start::request_stop(socket, state_dir, None).await {
             Ok(Ok(token)) => Some(token),
             Ok(Err(refused)) => return Err(busy(refused)),
             // No answer: go on only when the manager runs no service for

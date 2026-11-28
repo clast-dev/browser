@@ -96,6 +96,11 @@ impl Tabs {
         self.open.len()
     }
 
+    /// The open tabs' addresses, in the order they opened.
+    pub(crate) fn open(&self) -> &[String] {
+        &self.open
+    }
+
     pub(crate) fn is_open(&self, tab: &str) -> bool {
         self.open.iter().any(|id| id == tab)
     }
