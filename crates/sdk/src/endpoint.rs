@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::{Client, Ensured, Error, Result, start};
+use crate::{AgentGrant, Client, Ensured, Error, Result, start};
 
 #[derive(Clone)]
 pub struct Endpoint {
@@ -161,10 +161,22 @@ impl Endpoint {
         if let Some(token) = &self.token {
             return Ok(token.clone());
         }
+        Ok(self.auto_workspace_grant(session_key).await?.token)
+    }
+
+    /// [`Endpoint::auto_workspace_token`] with the workspace's id, always
+    /// minted with the owner token (a configured token is not consulted).
+    pub async fn auto_workspace_grant(&self, session_key: Option<&str>) -> Result<AgentGrant> {
         let mut owner = self.owner().await?;
         Ok(match session_key {
-            Some(key) => owner.create_keyed_workspace(key).await?.token,
-            None => owner.create_auto_workspace().await?.token,
+            Some(key) => owner.create_keyed_workspace(key).await?,
+            None => {
+                let grant = owner.create_auto_workspace().await?;
+                AgentGrant {
+                    workspace: grant.workspace,
+                    token: grant.token,
+                }
+            }
         })
     }
 
@@ -175,8 +187,16 @@ impl Endpoint {
         if let Some(token) = &self.token {
             return Ok(Some(token.clone()));
         }
-        let grant = self.owner().await?.resume_session(session_key).await?;
-        Ok(grant.map(|g| g.token))
+        Ok(self
+            .resume_session_grant(session_key)
+            .await?
+            .map(|g| g.token))
+    }
+
+    /// [`Endpoint::resume_session_token`] with the workspace's id, always
+    /// with the owner token (a configured token is not consulted).
+    pub async fn resume_session_grant(&self, session_key: &str) -> Result<Option<AgentGrant>> {
+        self.owner().await?.resume_session(session_key).await
     }
 
     /// The token an app acting for the person uses: the configured host
