@@ -97,6 +97,14 @@ close the active tab. Quit with **⌘Q**. Stop a service you started in a
 terminal with **Ctrl+C**; stop one the shell started with
 `pkill -f 'clast-browser serve --socket'`.
 
+**Settings…** (**⌘,**, the app menu or the sidebar's gear) edits
+`settings.toml` and `agent-cursor.json`. Service settings the running service
+only reads at start say so. While one waits, **Restart browser** stops the
+service and starts it again, then reopens the window's tabs at their
+addresses and shows the tab that was shown; each page loads afresh, so
+unsaved form input is gone. Agent sessions refuse the restart
+and are named; end them under Sessions first.
+
 When an agent moves a pointer in the page, a glass cursor shows where it is,
 when it presses and which element it acts in. It never takes your clicks and
 goes away when you take the tab over. Its look is set in `agent-cursor.json`
