@@ -41,6 +41,7 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
+pub use clast_browser_protocol::{DRIVE_KEYS, DriveInput, FrameFormat};
 pub use clast_browser_protocol::{DevServer, DevServerProject};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 pub use clast_browser_protocol::{
@@ -935,6 +936,32 @@ impl Client {
         self.done(Op::HandBack { tab: tab.0.clone() }).await
     }
 
+    /// Owner only: sends a person's `input` to `tab` of the headless
+    /// session `session` (#10). The first input takes the tab over for this
+    /// connection: an agent's call already running finishes first, and
+    /// another driven tab is handed back. Agents' changes of the tab answer
+    /// [`ErrorCode::UnderHumanControl`] until [`Client::drive_end`] or this
+    /// connection closes, and a [`Watch`] of it streams at
+    /// `view.drive_fps`. Points are viewport CSS pixels.
+    pub async fn drive(&mut self, session: &str, tab: &Tab, input: DriveInput) -> Result<()> {
+        let op = Op::Drive {
+            session: session.to_owned(),
+            tab: tab.0.clone(),
+            input,
+        };
+        self.done(op).await
+    }
+
+    /// Owner only: hands back a tab [`Client::drive`] took; refs issued
+    /// before are stale. A tab nobody holds is a no-op.
+    pub async fn drive_end(&mut self, session: &str, tab: &Tab) -> Result<()> {
+        let op = Op::DriveEnd {
+            session: session.to_owned(),
+            tab: tab.0.clone(),
+        };
+        self.done(op).await
+    }
+
     pub async fn snapshot(&mut self, tab: &Tab) -> Result<Snapshot> {
         self.snapshot_scoped(tab, SnapshotScope::default()).await
     }
@@ -1455,7 +1482,8 @@ impl Client {
     /// Owner only: turns this connection into a live view of `tab` in the
     /// headless session `session` (#9). [`Watch::next`] returns the tab's
     /// viewport each time the page changes, at most `view.watch_fps` times
-    /// a second; a frame not read in time is replaced by a newer one. The
+    /// a second (`view.drive_fps` while [`Client::drive`] drives it); a
+    /// frame not read in time is replaced by a newer one. The
     /// agent keeps working in the tab, and the session does not settle
     /// while watched. Dropping the [`Watch`] unwatches. A hosted session
     /// answers [`ErrorCode::Unsupported`].
@@ -1719,12 +1747,25 @@ pub struct Watch {
     _writer: OwnedWriteHalf,
 }
 
+/// One frame of a [`Watch`]: the tab's viewport.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchFrame {
+    /// The encoded image: a PNG, or a JPEG of the frame stream while the
+    /// tab is driven.
+    pub image: Vec<u8>,
+    pub format: FrameFormat,
+    pub revision: u64,
+    /// The viewport's size in CSS pixels, which the image shows whole;
+    /// `None` from an older service or when the engine could not tell.
+    pub css_size: Option<[f64; 2]>,
+}
+
 impl Watch {
-    /// The next frame: a PNG of the tab's viewport that differs from the
-    /// one before. The tab closing or its session ending is the error the
-    /// last capture met ([`ErrorCode::UnknownTab`] for a closed tab);
-    /// `None` once the service closed the connection. Cancellation safe.
-    pub async fn next(&mut self) -> Result<Option<Screenshot>> {
+    /// The next frame of the tab's viewport, one that differs from the one
+    /// before. The tab closing or its session ending is the error the last
+    /// capture met ([`ErrorCode::UnknownTab`] for a closed tab); `None` once
+    /// the service closed the connection. Cancellation safe.
+    pub async fn next(&mut self) -> Result<Option<WatchFrame>> {
         if self.reader.read_until(b'\n', &mut self.partial).await? == 0 && self.partial.is_empty() {
             return Ok(None);
         }
@@ -1737,8 +1778,21 @@ impl Watch {
             ServerMessage::Frame {
                 png_base64,
                 revision,
+                format,
+                css_width,
+                css_height,
                 ..
-            } => Screenshot::decode(png_base64, revision, None).map(Some),
+            } => {
+                let image = base64::engine::general_purpose::STANDARD
+                    .decode(png_base64)
+                    .map_err(|e| Error::Protocol(format!("watch frame: {e}")))?;
+                Ok(Some(WatchFrame {
+                    image,
+                    format,
+                    revision,
+                    css_size: css_width.zip(css_height).map(|(w, h)| [w, h]),
+                }))
+            }
             ServerMessage::WatchEnded { error } => Err(Error::Service(error)),
             other => Err(Error::Protocol(format!("expected a frame, got {other:?}"))),
         }

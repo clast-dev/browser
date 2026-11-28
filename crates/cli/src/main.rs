@@ -911,7 +911,7 @@ async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         settings::set(state_dir?, key, value).map_err(|e| failed(&e))?;
         let when = match settings::Key::from_name(key) {
             Some(settings::Key::CursorRefActions) => "the next hosted ref action",
-            Some(settings::Key::WatchFps) => "the next watch",
+            Some(settings::Key::WatchFps | settings::Key::DriveFps) => "the next watch",
             _ => "the next clast-browserd start",
         };
         println!("{key} = {value}; takes effect on {when}");
