@@ -283,17 +283,22 @@ impl Context for FakeContext {
         Ok(self.events.subscribe())
     }
 
+    /// A loaded tab whose URL contains `noheap` reports no heap, as when its
+    /// read fails.
     async fn tab_stats(&self) -> Result<Vec<(TabId, TabStats)>> {
         let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
-        let stats = TabStats {
-            loaded: true,
-            js_heap_used_bytes: Some(FAKE_TAB_HEAP),
-            js_heap_total_bytes: Some(2 * FAKE_TAB_HEAP),
+        let stats = |p: &Page| {
+            let read = !p.history[p.index].0.contains("noheap");
+            TabStats {
+                loaded: true,
+                js_heap_used_bytes: read.then_some(FAKE_TAB_HEAP),
+                js_heap_total_bytes: read.then_some(2 * FAKE_TAB_HEAP),
+            }
         };
         Ok(tabs
             .1
             .iter()
-            .map(|(id, _)| (TabId(id.clone()), stats))
+            .map(|(id, p)| (TabId(id.clone()), stats(p)))
             .collect())
     }
 

@@ -2225,21 +2225,21 @@ impl Context for ChromiumContext {
     }
 
     async fn tab_stats(&self) -> Result<Vec<(TabId, TabStats)>> {
-        let mut tabs: Vec<(String, Option<Arc<Tab>>)> = (self.tabs.lock().await.iter())
+        // Session ids only: a held `Arc<Tab>` would keep the budget from
+        // unloading that tab while the reads run (`unused_but`).
+        let mut tabs: Vec<(String, Option<String>)> = (self.tabs.lock().await.iter())
             .map(|(id, slot)| match slot {
-                Slot::Live(t) => (id.clone(), Some(t.clone())),
+                Slot::Live(t) => (id.clone(), Some(t.session.clone())),
                 Slot::Unloaded(_) => (id.clone(), None),
             })
             .collect();
         tabs.sort_by_key(|(id, _)| tab_number(id));
         let mut stats = Vec::with_capacity(tabs.len());
-        for (id, tab) in tabs {
+        for (id, session) in tabs {
             // Not an `InUse`: reading the heap is no use of the tab.
-            let heap = match &tab {
-                Some(t) => {
-                    let heap = self
-                        .cdp
-                        .call(Some(&t.session), "Runtime.getHeapUsage", json!({}));
+            let heap = match &session {
+                Some(s) => {
+                    let heap = self.cdp.call(Some(s), "Runtime.getHeapUsage", json!({}));
                     heap.await.ok()
                 }
                 None => None,
@@ -2252,7 +2252,7 @@ impl Context for ChromiumContext {
             stats.push((
                 TabId(id),
                 TabStats {
-                    loaded: tab.is_some(),
+                    loaded: session.is_some(),
                     js_heap_used_bytes: size("usedSize"),
                     js_heap_total_bytes: size("totalSize"),
                 },

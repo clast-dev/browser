@@ -4487,9 +4487,11 @@ async fn session_stats<C: Context>(w: &WorkspaceEntry<Ctx<C>>) -> SessionStats {
     });
     SessionStats {
         id: w.id.clone(),
-        js_heap_used_bytes: tabs
-            .as_ref()
-            .map(|t| t.iter().filter_map(|t| t.js_heap_used_bytes).sum()),
+        // Unknown when a loaded tab's heap could not be read.
+        js_heap_used_bytes: tabs.as_ref().and_then(|t| {
+            let loaded = t.iter().filter(|t| t.loaded);
+            loaded.map(|t| t.js_heap_used_bytes).sum()
+        }),
         tabs,
     }
 }

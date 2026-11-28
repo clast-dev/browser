@@ -3051,7 +3051,7 @@ pub struct SessionStats {
     pub tabs: Option<Vec<TabStats>>,
     /// The sum of its tabs' `js_heap_used_bytes`. Tabs that share a
     /// renderer count its heap once each, so this can exceed the memory
-    /// the session holds.
+    /// the session holds. Absent when a loaded tab's heap was not read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub js_heap_used_bytes: Option<u64>,
 }

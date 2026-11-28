@@ -41,6 +41,16 @@ async fn the_owner_reads_processes_sessions_and_tabs() {
     assert_eq!(stats.sessions[1].tabs.as_deref(), Some(&[][..]));
     assert_eq!(stats.sessions[1].js_heap_used_bytes, Some(0));
 
+    // A loaded tab whose heap was not read leaves the total unknown
+    // rather than understated.
+    agent.open_tab(Some("https://noheap.test")).await.unwrap();
+    let stats = owner.stats().await.unwrap();
+    assert_eq!(
+        stats.sessions[0].tabs.as_ref().unwrap()[2].js_heap_used_bytes,
+        None
+    );
+    assert_eq!(stats.sessions[0].js_heap_used_bytes, None);
+
     let refused = agent.stats().await.unwrap_err().code().unwrap();
     assert_eq!(refused, ErrorCode::Forbidden);
 }
