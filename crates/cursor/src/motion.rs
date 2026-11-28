@@ -253,7 +253,10 @@ impl Cursor {
             )),
             _ => 0.0,
         };
-        let fade_in = |since: f64| ramp(now - since, seconds(motion.fade_in));
+        // A fade in cut short by a hide stops where it was, and the fade
+        // out starts from there: a hidden cursor never brightens.
+        let revealed = live.hidden.map_or(now, |hidden| now.min(hidden));
+        let fade_in = |since: f64| ramp(revealed - since, seconds(motion.fade_in));
         let outline = live.outline.and_then(|(rect, shown)| {
             let fade = 1.0
                 - ramp(
@@ -531,6 +534,21 @@ mod tests {
         assert_eq!((new.at, new.opacity, new.press), ([300.0, 200.0], 0.0, 0.0));
         assert_eq!(new.outline, None);
         assert!(cursor.visible());
+    }
+
+    #[test]
+    fn hidden_while_it_fades_in_it_only_fades_out() {
+        let mut cursor = Cursor::default();
+        cursor.aim([40.0, 40.0], [20.0, 30.0, 200.0, 40.0], 0.0);
+        cursor.hide(0.02);
+        let mut last = pose(&cursor, 0.02).opacity;
+        assert!(last > 0.0 && last < 1.0, "{last}");
+        for step in 1..10 {
+            let now = 0.02 + f64::from(step) * 0.015;
+            let pose = pose(&cursor, now);
+            assert!(pose.opacity <= last, "{now}: {} after {last}", pose.opacity);
+            last = pose.opacity;
+        }
     }
 
     #[test]

@@ -72,6 +72,9 @@ struct State {
     page: Option<TabId>,
     ref_action: bool,
     cursor: Cursor,
+    /// The cursor's settings file, and when it was last looked at.
+    settings: SettingsFile,
+    settings_read: Option<f64>,
 }
 
 /// The agents' pointer in one host's tabs. One tab shows it at a time: the
@@ -137,6 +140,8 @@ impl AgentCursor {
             if state.cleared.get(tab).copied().unwrap_or(0) != mark {
                 return Duration::ZERO;
             }
+            // An edit made while the cursor was hidden times this event.
+            state.refresh(now);
             let owned = state
                 .owner
                 .as_ref()
@@ -200,6 +205,12 @@ impl AgentCursor {
         self.wake();
     }
 
+    /// Reads the cursor's settings from `path` from now on.
+    fn watch_settings(&self, path: Option<PathBuf>) {
+        let mut state = self.state();
+        (state.settings, state.settings_read) = (SettingsFile::new(path), None);
+    }
+
     pub(crate) fn shown(&self) -> Option<AgentCursorState> {
         let state = self.state();
         let (tab, _) = state.owner.as_ref()?;
@@ -223,6 +234,19 @@ impl AgentCursor {
 }
 
 impl State {
+    /// Reads the settings file if it may have changed, at most every
+    /// [`POLL`], and times later events with it. Returns whether the
+    /// settings changed.
+    fn refresh(&mut self, now: f64) -> bool {
+        if self.settings_read.is_some_and(|read| now - read < POLL) {
+            return false;
+        }
+        self.settings_read = Some(now);
+        let changed = self.settings.poll();
+        self.cursor.tune(&self.settings.settings().motion);
+        changed
+    }
+
     /// The cursor fades out over its page; for events it is gone at once.
     /// The backdrop is dropped all the same: the fade is drawn from the
     /// glass's lighting alone. (Keeping it broke hosted drags right after a
@@ -344,8 +368,6 @@ pub(crate) struct Overlay {
     stage: RefCell<Stage>,
     view: Retained<OverlayView>,
     layer: Retained<AnyObject>,
-    settings: RefCell<SettingsFile>,
-    settings_read: Cell<f64>,
     /// The scheduled tick: a later schedule supersedes it.
     tick: Cell<u64>,
     drawn_at: Cell<f64>,
@@ -388,14 +410,13 @@ impl Overlay {
             };
             view.setWantsLayer(true);
             view.setHidden(true);
+            views.cursor.watch_settings(settings);
             let overlay = Rc::new(Overlay {
                 id,
                 views: std::sync::Arc::downgrade(views),
                 stage: RefCell::new(Stage::Cold),
                 view,
                 layer,
-                settings: RefCell::new(SettingsFile::new(settings)),
-                settings_read: Cell::new(f64::MIN),
                 tick: Cell::new(0),
                 drawn_at: Cell::new(f64::MIN),
                 dirty: Cell::new(false),
@@ -489,18 +510,15 @@ impl Overlay {
         };
         let cursor = &views.cursor;
         let now = cursor.now();
-        if now - self.settings_read.get() >= POLL {
-            self.settings_read.set(now);
-            if self.settings.borrow_mut().poll() {
+        let still = reduce_motion();
+        let (settings, pose, wait, page, epoch, target) = {
+            let mut state = cursor.state();
+            if state.refresh(now) {
                 self.dirty.set(true);
             }
-        }
-        let settings = *self.settings.borrow().settings();
-        let still = reduce_motion();
-        let (pose, wait, page, epoch, target) = {
-            let mut state = cursor.state();
-            state.cursor.tune(&settings.motion);
+            let settings = *state.settings.settings();
             (
+                settings,
                 state.cursor.pose(now, &settings, still),
                 state.cursor.next_frame(now, &settings, still),
                 state.page.clone(),
@@ -934,5 +952,29 @@ mod tests {
             None,
             "a cleared ref action cannot reshow it"
         );
+    }
+
+    #[test]
+    fn an_edit_made_while_hidden_times_the_next_ref_action() {
+        let path = std::env::temp_dir().join(format!(
+            "clast-agent-cursor-{}-{}.json",
+            std::process::id(),
+            line!()
+        ));
+        let cursor = AgentCursor::new();
+        cursor.watch_settings(Some(path.clone()));
+        let page = TabId("view-1".into());
+        let aim = Pointer::Aim([40., 50.], [0., 0., 100., 100.]);
+        let mark = cursor.mark("t1");
+        assert!(cursor.show_ref(mark, "t1", &page, aim) < Duration::from_millis(500));
+        cursor.clear("t1");
+
+        // No overlay frame runs in between: the cursor is hidden.
+        std::fs::write(&path, r#"{ "motion": { "fade_in": 1 } }"#).unwrap();
+        std::thread::sleep(Duration::from_secs_f64(POLL));
+        let mark = cursor.mark("t1");
+        let delay = cursor.show_ref(mark, "t1", &page, aim);
+        std::fs::remove_file(&path).unwrap();
+        assert!(delay >= Duration::from_secs(1), "{delay:?}");
     }
 }
