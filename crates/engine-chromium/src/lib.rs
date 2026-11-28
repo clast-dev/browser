@@ -13,6 +13,7 @@ mod pointer;
 mod release;
 mod site_data;
 mod snapshot;
+mod stats;
 mod trace;
 
 use std::collections::HashMap;
@@ -28,7 +29,7 @@ use clast_browser_engine::{
     Dialog, DialogKind, ElementShot, Engine, EngineError, HeldKey, Located, NetworkRequest,
     PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, ResponseBody, Result,
     Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TraceSummary, UploadFile, Usage, anchor_expression,
+    TabLifecycleEvent, TabObserver, TabStats, TraceSummary, UploadFile, Usage, anchor_expression,
     describe_expression, from_page_json,
 };
 use serde_json::{Value, json};
@@ -70,6 +71,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Anchor,
     Capability::Takeover,
     Capability::Describe,
+    Capability::Stats,
 ];
 
 use cdp::{Browser, Cdp, CdpError, Routed};
@@ -399,6 +401,10 @@ impl Engine for Chromium {
 
     fn exited(&self) -> bool {
         self.browser.cdp.exited()
+    }
+
+    async fn process_stats(&self) -> Result<Vec<clast_browser_engine::ProcessStats>> {
+        stats::processes(&self.browser.cdp).await
     }
 }
 
@@ -2216,6 +2222,43 @@ impl Context for ChromiumContext {
             unloaded_tabs: registry.len() - loaded_tabs,
             max_loaded_tabs,
         })
+    }
+
+    async fn tab_stats(&self) -> Result<Vec<(TabId, TabStats)>> {
+        let mut tabs: Vec<(String, Option<Arc<Tab>>)> = (self.tabs.lock().await.iter())
+            .map(|(id, slot)| match slot {
+                Slot::Live(t) => (id.clone(), Some(t.clone())),
+                Slot::Unloaded(_) => (id.clone(), None),
+            })
+            .collect();
+        tabs.sort_by_key(|(id, _)| tab_number(id));
+        let mut stats = Vec::with_capacity(tabs.len());
+        for (id, tab) in tabs {
+            // Not an `InUse`: reading the heap is no use of the tab.
+            let heap = match &tab {
+                Some(t) => {
+                    let heap = self
+                        .cdp
+                        .call(Some(&t.session), "Runtime.getHeapUsage", json!({}));
+                    heap.await.ok()
+                }
+                None => None,
+            };
+            let size = |key| {
+                heap.as_ref()
+                    .and_then(|h| h.get(key))
+                    .and_then(Value::as_u64)
+            };
+            stats.push((
+                TabId(id),
+                TabStats {
+                    loaded: tab.is_some(),
+                    js_heap_used_bytes: size("usedSize"),
+                    js_heap_total_bytes: size("totalSize"),
+                },
+            ));
+        }
+        Ok(stats)
     }
 
     async fn carry(&self) -> Result<Carried> {

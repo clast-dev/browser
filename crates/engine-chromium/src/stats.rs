@@ -1,0 +1,101 @@
+//! What the browser's processes cost: CPU from `SystemInfo.getProcessInfo`
+//! deltas, memory from `/proc/<pid>/smaps_rollup` on Linux.
+
+use std::time::{Duration, Instant};
+
+use clast_browser_engine::{ProcessStats, Result};
+use serde_json::{Value, json};
+
+use crate::cdp::Cdp;
+
+/// How long CPU time is sampled for.
+const SAMPLE: Duration = Duration::from_secs(1);
+
+pub(crate) async fn processes(cdp: &Cdp) -> Result<Vec<ProcessStats>> {
+    let before = cpu_times(cdp).await?;
+    let started = Instant::now();
+    tokio::time::sleep(SAMPLE).await;
+    let after = cpu_times(cdp).await?;
+    let elapsed = started.elapsed().as_secs_f64();
+    Ok(after
+        .into_iter()
+        .map(|(pid, kind, cpu)| ProcessStats {
+            // A process that started during the sample spent all its time in it.
+            cpu_percent: Some({
+                let was = before.iter().find(|(p, k, _)| *p == pid && *k == kind);
+                (cpu - was.map_or(0.0, |w| w.2)).max(0.0) / elapsed * 100.0
+            }),
+            memory_bytes: memory(pid),
+            pid,
+            kind,
+        })
+        .collect())
+}
+
+/// Each process's pid, type and CPU seconds so far.
+async fn cpu_times(cdp: &Cdp) -> Result<Vec<(u32, String, f64)>> {
+    let reply = cdp
+        .call(None, "SystemInfo.getProcessInfo", json!({}))
+        .await
+        .map_err(crate::engine)?;
+    Ok(parse_process_info(&reply))
+}
+
+fn parse_process_info(reply: &Value) -> Vec<(u32, String, f64)> {
+    reply
+        .get("processInfo")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let pid = u32::try_from(p.get("id")?.as_u64()?).ok()?;
+            let kind = p.get("type")?.as_str()?.to_owned();
+            Some((pid, kind, p.get("cpuTime")?.as_f64()?))
+        })
+        .collect()
+}
+
+/// `Pss` plus `SwapPss`: shared pages count in part, so the processes'
+/// figures add up. `None` off Linux and for a process this user cannot read.
+fn memory(pid: u32) -> Option<u64> {
+    parse_smaps_rollup(&std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?)
+}
+
+fn parse_smaps_rollup(text: &str) -> Option<u64> {
+    let kib = |key: &str| {
+        text.lines().find_map(|line| {
+            let value = line.strip_prefix(key)?.strip_prefix(':')?;
+            value.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()
+        })
+    };
+    Some((kib("Pss")? + kib("SwapPss").unwrap_or(0)) * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_pss_and_swapped_pss() {
+        let text = "55d0-7ffd ---p 00000000 00:00 0 [rollup]\n\
+                    Rss:              100 kB\n\
+                    Pss:               40 kB\n\
+                    Pss_Anon:          10 kB\n\
+                    SwapPss:            2 kB\n";
+        assert_eq!(parse_smaps_rollup(text), Some(42 * 1024));
+        assert_eq!(parse_smaps_rollup("Rss: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn reads_each_process() {
+        let reply = json!({"processInfo": [
+            {"type": "browser", "id": 7, "cpuTime": 0.5},
+            {"type": "renderer", "id": 9, "cpuTime": 1.25},
+            {"type": "broken"},
+        ]});
+        assert_eq!(
+            parse_process_info(&reply),
+            vec![(7, "browser".into(), 0.5), (9, "renderer".into(), 1.25)]
+        );
+    }
+}

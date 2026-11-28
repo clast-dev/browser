@@ -33,6 +33,7 @@ use clast_browser_protocol::{
     ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine,
     monotonic_now_ms,
 };
+use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{
     Contributor, LoadTimings, LongTask, Recording, SecretValue, TraceSummary,
 };
@@ -2126,6 +2127,7 @@ impl<E: Engine> Service<E> {
                 return (resumed.ok_or_else(unknown), None);
             }
             (Grant::Owner, Op::ListSessions) => return (Ok(self.list_sessions().await), None),
+            (Grant::Owner, Op::Stats) => return (Ok(self.stats().await), None),
             (Grant::Owner, Op::JournalList) => {
                 return (self.journal.read(journal::Query::List).await, None);
             }
@@ -2224,6 +2226,10 @@ impl<E: Engine> Service<E> {
             }
             (Grant::Workspace(..), Op::Settings) => {
                 let denied = forbidden("only the owner token reads the service's settings");
+                return (Err(denied), None);
+            }
+            (Grant::Workspace(..), Op::Stats) => {
+                let denied = forbidden("only the owner token reads the browser's stats");
                 return (Err(denied), None);
             }
             (
@@ -2706,6 +2712,7 @@ impl<E: Engine> Service<E> {
         match op {
             Op::CreateWorkspace { .. }
             | Op::Settings
+            | Op::Stats
             | Op::ListSessions
             | Op::Watch { .. }
             | Op::JournalList
@@ -4047,6 +4054,40 @@ impl<E: Engine> Service<E> {
         Reply::Sessions { sessions }
     }
 
+    /// What the running browser and every session cost ([`Op::Stats`]),
+    /// without starting a browser or touching a tab.
+    async fn stats(&self) -> Reply {
+        let running = self.browser.lock().await.running.clone();
+        let browser = async {
+            let running = running.filter(|r| !r.engine.exited())?;
+            Some(BrowserStats {
+                engine: self.engine_name.to_owned(),
+                processes: running.engine.process_stats().await.ok().map(|p| {
+                    p.into_iter()
+                        .map(|p| ProcessStats {
+                            pid: p.pid,
+                            kind: p.kind,
+                            cpu_percent: p.cpu_percent,
+                            memory_bytes: p.memory_bytes,
+                        })
+                        .collect()
+                }),
+            })
+        };
+        let mut all = workspaces(&*self.grants.read().await);
+        all.sort_by(|a, b| (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id)));
+        let sessions = async {
+            let mut sessions = Vec::with_capacity(all.len());
+            for w in &all {
+                sessions.push(session_stats(w).await);
+            }
+            sessions
+        };
+        // The CPU sample's second runs while the sessions are read.
+        let (browser, sessions) = tokio::join!(browser, sessions);
+        Reply::Stats(Stats { browser, sessions })
+    }
+
     /// Stores what an agent says of itself, checked against its
     /// connection's peer, and names the session's glyph after its label or
     /// worktree. Under the write lock, so glyphs stay unique.
@@ -4403,6 +4444,53 @@ impl<E: Engine> Service<E> {
 fn agent_called<C>(grant: &Grant<C>) {
     if let Grant::Workspace(w, Access::Agent | Access::Resumed | Access::Paired(_)) = grant {
         w.session.called();
+    }
+}
+
+/// One session's tabs as [`Op::Stats`] reports them. A sleeping
+/// workspace's tabs are all unloaded, and a hosted one answers what its
+/// app can.
+async fn session_stats<C: Context>(w: &WorkspaceEntry<Ctx<C>>) -> SessionStats {
+    let (tabs, epoch) = if let Some(h) = &w.hosted {
+        (h.tab_stats().await.ok(), 0)
+    } else {
+        let b = w.binding.lock().await;
+        let epoch = b.epoch;
+        match b.context.as_ref().map(|(_, c)| c.clone()) {
+            Some(c) => {
+                drop(b);
+                (c.tab_stats().await.ok(), epoch)
+            }
+            None => {
+                let unloaded = clast_browser_engine::TabStats {
+                    loaded: false,
+                    js_heap_used_bytes: None,
+                    js_heap_total_bytes: None,
+                };
+                let asleep = b.asleep.iter().flat_map(|c| &c.tabs);
+                (
+                    Some(asleep.map(|(t, ..)| (t.clone(), unloaded)).collect()),
+                    epoch,
+                )
+            }
+        }
+    };
+    let tabs: Option<Vec<_>> = tabs.map(|tabs| {
+        tabs.into_iter()
+            .map(|(tab, s)| TabStats {
+                tab: client_tab(tab.0, epoch),
+                loaded: s.loaded,
+                js_heap_used_bytes: s.js_heap_used_bytes,
+                js_heap_total_bytes: s.js_heap_total_bytes,
+            })
+            .collect()
+    });
+    SessionStats {
+        id: w.id.clone(),
+        js_heap_used_bytes: tabs
+            .as_ref()
+            .map(|t| t.iter().filter_map(|t| t.js_heap_used_bytes).sum()),
+        tabs,
     }
 }
 
@@ -5315,6 +5403,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         Op::RunSaved { tab, .. } => tab.as_mut(),
         Op::CreateWorkspace { .. }
         | Op::Settings
+        | Op::Stats
         | Op::ListSessions
         | Op::Watch { .. }
         | Op::JournalList
@@ -5394,6 +5483,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteClaims { .. } => None,
         Op::CreateWorkspace { .. }
         | Op::Settings
+        | Op::Stats
         | Op::ListSessions
         | Op::Watch { .. }
         | Op::JournalList
@@ -5454,6 +5544,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Receipt { .. } => return None,
         Op::CreateWorkspace { .. }
         | Op::Settings
+        | Op::Stats
         | Op::ListSessions
         | Op::Watch { .. }
         | Op::JournalList

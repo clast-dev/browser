@@ -253,7 +253,17 @@ clast-browser sessions list             # id state provenance agents tabs create
 clast-browser sessions end w2
 clast-browser sessions cancel-end w2
 clast-browser sessions revive w2
+clast-browser stats                     # what the browser and each session cost
 ```
+
+`stats` (owner token) prints tab-separated rows: `process pid kind cpu%
+memory` for each browser process, `browser engine cpu% memory` for their
+total (`browser asleep` while no browser runs), `session id loaded tabs heap`
+and `tab session tab loaded|unloaded heap_used heap_total`. Sizes are bytes,
+`-` where the engine reports nothing. Values are estimates: CPU is sampled
+over 1 s, memory is proportional (Linux `Pss` + `SwapPss`), and a tab's heap
+is its renderer's, which other tabs can share. It never starts the browser
+or loads, wakes or uses a tab; `usage` is unchanged.
 
 Times are Unix milliseconds, `-` for no agent call yet. `end_session` puts
 the session in `ending` for 10 s; calls keep working and `cancel_end`

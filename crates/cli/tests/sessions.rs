@@ -105,6 +105,40 @@ async fn list_end_and_cancel_end_reach_the_running_service() {
     assert_eq!(code, 2, "{err}");
 }
 
+/// #12: `stats` prints the browser's processes, its total, then each
+/// session and its tabs, and labels its estimates.
+#[tokio::test]
+async fn stats_prints_processes_sessions_and_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (service, owner) = Service::new(FakeEngine, state.join("files"));
+    std::fs::write(state.join("owner-token"), &owner).unwrap();
+    let socket = state.join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(service.serve(listener));
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let mut agent = Client::connect(&socket, &grant.token).await.unwrap();
+    agent.open_tab(None).await.unwrap();
+
+    let (code, out, err) = run(state, &["stats"]).await;
+    assert_eq!(code, 0, "{err}");
+    let heap = clast_browser_engine::fake::FAKE_TAB_HEAP;
+    assert_eq!(
+        out,
+        format!(
+            "process\t1\tbrowser\t2.5\t{heap}\n\
+             browser\tfake\t2.5\t{heap}\n\
+             session\tw1\t1\t1\t{heap}\n\
+             tab\tw1\tt1\tloaded\t{heap}\t{}\n",
+            2 * heap
+        )
+    );
+    assert!(err.contains("estimates"), "{err}");
+    let (code, _, _) = run(state, &["stats", "--json"]).await;
+    assert_eq!(code, 2, "no options");
+}
+
 #[tokio::test]
 async fn revive_makes_a_settled_session_active() {
     let dir = tempfile::tempdir().unwrap();

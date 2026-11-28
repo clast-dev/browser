@@ -39,6 +39,7 @@ pub use clast_browser_protocol::{
     WorkflowReport, WorkflowStep, WorkspaceEngine, same_page,
 };
 pub use clast_browser_protocol::{BrowserMode, CloseReason, ReplyIdentity};
+pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 pub use clast_browser_protocol::{DevServer, DevServerProject};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
@@ -577,6 +578,15 @@ impl Client {
     pub async fn list_sessions(&mut self) -> Result<Vec<SessionInfo>> {
         match self.request(Op::ListSessions).await? {
             Reply::Sessions { sessions } => Ok(sessions),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: what the browser's processes and each session's tabs
+    /// cost. Takes about a second, the CPU sample.
+    pub async fn stats(&mut self) -> Result<Stats> {
+        match self.request(Op::Stats).await? {
+            Reply::Stats(stats) => Ok(stats),
             other => Err(unexpected(other)),
         }
     }
