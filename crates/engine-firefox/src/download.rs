@@ -6,11 +6,32 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
 pub const FIREFOX_VERSION: &str = "161.0";
+/// When that version shipped (2026-11-24, Unix seconds); bump with it.
+const FIREFOX_RELEASED: u64 = 1_795_478_400;
+/// A pin older than this warns. Mozilla ships every four weeks, so eight
+/// weeks is two releases behind: the same window as Chromium's.
+const UPDATE_WINDOW: Duration = Duration::from_secs(8 * 7 * 24 * 60 * 60);
+
+/// The warning for a pin past its update window at `now` (Unix seconds),
+/// or `None` while it is inside it. A stale pin warns, it never refuses.
+fn staleness_warning(now: u64) -> Option<String> {
+    let age = now.saturating_sub(FIREFOX_RELEASED);
+    if age <= UPDATE_WINDOW.as_secs() {
+        return None;
+    }
+    let day = 24 * 60 * 60;
+    Some(format!(
+        "warning: Firefox {FIREFOX_VERSION} was released {} days ago, past its {}-day update window; \
+         upgrade clast-browser for a newer build",
+        age / day,
+        UPDATE_WINDOW.as_secs() / day,
+    ))
+}
 
 /// (Mozilla platform directory, SHA-256 of its `firefox-<version>.tar.xz`),
 /// from the release's `SHA256SUMS`.
@@ -51,6 +72,12 @@ type Fetch<'a> = &'a dyn Fn(&str, &mut File) -> io::Result<String>;
 /// safe (each unpacks into its own temporary directory and the first
 /// rename wins).
 pub fn ensure_firefox(cache_dir: &Path) -> io::Result<PathBuf> {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Some(warning) = staleness_warning(now) {
+        eprintln!("{warning}");
+    }
     install(cache_dir, &download)
 }
 
@@ -191,6 +218,18 @@ mod tests {
             Err(io::Error::other(format!("{url}: network is unreachable")))
         };
         assert_eq!(install(cache.path(), &offline).unwrap(), exe);
+    }
+
+    #[test]
+    fn a_pin_warns_only_past_its_update_window() {
+        let window = UPDATE_WINDOW.as_secs();
+        assert_eq!(staleness_warning(FIREFOX_RELEASED), None);
+        assert_eq!(staleness_warning(FIREFOX_RELEASED + window), None);
+        let warning = staleness_warning(FIREFOX_RELEASED + window + 86_400 * 3).unwrap();
+        assert!(warning.starts_with("warning: Firefox 161.0 was released 59 days ago"));
+        assert!(warning.contains("56-day update window"), "{warning}");
+        // A clock before the release is not stale.
+        assert_eq!(staleness_warning(0), None);
     }
 
     #[test]

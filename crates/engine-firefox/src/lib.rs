@@ -69,7 +69,13 @@ pub const CAPABILITIES: &[Capability] = &[
 /// What BiDi events change: per browsing context, the tab's page and logs.
 #[derive(Default)]
 /// The second map names each frame's tab: frame context → top-level context.
-struct Tabs(HashMap<String, Page>, HashMap<String, String>);
+/// The third lists popups a page opened that no [`FirefoxContext`] has
+/// taken yet: (user context, top-level context).
+struct Tabs(
+    HashMap<String, Page>,
+    HashMap<String, String>,
+    Vec<(String, String)>,
+);
 
 impl Tabs {
     /// The tab a browsing context belongs to: itself, or the tab its frame
@@ -258,11 +264,27 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
         "browsingContext.contextCreated" => {
             if let Some(top) = p["parent"].as_str().and_then(|parent| tabs.top(parent)) {
                 tabs.1.insert(context.to_owned(), top);
+            } else if p["parent"].is_null()
+                && p["originalOpener"].is_string()
+                && let Some(user_context) = p["userContext"].as_str()
+            {
+                // A top-level context a page opened (`window.open`, a
+                // `_blank` link). One the engine opens has no opener.
+                tabs.0.insert(
+                    context.to_owned(),
+                    Page {
+                        url: p["url"].as_str().unwrap_or("about:blank").to_owned(),
+                        revision: 1,
+                        ..Page::default()
+                    },
+                );
+                tabs.2.push((user_context.to_owned(), context.to_owned()));
             }
             return;
         }
         "browsingContext.contextDestroyed" => {
             tabs.0.remove(context);
+            tabs.2.retain(|(_, c)| c != context);
             tabs.1.remove(context);
             tabs.1.retain(|_, top| top != context);
             return;
@@ -482,6 +504,25 @@ impl FirefoxContext {
             Ok(context)
         } else {
             Err(EngineError::UnknownTab(tab.0.clone()))
+        }
+    }
+
+    /// Lists the popups pages of this context opened since the last call,
+    /// each as the next tab.
+    fn adopt_popups(&self) {
+        let popups: Vec<String> = {
+            let mut tabs = lock(&self.tabs);
+            let (mine, rest) = std::mem::take(&mut tabs.2)
+                .into_iter()
+                .partition(|(user_context, _)| *user_context == self.user_context);
+            tabs.2 = rest;
+            mine.into_iter().map(|(_, context)| context).collect()
+        };
+        let mut opened = lock(&self.opened);
+        for context in popups {
+            opened.1 += 1;
+            let tab = TabId(format!("t{}", opened.1));
+            opened.0.push((tab, context));
         }
     }
 
@@ -749,6 +790,7 @@ impl Context for FirefoxContext {
     }
 
     async fn list_tabs(&self) -> Result<Vec<(TabId, TabInfo)>> {
+        self.adopt_popups();
         let ids: Vec<TabId> = lock(&self.opened)
             .0
             .iter()
