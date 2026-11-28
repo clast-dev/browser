@@ -23,6 +23,7 @@ use clast_browser_engine::{
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
+use objc2_foundation::{NSString, NSUUID};
 use objc2_web_kit::WKWebView;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{broadcast, oneshot};
@@ -91,11 +92,70 @@ impl Engine for WebKitEngine {
     }
 
     async fn create_context(&self) -> Result<WebKitContext> {
-        lifecycle::create_context().await
+        lifecycle::create_context(None).await
     }
 }
 
-/// A group of tabs sharing a single ephemeral website data store.
+/// Names a persistent WebKit data store: cookies and site storage that
+/// outlive the process, kept apart from every other store's. Never all
+/// zeros.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct StoreId([u8; 16]);
+
+impl StoreId {
+    /// The store named by 32 hex digits, not all zeros.
+    pub fn parse(hex: &str) -> Option<Self> {
+        if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut bytes = [0; 16];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+        }
+        (bytes != [0; 16]).then_some(Self(bytes))
+    }
+
+    /// As an `NSUUID`. Built from its string: objc2's `NSUUID::from_bytes`
+    /// fails its own argument-type check in debug builds.
+    fn uuid(&self) -> Retained<NSUUID> {
+        let hex: String = self.0.iter().map(|b| format!("{b:02X}")).collect();
+        let text = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        );
+        NSUUID::from_string(&NSString::from_str(&text)).expect("a formatted UUID parses")
+    }
+}
+
+impl std::fmt::Debug for StoreId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoreId(..)")
+    }
+}
+
+impl WebKitEngine {
+    /// A context whose cookies and site storage live in persistent store
+    /// `store`, created on first use: a later context in the same store, in
+    /// this process or the next, sees them. Before macOS 14, which has no
+    /// such stores, an ephemeral store of its own, as [`Engine::create_context`].
+    pub async fn create_context_in(&self, store: StoreId) -> Result<WebKitContext> {
+        lifecycle::create_context(Some(store)).await
+    }
+
+    /// Deletes persistent store `store` and everything in it. Drop every
+    /// context in it first; fails if WebKit still refuses after a few
+    /// seconds.
+    pub async fn remove_store(&self, store: StoreId) -> Result<()> {
+        lifecycle::remove_store(store).await
+    }
+}
+
+/// A group of tabs sharing one website data store: an ephemeral one of its
+/// own, or a persistent [`StoreId`].
 pub struct WebKitContext {
     id: u64,
     events: broadcast::Sender<TabEvent>,

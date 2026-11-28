@@ -8,7 +8,7 @@ use clast_browser_engine::{
     Area, Capability, Context, Described, DialogKind, Engine, EngineError, Located, Result,
     TabEventKind, TabId,
 };
-use clast_browser_engine_webkit::WebKitEngine;
+use clast_browser_engine_webkit::{StoreId, WebKitEngine};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
@@ -62,6 +62,7 @@ pub(super) fn run() {
             back_forward_and_reload_move_through_the_tabs_history(&engine).await;
             fragment_history_preserves_the_document(&engine).await;
             stop_interrupts_a_held_load(&engine).await;
+            a_persistent_store_keeps_cookies_until_removed(&engine).await;
             select_option_chooses_by_value_or_label_with_change_events(&engine).await;
             dialogs_block_the_page_until_answered(&engine).await;
             snapshots_read_and_act_like_every_other_engine(&engine).await;
@@ -224,6 +225,72 @@ async fn stop_interrupts_a_held_load(engine: &WebKitEngine) {
     assert_eq!((after.url, after.revision), (initial, before.revision));
     context.reload(&tab).await.unwrap();
     println!("stop_interrupts_a_held_load passed");
+}
+
+/// A persistent store keeps a cookie for the next context in it, and only
+/// for that store; removing the store deletes the cookie.
+async fn a_persistent_store_keeps_cookies_until_removed(engine: &WebKitEngine) {
+    if !objc2::available!(macos = 14.0) {
+        println!("skipped a_persistent_store_keeps_cookies_until_removed (macOS 14 or later)");
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = stream.read(&mut request).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..n]).into_owned();
+            let cookie = request
+                .lines()
+                .find_map(|l| l.strip_prefix("Cookie: "))
+                .unwrap_or("none")
+                .to_owned();
+            let set = if request.starts_with("GET /set ") {
+                "Set-Cookie: login=kept; Max-Age=3600; Path=/\r\n"
+            } else {
+                ""
+            };
+            let body = format!("<title>Cookie</title><p>cookie {cookie}</p>");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{set}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+    let store = StoreId::parse(&format!("{:032x}", std::process::id() as u128 + 1)).unwrap();
+    let other =
+        StoreId::parse(&format!("{:032x}", u128::MAX - std::process::id() as u128)).unwrap();
+    let cookie_in = |store: Option<StoreId>, path: &'static str| {
+        let url = format!("{base}{path}");
+        async move {
+            let context = match store {
+                Some(store) => engine.create_context_in(store).await.unwrap(),
+                None => engine.create_context().await.unwrap(),
+            };
+            let tab = context.open_tab(Some(&url)).await.unwrap();
+            let text = context.snapshot(&tab).await.unwrap().text;
+            context.close_tab(&tab).await.unwrap();
+            text
+        }
+    };
+    cookie_in(Some(store), "/set").await;
+    let kept = cookie_in(Some(store), "/read").await;
+    assert!(kept.contains("cookie login=kept"), "{kept}");
+    let elsewhere = cookie_in(Some(other), "/read").await;
+    assert!(elsewhere.contains("cookie none"), "{elsewhere}");
+    let ephemeral = cookie_in(None, "/read").await;
+    assert!(ephemeral.contains("cookie none"), "{ephemeral}");
+    engine.remove_store(store).await.unwrap();
+    let removed = cookie_in(Some(store), "/read").await;
+    assert!(removed.contains("cookie none"), "{removed}");
+    engine.remove_store(store).await.unwrap();
+    engine.remove_store(other).await.unwrap();
+    server.abort();
+    println!("a_persistent_store_keeps_cookies_until_removed passed");
 }
 
 /// The Chromium engine's semantics (service acceptance test of the same

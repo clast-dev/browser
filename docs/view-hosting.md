@@ -635,11 +635,34 @@ the app does not attach within 60 s.
 A service whose binary has no `clast-browser-shell` beside it, and every
 service off macOS, answers `unsupported` for engine `webkit`. The app is
 not the service's child: it may be the person's own shell and outlives the
-service. If it quits, the workspace's calls answer `host_unavailable`, as
-for a shell-hosted workspace whose window closed. Per-session persistent
-data stores and showing a parked tab come next.
-`crates/service/tests/webkit.rs` covers the handoff with a stand-in app and
-`crates/shell/tests/engine_host.rs` the real app, started by a real daemon.
+service. Showing a parked tab comes next.
+
+**Site data and a quitting app.** Each WebKit workspace keeps its cookies
+and site storage in a persistent WebKit data store of its own (macOS 14+),
+named by a random 128-bit id the service picks and sends on the host line
+(`host <token> <store>`). If the app quits or crashes, the workspace's next
+call hands it to an app again, starting one when none runs, with a fresh
+host token (the service keeps none) and the same store. The new host opens
+every tab again by its URL, and the pages find their logins. A call that
+reaches the service before it notices the lost host answers
+`host_unavailable` and can be retried.
+
+Ending the workspace deletes its store: the service tells the running app
+with `forget <store>`, after any handoff under way. Only that request
+deletes a store. A closed host connection does not, since it may be a host
+the service dropped for missing a deadline, whose workspace it hands to an
+app again. The app opens the store before it attaches, and the service
+waits for the attach (or its deadline) before it sends `forget`, so a store
+is never opened after it was forgotten. The app clears the store's data
+before deleting the files,
+since a store object a closed view still holds keeps cookies in memory.
+With no app running at the end, the store stays on disk; so does the store
+of a workspace whose app and service both went away.
+
+`crates/service/tests/webkit.rs` covers the handoff, the second handoff and
+`forget` with a stand-in app; `crates/shell/tests/engine_host.rs` covers the
+real app, started by a real daemon, including a login kept across a killed
+app and the store gone after the workspace ends.
 
 ### App Nap in the bundled app
 
