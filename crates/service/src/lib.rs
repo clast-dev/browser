@@ -761,17 +761,28 @@ impl<E: Engine> Service<E> {
     /// session exists. The grants stay read-locked until the stop is
     /// signalled, so no session is created in between. The acknowledgement
     /// is written first: once signalled, the daemon exits and may cancel
-    /// this connection.
+    /// this connection. `spare`, a hosted workspace's host token, leaves
+    /// that workspace out of the sessions that refuse the stop.
     async fn stop(
         &self,
         token: &str,
+        spare: Option<&str>,
         write: &mut tokio::net::unix::OwnedWriteHalf,
     ) -> std::io::Result<()> {
         let grants = self.grants.read().await;
         if !matches!(grants.get(&digest(token)), Some(Grant::Owner)) {
             return reject(write, ErrorCode::Unauthorized, "stop needs the owner token").await;
         }
-        let ids = session_ids(&grants);
+        let spared = match spare.map(|t| grants.get(&digest(t))) {
+            None => None,
+            Some(Some(Grant::Workspace(w, Access::Host))) if w.hosted.is_some() => Some(&w.id),
+            Some(_) => {
+                let message = "spare takes a hosted workspace's host token";
+                return reject(write, ErrorCode::Forbidden, message).await;
+            }
+        };
+        let mut ids = session_ids(&grants);
+        ids.retain(|id| Some(id) != spared);
         if !ids.is_empty() {
             let message = format!("sessions keep the service running: {}", ids.join(", "));
             return reject(write, ErrorCode::ServiceBusy, message).await;
@@ -1361,7 +1372,9 @@ impl<E: Engine> Service<E> {
                 send(&mut write, &status).await?;
                 return write.shutdown().await;
             }
-            Some(Ok(ClientMessage::Stop { token })) => return self.stop(&token, &mut write).await,
+            Some(Ok(ClientMessage::Stop { token, spare })) => {
+                return self.stop(&token, spare.as_deref(), &mut write).await;
+            }
             Some(Ok(_)) => {
                 return reject(
                     &mut write,

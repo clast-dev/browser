@@ -73,6 +73,11 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
   the client uses it while their protocols overlap, and otherwise fails
   with `service_outdated` naming the sessions. A service that speaks a
   newer protocol than the client is never replaced by it.
+- An app restarts the service under its own hosted workspace with
+  `Endpoint::stop_service` and then starts it again: the stop carries the
+  app's host token, so that one workspace does not keep the service running
+  and ends with it. Any other session still refuses it (`service_busy`,
+  naming the sessions).
 - The service exits on its own after `service.exit_idle_after` (default
   30 minutes, `off` never) with no session and no connected client.
 
