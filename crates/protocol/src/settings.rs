@@ -499,10 +499,18 @@ pub fn set(state_dir: &Path, name: &str, text: &str) -> Result<(), SetError> {
     if !doc.contains_key(section) {
         doc.insert(section, toml_edit::table());
     }
-    doc[section][field] = match parsed {
+    let mut value = match parsed {
         Parsed::Count(Some(n)) => toml_edit::value(i64::try_from(n).unwrap_or(i64::MAX)),
         _ => toml_edit::value(text),
     };
+    // A comment after the old value stays after the new one.
+    if let (Some(old), Some(new)) = (
+        doc[section].get(field).and_then(toml_edit::Item::as_value),
+        value.as_value_mut(),
+    ) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    doc[section][field] = value;
     let new = doc.to_string();
     File::parse(&new).map_err(SetError::Invalid)?;
     write_atomically(state_dir, &path, &new).map_err(SetError::Io)
@@ -711,6 +719,10 @@ mod tests {
         let file = File::parse(&text).unwrap();
         assert_eq!(file.get(Key::UnloadIdleAfter), Some("90s"));
         assert_eq!(file.get(Key::MaxLoaded), Some("4"));
+
+        // The changed key keeps its own comment and spacing too.
+        set(&state, "tabs.max_loaded", "6").unwrap();
+        assert!(read().contains("max_loaded = 6 # cap\n"), "{}", read());
 
         let before = read();
         for (key, value, named) in [

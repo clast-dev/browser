@@ -1,0 +1,720 @@
+//! The settings view: the sidebar lists its sections in place of the tabs,
+//! the page area shows one section's controls over `settings.toml` and
+//! `agent-cursor.json` (`crate::settings`).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use clast_browser_cursor::{Knob, Settings as CursorSettings};
+use clast_browser_sdk::settings::{self as service, Key, Setting};
+use gpui::{
+    AnyElement, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px,
+};
+use gpui_component::{
+    Icon, Placement, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState},
+    slider::{Slider, SliderEvent, SliderState},
+    switch::Switch,
+    tooltip::Tooltip,
+};
+use gpui_kit_assets::IconName;
+
+use super::{Command, Shell, sidebar, theme};
+use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
+
+/// How often an open view looks for hand edits to the files.
+const POLL: Duration = Duration::from_secs(1);
+const ROW_HEIGHT: f32 = 30.;
+const CONTROL_WIDTH: f32 = 180.;
+
+pub(super) struct SettingsUi {
+    state_dir: PathBuf,
+    pub(super) section: Section,
+    /// The running service's settings, once it answered.
+    running: Option<Vec<Setting>>,
+    rows: Result<Vec<ServiceRow>, String>,
+    cursor: Result<CursorSettings, String>,
+    inputs: HashMap<&'static str, Entity<InputState>>,
+    sliders: Vec<(&'static Knob, Entity<SliderState>)>,
+    tint: Entity<InputState>,
+    /// The last refused value's message, by key (`tabs.max_loaded`,
+    /// `glass.frost`).
+    errors: HashMap<String, String>,
+    /// Text fields the person typed in since their value was last saved.
+    /// Only these keep their text over the file's, and only these save on
+    /// blur, so a field that was merely focused never writes back a value
+    /// the file has since moved past.
+    typed: HashSet<String>,
+    /// The files' modification times when last read.
+    read: [Option<SystemTime>; 2],
+    _subscriptions: Vec<Subscription>,
+    _poll: Task<()>,
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+impl SettingsUi {
+    fn stamps(&self) -> [Option<SystemTime>; 2] {
+        [
+            modified(&service::path(&self.state_dir)),
+            modified(&model::cursor_path(&self.state_dir)),
+        ]
+    }
+
+    fn row(&self, key: Key) -> Option<&ServiceRow> {
+        self.rows.as_ref().ok()?.iter().find(|row| row.key == key)
+    }
+
+    /// Reads both files again and shows their values in every control
+    /// without unsaved typing.
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
+        self.read = self.stamps();
+        self.rows = model::service_rows(&self.state_dir, self.running.as_deref());
+        self.cursor = model::cursor_settings(&self.state_dir);
+        let values: Vec<_> = Key::ALL
+            .iter()
+            .filter_map(|&key| Some((key.name(), self.row(key)?.value.clone())))
+            .collect();
+        for (name, value) in values {
+            if let Some(input) = self.inputs.get(name)
+                && !self.typed.contains(name)
+            {
+                show(input, &value, window, cx);
+            }
+        }
+        let cursor = self.cursor.clone().unwrap_or_default();
+        if !self.typed.contains(TINT) {
+            show(&self.tint, &cursor.colour.tint.to_string(), window, cx);
+        }
+        for (knob, slider) in &self.sliders {
+            let value = cursor.get(knob);
+            slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+        }
+    }
+}
+
+const TINT: &str = "colour.tint";
+
+/// Sets a field's text; `set_value` emits no `Change`, so this does not
+/// count as typing.
+fn show(input: &Entity<InputState>, value: &str, window: &mut Window, cx: &mut Context<Shell>) {
+    input.update(cx, |input, cx| {
+        if input.value() != value {
+            input.set_value(value.to_owned(), window, cx);
+        }
+    });
+}
+
+/// Whether `event` on the field `id` saves it: Enter always, blur only
+/// after typing. Typing marks the field.
+fn saves(ui: &mut SettingsUi, id: &str, event: &InputEvent) -> bool {
+    match event {
+        InputEvent::Change => {
+            ui.typed.insert(id.to_owned());
+            false
+        }
+        InputEvent::PressEnter { .. } => true,
+        InputEvent::Blur => ui.typed.contains(id),
+        InputEvent::Focus => false,
+    }
+}
+
+fn section_icon(section: Section) -> IconName {
+    match section {
+        Section::Tabs => IconName::PanelsTopLeft,
+        Section::Sessions => IconName::Users,
+        Section::Agents => IconName::Bot,
+        Section::Journal => IconName::ScrollText,
+        Section::NewTab => IconName::Network,
+        Section::Service => IconName::Server,
+        Section::AgentCursor => IconName::MousePointer2,
+    }
+}
+
+fn knob_id(knob: &Knob) -> String {
+    format!("{}.{}", knob.group, knob.name)
+}
+
+impl Shell {
+    pub(super) fn settings_open(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let Some(state_dir) = self.preferences.clone() else {
+            self.error = Some("Settings need the browser service's state directory.".into());
+            cx.notify();
+            return;
+        };
+        self.settings = Some(self.settings_ui(state_dir, window, cx));
+        // The service's own values show which file values wait for a restart.
+        self.send(Command::Settings, cx);
+        cx.notify();
+    }
+
+    pub(super) fn show_running_settings(
+        &mut self,
+        running: Option<Vec<Setting>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ui) = &mut self.settings {
+            ui.running = running;
+            ui.reload(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn settings_ui(
+        &mut self,
+        state_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SettingsUi {
+        let mut subscriptions = Vec::new();
+        let mut inputs = HashMap::new();
+        for key in Key::ALL
+            .into_iter()
+            .filter(|&key| model::switch_values(key).is_none())
+        {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(key.default_text()));
+            subscriptions.push(cx.subscribe_in(
+                &input,
+                window,
+                move |shell, input, event, window, cx| {
+                    let Some(ui) = &mut shell.settings else {
+                        return;
+                    };
+                    if saves(ui, key.name(), event) {
+                        let text = input.read(cx).value();
+                        shell.set_service(key, &text, window, cx);
+                    }
+                },
+            ));
+            inputs.insert(key.name(), input);
+        }
+        let tint = cx.new(|cx| InputState::new(window, cx).placeholder("#8ccaff"));
+        subscriptions.push(
+            cx.subscribe_in(&tint, window, |shell, input, event, window, cx| {
+                let Some(ui) = &mut shell.settings else {
+                    return;
+                };
+                if saves(ui, TINT, event) {
+                    let text = input.read(cx).value();
+                    shell.edit_settings(TINT, window, cx, |dir| model::set_tint(dir, &text));
+                }
+            }),
+        );
+        let sliders = CursorSettings::knobs()
+            .map(|knob| {
+                let step = ((knob.max - knob.min) / 200.).max(0.001);
+                let slider = cx.new(|_| {
+                    SliderState::new()
+                        .min(knob.min)
+                        .max(knob.max)
+                        .step(step)
+                        .default_value(knob.default)
+                });
+                subscriptions.push(cx.subscribe_in(
+                    &slider,
+                    window,
+                    move |shell, _, event: &SliderEvent, window, cx| match event {
+                        SliderEvent::Release(value) => {
+                            let value = value.start();
+                            shell.edit_settings(&knob_id(knob), window, cx, |dir| {
+                                model::set_knob(dir, knob, Some(value))
+                            });
+                        }
+                        // The value label follows the thumb.
+                        SliderEvent::Change(_) => cx.notify(),
+                    },
+                ));
+                (knob, slider)
+            })
+            .collect();
+        let poll = cx.spawn_in(window, async move |shell, cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                let open = shell.update_in(cx, |shell, window, cx| {
+                    let Some(ui) = &mut shell.settings else {
+                        return false;
+                    };
+                    if ui.stamps() != ui.read {
+                        // Unsaved typing, and any refusal of it, stay: the
+                        // reload shows the file only in untouched fields.
+                        ui.reload(window, cx);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(open, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        let mut ui = SettingsUi {
+            state_dir,
+            section: Section::default(),
+            running: None,
+            rows: Ok(Vec::new()),
+            cursor: Ok(CursorSettings::default()),
+            inputs,
+            sliders,
+            tint,
+            errors: HashMap::new(),
+            typed: HashSet::new(),
+            read: [None; 2],
+            _subscriptions: subscriptions,
+            _poll: poll,
+        };
+        ui.reload(window, cx);
+        ui
+    }
+
+    fn set_service(&mut self, key: Key, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let unchanged = self
+            .settings
+            .as_ref()
+            .and_then(|ui| ui.row(key))
+            .is_some_and(|row| row.value == text.trim());
+        if unchanged {
+            if let Some(ui) = &mut self.settings {
+                ui.errors.remove(key.name());
+                ui.typed.remove(key.name());
+                cx.notify();
+            }
+            return;
+        }
+        self.edit_settings(key.name(), window, cx, |dir| {
+            model::set_service(dir, key, text)
+        });
+    }
+
+    /// Runs one write and shows its result: the file's new values, or the
+    /// refusal next to the control.
+    fn edit_settings(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        write: impl FnOnce(&Path) -> Result<(), String>,
+    ) {
+        let Some(ui) = &mut self.settings else {
+            return;
+        };
+        match write(&ui.state_dir) {
+            Ok(()) => {
+                ui.errors.remove(id);
+                ui.typed.remove(id);
+                ui.reload(window, cx);
+                // The running service's values change only for settings
+                // it reads live; ask again so their notes stay true.
+                self.send(Command::Settings, cx);
+            }
+            Err(error) => {
+                ui.errors.insert(id.to_owned(), error);
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_settings_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        if let Some(ui) = &mut self.settings {
+            ui.section = section;
+            self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            cx.notify();
+        }
+    }
+
+    /// The sidebar's section list while the view is open.
+    pub(super) fn settings_nav(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let collapsed = self.sidebar_collapsed;
+        let current = self.settings.as_ref().map(|ui| ui.section);
+        div()
+            .id("settings-sections")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .px(px(6.))
+            .overflow_y_scroll()
+            .children(Section::ALL.into_iter().map(|section| {
+                let active = current == Some(section);
+                let label = section.label();
+                div()
+                    .id(SharedString::from(format!("settings-{label}")))
+                    .h(px(ROW_HEIGHT))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(theme::RADIUS_SM)
+                    .text_size(theme::TEXT_SM)
+                    .text_color(if active { theme::FG } else { theme::FG_2 })
+                    .when(active, |row| row.bg(theme::SURFACE_2))
+                    .when(!active, |row| row.hover(|row| row.bg(theme::SURFACE)))
+                    .map(|row| {
+                        if collapsed {
+                            row.justify_center()
+                                .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                        } else {
+                            row.pl(px(8.))
+                        }
+                    })
+                    .child(
+                        Icon::new(section_icon(section))
+                            .size(px(14.))
+                            .text_color(if active { theme::FG } else { theme::FG_3 }),
+                    )
+                    .when(!collapsed, |row| row.child(label))
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.select_settings_section(section, cx);
+                    }))
+            }))
+    }
+
+    /// The gear at the sidebar's foot. It opens the view and, while open,
+    /// returns to the tabs.
+    pub(super) fn settings_entry(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let open = self.settings_open();
+        let label = if open { "Back to tabs" } else { "Settings" };
+        let button = Button::new("settings")
+            .ghost()
+            .small()
+            .icon(if open {
+                IconName::ArrowLeft
+            } else {
+                IconName::Settings
+            })
+            .tooltip(if open {
+                "Back to tabs (⌘,)"
+            } else {
+                "Settings (⌘,)"
+            })
+            .tooltip_placement(Placement::Right)
+            .accessibility_label(label)
+            .on_click(cx.listener(|shell, _, window, cx| shell.toggle_settings(window, cx)));
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .h(px(36.))
+            .px(px(6.))
+            .border_t_1()
+            .border_color(theme::LINE)
+            .map(|row| {
+                if self.sidebar_collapsed {
+                    row.justify_center().child(button)
+                } else {
+                    row.child(button.w_full().justify_start().label(label))
+                }
+            })
+    }
+
+    /// The header strip in place of the address bar.
+    pub(super) fn settings_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let section = self.settings.as_ref().map_or("", |ui| ui.section.label());
+        self.window_drag_area("settings-toolbar", cx)
+            .h(px(sidebar::TOOLBAR_HEIGHT))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .pl(px(10.
+                + (sidebar::TRAFFIC_LIGHTS_END - self.sidebar_width())
+                    .max(0.)))
+            .pr(px(12.))
+            .border_b_1()
+            .border_color(theme::LINE)
+            .child(self.sidebar_button(cx))
+            .child(div().text_color(theme::FG_3).child("Settings"))
+            .child(div().text_color(theme::FG_3).child("/"))
+            .child(section)
+    }
+
+    /// The selected section's controls, over the hidden page.
+    pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(ui) = &self.settings else {
+            return div().into_any_element();
+        };
+        let section = ui.section;
+        let page = div()
+            .id("settings-page")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .rounded(theme::RADIUS_MD)
+            .bg(theme::SURFACE)
+            .overflow_y_scroll()
+            .track_scroll(&self.settings_scroll)
+            .child(
+                div()
+                    .max_w(px(640.))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .px(px(28.))
+                    .py(px(24.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_lg().text_color(theme::FG).child(section.label()))
+                            .child(div().text_color(theme::FG_2).child(section.description())),
+                    )
+                    .map(|page| {
+                        if section == Section::AgentCursor {
+                            page.child(self.cursor_controls(ui, cx))
+                        } else {
+                            page.child(self.service_controls(ui, section, cx))
+                        }
+                    }),
+            );
+        page.into_any_element()
+    }
+
+    fn service_controls(
+        &self,
+        ui: &SettingsUi,
+        section: Section,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rows = match &ui.rows {
+            Ok(rows) => rows,
+            Err(error) => return problem(error.clone()),
+        };
+        card()
+            .children(
+                rows.iter()
+                    .filter(|row| section.keys().contains(&row.key))
+                    .map(|row| {
+                        let key = row.key;
+                        let control = if let Some((on, off)) = model::switch_values(key) {
+                            let shell = cx.entity().downgrade();
+                            Switch::new(SharedString::from(key.name()))
+                                .checked(row.value == on)
+                                .accessibility_label(model::key_label(key))
+                                .on_click(move |checked, window, cx| {
+                                    let value = if *checked { on } else { off };
+                                    let _ = shell.update(cx, |shell, cx| {
+                                        shell.set_service(key, value, window, cx);
+                                    });
+                                })
+                                .into_any_element()
+                        } else {
+                            let input = &ui.inputs[key.name()];
+                            div()
+                                .w(px(CONTROL_WIDTH))
+                                .child(
+                                    Input::new(input)
+                                        .small()
+                                        .bg(theme::BG)
+                                        .border_color(theme::LINE)
+                                        .rounded(theme::RADIUS_SM),
+                                )
+                                .into_any_element()
+                        };
+                        setting_row(
+                            model::key_label(key),
+                            Some(if model::applies_live(key) {
+                                format!("{} · applies at once", model::key_hint(key))
+                            } else {
+                                format!("{} · needs a restart", model::key_hint(key))
+                            }),
+                            row.pending.clone(),
+                            ui.errors.get(key.name()).cloned(),
+                            control,
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .text_size(theme::TEXT_XS)
+                    .text_color(theme::FG_3)
+                    .child(format!(
+                        "Saved in {}, the file clast-browser config edits. The browser service reads it when it starts.",
+                        service::path(&ui.state_dir).display()
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn cursor_controls(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
+        let cursor = match &ui.cursor {
+            Ok(cursor) => cursor,
+            Err(error) => return problem(error.clone()),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .children(CURSOR_GROUPS.into_iter().map(|(group, heading)| {
+                let tint = (group == "colour").then(|| {
+                    setting_row(
+                        "Tint",
+                        Some("#rrggbb; empty for the default".into()),
+                        None,
+                        ui.errors.get("colour.tint").cloned(),
+                        div()
+                            .w(px(CONTROL_WIDTH))
+                            .child(
+                                Input::new(&ui.tint)
+                                    .small()
+                                    .bg(theme::BG)
+                                    .border_color(theme::LINE)
+                                    .rounded(theme::RADIUS_SM),
+                            )
+                            .into_any_element(),
+                    )
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(theme::TEXT_XS)
+                            .text_color(theme::FG_3)
+                            .child(heading.to_uppercase()),
+                    )
+                    .child(
+                        card().children(tint).children(
+                            ui.sliders
+                                .iter()
+                                .filter(|(knob, _)| knob.group == group)
+                                .map(|(knob, slider)| self.knob_row(ui, cursor, knob, slider, cx)),
+                        ),
+                    )
+            }))
+            .child(
+                div()
+                    .text_size(theme::TEXT_XS)
+                    .text_color(theme::FG_3)
+                    .child(format!(
+                        "Saved in {}.",
+                        model::cursor_path(&ui.state_dir).display()
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn knob_row(
+        &self,
+        ui: &SettingsUi,
+        cursor: &CursorSettings,
+        knob: &'static Knob,
+        slider: &Entity<SliderState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let shown = slider.read(cx).value().start();
+        let changed = cursor.get(knob) != knob.default;
+        let doc = knob.doc.trim();
+        let control = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(CONTROL_WIDTH))
+                    .child(Slider::new(slider).accessibility_label(model::knob_label(knob))),
+            )
+            .child(
+                div()
+                    .w(px(44.))
+                    .text_right()
+                    .text_color(theme::FG_2)
+                    .child(format!("{shown:.2}")),
+            )
+            .child(div().w(px(22.)).when(changed, |slot| {
+                slot.child(
+                    Button::new(SharedString::from(format!("reset-{}", knob_id(knob))))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::RotateCcw)
+                        .tooltip(format!("Reset to {}", knob.default))
+                        .accessibility_label(format!("Reset {}", model::knob_label(knob)))
+                        .on_click(cx.listener(move |shell, _, window, cx| {
+                            shell.edit_settings(&knob_id(knob), window, cx, |dir| {
+                                model::set_knob(dir, knob, None)
+                            });
+                        })),
+                )
+            }));
+        setting_row(
+            model::knob_label(knob),
+            (!doc.is_empty()).then(|| doc.to_owned()),
+            None,
+            ui.errors.get(&knob_id(knob)).cloned(),
+            control.into_any_element(),
+        )
+    }
+}
+
+fn card() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .rounded(theme::RADIUS_MD)
+        .border_1()
+        .border_color(theme::LINE)
+        .bg(theme::BG)
+}
+
+fn problem(message: String) -> AnyElement {
+    card()
+        .px(px(14.))
+        .py(px(12.))
+        .text_color(theme::NEGATIVE)
+        .child(message)
+        .into_any_element()
+}
+
+/// A label and its notes on the left, the control on the right.
+fn setting_row(
+    label: impl Into<SharedString>,
+    hint: Option<String>,
+    pending: Option<String>,
+    error: Option<String>,
+    control: AnyElement,
+) -> AnyElement {
+    let note = |text: String, color: theme::Oklch| {
+        div()
+            .text_size(theme::TEXT_XS)
+            .text_color(color)
+            .child(text)
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_4()
+        .px(px(14.))
+        .py(px(10.))
+        .border_b_1()
+        .border_color(theme::LINE)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(div().text_color(theme::FG).child(label.into()))
+                .children(hint.map(|hint| note(hint, theme::FG_3)))
+                .children(pending.map(|pending| note(pending, theme::INFO)))
+                .children(error.map(|error| note(error, theme::NEGATIVE))),
+        )
+        .child(div().flex_shrink_0().child(control))
+        .into_any_element()
+}

@@ -3,7 +3,7 @@
 //! settings file (`docs/agent-cursor.md`); the defaults are the approved
 //! "merge5" design.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Deserializer};
@@ -12,18 +12,44 @@ use serde::{Deserialize, Deserializer};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tint(pub [u8; 3]);
 
-impl<'de> Deserialize<'de> for Tint {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        let hex = text.strip_prefix('#').unwrap_or(&text);
+impl std::str::FromStr for Tint {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let hex = text.strip_prefix('#').unwrap_or(text);
         let digits = hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit());
         match u32::from_str_radix(hex, 16) {
             Ok(n) if digits => Ok(Self([(n >> 16) as u8, (n >> 8) as u8, n as u8])),
-            _ => Err(serde::de::Error::custom(format!(
-                "tint {text:?} is not #rrggbb"
-            ))),
+            _ => Err(format!("tint {text:?} is not #rrggbb")),
         }
     }
+}
+
+impl std::fmt::Display for Tint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [r, g, b] = self.0;
+        write!(f, "#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+impl<'de> Deserialize<'de> for Tint {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// One number of the settings, as the file names it (`group.name`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Knob {
+    pub group: &'static str,
+    pub name: &'static str,
+    /// The field's doc comment; empty for some.
+    pub doc: &'static str,
+    pub default: f32,
+    pub min: f32,
+    pub max: f32,
 }
 
 /// Declares one settings group: each number with its default and the range
@@ -32,9 +58,9 @@ impl<'de> Deserialize<'de> for Tint {
 macro_rules! group {
     (
         $(#[$meta:meta])*
-        $Group:ident {
+        $Group:ident $json:literal {
             $([$other:ident: $Other:ty = $other_default:expr],)?
-            $($(#[$doc:meta])* $field:ident = $default:literal in $min:literal..=$max:literal,)*
+            $($(#[doc = $doc:literal])* $field:ident = $default:literal in $min:literal..=$max:literal,)*
         }
     ) => {
         $(#[$meta])*
@@ -42,7 +68,7 @@ macro_rules! group {
         #[serde(default)]
         pub struct $Group {
             $(pub $other: $Other,)?
-            $($(#[$doc])* pub $field: f32,)*
+            $($(#[doc = $doc])* pub $field: f32,)*
         }
 
         impl Default for $Group {
@@ -52,6 +78,22 @@ macro_rules! group {
         }
 
         impl $Group {
+            const KNOBS: &[Knob] = &[$(Knob {
+                group: $json,
+                name: stringify!($field),
+                doc: concat!($($doc,)* ""),
+                default: $default,
+                min: $min,
+                max: $max,
+            },)*];
+
+            fn get(&self, name: &str) -> Option<f32> {
+                match name {
+                    $(stringify!($field) => Some(self.$field),)*
+                    _ => None,
+                }
+            }
+
             fn clamp(&mut self) {
                 $(self.$field = if self.$field.is_finite() {
                     self.$field.clamp($min, $max)
@@ -65,7 +107,7 @@ macro_rules! group {
 
 group! {
     /// Units: "u" is a cursor unit, 1/26 of the cursor's box.
-    Glass {
+    Glass "glass" {
         /// Inward shift of the page at the rim (u).
         refraction = 3.4 in 0.0..=8.0,
         /// Width of the curved profile (u).
@@ -84,7 +126,7 @@ group! {
 }
 
 group! {
-    Colour {
+    Colour "colour" {
         [tint: Tint = Tint([0x8c, 0xca, 0xff])],
         /// Tint strength: 0 is neutral smoke, 1 the full tint.
         colour = 0.38 in 0.0..=1.0,
@@ -94,7 +136,7 @@ group! {
 }
 
 group! {
-    Light {
+    Light "light" {
         /// Direction the light comes from, in degrees (screen space, y down).
         light_angle = -122.0 in -180.0..=180.0,
         /// Rim highlight.
@@ -111,7 +153,7 @@ group! {
 }
 
 group! {
-    Visibility {
+    Visibility "visibility" {
         opacity = 1.0 in 0.0..=1.0,
         /// The cursor's box, in points.
         size_px = 26.0 in 14.0..=48.0,
@@ -134,7 +176,7 @@ group! {
 }
 
 group! {
-    Motion {
+    Motion "motion" {
         /// Idle breathing: 0 holds still.
         idle = 1.0 in 0.0..=3.0,
         idle_speed = 1.0 in 0.1..=3.0,
@@ -180,6 +222,32 @@ impl Settings {
         Ok(settings)
     }
 
+    /// Every number, group by group in the file's order.
+    pub fn knobs() -> impl Iterator<Item = &'static Knob> {
+        [
+            Glass::KNOBS,
+            Colour::KNOBS,
+            Light::KNOBS,
+            Visibility::KNOBS,
+            Motion::KNOBS,
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// The value of one of [`Self::knobs`].
+    pub fn get(&self, knob: &Knob) -> f32 {
+        let value = match knob.group {
+            "glass" => self.glass.get(knob.name),
+            "colour" => self.colour.get(knob.name),
+            "light" => self.light.get(knob.name),
+            "visibility" => self.visibility.get(knob.name),
+            "motion" => self.motion.get(knob.name),
+            _ => None,
+        };
+        value.unwrap_or(knob.default)
+    }
+
     /// The shader's `Params`: 10 vec4s, read by name in `glass.wgsl`.
     /// `opacity` scales the cursor's own.
     pub(crate) fn pack(&self, opacity: f32) -> [[f32; 4]; 10] {
@@ -214,6 +282,76 @@ impl Settings {
             [v.dark_lift, m.ripple_hug, 0.0, 0.0],
         ]
     }
+}
+
+/// Sets `group.name` in the settings file at `path`, keeping its other keys;
+/// `None` removes the key, which brings its default back. The file is
+/// replaced in one rename. A file that is not a JSON object is left as it
+/// was and is an `InvalidData` error.
+///
+/// Writers take an exclusive lock on `<path>.lock` from the read to the
+/// rename, so two processes editing different keys keep both edits.
+pub fn write(
+    path: &Path,
+    group: &str,
+    name: &str,
+    value: Option<serde_json::Value>,
+) -> std::io::Result<()> {
+    let lock = std::fs::File::create(path.with_extension("json.lock"))?;
+    lock.lock()?;
+    write_locked(path, group, name, value)
+}
+
+fn write_locked(
+    path: &Path,
+    group: &str,
+    name: &str,
+    value: Option<serde_json::Value>,
+) -> std::io::Result<()> {
+    use serde_json::{Map, Value};
+    let bad = |reason: String| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {reason}", path.display()),
+        )
+    };
+    let mut root = match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(Value::Object(root)) => root,
+            Ok(_) => return Err(bad("not a JSON object".into())),
+            Err(error) => return Err(bad(error.to_string())),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(error) => return Err(error),
+    };
+    let section = match root.get_mut(group) {
+        Some(Value::Object(section)) => section,
+        Some(_) => return Err(bad(format!("{group} is not an object"))),
+        None if value.is_none() => return Ok(()),
+        None => root
+            .entry(group)
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .expect("inserted an object"),
+    };
+    match value {
+        Some(value) => {
+            section.insert(name.to_owned(), value);
+        }
+        None => {
+            section.remove(name);
+            if section.is_empty() {
+                root.remove(group);
+            }
+        }
+    }
+    let text = serde_json::to_string_pretty(&root).map_err(|e| bad(e.to_string()))? + "\n";
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// The settings file: read when it appears or changes, so an edit shows
@@ -431,6 +569,96 @@ mod tests {
         assert_eq!(settings.visibility.opacity, 0.0);
         assert_eq!(settings.motion.ripple_time, 0.2);
         assert_eq!(settings.motion.idle, Motion::default().idle, "not finite");
+    }
+
+    #[test]
+    fn every_knob_reads_its_own_field() {
+        let knobs: Vec<_> = Settings::knobs().collect();
+        assert_eq!(knobs.len(), 36);
+        let defaults = Settings::default();
+        for knob in &knobs {
+            assert_eq!(
+                defaults.get(knob),
+                knob.default,
+                "{}.{}",
+                knob.group,
+                knob.name
+            );
+            assert!(knob.min <= knob.default && knob.default <= knob.max);
+        }
+        let size = knobs.iter().find(|k| k.name == "size_px").unwrap();
+        assert_eq!(size.doc.trim(), "The cursor's box, in points.");
+        let settings = Settings::from_json(r#"{ "visibility": { "size_px": 40 } }"#).unwrap();
+        assert_eq!(settings.get(size), 40.0);
+    }
+
+    #[test]
+    fn a_write_keeps_the_other_keys_and_a_removal_brings_the_default_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-cursor.json");
+        write(&path, "glass", "frost", None).unwrap();
+        assert!(!path.exists(), "removing from no file writes none");
+
+        std::fs::write(&path, r#"{ "design": "mine", "glass": { "bevel": 2 } }"#).unwrap();
+        write(&path, "glass", "frost", Some(1.5.into())).unwrap();
+        write(&path, "colour", "tint", Some("#102030".into())).unwrap();
+        let read = || Settings::from_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let settings = read();
+        assert_eq!(settings.glass.frost, 1.5);
+        assert_eq!(settings.glass.bevel, 2.0);
+        assert_eq!(settings.colour.tint, Tint([0x10, 0x20, 0x30]));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""design": "mine""#), "{text}");
+
+        write(&path, "colour", "tint", None).unwrap();
+        assert_eq!(read().colour, Colour::default());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("colour"));
+
+        std::fs::write(&path, "[1]").unwrap();
+        let error = write(&path, "glass", "frost", Some(1.into())).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[1]");
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["agent-cursor.json", "agent-cursor.json.lock"],
+            "no temporary file left"
+        );
+    }
+
+    #[test]
+    fn writers_of_different_keys_keep_each_others_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-cursor.json");
+        let names = ["frost", "bevel", "density", "haze"];
+        std::thread::scope(|scope| {
+            for (i, name) in names.into_iter().enumerate() {
+                let path = &path;
+                scope.spawn(move || {
+                    for round in 0..25 {
+                        let value = f64::from(u32::try_from(i * 100 + round).unwrap());
+                        write(path, "glass", name, Some(value.into())).unwrap();
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        let root: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for (i, name) in names.into_iter().enumerate() {
+            let expected = f64::from(u32::try_from(i * 100 + 24).unwrap());
+            assert_eq!(root["glass"][name].as_f64(), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_tint_reads_and_prints_as_hex() {
+        assert_eq!("#8ccaff".parse(), Ok(Tint([0x8c, 0xca, 0xff])));
+        assert_eq!(Tint([0x8c, 0xca, 0xff]).to_string(), "#8ccaff");
+        assert!("8cca".parse::<Tint>().is_err());
     }
 
     #[test]

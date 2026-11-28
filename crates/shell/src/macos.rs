@@ -4,6 +4,7 @@ mod menu_bar;
 mod notes;
 mod page_slot;
 mod pairing;
+mod settings;
 mod sidebar;
 mod theme;
 
@@ -57,6 +58,7 @@ actions!(
         InspectPage,
         ToggleInspection,
         ToggleSidebar,
+        OpenSettings,
         Quit
     ]
 );
@@ -64,7 +66,19 @@ actions!(
 // The default asset source embeds only the component library's own icons.
 gpui_kit_assets::icon_assets!(
     HeaderIcons,
-    [Bot, Hand, Lock, SquareMousePointer, StickyNote]
+    [
+        Bot,
+        Hand,
+        Lock,
+        MousePointer2,
+        PanelsTopLeft,
+        RotateCcw,
+        ScrollText,
+        Server,
+        SquareMousePointer,
+        StickyNote,
+        Users
+    ]
 );
 
 /// The component icons plus the ones the shell's header adds. Register it
@@ -107,11 +121,15 @@ enum Update {
     ViewChanged(Option<Tab>),
     WorkspaceRejected(&'static str, Option<oneshot::Sender<()>>),
     Disconnected(String),
+    /// The service's effective settings; `None` when it did not answer.
+    Settings(Option<Vec<clast_browser_sdk::settings::Setting>>),
 }
 
 enum Command {
     Browser(Action),
     Pairing(PairingCommand),
+    /// Read the service's effective settings for the settings view.
+    Settings,
 }
 
 impl From<Action> for Command {
@@ -181,6 +199,13 @@ async fn drive(
                     let action = match action {
                         None => return Ok(()),
                         Some(Command::Browser(action)) => action,
+                        Some(Command::Settings) => {
+                            let running = endpoint.settings().await.ok();
+                            if updates.send(Update::Settings(running)).await.is_err() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
                         Some(Command::Pairing(action)) => {
                             let update = match action.run(&mut session.requests).await {
                                 Ok(Some(update)) => Update::Pairing(update),
@@ -371,6 +396,9 @@ pub struct Shell {
     synced_address: String,
     focus: FocusHandle,
     tab_scroll: ScrollHandle,
+    /// The settings view, while it is open.
+    settings: Option<settings::SettingsUi>,
+    settings_scroll: ScrollHandle,
     page: PageSlot,
     notes: NotesUi,
     pairing: PairingUi,
@@ -454,6 +482,8 @@ impl Shell {
             synced_address: String::new(),
             focus: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
+            settings: None,
+            settings_scroll: ScrollHandle::new(),
             page,
             notes: NotesUi::default(),
             pairing: PairingUi::default(),
@@ -733,6 +763,10 @@ impl Shell {
                 cx.notify();
                 return;
             }
+            Update::Settings(running) => {
+                self.show_running_settings(running, window, cx);
+                return;
+            }
             Update::WorkspaceRejected(message, retry) => {
                 self.retry_workspace = retry;
                 self.error = Some(message.into());
@@ -826,7 +860,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let active = self.frame.active().map(|tab| &tab.tab);
-        let covered = self.frame.shows_new_tab();
+        let covered = self.frame.shows_new_tab() || self.settings_open();
         if let Err(error) = self.page.layout(window, bounds, active, covered) {
             self.inspection_failed(&error);
             cx.notify();
@@ -1111,7 +1145,11 @@ fn copy_token(board: &NSPasteboard, token: &str) {
 fn install_menus(cx: &App, inspectable: bool) {
     // AppKit needs menu equivalents when WebKit owns the first responder.
     cx.set_menus([
-        Menu::new("Clast Browser").items([MenuItem::action("Quit Clast Browser", Quit)]),
+        Menu::new("Clast Browser").items([
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit Clast Browser", Quit),
+        ]),
         Menu::new("File").items([
             MenuItem::action("New Tab", NewTab),
             MenuItem::action("Close Tab", CloseTab),
@@ -1235,6 +1273,11 @@ impl Render for Shell {
                     )
             })
             .on_action(cx.listener(|shell, _: &ToggleSidebar, _, cx| shell.toggle_sidebar(cx)))
+            .on_action(cx.listener(|shell, _: &OpenSettings, window, cx| {
+                if !shell.settings_open() {
+                    shell.toggle_settings(window, cx);
+                }
+            }))
             // A resize keeps the pointer's events while it crosses the page.
             .on_mouse_move(cx.listener(|shell, event: &gpui::MouseMoveEvent, _, cx| {
                 shell.resize_sidebar(event, cx);
@@ -1251,56 +1294,61 @@ impl Render for Shell {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(
-                        self.window_drag_area("toolbar", cx)
-                            .h(px(sidebar::TOOLBAR_HEIGHT))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .pl(px(10.
-                                + (sidebar::TRAFFIC_LIGHTS_END - self.sidebar_width())
-                                    .max(0.)))
-                            .pr(px(12.))
-                            .border_b_1()
-                            .border_color(theme::LINE)
-                            .child(self.sidebar_button(cx))
-                            .child(self.navigation_button(
-                                "Back",
-                                IconName::ArrowLeft,
-                                back,
-                                Action::Back,
-                                cx,
-                            ))
-                            .child(self.navigation_button(
-                                "Forward",
-                                IconName::ArrowRight,
-                                forward,
-                                Action::Forward,
-                                cx,
-                            ))
-                            .child(self.navigation_button(
-                                label,
-                                icon,
-                                active.is_some(),
-                                action,
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .id("address")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .mx_1()
-                                    // Selecting text in the field must not move the window.
-                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .child(self.address_field()),
-                            )
-                            .child(self.control_button(cx))
-                            .child(self.picker_button(cx))
-                            .child(self.notes_button(cx)),
-                    )
+                    .map(|column| {
+                        if self.settings_open() {
+                            return column.child(self.settings_header(cx));
+                        }
+                        column.child(
+                            self.window_drag_area("toolbar", cx)
+                                .h(px(sidebar::TOOLBAR_HEIGHT))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .pl(px(10.
+                                    + (sidebar::TRAFFIC_LIGHTS_END - self.sidebar_width())
+                                        .max(0.)))
+                                .pr(px(12.))
+                                .border_b_1()
+                                .border_color(theme::LINE)
+                                .child(self.sidebar_button(cx))
+                                .child(self.navigation_button(
+                                    "Back",
+                                    IconName::ArrowLeft,
+                                    back,
+                                    Action::Back,
+                                    cx,
+                                ))
+                                .child(self.navigation_button(
+                                    "Forward",
+                                    IconName::ArrowRight,
+                                    forward,
+                                    Action::Forward,
+                                    cx,
+                                ))
+                                .child(self.navigation_button(
+                                    label,
+                                    icon,
+                                    active.is_some(),
+                                    action,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .id("address")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .mx_1()
+                                        // Selecting text in the field must not move the window.
+                                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .child(self.address_field()),
+                                )
+                                .child(self.control_button(cx))
+                                .child(self.picker_button(cx))
+                                .child(self.notes_button(cx)),
+                        )
+                    })
                     .when_some(self.join_prompt(cx), |frame, prompt| frame.child(prompt))
                     .when_some(self.join_notice(cx), |frame, notice| frame.child(notice))
                     .when_some(self.approved_agents(cx), |frame, agents| {
@@ -1402,8 +1450,12 @@ impl Render for Shell {
                                         .left_0()
                                         .size_full(),
                                     )
-                                    .when(self.frame.shows_new_tab(), |page| {
-                                        page.child(self.new_tab_page(cx))
+                                    .when(
+                                        self.frame.shows_new_tab() && !self.settings_open(),
+                                        |page| page.child(self.new_tab_page(cx)),
+                                    )
+                                    .when(self.settings_open(), |page| {
+                                        page.child(self.settings_page(cx))
                                     }),
                             )
                             .when(self.notes.visible, |content| {
@@ -1495,6 +1547,7 @@ fn install(cx: &mut gpui::App) {
         KeyBinding::new("cmd-l", FocusAddress, Some("BrowserShell")),
         KeyBinding::new("cmd-shift-l", FocusPage, Some("BrowserShell")),
         KeyBinding::new("cmd-t", NewTab, Some("BrowserShell")),
+        KeyBinding::new("cmd-,", OpenSettings, Some("BrowserShell")),
         KeyBinding::new("cmd-w", CloseTab, Some("BrowserShell")),
         // macOS's standard Show Sidebar shortcut; ⌘S stays free for saving.
         KeyBinding::new("ctrl-cmd-s", ToggleSidebar, Some("BrowserShell")),

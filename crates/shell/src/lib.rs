@@ -5,6 +5,7 @@ pub mod instance;
 pub mod launch;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod settings;
 #[cfg(target_os = "macos")]
 pub use macos::{
     EndpointSource, Shell, ShellAssets, open_browser, open_shell, open_shell_with_idle_timeout,
