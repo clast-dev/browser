@@ -302,6 +302,8 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         frame(cx).filter(|png| !std::sync::Arc::ptr_eq(png, &shown))
     })
     .await;
+    // The view appears when the window draws, which an occluded one does not.
+    native.orderFrontRegardless();
     let view = wait_for(cx, "the watch view", |_| watch_view(&native)).await;
     send_mouse_down(&view);
     wait_for(cx, "the person to drive the tab", |cx| {
