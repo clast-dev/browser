@@ -47,8 +47,10 @@
 //! running. A touched tab never unloads by `--unload-idle-after`, so it keeps
 //! Chromium awake. The workspaces keep their tabs: each is listed with the
 //! URL and title it had, under the same id, and its next call loads it again
-//! and says so (`reloaded`). Cookies and storage, console and network logs
-//! and refs of a tab are gone; a tab's history is too. A crashed Chromium is
+//! and says so (`reloaded`). Each workspace keeps its cookies and the
+//! localStorage of the sites its tabs visited, in memory only (#25). A
+//! tab's console and network logs, refs and history are gone, and so are
+//! sessionStorage, IndexedDB and Cache Storage. A crashed Chromium is
 //! started again in fresh contexts: the workspaces keep their tokens but
 //! lose their tabs, cookies and storage, and each hears of the crash once,
 //! as a `browser_crashed` error.
