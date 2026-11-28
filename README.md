@@ -1393,6 +1393,26 @@ on the same socket, `host_hello`), receives each engine call as a `host_call`
 use the workspace token or a grant. One host per workspace: a second gets
 `host_taken`. `docs/view-hosting.md` has the design.
 
+### Firefox workspaces
+
+On Linux an owner can create a workspace on the pinned Firefox with
+`create_workspace{engine: "firefox"}` (SDK: `Client::create_firefox_workspace`).
+Agents use it like any workspace: open, navigate, snapshot, click, type, fill,
+press, select_option, screenshot, console and network work, and replies name
+the engine `firefox` in their identity. Every other operation (pointer, paste,
+upload, dialogs, history, picking, notes markers, Chromium trace and recording)
+answers `unsupported`. On other systems the whole engine answers `unsupported`.
+
+It is a hosted workspace whose host the service starts itself: a
+`clast-browser firefox-host` process runs Firefox headless over WebDriver BiDi
+and connects with the workspace's host token, which the reply leaves empty so
+no client can host it. The first workspace downloads Firefox (see
+[docs/firefox.md](docs/firefox.md)); the create call waits up to 60 seconds for
+the host to attach and otherwise answers an error and cleans up. When Firefox
+or the host process dies, the workspace ends: its calls answer
+`host_unavailable` at once, and the host process and Firefox are stopped. Ending
+the workspace or the service stops them too.
+
 ### Joining by approval
 
 An agent with no token asks to join the window a person is looking at.

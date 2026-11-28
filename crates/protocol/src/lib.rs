@@ -1021,7 +1021,8 @@ pub enum Role {
 pub enum Op {
     /// Owner only. `engine` absent: a workspace on the service's own
     /// engine. `hosted`: one whose tabs live in an app that connects as its
-    /// host ([`ClientMessage::HostHello`]).
+    /// host ([`ClientMessage::HostHello`]). `firefox`: one the service
+    /// hosts itself on Firefox; it needs no host from the client.
     CreateWorkspace {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         engine: Option<WorkspaceEngine>,
@@ -1918,6 +1919,10 @@ pub enum JoinEnd {
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceEngine {
     Hosted,
+    /// A workspace the service hosts itself on the pinned Firefox
+    /// (`docs/firefox.md`). Linux only; elsewhere it answers
+    /// [`ErrorCode::Unsupported`].
+    Firefox,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -3714,6 +3719,14 @@ mod tests {
         let line = serde_json::to_string(&hosted).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"hosted"}"#);
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), hosted);
+        let firefox = Op::CreateWorkspace {
+            engine: Some(WorkspaceEngine::Firefox),
+            provenance: None,
+            session_key: None,
+        };
+        let line = serde_json::to_string(&firefox).unwrap();
+        assert_eq!(line, r#"{"op":"create_workspace","engine":"firefox"}"#);
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), firefox);
 
         let hello = ClientMessage::HostHello {
             protocol: PROTOCOL_VERSION,

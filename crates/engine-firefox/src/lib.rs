@@ -121,7 +121,8 @@ impl Firefox {
         let profile = tempfile::tempdir().map_err(|e| engine(format!("profile: {e}")))?;
         std::fs::write(profile.path().join("user.js"), PREFS)
             .map_err(|e| engine(format!("profile: {e}")))?;
-        let mut child = Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .args(["--headless", "--no-remote", "--remote-debugging-port=0"])
             .arg("--profile")
             .arg(profile.path())
@@ -130,7 +131,22 @@ impl Firefox {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        // SAFETY: only prctl, which is async-signal-safe, runs between fork
+        // and exec. A parent that dies without dropping this engine (SIGKILL)
+        // takes Firefox with it instead of leaving it running. The signal
+        // follows the forking thread, so launch from a runtime worker, which
+        // lives as long as the runtime.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command
             .spawn()
             .map_err(|e| EngineError::Engine(format!("start {}: {e}", exe.display())))?;
 

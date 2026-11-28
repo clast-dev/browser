@@ -94,6 +94,49 @@ use clast_browser_engine_chromium::{
 };
 use clast_browser_protocol::settings::{self, Key, Parsed, Setting};
 
+/// `clast-browser firefox-host`, which the service starts for each Firefox
+/// workspace: the host of that workspace, on the pinned Firefox. Not for
+/// people; the host token arrives on stdin.
+pub fn firefox_host(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let usage = "usage: clast-browser firefox-host --socket PATH --cache-dir DIR";
+    let (mut socket, mut cache_dir) = (None, None);
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        let slot = match flag.to_str() {
+            Some("--socket") => &mut socket,
+            Some("--cache-dir") => &mut cache_dir,
+            _ => {
+                eprintln!("unknown argument {flag:?}\n{usage}");
+                return ExitCode::from(2);
+            }
+        };
+        *slot = args.next().map(PathBuf::from);
+    }
+    let (Some(socket), Some(cache_dir)) = (socket, cache_dir) else {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("clast-browser firefox-host: runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(crate::firefox_host::run(&socket, cache_dir));
+    runtime.shutdown_background();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("clast-browser firefox-host: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 enum Mode {
     Install { cache_dir: PathBuf },
     Update { cache_dir: PathBuf, url: String },
@@ -405,7 +448,7 @@ async fn run(
                 .map_err(|e| format!("{}: {e}", path.display()))?,
         ),
         None => {
-            let cache_dir = args.cache_dir;
+            let cache_dir = args.cache_dir.clone();
             Installer::new(move |progress| {
                 hold_chrome_reporting(&cache_dir, progress)
                     .map_err(|e| std::io::Error::other(format!("chrome-headless-shell: {e}")))
@@ -436,6 +479,10 @@ async fn run(
         settings: args.settings.report,
     };
     let (service, owner_token) = Service::unstarted(NAME, CAPABILITIES, config);
+    // Firefox workspaces run their host as this same binary.
+    if let Ok(exe) = std::env::current_exe() {
+        service.set_firefox_host(exe, args.socket.clone(), args.cache_dir.clone());
+    }
     // Read now: an update may replace the file while this daemon runs.
     if let Some(build) = std::env::current_exe()
         .ok()

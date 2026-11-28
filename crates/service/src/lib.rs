@@ -53,6 +53,7 @@ mod activation;
 mod claims;
 pub mod daemon;
 mod dev_servers;
+mod firefox_host;
 mod holds;
 mod hosted;
 mod human;
@@ -194,6 +195,9 @@ pub struct Service<E: Engine> {
     max_loaded_tabs: Option<usize>,
     /// How long a host gets to answer a call, for each new hosted workspace.
     host_timing: std::sync::Mutex<Timing>,
+    /// How to start a Firefox workspace's host; unset in a service that
+    /// cannot ([`Service::set_firefox_host`]).
+    firefox: std::sync::Mutex<Option<firefox_host::Launcher>>,
     join_timeout: std::sync::Mutex<Duration>,
     /// `sessions.auto_allow_join`: a join request is granted with no prompt.
     auto_allow_join: std::sync::atomic::AtomicBool,
@@ -350,6 +354,10 @@ struct WorkspaceEntry<C> {
     /// Set for a workspace whose tabs live in a host app (#676): it has no
     /// context in the browser, and its tabs outlive any one host.
     hosted: Option<Arc<HostedContext>>,
+    /// The process hosting a Firefox workspace; dropping it ends it.
+    host_process: std::sync::Mutex<Option<firefox_host::HostProcess>>,
+    /// That process is gone: the workspace can only end.
+    host_lost: AtomicBool,
     /// Who may ask to join, who is asking, and the grants approved.
     pairing: pairing::Pairing,
     /// File contents staged for `upload`.
@@ -715,6 +723,7 @@ impl<E: Engine> Service<E> {
             files_dir: config.files_dir,
             max_loaded_tabs: config.max_loaded_tabs,
             host_timing: std::sync::Mutex::new(Timing::default()),
+            firefox: std::sync::Mutex::new(None),
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
             auto_allow_join: pairing::auto_allow_join(&config.settings).into(),
             keep_settled_ms: u64::MAX.into(),
@@ -3924,7 +3933,13 @@ impl<E: Engine> Service<E> {
                 };
                 (binding, None)
             }
-            Some(WorkspaceEngine::Hosted) => {
+            Some(kind @ (WorkspaceEngine::Hosted | WorkspaceEngine::Firefox)) => {
+                if kind == WorkspaceEngine::Firefox
+                    && !(cfg!(target_os = "linux") && lock(&self.firefox).is_some())
+                {
+                    let why = "Firefox workspaces run on Linux, in a service that can start one";
+                    return Err(err(ErrorCode::Unsupported, why));
+                }
                 let timing = *lock(&self.host_timing);
                 let context = HostedEngine(timing).create_context().await.map_err(error)?;
                 let context = Arc::new(context);
@@ -3970,6 +3985,8 @@ impl<E: Engine> Service<E> {
             holds: holds::Holds::default(),
             selecting: Arc::default(),
             hosted,
+            host_process: std::sync::Mutex::new(None),
+            host_lost: AtomicBool::new(false),
             pairing: pairing::Pairing::default(),
             uploads: uploads::Uploads::default(),
             receipts: receipts::Receipts::default(),
@@ -3981,17 +3998,88 @@ impl<E: Engine> Service<E> {
                 identity,
             ),
         });
-        let (token, host_token) = (random_hex(), random_hex());
+        let (token, mut host_token) = (random_hex(), random_hex());
         grants.insert(
             digest(&token),
             Grant::Workspace(entry.clone(), Access::Agent),
         );
-        grants.insert(digest(&host_token), Grant::Workspace(entry, Access::Host));
+        grants.insert(
+            digest(&host_token),
+            Grant::Workspace(entry.clone(), Access::Host),
+        );
+        drop(grants);
+        if engine == Some(WorkspaceEngine::Firefox) {
+            if let Err(e) = self.host_firefox(&entry, &host_token).await {
+                // Nothing reached the client: the workspace never was.
+                self.grants
+                    .write()
+                    .await
+                    .retain(|_, g| !matches!(g, Grant::Workspace(w, _) if Arc::ptr_eq(w, &entry)));
+                lock(&entry.host_process).take();
+                return Err(e);
+            }
+            // The service is this workspace's host; no client may be.
+            host_token.clear();
+        }
         Ok(Reply::Workspace {
             workspace: id,
             token,
             host_token,
         })
+    }
+
+    /// Starts the process that hosts Firefox workspace `ws` and waits for it
+    /// to attach, which includes a first run's download.
+    async fn host_firefox(
+        &self,
+        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        host_token: &str,
+    ) -> Result<(), ErrorBody> {
+        let launcher = lock(&self.firefox).clone();
+        let (Some(launcher), Some(hosted)) = (launcher, ws.hosted.clone()) else {
+            return Err(err(
+                ErrorCode::Unsupported,
+                "this service starts no Firefox",
+            ));
+        };
+        let exited = Arc::new(AtomicBool::new(false));
+        // The host's end is the workspace's: a gone Firefox leaves nothing
+        // to serve, and its calls answer `host_unavailable` meanwhile.
+        let (service, weak, flag) = (self.me.clone(), Arc::downgrade(ws), exited.clone());
+        let process = launcher
+            .spawn(host_token, move || {
+                flag.store(true, Ordering::SeqCst);
+                if let (Some(service), Some(ws)) = (service.upgrade(), weak.upgrade()) {
+                    ws.host_lost.store(true, Ordering::SeqCst);
+                    service.begin_end(&ws);
+                }
+            })
+            .await
+            .map_err(|e| err(ErrorCode::Engine, &format!("start the Firefox host: {e}")))?;
+        *lock(&ws.host_process) = Some(process);
+        let deadline = Instant::now() + firefox_host::ATTACH_WITHIN;
+        while hosted.engine().is_none() {
+            if exited.load(Ordering::SeqCst) {
+                let why = "the Firefox host exited before it attached; the service log says why";
+                return Err(err(ErrorCode::Engine, why));
+            }
+            if Instant::now() >= deadline {
+                let why = "the Firefox host did not attach in time";
+                return Err(err(ErrorCode::Timeout, why));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    /// Lets this service start Firefox workspaces: `exe` is the binary
+    /// that runs `firefox-host`, which connects back on `socket`.
+    pub fn set_firefox_host(&self, exe: PathBuf, socket: PathBuf, cache_dir: PathBuf) {
+        *lock(&self.firefox) = Some(firefox_host::Launcher {
+            exe,
+            socket,
+            cache_dir,
+        });
     }
 
     /// How long an ending session waits for [`Op::CancelEnd`] (10 s unless
@@ -4124,6 +4212,10 @@ impl<E: Engine> Service<E> {
 
     async fn cancel_end(&self, id: &str) -> Result<(), ErrorBody> {
         let ws = self.find_session(id).await?;
+        if ws.host_lost.load(Ordering::SeqCst) {
+            let why = "that session's Firefox host is gone; it can only end";
+            return Err(err(ErrorCode::BadRequest, why));
+        }
         ws.session
             .cancel_end()
             .map_err(|_| err(ErrorCode::BadRequest, "that session is not ending"))
@@ -4194,6 +4286,8 @@ impl<E: Engine> Service<E> {
         };
         let _ = tokio::time::timeout(sessions::CLOSE_TABS_WITHIN, close_tabs).await;
         ws.session.hang_up();
+        // Stops the host process, and so Firefox, of a Firefox workspace.
+        lock(&ws.host_process).take();
     }
 
     /// Settles every session no agent has been connected to for `after`,
@@ -4895,7 +4989,7 @@ pub(crate) fn fail(e: EngineError) -> Failure {
     }
 }
 
-fn error(e: EngineError) -> ErrorBody {
+pub(crate) fn error(e: EngineError) -> ErrorBody {
     let code = match &e {
         EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
         EngineError::InvalidSelector(_) => ErrorCode::BadRequest,
@@ -5680,7 +5774,7 @@ fn dir_error(dir: &Path) -> impl Fn(std::io::Error) -> ErrorBody + '_ {
     }
 }
 
-fn level(l: clast_browser_engine::Level) -> Level {
+pub(crate) fn level(l: clast_browser_engine::Level) -> Level {
     use clast_browser_engine::Level as L;
     match l {
         L::Debug => Level::Debug,
