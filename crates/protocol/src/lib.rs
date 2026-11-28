@@ -183,8 +183,16 @@ pub enum ClientMessage {
     /// [`ServerMessage::Stopping`], or rejected with
     /// [`ErrorCode::ServiceBusy`] while any session, active or settled,
     /// exists. Stable like [`ClientMessage::Status`].
+    ///
+    /// `spare` is the host token of the caller's own hosted workspace, as
+    /// the shell sends it to restart the service under itself: that one
+    /// workspace does not keep the service running, and ends with it. Any
+    /// other token there is [`ErrorCode::Forbidden`]. A service from before
+    /// `spare` ignores it and counts that workspace too.
     Stop {
         token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spare: Option<String>,
     },
 }
 
@@ -3861,8 +3869,18 @@ mod tests {
         for (message, line) in [
             (ClientMessage::Status, r#"{"type":"status"}"#),
             (
-                ClientMessage::Stop { token: "o".into() },
+                ClientMessage::Stop {
+                    token: "o".into(),
+                    spare: None,
+                },
                 r#"{"type":"stop","token":"o"}"#,
+            ),
+            (
+                ClientMessage::Stop {
+                    token: "o".into(),
+                    spare: Some("h".into()),
+                },
+                r#"{"type":"stop","token":"o","spare":"h"}"#,
             ),
         ] {
             assert_eq!(serde_json::to_string(&message).unwrap(), line);

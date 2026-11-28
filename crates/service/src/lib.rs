@@ -767,20 +767,57 @@ impl<E: Engine> Service<E> {
     /// session exists. The grants stay read-locked until the stop is
     /// signalled, so no session is created in between. The acknowledgement
     /// is written first: once signalled, the daemon exits and may cancel
-    /// this connection.
+    /// this connection. `spare`, a hosted workspace's host token, leaves
+    /// that workspace out of the sessions that refuse the stop, unless
+    /// agents joined it: their grants refuse it too, by name.
     async fn stop(
         &self,
         token: &str,
+        spare: Option<&str>,
         write: &mut tokio::net::unix::OwnedWriteHalf,
     ) -> std::io::Result<()> {
         let grants = self.grants.read().await;
         if !matches!(grants.get(&digest(token)), Some(Grant::Owner)) {
             return reject(write, ErrorCode::Unauthorized, "stop needs the owner token").await;
         }
-        let ids = session_ids(&grants);
+        let spared = match spare.map(|t| grants.get(&digest(t))) {
+            None => None,
+            Some(Some(Grant::Workspace(w, Access::Host))) if w.hosted.is_some() => Some(w),
+            Some(_) => {
+                let message = "spare takes a hosted workspace's host token";
+                return reject(write, ErrorCode::Forbidden, message).await;
+            }
+        };
+        let mut ids = session_ids(&grants);
+        ids.retain(|id| Some(id) != spared.map(|w| &w.id));
+        // Agents that joined the spared workspace, or resumed it, use it
+        // as much as an agent session of their own.
+        let mut joined: Vec<String> = spared
+            .map(|w| w.pairing.grants())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| format!("{} ({})", g.name, g.grant))
+            .collect();
+        if grants.values().any(|g| {
+            matches!(g, Grant::Workspace(w, Access::Resumed) if spared.is_some_and(|s| Arc::ptr_eq(s, w)))
+        }) {
+            joined.push("a resumed agent".into());
+        }
+        let mut busy = Vec::new();
         if !ids.is_empty() {
-            let message = format!("sessions keep the service running: {}", ids.join(", "));
-            return reject(write, ErrorCode::ServiceBusy, message).await;
+            busy.push(format!(
+                "sessions keep the service running: {}",
+                ids.join(", ")
+            ));
+        }
+        if !joined.is_empty() {
+            busy.push(format!(
+                "agents joined to this window keep the service running: {}",
+                joined.join(", ")
+            ));
+        }
+        if !busy.is_empty() {
+            return reject(write, ErrorCode::ServiceBusy, busy.join("; ")).await;
         }
         send(write, &ServerMessage::Stopping).await?;
         write.shutdown().await?;
@@ -1367,7 +1404,9 @@ impl<E: Engine> Service<E> {
                 send(&mut write, &status).await?;
                 return write.shutdown().await;
             }
-            Some(Ok(ClientMessage::Stop { token })) => return self.stop(&token, &mut write).await,
+            Some(Ok(ClientMessage::Stop { token, spare })) => {
+                return self.stop(&token, spare.as_deref(), &mut write).await;
+            }
             Some(Ok(_)) => {
                 return reject(
                     &mut write,
