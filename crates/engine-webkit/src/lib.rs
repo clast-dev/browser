@@ -3,6 +3,7 @@
 
 #![cfg(target_os = "macos")]
 
+mod backstage;
 mod dialog;
 pub mod inspector;
 mod keys;
@@ -13,6 +14,7 @@ mod navigation;
 mod page;
 mod picker;
 mod pointer;
+mod unthrottle;
 
 use clast_browser_engine::{
     Area, Capability, Chord, Context, Described, Dialog, Engine, EngineError, Located,
@@ -28,9 +30,11 @@ use tokio::sync::{broadcast, oneshot};
 use navigation::Navigation;
 use page::Action;
 
+pub use backstage::Backstage;
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 pub use page::{CapturedElement, CapturedShot};
 pub use pointer::{Mouse, Placement};
+pub use unthrottle::{HiddenThrottling, hidden_throttling};
 
 /// An async handle to native WebKit contexts on the process's main thread.
 ///

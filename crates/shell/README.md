@@ -237,7 +237,12 @@ BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
   cargo test --locked -p clast-browser-shell --test tab_sleep
 BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
   cargo test --locked -p clast-browser-engine-webkit --test native_fixtures
+BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
+  cargo test --locked -p clast-browser-engine-webkit --test hidden_host
 ```
+
+`hidden_host` runs its tabs unseen for 10 s; set `CLAST_HIDDEN_SECONDS=600`
+for the 10-minute soak.
 
 The `sessions` suite runs the Browser sessions section against its own
 service: the groups' counts, End with and without Undo, Revive, and watching

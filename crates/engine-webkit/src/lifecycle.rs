@@ -89,12 +89,14 @@ impl Tab {
             config.setWebsiteDataStore(&context.store);
             crate::keys::install(&config);
             crate::pointer::install(&config);
+            let missing = crate::unthrottle::configure(&config);
             let picker = Picker::install(&config, id.clone(), context.events.downgrade());
             let metadata = Metadata::new(id.clone(), context.metadata.downgrade());
             let delegate = NavigationDelegate::new(mtm, picker, metadata);
             let view: Retained<PageView> =
                 msg_send![PageView::alloc(mtm), initWithFrame: frame, configuration: &*config];
             let view = Retained::into_super(view);
+            crate::unthrottle::finish(&view, missing);
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             delegate.observe(&view);
             (view, delegate)

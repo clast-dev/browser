@@ -558,3 +558,58 @@ parented by launchd fall outside those trees.
 ```sh
 cargo test --locked -p clast-browser-service --test embedded_view
 ```
+
+## Hidden WebKit tabs (#23)
+
+The Mac app is to host headless WebKit tabs with no window the person sees,
+and show the same live view later. WebKit counts a view as hidden when it is
+in no window or its window is not on screen, and then throttles the page.
+Measured on macOS 27 with `fixtures/hidden.html` over 15 s per placement:
+
+| Placement of the view                                   | Timer ticks/s (10 asked) | Frames/s |
+| ------------------------------------------------------- | ------------------------ | -------- |
+| No window                                               | 0.6                      | 0        |
+| Offscreen window, never ordered in                      | 0.9                      | 0        |
+| 1-point transparent window, ordered in, ignores mouse   | 9.7                      | 59.6     |
+
+The ticket needs 1 Hz or more, so the first two rungs of its fallback ladder
+fail and the third holds. `clast_browser_engine_webkit::Backstage` is that
+window: alpha 0, never key or main, above normal windows so they cannot
+occlude it, and on every Space. Each parked view keeps its own frame, so the
+page lays out at its real size inside the 1-point window. Mounting a parked
+view anywhere else takes it out; nothing reloads.
+
+The backstage alone does not keep full speed. WebKit marks a page visually
+idle when WindowServer reports that the app's windows stopped changing, or
+when the view is covered (`PageClientImplMac.mm`, `isVisuallyIdle`). In
+10-second windows over 600 s soaks, an unswitched page ran:
+
+1. Full speed (about 10 ticks/s, 60 frames/s) for the first 30 to 60 s.
+2. Then 1 s timer alignment and frames capped near 30 per second.
+3. During user idle, after a further 3 to 8 minutes, 0.7 to 0.9 timer
+   ticks/s and 6 to 9 frames/s: WebContent drops its own activity and App
+   Nap takes it (`WebPage::isThrottleable`).
+
+The owner allowed private WebKit API on 2026-11-28. Every tab now gets
+the switches WebKitTestRunner and Playwright use (`unthrottle.rs`):
+occlusion detection off, hidden-page timer throttling off, process
+suppression off, and the public `inactiveSchedulingPolicy = None`. Each is
+applied only if the running WebKit has it and it reads back as set; a
+missing one leaves tabs throttled, logs once and shows in
+`hidden_throttling()`. Covered, with those switches, timers held 9.4 to 9.7
+ticks/s and frames 29 to 60 per second for 600 s. macOS 27.2 ships WebKit
+625, which still caps frames at 30 per second once the windows stop
+changing; WebKit 627 gates that on the occlusion switch.
+
+Not rendering costs nothing; hiding does not save anything. On a busy page
+a parked tab used as much CPU as one in a visible window, and a tab in no
+window used about a tenth, with no frames at all.
+
+`crates/engine-webkit/tests/hidden_host` is the acceptance check: two tabs in
+two contexts parked under a screen-saver-level opaque window hold 5 timer
+ticks/s and 20 frames/s in every 10 s window, fetch over HTTP, render a
+non-flat screenshot and take a click and typing with no key window. Showing
+one moves its view into a window and keeps its page state, and the process
+is never activated. It runs 10 s by default; `CLAST_HIDDEN_SECONDS=600` is
+the ticket's 10-minute soak. User idle, display sleep and a locked screen
+are checked by hand.
