@@ -1074,7 +1074,11 @@ impl Shell {
                 // Keys go to the driven page, through the window's input
                 // method ([`PageKeys`]): no field of the window looks
                 // focused meanwhile.
-                if matches!(update, WatchUpdate::Driving | WatchUpdate::Clicked) {
+                // A click answered after the person moved on to another
+                // field leaves the focus where they put it.
+                if matches!(update, WatchUpdate::Driving | WatchUpdate::Clicked)
+                    && self.watch_view.page_has_keys()
+                {
                     focus_chrome(window);
                     let focus = self.page_keys.read(cx).focus.clone();
                     focus.focus(window, cx);

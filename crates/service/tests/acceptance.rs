@@ -6361,6 +6361,46 @@ async fn select_all_copy_cut_and_paste_in_a_driven_field() {
 }
 
 #[tokio::test]
+async fn copy_and_cut_read_the_field_focused_inside_a_frame() {
+    use clast_browser_sdk::DriveInput;
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = format!("{base}/drive-frame.html");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    // The frame's document loads after the parent's.
+    snapshot_with(&mut agent, &tab, "Query").await;
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    // The frame sits at the page's corner: its query field spans
+    // 20..220 x 40..70 CSS px of the page too.
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text {
+            text: "framed".into(),
+        },
+        DriveInput::Key {
+            key: "Mod+A".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    let copied = driver.drive_copy(&session, &tab, false).await.unwrap();
+    assert_eq!(copied, "framed");
+    let cut = driver.drive_copy(&session, &tab, true).await.unwrap();
+    assert_eq!(cut, "framed");
+    let after = driver.drive_copy(&session, &tab, false).await.unwrap();
+    assert_eq!(after, "", "the cut emptied the framed field");
+}
+
+#[tokio::test]
 async fn a_driven_tab_is_never_unloaded_under_its_frame_stream() {
     use clast_browser_sdk::{DriveInput, FrameFormat};
     let base = fixtures().await;

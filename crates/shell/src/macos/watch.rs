@@ -71,10 +71,13 @@ impl FrameSlot {
 #[derive(Debug, PartialEq)]
 pub(super) enum DriveCommand {
     Input(DriveInput),
-    /// Copies the page's selection for the Mac clipboard.
+    /// Copies the page's selection to the Mac clipboard.
     Copy {
         cut: bool,
     },
+    /// Pastes the Mac clipboard's text, read once every earlier copy has
+    /// written it.
+    Paste,
     HandBack,
 }
 
@@ -103,8 +106,6 @@ pub(super) enum WatchUpdate {
     Driving,
     /// A later click landed in the page: its keys go there again.
     Clicked,
-    /// The page's selection, for the Mac clipboard.
-    Copied(String),
     /// The service refused the person's input; the tab is not driven.
     DriveFailed(String),
     /// The input landed and opened a dialog the view cannot show; the tab
@@ -164,19 +165,43 @@ impl Stream {
             let driving = async {
                 let mut driver: Option<Client> = None;
                 while let Some(command) = drive.recv().await {
-                    let update = match command {
-                        // Only while driving: a copy never takes the tab.
-                        DriveCommand::Copy { cut } => match driver.as_mut() {
-                            None => None,
-                            Some(client) => match client.drive_copy(&session, &tab, cut).await {
-                                Ok(text) => Some(WatchUpdate::Copied(text)),
+                    // The clipboard is read and written here, in command
+                    // order: a paste after a copy pastes what it copied.
+                    // Only while driving: a copy or paste never takes the tab.
+                    let update = match (command, driver.as_mut()) {
+                        (DriveCommand::Copy { .. } | DriveCommand::Paste, None) => None,
+                        (DriveCommand::Copy { cut }, Some(client)) => {
+                            match client.drive_copy(&session, &tab, cut).await {
+                                // Nothing selected keeps the clipboard as it was.
+                                Ok(text) if text.is_empty() => None,
+                                Ok(text) => {
+                                    set_clipboard_text(&text);
+                                    None
+                                }
                                 Err(error) => {
                                     driver = None;
                                     Some(WatchUpdate::DriveFailed(drive_failed(&error)))
                                 }
-                            },
+                            }
+                        }
+                        (DriveCommand::Paste, Some(client)) => match clipboard_text() {
+                            // Nothing to paste: as a browser does, nothing happens.
+                            None => None,
+                            Some(text) => {
+                                let paste = DriveInput::Paste { text };
+                                match client.drive(&session, &tab, paste).await {
+                                    Ok(()) => None,
+                                    Err(clast_browser_sdk::Error::DialogOpened(dialog)) => {
+                                        Some(WatchUpdate::Dialog(false, dialog_notice(dialog.kind)))
+                                    }
+                                    Err(error) => {
+                                        driver = None;
+                                        Some(WatchUpdate::DriveFailed(drive_failed(&error)))
+                                    }
+                                }
+                            }
                         },
-                        DriveCommand::Input(input) => {
+                        (DriveCommand::Input(input), _) => {
                             let first = driver.is_none();
                             let click = matches!(input, DriveInput::Click { .. });
                             let sent = async {
@@ -200,7 +225,7 @@ impl Stream {
                                 }
                             }
                         }
-                        DriveCommand::HandBack => {
+                        (DriveCommand::HandBack, _) => {
                             if let Some(mut driver) = driver.take() {
                                 let _ = driver.drive_end(&session, &tab).await;
                             }
@@ -386,11 +411,7 @@ impl Target {
         let command = match input {
             ViewInput::Drive(input) => DriveCommand::Input(input),
             ViewInput::Copy { cut } => DriveCommand::Copy { cut },
-            ViewInput::Paste => match clipboard_text() {
-                Some(text) => DriveCommand::Input(DriveInput::Paste { text }),
-                // Nothing to paste: swallowed, as a browser does.
-                None => return true,
-            },
+            ViewInput::Paste => DriveCommand::Paste,
             ViewInput::Compose => return false,
         };
         drive.send(command).is_ok()
@@ -432,10 +453,13 @@ pub(super) struct PageKeys {
 impl PageKeys {
     pub(super) fn new(keys: Rc<KeyState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
-        // A composition left behind when the keys leave is cancelled.
+        // A composition left behind when the keys leave is cancelled in
+        // the page, though the page no longer has the keys by then.
         let blur = cx.on_blur(&focus, window, |this, _, _| {
-            let cancel = this.composer.cancel();
-            this.send(cancel);
+            this.keys.composing.set(false);
+            if let (Some(cancel), Some(drive)) = (this.composer.cancel(), &this.drive) {
+                let _ = drive.send(DriveCommand::Input(cancel));
+            }
         });
         Self {
             focus,
@@ -655,6 +679,12 @@ impl WatchView {
         self.keys.clone()
     }
 
+    /// Whether the person's last click was in the frame, so keys go to
+    /// the page.
+    pub(super) fn page_has_keys(&self) -> bool {
+        self.keys.page.get()
+    }
+
     /// The keys went to the page by a click, and the window's first
     /// responder is now the one that takes its text: a later change of
     /// it takes the keys back for the window.
@@ -771,12 +801,6 @@ impl Shell {
             }
             WatchUpdate::Driving => watching.driving = true,
             WatchUpdate::Clicked => {}
-            // A copy answered after a hand back stays off the clipboard.
-            WatchUpdate::Copied(text) => {
-                if watching.driving {
-                    set_clipboard_text(&text);
-                }
-            }
             WatchUpdate::Dialog(took, message) => {
                 watching.driving |= took;
                 self.error = Some(message);

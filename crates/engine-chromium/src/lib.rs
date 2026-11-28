@@ -255,21 +255,35 @@ const PASTE_EVENT: &str = "(text) => {
 }";
 
 /// Evaluated in an isolated world for a person's copy (#14): `[text,
-/// editable]`, the selected part of the focused field's value (inside open
-/// shadow roots too) or else the document's selection, and whether that
-/// selection is in an editable place a cut may delete. A password field
-/// copies nothing, as in a browser.
+/// editable]`, the selected part of the focused field's value or else its
+/// document's selection, and whether that selection is in an editable
+/// place a cut may delete. Focus is followed into open shadow roots and
+/// same-origin frames; a focused cross-origin frame, which this world
+/// cannot read, copies nothing rather than the parent's selection. A
+/// password field copies nothing, as in a browser.
 const COPY_SELECTION: &str = "(() => {
-    let focus = document.activeElement;
-    while (focus?.shadowRoot?.activeElement) focus = focus.shadowRoot.activeElement;
-    const field = focus instanceof HTMLTextAreaElement
-        || focus instanceof HTMLInputElement && focus.selectionStart !== null;
+    let doc = document;
+    let focus = doc.activeElement;
+    for (;;) {
+        if (focus?.shadowRoot?.activeElement) {
+            focus = focus.shadowRoot.activeElement;
+        } else if (focus?.tagName === 'IFRAME' || focus?.tagName === 'FRAME') {
+            if (!focus.contentDocument) return ['', false];
+            doc = focus.contentDocument;
+            focus = doc.activeElement;
+        } else {
+            break;
+        }
+    }
+    const view = doc.defaultView;
+    const field = focus instanceof view.HTMLTextAreaElement
+        || focus instanceof view.HTMLInputElement && focus.selectionStart !== null;
     if (field) {
         if (focus.type === 'password') return ['', false];
         const text = focus.value.slice(focus.selectionStart, focus.selectionEnd);
         return [text, !focus.readOnly && !focus.disabled];
     }
-    return [String(getSelection()), !!focus?.isContentEditable];
+    return [String(doc.getSelection()), !!focus?.isContentEditable];
 })()";
 
 /// Run on a field in an isolated world: the text it holds. An emptied
