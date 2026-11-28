@@ -5,8 +5,11 @@ target, headless, over WebDriver BiDi. `crates/engine-firefox/src/download.rs`
 holds the version and the hashes. This page records where they come from and
 why we may use them.
 
-The service does not start this engine yet. Until it does, only the crate's
-own tests run it.
+The service starts this engine for a workspace created with
+`create_workspace{engine: "firefox"}`: it runs `clast-browser firefox-host`,
+which launches one Firefox, serves the workspace's calls as an ordinary
+host ([view-hosting.md](view-hosting.md)) and ends with the workspace. See
+"Firefox workspaces" in the README.
 
 | Field   | Value                                                                                                          |
 | ------- | -------------------------------------------------------------------------------------------------------------- |
@@ -75,8 +78,10 @@ operation answers `unsupported`.
   report or answer dialogs (no `Dialogs` capability).
 - Not handled yet: a `window.open` popup becomes its own browsing context that
   no tab lists, freed only when its context ends; and the pin has no update
-  window or staleness warning like Chromium's (`release.rs`). Both belong with
-  the step that lets the service start this engine.
+  window or staleness warning like Chromium's (`release.rs`).
+- The host reports what a tab did when its next call arrives (a new document,
+  URL or title), not the moment it happens, and the engine has no history, so
+  `can_go_back` and `can_go_forward` stay false.
 
 ## Bumping
 

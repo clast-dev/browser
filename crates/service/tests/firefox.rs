@@ -1,0 +1,341 @@
+//! Firefox workspaces: the public SDK against a running `clast-browserd`
+//! that starts the pinned Firefox itself (downloaded on first run), with the
+//! pages in `fixtures/` served from the test. Linux only.
+#![cfg(target_os = "linux")]
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use clast_browser_sdk::{Client, ErrorCode, Gesture, Origin, Unit};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// A running service in its own temporary state directory.
+struct Service {
+    child: Child,
+    socket: PathBuf,
+    state: tempfile::TempDir,
+}
+
+impl Service {
+    async fn start() -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let socket = state.path().join("browser.sock");
+        let child = Command::new(env!("CARGO_BIN_EXE_clast-browserd"))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--state-dir")
+            .arg(state.path().join("state"))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut service = Self {
+            child,
+            socket,
+            state,
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while tokio::net::UnixStream::connect(&service.socket)
+            .await
+            .is_err()
+        {
+            if let Some(status) = service.child.try_wait().unwrap() {
+                panic!("clast-browserd exited before listening: {status}");
+            }
+            assert!(Instant::now() < deadline, "clast-browserd did not start");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        service
+    }
+
+    fn owner_token(&self) -> String {
+        std::fs::read_to_string(self.state.path().join("state/owner-token")).unwrap()
+    }
+
+    /// A new Firefox workspace's agent connection. The first one downloads
+    /// the pinned Firefox, which the service waits for.
+    async fn firefox_workspace(&self) -> Client {
+        let grant = Client::connect(&self.socket, &self.owner_token())
+            .await
+            .unwrap()
+            .create_firefox_workspace()
+            .await
+            .unwrap();
+        assert_eq!(grant.host_token, "", "no client hosts this workspace");
+        Client::connect(&self.socket, &grant.token).await.unwrap()
+    }
+
+    /// The host processes the service started.
+    fn hosts(&self) -> Vec<u32> {
+        processes()
+            .into_iter()
+            .filter(|p| p.ppid == self.child.id() && p.comm.contains("clast-browserd"))
+            .map(|p| p.pid)
+            .collect()
+    }
+}
+
+impl Drop for Service {
+    /// SIGTERM so the service stops its hosts; SIGKILL only if it does not
+    /// exit in time.
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .arg(self.child.id().to_string())
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Process {
+    pid: u32,
+    ppid: u32,
+    comm: String,
+}
+
+fn processes() -> Vec<Process> {
+    let ps = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,comm="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some(Process {
+                pid: f.next()?.parse().ok()?,
+                ppid: f.next()?.parse().ok()?,
+                comm: f.collect::<Vec<_>>().join(" "),
+            })
+        })
+        .collect()
+}
+
+/// `root` and every process below it.
+fn tree(root: u32) -> Vec<u32> {
+    let all = processes();
+    let mut tree = vec![root];
+    let mut i = 0;
+    while i < tree.len() {
+        let parent = tree[i];
+        tree.extend(all.iter().filter(|p| p.ppid == parent).map(|p| p.pid));
+        i += 1;
+    }
+    tree
+}
+
+fn alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Waits until none of `pids` runs.
+async fn gone(pids: &[u32], what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pids.iter().any(|p| alive(*p)) {
+        assert!(Instant::now() < deadline, "{what} still runs: {pids:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn kill(signal: &str, pid: u32) {
+    let _ = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status();
+}
+
+fn fixture_dir() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures"))
+}
+
+/// Serves `fixtures/` on 127.0.0.1; returns the base URL.
+async fn fixtures() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let target = request.split_whitespace().nth(1).unwrap_or("/");
+                let name = target
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start_matches('/');
+                let page = (!name.is_empty() && !name.contains(['/', '\\']))
+                    .then(|| std::fs::read_to_string(fixture_dir().join(name)).ok())
+                    .flatten();
+                let (status, body) = match page {
+                    Some(body) => ("200 OK", body),
+                    None => ("404 Not Found", String::new()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    base
+}
+
+/// The ref on the snapshot line that contains `needle`.
+fn ref_of(snapshot: &str, needle: &str) -> String {
+    let line = snapshot
+        .lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line with {needle:?} in\n{snapshot}"));
+    let start = line.find("[ref=").expect("line has a ref") + 5;
+    line[start..].split(']').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn an_agent_drives_a_page_in_firefox() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+
+    let counter = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let identity = ws.last_identity().expect("a reply identity").clone();
+    assert_eq!(identity.engine.as_deref(), Some("firefox"));
+    let page = ws.snapshot(&counter).await.unwrap();
+    assert!(page.content.text.contains("Count: 0"), "{page:?}");
+    ws.click(&counter, &ref_of(&page.content.text, "Add one"))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&counter).await.unwrap();
+    assert!(page.content.text.contains("Count: 1"), "{page:?}");
+
+    let form = ws
+        .open_tab(Some(&format!("{base}/form.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&form).await.unwrap();
+    let value = ws
+        .fill(&form, &ref_of(&page.content.text, "Name"), "Ada")
+        .await
+        .unwrap();
+    assert_eq!(value.text, "Ada");
+    let page = ws.snapshot(&form).await.unwrap();
+    assert!(page.content.text.contains("Hello Ada"), "{page:?}");
+
+    // The page's own navigations reach the service's tab list.
+    let tabs = ws.list_tabs().await.unwrap();
+    assert_eq!(tabs.len(), 2, "{tabs:?}");
+    ws.close_tab(&counter).await.unwrap();
+    assert_eq!(ws.list_tabs().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_operation_firefox_lacks_answers_unsupported() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&tab).await.unwrap();
+    let button = ref_of(&page.content.text, "Add one");
+
+    let pointer = ws
+        .pointer(
+            &tab,
+            &button,
+            Gesture::Click { x: 1.0, y: 1.0 },
+            Origin::Content,
+            Unit::Px,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(pointer.code(), Some(ErrorCode::Unsupported), "{pointer}");
+    let trace = ws.chromium_trace_start(&tab).await.unwrap_err();
+    assert_eq!(trace.code(), Some(ErrorCode::Unsupported), "{trace}");
+}
+
+/// Calls until one answers `host_unavailable`; each answer must come fast.
+async fn until_host_lost(ws: &mut Client, tab: &clast_browser_sdk::Tab) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let call = tokio::time::timeout(Duration::from_secs(5), ws.snapshot(tab))
+            .await
+            .expect("a call to a lost host answers instead of hanging");
+        match call {
+            Err(e) if e.code() == Some(ErrorCode::HostUnavailable) => return,
+            other => assert!(
+                Instant::now() < deadline,
+                "no host_unavailable in time, last: {other:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn killing_firefox_ends_the_workspace_and_leaves_no_process() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let hosts = service.hosts();
+    assert_eq!(hosts.len(), 1, "one host process: {hosts:?}");
+    let everything = tree(hosts[0]);
+    let firefox = processes()
+        .into_iter()
+        .find(|p| p.ppid == hosts[0] && p.comm.contains("firefox"))
+        .expect("the host's Firefox");
+    assert!(everything.len() > 1);
+
+    kill("-KILL", firefox.pid);
+
+    until_host_lost(&mut ws, &tab).await;
+    gone(&everything, "the workspace's processes").await;
+    assert!(service.hosts().is_empty());
+}
+
+#[tokio::test]
+async fn killing_the_host_takes_firefox_with_it() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let hosts = service.hosts();
+    assert_eq!(hosts.len(), 1, "one host process: {hosts:?}");
+    let below: Vec<u32> = tree(hosts[0]).into_iter().skip(1).collect();
+    assert!(!below.is_empty(), "Firefox runs below the host");
+
+    kill("-KILL", hosts[0]);
+
+    until_host_lost(&mut ws, &tab).await;
+    gone(&below, "Firefox").await;
+}
+
+#[tokio::test]
+async fn ending_the_service_stops_the_host_and_firefox() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    ws.open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let hosts = service.hosts();
+    let everything = tree(hosts[0]);
+    drop(service);
+    gone(&everything, "the host and its Firefox").await;
+}

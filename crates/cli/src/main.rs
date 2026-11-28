@@ -113,6 +113,7 @@ fn main() -> ExitCode {
     match raw.next() {
         // SAFETY: dispatched first in `main`; no thread runs yet.
         Some(first) if first == "serve" => unsafe { clast_browser_service::daemon::main(raw) },
+        Some(first) if first == "firefox-host" => clast_browser_service::daemon::firefox_host(raw),
         Some(first) if first == "mcp" => {
             if raw.next().is_some() {
                 eprintln!("{USAGE}");
