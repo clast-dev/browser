@@ -4029,6 +4029,7 @@ impl<E: Engine> Service<E> {
                 // Tabs before requests, the order `held` takes them in.
                 let tabs = lock(&w.tabs);
                 let human_requests = w.events.human.list(|t| tabs.is_open(t));
+                let browser = self.workspace_identity(w);
                 SessionInfo {
                     id: w.id.clone(),
                     created_ms: w.session.created_ms,
@@ -4041,6 +4042,9 @@ impl<E: Engine> Service<E> {
                     agent: w.session.agent(),
                     human_requests,
                     ends_ms,
+                    engine: browser.engine,
+                    mode: Some(browser.mode),
+                    open_tabs: tabs.open().to_vec(),
                 }
             })
             .collect();

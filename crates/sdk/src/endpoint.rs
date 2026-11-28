@@ -240,6 +240,12 @@ impl Endpoint {
         self.owner().await?.cancel_end(id).await
     }
 
+    /// Watches `tab` in the headless session `session` live, on its own
+    /// owner connection ([`Client::watch`]).
+    pub async fn watch(&self, session: &str, tab: &crate::Tab) -> Result<crate::Watch> {
+        self.owner().await?.watch(session, tab).await
+    }
+
     /// Revives the settled session `id`, with the owner token.
     pub async fn revive_session(&self, id: &str) -> Result<()> {
         self.owner().await?.revive_session(id).await

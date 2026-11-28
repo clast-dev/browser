@@ -145,6 +145,14 @@ once and **Undo** stays for 10 seconds, until the service closes it. Hover a row
 for its agent, worktree, branch, pid (reported, verified or mismatched), tabs
 and age. The rail hides the section.
 
+An active headless session has a **Tab 1**, **Tab 2**… button for each open
+tab. Click one to watch that tab live in the page area, under a "Watching
+<session> · Chromium" banner. It is the same tab, nothing is copied, and the
+agent keeps working; the session does not settle while you watch. The view
+follows the tab's navigations. **Stop watching**, choosing a window tab, opening
+Settings, or the tab closing ends it. Frames come at `view.watch_fps` (default
+5). A hosted session's tabs are already in its window and have no buttons.
+
 Choose **Take control** (the hand in the toolbar) or a tab's context menu to pause
 agent actions on that tab. A person icon marks tabs you hold in the sidebar.
 Agents can still read those tabs. Choose **Hand back** to let agents act
@@ -225,8 +233,10 @@ BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
 ```
 
 The `sessions` suite runs the Browser sessions section against its own
-service: the groups' counts, End with and without Undo, and Revive. It saves
-`sessions-section.png` to `CLAST_SHELL_CAPTURE_DIR`.
+service: the groups' counts, End with and without Undo, Revive, and watching
+a headless Chromium tab through a navigation. It saves `sessions-section.png`,
+`watch-headless-tab.png` and `watch-after-navigation.png` to
+`CLAST_SHELL_CAPTURE_DIR`.
 
 ```sh
 BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \

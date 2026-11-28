@@ -134,7 +134,7 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         .spawn(async move { Client::connect(socket, &token).await.unwrap() })
         .await
         .unwrap();
-    let (first, _first) = env.workspace().await;
+    let (first, first_client) = env.workspace().await;
     let (second, _second) = env.workspace().await;
     // No agent connects to this one, so it settles.
     let endpoint = env.endpoint.clone();
@@ -183,6 +183,50 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     cx.background_executor().timer(Duration::from_secs(1)).await;
     assert_eq!(env.state(&first).await, Some(SessionState::Active));
     println!("ok end_then_undo_keeps_the_session");
+
+    // #9: watch a headless Chromium tab live, follow its navigation, stop.
+    let page = |text: &str| format!("data:text/html,<h1 style='font-size:120px'>{text}</h1>");
+    let (tab, agent) = {
+        let (url, mut agent) = (page("first"), first_client);
+        env.runtime
+            .spawn(async move { (agent.open_tab(Some(&url)).await.unwrap(), agent) })
+            .await
+            .unwrap()
+    };
+    let banner = wait_for(cx, "the tab offered to watch", |cx| {
+        cx.read_entity(&env.shell, |shell, _| shell.watch_offer(&first, &tab))
+    })
+    .await;
+    assert!(banner.ends_with(" · Chromium"), "banner: {banner}");
+    let watched = tab.clone();
+    env.act(cx, |shell, cx| {
+        shell.watch_tab(first.clone(), watched, banner, cx)
+    });
+    let frame =
+        |cx: &mut AsyncApp| cx.read_entity(&env.shell, |shell, _| shell.watched_frame().cloned());
+    let shown = wait_for(cx, "the first frame", |cx| frame(cx)).await;
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    capture(&native, "watch-headless-tab");
+    let _agent = {
+        let (url, tab, mut agent) = (page("second"), tab.clone(), agent);
+        env.runtime
+            .spawn(async move {
+                agent.navigate(&tab, &url).await.unwrap();
+                agent
+            })
+            .await
+            .unwrap()
+    };
+    wait_for(cx, "a frame after navigation", |cx| {
+        frame(cx).filter(|png| !std::sync::Arc::ptr_eq(png, &shown))
+    })
+    .await;
+    capture(&native, "watch-after-navigation");
+    env.act(cx, |shell, cx| shell.stop_watching(cx));
+    assert!(cx.read_entity(&env.shell, |shell, _| shell.watched().is_none()));
+    println!("ok watch_a_headless_tab_follows_navigation_and_stops");
 
     // End without Undo: the service closes it after its grace.
     env.act(cx, |shell, cx| shell.end_session(second.clone(), cx));
