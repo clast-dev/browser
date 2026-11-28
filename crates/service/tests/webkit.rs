@@ -296,7 +296,10 @@ async fn an_app_that_never_attaches_leaves_no_workspace() {
     env.service
         .set_webkit_host_timing(Duration::from_millis(200), Duration::from_millis(300));
     let listener = UnixListener::bind(env.instance()).unwrap();
-    let token = tokio::spawn(async move { take_host_request(&listener).await });
+    let token = tokio::spawn(async move {
+        let (token, store) = take_host_and_store(&listener).await;
+        (token, store, listener)
+    });
 
     let refused = env
         .owner()
@@ -305,7 +308,12 @@ async fn an_app_that_never_attaches_leaves_no_workspace() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::Timeout), "{refused}");
-    let host_token = token.await.unwrap();
+    let (host_token, store, listener) = token.await.unwrap();
+    // An app the handoff reached may have opened the store: it goes too.
+    let forget = tokio::time::timeout(Duration::from_secs(5), take_request(&listener))
+        .await
+        .expect("the app was told to forget the store");
+    assert_eq!(forget, format!("forget {store}"));
     // The handed token no longer names a workspace.
     let attach = Host::connect(&env.socket, &host_token, "webkit", &["open"]).await;
     assert!(
@@ -321,11 +329,11 @@ async fn a_creator_that_hangs_up_before_the_app_attaches_leaves_no_workspace() {
     env.service
         .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
     env.service
-        .set_webkit_host_timing(Duration::from_millis(200), Duration::from_secs(60));
+        .set_webkit_host_timing(Duration::from_millis(200), Duration::from_secs(2));
     let listener = UnixListener::bind(env.instance()).unwrap();
     let mut owner = env.owner().await;
     let create = tokio::spawn(async move { owner.create_webkit_workspace().await });
-    let host_token = take_host_request(&listener).await;
+    let (host_token, store) = take_host_and_store(&listener).await;
     // The creator hangs up while the service waits for the app to attach.
     create.abort();
     let _ = create.await;
@@ -341,6 +349,11 @@ async fn a_creator_that_hangs_up_before_the_app_attaches_leaves_no_workspace() {
     })
     .await
     .expect("the workspace went with its creator, long before the attach deadline");
+    // Its store goes once the handoff, which outlives the creator, ends.
+    let forget = tokio::time::timeout(Duration::from_secs(5), take_request(&listener))
+        .await
+        .expect("the app was told to forget the store");
+    assert_eq!(forget, format!("forget {store}"));
 }
 
 #[tokio::test]

@@ -4302,6 +4302,7 @@ impl<E: Engine> Service<E> {
                             service.grants.write().await.retain(
                                 |_, g| !matches!(g, Grant::Workspace(w, _) if Arc::ptr_eq(w, &ws)),
                             );
+                            service.forget_store(&ws).await;
                         }
                     });
                 })))
@@ -4310,7 +4311,8 @@ impl<E: Engine> Service<E> {
             // the failure before the grants go.
             let guard = StartupGuard(&entry.startup);
             let started = if engine == Some(WorkspaceEngine::Webkit) {
-                self.host_webkit(&entry, &host_token).await
+                let one = entry.rehosting.clone().lock_owned().await;
+                self.hand_off(&entry, one, host_token.clone()).await
             } else {
                 self.host_firefox(&entry, &host_token).await
             };
@@ -4324,6 +4326,11 @@ impl<E: Engine> Service<E> {
                     .await
                     .retain(|_, g| !matches!(g, Grant::Workspace(w, _) if Arc::ptr_eq(w, &entry)));
                 lock(&entry.host_process).take();
+                // An app the handoff reached may have opened the store.
+                if let Some(service) = self.me.upgrade() {
+                    let ws = entry.clone();
+                    tokio::spawn(async move { service.forget_store(&ws).await });
+                }
                 return Err(e);
             }
             unstarted.disarm();
@@ -4446,9 +4453,19 @@ impl<E: Engine> Service<E> {
                 Grant::Workspace(ws.clone(), Access::Host),
             );
         }
-        // The handoff runs on its own, holding the lock: a call dropped
-        // mid-handoff (its client or the session hung up) must not let a
-        // `forget` overtake an app that is still opening the store.
+        self.hand_off(ws, one, host_token).await
+    }
+
+    /// [`Service::host_webkit`] in a task of its own that holds `one`, the
+    /// workspace's handoff lock: a call dropped mid-handoff (its client or
+    /// the session hung up) must not let a `forget` overtake an app that is
+    /// still opening the store.
+    async fn hand_off(
+        &self,
+        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        one: tokio::sync::OwnedMutexGuard<()>,
+        host_token: String,
+    ) -> Result<(), ErrorBody> {
         let (service, ws) = (self.me.clone(), ws.clone());
         let handoff = tokio::spawn(async move {
             let _one = one;
@@ -4460,6 +4477,20 @@ impl<E: Engine> Service<E> {
         handoff
             .await
             .unwrap_or_else(|_| Err(err(ErrorCode::Engine, "the WebKit handoff failed")))
+    }
+
+    /// Tells the running app to delete WebKit workspace `ws`'s store, after
+    /// any handoff under way: an app it reached has opened the store first.
+    /// With no app running the store stays on disk.
+    async fn forget_store(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) {
+        let Some(store) = &ws.webkit_store else {
+            return;
+        };
+        let _handoffs = ws.rehosting.lock().await;
+        let launcher = lock(&self.webkit).clone();
+        if let Some(launcher) = launcher {
+            launcher.forget(store).await;
+        }
     }
 
     /// Lets this service make WebKit workspaces, hosted by the Mac app
@@ -4694,17 +4725,8 @@ impl<E: Engine> Service<E> {
         ws.session.hang_up();
         // Stops the host process, and so Firefox, of a Firefox workspace.
         lock(&ws.host_process).take();
-        // The running app deletes a WebKit workspace's store; with none
-        // running it stays on disk. After any handoff under way, which
-        // begins no more now the session is closed: an app it reached has
-        // opened the store before this tells it to delete it.
-        if let Some(store) = &ws.webkit_store {
-            let _handoffs = ws.rehosting.lock().await;
-            let launcher = lock(&self.webkit).clone();
-            if let Some(launcher) = launcher {
-                launcher.forget(store).await;
-            }
-        }
+        // No handoff begins now the session is closed.
+        self.forget_store(ws).await;
     }
 
     /// Settles every session no agent has been connected to for `after`,
