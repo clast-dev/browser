@@ -913,6 +913,7 @@ token is `forbidden`):
 ```sh
 clast-browser journal show w2 --json             # find the event ids
 clast-browser journal save w2 --from EV1 --to EV9 --name checkout   # [--force] to replace
+clast-browser run checkout --var value_1=Medium                    # in a workspace of its own
 clast-browser run checkout --session w2 --var value_1=Medium [--tab t3]   # no --tab: a new tab
 ```
 
@@ -964,13 +965,21 @@ hold: typed values and select options stay `{value_N}` variables, and
   `paste`, `select_option`, `pointer` (not `down`, `move` or `up`), `back`,
   `forward`, `reload`, and the steps of a `workflow` event. It fails naming
   the event for anything else (`upload`, `answer_dialog`, `key_down`,
-  `key_up`, picks), for events from more than one tab, and for a navigation
-  recorded as an origin only: turn on `journal.full_urls` and record again.
-- `run` replays in workspace `--session` on one tab and answers a workflow's receipt, with the failing
-  step and a snapshot. Each element step tries every candidate. A candidate
-  counts only when it matches exactly one element, as workflow selectors do.
-  If the counting candidates name different elements, the step stops with
-  `ambiguous_match` before any input; if none counts it is `no_match`, or
+  `key_up`, picks), and for events from more than one tab. A navigation the
+  journal recorded as an origin only (`journal.full_urls` is off by default)
+  is saved as `"url": "{url_1}"`, one `url_N` variable per origin, which
+  `journal save` lists and prints; pass `--var url_1=https://...` at replay.
+  A replay that omits it stops at that step, as for any variable.
+- `run` replays on one tab and answers a workflow's receipt, with the failing
+  step and a snapshot. With `--session ID` it runs in that workspace (on
+  `--tab`, or a new tab); without, in a workspace of its own that it ends
+  after printing the receipt. Each element step tries every candidate. A
+  candidate counts only when it matches exactly one element, as workflow
+  selectors do. If the counting candidates name different elements, the step
+  stops with `ambiguous_match` before any input; so it does when a candidate
+  before the chosen one now matches several elements (a stronger locator
+  became ambiguous: a page change), though a unique stronger one beside an
+  ambiguous role and name is fine. If none counts it is `no_match`, or
   `ambiguous_match` when one matched several. A failed post-condition (5 s)
   stops at its step with `timeout`. A variable the call omits stops the run at
   the first step that needs it with `bad_request`, after the earlier steps ran;
@@ -982,6 +991,14 @@ hold: typed values and select options stay `{value_N}` variables, and
   snapshot that way, as untrusted page text. A repeated key in a saved file is refused, and so is a `workflows`
   directory that is a symlink or not the service user's own. MCP does not
   expose it yet.
+- Saved files persist until you delete them: there is no retention or
+  expiry. They hold what the journal holds, and so full URLs (paths and
+  queries) when `journal.full_urls` is on; treat the `workflows` directory
+  like the journal.
+- Known limits. A step whose only candidate is a role and name can click a
+  stale but unique match: another element that now has that role and name.
+  Post-conditions are a URL or "the next target exists", which proves little
+  on a single-page app that changes without navigating (tracked in #38).
 
 ## Action receipts
 

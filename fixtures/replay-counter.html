@@ -2,7 +2,7 @@
 <title>Replay counter</title>
 <label>Note <input id="note" data-testid="note" /></label>
 <button id="add" data-testid="add" style="width: 120px; height: 40px">Add</button>
-<button id="reset" style="width: 120px; height: 40px" onclick="log('decoy')">Reset</button>
+<button id="reset" style="width: 120px; height: 40px" onclick="log('reset')">Reset</button>
 <div id="log" style="min-height: 1em"></div>
 <script>
 	const log = (text) => (document.getElementById('log').textContent += text + ';');

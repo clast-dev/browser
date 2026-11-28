@@ -7,10 +7,10 @@
 	const log = (text) => (document.getElementById('log').textContent += text + ';');
 	const buttons = [
 		['Delete', () => log('delete:' + note.value)],
-		['Delete all', () => log('decoy')],
-		['Delete later', () => log('decoy')],
-		['Undelete', () => log('decoy')],
-		['Archive', () => log('decoy')]
+		['Delete all', () => log('delete-all')],
+		['Delete later', () => log('delete-later')],
+		['Undelete', () => log('undelete')],
+		['Archive', () => log('archive')]
 	].sort(() => Math.random() - 0.5);
 	for (const [name, click] of buttons) {
 		const button = document.createElement('button');

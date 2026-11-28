@@ -8,11 +8,11 @@
 <script>
 	const log = (text) => (document.getElementById('log').textContent += text + ';');
 	save.onclick = () => log('save:' + who.value);
-	document.getElementById('save-all').onclick = () => log('decoy');
+	document.getElementById('save-all').onclick = () => log('save-all');
 	// The page changes: a second element now matches the saved locators.
 	dup.onclick = () => {
 		const twin = save.cloneNode(true);
-		twin.onclick = () => log('decoy');
+		twin.onclick = () => log('save-twin');
 		save.after(twin);
 	};
 </script>

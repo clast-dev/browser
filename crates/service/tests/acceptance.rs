@@ -5435,7 +5435,7 @@ fn ref_named(snapshot: &str, role: &str, name: &str) -> String {
 }
 
 /// What the page's `log` element says: its events, as the fixtures write
-/// them (`decoy` for any click on an element the flow never meant).
+/// them: each clickable element logs its own id.
 async fn page_log(agent: &mut Client, tab: &Tab) -> String {
     let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
         { "step": "extract", "selector": "#log" }
@@ -5452,24 +5452,16 @@ async fn save_all(
     session: &str,
     name: &str,
 ) -> clast_browser_sdk::SavedWorkflow {
-    // The journal's writer is asynchronous: read until it has caught up.
+    // A read flushes the journal's writer, so the last action is in it.
     let mut ids: Vec<String> = Vec::new();
+    let mut cursor = None;
     loop {
-        let mut now = Vec::new();
-        let mut cursor = None;
-        loop {
-            let (events, next) = owner.journal_show(session, cursor).await.unwrap();
-            now.extend(events.into_iter().map(|e| e.id));
-            match next {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
+        let (events, next) = owner.journal_show(session, cursor).await.unwrap();
+        ids.extend(events.into_iter().map(|e| e.id));
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
         }
-        if now == ids {
-            break;
-        }
-        ids = now;
-        tokio::time::sleep(Duration::from_millis(150)).await;
     }
     let (first, last) = (ids.first().unwrap(), ids.last().unwrap());
     owner
@@ -5545,6 +5537,12 @@ async fn record(flow: &str, agent: &mut Client, base: &str, note: &str) -> Tab {
                 .await
                 .unwrap();
         }
+        "drift" => {
+            agent
+                .click(&tab, &ref_named(&snap, "button", "Go"))
+                .await
+                .unwrap();
+        }
         "counter" => {
             let field = ref_named(&snap, "textbox", "Note");
             agent.fill(&tab, &field, note).await.unwrap();
@@ -5600,6 +5598,7 @@ fn replay_values(
             vars.insert("value_1".into(), note.clone());
             format!("note:{note};add;add;")
         }
+        "drift" => "go;".into(),
         other => panic!("no flow {other}"),
     };
     (vars, secrets, expected)
@@ -5743,7 +5742,7 @@ async fn a_test_id_the_engine_normalized_never_picks_the_twin() {
             .click(&tab, &ref_named(&snap, "button", "Item"))
             .await
             .unwrap();
-        assert_eq!(page_log(&mut agent, &tab).await, "target;");
+        assert_eq!(page_log(&mut agent, &tab).await, "item-first;");
         let saved = save_all(&mut owner, &session, name).await;
         // The first button's id, cut, is the second one's id, so only the
         // ambiguous role and name remain.
@@ -5775,30 +5774,51 @@ async fn a_test_id_the_engine_normalized_never_picks_the_twin() {
     }
 }
 
-/// The reliability gate of #13: five flows on the fixture sites, each
-/// recorded once and replayed ten times with other values. At least 90% of
-/// the replays must pass and no click may land on a decoy. Run with
+/// The reliability gate of #13: six flows on the fixture sites, each
+/// recorded once and replayed ten times with other values; `drift` replays
+/// on a page whose test id for the target changed since the recording. Every
+/// clickable element logs its own id, and a replay passes when its log is
+/// the expected sequence. At least 90% of the replays must pass and no click
+/// may land on another element than the flow's own. Run with
 /// `cargo test --locked -p clast-browser-service --test acceptance
 /// reliability_of_saved_workflows -- --ignored --nocapture`.
 #[tokio::test]
-#[ignore = "runs 50 replays in Chromium; run on demand"]
+#[ignore = "runs 60 replays in Chromium; run on demand"]
 async fn reliability_of_saved_workflows() {
     let (service, base) = (journaling_service().await, fixtures().await);
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
     let (mut passed, mut wrong, mut total) = (0, 0, 0);
-    for flow in ["form", "order", "login", "decoys", "counter"] {
+    for flow in ["form", "order", "login", "decoys", "counter", "drift"] {
         // Each flow is its own session, so its journal holds only it.
         let session = agent_session(&mut owner, &service).await;
         let (mut agent, session) = (session.0, session.1);
         let note = if flow == "order" { "Large" } else { "recorded" };
         let recorded = record(flow, &mut agent, &base, note).await;
-        save_all(&mut owner, &session, flow).await;
+        let saved = save_all(&mut owner, &session, flow).await;
+        if flow == "drift" {
+            let file = std::fs::read_to_string(&saved.path).unwrap();
+            assert!(file.contains("go-v1"), "the stale locator is saved: {file}");
+        }
         println!(
             "{flow} recorded: {:?}",
             page_log(&mut agent, &recorded).await
         );
+        if flow == "drift" {
+            // The page ships a new test id for the target.
+            let page = agent.open_tab(None).await.unwrap();
+            agent
+                .navigate(&page, &format!("{base}/replay-drift.html"))
+                .await
+                .unwrap();
+            let snap = agent.snapshot(&page).await.unwrap().content.text;
+            agent
+                .click(&page, &ref_named(&snap, "button", "Upgrade"))
+                .await
+                .unwrap();
+            agent.close_tab(&page).await.unwrap();
+        }
         let (mut flow_passed, mut flow_wrong) = (0, 0);
         for n in 0..10 {
             let (vars, secrets, expected) = replay_values(flow, n);
@@ -5808,7 +5828,9 @@ async fn reliability_of_saved_workflows() {
                 .await
                 .unwrap();
             let log = page_log(&mut agent, &tab).await;
-            if log.contains("decoy") {
+            // A log that is not (a start of) the expected sequence has a
+            // click the flow never made.
+            if !expected.starts_with(&log) {
                 flow_wrong += 1;
             }
             if report.failed.is_none() && log == expected {
@@ -5828,7 +5850,7 @@ async fn reliability_of_saved_workflows() {
     }
     println!("reliability total: {passed}/{total} passed, {wrong} wrong clicks");
     assert!(passed * 10 >= total * 9, "{passed}/{total} passed");
-    assert_eq!(wrong, 0, "a click landed on a decoy");
+    assert_eq!(wrong, 0, "a click landed on another element");
 }
 
 /// A new workspace of `service`: its agent connection and session id.

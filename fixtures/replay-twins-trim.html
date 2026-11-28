@@ -1,8 +1,8 @@
 <!doctype html>
 <title>Replay twins</title>
 <!-- The test ids differ only in the space a description trims. -->
-<button data-testid=" item" onclick="log('target')">Item</button>
-<button data-testid="item" onclick="log('decoy')">Item</button>
+<button data-testid=" item" onclick="log('item-first')">Item</button>
+<button data-testid="item" onclick="log('item-second')">Item</button>
 <div id="log" style="min-height: 1em"></div>
 <script>
 	const log = (text) => (document.getElementById('log').textContent += text + ';');

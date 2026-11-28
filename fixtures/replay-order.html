@@ -15,9 +15,9 @@
 	// The decoys come in a different order on each load.
 	const buttons = [
 		['Order', () => log('order:' + size.value)],
-		['Order later', () => log('decoy')],
-		['Order all', () => log('decoy')],
-		['Reorder', () => log('decoy')]
+		['Order later', () => log('order-later')],
+		['Order all', () => log('order-all')],
+		['Reorder', () => log('reorder')]
 	].sort(() => Math.random() - 0.5);
 	for (const [name, click] of buttons) {
 		const button = document.createElement('button');
