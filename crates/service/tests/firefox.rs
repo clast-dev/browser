@@ -240,6 +240,46 @@ async fn an_agent_drives_a_page_in_firefox() {
     assert_eq!(ws.list_tabs().await.unwrap().len(), 1);
 }
 
+/// Two harness processes with one session key, started together, both get
+/// a Firefox that is up: the second does not outrun the first's startup.
+#[tokio::test]
+async fn concurrent_keyed_creates_share_one_started_firefox() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let url = format!("{base}/counter.html");
+    // Each process opens its first tab as soon as it has its token.
+    let (service, url) = (&service, &url);
+    let session = |delay: u64| async move {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        let mut owner = Client::connect(&service.socket, &service.owner_token())
+            .await
+            .unwrap();
+        let grant = owner
+            .create_keyed_firefox_workspace("one-key")
+            .await
+            .unwrap();
+        let mut agent = Client::connect(&service.socket, &grant.token)
+            .await
+            .unwrap();
+        agent.open_tab(Some(url)).await.unwrap();
+        agent
+    };
+    // The second arrives while the first's Firefox is still starting.
+    let (_a, mut b) = tokio::join!(session(0), session(30));
+    assert_eq!(b.list_tabs().await.unwrap().len(), 2, "one workspace");
+}
+
+/// A Firefox the service started is no visible shell: a default MCP server
+/// must still fall back to its own workspace while one runs.
+#[tokio::test]
+async fn a_firefox_workspace_is_not_a_connected_shell() {
+    let service = Service::start().await;
+    let _firefox = service.firefox_workspace().await;
+    let mut pairing = Client::pair(&service.socket).await.unwrap();
+    let list = pairing.list_joinable().await.unwrap();
+    assert!(!list.host_connected, "{list:?}");
+    assert!(list.workspaces.is_empty(), "{list:?}");
+}
+
 #[tokio::test]
 async fn an_operation_firefox_lacks_answers_unsupported() {
     let (service, base) = (Service::start().await, fixtures().await);

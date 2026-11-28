@@ -263,6 +263,39 @@ impl<W> Clone for Grant<W> {
     }
 }
 
+/// A workspace's startup: `None` while it runs.
+type Startup = Option<Result<(), ErrorBody>>;
+
+/// Sets a workspace's startup result if none is set, also when the call
+/// that starts it is cancelled before it ends.
+struct StartupGuard<'a>(&'a tokio::sync::watch::Sender<Startup>);
+
+impl StartupGuard<'_> {
+    fn finish(&self, result: Result<(), ErrorBody>) {
+        self.0
+            .send_if_modified(|s| s.is_none() && s.replace(result).is_none());
+    }
+}
+
+impl Drop for StartupGuard<'_> {
+    fn drop(&mut self) {
+        self.finish(Err(err(
+            ErrorCode::Engine,
+            "the workspace's start was cancelled",
+        )));
+    }
+}
+
+/// Waits until a workspace has started; its failure otherwise.
+async fn started(mut startup: tokio::sync::watch::Receiver<Startup>) -> Result<(), ErrorBody> {
+    let gone = || err(ErrorCode::Engine, "the workspace ended while it started");
+    let ended = startup
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|_| gone())?;
+    ended.clone().unwrap_or_else(|| Err(gone()))
+}
+
 /// Each workspace once: by its agent token, of which it has exactly one.
 fn workspaces<W>(grants: &HashMap<[u8; 32], Grant<W>>) -> Vec<Arc<WorkspaceEntry<W>>> {
     grants
@@ -358,6 +391,12 @@ struct WorkspaceEntry<C> {
     host_process: std::sync::Mutex<Option<firefox_host::HostProcess>>,
     /// That process is gone: the workspace can only end.
     host_lost: AtomicBool,
+    /// The service started this workspace's host: no person's shell is it,
+    /// so pairing discovery never counts or lists it.
+    service_host: bool,
+    /// How starting the workspace ended, `None` while it runs: a resume
+    /// waits for it, so a token never precedes a host that can serve it.
+    startup: tokio::sync::watch::Sender<Startup>,
     /// Who may ask to join, who is asking, and the grants approved.
     pairing: pairing::Pairing,
     /// File contents staged for `upload`.
@@ -2133,7 +2172,10 @@ impl<E: Engine> Service<E> {
             (Grant::Owner, Op::ResumeSession { session_key }) => {
                 let resumed = resume(&mut *self.grants.write().await, &digest(&session_key));
                 let unknown = || err(ErrorCode::UnknownSession, "no session has that key");
-                return (resumed.ok_or_else(unknown), None);
+                let Some((reply, startup)) = resumed else {
+                    return (Err(unknown()), None);
+                };
+                return (started(startup).await.map(|()| reply), None);
             }
             (Grant::Owner, Op::ListSessions) => return (Ok(self.list_sessions().await), None),
             (Grant::Owner, Op::Stats) => return (Ok(self.stats().await), None),
@@ -3900,13 +3942,16 @@ impl<E: Engine> Service<E> {
         // two harness processes with the same key share one session.
         let mut keyed = None;
         if let Some(key) = &key {
-            if engine.is_some() {
-                let refused = "a session key names an agent's own workspace, which is not hosted";
+            if engine == Some(WorkspaceEngine::Hosted) {
+                let refused =
+                    "a session key names an agent's own workspace, which is not hosted by an app";
                 return Err(err(ErrorCode::BadRequest, refused));
             }
             let mut grants = self.grants.write().await;
-            if let Some(resumed) = resume(&mut grants, key) {
-                return Ok(resumed);
+            if let Some((reply, startup)) = resume(&mut grants, key) {
+                drop(grants);
+                started(startup).await?;
+                return Ok(reply);
             }
             // An ending session keeps no claim on the key: if its end is
             // cancelled, the new one still answers for it (codex review on
@@ -3987,6 +4032,12 @@ impl<E: Engine> Service<E> {
             hosted,
             host_process: std::sync::Mutex::new(None),
             host_lost: AtomicBool::new(false),
+            service_host: engine == Some(WorkspaceEngine::Firefox),
+            startup: tokio::sync::watch::channel(match engine {
+                Some(WorkspaceEngine::Firefox) => None,
+                _ => Some(Ok(())),
+            })
+            .0,
             pairing: pairing::Pairing::default(),
             uploads: uploads::Uploads::default(),
             receipts: receipts::Receipts::default(),
@@ -4009,7 +4060,12 @@ impl<E: Engine> Service<E> {
         );
         drop(grants);
         if engine == Some(WorkspaceEngine::Firefox) {
-            if let Err(e) = self.host_firefox(&entry, &host_token).await {
+            let guard = StartupGuard(&entry.startup);
+            let started = self.host_firefox(&entry, &host_token).await;
+            // Before the grants go: a resume that began meanwhile has its
+            // token removed below, and none begins after.
+            guard.finish(started.clone());
+            if let Err(e) = started {
                 // Nothing reached the client: the workspace never was.
                 self.grants
                     .write()
@@ -4383,13 +4439,14 @@ impl<E: Engine> Service<E> {
         let all = workspaces(&*self.grants.read().await);
         match op {
             Op::ListJoinable => {
-                let host_connected = all.iter().any(|w| {
+                let host_connected = all.iter().filter(|w| !w.service_host).any(|w| {
                     w.hosted
                         .as_ref()
                         .is_some_and(|h| h.capabilities().is_some())
                 });
                 let mut workspaces: Vec<Joinable> = all
                     .iter()
+                    .filter(|w| !w.service_host)
                     .filter_map(|w| {
                         let (title, focused_unix_ms) = w.pairing.advert()?;
                         Some(Joinable {
@@ -5821,14 +5878,19 @@ fn digest(token: &str) -> [u8; 32] {
 /// one more agent token (#926); `None` when there is none. Earlier tokens
 /// keep working, so a process of the same harness session that is still
 /// running keeps opening connections; all of them end with the session.
-fn resume<W>(grants: &mut HashMap<[u8; 32], Grant<W>>, key: &[u8; 32]) -> Option<Reply> {
+fn resume<W>(
+    grants: &mut HashMap<[u8; 32], Grant<W>>,
+    key: &[u8; 32],
+) -> Option<(Reply, tokio::sync::watch::Receiver<Startup>)> {
+    // A workspace that failed to start is not resumable.
     let entry = workspaces(grants)
         .into_iter()
-        .find(|w| w.session.resumable(key))?;
+        .find(|w| w.session.resumable(key) && !matches!(*w.startup.borrow(), Some(Err(_))))?;
+    let startup = entry.startup.subscribe();
     let token = random_hex();
     let workspace = entry.id.clone();
     grants.insert(digest(&token), Grant::Workspace(entry, Access::Resumed));
-    Some(Reply::Resumed { workspace, token })
+    Some((Reply::Resumed { workspace, token }, startup))
 }
 
 #[cfg(test)]

@@ -8,8 +8,9 @@ why we may use them.
 The service starts this engine for a workspace created with
 `create_workspace{engine: "firefox"}`: it runs `clast-browser firefox-host`,
 which launches one Firefox, serves the workspace's calls as an ordinary
-host ([view-hosting.md](view-hosting.md)) and ends with the workspace. See
-"Firefox workspaces" in the README.
+host ([view-hosting.md](view-hosting.md)) and ends with the workspace. An
+agent's MCP server asks for one with `clast-browser mcp --engine firefox`
+(or `CLAST_BROWSER_ENGINE=firefox`). See "Firefox workspaces" in the README.
 
 | Field   | Value                                                                                                          |
 | ------- | -------------------------------------------------------------------------------------------------------------- |
