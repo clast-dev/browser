@@ -62,7 +62,12 @@ impl Section {
     /// The `settings.toml` keys it shows; none for the agent cursor.
     pub fn keys(self) -> &'static [Key] {
         match self {
-            Section::Tabs => &[Key::UnloadIdleAfter, Key::EngineSleepAfter, Key::MaxLoaded],
+            Section::Tabs => &[
+                Key::FreezeAfter,
+                Key::UnloadIdleAfter,
+                Key::EngineSleepAfter,
+                Key::MaxLoaded,
+            ],
             Section::Sessions => &[Key::SettleAfter, Key::KeepSettled],
             Section::Agents => &[Key::AutoAllowJoin, Key::CursorRefActions],
             Section::Journal => &[
@@ -80,6 +85,7 @@ impl Section {
 
 pub fn key_label(key: Key) -> &'static str {
     match key {
+        Key::FreezeAfter => "Freeze idle tabs after",
         Key::UnloadIdleAfter => "Sleep idle tabs after",
         Key::EngineSleepAfter => "Let the browser sleep after",
         Key::MaxLoaded => "Most loaded tabs",
@@ -99,7 +105,8 @@ pub fn key_label(key: Key) -> &'static str {
 
 pub fn key_hint(key: Key) -> &'static str {
     match key {
-        Key::UnloadIdleAfter
+        Key::FreezeAfter
+        | Key::UnloadIdleAfter
         | Key::EngineSleepAfter
         | Key::SettleAfter
         | Key::ServiceExitIdleAfter => "500ms, 90s, 10m, 24h or off",
@@ -321,7 +328,7 @@ mod tests {
             .iter()
             .filter(|r| Section::Tabs.keys().contains(&r.key));
         let values: Vec<_> = tabs.map(|r| r.value.as_str()).collect();
-        assert_eq!(values, ["5m", "2m", "6"]);
+        assert_eq!(values, ["60s", "5m", "2m", "6"]);
     }
 
     #[test]
@@ -356,8 +363,9 @@ mod tests {
         let rows = service_rows(state, Some(&live)).unwrap();
         let pending: Vec<_> = rows.iter().map(|r| r.pending.as_deref()).collect();
         assert_eq!(
-            pending[..4],
+            pending[..5],
             [
+                None,
                 None,
                 Some("CLAST_BROWSER_ENGINE_SLEEP_AFTER=1m overrides this"),
                 Some("Applies when the service restarts; it uses off now"),
