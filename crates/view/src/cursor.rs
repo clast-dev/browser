@@ -248,9 +248,10 @@ impl State {
     }
 
     /// The cursor fades out over its page; for events it is gone at once.
-    /// The backdrop is dropped all the same: the fade is drawn from the
-    /// glass's lighting alone. (Keeping it broke hosted drags right after a
-    /// clear in `embedded_view`'s `sdk_pointer_reaches_the_hosted_view`.)
+    /// The backdrop is dropped all the same and no page snapshot is taken
+    /// while it fades: the fade is drawn from the glass's lighting alone.
+    /// Snapshots after a clear made the next hosted drag lose its press
+    /// (`embedded_view`'s `sdk_pointer_reaches_the_hosted_view`).
     fn hide(&mut self, now: f64) {
         self.owner = None;
         self.cursor.hide(now);
@@ -635,8 +636,12 @@ impl Overlay {
         let centre = [0, 1].map(|i| f64::from(rest[i]) + (CENTROID[i] - TIP[i]) * size);
         let every = if moving { BACKDROP_EVERY } else { POLL };
         // One at a time; a snapshot WebKit never answered is given up on.
+        // None for a cursor fading out: it is drawn from its lighting alone.
         let asked = now - self.snapshot_at.get();
-        if asked >= every && (!self.snapshots.waiting.get() || asked > 2.0 * POLL) {
+        if target.is_some()
+            && asked >= every
+            && (!self.snapshots.waiting.get() || asked > 2.0 * POLL)
+        {
             self.snapshot_at.set(now);
             // What these settings' glass and ring bend, and some way to move.
             let side =
