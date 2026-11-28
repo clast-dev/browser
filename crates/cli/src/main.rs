@@ -572,6 +572,11 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
                 if let Some(value) = e.value {
                     print!("\t{value}");
                 }
+                for (label, value) in [("key", e.key), ("option", e.option)] {
+                    if let Some(value) = value {
+                        print!("\t{label}={value:?}");
+                    }
+                }
                 if let Some(count) = e.file_count {
                     print!("\tfiles={count}");
                 }
@@ -581,6 +586,17 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
                     print!("  {}", step.step);
                     if let Some(value) = step.value {
                         print!("\t{value}");
+                    }
+                    for (label, value) in [("key", step.key), ("option", step.option)] {
+                        if let Some(value) = value {
+                            print!("\t{label}={value:?}");
+                        }
+                    }
+                    if let Some(until) = step.until {
+                        print!("\tuntil={}", until.kind);
+                        if let Some(text) = until.text {
+                            print!("={text:?}");
+                        }
                     }
                     print_target(step.target);
                     println!();

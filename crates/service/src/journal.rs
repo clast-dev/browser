@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use clast_browser_engine::Described;
+use clast_browser_engine::{Chord, Described, HeldKey};
 use clast_browser_protocol::settings::{Key, Parsed, Setting};
 use clast_browser_protocol::{
-    Condition, ErrorBody, ErrorCode, JournalCursor, JournalDay, JournalEvent, JournalOutcome,
-    JournalStep, JournalTarget, Op, ReceiptState, Reply, SECRET_MARK, SecretValue, Step, Target,
-    Text,
+    Condition, ErrorBody, ErrorCode, JournalCondition, JournalCursor, JournalDay, JournalEvent,
+    JournalOutcome, JournalStep, JournalTarget, Op, ReceiptState, Reply, SECRET_MARK, SecretValue,
+    Step, Target, Text,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -479,6 +479,11 @@ impl Pending {
             target: None,
             url: None,
             value: None,
+            key: None,
+            option: None,
+            gesture: None,
+            origin: None,
+            unit: None,
             file_count: None,
             accept: None,
             steps: None,
@@ -518,17 +523,19 @@ impl Pending {
                     "type"
                 }
             }
-            Op::Press { r#ref, .. } | Op::Paste { r#ref, .. } => {
+            Op::Press { r#ref, key, .. } => {
                 event.target = r#ref.as_deref().and_then(reference);
-                if let Op::Paste { text, .. } = op {
-                    event.value = Some(values.variable(text));
-                    "paste"
-                } else {
-                    "press"
-                }
+                event.key = chord_key(key);
+                "press"
             }
-            Op::SelectOption { r#ref, .. } => {
+            Op::Paste { r#ref, text, .. } => {
+                event.target = r#ref.as_deref().and_then(reference);
+                event.value = Some(values.variable(text));
+                "paste"
+            }
+            Op::SelectOption { r#ref, option, .. } => {
                 event.target = reference(r#ref);
+                event.option = Some(values.variable(option));
                 "select_option"
             }
             Op::Upload { r#ref, uploads, .. } => {
@@ -536,8 +543,17 @@ impl Pending {
                 event.file_count = Some(uploads.len());
                 "upload"
             }
-            Op::Pointer { r#ref, .. } => {
+            Op::Pointer {
+                r#ref,
+                gesture,
+                origin,
+                unit,
+                ..
+            } => {
                 event.target = reference(r#ref);
+                event.gesture = Some(gesture.clone());
+                event.origin = Some(*origin);
+                event.unit = Some(*unit);
                 "pointer"
             }
             Op::AnswerDialog { accept, text, .. } => {
@@ -550,8 +566,14 @@ impl Pending {
             Op::Reload { .. } => "reload",
             Op::Stop { .. } => "stop",
             Op::CloseTab { .. } => "close_tab",
-            Op::KeyDown { .. } => "key_down",
-            Op::KeyUp { .. } => "key_up",
+            Op::KeyDown { key, .. } => {
+                event.key = held_key(key);
+                "key_down"
+            }
+            Op::KeyUp { key, .. } => {
+                event.key = held_key(key);
+                "key_up"
+            }
             Op::PickStart { .. } => "pick_start",
             Op::PickCancel { .. } => "pick_cancel",
             _ => return None,
@@ -700,15 +722,82 @@ fn step(
         Text::Plain(text) => values.variable(text),
         Text::Secret(_) => SECRET_MARK.to_owned(),
     });
-    JournalStep {
+    let mut out = JournalStep {
         step: name.to_owned(),
         target,
-        url: match step {
-            Step::Navigate { url } => journal_url(url, full_urls),
-            _ => None,
-        },
+        url: None,
         value,
+        key: None,
+        option: None,
+        gesture: None,
+        origin: None,
+        unit: None,
+        ms: None,
+        timeout_ms: None,
+        until: None,
+    };
+    match step {
+        Step::Navigate { url } => out.url = journal_url(url, full_urls),
+        Step::Press { key, .. } => out.key = chord_key(key),
+        Step::SelectOption { option, .. } => out.option = Some(values.variable(option)),
+        Step::Pointer {
+            gesture,
+            origin,
+            unit,
+            ..
+        } => {
+            out.gesture = Some(gesture.clone());
+            out.origin = Some(*origin);
+            out.unit = Some(*unit);
+        }
+        Step::Sleep { ms } => out.ms = Some(*ms),
+        Step::Wait { until, timeout_ms } => {
+            out.until = Some(journal_condition(until));
+            out.timeout_ms = *timeout_ms;
+        }
+        Step::Assert { that } => out.until = Some(journal_condition(that)),
+        _ => {}
     }
+    out
+}
+
+/// A condition's kind and, for `text` and `url`, its text; [`scrub`]
+/// replaces typed values and secrets in that text.
+fn journal_condition(condition: &Condition) -> JournalCondition {
+    let (kind, text) = match condition {
+        Condition::Text(text) => ("text", Some(text.clone())),
+        Condition::Url(text) => ("url", Some(text.clone())),
+        Condition::Visible(_) => ("visible", None),
+        Condition::Gone(_) => ("gone", None),
+    };
+    JournalCondition {
+        kind: kind.to_owned(),
+        text,
+    }
+}
+
+/// Whether a key's name is one a person can read back as a keystroke
+/// rather than as text: not a letter, digit or space, which type one.
+fn is_named(key: &clast_browser_engine::Key) -> bool {
+    !(key.code.starts_with("Key") || key.code.starts_with("Digit") || key.code == "Space")
+}
+
+/// A press's key as written, only when it is a named key or a chord with
+/// Control, Alt or Meta (or `Mod`), so recorded keys cannot spell a typed
+/// value.
+fn chord_key(key: &str) -> Option<String> {
+    let chord: Chord = key.parse().ok()?;
+    let command = chord.modifiers(false)
+        & (clast_browser_engine::ALT | clast_browser_engine::CONTROL | clast_browser_engine::META)
+        != 0;
+    (command || is_named(&chord.key)).then(|| key.to_owned())
+}
+
+/// A `key_down` or `key_up` key as written, when it is a named key or a
+/// modifier.
+fn held_key(key: &str) -> Option<String> {
+    let held = HeldKey::parse(key, 0).ok()?;
+    (held.modifier != 0 || is_named(&held.key)).then(|| key.to_owned())
 }
 
 fn condition_target(condition: &Condition) -> Option<&Target> {
@@ -809,9 +898,14 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
     input_field(&mut event.action, false);
     input_field(&mut event.url, false);
     target(&mut event.target);
+    field(&mut event.key, false);
     for step in event.steps.iter_mut().flatten() {
         input_field(&mut step.url, false);
         target(&mut step.target);
+        field(&mut step.key, false);
+        if let Some(until) = &mut step.until {
+            input_field(&mut until.text, false);
+        }
     }
 }
 
