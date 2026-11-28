@@ -4269,6 +4269,7 @@ mod tests {
             },
             {
                 "name": "part", "value": "4", "url": "https://b.test/", "secure": true, "sameSite": "None",
+                "sourceScheme": "Secure", "sourcePort": 8444,
                 "partitionKey": { "topLevelSite": "https://a.test", "hasCrossSiteAncestor": true },
             },
         ]);
@@ -4319,6 +4320,8 @@ mod tests {
         let port = before.iter().find(|c| c["name"] == "port").unwrap();
         let seeded = (&port["secure"], &port["sourceScheme"], &port["sourcePort"]);
         assert_eq!(seeded, (&json!(false), &json!("Secure"), &json!(8443)));
+        let part = before.iter().find(|c| c["name"] == "part").unwrap();
+        assert_eq!(part["sourcePort"], 8444);
         // Keys a `Storage` object shadows with its own members count too.
         let items = vec![
             ("length".to_owned(), "1".to_owned()),

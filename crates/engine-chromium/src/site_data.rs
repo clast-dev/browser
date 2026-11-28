@@ -161,8 +161,15 @@ pub(crate) async fn restore(
 }
 
 async fn write(cdp: &Arc<Cdp>, context: &str, origins: &Origins, data: &SiteData) -> Result<()> {
-    // Only a browser that went away fails the restore.
-    let refused = |e: CdpError| if e.exited { Err(engine(e)) } else { Ok(false) };
+    // A refusal skips the entry; a browser that went away or stopped
+    // answering fails the restore, so the saved copy is kept.
+    let refused = |e: CdpError| {
+        if e.exited || e.timed_out || cdp.exited() {
+            Err(engine(e))
+        } else {
+            Ok(false)
+        }
+    };
     let set = |cookies: Vec<Value>| async move {
         let params = json!({ "cookies": cookies, "browserContextId": context });
         match cdp.call(None, "Storage.setCookies", params).await {
@@ -194,7 +201,9 @@ async fn write(cdp: &Arc<Cdp>, context: &str, origins: &Origins, data: &SiteData
             format!("{items}.forEach(([k, v]) => localStorage.setItem(k, v)), \"done\"");
         match page.run_at(origin, &expression).await {
             Ok(_) => origins.note(origin),
-            Err(EngineError::Crashed(e)) => return Err(EngineError::Crashed(e)),
+            // Another error can hide an exit that came while it ran.
+            Err(e @ (EngineError::Crashed(_) | EngineError::Timeout(_))) => return Err(e),
+            Err(e) if cdp.exited() => return Err(e),
             Err(_) => {}
         }
     }
