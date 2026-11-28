@@ -1,6 +1,7 @@
 //! `settings.toml` in the service's state directory: the settings
 //! `clast-browser config` edits. The daemon reads its settings at start.
-//! The hosted view reads `view.cursor_ref_actions` for each ref action.
+//! The hosted view reads `view.cursor_ref_actions` for each ref action, and
+//! the service reads `view.watch_fps` for each `watch`.
 //!
 //! ```toml
 //! [tabs]
@@ -25,6 +26,7 @@
 //!
 //! [view]
 //! cursor_ref_actions = "on"  # or "off": show the cursor only for pointer input
+//! watch_fps = 5              # frames a second a watched tab sends at most; 1 to 30
 //! ```
 //!
 //! The sections are `sessions`, `tabs`, `journal`, `view`, `newtab` and
@@ -61,6 +63,7 @@ pub enum Key {
     PortRange,
     ServiceExitIdleAfter,
     CursorRefActions,
+    WatchFps,
     JournalRecord,
     JournalRetention,
     JournalMaxSize,
@@ -69,7 +72,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 15] = [
+    pub const ALL: [Key; 16] = [
         Key::FreezeAfter,
         Key::UnloadIdleAfter,
         Key::EngineSleepAfter,
@@ -80,6 +83,7 @@ impl Key {
         Key::PortRange,
         Key::ServiceExitIdleAfter,
         Key::CursorRefActions,
+        Key::WatchFps,
         Key::JournalRecord,
         Key::JournalRetention,
         Key::JournalMaxSize,
@@ -100,6 +104,7 @@ impl Key {
             Key::PortRange => "newtab.port_range",
             Key::ServiceExitIdleAfter => "service.exit_idle_after",
             Key::CursorRefActions => "view.cursor_ref_actions",
+            Key::WatchFps => "view.watch_fps",
             Key::JournalRecord => "journal.record",
             Key::JournalRetention => "journal.retention",
             Key::JournalMaxSize => "journal.max_size",
@@ -120,7 +125,7 @@ impl Key {
             Key::ScanPorts => "--scan-ports",
             Key::PortRange => "--port-range",
             Key::ServiceExitIdleAfter => "--service-exit-idle-after",
-            Key::CursorRefActions => return None,
+            Key::CursorRefActions | Key::WatchFps => return None,
             Key::JournalRecord => "--journal-record",
             Key::JournalRetention => "--journal-retention",
             Key::JournalMaxSize => "--journal-max-size",
@@ -141,7 +146,7 @@ impl Key {
             Key::ScanPorts => "CLAST_BROWSER_SCAN_PORTS",
             Key::PortRange => "CLAST_BROWSER_PORT_RANGE",
             Key::ServiceExitIdleAfter => "CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER",
-            Key::CursorRefActions => return None,
+            Key::CursorRefActions | Key::WatchFps => return None,
             Key::JournalRecord => "CLAST_BROWSER_JOURNAL_RECORD",
             Key::JournalRetention => "CLAST_BROWSER_JOURNAL_RETENTION",
             Key::JournalMaxSize => "CLAST_BROWSER_JOURNAL_MAX_SIZE",
@@ -161,6 +166,7 @@ impl Key {
             Key::ScanPorts | Key::CursorRefActions | Key::AutoAllowJoin => "on",
             Key::PortRange => "3000-9999",
             Key::ServiceExitIdleAfter => "30m",
+            Key::WatchFps => "5",
             Key::JournalRecord => "all",
             Key::JournalRetention => "7d",
             Key::JournalMaxSize => "512MiB",
@@ -187,6 +193,12 @@ impl Key {
                 _ => Err(format!("wants a time from 1h to 30d; got {text:?}")),
             },
             Key::MaxLoaded => parse_count(text).map(Parsed::Count),
+            Key::WatchFps => match text.parse::<usize>() {
+                Ok(n) if (1..=WATCH_FPS_MAX).contains(&n) => Ok(Parsed::Count(Some(n))),
+                _ => Err(format!(
+                    "wants a whole number from 1 to {WATCH_FPS_MAX}; got {text:?}"
+                )),
+            },
             Key::ScanPorts | Key::CursorRefActions | Key::JournalFullUrls | Key::AutoAllowJoin => {
                 match text {
                     "on" => Ok(Parsed::Switch(true)),
@@ -210,6 +222,9 @@ impl Key {
         }
     }
 }
+
+/// The most frames a second `view.watch_fps` allows.
+pub const WATCH_FPS_MAX: usize = 30;
 
 const KEEP_SETTLED_MIN: Duration = Duration::from_secs(3600);
 const KEEP_SETTLED_MAX: Duration = Duration::from_secs(30 * 86400);

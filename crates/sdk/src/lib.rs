@@ -1407,6 +1407,26 @@ impl Client {
         })
     }
 
+    /// Owner only: turns this connection into a live view of `tab` in the
+    /// headless session `session` (#9). [`Watch::next`] returns the tab's
+    /// viewport each time the page changes, at most `view.watch_fps` times
+    /// a second; a frame not read in time is replaced by a newer one. The
+    /// agent keeps working in the tab, and the session does not settle
+    /// while watched. Dropping the [`Watch`] unwatches. A hosted session
+    /// answers [`ErrorCode::Unsupported`].
+    pub async fn watch(mut self, session: &str, tab: &Tab) -> Result<Watch> {
+        let op = Op::Watch {
+            session: session.to_owned(),
+            tab: tab.0.clone(),
+        };
+        self.done(op).await?;
+        Ok(Watch {
+            reader: self.reader,
+            partial: Vec::new(),
+            _writer: self.writer,
+        })
+    }
+
     /// Pins a draft note on the element behind `r`, a ref from the tab's
     /// snapshot or picker at `revision`. With `screenshot`, the service
     /// keeps a PNG of the element ([`NoteImage::Pinned`]). Agents see the
@@ -1640,6 +1660,42 @@ impl Subscription {
         match message {
             ServerMessage::Event { event } => Ok(Some(event)),
             other => Err(Error::Protocol(format!("expected an event, got {other:?}"))),
+        }
+    }
+}
+
+/// A live view of one tab, from [`Client::watch`]. Dropping it unwatches.
+pub struct Watch {
+    reader: BufReader<OwnedReadHalf>,
+    /// The part of the next line read so far, kept across a cancelled
+    /// [`Watch::next`].
+    partial: Vec<u8>,
+    /// Kept open: the service ends the watch when this side closes.
+    _writer: OwnedWriteHalf,
+}
+
+impl Watch {
+    /// The next frame: a PNG of the tab's viewport that differs from the
+    /// one before. The tab closing or its session ending is the error the
+    /// last capture met ([`ErrorCode::UnknownTab`] for a closed tab);
+    /// `None` once the service closed the connection. Cancellation safe.
+    pub async fn next(&mut self) -> Result<Option<Screenshot>> {
+        if self.reader.read_until(b'\n', &mut self.partial).await? == 0 && self.partial.is_empty() {
+            return Ok(None);
+        }
+        let line = std::mem::take(&mut self.partial);
+        let message = serde_json::from_slice(&line).map_err(|e| {
+            let line = String::from_utf8_lossy(&line);
+            Error::Protocol(format!("{e}: {line}"))
+        })?;
+        match message {
+            ServerMessage::Frame {
+                png_base64,
+                revision,
+                ..
+            } => Screenshot::decode(png_base64, revision, None).map(Some),
+            ServerMessage::WatchEnded { error } => Err(Error::Service(error)),
+            other => Err(Error::Protocol(format!("expected a frame, got {other:?}"))),
         }
     }
 }

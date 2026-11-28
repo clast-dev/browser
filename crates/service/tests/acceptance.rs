@@ -5954,3 +5954,202 @@ async fn agent_session(owner: &mut Client, service: &Service) -> (Client, String
         .unwrap();
     (agent, grant.workspace)
 }
+
+// #9: the owner watches an agent's headless tab live.
+
+/// The frame `watch` sends next, or `None` when none comes within `wait`.
+async fn frame_within(watch: &mut clast_browser_sdk::Watch, wait: Duration) -> Option<Vec<u8>> {
+    match tokio::time::timeout(wait, watch.next()).await {
+        Ok(frame) => Some(frame.unwrap().expect("the watch is open").png),
+        Err(_) => None,
+    }
+}
+
+#[tokio::test]
+async fn a_watcher_gets_a_frame_when_the_page_changes_and_none_while_it_is_still() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let tab = agent
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let button = ref_of(
+        &agent.snapshot(&tab).await.unwrap().content.text,
+        r#"button "Add one""#,
+    );
+
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let first = frame_within(&mut watch, Duration::from_secs(2))
+        .await
+        .expect("the first frame comes at once");
+    assert!(first.starts_with(b"\x89PNG"), "a PNG");
+    // Whatever the page still paints after loading, then quiet.
+    while frame_within(&mut watch, Duration::from_secs(1))
+        .await
+        .is_some()
+    {}
+    assert!(
+        frame_within(&mut watch, Duration::from_secs(5))
+            .await
+            .is_none(),
+        "a still page sends no frames"
+    );
+
+    // The same tab: the agent keeps working in it while it is watched.
+    agent.click(&tab, &button).await.unwrap();
+    let clicked = Instant::now();
+    let changed = frame_within(&mut watch, Duration::from_secs(2))
+        .await
+        .expect("a frame after the change");
+    let latency = clicked.elapsed();
+    assert!(latency < Duration::from_millis(500), "{latency:?}");
+    assert_ne!(changed, first);
+
+    agent.close_tab(&tab).await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match watch.next().await {
+                Ok(Some(_)) => continue,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .expect("the watch ends with its tab");
+    assert_eq!(ended.unwrap_err().code(), Some(ErrorCode::UnknownTab));
+}
+
+#[tokio::test]
+async fn only_the_owner_watches_and_hanging_up_lets_the_session_settle() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--session-settle-after", "500ms"]);
+    })
+    .await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let session = grant.workspace.clone();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+
+    for token in [&grant.token, &grant.host_token] {
+        let other = Client::connect(&service.socket, token).await.unwrap();
+        let refused = other.watch(&session, &tab).await.err().unwrap();
+        assert_eq!(refused.code(), Some(ErrorCode::Forbidden));
+    }
+    let hosted = owner.create_hosted_workspace().await.unwrap();
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let refused = watcher.watch(&hosted.workspace, &tab).await.err().unwrap();
+    assert_eq!(refused.code(), Some(ErrorCode::Unsupported));
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let refused = watcher.watch(&session, &Tab("t999".into())).await.err();
+    assert_eq!(refused.unwrap().code(), Some(ErrorCode::UnknownTab));
+
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let watch = watcher.watch(&session, &tab).await.unwrap();
+    drop(agent);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let state = session_state(&mut owner, &session).await;
+    assert_eq!(state, SessionState::Active, "watched: held");
+
+    drop(watch);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while session_state(&mut owner, &session).await != SessionState::Settled {
+        assert!(
+            Instant::now() < deadline,
+            "the unwatched session never settled"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn session_state(owner: &mut Client, id: &str) -> SessionState {
+    let all = owner.list_sessions().await.unwrap();
+    all.into_iter().find(|s| s.id == id).unwrap().state
+}
+
+/// CPU time the browser's whole process tree used, in clock ticks.
+#[cfg(target_os = "linux")]
+fn browser_ticks(service: &Service) -> u64 {
+    service
+        .browser_tree()
+        .iter()
+        .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok())
+        .filter_map(|stat| {
+            // After the parenthesised command: fields 14 and 15 are utime, stime.
+            let rest = &stat[stat.rfind(')')? + 2..];
+            let fields: Vec<_> = rest.split_whitespace().collect();
+            Some(fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?)
+        })
+        .sum()
+}
+
+/// The browser's CPU use while watching an animating 1280×800 page, over
+/// its unwatched baseline. A measurement for the PR, not a CI gate: shared
+/// runners vary too much. Run with `--ignored --nocapture`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore]
+async fn watching_an_animating_page_costs_little_cpu() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--window-size", "1280x800"]);
+    })
+    .await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let tab = agent
+        .open_tab(Some(&format!("{base}/animating.html")))
+        .await
+        .unwrap();
+    let ticks = || async {
+        let start = browser_ticks(&service);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        browser_ticks(&service) - start
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let baseline = ticks().await;
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let frames = tokio::spawn(async move {
+        let mut n = 0;
+        while let Ok(Some(_)) = watch.next().await {
+            n += 1;
+        }
+        n
+    });
+    let watched = ticks().await;
+    frames.abort();
+    // `sysconf(_SC_CLK_TCK)` is 100 on Linux: ticks over 10 s are % of a core / 10.
+    let core = |t: u64| t as f64 / 10.0;
+    println!(
+        "browser CPU over 10 s: unwatched {:.1}% of a core, watched {:.1}%, +{:.1}%",
+        core(baseline),
+        core(watched),
+        core(watched) - core(baseline)
+    );
+    assert!(core(watched) - core(baseline) < 15.0);
+}
