@@ -30,5 +30,10 @@ name = "native_fixtures"
 path = "tests/native_fixtures.rs"
 harness = false
 
+[[test]]
+name = "hidden_host"
+path = "tests/hidden_host.rs"
+harness = false
+
 [lints]
 workspace = true

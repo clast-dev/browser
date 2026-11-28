@@ -1,0 +1,24 @@
+<!doctype html>
+<title>Hidden</title>
+<h1 id="out">timers 0 frames 0</h1>
+<p id="fetched">fetched none</p>
+<input id="field" aria-label="Field" />
+<button onclick="add()">Add</button>
+<script>
+	let timers = 0;
+	let frames = 0;
+	const out = document.getElementById("out");
+	setInterval(() => {
+		timers++;
+		out.textContent = `timers ${timers} frames ${frames}`;
+	}, 100);
+	const frame = () => {
+		frames++;
+		requestAnimationFrame(frame);
+	};
+	requestAnimationFrame(frame);
+	async function add() {
+		const response = await fetch("counter.html");
+		document.getElementById("fetched").textContent = `fetched ${response.status}`;
+	}
+</script>

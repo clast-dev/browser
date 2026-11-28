@@ -189,7 +189,12 @@ BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
   cargo test --locked -p clast-browser-shell --test tab_sleep
 BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
   cargo test --locked -p clast-browser-engine-webkit --test native_fixtures
+BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
+  cargo test --locked -p clast-browser-engine-webkit --test hidden_host
 ```
+
+`hidden_host` runs its tabs unseen for 10 s; set `CLAST_HIDDEN_SECONDS=600`
+for the 10-minute soak.
 
 Leave `CLAST_NATIVE_FOCUS_TESTS` unset for agent runs. Each suite watches
 workspace activation notifications and fails if its own process becomes

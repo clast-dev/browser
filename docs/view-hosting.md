@@ -558,3 +558,46 @@ parented by launchd fall outside those trees.
 ```sh
 cargo test --locked -p clast-browser-service --test embedded_view
 ```
+
+## Hidden WebKit tabs (#23)
+
+The Mac app is to host headless WebKit tabs with no window the person sees,
+and show the same live view later. WebKit counts a view as hidden when it is
+in no window or its window is not on screen, and then throttles the page.
+Measured on macOS 27 with `fixtures/hidden.html` over 15 s per placement:
+
+| Placement of the view                                   | Timer ticks/s (10 asked) | Frames/s |
+| ------------------------------------------------------- | ------------------------ | -------- |
+| No window                                               | 0.6                      | 0        |
+| Offscreen window, never ordered in                      | 0.9                      | 0        |
+| 1-point transparent window, ordered in, ignores mouse   | 9.7                      | 59.6     |
+
+The ticket needs 1 Hz or more, so the first two rungs of its fallback ladder
+fail and the third holds. `clast_browser_engine_webkit::Backstage` is that
+window: alpha 0, never key or main, above normal windows so they cannot
+occlude it, and on every Space. Each parked view keeps its own frame, so the
+page lays out at its real size inside the 1-point window. Mounting a parked
+view anywhere else takes it out; nothing reloads.
+
+Parked pages do not keep full speed. In 10-second windows over 600 s soaks:
+
+1. Full speed (about 10 ticks/s, 60 frames/s) for the first 30 to 60 s.
+2. Then a floor: timers fire once a second, frames run near 24 per second.
+3. After a further 3 to 8 minutes, a deeper drop: 0.7 to 0.9 timer
+   ticks/s and 6 to 9 frames/s. This misses the ticket's 1 Hz bar.
+
+Ruled out, each by a soak or a 150 s run that still slowed: occlusion (the
+window reports `Visible` throughout), a barely visible alpha (0.02),
+holding an `NSProcessInfo` user-initiated activity against App Nap (stage 3
+came at 220 s), redrawing the backstage window once a second, and system
+user idle (HID idle time was 28 s right after a run that slowed). What remains is WebKit's own
+throttling of its WebContent process, which has no public switch. Stage 3
+is the open question on #23.
+
+`crates/engine-webkit/tests/hidden_host` is the acceptance check: two tabs in
+two contexts parked under an opaque window hold 1 Hz or more in every 10 s
+window, fetch over HTTP, render a non-flat screenshot and take a click and
+typing with no key window. Showing one moves its view into a window and
+keeps its page state, and the process is never activated. It runs 10 s by
+default; `CLAST_HIDDEN_SECONDS=600` is the ticket's 10-minute soak, which
+fails at stage 3 today.

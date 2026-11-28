@@ -3,6 +3,7 @@
 
 #![cfg(target_os = "macos")]
 
+mod backstage;
 mod dialog;
 pub mod inspector;
 mod keys;
@@ -28,6 +29,7 @@ use tokio::sync::{broadcast, oneshot};
 use navigation::Navigation;
 use page::Action;
 
+pub use backstage::Backstage;
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 pub use page::{CapturedElement, CapturedShot};
 pub use pointer::{Mouse, Placement};
