@@ -6056,7 +6056,7 @@ async fn agent_session(owner: &mut Client, service: &Service) -> (Client, String
 /// The frame `watch` sends next, or `None` when none comes within `wait`.
 async fn frame_within(watch: &mut clast_browser_sdk::Watch, wait: Duration) -> Option<Vec<u8>> {
     match tokio::time::timeout(wait, watch.next()).await {
-        Ok(frame) => Some(frame.unwrap().expect("the watch is open").png),
+        Ok(frame) => Some(frame.unwrap().expect("the watch is open").image),
         Err(_) => None,
     }
 }
@@ -6181,6 +6181,180 @@ async fn only_the_owner_watches_and_hanging_up_lets_the_session_settle() {
 async fn session_state(owner: &mut Client, id: &str) -> SessionState {
     let all = owner.list_sessions().await.unwrap();
     all.into_iter().find(|s| s.id == id).unwrap().state
+}
+
+// #10: the person drives a watched tab.
+
+/// The next frame of `watch` in `format`, skipping others.
+async fn frame_as(
+    watch: &mut clast_browser_sdk::Watch,
+    format: clast_browser_sdk::FrameFormat,
+) -> clast_browser_sdk::WatchFrame {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = watch.next().await.unwrap().expect("the watch is open");
+            if frame.format == format {
+                return frame;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {format:?} frame in time"))
+}
+
+#[tokio::test]
+async fn a_person_types_into_a_watched_tab_and_submits_its_form() {
+    use clast_browser_sdk::{DriveInput, FrameFormat};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = format!("{base}/drive-form.html");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let still = frame_as(&mut watch, FrameFormat::Png).await;
+    let [width, height] = still.css_size.expect("the viewport size");
+    assert!(width > 200.0 && height > 200.0, "{width}x{height}");
+
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    // The query field spans 20..220 x 40..70 CSS px.
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text {
+            text: "hello worldd".into(),
+        },
+        DriveInput::Key {
+            key: "Backspace".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    let streamed = frame_as(&mut watch, FrameFormat::Jpeg).await;
+    assert!(streamed.image.starts_with(b"\xff\xd8"), "a JPEG");
+    assert_eq!(streamed.css_size, Some([width, height]));
+    let refused = agent.navigate(&tab, &page).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::UnderHumanControl));
+
+    let enter = DriveInput::Key {
+        key: "Enter".into(),
+    };
+    driver.drive(&session, &tab, enter).await.unwrap();
+    let submitted = format!("{page}?q=hello+world&pick=One&day=");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while agent.tab_info(&tab).await.unwrap().url != submitted {
+        assert!(Instant::now() < deadline, "the form was not submitted");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    driver.drive_end(&session, &tab).await.unwrap();
+    frame_as(&mut watch, FrameFormat::Png).await;
+    agent.navigate(&tab, &page).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_driven_tab_is_never_unloaded_under_its_frame_stream() {
+    use clast_browser_sdk::{DriveInput, FrameFormat};
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--max-loaded-tabs", "1", "--unload-idle-after", "off"]);
+    })
+    .await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let tab = agent
+        .open_tab(Some(&format!("{base}/drive-form.html")))
+        .await
+        .unwrap();
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let click = DriveInput::Click {
+        x: 400.0,
+        y: 400.0,
+        count: 1,
+    };
+    driver.drive(&session, &tab, click.clone()).await.unwrap();
+    frame_as(&mut watch, FrameFormat::Jpeg).await;
+    // The one loaded tab streams: a second tab finds no tab to unload.
+    let refused = agent.open_tab(None).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::OverBudget), "{refused}");
+    driver.drive(&session, &tab, click).await.unwrap();
+    agent.snapshot(&tab).await.unwrap();
+    assert_eq!(agent.take_notice(), None, "the tab stayed loaded");
+
+    // Handed back and unwatched, it is the one to unload.
+    driver.drive_end(&session, &tab).await.unwrap();
+    drop(watch);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Err(e) = agent.open_tab(None).await {
+        assert_eq!(e.code(), Some(ErrorCode::OverBudget), "{e}");
+        assert!(Instant::now() < deadline, "the stream never ended");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    agent.snapshot(&tab).await.unwrap();
+    assert!(
+        matches!(agent.take_notice(), Some(Notice::Reloaded { .. })),
+        "unloaded once handed back and unwatched"
+    );
+}
+
+/// Probe for #15: whether a `<select>` popup and a date picker show in the
+/// frame stream. Saves the frames to `CLAST_PROBE_DIR` to look at. Run with
+/// `--ignored`.
+#[tokio::test]
+#[ignore]
+async fn probe_popups_in_the_frame_stream() {
+    use clast_browser_sdk::{DriveInput, FrameFormat};
+    let dir = PathBuf::from(std::env::var("CLAST_PROBE_DIR").expect("CLAST_PROBE_DIR"));
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let tab = agent
+        .open_tab(Some(&format!("{base}/drive-form.html")))
+        .await
+        .unwrap();
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    // The select's middle, and the date field's picker button.
+    for (name, x, y) in [("select", 120.0, 115.0), ("date", 213.0, 176.0)] {
+        let click = DriveInput::Click { x, y, count: 1 };
+        driver.drive(&session, &tab, click).await.unwrap();
+        // The newest frame: the last before the stream goes quiet.
+        let mut frame = frame_as(&mut watch, FrameFormat::Jpeg).await;
+        while let Ok(next) = tokio::time::timeout(Duration::from_millis(800), watch.next()).await {
+            frame = next.unwrap().expect("the watch is open");
+        }
+        std::fs::write(dir.join(format!("{name}.jpg")), &frame.image).unwrap();
+        let shot = agent.screenshot(&tab).await.unwrap();
+        std::fs::write(dir.join(format!("{name}-screenshot.png")), &shot.png).unwrap();
+        let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
+        std::fs::write(dir.join(format!("{name}-snapshot.txt")), snapshot).unwrap();
+        let escape = DriveInput::Key { key: "Tab".into() };
+        driver.drive(&session, &tab, escape).await.unwrap();
+    }
 }
 
 /// CPU time the browser's whole process tree used, in clock ticks.

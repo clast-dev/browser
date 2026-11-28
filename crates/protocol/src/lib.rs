@@ -236,11 +236,23 @@ pub enum ServerMessage {
         event: Event,
     },
     /// The watched tab's viewport on a connection that sent [`Op::Watch`]:
-    /// a PNG, and the page revision it shows.
+    /// an image, base64 in `png_base64` whatever its `format`, and the page
+    /// revision it shows. A frame of Chromium's frame stream, while the tab
+    /// is driven ([`Op::Drive`]), is a JPEG.
     Frame {
         tab: String,
         png_base64: String,
         revision: u64,
+        #[serde(default, skip_serializing_if = "FrameFormat::is_png")]
+        format: FrameFormat,
+        /// The viewport's size in CSS pixels, which the image shows
+        /// whole: a click at image point `(x, y)` of an image `w` wide is
+        /// the page point `x * css_width / w`. Absent from a service
+        /// before #10, or when the engine could not tell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        css_width: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        css_height: Option<f64>,
     },
     /// The last message of an [`Op::Watch`] stream: the tab closed
     /// ([`ErrorCode::UnknownTab`]) or its session ended.
@@ -1442,7 +1454,8 @@ pub enum Op {
     /// Owner only: turns this connection into a live view of a session's
     /// headless tab (#9). After the [`Reply::Done`], the service sends the
     /// tab's viewport as [`ServerMessage::Frame`]s at `view.watch_fps`, a
-    /// frame only when the page changed since the last one. A frame the
+    /// frame only when the page changed since the last one; while the tab
+    /// is driven ([`Op::Drive`]), its frame stream at `view.drive_fps`. A frame the
     /// client has not read yet is replaced by a newer one, never queued
     /// behind it. The client sending anything, or hanging up, unwatches.
     /// The tab closing ends the stream with one [`ServerMessage::WatchEnded`].
@@ -1469,6 +1482,32 @@ pub enum Op {
     /// [`Event::HandedBack`] follows. Closing the connection hands back
     /// every tab it holds. A tab nobody holds is a no-op.
     HandBack {
+        tab: String,
+    },
+    /// Owner only: a person drives a session's headless tab from its watch
+    /// (#10). When this connection does not hold the tab yet, it takes the
+    /// tab over first as [`Op::Takeover`] does: an agent's call already
+    /// running finishes, a drag stops ([`ErrorCode::Interrupted`]), and
+    /// [`Event::TakenOver`] follows. Then `input` reaches the page once, at
+    /// viewport CSS pixels. One tab per machine is driven: a drive of
+    /// another tab, from any connection or session, hands the earlier one
+    /// back first. A tab another connection holds answers
+    /// [`ErrorCode::UnderHumanControl`]. While driven, a watch of the tab
+    /// sends Chromium's frame stream at `view.drive_fps`. Closing this
+    /// connection hands the tab back ([`Event::HandedBack`],
+    /// `disconnected`). An engine without drive input answers
+    /// [`ErrorCode::Unsupported`].
+    Drive {
+        session: String,
+        tab: String,
+        input: DriveInput,
+    },
+    /// Owner only: ends this connection's [`Op::Drive`] of the tab as
+    /// [`Op::HandBack`] does: refs issued before are stale, and the watch
+    /// returns to `view.watch_fps`. A tab nobody holds is a no-op; one
+    /// another connection holds answers [`ErrorCode::UnderHumanControl`].
+    DriveEnd {
+        session: String,
         tab: String,
     },
     /// Pins a draft note on a ref from the tab's snapshot or picker at its
@@ -1931,6 +1970,11 @@ pub enum WorkspaceEngine {
     /// (`docs/firefox.md`). Linux only; elsewhere it answers
     /// [`ErrorCode::Unsupported`].
     Firefox,
+    /// A workspace on WebKit with no window the person sees, hosted by the
+    /// Mac app, which the service starts windowless when none runs
+    /// (`docs/view-hosting.md`, "Hidden WebKit tabs"). macOS only;
+    /// elsewhere it answers [`ErrorCode::Unsupported`].
+    Webkit,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2488,6 +2532,96 @@ pub enum Gesture {
     /// it is [`ErrorCode::BadRequest`]. The ref may be a different element
     /// than `down`'s.
     Up { x: f64, y: f64 },
+}
+
+/// What a person sends a tab they drive ([`Op::Drive`]), at points of the
+/// viewport in CSS pixels, not at elements.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DriveInput {
+    /// Presses and releases the left button there. `count` 2 is the second
+    /// click of a double-click.
+    Click {
+        x: f64,
+        y: f64,
+        #[serde(default = "one_click")]
+        count: u8,
+    },
+    /// Scrolls the wheel there by the deltas, in CSS pixels.
+    Wheel {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        delta_x: f64,
+        #[serde(default)]
+        delta_y: f64,
+    },
+    /// Inserts plain text where the page's focus is.
+    Text { text: String },
+    /// Presses and releases one of [`DRIVE_KEYS`].
+    Key { key: String },
+}
+
+/// The keys [`DriveInput::Key`] presses.
+pub const DRIVE_KEYS: [&str; 7] = [
+    "Enter",
+    "Backspace",
+    "Tab",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+];
+
+fn one_click() -> u8 {
+    1
+}
+
+impl DriveInput {
+    /// Why the input is malformed, if it is.
+    pub fn check(&self) -> Result<(), String> {
+        let point = |x: f64, y: f64| {
+            if x.is_finite() && y.is_finite() {
+                Ok(())
+            } else {
+                Err("a drive point takes finite x and y".to_owned())
+            }
+        };
+        match self {
+            DriveInput::Click { count, .. } if !(1..=2).contains(count) => {
+                Err(format!("a click count is 1 or 2, not {count}"))
+            }
+            DriveInput::Click { x, y, .. } => point(*x, *y),
+            DriveInput::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => point(*x, *y).and_then(|()| point(*delta_x, *delta_y)),
+            DriveInput::Text { text } if text.is_empty() => Err("no text to insert".to_owned()),
+            DriveInput::Text { .. } => Ok(()),
+            DriveInput::Key { key } if !DRIVE_KEYS.contains(&key.as_str()) => Err(format!(
+                "a drive key is one of {}, not {key:?}",
+                DRIVE_KEYS.join(", ")
+            )),
+            DriveInput::Key { .. } => Ok(()),
+        }
+    }
+}
+
+/// The image format of a [`ServerMessage::Frame`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameFormat {
+    #[default]
+    Png,
+    Jpeg,
+}
+
+impl FrameFormat {
+    fn is_png(&self) -> bool {
+        *self == FrameFormat::Png
+    }
 }
 
 /// Most points a [`Gesture::Drag`] path may name.
@@ -3737,6 +3871,14 @@ mod tests {
         let line = serde_json::to_string(&firefox).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"firefox"}"#);
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), firefox);
+        let webkit = Op::CreateWorkspace {
+            engine: Some(WorkspaceEngine::Webkit),
+            provenance: None,
+            session_key: None,
+        };
+        let line = serde_json::to_string(&webkit).unwrap();
+        assert_eq!(line, r#"{"op":"create_workspace","engine":"webkit"}"#);
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), webkit);
 
         let hello = ClientMessage::HostHello {
             protocol: PROTOCOL_VERSION,

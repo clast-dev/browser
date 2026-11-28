@@ -2,6 +2,8 @@
 #![cfg(unix)]
 
 pub mod agents;
+#[cfg(any(target_os = "macos", test))]
+mod drive;
 pub mod instance;
 pub mod launch;
 pub mod login;

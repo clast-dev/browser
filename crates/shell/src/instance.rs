@@ -19,26 +19,45 @@ use tokio::sync::mpsc;
 
 /// How long a later launch waits for the running shell to listen and answer.
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
-/// Longest request line accepted from a connecting launch.
-const MAX_LINE: usize = 64;
+/// Longest request line accepted from a connecting launch: fits a `host`
+/// request's 64-character token.
+const MAX_LINE: usize = 128;
 
-/// What a launch asks of the shell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a launch, or the service, asks of the shell.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Request {
     /// Show a browser window, and bring the app forward when `activate`.
     Open { activate: bool },
     /// Run without a window, from the menu bar.
     Background,
+    /// Host the WebKit workspace whose host token is `token`, with no
+    /// window the person sees. Only the service sends it.
+    Host { token: String },
+}
+
+impl std::fmt::Debug for Request {
+    /// Never shows a host token.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Request::Open { activate } => {
+                f.debug_struct("Open").field("activate", activate).finish()
+            }
+            Request::Background => f.write_str("Background"),
+            Request::Host { .. } => f.write_str("Host"),
+        }
+    }
 }
 
 impl Request {
     /// The request for a launch with these command-line arguments.
+    /// `--engine-host`, which the service starts the app with, runs it
+    /// windowless like `--background`.
     pub fn from_args<I: IntoIterator<Item = A>, A: AsRef<std::ffi::OsStr>>(args: I) -> Self {
         let (mut activate, mut background) = (false, false);
         for arg in args {
             match arg.as_ref().to_str() {
                 Some("--activate") => activate = true,
-                Some("--background") => background = true,
+                Some("--background" | "--engine-host") => background = true,
                 _ => {}
             }
         }
@@ -49,11 +68,12 @@ impl Request {
         }
     }
 
-    fn line(self) -> &'static str {
+    fn line(&self) -> String {
         match self {
-            Request::Open { activate: false } => "open",
-            Request::Open { activate: true } => "open activate",
-            Request::Background => "background",
+            Request::Open { activate: false } => "open".into(),
+            Request::Open { activate: true } => "open activate".into(),
+            Request::Background => "background".into(),
+            Request::Host { token } => format!("host {token}"),
         }
     }
 
@@ -62,7 +82,14 @@ impl Request {
             "open" => Some(Request::Open { activate: false }),
             "open activate" => Some(Request::Open { activate: true }),
             "background" => Some(Request::Background),
-            _ => None,
+            line => {
+                let token = line.strip_prefix("host ")?;
+                (!token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| {
+                    Request::Host {
+                        token: token.to_owned(),
+                    }
+                })
+            }
         }
     }
 }
@@ -131,9 +158,9 @@ async fn answer(
     tokio::io::AsyncReadExt::take(tokio::io::BufReader::new(read), MAX_LINE as u64)
         .read_line(&mut line)
         .await?;
-    let reply = match Request::parse(&line) {
-        Some(request) if requests.send(request).is_ok() => "ok\n",
-        Some(_) => "closing\n",
+    let reply = match Request::parse(&line).map(|request| requests.send(request)) {
+        Some(Ok(())) => "ok\n",
+        Some(Err(_)) => "closing\n",
         None => "unknown request\n",
     };
     write.write_all(reply.as_bytes()).await
@@ -184,7 +211,7 @@ pub fn claim(service_socket: &Path, request: Request) -> Result<Claim, InstanceE
 fn hand_off(socket: &Path, request: Request) -> Result<(), InstanceError> {
     let deadline = Instant::now() + HANDOFF_TIMEOUT;
     loop {
-        if send(socket, request).is_ok_and(|reply| reply == "ok") {
+        if send(socket, &request).is_ok_and(|reply| reply == "ok") {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -194,7 +221,7 @@ fn hand_off(socket: &Path, request: Request) -> Result<(), InstanceError> {
     }
 }
 
-fn send(socket: &Path, request: Request) -> std::io::Result<String> {
+fn send(socket: &Path, request: &Request) -> std::io::Result<String> {
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(HANDOFF_TIMEOUT))?;
     writeln!(stream, "{}", request.line())?;
@@ -210,6 +237,7 @@ mod tests {
     #[test]
     fn arguments_pick_the_request() {
         assert_eq!(Request::from_args(["--background"]), Request::Background);
+        assert_eq!(Request::from_args(["--engine-host"]), Request::Background);
         assert_eq!(
             Request::from_args(Vec::<&str>::new()),
             Request::Open { activate: false }
@@ -231,13 +259,25 @@ mod tests {
             Request::Open { activate: false },
             Request::Open { activate: true },
             Request::Background,
+            Request::Host {
+                token: "ab".repeat(32),
+            },
         ] {
-            assert_eq!(
-                Request::parse(&format!("{}\n", request.line())),
-                Some(request)
-            );
+            let line = format!("{}\n", request.line());
+            assert!(line.len() <= MAX_LINE, "{} bytes", line.len());
+            assert_eq!(Request::parse(&line), Some(request));
         }
         assert_eq!(Request::parse("quit\n"), None);
+        assert_eq!(Request::parse("host \n"), None);
+        assert_eq!(Request::parse("host a b\n"), None);
+    }
+
+    #[test]
+    fn a_host_request_never_shows_its_token() {
+        let request = Request::Host {
+            token: "secret0".into(),
+        };
+        assert!(!format!("{request:?}").contains("secret0"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

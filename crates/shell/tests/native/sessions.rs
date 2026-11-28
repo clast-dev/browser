@@ -7,12 +7,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clast_browser_sdk::{Client, Endpoint, SessionInfo, SessionState};
+use clast_browser_sdk::{Client, Endpoint, SessionInfo, SessionState, Tab};
 use clast_browser_shell::{Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
-use objc2::rc::Retained;
-use objc2_app_kit::{NSView, NSWindow};
+use objc2::{MainThreadMarker, rc::Retained};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImageView, NSView, NSWindow,
+};
+use objc2_foundation::{NSPoint, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 struct Env<'a> {
@@ -102,6 +105,70 @@ fn native_window(cx: &mut AsyncApp, window: WindowHandle<Root>) -> Retained<NSWi
                 .unwrap()
         })
         .unwrap()
+}
+
+/// The agent's navigation of `tab` to `url`, and the agent back.
+async fn navigate(
+    env: &Env<'_>,
+    mut agent: Client,
+    tab: &Tab,
+    url: &str,
+) -> (Client, clast_browser_sdk::Result<()>) {
+    let (tab, url) = (tab.clone(), url.to_owned());
+    env.runtime
+        .spawn(async move {
+            let navigated = agent.navigate(&tab, &url).await;
+            (agent, navigated)
+        })
+        .await
+        .unwrap()
+}
+
+/// The view that draws a watched tab's frames over the page area.
+fn watch_view(window: &NSWindow) -> Option<Retained<NSImageView>> {
+    fn find(view: Retained<NSView>) -> Option<Retained<NSImageView>> {
+        let subviews = view.subviews();
+        view.downcast::<NSImageView>()
+            .ok()
+            .or_else(|| subviews.iter().find_map(find))
+    }
+    find(window.contentView()?)
+}
+
+/// A left mouse down at the middle of `view`, through the app's event
+/// dispatch: never the window server, so nothing else sees it.
+fn send_mouse_down(view: &NSView) {
+    let window = view.window().unwrap();
+    let bounds = view.bounds();
+    let middle = NSPoint::new(
+        bounds.origin.x + bounds.size.width / 2.0,
+        bounds.origin.y + bounds.size.height / 2.0,
+    );
+    let point = view.convertPoint_toView(middle, None);
+    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 1, 1, 1.,
+    )
+    .unwrap();
+    NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
+}
+
+/// A key press through the app's event dispatch, as [`send_mouse_down`].
+fn send_key(window: &NSWindow, text: &str, code: u16) {
+    let chars = NSString::from_str(text);
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown,
+        NSPoint::ZERO,
+        NSEventModifierFlags::empty(),
+        0.,
+        window.windowNumber(),
+        None,
+        &chars,
+        &chars,
+        false,
+        code,
+    )
+    .unwrap();
+    NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
 }
 
 fn capture(window: &NSWindow, name: &str) {
@@ -209,7 +276,7 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         .timer(Duration::from_millis(300))
         .await;
     capture(&native, "watch-headless-tab");
-    let _agent = {
+    let agent = {
         let (url, tab, mut agent) = (page("second"), tab.clone(), agent);
         env.runtime
             .spawn(async move {
@@ -219,11 +286,85 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
             .await
             .unwrap()
     };
-    wait_for(cx, "a frame after navigation", |cx| {
+    let shown = wait_for(cx, "a frame after navigation", |cx| {
         frame(cx).filter(|png| !std::sync::Arc::ptr_eq(png, &shown))
     })
     .await;
     capture(&native, "watch-after-navigation");
+
+    // #10: a click in the frame takes the tab, keys type into the page,
+    // and Hand back returns it to the agent.
+    let field = "data:text/html,<input aria-label=Field style='position:fixed;left:0;top:0;\
+                 width:100vw;height:100vh;font-size:60px'>";
+    let (agent, navigated) = navigate(&env, agent, &tab, field).await;
+    navigated.unwrap();
+    let shown = wait_for(cx, "a frame of the field", |cx| {
+        frame(cx).filter(|png| !std::sync::Arc::ptr_eq(png, &shown))
+    })
+    .await;
+    // The view appears when the window draws, which an occluded one does not.
+    native.orderFrontRegardless();
+    let view = wait_for(cx, "the watch view", |_| watch_view(&native)).await;
+    send_mouse_down(&view);
+    wait_for(cx, "the person to drive the tab", |cx| {
+        cx.read_entity(&env.shell, |shell, _| shell.driving().then_some(()))
+    })
+    .await;
+    for (text, code) in [("h", 4), ("i", 34)] {
+        send_key(&native, text, code);
+    }
+    let (agent, value) = {
+        let (tab, mut agent) = (tab.clone(), agent);
+        env.runtime
+            .spawn(async move {
+                for _ in 0..200 {
+                    let text = agent.snapshot(&tab).await.unwrap().content.text;
+                    if text.contains(r#"textbox "Field" [ref=e1]: "hi""#) {
+                        return (agent, Ok(()));
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                let text = agent.snapshot(&tab).await.unwrap().content.text;
+                (agent, Err(text))
+            })
+            .await
+            .unwrap()
+    };
+    value.unwrap_or_else(|text| panic!("the keys did not reach the page:\n{text}"));
+    let (agent, refused) = navigate(&env, agent, &tab, &page("agent")).await;
+    let refused = refused.expect_err("the agent navigated a driven tab");
+    assert_eq!(
+        refused.code(),
+        Some(clast_browser_sdk::ErrorCode::UnderHumanControl)
+    );
+    // The frame stream shows the typed text.
+    wait_for(cx, "a streamed frame", |cx| {
+        frame(cx).filter(|frame| {
+            !std::sync::Arc::ptr_eq(frame, &shown) && frame.starts_with(b"\xff\xd8")
+        })
+    })
+    .await;
+    cx.background_executor()
+        .timer(Duration::from_millis(500))
+        .await;
+    capture(&native, "watch-driving");
+    env.act(cx, |shell, cx| shell.hand_back_watched(cx));
+    assert!(!cx.read_entity(&env.shell, |shell, _| shell.driving()));
+    let mut agent = Some(agent);
+    for attempt in 0.. {
+        let (back, navigated) = navigate(&env, agent.take().unwrap(), &tab, &page("agent")).await;
+        agent = Some(back);
+        match navigated {
+            Ok(()) => break,
+            Err(_) if attempt < 80 => {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+            Err(error) => panic!("the tab was not handed back: {error}"),
+        }
+    }
+    println!("ok drive_a_watched_tab_and_hand_it_back");
     env.act(cx, |shell, cx| shell.stop_watching(cx));
     assert!(cx.read_entity(&env.shell, |shell, _| shell.watched().is_none()));
     println!("ok watch_a_headless_tab_follows_navigation_and_stops");

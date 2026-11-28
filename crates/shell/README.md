@@ -167,6 +167,21 @@ follows the tab's navigations. **Stop watching**, choosing a window tab, opening
 Settings, or the tab closing ends it. Frames come at `view.watch_fps` (default
 5). A hosted session's tabs are already in its window and have no buttons.
 
+Click in the watched frame to take the tab from the agent: its call in
+flight finishes, then your click reaches the page where you clicked, mapped
+from the scaled frame to the page. While you drive it, the agent's changes
+of that tab are refused, the banner offers **Hand back**, and frames come
+from Chromium's frame stream at `view.drive_fps` (default 60). Clicks and
+double-clicks, scrolling, typed text, Return, Delete, Tab and the arrow keys
+reach the page. Scrolling only watches until a click has taken the tab.
+Keys go to the page after a click in the frame; a click anywhere else, a ⌘
+or ⌃ shortcut, Escape, or focus moving to another view gives them back to
+the window. The shell reads your input with an event monitor of its own window
+and posts no system events. **Hand back** returns the tab to the agent (it
+needs a fresh snapshot) and the frames to the watch rate; stopping the watch
+or closing the shell hands it back too. Driving another watched tab hands
+the first back.
+
 Choose **Take control** (the hand in the toolbar) or a tab's context menu to pause
 agent actions on that tab. A person icon marks tabs you hold in the sidebar.
 Agents can still read those tabs. Choose **Hand back** to let agents act
@@ -254,10 +269,12 @@ for the 10-minute soak.
 
 The `sessions` suite runs the Browser sessions section against its own
 service: the groups' counts, End with and without Undo, Revive, watching
-a headless Chromium tab through a navigation, and the stats footer and hover
-card. It saves `sessions-section.png`, `watch-headless-tab.png`,
-`watch-after-navigation.png` and `sessions-stats.png` to
-`CLAST_SHELL_CAPTURE_DIR`.
+a headless Chromium tab through a navigation, and driving it: a click and
+keys sent through the app's own event dispatch type into the page, the
+agent is refused meanwhile, and Hand back frees the tab. It also checks the
+stats footer and hover card. It saves `sessions-section.png`,
+`watch-headless-tab.png`, `watch-after-navigation.png`, `watch-driving.png`
+and `sessions-stats.png` to `CLAST_SHELL_CAPTURE_DIR`.
 
 ```sh
 BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \

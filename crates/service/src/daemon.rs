@@ -481,6 +481,12 @@ async fn run(
     let (service, owner_token) = Service::unstarted(NAME, CAPABILITIES, config);
     // Firefox workspaces run their host as this same binary.
     if let Ok(exe) = std::env::current_exe() {
+        // WebKit workspaces go to the Mac app beside this binary
+        // (`Contents/MacOS` in the bundle).
+        let app = exe.with_file_name("clast-browser-shell");
+        if cfg!(target_os = "macos") && app.is_file() {
+            service.set_webkit_host(app, args.socket.clone(), Some(args.state_dir.clone()));
+        }
         service.set_firefox_host(exe, args.socket.clone(), args.cache_dir.clone());
     }
     // Read now: an update may replace the file while this daemon runs.
