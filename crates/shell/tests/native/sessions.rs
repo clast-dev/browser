@@ -235,11 +235,15 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
             .filter(|t| t.contains("Memory"))
     })
     .await;
-    assert!(totals.starts_with("CPU "), "totals: {totals}");
-    let heap = format!("{}: JS heap ", tab.0);
+    assert!(totals.starts_with("CPU ≈"), "totals: {totals}");
+    let heap = format!("{}: ≈", tab.0);
     wait_for(cx, "the tab's heap in the hover card", |cx| {
         let card = cx.read_entity(&env.shell, |shell, _| shell.session_card(&first));
-        card.filter(|lines| lines.iter().any(|l| l.starts_with(&heap)))
+        card.filter(|lines| {
+            lines
+                .iter()
+                .any(|l| l.starts_with(&heap) && l.ends_with(" JS heap"))
+        })
     })
     .await;
     capture(&native, "sessions-stats");

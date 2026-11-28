@@ -205,12 +205,12 @@ fn card(
     lines
 }
 
-/// The hover card's note on what the stats lines mean.
-pub const HEAP_NOTE: &str = "Estimates: a tab's heap is its renderer's and can be shared";
+/// The hover card's note on what the heap lines mean.
+pub const HEAP_NOTE: &str = "Estimate: tabs can share a renderer, so a heap may count twice";
 
-/// The footer's note on what the browser's totals mean.
-pub const TOTALS_NOTE: &str =
-    "estimates: CPU is sampled over 1 s (100% is one core); memory is the physical footprint";
+/// The footer's tooltip after the engine's name.
+pub const TOTALS_NOTE: &str = "processes, estimated. CPU: 1 s sample, 100% = one core. \
+                               Memory: physical footprint, as in Activity Monitor.";
 
 /// Adds each session's tabs and heap from `stats` to its hover card, after
 /// its tab count. A session `stats` does not list keeps its card.
@@ -220,9 +220,11 @@ pub fn add_stats(groups: &mut Groups, stats: &Stats) {
             continue;
         };
         let Some(tabs) = &session.tabs else { continue };
-        let mut lines: Vec<String> = tabs.iter().map(tab_line).collect();
-        if let Some(heap) = session.js_heap_used_bytes {
-            lines.push(format!("JS heap: {}", size(heap)));
+        let mut lines: Vec<String> = (tabs.iter())
+            .map(|t| format!("{}: {}", t.tab, tab_state(t)))
+            .collect();
+        if let Some(heap) = session.js_heap_used_bytes.filter(|_| tabs.len() > 1) {
+            lines.push(format!("JS heap, all tabs: ≈{}", size(heap)));
         }
         if tabs.iter().any(|t| t.js_heap_used_bytes.is_some()) {
             lines.push(HEAP_NOTE.to_owned());
@@ -233,18 +235,26 @@ pub fn add_stats(groups: &mut Groups, stats: &Stats) {
     }
 }
 
-/// "t1: JS heap 12 MB of 20 MB", "t2: unloaded", or "t3: loaded" when the
-/// engine reads no heap.
-fn tab_line(tab: &TabStats) -> String {
-    let state = match (tab.loaded, tab.js_heap_used_bytes) {
+/// The tooltip of a session's button for watching `tab`: the action, then
+/// the tab's state once a stats read lists it.
+pub fn watch_tooltip(stats: Option<&Stats>, session: &str, tab: &str) -> String {
+    let watch = format!("Watch {tab} live");
+    let listed = stats
+        .and_then(|s| s.sessions.iter().find(|s| s.id == session))
+        .and_then(|s| s.tabs.as_ref()?.iter().find(|t| t.tab == tab));
+    match listed {
+        Some(t) => format!("{watch} · {}", tab_state(t)),
+        None => watch,
+    }
+}
+
+/// "≈12 MB JS heap", "unloaded", or "loaded" when the engine reads no heap.
+fn tab_state(tab: &TabStats) -> String {
+    match (tab.loaded, tab.js_heap_used_bytes) {
         (false, _) => "unloaded".to_owned(),
         (true, None) => "loaded".to_owned(),
-        (true, Some(used)) => match tab.js_heap_total_bytes {
-            Some(total) => format!("JS heap {} of {}", size(used), size(total)),
-            None => format!("JS heap {}", size(used)),
-        },
-    };
-    format!("{}: {state}", tab.tab)
+        (true, Some(used)) => format!("≈{} JS heap", size(used)),
+    }
 }
 
 /// The footer's line, CPU and memory summed over the browser's processes
@@ -252,15 +262,18 @@ fn tab_line(tab: &TabStats) -> String {
 /// the engine and says the values are estimates.
 pub fn totals(stats: &Stats) -> (String, String) {
     let Some(browser) = &stats.browser else {
-        return ("Browser asleep".to_owned(), "No browser runs".to_owned());
+        return (
+            "No agent browser running".to_owned(),
+            "It starts with the next agent session".to_owned(),
+        );
     };
     let engine = engine_name(Some(&browser.engine));
     let processes = browser.processes.as_deref().unwrap_or_default();
     let cpu: Option<f64> = processes.iter().map(|p| p.cpu_percent).sum();
     let memory: Option<u64> = processes.iter().map(|p| p.memory_bytes).sum();
     let parts: Vec<String> = [
-        cpu.map(|cpu| format!("CPU {cpu:.0}%")),
-        memory.map(|bytes| format!("Memory {}", size(bytes))),
+        cpu.map(|cpu| format!("CPU ≈{cpu:.0}%")),
+        memory.map(|bytes| format!("Memory ≈{}", size(bytes))),
     ]
     .into_iter()
     .flatten()
@@ -270,7 +283,7 @@ pub fn totals(stats: &Stats) -> (String, String) {
     } else {
         parts.join(" · ")
     };
-    (line, format!("{engine}, {TOTALS_NOTE}"))
+    (line, format!("{engine} {TOTALS_NOTE}"))
 }
 
 /// "512 KB", "12 MB", "1.2 GB", in units of 1024.
@@ -586,12 +599,22 @@ mod tests {
             all.active[0].card,
             [
                 "Tabs: 2",
-                "t1: JS heap 12 MB of 20 MB",
+                "t1: ≈12 MB JS heap",
                 "t2: unloaded",
-                "JS heap: 12 MB",
+                "JS heap, all tabs: ≈12 MB",
                 HEAP_NOTE,
                 "Age: 1h",
             ]
+        );
+        let one = stats(serde_json::json!({"sessions": [{"id": "w1",
+            "js_heap_used_bytes": 1_048_576u64,
+            "tabs": [{"tab": "t1", "loaded": true, "js_heap_used_bytes": 1_048_576u64}]}]}));
+        let mut single = groups(&three(), NOW, &[]);
+        add_stats(&mut single, &one);
+        assert_eq!(
+            single.active[0].card,
+            ["Tabs: 2", "t1: ≈1 MB JS heap", HEAP_NOTE, "Age: 1h"],
+            "one tab's sum repeats its line, so it is left out"
         );
         assert_eq!(
             all.active[1].card,
@@ -609,17 +632,34 @@ mod tests {
             {"pid": 2, "kind": "renderer", "cpu_percent": 10.0, "memory_bytes": 52_428_800u64},
         ]}}));
         let (line, tooltip) = totals(&running);
-        assert_eq!(line, "CPU 12% · Memory 150 MB");
-        assert_eq!(tooltip, format!("Chromium, {TOTALS_NOTE}"));
+        assert_eq!(line, "CPU ≈12% · Memory ≈150 MB");
+        assert_eq!(tooltip, format!("Chromium {TOTALS_NOTE}"));
         let no_memory = stats(serde_json::json!({"sessions": [], "browser": {
             "engine": "chromium", "processes": [{"pid": 1, "kind": "browser", "cpu_percent": 1.0}]}}));
-        assert_eq!(totals(&no_memory).0, "CPU 1%");
+        assert_eq!(totals(&no_memory).0, "CPU ≈1%");
         let unlisted =
             stats(serde_json::json!({"sessions": [], "browser": {"engine": "chromium"}}));
         assert_eq!(totals(&unlisted).0, "Chromium running");
         assert_eq!(
             totals(&stats(serde_json::json!({"sessions": []}))).0,
-            "Browser asleep"
+            "No agent browser running"
+        );
+    }
+
+    #[test]
+    fn a_watch_button_names_its_tabs_heap_once_stats_list_it() {
+        let read = stats(serde_json::json!({"sessions": [{"id": "w1", "tabs": [
+            {"tab": "t3", "loaded": true, "js_heap_used_bytes": 12_582_912u64},
+            {"tab": "t4", "loaded": false},
+        ]}]}));
+        let tooltip = |session, tab| watch_tooltip(Some(&read), session, tab);
+        assert_eq!(tooltip("w1", "t3"), "Watch t3 live · ≈12 MB JS heap");
+        assert_eq!(tooltip("w1", "t4"), "Watch t4 live · unloaded");
+        assert_eq!(tooltip("w2", "t3"), "Watch t3 live", "session not listed");
+        assert_eq!(
+            watch_tooltip(None, "w1", "t3"),
+            "Watch t3 live",
+            "no read yet"
         );
     }
 

@@ -318,7 +318,11 @@ impl Shell {
                     .xsmall()
                     .label(format!("Tab {}", i + 1))
                     .selected(selected)
-                    .tooltip(format!("Watch {} live", tab.0))
+                    .tooltip(sessions::watch_tooltip(
+                        self.sessions.stats.as_ref(),
+                        &row.id,
+                        &tab.0,
+                    ))
                     .accessibility_label(format!("Watch tab {} of {}", i + 1, row.label))
                     .disabled(!self.can_act())
                     .on_click(cx.listener(move |shell, _, _, cx| {

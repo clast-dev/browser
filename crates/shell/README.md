@@ -150,11 +150,12 @@ end it, and have **Revive**. The close button ends a session: its row goes at
 once and **Undo** stays for 10 seconds, until the service closes it. Hover a row
 for its agent, worktree, branch, pid (reported, verified or mismatched), tabs
 and age. While the section is open, the shell also reads `stats`: the card
-lists each tab as unloaded, loaded, or with its JavaScript heap, and a footer
-under the list shows the browser's CPU and memory summed over its processes
-(`Browser asleep` while none runs). Hover the footer for the engine. All of
-these are estimates: CPU is sampled over 1 s, memory is the physical
-footprint (Activity Monitor's "Memory"), and a
+lists each tab as unloaded, loaded, or with its JavaScript heap, and so does
+each **Tab N** button's tooltip. A footer under the list shows the agent
+browser's CPU and memory summed over its processes, such as
+`CPU ≈6% · Memory ≈67 MB` (`No agent browser running` while none runs). Hover
+the footer for the engine. All of these are estimates (≈): CPU is sampled over
+1 s, memory is the physical footprint (Activity Monitor's "Memory"), and a
 tab's heap is its renderer's, which other tabs can share. The rail hides the
 section.
 
