@@ -2913,6 +2913,147 @@ async fn a_tab_being_recorded_is_never_unloaded() {
     );
 }
 
+/// CPU seconds Chromium's processes used over `window`, idle meanwhile.
+#[cfg(target_os = "linux")]
+async fn browser_cpu(service: &Service, window: Duration) -> f64 {
+    let ticks = || -> u64 {
+        service
+            .browser_tree()
+            .iter()
+            .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok())
+            .filter_map(|stat| {
+                // Fields after the parenthesized name; utime and stime are
+                // the 14th and 15th of the whole line.
+                let rest = stat.rsplit_once(") ")?.1;
+                let f: Vec<_> = rest.split_whitespace().collect();
+                Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
+            })
+            .sum()
+    };
+    let before = ticks();
+    tokio::time::sleep(window).await;
+    // Linux reports in clock ticks of 1/100 s (USER_HZ).
+    ticks().saturating_sub(before) as f64 / 100.0
+}
+
+fn heading_of(snapshot: &str) -> &str {
+    snapshot
+        .lines()
+        .find(|l| l.contains("Freezes:"))
+        .unwrap_or_else(|| panic!("no freeze line in\n{snapshot}"))
+}
+
+fn frames_of(snapshot: &str) -> u64 {
+    let line = snapshot
+        .lines()
+        .find(|l| l.contains("Frames: "))
+        .unwrap_or_else(|| panic!("no frames line in\n{snapshot}"));
+    let n = line.split("Frames: ").nth(1).unwrap();
+    n.trim_end_matches('"')
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// #19: an idle animating tab freezes after `--freeze-after` and stops
+/// using CPU; its next call wakes it, with its page state, and it runs
+/// again.
+#[tokio::test]
+async fn an_idle_tab_freezes_and_its_next_call_wakes_it() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--freeze-after", "3s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/busy.html")))
+        .await
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    let running = {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        browser_cpu(&service, Duration::from_secs(2)).await
+    };
+    // Frozen within a check period (a quarter of `--freeze-after`).
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    #[cfg(target_os = "linux")]
+    {
+        let frozen = browser_cpu(&service, Duration::from_secs(2)).await;
+        assert!(
+            frozen < 0.1 && frozen * 4.0 < running,
+            "frozen {frozen}s against running {running}s of CPU in 2s"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let woken = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        heading_of(&woken).contains("Freezes: 1, resumes: 1"),
+        "{woken}"
+    );
+    assert_eq!(ws.take_notice(), None, "woken, not reloaded");
+    // Shown and animating again, not only resumed.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let later = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(frames_of(&later) > frames_of(&woken), "{woken}\n{later}");
+}
+
+/// #19: a touched tab rests frozen and never unloads by the timer; an
+/// untouched one freezes and still unloads.
+#[tokio::test]
+async fn a_touched_tab_stays_frozen_and_an_untouched_one_unloads() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--freeze-after", "1s", "--unload-idle-after", "3s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let url = format!("{base}/busy.html");
+    let (touched, untouched) = (
+        ws.open_tab(Some(&url)).await.unwrap(),
+        ws.open_tab(Some(&url)).await.unwrap(),
+    );
+    let snap = ws.snapshot(&touched).await.unwrap().content.text;
+    ws.click(&touched, &ref_of(&snap, r#"button "Click""#))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let kept = ws.snapshot(&touched).await.unwrap().content.text;
+    assert_eq!(ws.take_notice(), None, "touched: frozen, still loaded");
+    assert!(kept.contains("Clicks: 1"), "{kept}");
+    assert!(heading_of(&kept).contains("Freezes: 1"), "{kept}");
+    ws.snapshot(&untouched).await.unwrap();
+    assert!(
+        matches!(ws.take_notice(), Some(Notice::Reloaded { .. })),
+        "untouched: unloaded"
+    );
+}
+
+/// #19: a recorded tab is never frozen, as it is never unloaded.
+#[tokio::test]
+async fn a_tab_being_recorded_is_never_frozen() {
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        cmd.args(["--freeze-after", "1s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/busy.html")))
+        .await
+        .unwrap();
+    ws.chromium_record_start(&tab).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    ws.chromium_record_stop(&tab).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(heading_of(&snap).contains("Freezes: 0"), "{snap}");
+}
+
 #[tokio::test]
 async fn an_idle_tab_unloads_and_its_next_call_reloads_it() {
     let base = fixtures().await;

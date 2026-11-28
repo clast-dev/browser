@@ -119,6 +119,13 @@ Limits:
 - Each browser call has a deadline (`CLAST_BROWSER_CDP_TIMEOUT_MS`, default
   30 s). A page stuck in script fails with `timeout` instead of hanging its
   client.
+- A tab no call has used for 60 seconds is frozen (`--freeze-after 30s`, or
+  `off`): its page stops running timers, animation frames and scripts, so
+  an idle tab stops using CPU, but it keeps its page state. The next call
+  that needs the page wakes it first, with no notice. A session where a
+  person controls a tab, a tab is recorded, the agent waits for the person
+  or a workflow runs keeps its tabs awake; so does a tab being traced or
+  picked from, or one with keys held down or a dialog open.
 - A tab no call has used for 10 minutes is unloaded to free its memory
   (`--unload-idle-after 90s`, or `off`). A tab that got input since its
   last navigation (a click, typing, a key, an upload) is never unloaded by
@@ -167,6 +174,7 @@ at start:
 
 ```toml
 [tabs]
+freeze_after = "30s"      # --freeze-after, CLAST_BROWSER_FREEZE_AFTER; "off" never
 unload_idle_after = "90s" # --unload-idle-after, CLAST_BROWSER_UNLOAD_IDLE_AFTER
 engine_sleep_after = "off"   # --engine-sleep-after, CLAST_BROWSER_ENGINE_SLEEP_AFTER
 max_loaded = 4            # --max-loaded-tabs, CLAST_BROWSER_MAX_LOADED_TABS; "off" for no cap

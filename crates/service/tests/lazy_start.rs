@@ -217,6 +217,7 @@ impl Daemon {
             .arg(dir.path().join("state"))
             .arg("--cache-dir")
             .arg(dir.path().join("cache"))
+            .env_remove("CLAST_BROWSER_FREEZE_AFTER")
             .env_remove("CLAST_BROWSER_UNLOAD_IDLE_AFTER")
             .env_remove("CLAST_BROWSER_ENGINE_SLEEP_AFTER")
             .env_remove("CLAST_BROWSER_MAX_LOADED_TABS")

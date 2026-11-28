@@ -4,6 +4,7 @@
 //!
 //! ```toml
 //! [tabs]
+//! freeze_after = "60s"        # an idle tab's page stops running; or "off"
 //! unload_idle_after = "10m"   # 500ms, 90s, 10m, 24h, 2d, or "off"
 //! engine_sleep_after = "2m"      # Chromium exits once no tab is loaded that long
 //! max_loaded = 4              # or "off": no cap
@@ -50,6 +51,7 @@ const RETIRED: [&str; 1] = ["tabs.exit_idle_after"];
 /// One setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
+    FreezeAfter,
     UnloadIdleAfter,
     EngineSleepAfter,
     MaxLoaded,
@@ -67,7 +69,8 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 14] = [
+    pub const ALL: [Key; 15] = [
+        Key::FreezeAfter,
         Key::UnloadIdleAfter,
         Key::EngineSleepAfter,
         Key::MaxLoaded,
@@ -87,6 +90,7 @@ impl Key {
     /// `section.key`, as the file and `clast-browser config` name it.
     pub fn name(self) -> &'static str {
         match self {
+            Key::FreezeAfter => "tabs.freeze_after",
             Key::UnloadIdleAfter => "tabs.unload_idle_after",
             Key::EngineSleepAfter => "tabs.engine_sleep_after",
             Key::MaxLoaded => "tabs.max_loaded",
@@ -107,6 +111,7 @@ impl Key {
     /// The `clast-browserd` flag that sets it.
     pub fn flag(self) -> Option<&'static str> {
         Some(match self {
+            Key::FreezeAfter => "--freeze-after",
             Key::UnloadIdleAfter => "--unload-idle-after",
             Key::EngineSleepAfter => "--engine-sleep-after",
             Key::MaxLoaded => "--max-loaded-tabs",
@@ -127,6 +132,7 @@ impl Key {
     /// The environment variable that sets it.
     pub fn env(self) -> Option<&'static str> {
         Some(match self {
+            Key::FreezeAfter => "CLAST_BROWSER_FREEZE_AFTER",
             Key::UnloadIdleAfter => "CLAST_BROWSER_UNLOAD_IDLE_AFTER",
             Key::EngineSleepAfter => "CLAST_BROWSER_ENGINE_SLEEP_AFTER",
             Key::MaxLoaded => "CLAST_BROWSER_MAX_LOADED_TABS",
@@ -146,6 +152,7 @@ impl Key {
 
     pub fn default_text(self) -> &'static str {
         match self {
+            Key::FreezeAfter => "60s",
             Key::UnloadIdleAfter => "10m",
             Key::EngineSleepAfter => "2m",
             Key::MaxLoaded => "off",
@@ -168,7 +175,8 @@ impl Key {
     /// Checks `text` for this key.
     pub fn parse(self, text: &str) -> Result<Parsed, String> {
         match self {
-            Key::UnloadIdleAfter
+            Key::FreezeAfter
+            | Key::UnloadIdleAfter
             | Key::EngineSleepAfter
             | Key::SettleAfter
             | Key::ServiceExitIdleAfter => parse_time(text).map(Parsed::Time),

@@ -32,7 +32,8 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out,
-        "tabs.unload_idle_after\t10m\tdefault\n\
+        "tabs.freeze_after\t60s\tdefault\n\
+         tabs.unload_idle_after\t10m\tdefault\n\
          tabs.engine_sleep_after\t2m\tdefault\n\
          tabs.max_loaded\toff\tdefault\n\
          sessions.settle_after\t60m\tdefault\n\

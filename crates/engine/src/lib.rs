@@ -1045,6 +1045,17 @@ pub trait Context: Send + Sync + 'static {
         async { Ok(Vec::new()) }
     }
 
+    /// Freezes every loaded tab that no call has used for `idle` and that no
+    /// call is using now, so its page stops running timers, animation
+    /// frames and scripts; a tab that records, traces, picks, holds keys
+    /// down or shows a dialog stays awake. A frozen tab keeps its page
+    /// state, and the next operation that needs its page wakes it first.
+    /// Returns the tabs it froze.
+    fn freeze_idle(&self, idle: Duration) -> impl Future<Output = Result<Vec<TabId>>> + Send {
+        let _ = idle;
+        async { Ok(Vec::new()) }
+    }
+
     /// What this context hands to a context of the next engine when its
     /// engine sleeps ([`Context::adopt_unloaded`]). For an engine that can
     /// unload tabs ([`Capability::Budget`]).

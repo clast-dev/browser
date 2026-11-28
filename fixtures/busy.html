@@ -1,0 +1,42 @@
+<!doctype html>
+<title>Busy</title>
+<h1 id="state">Freezes: 0, resumes: 0</h1>
+<p id="frames">Frames: 0</p>
+<button onclick="n.textContent = 'Clicks: ' + ++clicks">Click</button>
+<p id="n">Clicks: 0</p>
+<canvas id="c" width="400" height="300"></canvas>
+<script>
+	// Draws every frame and spins a timer, so a running page uses CPU.
+	let clicks = 0;
+	let frames = 0;
+	let freezes = 0;
+	let resumes = 0;
+	const show = () => {
+		state.textContent = `Freezes: ${freezes}, resumes: ${resumes}`;
+	};
+	document.addEventListener("freeze", () => {
+		freezes++;
+		show();
+	});
+	document.addEventListener("resume", () => {
+		resumes++;
+		show();
+	});
+	const ctx = c.getContext("2d");
+	const draw = (t) => {
+		frames++;
+		for (let i = 0; i < 500; i++) {
+			ctx.fillStyle = `hsl(${(t / 10 + i) % 360} 80% 50%)`;
+			ctx.fillRect((i * 37) % 400, (i * 91) % 300, 20, 20);
+		}
+		requestAnimationFrame(draw);
+	};
+	requestAnimationFrame(draw);
+	setInterval(() => {
+		let s = 0;
+		for (let i = 0; i < 2e5; i++) s += i;
+	}, 50);
+	setInterval(() => {
+		document.getElementById("frames").textContent = "Frames: " + frames;
+	}, 100);
+</script>

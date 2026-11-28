@@ -12,6 +12,7 @@ fn command(state_dir: &std::path::Path, env: &[(&str, &str)]) -> Command {
         .arg(state_dir)
         .arg("--chrome")
         .arg(state_dir.join("no-chrome"))
+        .env_remove("CLAST_BROWSER_FREEZE_AFTER")
         .env_remove("CLAST_BROWSER_UNLOAD_IDLE_AFTER")
         .env_remove("CLAST_BROWSER_ENGINE_SLEEP_AFTER")
         .env_remove("CLAST_BROWSER_MAX_LOADED_TABS")
