@@ -1,0 +1,347 @@
+//! The sidebar's Browser sessions section: the service's session list for
+//! the person, with End, Undo and Revive.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clast_browser_sdk::SessionInfo;
+use gpui::{Context, SharedString, div, prelude::*, px};
+use gpui_component::{
+    Disableable as _, Icon, Placement, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    tooltip::Tooltip,
+};
+use gpui_kit_assets::IconName;
+
+use super::{Command, Shell, theme};
+use crate::sessions::{self, Ended, Row, UNDO_FOR};
+
+/// The most the open section takes from the tab list.
+const LIST_HEIGHT: f32 = 220.;
+
+pub(super) enum SessionCommand {
+    /// Read the list again.
+    Refresh,
+    End(String),
+    CancelEnd(String),
+    Revive(String),
+}
+
+#[derive(Default)]
+pub(super) struct SessionsUi {
+    pub(super) open: bool,
+    /// The last list the service gave; `None` until one arrives or when it
+    /// did not answer.
+    pub(super) list: Option<Vec<SessionInfo>>,
+    pub(super) ended: Ended,
+}
+
+pub(super) fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl Shell {
+    pub fn toggle_sessions(&mut self, cx: &mut Context<Self>) {
+        self.sessions.open = !self.sessions.open;
+        if let Some(dir) = &self.preferences
+            && let Err(error) = sessions::save_section_open(dir, self.sessions.open)
+        {
+            self.error = Some(format!("Could not save the sessions section: {error}"));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_sessions(&mut self, list: Option<Vec<SessionInfo>>, cx: &mut Context<Self>) {
+        self.sessions.list = list;
+        self.expire_ended();
+        cx.notify();
+    }
+
+    /// Asks the service for the list now.
+    pub(super) fn refresh_sessions(&self) {
+        if self.connected {
+            let _ = self.actions.try_send(SessionCommand::Refresh.into());
+        }
+    }
+
+    /// Hides the row and offers Undo until the service's grace runs out.
+    pub fn end_session(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.send(SessionCommand::End(id.clone()), cx) {
+            return;
+        }
+        self.sessions.ended.end(&id, unix_ms());
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor().timer(UNDO_FOR).await;
+            let _ = shell.update(cx, |shell, cx| {
+                shell.expire_ended();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn expire_ended(&mut self) {
+        let listed = self.sessions.list.as_deref().unwrap_or_default();
+        self.sessions.ended.expire(unix_ms(), listed);
+    }
+
+    pub fn undo_end(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.sessions.ended.latest(unix_ms()).map(str::to_owned) else {
+            return;
+        };
+        if self.sessions.ended.undo(&id, unix_ms()) {
+            self.send(SessionCommand::CancelEnd(id), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn revive_session(&mut self, id: String, cx: &mut Context<Self>) {
+        self.send(SessionCommand::Revive(id), cx);
+    }
+
+    /// How many sessions the section lists as Active and as Settled.
+    pub fn session_counts(&self) -> (usize, usize) {
+        let groups = self.session_groups();
+        (groups.active.len(), groups.settled.len())
+    }
+
+    /// Whether the section is open.
+    pub fn sessions_open(&self) -> bool {
+        self.sessions.open
+    }
+
+    fn session_groups(&self) -> sessions::Groups {
+        let hidden = self.sessions.ended.hidden();
+        sessions::groups(
+            self.sessions.list.as_deref().unwrap_or_default(),
+            unix_ms(),
+            &hidden,
+        )
+    }
+
+    /// The section above the sidebar's footer. The rail has no room for it.
+    pub(super) fn sessions_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let groups = self.session_groups();
+        let open = self.sessions.open;
+        let summary: SharedString = match &self.sessions.list {
+            Some(_) => sessions::summary(&groups).into(),
+            None => "unavailable".into(),
+        };
+        let header = div()
+            .id("sessions-header")
+            .h(px(28.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(10.))
+            .pr(px(9.))
+            .border_t_1()
+            .border_color(theme::LINE)
+            .text_size(theme::TEXT_XS)
+            .text_color(theme::FG_3)
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .hover(|header| header.bg(theme::SURFACE))
+            .on_click(cx.listener(|shell, _, _, cx| shell.toggle_sessions(cx)))
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(12.)),
+            )
+            .child(div().child("BROWSER SESSIONS"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_right()
+                    .child(summary),
+            );
+        let undo = self.sessions.ended.latest(unix_ms()).map(|_| {
+            div()
+                .id("sessions-undo")
+                .h(px(28.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(10.))
+                .text_size(theme::TEXT_XS)
+                .text_color(theme::FG_2)
+                .child("Session ended")
+                .child(
+                    Button::new("undo-end")
+                        .ghost()
+                        .xsmall()
+                        .label("Undo")
+                        .on_click(cx.listener(|shell, _, _, cx| shell.undo_end(cx))),
+                )
+        });
+        div()
+            .id("sessions")
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .child(header)
+            .when(open, |section| {
+                section
+                    .when_some(undo, |section, undo| section.child(undo))
+                    .child(
+                        div()
+                            .id("sessions-list")
+                            .max_h(px(LIST_HEIGHT))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .px(px(6.))
+                            .pb(px(4.))
+                            .overflow_y_scroll()
+                            .when(
+                                groups.active.is_empty() && groups.settled.is_empty(),
+                                |list| {
+                                    list.child(
+                                        div()
+                                            .px(px(4.))
+                                            .py(px(4.))
+                                            .text_size(theme::TEXT_XS)
+                                            .text_color(theme::FG_3)
+                                            .child("No sessions"),
+                                    )
+                                },
+                            )
+                            .child(self.session_group("Active", &groups.active, false, cx))
+                            .child(self.session_group("Settled", &groups.settled, true, cx)),
+                    )
+            })
+    }
+
+    fn session_group(
+        &self,
+        title: &'static str,
+        rows: &[Row],
+        settled: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .when(!rows.is_empty(), |group| {
+                group.child(
+                    div()
+                        .px(px(4.))
+                        .pt(px(4.))
+                        .text_size(theme::TEXT_XS)
+                        .text_color(theme::FG_3)
+                        .child(format!("{title} · {}", rows.len())),
+                )
+            })
+            .children(rows.iter().map(|row| self.session_row(row, settled, cx)))
+    }
+
+    fn session_row(
+        &self,
+        row: &Row,
+        settled: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let card: SharedString = row.card.join("\n").into();
+        let (end_id, revive_id) = (row.id.clone(), row.id.clone());
+        div()
+            .id(SharedString::from(format!("session-{}", row.id)))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(4.))
+            .py(px(3.))
+            .rounded(theme::RADIUS_SM)
+            .hover(|row| row.bg(theme::SURFACE))
+            .when(settled, |row| row.opacity(0.7))
+            .tooltip(move |window, cx| Tooltip::new(card.clone()).build(window, cx))
+            .child(
+                div()
+                    .size(px(18.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme::RADIUS_XS)
+                    .bg(gpui::rgb(row.color))
+                    .text_color(gpui::rgb(0x111111))
+                    .text_size(px(9.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(row.glyph.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(theme::TEXT_SM)
+                            .text_color(theme::FG)
+                            .child(row.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(theme::TEXT_XS)
+                            .text_color(theme::FG_3)
+                            .child(row.detail()),
+                    ),
+            )
+            .when(row.needs_you, |line| {
+                line.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .rounded(theme::RADIUS_XS)
+                        .bg(theme::SURFACE_3)
+                        .text_size(theme::TEXT_XS)
+                        .text_color(theme::INFO)
+                        .child("needs you"),
+                )
+            })
+            .when(settled, |line| {
+                line.child(
+                    Button::new(SharedString::from(format!("revive-{}", row.id)))
+                        .ghost()
+                        .xsmall()
+                        .label("Revive")
+                        .disabled(!self.can_act())
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.revive_session(revive_id.clone(), cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new(SharedString::from(format!("end-{}", row.id)))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .tooltip("End session")
+                    .tooltip_placement(Placement::Right)
+                    .accessibility_label(format!("End {}", row.label))
+                    .disabled(!self.can_act())
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.end_session(end_id.clone(), cx);
+                    })),
+            )
+    }
+}
+
+impl From<SessionCommand> for Command {
+    fn from(command: SessionCommand) -> Self {
+        Self::Sessions(command)
+    }
+}

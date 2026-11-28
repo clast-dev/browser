@@ -1739,6 +1739,11 @@ pub struct SessionInfo {
     /// the order they were made. While any is open the session is held.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub human_requests: Vec<HumanRequestInfo>,
+    /// For a settled `mcp_auto` session: when it ends unless an agent
+    /// connects or a person takes a tab, in Unix milliseconds. Absent for
+    /// every other session, and from a service that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_ms: Option<u64>,
 }
 
 /// The colors the service gives sessions (#907): Okabe-Ito based, so they
@@ -3798,6 +3803,7 @@ mod tests {
             identity: None,
             agent: None,
             human_requests: Vec::new(),
+            ends_ms: None,
         };
         let reply = Reply::Sessions {
             sessions: vec![info],

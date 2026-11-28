@@ -1,0 +1,261 @@
+//! The sidebar's Browser sessions section against a real service: the
+//! Active and Settled groups, End with Undo, End without it, Revive and the
+//! open state kept on disk. Set `CLAST_SHELL_CAPTURE_DIR` to save
+//! `sessions-section.png`.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clast_browser_sdk::{Client, Endpoint, SessionInfo, SessionState};
+use clast_browser_shell::{Shell, open_shell};
+use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
+use gpui_component::Root;
+use objc2::rc::Retained;
+use objc2_app_kit::{NSView, NSWindow};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+struct Env<'a> {
+    window: WindowHandle<Root>,
+    shell: Entity<Shell>,
+    endpoint: Endpoint,
+    runtime: &'a tokio::runtime::Runtime,
+}
+
+async fn wait_for<T>(
+    cx: &mut AsyncApp,
+    label: &str,
+    mut check: impl FnMut(&mut AsyncApp) -> Option<T>,
+) -> T {
+    // The window reads the list every few seconds.
+    for _ in 0..1200 {
+        if let Some(result) = check(cx) {
+            return result;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    panic!("timed out waiting for {label}");
+}
+
+impl Env<'_> {
+    fn counts(&self, cx: &mut AsyncApp) -> (usize, usize) {
+        cx.read_entity(&self.shell, |shell, _| shell.session_counts())
+    }
+
+    async fn counts_become(&self, cx: &mut AsyncApp, label: &str, want: (usize, usize)) {
+        wait_for(cx, label, |cx| (self.counts(cx) == want).then_some(())).await;
+    }
+
+    fn act(&self, cx: &mut AsyncApp, act: impl FnOnce(&mut Shell, &mut gpui::Context<Shell>)) {
+        cx.update_entity(&self.shell, act);
+    }
+
+    async fn sessions(&self) -> Vec<SessionInfo> {
+        let endpoint = self.endpoint.clone();
+        self.runtime
+            .spawn(async move { endpoint.list_sessions().await.unwrap() })
+            .await
+            .unwrap()
+    }
+
+    async fn state(&self, id: &str) -> Option<SessionState> {
+        let all = self.sessions().await;
+        all.iter().find(|s| s.id == id).map(|s| s.state)
+    }
+
+    /// An explicit workspace and its id; the client keeps it active.
+    async fn workspace(&self) -> (String, Client) {
+        let before: Vec<_> = self.sessions().await.into_iter().map(|s| s.id).collect();
+        let endpoint = self.endpoint.clone();
+        let (token, socket) = self
+            .runtime
+            .spawn(async move { (endpoint.workspace_token().await.unwrap(), endpoint.socket) })
+            .await
+            .unwrap();
+        let id = self
+            .sessions()
+            .await
+            .into_iter()
+            .map(|s| s.id)
+            .find(|id| !before.contains(id))
+            .expect("the new workspace is listed");
+        let client = self
+            .runtime
+            .spawn(async move { Client::connect(socket, &token).await.unwrap() })
+            .await
+            .unwrap();
+        (id, client)
+    }
+}
+
+fn native_window(cx: &mut AsyncApp, window: WindowHandle<Root>) -> Retained<NSWindow> {
+    window
+        .update(cx, |_, window, _| {
+            let RawWindowHandle::AppKit(handle) = window.window_handle().unwrap().as_raw() else {
+                panic!("the native test needs an AppKit window");
+            };
+            // SAFETY: GPUI owns this main-thread AppKit view.
+            unsafe { handle.ns_view.cast::<NSView>().as_ref() }
+                .window()
+                .unwrap()
+        })
+        .unwrap()
+}
+
+fn capture(window: &NSWindow, name: &str) {
+    let Some(dir) = std::env::var_os("CLAST_SHELL_CAPTURE_DIR") else {
+        return;
+    };
+    let path = PathBuf::from(dir).join(format!("{name}.png"));
+    let status = std::process::Command::new("screencapture")
+        .args(["-x", "-o", "-l", &window.windowNumber().to_string()])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "screencapture {name}: {status}");
+}
+
+async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
+    let native = native_window(cx, env.window);
+    // An occluded GPUI window does not draw its frames.
+    native.orderFrontRegardless();
+    let token = wait_for(cx, "the shell's workspace", |cx| {
+        cx.read_entity(&env.shell, |shell, _| {
+            shell.workspace_token().map(str::to_owned)
+        })
+    })
+    .await;
+    let socket = env.endpoint.socket.clone();
+    // An agent connection keeps the shell's own workspace from settling.
+    let _own = env
+        .runtime
+        .spawn(async move { Client::connect(socket, &token).await.unwrap() })
+        .await
+        .unwrap();
+    let (first, _first) = env.workspace().await;
+    let (second, _second) = env.workspace().await;
+    // No agent connects to this one, so it settles.
+    let endpoint = env.endpoint.clone();
+    env.runtime
+        .spawn(async move { endpoint.workspace_token().await.unwrap() })
+        .await
+        .unwrap();
+    let mut settled = None;
+    for _ in 0..80 {
+        let all = env.sessions().await;
+        if let Some(s) = all.iter().find(|s| s.state == SessionState::Settled) {
+            settled = Some(s.id.clone());
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(250))
+            .await;
+    }
+    let settled = settled.expect("an unconnected session settles");
+
+    // The shell's own workspace, two agents' and one settled.
+    env.counts_become(cx, "the groups", (3, 1)).await;
+    assert!(!cx.read_entity(&env.shell, |shell, _| shell.sessions_open()));
+    env.act(cx, |shell, cx| shell.toggle_sessions(cx));
+    assert!(clast_browser_shell::sessions::section_open(&state_dir));
+    cx.background_executor()
+        .timer(Duration::from_millis(500))
+        .await;
+    capture(&native, "sessions-section");
+    println!("ok sessions_groups_count_active_and_settled");
+
+    // End then Undo keeps the session.
+    env.act(cx, |shell, cx| shell.end_session(first.clone(), cx));
+    assert_eq!(env.counts(cx), (2, 1), "End removes the row at once");
+    for _ in 0..80 {
+        if env.state(&first).await == Some(SessionState::Ending) {
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    assert_eq!(env.state(&first).await, Some(SessionState::Ending));
+    env.act(cx, |shell, cx| shell.undo_end(cx));
+    assert_eq!(env.counts(cx), (3, 1), "Undo brings the row back");
+    cx.background_executor().timer(Duration::from_secs(1)).await;
+    assert_eq!(env.state(&first).await, Some(SessionState::Active));
+    println!("ok end_then_undo_keeps_the_session");
+
+    // End without Undo: the service closes it after its grace.
+    env.act(cx, |shell, cx| shell.end_session(second.clone(), cx));
+    assert_eq!(env.counts(cx), (2, 1));
+    let mut closed = false;
+    for _ in 0..80 {
+        if env.state(&second).await.is_none() {
+            closed = true;
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(250))
+            .await;
+    }
+    assert!(
+        closed,
+        "the service closes an ended session after its grace"
+    );
+    env.counts_become(cx, "the closed session to stay gone", (2, 1))
+        .await;
+    println!("ok end_without_undo_removes_the_session");
+
+    // Revive moves the settled session to Active.
+    env.act(cx, |shell, cx| shell.revive_session(settled.clone(), cx));
+    env.counts_become(cx, "the revived session", (3, 0)).await;
+    println!("ok revive_moves_a_settled_session_to_active");
+}
+
+pub(crate) fn run() {
+    let activation_watch = (!crate::native_focus::focus_tests_enabled())
+        .then(crate::native_focus::ActivationWatch::start);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // Sessions settle quickly, and an agent's connection keeps one active.
+    let settings = "[sessions]\nsettle_after = \"3s\"\n";
+    let (daemon, endpoint) = runtime.block_on(crate::daemon::start_with_settings(Some(settings)));
+    let state_dir = endpoint.state_dir.clone().unwrap();
+    gpui_platform::application()
+        .with_assets(clast_browser_shell::ShellAssets)
+        .run(move |cx| {
+            let window = open_shell(cx, runtime.handle(), Ok(endpoint.clone()), false);
+            let shell = window
+                .update(cx, |root, _, _| {
+                    root.view().clone().downcast().ok().unwrap()
+                })
+                .unwrap();
+            cx.spawn(async move |cx| {
+                let result = {
+                    let mut test = std::pin::pin!(async {
+                        let env = Env {
+                            window,
+                            shell,
+                            endpoint,
+                            runtime: &runtime,
+                        };
+                        check(cx, env, state_dir).await;
+                        if let Some(watch) = &activation_watch {
+                            watch.assert_inactive();
+                        }
+                    });
+                    std::future::poll_fn(|cx| {
+                        catch_unwind(AssertUnwindSafe(|| test.as_mut().poll(cx))).map_or_else(
+                            |panic| std::task::Poll::Ready(Err(panic)),
+                            |poll| poll.map(Ok),
+                        )
+                    })
+                    .await
+                };
+                drop(daemon);
+                if result.is_err() {
+                    std::process::exit(1);
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+}

@@ -167,6 +167,9 @@ impl Shell {
                     .child(self.settings_nav(cx))
             })
             .when(!self.settings_open(), |sidebar| self.tab_list(sidebar, cx))
+            .when(!collapsed && !self.settings_open(), |sidebar| {
+                sidebar.child(self.sessions_section(cx))
+            })
             .child(self.usage_footer())
             .child(self.settings_entry(cx))
             .when(!collapsed, |sidebar| sidebar.child(self.resize_handle(cx)))
