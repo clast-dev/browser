@@ -187,6 +187,28 @@ impl Journal {
     }
 }
 
+impl Journal {
+    /// Every retained event of `session`, oldest first, once the writer has
+    /// caught up.
+    pub(crate) async fn events(&self, session: &str) -> Result<Vec<JournalEvent>, ErrorBody> {
+        self.flush().await;
+        let mut all = Vec::new();
+        let mut cursor = None;
+        loop {
+            let Reply::JournalShow { events, next } =
+                self.read(Query::Show(session.to_owned(), cursor)).await?
+            else {
+                unreachable!("a show answers a page of events")
+            };
+            all.extend(events);
+            match next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(all),
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Session {
     values: Mutex<Values>,
@@ -459,12 +481,10 @@ impl Pending {
         retained: Option<Arc<secrets::Redactor>>,
     ) -> Option<Self> {
         let mut values = lock(&session.values);
-        let secret = if let Op::Workflow { secrets, .. } = op {
+        let secret = crate::workflow_secrets(op).and_then(|secrets| {
             values.remember_secrets(secrets.values());
             secrets::Redactor::new(secrets)
-        } else {
-            None
-        };
+        });
         let snapshots = lock(&session.snapshots);
         let snapshot = tab.and_then(|t| snapshots.get(t));
         let reference = |r: &str| snapshot.and_then(|s| s.refs.get(r)).cloned();
@@ -487,6 +507,7 @@ impl Pending {
             file_count: None,
             accept: None,
             steps: None,
+            name: None,
             outcome: JournalOutcome::Done,
             duration_ms: 0,
         };
@@ -509,6 +530,15 @@ impl Pending {
                         .collect(),
                 );
                 "workflow"
+            }
+            Op::RunSaved { name, vars, .. } => {
+                // What the replay types is remembered as a workflow's
+                // inputs are, so later events cannot show it.
+                for value in vars.values() {
+                    values.variable(value);
+                }
+                event.name = Some(name.clone()).filter(|n| crate::saved::valid_name(n));
+                "run_saved"
             }
             Op::Click { r#ref, .. } => {
                 event.target = reference(r#ref);
@@ -899,6 +929,7 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
     input_field(&mut event.url, false);
     target(&mut event.target);
     field(&mut event.key, false);
+    field(&mut event.name, false);
     for step in event.steps.iter_mut().flatten() {
         input_field(&mut step.url, false);
         target(&mut step.target);

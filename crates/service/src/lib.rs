@@ -12,7 +12,7 @@
 //! context there. Tab ids of a workspace's earlier browsers stay retired.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -33,7 +33,9 @@ use clast_browser_protocol::{
     ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine,
     monotonic_now_ms,
 };
-use clast_browser_protocol::{Contributor, LoadTimings, LongTask, Recording, TraceSummary};
+use clast_browser_protocol::{
+    Contributor, LoadTimings, LongTask, Recording, SecretValue, TraceSummary,
+};
 use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 use clast_browser_protocol::{
     Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep, Target, WorkflowReport,
@@ -57,6 +59,7 @@ mod identity;
 mod install;
 mod journal;
 mod lease;
+mod saved;
 
 pub use install::{Installer, Progress};
 mod notes;
@@ -1702,7 +1705,7 @@ impl<E: Engine> Service<E> {
                 Grant::Workspace(w, Access::Host)
                     if self.journal.recording() && receipt.is_ok() =>
                 {
-                    if let Op::Workflow { secrets, .. } = &op {
+                    if let Some(secrets) = workflow_secrets(&op) {
                         w.events.journal.remember_secrets(secrets.values());
                     }
                     None
@@ -1842,10 +1845,7 @@ impl<E: Engine> Service<E> {
         mut op: Op,
         dispatched: &Dispatch,
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
-        let workflow = match &op {
-            Op::Workflow { secrets, .. } => secrets::Redactor::new(secrets),
-            _ => None,
-        };
+        let workflow = workflow_secrets(&op).and_then(secrets::Redactor::new);
         let tab = tab_of(&mut op).map(|t| canonical_tab(t));
         let (mut result, mut notice) = self.run_op(grant, conn, op, dispatched).await;
         // The tab's retained values as of the answer, with the workflow's:
@@ -1902,6 +1902,19 @@ impl<E: Engine> Service<E> {
                     None,
                 );
             }
+            (
+                Grant::Owner,
+                Op::JournalSave {
+                    session,
+                    from,
+                    to,
+                    name,
+                    force,
+                },
+            ) => {
+                let saved = self.journal_save(&session, &from, &to, &name, force);
+                return (saved.await, None);
+            }
             (Grant::Owner, Op::EndSession { id }) => {
                 return (self.end_session(&id).await.map(|()| Reply::Done), None);
             }
@@ -1930,7 +1943,10 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("only the owner token reads the service's settings");
                 return (Err(denied), None);
             }
-            (Grant::Workspace(..), Op::JournalList | Op::JournalShow { .. }) => {
+            (
+                Grant::Workspace(..),
+                Op::JournalList | Op::JournalShow { .. } | Op::JournalSave { .. },
+            ) => {
                 return (
                     Err(forbidden("only the owner token reads the journal")),
                     None,
@@ -2091,7 +2107,8 @@ impl<E: Engine> Service<E> {
         let mutates = lease::mutates(&op);
         // A dialog refuses every change but its answer, and a tab's close.
         // A workflow is refused whole: it would stop at its first step.
-        let refused_by_dialog = (mutates || matches!(op, Op::Workflow { .. }))
+        let refused_by_dialog = (mutates
+            || matches!(op, Op::Workflow { .. } | Op::RunSaved { .. }))
             && !matches!(op, Op::AnswerDialog { .. } | Op::CloseTab { .. })
             && caps.contains(&Capability::Dialogs);
         let closes = matches!(op, Op::CloseTab { .. });
@@ -2230,6 +2247,152 @@ impl<E: Engine> Service<E> {
         err(ErrorCode::DialogOpen, &message)
     }
 
+    /// [`Op::JournalSave`]: the retained events of `session` from `from` to
+    /// `to`, written as the saved workflow `name`.
+    async fn journal_save(
+        &self,
+        session: &str,
+        from: &str,
+        to: &str,
+        name: &str,
+        force: bool,
+    ) -> Result<Reply, ErrorBody> {
+        let bad = |message: &str| err(ErrorCode::BadRequest, message);
+        if !saved::valid_name(name) {
+            return Err(bad(
+                "a workflow name is 1 to 64 of a-z, 0-9, _ and -, not starting with _ or -",
+            ));
+        }
+        let events = self.journal.events(session).await?;
+        let find = |id: &str| {
+            events
+                .iter()
+                .position(|e| e.id == id)
+                .ok_or_else(|| bad(&format!("no retained event {id} in session {session}")))
+        };
+        let (first, last) = (find(from)?, find(to)?);
+        if last < first {
+            return Err(bad("the --to event comes before the --from event"));
+        }
+        let saved =
+            saved::convert(&events[first..=last], name, session).map_err(|why| bad(&why))?;
+        let state = self.files_dir.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let path = saved::write(&state, &saved, force);
+            (path, saved)
+        })
+        .await
+        .map_err(|_| err(ErrorCode::Engine, "the workflow could not be written"))?;
+        match written {
+            (Ok(path), saved) => Ok(saved::saved_reply(&saved, &path)),
+            (Err(e), _) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(bad(&format!(
+                "a saved workflow named {name} exists; replace it with force"
+            ))),
+            (Err(e), _) => Err(err(
+                ErrorCode::Engine,
+                &format!("the workflow could not be written: {e}"),
+            )),
+        }
+    }
+
+    /// Runs `items` on the tab as one workflow, with its secrets redacted
+    /// from everything it answers and emits meanwhile.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_steps(
+        &self,
+        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        ws: &Arc<Ctx<E::Context>>,
+        epoch: u32,
+        conn: u64,
+        tab: String,
+        items: Vec<saved::Planned>,
+        secrets: BTreeMap<String, SecretValue>,
+    ) -> Result<Reply, Failure> {
+        let _counted = Counted::enter(&entry.workflows);
+        // A sleep step runs no call, and the page must run meanwhile.
+        let _ = ws.wake(&TabId(tab.clone())).await;
+        let redactor = secrets::Redactor::new(&secrets);
+        // Held until the report is built: events meanwhile, and a
+        // moment after, are redacted too.
+        let _redacting = redactor.clone().map(|r| entry.events.secrets.hold(r));
+        let client = client_tab(tab.clone(), epoch);
+        // Not while the tab is recorded, nor while a recording starts
+        // or stops; and its logs stay redacted.
+        let _running = match &redactor {
+            None => None,
+            Some(r) => {
+                let _ordered = entry.events.tab_secrets.recording.lock().await;
+                Some(entry.events.tab_secrets.run(&client, r)?)
+            }
+        };
+        let mark = entry.leases.mark(&client);
+        // Input steps also wait for a hold or a picker, as direct
+        // calls do; reads and navigation do not.
+        let held = |input: bool, press: Option<&Chord>| {
+            entry.leases.check_since(conn, &client, mark)?;
+            if input {
+                entry.check_input(conn, &client)?;
+            }
+            if let Some(chord) = press {
+                entry.holds.check_press(conn, &client, chord)?;
+            }
+            Ok(())
+        };
+        let tab = TabId(tab);
+        let caps = self.caps(entry);
+        let snapshot = |snap: &clast_browser_engine::PageSnapshot| {
+            if self.journal.recording() {
+                entry.events.journal.snapshot(&client, snap, false);
+            }
+        };
+        let ran = Box::pin(workflow::run_planned(
+            ws.as_ref(),
+            &caps,
+            &tab,
+            &held,
+            &entry.holds,
+            &client,
+            items,
+            &secrets,
+            &snapshot,
+        ))
+        .await;
+        let failed = ran.failed.map(|(step, failure)| FailedStep {
+            step,
+            error: self.failed(failure),
+        });
+        let skipped = ran
+            .skipped
+            .into_iter()
+            .map(|(step, error)| FailedStep { step, error })
+            .collect();
+        let extracted = ran
+            .extracted
+            .into_iter()
+            .map(|read| Extracted {
+                step: read.step,
+                text: self.untrusted(&read.url, read.text),
+                truncated: read.truncated,
+            })
+            .collect();
+        let info = ws.tab_info(&tab).await.ok();
+        let evidence = self.capture(entry, ws, epoch, &tab, redactor.clone()).await;
+        let report = WorkflowReport {
+            passed: ran.passed,
+            failed,
+            skipped,
+            not_executed: ran.not_executed,
+            extracted,
+            title: info
+                .as_ref()
+                .map(|i| self.untrusted(&i.url, i.title.clone())),
+            url: info.map(|i| i.url),
+            evidence,
+        };
+        // Service::run redacts the report.
+        Ok(Reply::Workflow(Box::new(report)))
+    }
+
     async fn execute(
         &self,
         entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
@@ -2245,6 +2408,7 @@ impl<E: Engine> Service<E> {
             | Op::ListSessions
             | Op::JournalList
             | Op::JournalShow { .. }
+            | Op::JournalSave { .. }
             | Op::ReportContext { .. }
             | Op::EndSession { .. }
             | Op::CancelEnd { .. }
@@ -2763,89 +2927,20 @@ impl<E: Engine> Service<E> {
                 secrets,
             } => {
                 workflow::check(&steps, &secrets)?;
-                let _counted = Counted::enter(&entry.workflows);
-                // A sleep step runs no call, and the page must run meanwhile.
-                let _ = ws.wake(&TabId(tab.clone())).await;
-                let redactor = secrets::Redactor::new(&secrets);
-                // Held until the report is built: events meanwhile, and a
-                // moment after, are redacted too.
-                let _redacting = redactor.clone().map(|r| entry.events.secrets.hold(r));
-                let client = client_tab(tab.clone(), epoch);
-                // Not while the tab is recorded, nor while a recording starts
-                // or stops; and its logs stay redacted.
-                let _running = match &redactor {
-                    None => None,
-                    Some(r) => {
-                        let _ordered = entry.events.tab_secrets.recording.lock().await;
-                        Some(entry.events.tab_secrets.run(&client, r)?)
-                    }
-                };
-                let mark = entry.leases.mark(&client);
-                // Input steps also wait for a hold or a picker, as direct
-                // calls do; reads and navigation do not.
-                let held = |input: bool, press: Option<&Chord>| {
-                    entry.leases.check_since(conn, &client, mark)?;
-                    if input {
-                        entry.check_input(conn, &client)?;
-                    }
-                    if let Some(chord) = press {
-                        entry.holds.check_press(conn, &client, chord)?;
-                    }
-                    Ok(())
-                };
-                let tab = TabId(tab);
-                let caps = self.caps(entry);
-                let snapshot = |snap: &clast_browser_engine::PageSnapshot| {
-                    if self.journal.recording() {
-                        entry.events.journal.snapshot(&client, snap, false);
-                    }
-                };
-                let ran = Box::pin(workflow::run(
-                    ws.as_ref(),
-                    &caps,
-                    &tab,
-                    &held,
-                    &entry.holds,
-                    &client,
-                    steps,
-                    &secrets,
-                    &snapshot,
-                ))
-                .await;
-                let failed = ran.failed.map(|(step, failure)| FailedStep {
-                    step,
-                    error: self.failed(failure),
-                });
-                let skipped = ran
-                    .skipped
-                    .into_iter()
-                    .map(|(step, error)| FailedStep { step, error })
-                    .collect();
-                let extracted = ran
-                    .extracted
-                    .into_iter()
-                    .map(|read| Extracted {
-                        step: read.step,
-                        text: self.untrusted(&read.url, read.text),
-                        truncated: read.truncated,
-                    })
-                    .collect();
-                let info = ws.tab_info(&tab).await.ok();
-                let evidence = self.capture(entry, ws, epoch, &tab, redactor.clone()).await;
-                let report = WorkflowReport {
-                    passed: ran.passed,
-                    failed,
-                    skipped,
-                    not_executed: ran.not_executed,
-                    extracted,
-                    title: info
-                        .as_ref()
-                        .map(|i| self.untrusted(&i.url, i.title.clone())),
-                    url: info.map(|i| i.url),
-                    evidence,
-                };
-                // Service::run redacts the report.
-                Ok(Reply::Workflow(Box::new(report)))
+                let items = steps.into_iter().map(saved::Planned::from).collect();
+                self.run_steps(entry, ws, epoch, conn, tab, items, secrets)
+                    .await
+            }
+            Op::RunSaved {
+                tab,
+                name,
+                vars,
+                secrets,
+            } => {
+                let saved = saved::load(&self.files_dir, &name)?;
+                let items = saved::plan(saved, &vars, &secrets)?;
+                self.run_steps(entry, ws, epoch, conn, tab, items, secrets)
+                    .await
             }
             Op::Evidence { handle } => lock(&entry.evidence)
                 .get(epoch, &handle)
@@ -4804,6 +4899,14 @@ pub(crate) struct Dispatch {
 /// slower engine leaves the event with role and name only.
 const DESCRIBE_DEADLINE: Duration = Duration::from_millis(500);
 
+/// The secrets a workflow, or a replay of a saved one, sends.
+pub(crate) fn workflow_secrets(op: &Op) -> Option<&BTreeMap<String, SecretValue>> {
+    match op {
+        Op::Workflow { secrets, .. } | Op::RunSaved { secrets, .. } => Some(secrets),
+        _ => None,
+    }
+}
+
 /// The tab an operation names.
 fn tab_of(op: &mut Op) -> Option<&mut String> {
     match op {
@@ -4837,6 +4940,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::ChromiumRecordStart { tab }
         | Op::ChromiumRecordStop { tab }
         | Op::Workflow { tab, .. }
+        | Op::RunSaved { tab, .. }
         | Op::Takeover { tab }
         | Op::HandBack { tab }
         | Op::NoteCreate { tab, .. }
@@ -4850,6 +4954,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::ListSessions
         | Op::JournalList
         | Op::JournalShow { .. }
+        | Op::JournalSave { .. }
         | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
@@ -4908,6 +5013,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ChromiumRecordStart { tab }
         | Op::ChromiumRecordStop { tab }
         | Op::Workflow { tab, .. }
+        | Op::RunSaved { tab, .. }
         | Op::NoteCreate { tab, .. }
         | Op::SetNoteMarkers { tab, .. }
         // Selecting a sleeping view wakes it, which reloads the page.
@@ -4926,6 +5032,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ListSessions
         | Op::JournalList
         | Op::JournalShow { .. }
+        | Op::JournalSave { .. }
         | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
@@ -4984,6 +5091,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::ListSessions
         | Op::JournalList
         | Op::JournalShow { .. }
+        | Op::JournalSave { .. }
         | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
@@ -4991,6 +5099,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::ReviveSession { .. }
         | Op::ResumeSession { .. }
         | Op::Workflow { .. }
+        | Op::RunSaved { .. }
         | Op::Evidence { .. }
         | Op::NoteSend { .. }
         | Op::NoteList { .. }

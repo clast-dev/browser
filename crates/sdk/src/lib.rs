@@ -287,6 +287,18 @@ pub struct TabInfo {
     pub can_go_forward: bool,
 }
 
+/// What [`Client::journal_save`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedWorkflow {
+    /// The file, on the service's machine.
+    pub path: String,
+    pub steps: u32,
+    /// The `value_N` variables a replay needs.
+    pub variables: Vec<String>,
+    /// The `secret_N` references a replay needs.
+    pub secrets: Vec<String>,
+}
+
 /// PNG bytes and the tab-local page revision they show.
 #[derive(Debug, Clone)]
 pub struct Screenshot {
@@ -591,6 +603,41 @@ impl Client {
             .await?
         {
             Reply::JournalShow { events, next } => Ok((events, next)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: saves the retained events of `session` from event id
+    /// `from` to `to` as the replayable workflow `name`.
+    pub async fn journal_save(
+        &mut self,
+        session: &str,
+        from: &str,
+        to: &str,
+        name: &str,
+        force: bool,
+    ) -> Result<SavedWorkflow> {
+        match self
+            .request(Op::JournalSave {
+                session: session.to_owned(),
+                from: from.to_owned(),
+                to: to.to_owned(),
+                name: name.to_owned(),
+                force,
+            })
+            .await?
+        {
+            Reply::JournalSaved {
+                path,
+                steps,
+                variables,
+                secrets,
+            } => Ok(SavedWorkflow {
+                path,
+                steps,
+                variables,
+                secrets,
+            }),
             other => Err(unexpected(other)),
         }
     }
@@ -1279,6 +1326,32 @@ impl Client {
             .request(Op::Workflow {
                 tab: tab.0.clone(),
                 steps: steps.into_iter().map(Into::into).collect(),
+                secrets,
+            })
+            .await?
+        {
+            Reply::Workflow(report) => Ok(*report),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Runs the workflow saved as `name` on the tab, without an agent: its
+    /// report is a [`Client::workflow`]'s. `vars` gives each `value_N` its
+    /// text, `secrets` each `secret_N` its value (shown as `[secret]`
+    /// everywhere, as a workflow's are). A variable left out stops the run at
+    /// the step that needs it, as a failed step.
+    pub async fn run_saved(
+        &mut self,
+        tab: &Tab,
+        name: &str,
+        vars: BTreeMap<String, String>,
+        secrets: BTreeMap<String, SecretValue>,
+    ) -> Result<WorkflowReport> {
+        match self
+            .request(Op::RunSaved {
+                tab: tab.0.clone(),
+                name: name.to_owned(),
+                vars,
                 secrets,
             })
             .await?

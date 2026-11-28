@@ -391,6 +391,16 @@ impl Context for FakeContext {
                 r#ref: page.button_ref(),
                 more: false,
             })),
+            // Another element than the button, and a selector two elements
+            // match: for saved workflows whose candidates disagree.
+            "twin" => Ok(Some(Located {
+                r#ref: "e900".into(),
+                more: false,
+            })),
+            "twins" => Ok(Some(Located {
+                r#ref: page.button_ref(),
+                more: true,
+            })),
             s if s.contains("((") => Err(EngineError::InvalidSelector(s.into())),
             _ => Ok(None),
         })?
