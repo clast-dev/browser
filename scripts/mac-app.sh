@@ -11,6 +11,9 @@
 # serve` for auto-start. The
 # third-party notices go to Contents/Resources. The app is ad-hoc signed for
 # local use only; see the shell README for what distribution would need.
+# Installing also links ~/.local/bin/clast-browser to the installed
+# `clast-browser`, the path Settings > Agents registers with Claude Code and
+# Codex, so updating the app updates what agents run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -35,6 +38,11 @@ export MACOSX_DEPLOYMENT_TARGET=$min_macos
 # Name the output directory and target, so no environment or Cargo config
 # can send the build somewhere other than where the copies below read.
 export CARGO_TARGET_DIR="$PWD/target"
+# The build id `clast-browser --version` prints: the commit, `-dirty` when the
+# tree has changes (untracked files included).
+build=$(git rev-parse --short HEAD)
+[ -z "$(git status --porcelain)" ] || build="$build-dirty"
+export CLAST_BROWSER_BUILD=$build
 triple=aarch64-apple-darwin
 bin="target/$triple/release"
 

@@ -23,6 +23,7 @@ use gpui_kit_assets::IconName;
 
 use super::login::{self, LoginItem};
 use super::{Command, Shell, sidebar, theme};
+use crate::agents::{self, Action, Agent, Report, Status};
 use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
 
 /// How often an open view looks for hand edits to the files.
@@ -53,8 +54,20 @@ pub(super) struct SettingsUi {
     pub(super) restart: Restart,
     /// Start at login, as the system last reported it.
     login: LoginItem,
+    agents: AgentApps,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
+}
+
+/// The coding agents' MCP entries, as their CLIs last reported.
+#[derive(Default)]
+struct AgentApps {
+    /// `None` until the first read finishes.
+    reports: Option<Vec<Report>>,
+    /// A CLI call is running; the buttons wait for it.
+    busy: bool,
+    /// The last change's failure.
+    error: Option<String>,
 }
 
 /// Where Restart browser stands.
@@ -184,7 +197,49 @@ impl Shell {
         self.settings = Some(self.settings_ui(state_dir, window, cx));
         // The service's own values show which file values wait for a restart.
         self.send(Command::Settings, cx);
+        self.agent_apps(None, cx);
         cx.notify();
+    }
+
+    /// Reads every agent's state, after first running `change` (an agent
+    /// and what to do to its entry). The agents' CLIs run on the background
+    /// executor, never on the UI thread.
+    fn agent_apps(&mut self, change: Option<(Agent, Action)>, cx: &mut Context<Self>) {
+        let Some(ui) = &mut self.settings else {
+            return;
+        };
+        if ui.agents.busy {
+            return;
+        }
+        ui.agents.busy = true;
+        ui.agents.error = None;
+        cx.spawn(async move |shell, cx| {
+            let (error, reports) = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(env) = agents::Env::from_process() else {
+                        return (Some("HOME is not set".to_owned()), Vec::new());
+                    };
+                    let error = change.and_then(|(agent, action)| {
+                        agents::act(agent, action, &env)
+                            .err()
+                            .map(|e| format!("{} {}: {e}", action.label(), agent.label()))
+                    });
+                    (error, Agent::ALL.map(|a| agents::report(a, &env)).to_vec())
+                })
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                if let Some(ui) = &mut shell.settings {
+                    ui.agents = AgentApps {
+                        reports: Some(reports),
+                        busy: false,
+                        error,
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Restart browser: stops the service, sparing only this window's own
@@ -345,6 +400,7 @@ impl Shell {
             read: [None; 2],
             restart: Restart::Idle,
             login: login::status(),
+            agents: AgentApps::default(),
             _subscriptions: subscriptions,
             _poll: poll,
         };
@@ -436,10 +492,34 @@ impl Shell {
         cx.notify();
     }
 
+    /// Shows the Agents section. For the native shell checks.
+    #[doc(hidden)]
+    pub fn show_agent_apps(&mut self, cx: &mut Context<Self>) {
+        self.select_settings_section(Section::Agents, cx);
+    }
+
+    /// The agents' states once read, and no change is running. For the
+    /// native shell checks.
+    #[doc(hidden)]
+    pub fn agent_reports(&self) -> Option<Vec<Report>> {
+        let apps = &self.settings.as_ref()?.agents;
+        apps.reports.clone().filter(|_| !apps.busy)
+    }
+
+    /// Runs `action` on `agent` as its button does. For the native shell
+    /// checks.
+    #[doc(hidden)]
+    pub fn change_agent(&mut self, agent: Agent, action: Action, cx: &mut Context<Self>) {
+        self.agent_apps(Some((agent, action)), cx);
+    }
+
     fn select_settings_section(&mut self, section: Section, cx: &mut Context<Self>) {
         if let Some(ui) = &mut self.settings {
             ui.section = section;
             self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            if section == Section::Agents {
+                self.agent_apps(None, cx);
+            }
             cx.notify();
         }
     }
@@ -585,6 +665,9 @@ impl Shell {
                     .map(|page| {
                         if section == Section::AgentCursor {
                             page.child(self.cursor_controls(ui, cx))
+                        } else if section == Section::Agents {
+                            page.child(self.agent_apps_card(ui, cx))
+                                .child(self.service_controls(ui, section, cx))
                         } else {
                             page.child(self.service_controls(ui, section, cx))
                         }
@@ -687,6 +770,76 @@ impl Shell {
             ui.errors.get(LOGIN).cloned(),
             control.into_any_element(),
         )
+    }
+
+    /// One row for each coding agent: its state, and the changes it allows.
+    fn agent_apps_card(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
+        let apps = &ui.agents;
+        let rows = match &apps.reports {
+            Some(reports) => reports
+                .iter()
+                .map(|report| {
+                    let (hint, problems) = agent_text(report);
+                    let buttons = report.actions().into_iter().map(|action| {
+                        let agent = report.agent;
+                        let button =
+                            Button::new(SharedString::from(format!("agent-{agent:?}-{action:?}")))
+                                .small()
+                                .label(action.label())
+                                .disabled(apps.busy)
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    shell.agent_apps(Some((agent, action)), cx);
+                                }));
+                        if action == Action::Remove {
+                            button
+                        } else {
+                            button.primary()
+                        }
+                    });
+                    setting_row(
+                        report.agent.label(),
+                        Some(hint),
+                        None,
+                        problems,
+                        div().flex().gap_2().children(buttons).into_any_element(),
+                    )
+                })
+                .collect(),
+            None => vec![setting_row(
+                "Checking agents…",
+                None,
+                None,
+                None,
+                div().into_any_element(),
+            )],
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(theme::TEXT_XS)
+                    .text_color(theme::FG_3)
+                    .child("AGENT APPS"),
+            )
+            .child(card().children(rows).children(apps.error.clone().map(|error| {
+                div()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .text_size(theme::TEXT_XS)
+                    .text_color(theme::NEGATIVE)
+                    .child(error)
+            })))
+            .child(
+                div()
+                    .text_size(theme::TEXT_XS)
+                    .text_color(theme::FG_3)
+                    .child(
+                        "Connect registers this app's clast-browser mcp with the agent through its own CLI.",
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Restart browser, offered while a saved value waits for a restart.
@@ -849,6 +1002,41 @@ impl Shell {
             control.into_any_element(),
         )
     }
+}
+
+/// An agent row's status line, with the bundled build, and what is wrong.
+fn agent_text(report: &Report) -> (String, Option<String>) {
+    let (status, problems) = match &report.status {
+        Status::NotDetected => (
+            format!("Not detected: {} is not on PATH", report.agent.label()),
+            None,
+        ),
+        Status::NotRegistered => ("Not registered".to_owned(), None),
+        Status::Current => ("Connected".to_owned(), None),
+        Status::NeedsFix(problems) => (
+            "Registered, but wrong".to_owned(),
+            Some(
+                problems
+                    .iter()
+                    .map(agents::Problem::describe)
+                    .collect::<Vec<_>>()
+                    .join(". "),
+            ),
+        ),
+        Status::Unknown(why) => (format!("Could not read its entry: {why}"), None),
+    };
+    let detected = report.status != Status::NotDetected;
+    let mut hint = status;
+    if detected && let Some(build) = &report.build {
+        hint.push_str(&format!(" · bundled build {build}"));
+    }
+    if detected && !report.link_ready {
+        hint.push_str(&format!(
+            " · {} is missing; install the app with scripts/mac-app.sh --install",
+            report.link.display()
+        ));
+    }
+    (hint, problems)
 }
 
 fn card() -> gpui::Div {

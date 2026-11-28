@@ -67,3 +67,14 @@ fn serve_names_itself_in_its_usage() {
         "{stderr}"
     );
 }
+
+/// The app's install script links `clast-browser` and asks the link which
+/// build it runs, so the build id is the whole of `--version`'s output.
+#[test]
+fn version_prints_the_build_id() {
+    let out = clast_browser(&["--version"], "");
+    let build = option_env!("CLAST_BROWSER_BUILD").unwrap_or(env!("CARGO_PKG_VERSION"));
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{build}\n"));
+    assert!(!clast_browser(&["--version", "x"], "").status.success());
+}

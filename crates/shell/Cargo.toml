@@ -10,12 +10,12 @@ publish.workspace = true
 [target.'cfg(unix)'.dependencies]
 clast-browser-cursor.workspace = true
 clast-browser-sdk.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 url = "=2.5.9"
 
 [target.'cfg(unix)'.dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
