@@ -1,7 +1,7 @@
 //! `settings.toml` in the service's state directory: the settings
 //! `clast-browser config` edits. The daemon reads its settings at start.
 //! The hosted view reads `view.cursor_ref_actions` for each ref action, and
-//! the service reads `view.watch_fps` for each `watch`.
+//! the service reads `view.watch_fps` and `view.drive_fps` for each `watch`.
 //!
 //! ```toml
 //! [tabs]
@@ -27,6 +27,7 @@
 //! [view]
 //! cursor_ref_actions = "on"  # or "off": show the cursor only for pointer input
 //! watch_fps = 5              # frames a second a watched tab sends at most; 1 to 30
+//! drive_fps = 60             # the same while the person drives it; 1 to 60
 //! ```
 //!
 //! The sections are `sessions`, `tabs`, `journal`, `view`, `newtab` and
@@ -64,6 +65,7 @@ pub enum Key {
     ServiceExitIdleAfter,
     CursorRefActions,
     WatchFps,
+    DriveFps,
     JournalRecord,
     JournalRetention,
     JournalMaxSize,
@@ -72,7 +74,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 16] = [
+    pub const ALL: [Key; 17] = [
         Key::FreezeAfter,
         Key::UnloadIdleAfter,
         Key::EngineSleepAfter,
@@ -84,6 +86,7 @@ impl Key {
         Key::ServiceExitIdleAfter,
         Key::CursorRefActions,
         Key::WatchFps,
+        Key::DriveFps,
         Key::JournalRecord,
         Key::JournalRetention,
         Key::JournalMaxSize,
@@ -105,6 +108,7 @@ impl Key {
             Key::ServiceExitIdleAfter => "service.exit_idle_after",
             Key::CursorRefActions => "view.cursor_ref_actions",
             Key::WatchFps => "view.watch_fps",
+            Key::DriveFps => "view.drive_fps",
             Key::JournalRecord => "journal.record",
             Key::JournalRetention => "journal.retention",
             Key::JournalMaxSize => "journal.max_size",
@@ -125,7 +129,7 @@ impl Key {
             Key::ScanPorts => "--scan-ports",
             Key::PortRange => "--port-range",
             Key::ServiceExitIdleAfter => "--service-exit-idle-after",
-            Key::CursorRefActions | Key::WatchFps => return None,
+            Key::CursorRefActions | Key::WatchFps | Key::DriveFps => return None,
             Key::JournalRecord => "--journal-record",
             Key::JournalRetention => "--journal-retention",
             Key::JournalMaxSize => "--journal-max-size",
@@ -146,7 +150,7 @@ impl Key {
             Key::ScanPorts => "CLAST_BROWSER_SCAN_PORTS",
             Key::PortRange => "CLAST_BROWSER_PORT_RANGE",
             Key::ServiceExitIdleAfter => "CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER",
-            Key::CursorRefActions | Key::WatchFps => return None,
+            Key::CursorRefActions | Key::WatchFps | Key::DriveFps => return None,
             Key::JournalRecord => "CLAST_BROWSER_JOURNAL_RECORD",
             Key::JournalRetention => "CLAST_BROWSER_JOURNAL_RETENTION",
             Key::JournalMaxSize => "CLAST_BROWSER_JOURNAL_MAX_SIZE",
@@ -167,6 +171,7 @@ impl Key {
             Key::PortRange => "3000-9999",
             Key::ServiceExitIdleAfter => "30m",
             Key::WatchFps => "5",
+            Key::DriveFps => "60",
             Key::JournalRecord => "all",
             Key::JournalRetention => "7d",
             Key::JournalMaxSize => "512MiB",
@@ -193,12 +198,8 @@ impl Key {
                 _ => Err(format!("wants a time from 1h to 30d; got {text:?}")),
             },
             Key::MaxLoaded => parse_count(text).map(Parsed::Count),
-            Key::WatchFps => match text.parse::<usize>() {
-                Ok(n) if (1..=WATCH_FPS_MAX).contains(&n) => Ok(Parsed::Count(Some(n))),
-                _ => Err(format!(
-                    "wants a whole number from 1 to {WATCH_FPS_MAX}; got {text:?}"
-                )),
-            },
+            Key::WatchFps => parse_fps(text, WATCH_FPS_MAX),
+            Key::DriveFps => parse_fps(text, DRIVE_FPS_MAX),
             Key::ScanPorts | Key::CursorRefActions | Key::JournalFullUrls | Key::AutoAllowJoin => {
                 match text {
                     "on" => Ok(Parsed::Switch(true)),
@@ -225,6 +226,18 @@ impl Key {
 
 /// The most frames a second `view.watch_fps` allows.
 pub const WATCH_FPS_MAX: usize = 30;
+
+/// The most frames a second `view.drive_fps` allows.
+pub const DRIVE_FPS_MAX: usize = 60;
+
+fn parse_fps(text: &str, max: usize) -> Result<Parsed, String> {
+    match text.parse::<usize>() {
+        Ok(n) if (1..=max).contains(&n) => Ok(Parsed::Count(Some(n))),
+        _ => Err(format!(
+            "wants a whole number from 1 to {max}; got {text:?}"
+        )),
+    }
+}
 
 const KEEP_SETTLED_MIN: Duration = Duration::from_secs(3600);
 const KEEP_SETTLED_MAX: Duration = Duration::from_secs(30 * 86400);

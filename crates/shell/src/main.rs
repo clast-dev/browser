@@ -3,6 +3,9 @@ fn main() {
     use clast_browser_shell::instance::{Claim, Request, claim};
 
     let request = Request::from_args(std::env::args_os().skip(1));
+    // Started by the service, which hands it workspaces only through the
+    // instance socket: without one it would run for nothing.
+    let engine_host = std::env::args_os().any(|arg| arg == "--engine-host");
     let endpoint = clast_browser_sdk::Endpoint::from_env();
     // One shell per service: a later launch hands over and exits. A launch
     // that reopens a given workspace by its host token runs on its own,
@@ -12,7 +15,7 @@ fn main() {
         .ok()
         .filter(|endpoint| endpoint.host_token.is_none())
         .map(|endpoint| endpoint.socket.clone());
-    let instance = match service.map(|socket| claim(&socket, request)) {
+    let instance = match service.map(|socket| claim(&socket, request.clone())) {
         Some(Ok(Claim::Handed)) => return,
         Some(Ok(Claim::First(instance))) => Some(instance),
         Some(Err(error)) => {
@@ -32,6 +35,10 @@ fn main() {
             .inspect_err(|error| eprintln!("could not take later launches: {error}"))
             .ok()
     });
+    if engine_host && launches.is_none() {
+        eprintln!("an engine host without its instance socket exits");
+        return;
+    }
     let handle = runtime.handle().clone();
     let app = gpui_platform::application().with_assets(clast_browser_shell::ShellAssets);
     // Without a window the app starts as an accessory: no Dock icon, and it

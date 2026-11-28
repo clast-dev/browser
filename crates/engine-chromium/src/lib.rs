@@ -26,11 +26,11 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, Carried, Chord, CloseReason, ConsoleMessage, Context, Described,
-    Dialog, DialogKind, ElementShot, Engine, EngineError, HeldKey, Located, NetworkRequest,
-    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, ResponseBody, Result,
-    Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TabStats, TraceSummary, UploadFile, Usage, anchor_expression,
-    describe_expression, from_page_json,
+    Dialog, DialogKind, DriveInput, ElementShot, Engine, EngineError, FrameStream, HeldKey,
+    Located, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording,
+    ResponseBody, Result, Screenshot, SelectedOption, StreamFrame, TabEvent, TabEventKind, TabId,
+    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, TraceSummary, UploadFile,
+    Usage, anchor_expression, describe_expression, from_page_json,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -72,6 +72,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Takeover,
     Capability::Describe,
     Capability::Stats,
+    Capability::Drive,
 ];
 
 use cdp::{Browser, Cdp, CdpError, Routed};
@@ -676,6 +677,9 @@ struct Tab {
     tracing: std::sync::atomic::AtomicBool,
     /// The running recording, if any; unloading would end it.
     recording: Mutex<Option<Recorder>>,
+    /// A frame stream ([`Context::frames`]) runs; it and a recording share
+    /// the tab's one screencast.
+    streaming: AtomicBool,
     /// The running element pick, if any ([`pick`]).
     picking: std::sync::Mutex<Option<pick::Picking>>,
     /// Starts and cancels of a pick take turns ([`pick`]).
@@ -1504,6 +1508,7 @@ impl Shared {
             frozen: Mutex::default(),
             tracing: Default::default(),
             recording: Mutex::default(),
+            streaming: AtomicBool::default(),
             picking: Default::default(),
             pick_gate: Mutex::default(),
             held: Default::default(),
@@ -3408,6 +3413,11 @@ impl Context for ChromiumContext {
                 "this tab is already recording; stop that recording first".into(),
             ));
         }
+        if tab.streaming.load(Ordering::Relaxed) {
+            return Err(EngineError::Busy(
+                "a person is driving this tab; record it once they hand it back".into(),
+            ));
+        }
         let movie = movie::Movie::create(out, MAX_RECORDING)
             .map_err(|e| EngineError::Engine(format!("recording file {}: {e}", out.display())))?;
         // Routed before the screencast starts, so the first frame is kept.
@@ -3442,6 +3452,107 @@ impl Context for ChromiumContext {
         Ok(())
     }
 
+    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<()> {
+        let tab = self.tab(tab).await?;
+        let busy = Arc::clone(&tab.busy).lock_owned().await;
+        tab.mark_input();
+        let mouse = "Input.dispatchMouseEvent";
+        match input {
+            DriveInput::Click { at: [x, y], count } => {
+                let button = |kind| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": count });
+                self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
+                    .await?;
+                // A press is always followed by a release, so a dropped
+                // click never leaves the button down in the page.
+                let release = Undo::new(&self.cdp, &tab, mouse, button("mouseReleased"));
+                self.call(&tab, mouse, button("mousePressed")).await?;
+                release.disarm();
+                self.call(&tab, mouse, button("mouseReleased")).await?;
+            }
+            DriveInput::Wheel([x, y], [dx, dy]) => {
+                let wheel =
+                    json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy });
+                self.call(&tab, mouse, wheel).await?;
+            }
+            DriveInput::Text(text) => {
+                self.call(&tab, "Input.insertText", json!({ "text": text }))
+                    .await?;
+            }
+            DriveInput::Key(chord) => return self.press_keys(&tab, chord, busy).await,
+        }
+        Ok(())
+    }
+
+    async fn frames(&self, tab: &TabId) -> Result<FrameStream> {
+        let tab = self.tab(tab).await?;
+        // Held until the screencast runs: a recording start waits for it.
+        let recording = tab.recording.lock().await;
+        if recording.is_some() || tab.streaming.swap(true, Ordering::Relaxed) {
+            return Err(EngineError::Busy(
+                "this tab's screencast is in use by a recording or another stream".into(),
+            ));
+        }
+        // Until the stream's task takes over, a failed or dropped start
+        // stops the screencast and frees the tab for another.
+        let streaming = ClearOnDrop(&tab.streaming);
+        let stop = Undo::new(&self.cdp, &tab, "Page.stopScreencast", json!({}));
+        // Routed before the screencast starts, so the first frame is kept.
+        let routed = self.cdp.route(&tab.session, "Page.screencastFrame");
+        self.call(
+            &tab,
+            "Page.startScreencast",
+            json!({
+                "format": "jpeg",
+                "quality": RECORDING_QUALITY,
+                "maxWidth": RECORDING_MAX_SIDE,
+                "maxHeight": RECORDING_MAX_SIDE,
+            }),
+        )
+        .await?;
+        drop(recording);
+        stop.disarm();
+        // The task clears the mark when the stream ends.
+        std::mem::forget(streaming);
+        let (sender, frames) = tokio::sync::watch::channel(None);
+        tokio::spawn(stream_frames(
+            self.cdp.clone(),
+            Arc::downgrade(&tab.0),
+            tab.session.clone(),
+            routed,
+            sender,
+        ));
+        Ok(frames)
+    }
+
+    async fn viewport(&self, tab: &TabId) -> Result<[f64; 2]> {
+        let tab = self.tab(tab).await?;
+        // `innerWidth` counts a scrollbar, as the screenshot shows it; an
+        // isolated world's reads are the page's, out of its scripts' reach.
+        let context = self.isolated_world(&tab).await?;
+        let reply = self
+            .call(
+                &tab,
+                "Runtime.evaluate",
+                json!({
+                    "expression": "[innerWidth, innerHeight]",
+                    "contextId": context,
+                    "returnByValue": true,
+                }),
+            )
+            .await;
+        if reply.is_err() {
+            self.forget_world(&tab).await;
+        }
+        let reply = reply?;
+        let size = |i: usize| reply.pointer(&format!("/result/value/{i}"))?.as_f64();
+        match (size(0), size(1)) {
+            (Some(width), Some(height)) => Ok([width, height]),
+            _ => Err(EngineError::Engine(
+                "the viewport size could not be read".into(),
+            )),
+        }
+    }
+
     async fn record_stop(&self, tab: &TabId) -> Result<Recording> {
         let tab = self.tab(tab).await?;
         let recorder = tab
@@ -3458,6 +3569,57 @@ impl Context for ChromiumContext {
             .done
             .await
             .map_err(|e| EngineError::Engine(format!("recording: {e}")))?
+    }
+}
+
+/// Hands screencast frames to `sender`, the newest replacing any unread,
+/// until the receiver is dropped or the tab is gone; then stops the
+/// screencast. Each frame is acknowledged once taken: Chromium sends the
+/// next only after that.
+async fn stream_frames(
+    cdp: Arc<Cdp>,
+    tab: Weak<Tab>,
+    session: String,
+    mut routed: Routed,
+    sender: tokio::sync::watch::Sender<Option<StreamFrame>>,
+) {
+    loop {
+        let frame = tokio::select! {
+            frame = routed.rx.recv() => frame,
+            () = sender.closed() => None,
+        };
+        let Some(frame) = frame else { break };
+        let Some(revision) = tab.upgrade().map(|t| t.revision.get()) else {
+            break;
+        };
+        if let Some(id) = frame.get("sessionId").and_then(Value::as_i64) {
+            cdp.send_and_forget(
+                Some(&session),
+                "Page.screencastFrameAck",
+                json!({ "sessionId": id }),
+            );
+        }
+        let jpeg = frame
+            .get("data")
+            .and_then(Value::as_str)
+            .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok());
+        let size = |key| frame.pointer(&format!("/metadata/{key}"))?.as_f64();
+        if let (Some(jpeg), Some(width), Some(height)) =
+            (jpeg, size("deviceWidth"), size("deviceHeight"))
+        {
+            sender.send_replace(Some(StreamFrame {
+                jpeg,
+                css_size: [width, height],
+                revision,
+            }));
+        }
+    }
+    drop(routed);
+    if let Some(tab) = tab.upgrade() {
+        let _ = cdp
+            .call(Some(&session), "Page.stopScreencast", json!({}))
+            .await;
+        tab.streaming.store(false, Ordering::Relaxed);
     }
 }
 
@@ -3599,8 +3761,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// No call holds the tab (calls keep their own reference while they run),
-/// none has needed its page for `idle`, no trace or recording runs in it,
-/// and no key is held down in it nor dialog open: unloading would drop them.
+/// none has needed its page for `idle`, no trace, recording or frame stream
+/// runs in it, and no key is held down in it nor dialog open: unloading
+/// would drop them.
 fn unused(tab: &Arc<Tab>, idle: Duration) -> bool {
     unused_but(tab, idle, 0)
 }
@@ -3612,6 +3775,7 @@ fn unused_but(tab: &Arc<Tab>, idle: Duration, others: usize) -> bool {
         && lock_held(tab).is_empty()
         && tab.idle_for(Instant::now()) >= idle
         && !tab.tracing.load(Ordering::Relaxed)
+        && !tab.streaming.load(Ordering::Relaxed)
         && tab.recording.try_lock().is_ok_and(|r| r.is_none())
         && tab.revision.dialog().borrow().is_none()
 }

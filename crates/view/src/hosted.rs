@@ -295,6 +295,15 @@ impl HostedViews {
         self.tabs.lock().unwrap().get(id).cloned()
     }
 
+    /// The tabs that have a live native view.
+    pub(super) fn with_views(&self) -> Vec<String> {
+        let tabs = self.tabs.lock().unwrap();
+        tabs.iter()
+            .filter(|(_, tab)| tab.page.is_some())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub(super) async fn serve(
         self: Arc<Self>,
         mut calls: HostCalls,

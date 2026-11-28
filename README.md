@@ -201,6 +201,7 @@ exit_idle_after = "30m"   # --service-exit-idle-after, CLAST_BROWSER_SERVICE_EXI
 [view]
 cursor_ref_actions = "on" # "off" shows the cursor only for pointer input
 watch_fps = 5             # frames a second a watched tab sends at most; 1 to 30
+drive_fps = 60            # the same while the person drives it; 1 to 60
 
 [journal]
 record = "all"            # --journal-record, CLAST_BROWSER_JOURNAL_RECORD; "off" disables recording
@@ -238,8 +239,8 @@ it started with. With no daemon running they show the file and the defaults.
 keys and comments. A bad value leaves the file as it was. Startup settings
 take effect when the daemon next starts. The shell reads
 `view.cursor_ref_actions` before each ref action and the service reads
-`view.watch_fps` at each watch, so `list` and `get` show their current file
-values. See [Agent cursor](docs/agent-cursor.md).
+`view.watch_fps` and `view.drive_fps` at each watch, so `list` and `get`
+show their current file values. See [Agent cursor](docs/agent-cursor.md).
 
 ## Sessions
 
@@ -290,9 +291,11 @@ last URLs on their next use, still signed in; unsaved form input is lost.
 `watch` (owner only, `Client::watch`) turns a connection into a live view of
 one tab of a headless session: the same tab, nothing copied, and the agent
 keeps working in it. After the reply the service sends the tab's viewport as
-`frame` messages (a PNG and its page revision), at most `view.watch_fps` (5)
-a second and only when the page changed since the last frame, so a still
-page sends nothing. A frame the client has not read yet is replaced by the
+`frame` messages (a PNG, its page revision and the viewport's size in CSS
+pixels), at most `view.watch_fps` (5) a second and only when the page
+changed since the last frame, so a still page sends nothing. While the
+person drives the tab ([Takeover](#takeover)), frames are Chromium's frame
+stream instead: JPEGs, at most `view.drive_fps` (60) a second. A frame the client has not read yet is replaced by the
 next, never queued. Sending anything or hanging up unwatches; the tab
 closing ends the stream with one `watch_ended` (`unknown_tab`). A watched
 session does not settle. A hosted session's tabs are already visible in its
@@ -1242,6 +1245,29 @@ connection that took it. While it lasts:
 Refs issued before the hand-back are stale (`stale_ref`), because the person
 may have changed the page; take a new snapshot. An engine without the
 `Takeover` capability answers `unsupported`.
+
+### Driving a watched tab
+
+The owner connection drives a headless tab of any session from its
+[watch](#watching-a-tab) with `drive` (SDK: `Client::drive`, on a connection
+from `Endpoint::driver`) and hands it back with `drive_end`. Each `drive`
+sends one input at viewport CSS pixels: `click` at `x`, `y` (`count` 2 for
+the second click of a double-click), `wheel` at `x`, `y` by `delta_x`,
+`delta_y`, `text` (plain text where the page's focus is) or `key` (`Enter`,
+`Backspace`, `Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`).
+The first input takes the tab over for the connection as `takeover` does,
+with the same lease, events and refusals: the agent's call in flight
+finishes, a drag stops, then the input reaches the page once. Malformed
+input is `bad_request` before anything is taken.
+
+One tab on the machine is driven at a time: a drive of another tab, from
+any connection or session, hands the earlier one back first. While driven,
+a watch of the tab sends Chromium's frame stream at `view.drive_fps`; after
+the hand-back it returns to `view.watch_fps`. A tab that is being recorded
+keeps the watch rate, and a recording does not start while a person drives
+its tab (`busy`). Closing the driving connection hands the tab back
+(`handed_back`, `disconnected`). Chromium on Linux, and on a Mac when
+chosen, drives; hosted WebKit and Firefox answer `unsupported`.
 
 ## Notes
 
