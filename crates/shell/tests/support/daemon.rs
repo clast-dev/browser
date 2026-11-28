@@ -31,7 +31,12 @@ pub async fn start() -> (Daemon, Endpoint) {
 }
 
 pub async fn start_with_settings(settings: Option<&str>) -> (Daemon, Endpoint) {
-    let daemon = build_daemon();
+    start_from(build_daemon(), settings).await
+}
+
+/// [`start_with_settings`] with the daemon binary `daemon`, such as the one
+/// in a built app bundle.
+pub async fn start_from(daemon: std::path::PathBuf, settings: Option<&str>) -> (Daemon, Endpoint) {
     let state = tempfile::tempdir().unwrap();
     if let Some(settings) = settings {
         std::fs::write(state.path().join("settings.toml"), settings).unwrap();

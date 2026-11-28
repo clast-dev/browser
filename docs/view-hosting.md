@@ -637,6 +637,29 @@ service off macOS, answers `unsupported` for engine `webkit`. The app is
 not the service's child: it may be the person's own shell and outlives the
 service. If it quits, the workspace's calls answer `host_unavailable`, as
 for a shell-hosted workspace whose window closed. Per-session persistent
-data stores, App Nap in the bundled app, and showing a parked tab come next.
+data stores and showing a parked tab come next.
 `crates/service/tests/webkit.rs` covers the handoff with a stand-in app and
 `crates/shell/tests/engine_host.rs` the real app, started by a real daemon.
+
+### App Nap in the bundled app
+
+macOS naps only bundled apps, so the checks above, which run bare binaries,
+cannot see it. The ignored test
+`the_bundled_app_keeps_a_hidden_page_running_while_idle` in
+`crates/shell/tests/engine_host.rs` runs a built bundle instead:
+
+```sh
+scripts/mac-app.sh --no-install
+CLAST_APP="$PWD/target/release/Clast Browser.app" \
+  cargo test -p clast-browser-shell --test engine_host -- --ignored --nocapture
+```
+
+Its daemon starts the bundle's app with `--engine-host`, and a hidden page
+must hold 1 timer tick/s and keep drawing in every 10 s window for
+`CLAST_HIDDEN_SECONDS` (600 by default). On 2026-11-28 (macOS 27.2, the
+bundle of `fc368c5`), all 60 windows held 9.4 to 9.7 ticks/s and 47 to 60
+frames/s. A build that also held an `NSProcessInfo` activity against App Nap
+measured the same, so the app takes none: the backstage window counts as
+visible, and App Nap leaves apps with a visible window alone. The person
+was using the Mac during that run. User idle, display sleep and a locked
+screen remain the hand-run checks named above.
