@@ -87,6 +87,11 @@ impl Notifier {
             return Err("the app has no bundle id (a development build)".into());
         }
         let center = UNUserNotificationCenter::currentNotificationCenter();
+        // Notifications outlive the app, and a request may have ended while
+        // it was not running. Start clean: the first session list posts
+        // every request still open again.
+        center.removeAllDeliveredNotifications();
+        center.removeAllPendingNotificationRequests();
         let delegate = Delegate::new(events.clone());
         center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         Ok(Self {
