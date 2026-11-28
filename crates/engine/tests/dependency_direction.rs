@@ -41,6 +41,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-sdk", &["clast-browser-protocol"]),
     // The agent cursor (#818) knows no other crate and no platform.
     ("clast-browser-cursor", &[]),
+    // The avatar generator (#20) likewise knows no other crate.
+    ("clast-browser-avatar", &[]),
     (
         "clast-browser-view",
         &[
@@ -67,6 +69,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "clast-browser-sdk",
             "clast-browser-view",
             "clast-browser-cursor",
+            "clast-browser-avatar",
         ],
     ),
     // The memory bench (#613) drives running daemons as a client.

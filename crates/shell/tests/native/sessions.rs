@@ -231,6 +231,24 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         .timer(Duration::from_millis(500))
         .await;
     capture(&native, "sessions-section");
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        // #20: the hover card with the avatar, over the first Active row of
+        // the default 960 × 640 window. A synthetic move leaves the person's
+        // cursor alone.
+        let hover = |cx: &mut AsyncApp, at: (f32, f32)| {
+            env.window
+                .update(cx, |_, window, cx| {
+                    window.simulate_mouse_move(gpui::point(gpui::px(at.0), gpui::px(at.1)), cx);
+                })
+                .unwrap();
+        };
+        hover(cx, (100., 397.));
+        cx.background_executor()
+            .timer(Duration::from_millis(1500))
+            .await;
+        capture(&native, "session-hover-card");
+        hover(cx, (600., 300.));
+    }
     println!("ok sessions_groups_count_active_and_settled");
 
     // End then Undo keeps the session.
