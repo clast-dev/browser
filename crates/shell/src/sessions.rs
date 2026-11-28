@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use clast_browser_sdk::{
-    BrowserMode, PidCheck, Provenance, SESSION_COLORS, SessionInfo, SessionState,
+    BrowserMode, PidCheck, Provenance, SESSION_COLORS, SessionInfo, SessionState, Stats, TabStats,
 };
 
 /// A session with no agent call for this long shows an "idle" hint.
@@ -203,6 +203,87 @@ fn card(
         duration(now_ms.saturating_sub(session.created_ms))
     ));
     lines
+}
+
+/// The hover card's note on what the stats lines mean.
+pub const HEAP_NOTE: &str = "Estimates: a tab's heap is its renderer's and can be shared";
+
+/// The footer's note on what the browser's totals mean.
+pub const TOTALS_NOTE: &str =
+    "estimates: CPU is sampled over 1 s (100% is one core); memory is proportional";
+
+/// Adds each session's tabs and heap from `stats` to its hover card, after
+/// its tab count. A session `stats` does not list keeps its card.
+pub fn add_stats(groups: &mut Groups, stats: &Stats) {
+    for row in groups.active.iter_mut().chain(&mut groups.settled) {
+        let Some(session) = stats.sessions.iter().find(|s| s.id == row.id) else {
+            continue;
+        };
+        let Some(tabs) = &session.tabs else { continue };
+        let mut lines: Vec<String> = tabs.iter().map(tab_line).collect();
+        if let Some(heap) = session.js_heap_used_bytes {
+            lines.push(format!("JS heap: {}", size(heap)));
+        }
+        if tabs.iter().any(|t| t.js_heap_used_bytes.is_some()) {
+            lines.push(HEAP_NOTE.to_owned());
+        }
+        if let Some(at) = row.card.iter().position(|l| l.starts_with("Tabs: ")) {
+            row.card.splice(at + 1..at + 1, lines);
+        }
+    }
+}
+
+/// "t1: JS heap 12 MB of 20 MB", "t2: unloaded", or "t3: loaded" when the
+/// engine reads no heap.
+fn tab_line(tab: &TabStats) -> String {
+    let state = match (tab.loaded, tab.js_heap_used_bytes) {
+        (false, _) => "unloaded".to_owned(),
+        (true, None) => "loaded".to_owned(),
+        (true, Some(used)) => match tab.js_heap_total_bytes {
+            Some(total) => format!("JS heap {} of {}", size(used), size(total)),
+            None => format!("JS heap {}", size(used)),
+        },
+    };
+    format!("{}: {state}", tab.tab)
+}
+
+/// The footer's line, CPU and memory summed over the browser's processes
+/// (each only when every process reports it), and its tooltip, which names
+/// the engine and says the values are estimates.
+pub fn totals(stats: &Stats) -> (String, String) {
+    let Some(browser) = &stats.browser else {
+        return ("Browser asleep".to_owned(), "No browser runs".to_owned());
+    };
+    let engine = engine_name(Some(&browser.engine));
+    let processes = browser.processes.as_deref().unwrap_or_default();
+    let cpu: Option<f64> = processes.iter().map(|p| p.cpu_percent).sum();
+    let memory: Option<u64> = processes.iter().map(|p| p.memory_bytes).sum();
+    let parts: Vec<String> = [
+        cpu.map(|cpu| format!("CPU {cpu:.0}%")),
+        memory.map(|bytes| format!("Memory {}", size(bytes))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let line = if processes.is_empty() || parts.is_empty() {
+        format!("{engine} running")
+    } else {
+        parts.join(" · ")
+    };
+    (line, format!("{engine}, {TOTALS_NOTE}"))
+}
+
+/// "512 KB", "12 MB", "1.2 GB", in units of 1024.
+pub fn size(bytes: u64) -> String {
+    const KB: f64 = 1024.;
+    let b = bytes as f64;
+    if b < KB * KB {
+        format!("{:.0} KB", b / KB)
+    } else if b < KB * KB * KB {
+        format!("{:.0} MB", b / (KB * KB))
+    } else {
+        format!("{:.1} GB", b / (KB * KB * KB))
+    }
 }
 
 /// "45s", "12m", "3h 20m", "2d 4h": the two largest units that apply.
@@ -481,6 +562,72 @@ mod tests {
                 "Age: 1h",
             ]
         );
+    }
+
+    fn stats(value: serde_json::Value) -> Stats {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn the_hover_card_lists_each_tabs_heap_with_the_estimate_label() {
+        let mut all = groups(&three(), NOW, &[]);
+        add_stats(
+            &mut all,
+            &stats(serde_json::json!({"sessions": [
+                {"id": "w1", "js_heap_used_bytes": 12_582_912u64, "tabs": [
+                    {"tab": "t1", "loaded": true, "js_heap_used_bytes": 12_582_912u64,
+                     "js_heap_total_bytes": 20_971_520u64},
+                    {"tab": "t2", "loaded": false},
+                ]},
+                {"id": "w2", "tabs": [{"tab": "t1", "loaded": true}]},
+            ]})),
+        );
+        assert_eq!(
+            all.active[0].card,
+            [
+                "Tabs: 2",
+                "t1: JS heap 12 MB of 20 MB",
+                "t2: unloaded",
+                "JS heap: 12 MB",
+                HEAP_NOTE,
+                "Age: 1h",
+            ]
+        );
+        assert_eq!(
+            all.active[1].card,
+            ["Tabs: 2", "t1: loaded", "Age: 1h"],
+            "a hosted tab has no heap, so no estimate note"
+        );
+        assert_eq!(all.settled[0].card, ["Tabs: 2", "Age: 1h"], "not listed");
+    }
+
+    #[test]
+    fn the_footer_sums_cpu_and_memory_over_the_processes() {
+        let running = stats(serde_json::json!({"sessions": [], "browser": {
+        "engine": "chromium", "processes": [
+            {"pid": 1, "kind": "browser", "cpu_percent": 2.4, "memory_bytes": 104_857_600u64},
+            {"pid": 2, "kind": "renderer", "cpu_percent": 10.0, "memory_bytes": 52_428_800u64},
+        ]}}));
+        let (line, tooltip) = totals(&running);
+        assert_eq!(line, "CPU 12% · Memory 150 MB");
+        assert_eq!(tooltip, format!("Chromium, {TOTALS_NOTE}"));
+        let no_memory = stats(serde_json::json!({"sessions": [], "browser": {
+            "engine": "chromium", "processes": [{"pid": 1, "kind": "browser", "cpu_percent": 1.0}]}}));
+        assert_eq!(totals(&no_memory).0, "CPU 1%");
+        let unlisted =
+            stats(serde_json::json!({"sessions": [], "browser": {"engine": "chromium"}}));
+        assert_eq!(totals(&unlisted).0, "Chromium running");
+        assert_eq!(
+            totals(&stats(serde_json::json!({"sessions": []}))).0,
+            "Browser asleep"
+        );
+    }
+
+    #[test]
+    fn sizes_use_the_unit_that_fits() {
+        assert_eq!(size(512 * 1024), "512 KB");
+        assert_eq!(size(12 << 20), "12 MB");
+        assert_eq!(size(1_288_490_189), "1.2 GB");
     }
 
     #[test]

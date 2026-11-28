@@ -3,7 +3,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clast_browser_sdk::{SessionInfo, Tab};
+use clast_browser_sdk::{SessionInfo, Stats, Tab};
 use gpui::{Context, SharedString, div, prelude::*, px};
 use gpui_component::{
     Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
@@ -21,6 +21,8 @@ const LIST_HEIGHT: f32 = 220.;
 pub(super) enum SessionCommand {
     /// Read the list again.
     Refresh,
+    /// Read what the browser and each session cost.
+    Stats,
     End(String),
     CancelEnd(String),
     Revive(String),
@@ -33,6 +35,8 @@ pub(super) struct SessionsUi {
     /// did not answer.
     pub(super) list: Option<Vec<SessionInfo>>,
     pub(super) ended: Ended,
+    /// The last stats read, taken only while the section is open.
+    pub(super) stats: Option<Stats>,
 }
 
 pub(super) fn unix_ms() -> u64 {
@@ -44,6 +48,7 @@ pub(super) fn unix_ms() -> u64 {
 impl Shell {
     pub fn toggle_sessions(&mut self, cx: &mut Context<Self>) {
         self.sessions.open = !self.sessions.open;
+        self.refresh_sessions();
         if let Some(dir) = &self.preferences
             && let Err(error) = sessions::save_section_open(dir, self.sessions.open)
         {
@@ -58,10 +63,14 @@ impl Shell {
         cx.notify();
     }
 
-    /// Asks the service for the list now.
+    /// Asks the service for the list now, and for stats while the section
+    /// shows them.
     pub(super) fn refresh_sessions(&self) {
         if self.connected {
             let _ = self.actions.try_send(SessionCommand::Refresh.into());
+            if self.sessions.open {
+                let _ = self.actions.try_send(SessionCommand::Stats.into());
+            }
         }
     }
 
@@ -114,10 +123,46 @@ impl Shell {
 
     pub(super) fn session_groups(&self) -> sessions::Groups {
         let hidden = self.sessions.ended.hidden();
-        sessions::groups(
+        let mut groups = sessions::groups(
             self.sessions.list.as_deref().unwrap_or_default(),
             unix_ms(),
             &hidden,
+        );
+        if let Some(stats) = &self.sessions.stats {
+            sessions::add_stats(&mut groups, stats);
+        }
+        groups
+    }
+
+    /// The footer's line, once a stats read arrived.
+    pub fn stats_totals(&self) -> Option<String> {
+        self.sessions.stats.as_ref().map(|s| sessions::totals(s).0)
+    }
+
+    /// The hover card of the session `id`, while the section lists it.
+    pub fn session_card(&self, id: &str) -> Option<Vec<String>> {
+        let groups = self.session_groups();
+        let mut rows = groups.active.into_iter().chain(groups.settled);
+        rows.find(|row| row.id == id).map(|row| row.card)
+    }
+
+    /// The browser's totals under the list, labelled as estimates.
+    fn stats_footer(&self) -> Option<impl IntoElement + use<>> {
+        let (line, note) = sessions::totals(self.sessions.stats.as_ref()?);
+        let note = SharedString::from(note);
+        Some(
+            div()
+                .id("sessions-stats")
+                .flex_shrink_0()
+                .px(px(10.))
+                .py(px(4.))
+                .border_t_1()
+                .border_color(theme::LINE)
+                .text_size(theme::TEXT_XS)
+                .text_color(theme::FG_3)
+                .truncate()
+                .tooltip(move |window, cx| Tooltip::new(note.clone()).build(window, cx))
+                .child(line),
         )
     }
 
@@ -218,6 +263,7 @@ impl Shell {
                             .child(self.session_group("Active", &groups.active, false, cx))
                             .child(self.session_group("Settled", &groups.settled, true, cx)),
                     )
+                    .children(self.stats_footer())
             })
     }
 

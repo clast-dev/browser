@@ -133,6 +133,8 @@ enum Update {
     Settings(Option<Vec<clast_browser_sdk::settings::Setting>>),
     /// Every workspace as the service lists it; `None` when it did not answer.
     Sessions(Option<Vec<clast_browser_sdk::SessionInfo>>),
+    /// What the browser and each session cost; `None` when it did not answer.
+    Stats(Option<clast_browser_sdk::Stats>),
     /// The service stopped for a restart; the window connects again.
     Restarting,
     /// The service refused to restart, with its reason (other sessions).
@@ -266,6 +268,9 @@ async fn drive(
         let mut usage_stale = false;
         // Ends with this connection: dropping it unwatches.
         let mut _watch: Option<Stream> = None;
+        // A stats read samples CPU for a second, so it runs beside the
+        // loop, one at a time.
+        let mut stats: Option<tokio::task::JoinHandle<()>> = None;
         loop {
             let frame = session.frame();
             let active = frame.active().map(|tab| tab.tab.clone());
@@ -303,9 +308,19 @@ async fn drive(
                             }
                             continue;
                         }
+                        Some(Command::Sessions(SessionCommand::Stats)) => {
+                            if stats.as_ref().is_none_or(|read| read.is_finished()) {
+                                let (endpoint, updates) = (endpoint.clone(), updates.clone());
+                                stats = Some(tokio::spawn(async move {
+                                    let read = endpoint.stats().await.ok();
+                                    let _ = updates.send(Update::Stats(read)).await;
+                                }));
+                            }
+                            continue;
+                        }
                         Some(Command::Sessions(command)) => {
                             match command {
-                                SessionCommand::Refresh => {}
+                                SessionCommand::Refresh | SessionCommand::Stats => {}
                                 SessionCommand::End(id) => {
                                     let _ = endpoint.end_session(&id).await;
                                 }
@@ -986,6 +1001,11 @@ impl Shell {
             }
             Update::Sessions(list) => {
                 self.set_sessions(list, cx);
+                return;
+            }
+            Update::Stats(stats) => {
+                self.sessions.stats = stats;
+                cx.notify();
                 return;
             }
             Update::Settings(running) => {
@@ -1912,6 +1932,13 @@ mod tests {
                 shell.connected = true;
                 shell.update(Update::Sessions(Some(sessions_list())), window, cx);
                 assert_eq!(counts(shell), (2, 1));
+                let stats = serde_json::from_value(serde_json::json!({"sessions": [
+                    {"id": "w1", "tabs": [{"tab": "t1", "loaded": false}]},
+                ]}))
+                .unwrap();
+                shell.update(Update::Stats(Some(stats)), window, cx);
+                let card = shell.session_groups().active[0].card.clone();
+                assert_eq!(card[..2], ["Tabs: 1", "t1: unloaded"], "{card:?}");
 
                 shell.end_session("w1".into(), cx);
                 assert_eq!(counts(shell), (1, 1), "End removes the row");
@@ -1930,13 +1957,14 @@ mod tests {
             };
             sent.push(match command {
                 SessionCommand::Refresh => "refresh".to_owned(),
+                SessionCommand::Stats => "stats".to_owned(),
                 SessionCommand::End(id) => format!("end {id}"),
                 SessionCommand::CancelEnd(id) => format!("cancel_end {id}"),
                 SessionCommand::Revive(id) => format!("revive {id}"),
             });
         }
-        // The window's poll may also have asked for a refresh.
-        sent.retain(|command| command != "refresh");
+        // The window's poll may also have asked for a refresh and stats.
+        sent.retain(|command| command != "refresh" && command != "stats");
         assert_eq!(sent, ["end w1", "cancel_end w1", "revive w3"]);
 
         let (relaunched, _) = open(cx);

@@ -228,6 +228,23 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     assert!(cx.read_entity(&env.shell, |shell, _| shell.watched().is_none()));
     println!("ok watch_a_headless_tab_follows_navigation_and_stops");
 
+    // The open section reads stats: the browser's totals with memory on
+    // this Mac, and the watched tab's heap in its session's hover card.
+    let totals = wait_for(cx, "the browser's totals", |cx| {
+        cx.read_entity(&env.shell, |shell, _| shell.stats_totals())
+            .filter(|t| t.contains("Memory"))
+    })
+    .await;
+    assert!(totals.starts_with("CPU "), "totals: {totals}");
+    let heap = format!("{}: JS heap ", tab.0);
+    wait_for(cx, "the tab's heap in the hover card", |cx| {
+        let card = cx.read_entity(&env.shell, |shell, _| shell.session_card(&first));
+        card.filter(|lines| lines.iter().any(|l| l.starts_with(&heap)))
+    })
+    .await;
+    capture(&native, "sessions-stats");
+    println!("ok the_section_shows_tab_and_browser_stats");
+
     // End without Undo: the service closes it after its grace.
     env.act(cx, |shell, cx| shell.end_session(second.clone(), cx));
     assert_eq!(env.counts(cx), (2, 1));

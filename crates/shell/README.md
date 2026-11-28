@@ -149,7 +149,13 @@ say when an `mcp_auto` session ends, or that an explicit one is kept until you
 end it, and have **Revive**. The close button ends a session: its row goes at
 once and **Undo** stays for 10 seconds, until the service closes it. Hover a row
 for its agent, worktree, branch, pid (reported, verified or mismatched), tabs
-and age. The rail hides the section.
+and age. While the section is open, the shell also reads `stats`: the card
+lists each tab as unloaded, loaded, or with its JavaScript heap, and a footer
+under the list shows the browser's CPU and memory summed over its processes
+(`Browser asleep` while none runs). Hover the footer for the engine. All of
+these are estimates: CPU is sampled over 1 s, memory is proportional, and a
+tab's heap is its renderer's, which other tabs can share. The rail hides the
+section.
 
 An active headless session has a **Tab 1**, **Tab 2**… button for each open
 tab. Click one to watch that tab live in the page area, under a "Watching
@@ -245,9 +251,10 @@ BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \
 for the 10-minute soak.
 
 The `sessions` suite runs the Browser sessions section against its own
-service: the groups' counts, End with and without Undo, Revive, and watching
-a headless Chromium tab through a navigation. It saves `sessions-section.png`,
-`watch-headless-tab.png` and `watch-after-navigation.png` to
+service: the groups' counts, End with and without Undo, Revive, watching
+a headless Chromium tab through a navigation, and the stats footer and hover
+card. It saves `sessions-section.png`, `watch-headless-tab.png`,
+`watch-after-navigation.png` and `sessions-stats.png` to
 `CLAST_SHELL_CAPTURE_DIR`.
 
 ```sh

@@ -23,14 +23,15 @@ use clast_browser_engine::{
     DialogKind, EVENT_BUFFER, ElementShot, Engine, EngineError, Level, LoadState, Located,
     NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal, Result,
     Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, Usage,
+    TabLifecycleEvent, TabObserver, TabStats, Usage,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 mod pointer;
 
-/// Hosted capabilities. The context owns events, budgets and takeover.
+/// Hosted capabilities. The context owns events, budgets, stats and
+/// takeover.
 pub const CAPABILITIES: &[Capability] = &[
     Capability::Open,
     Capability::Navigate,
@@ -55,6 +56,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Describe,
     Capability::SelectTab,
     Capability::Budget,
+    Capability::Stats,
     Capability::Takeover,
 ];
 
@@ -1960,6 +1962,22 @@ impl Context for HostedContext {
             max_loaded_tabs: None,
         })
     }
+
+    /// Whether each tab is loaded, from what the host reported. WebKit has
+    /// no heap figure to read, so the heap is absent.
+    async fn tab_stats(&self) -> Result<Vec<(TabId, TabStats)>> {
+        let st = self.shared.lock();
+        let stats = |t: &Tab| TabStats {
+            loaded: !t.asleep,
+            js_heap_used_bytes: None,
+            js_heap_total_bytes: None,
+        };
+        Ok(st
+            .tabs
+            .iter()
+            .map(|(id, t)| (id.clone(), stats(t)))
+            .collect())
+    }
 }
 
 fn unexpected(result: &wire::HostResult) -> EngineError {
@@ -2117,6 +2135,29 @@ mod tests {
             ("http://a/#legacy", before.revision)
         );
         assert!(!legacy.can_go_back && legacy.can_go_forward, "{legacy:?}");
+    }
+
+    /// Stats list each tab as loaded until its host view sleeps, with no
+    /// heap figure, and read nothing from the host.
+    #[tokio::test]
+    async fn stats_list_each_tab_loaded_until_its_view_sleeps() {
+        let (ctx, session, tab) = with_tab(Timing::default()).await;
+        let loaded = |loaded| TabStats {
+            loaded,
+            js_heap_used_bytes: None,
+            js_heap_total_bytes: None,
+        };
+        assert_eq!(
+            ctx.tab_stats().await.unwrap(),
+            vec![(tab.clone(), loaded(true))]
+        );
+        session.event(
+            &tab.0,
+            wire::HostEvent::View {
+                state: wire::ViewState::Asleep,
+            },
+        );
+        assert_eq!(ctx.tab_stats().await.unwrap(), vec![(tab, loaded(false))]);
     }
 
     /// Two calls on a sleeping tab wake it once: the second waits for the

@@ -3062,9 +3062,10 @@ pub struct ProcessStats {
     /// the engine cannot tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_percent: Option<f64>,
-    /// Proportional memory (Linux: `Pss` plus `SwapPss`): a page shared
-    /// with other processes counts in part, so the processes add up.
-    /// Absent where the platform's figure is not read.
+    /// Proportional memory (Linux: `Pss` plus `SwapPss`; macOS: the
+    /// physical footprint): a page shared with other processes counts in
+    /// part, so the processes add up. Absent where the platform's figure is
+    /// not read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_bytes: Option<u64>,
 }
