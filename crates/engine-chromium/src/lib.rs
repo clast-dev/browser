@@ -2242,7 +2242,7 @@ impl Context for ChromiumContext {
 
     async fn adopt_unloaded(&self, carried: Carried) -> Result<()> {
         // Before any tab can load: its page finds its logins in place.
-        site_data::restore(&self.cdp, &self.context, &self.origins, &carried.site_data).await;
+        site_data::restore(&self.cdp, &self.context, &self.origins, &carried.site_data).await?;
         let mut registry = self.tabs.lock().await;
         // Ids are never reused, closed tabs' included.
         self.next_tab.fetch_max(carried.next_tab, Ordering::Relaxed);
@@ -4263,7 +4263,10 @@ mod tests {
             { "name": "dom", "value": "2", "domain": ".a.test", "path": "/", "expires": 4e9 },
             { "name": "strict", "value": "3", "url": "https://a.test/", "secure": true, "sameSite": "Strict" },
             // Set over HTTPS on another port without `Secure`: HTTP gets it too.
-            { "name": "port", "value": "5", "url": "https://a.test:8443/", "secure": false },
+            {
+                "name": "port", "value": "5", "url": "http://a.test/", "secure": false,
+                "sourceScheme": "Secure", "sourcePort": 8443,
+            },
             {
                 "name": "part", "value": "4", "url": "https://b.test/", "secure": true, "sameSite": "None",
                 "partitionKey": { "topLevelSite": "https://a.test", "hasCrossSiteAncestor": true },
@@ -4313,6 +4316,9 @@ mod tests {
             .unwrap();
         let before = jar(context.cdp.clone(), context.context.clone()).await;
         assert_eq!(before.len(), 5, "{before:#?}");
+        let port = before.iter().find(|c| c["name"] == "port").unwrap();
+        let seeded = (&port["secure"], &port["sourceScheme"], &port["sourcePort"]);
+        assert_eq!(seeded, (&json!(false), &json!("Secure"), &json!(8443)));
         // Keys a `Storage` object shadows with its own members count too.
         let items = vec![
             ("length".to_owned(), "1".to_owned()),
@@ -4324,7 +4330,9 @@ mod tests {
             local_storage: vec![("https://a.test".to_owned(), items.clone())],
         };
         let (cdp, id) = (context.cdp.clone(), context.context.clone());
-        site_data::restore(&cdp, &id, &context.origins, &stored).await;
+        site_data::restore(&cdp, &id, &context.origins, &stored)
+            .await
+            .unwrap();
         let mut carried = context.carry().await.unwrap();
         drop((context, first));
         let [(origin, got)] = &mut carried.site_data.local_storage[..] else {
@@ -4353,7 +4361,7 @@ mod tests {
         let mut bad = carried;
         bad.site_data
             .cookies
-            .push(json!({ "name": "", "value": "", "domain": "", "path": "" }));
+            .push(json!({ "name": "", "value": "", "domain": "", "path": "", "session": true }));
         let third = next.create_context().await.unwrap();
         third.adopt_unloaded(bad).await.unwrap();
         assert_eq!(jar(third.cdp.clone(), third.context.clone()).await, before);

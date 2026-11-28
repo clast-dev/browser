@@ -19,7 +19,7 @@ use clast_browser_engine::{EngineError, Result, SiteData, TabEvent, TabEventKind
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::cdp::Cdp;
+use crate::cdp::{Cdp, CdpError};
 use crate::{engine, str_field};
 
 /// Origins kept per context, most recent last; older ones lose their
@@ -144,45 +144,69 @@ async fn read(cdp: &Arc<Cdp>, context: &str, origins: &Origins) -> Result<SiteDa
 }
 
 /// Writes what [`save`] read into `context`, a fresh one, and notes its
-/// origins there so the next sleep carries them again. Best effort: a
-/// cookie or origin the browser refuses is left out, so one bad entry
-/// cannot keep the session from waking on every call after.
-pub(crate) async fn restore(cdp: &Arc<Cdp>, context: &str, origins: &Origins, data: &SiteData) {
-    let set = |cookies: Vec<Value>| {
-        cdp.call(
-            None,
-            "Storage.setCookies",
-            json!({ "cookies": cookies, "browserContextId": context }),
-        )
+/// origins there so the next sleep carries them again. A cookie or origin
+/// the browser refuses is left out, so one bad entry cannot keep the session
+/// from waking on every call after. Fails only when the browser went away
+/// or the whole restore took longer than [`SAVE_WITHIN`]: the caller keeps
+/// the saved copy for its next try.
+pub(crate) async fn restore(
+    cdp: &Arc<Cdp>,
+    context: &str,
+    origins: &Origins,
+    data: &SiteData,
+) -> Result<()> {
+    tokio::time::timeout(SAVE_WITHIN, write(cdp, context, origins, data))
+        .await
+        .map_err(|_| EngineError::Timeout("restoring cookies and storage".into()))?
+}
+
+async fn write(cdp: &Arc<Cdp>, context: &str, origins: &Origins, data: &SiteData) -> Result<()> {
+    // Only a browser that went away fails the restore.
+    let refused = |e: CdpError| if e.exited { Err(engine(e)) } else { Ok(false) };
+    let set = |cookies: Vec<Value>| async move {
+        let params = json!({ "cookies": cookies, "browserContextId": context });
+        match cdp.call(None, "Storage.setCookies", params).await {
+            Ok(_) => Ok(true),
+            Err(e) => refused(e),
+        }
     };
     let cookies: Vec<Value> = data.cookies.iter().filter_map(cookie_param).collect();
-    // Chromium refuses the whole list for one invalid cookie.
-    if !cookies.is_empty() && set(cookies.clone()).await.is_err() {
-        for cookie in cookies {
-            let _ = set(vec![cookie]).await;
+    // Chromium refuses the whole list for one invalid cookie, and some
+    // cookies only without their source scheme and port.
+    if !cookies.is_empty() && !set(cookies.clone()).await? {
+        for mut cookie in cookies {
+            if !set(vec![cookie.clone()]).await? {
+                if let Some(c) = cookie.as_object_mut() {
+                    c.remove("sourceScheme");
+                    c.remove("sourcePort");
+                }
+                set(vec![cookie]).await?;
+            }
         }
     }
     if data.local_storage.is_empty() {
-        return;
+        return Ok(());
     }
-    let Ok(page) = Scratch::open(cdp, context).await else {
-        return;
-    };
+    let page = Scratch::open(cdp, context).await?;
     for (origin, items) in &data.local_storage {
         let items = serde_json::to_string(items).expect("serializable");
         let expression =
             format!("{items}.forEach(([k, v]) => localStorage.setItem(k, v)), \"done\"");
-        if page.run_at(origin, &expression).await.is_ok() {
-            origins.note(origin);
+        match page.run_at(origin, &expression).await {
+            Ok(_) => origins.note(origin),
+            Err(EngineError::Crashed(e)) => return Err(EngineError::Crashed(e)),
+            Err(_) => {}
         }
     }
+    Ok(())
 }
 
 /// The `Network.CookieParam` that sets `cookie` (a `Network.Cookie`) again.
 /// A host-only cookie is set by URL, since a `domain` would widen it to
 /// subdomains; an `https` URL would make it `Secure`, so only a secure one
-/// gets one. The source scheme and port are kept, except on a partitioned
-/// cookie: Chromium refuses them together with a partition key.
+/// gets one. The source scheme and port are kept; where Chromium refuses
+/// them (a partitioned `Secure` cookie from a non-secure source), [`restore`]
+/// tries again without them.
 fn cookie_param(cookie: &Value) -> Option<Value> {
     let domain = cookie.get("domain")?.as_str()?;
     let secure = cookie.get("secure").and_then(Value::as_bool) == Some(true);
@@ -203,14 +227,15 @@ fn cookie_param(cookie: &Value) -> Option<Value> {
     if cookie.get("session").and_then(Value::as_bool) != Some(true) {
         param["expires"] = cookie.get("expires")?.clone();
     }
-    let keys: &[&str] = if cookie.get("partitionKey").is_some() {
-        &["sameSite", "priority", "partitionKey"]
-    } else {
-        &["sameSite", "priority", "sourceScheme", "sourcePort"]
-    };
-    for key in keys {
-        if let Some(v) = cookie.get(*key) {
-            param[*key] = v.clone();
+    for key in [
+        "sameSite",
+        "priority",
+        "partitionKey",
+        "sourceScheme",
+        "sourcePort",
+    ] {
+        if let Some(v) = cookie.get(key) {
+            param[key] = v.clone();
         }
     }
     Some(param)
@@ -406,7 +431,10 @@ mod tests {
             "sourceScheme": "Secure", "sourcePort": 443,
         });
         let p = cookie_param(&domain).unwrap();
-        assert!(p.get("sourceScheme").is_none() && p.get("sourcePort").is_none());
+        assert_eq!(
+            (&p["sourceScheme"], &p["sourcePort"]),
+            (&json!("Secure"), &json!(443))
+        );
         assert_eq!(p["domain"], ".a.test");
         assert_eq!(p["expires"], 2e9);
         assert_eq!(p["partitionKey"]["topLevelSite"], "https://a.test");
