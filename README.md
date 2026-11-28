@@ -158,8 +158,8 @@ Limits:
   cookies (session and partitioned ones included) and the localStorage of
   the sites its tabs visited, so it stays signed in; they stay in the
   service's memory, never on disk, and go when the session ends. History,
-  console and network logs, refs, sessionStorage, IndexedDB and Cache
-  Storage are gone. The sleep itself is not announced. Every idle
+  console and network logs, refs, sessionStorage, IndexedDB, Cache Storage
+  and the localStorage of embedded third-party frames are gone. The sleep itself is not announced. Every idle
   timer (tab unloading, this sleep, sessions settling) counts only time the
   machine was awake: a laptop that slept for an hour wakes with its clocks
   where they were.

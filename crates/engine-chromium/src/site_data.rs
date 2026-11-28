@@ -6,8 +6,11 @@
 //! of its origin, so a scratch page in the context opens each origin with the
 //! request answered by the engine itself (`Fetch.fulfillRequest`): no request
 //! reaches the site and no page script runs. The origins are the ones the
-//! context's tabs committed documents on. IndexedDB, Cache Storage and
-//! sessionStorage are not carried.
+//! context's tabs committed documents on, the latest [`MAX_ORIGINS`] of
+//! them. Not carried: IndexedDB, Cache Storage, sessionStorage, and the
+//! localStorage of third-party frames, which Chromium partitions by top-level
+//! site. A per-session persistent profile would keep those, at one Chromium
+//! process per session instead of one shared.
 
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -25,6 +28,10 @@ const MAX_ORIGINS: usize = 256;
 
 /// How long a scratch page waits for its fulfilled origin to commit.
 const COMMIT_WITHIN: Duration = Duration::from_secs(5);
+
+/// How long one context's save may take; a slower one fails, and the
+/// browser stays awake until a later try succeeds.
+const SAVE_WITHIN: Duration = Duration::from_secs(30);
 
 /// The origins a context's tabs committed documents on, most recent last.
 #[derive(Default)]
@@ -79,13 +86,23 @@ fn origin(url: &str) -> Option<String> {
 }
 
 /// Reads the context's cookies and the localStorage of `extra` and every
-/// origin it noted. Fails rather than leave out what it could not read.
+/// origin it noted. Fails rather than leave out what it could not read,
+/// and within [`SAVE_WITHIN`]: the service holds its locks meanwhile.
 pub(crate) async fn save(
     cdp: &Arc<Cdp>,
     context: &str,
     origins: &Origins,
     extra: impl IntoIterator<Item = &str>,
 ) -> Result<SiteData> {
+    for url in extra {
+        origins.note(url);
+    }
+    tokio::time::timeout(SAVE_WITHIN, read(cdp, context, origins))
+        .await
+        .map_err(|_| EngineError::Timeout("saving cookies and storage".into()))?
+}
+
+async fn read(cdp: &Arc<Cdp>, context: &str, origins: &Origins) -> Result<SiteData> {
     let reply = cdp
         .call(
             None,
@@ -99,15 +116,15 @@ pub(crate) async fn save(
         .and_then(Value::as_array)
         .ok_or_else(|| EngineError::Engine("Storage.getCookies without cookies".into()))?
         .clone();
-    for url in extra {
-        origins.note(url);
-    }
     let mut local_storage = Vec::new();
     let list = origins.list();
     if !list.is_empty() {
         let page = Scratch::open(cdp, context).await?;
         for origin in list {
-            let expression = "JSON.stringify(Object.entries(localStorage))";
+            // By index: a key such as `length` is hidden from
+            // `Object.entries` by the `Storage` member of that name.
+            let expression = "JSON.stringify(Array.from({ length: localStorage.length }, \
+                (_, i) => [localStorage.key(i), localStorage.getItem(localStorage.key(i))]))";
             let got = page.run_at(&origin, expression).await?;
             let items: Vec<(String, String)> = got
                 .as_str()
@@ -127,41 +144,45 @@ pub(crate) async fn save(
 }
 
 /// Writes what [`save`] read into `context`, a fresh one, and notes its
-/// origins there so the next sleep carries them again.
-pub(crate) async fn restore(
-    cdp: &Arc<Cdp>,
-    context: &str,
-    origins: &Origins,
-    data: &SiteData,
-) -> Result<()> {
-    if !data.cookies.is_empty() {
-        let cookies: Vec<Value> = data.cookies.iter().filter_map(cookie_param).collect();
+/// origins there so the next sleep carries them again. Best effort: a
+/// cookie or origin the browser refuses is left out, so one bad entry
+/// cannot keep the session from waking on every call after.
+pub(crate) async fn restore(cdp: &Arc<Cdp>, context: &str, origins: &Origins, data: &SiteData) {
+    let set = |cookies: Vec<Value>| {
         cdp.call(
             None,
             "Storage.setCookies",
             json!({ "cookies": cookies, "browserContextId": context }),
         )
-        .await
-        .map_err(engine)?;
+    };
+    let cookies: Vec<Value> = data.cookies.iter().filter_map(cookie_param).collect();
+    // Chromium refuses the whole list for one invalid cookie.
+    if !cookies.is_empty() && set(cookies.clone()).await.is_err() {
+        for cookie in cookies {
+            let _ = set(vec![cookie]).await;
+        }
     }
     if data.local_storage.is_empty() {
-        return Ok(());
+        return;
     }
-    let page = Scratch::open(cdp, context).await?;
+    let Ok(page) = Scratch::open(cdp, context).await else {
+        return;
+    };
     for (origin, items) in &data.local_storage {
         let items = serde_json::to_string(items).expect("serializable");
         let expression =
             format!("{items}.forEach(([k, v]) => localStorage.setItem(k, v)), \"done\"");
-        page.run_at(origin, &expression).await?;
-        origins.note(origin);
+        if page.run_at(origin, &expression).await.is_ok() {
+            origins.note(origin);
+        }
     }
-    Ok(())
 }
 
 /// The `Network.CookieParam` that sets `cookie` (a `Network.Cookie`) again.
 /// A host-only cookie is set by URL, since a `domain` would widen it to
-/// subdomains; the source scheme and port are left to the URL, as Chromium
-/// refuses them together with a partition key.
+/// subdomains; an `https` URL would make it `Secure`, so only a secure one
+/// gets one. The source scheme and port are kept, except on a partitioned
+/// cookie: Chromium refuses them together with a partition key.
 fn cookie_param(cookie: &Value) -> Option<Value> {
     let domain = cookie.get("domain")?.as_str()?;
     let secure = cookie.get("secure").and_then(Value::as_bool) == Some(true);
@@ -175,24 +196,21 @@ fn cookie_param(cookie: &Value) -> Option<Value> {
     if domain.starts_with('.') {
         param["domain"] = json!(domain);
     } else {
-        let scheme = match cookie.get("sourceScheme").and_then(Value::as_str) {
-            _ if secure => "https",
-            Some("Secure") => "https",
-            _ => "http",
-        };
-        let port = match cookie.get("sourcePort").and_then(Value::as_i64) {
-            Some(p) if p > 0 && p != 80 && p != 443 => format!(":{p}"),
-            _ => String::new(),
-        };
+        let scheme = if secure { "https" } else { "http" };
         let path = cookie.get("path")?.as_str()?;
-        param["url"] = json!(format!("{scheme}://{domain}{port}{path}"));
+        param["url"] = json!(format!("{scheme}://{domain}{path}"));
     }
     if cookie.get("session").and_then(Value::as_bool) != Some(true) {
         param["expires"] = cookie.get("expires")?.clone();
     }
-    for key in ["sameSite", "priority", "partitionKey"] {
-        if let Some(v) = cookie.get(key) {
-            param[key] = v.clone();
+    let keys: &[&str] = if cookie.get("partitionKey").is_some() {
+        &["sameSite", "priority", "partitionKey"]
+    } else {
+        &["sameSite", "priority", "sourceScheme", "sourcePort"]
+    };
+    for key in keys {
+        if let Some(v) = cookie.get(*key) {
+            param[*key] = v.clone();
         }
     }
     Some(param)
@@ -208,11 +226,19 @@ struct Scratch {
 
 impl Scratch {
     async fn open(cdp: &Arc<Cdp>, context: &str) -> Result<Self> {
+        // A page made after the call gave up is closed when it comes.
+        let late = cdp.clone();
+        let close_late: crate::cdp::Late = Box::new(move |reply| {
+            if let Some(target) = reply.get("targetId").and_then(Value::as_str) {
+                late.send_and_forget(None, "Target.closeTarget", json!({ "targetId": target }));
+            }
+        });
         let reply = cdp
-            .call(
+            .call_creating(
                 None,
                 "Target.createTarget",
                 json!({ "url": "about:blank", "browserContextId": context }),
+                close_late,
             )
             .await
             .map_err(engine)?;
@@ -367,17 +393,20 @@ mod tests {
             "sourceScheme": "NonSecure", "sourcePort": 4000, "size": 2,
         });
         let p = cookie_param(&host_only).unwrap();
-        assert_eq!(p["url"], "http://127.0.0.1:4000/p");
+        assert_eq!(p["url"], "http://127.0.0.1/p");
         assert!(p.get("domain").is_none() && p.get("expires").is_none());
-        assert!(p.get("sourcePort").is_none() && p.get("size").is_none());
+        assert_eq!(p["sourcePort"], 4000);
+        assert!(p.get("size").is_none());
         assert_eq!(p["httpOnly"], true);
 
         let domain = json!({
             "name": "b", "value": "2", "domain": ".a.test", "path": "/",
             "expires": 2e9, "session": false, "secure": true, "httpOnly": false,
             "sameSite": "None", "partitionKey": { "topLevelSite": "https://a.test", "hasCrossSiteAncestor": false },
+            "sourceScheme": "Secure", "sourcePort": 443,
         });
         let p = cookie_param(&domain).unwrap();
+        assert!(p.get("sourceScheme").is_none() && p.get("sourcePort").is_none());
         assert_eq!(p["domain"], ".a.test");
         assert_eq!(p["expires"], 2e9);
         assert_eq!(p["partitionKey"]["topLevelSite"], "https://a.test");

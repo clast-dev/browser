@@ -2242,7 +2242,7 @@ impl Context for ChromiumContext {
 
     async fn adopt_unloaded(&self, carried: Carried) -> Result<()> {
         // Before any tab can load: its page finds its logins in place.
-        site_data::restore(&self.cdp, &self.context, &self.origins, &carried.site_data).await?;
+        site_data::restore(&self.cdp, &self.context, &self.origins, &carried.site_data).await;
         let mut registry = self.tabs.lock().await;
         // Ids are never reused, closed tabs' included.
         self.next_tab.fetch_max(carried.next_tab, Ordering::Relaxed);
@@ -4262,6 +4262,8 @@ mod tests {
             { "name": "host", "value": "1", "url": "http://a.test:8080/p", "httpOnly": true },
             { "name": "dom", "value": "2", "domain": ".a.test", "path": "/", "expires": 4e9 },
             { "name": "strict", "value": "3", "url": "https://a.test/", "secure": true, "sameSite": "Strict" },
+            // Set over HTTPS on another port without `Secure`: HTTP gets it too.
+            { "name": "port", "value": "5", "url": "https://a.test:8443/", "secure": false },
             {
                 "name": "part", "value": "4", "url": "https://b.test/", "secure": true, "sameSite": "None",
                 "partitionKey": { "topLevelSite": "https://a.test", "hasCrossSiteAncestor": true },
@@ -4279,7 +4281,13 @@ mod tests {
             let fields = [
                 "name", "value", "domain", "path", "expires", "httpOnly", "secure",
             ];
-            let more = ["session", "sameSite", "partitionKey"];
+            let more = [
+                "session",
+                "sameSite",
+                "partitionKey",
+                "sourceScheme",
+                "sourcePort",
+            ];
             let mut list: Vec<Value> = reply["cookies"]
                 .as_array()
                 .unwrap()
@@ -4304,20 +4312,51 @@ mod tests {
             .await
             .unwrap();
         let before = jar(context.cdp.clone(), context.context.clone()).await;
-        assert_eq!(before.len(), 4, "{before:#?}");
-        let carried = context.carry().await.unwrap();
+        assert_eq!(before.len(), 5, "{before:#?}");
+        // Keys a `Storage` object shadows with its own members count too.
+        let items = vec![
+            ("length".to_owned(), "1".to_owned()),
+            ("getItem".to_owned(), "2".to_owned()),
+            ("user".to_owned(), "alice".to_owned()),
+        ];
+        let stored = clast_browser_engine::SiteData {
+            cookies: Vec::new(),
+            local_storage: vec![("https://a.test".to_owned(), items.clone())],
+        };
+        let (cdp, id) = (context.cdp.clone(), context.context.clone());
+        site_data::restore(&cdp, &id, &context.origins, &stored).await;
+        let mut carried = context.carry().await.unwrap();
         drop((context, first));
+        let [(origin, got)] = &mut carried.site_data.local_storage[..] else {
+            panic!("{:?}", carried.site_data);
+        };
+        got.sort();
+        let mut want = items;
+        want.sort();
+        assert_eq!((origin.as_str(), &*got), ("https://a.test", &want));
 
-        let (_next, adopting) = capped_context(4).await;
-        let (_third, other) = capped_context(4).await;
-        adopting.adopt_unloaded(carried).await.unwrap();
+        let (next, adopting) = capped_context(4).await;
+        let other = next.create_context().await.unwrap();
+        adopting.adopt_unloaded(carried.clone()).await.unwrap();
         let after = jar(adopting.cdp.clone(), adopting.context.clone()).await;
         assert_eq!(after, before);
+        // Another context of the same browser gets none of it.
         assert!(
             jar(other.cdp.clone(), other.context.clone())
                 .await
                 .is_empty()
         );
+        let again = adopting.carry().await.unwrap();
+        assert_eq!(again.site_data.local_storage.len(), 1);
+
+        // A cookie the browser refuses costs only itself.
+        let mut bad = carried;
+        bad.site_data
+            .cookies
+            .push(json!({ "name": "", "value": "", "domain": "", "path": "" }));
+        let third = next.create_context().await.unwrap();
+        third.adopt_unloaded(bad).await.unwrap();
+        assert_eq!(jar(third.cdp.clone(), third.context.clone()).await, before);
     }
 
     /// Dropping the last handle disposes the context in the browser, so an
