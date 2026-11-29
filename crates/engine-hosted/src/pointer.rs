@@ -752,6 +752,7 @@ mod tests {
                 revision_hint: 2,
                 can_go_back: true,
                 can_go_forward: false,
+                initiator: None,
             },
         );
         let press = session.next_call().await.unwrap();

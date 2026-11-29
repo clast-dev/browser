@@ -308,9 +308,10 @@ pub enum TabEventKind {
         url: String,
     },
     /// The main frame committed a new document at `url`; refs from before
-    /// are stale.
+    /// are stale. `person`: a host app says the person started it.
     NavigationCommitted {
         url: String,
+        person: bool,
     },
     /// A navigation ended unfinished: no document came (an HTTP 204, a
     /// download), or the committed one stopped loading before its load

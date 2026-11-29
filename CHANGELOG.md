@@ -26,6 +26,10 @@ this repository existed; its full history is in `git log`.
 - Settings live in `settings.toml` (`clast-browser config`).
 - Every agent action is recorded in a local audit journal, with the label, text
   and test id of its target.
+- Browsing history: each committed page, attributed to the person or to a
+  session's agent, which only the owner token lists, searches, deletes and
+  clears. Agent browsing is kept only with `history.record_agents = "on"`,
+  and `history.retention` removes old entries.
 
 ### Agents (MCP, CLI, SDK)
 

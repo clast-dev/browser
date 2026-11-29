@@ -46,6 +46,7 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{DevServer, DevServerProject};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
+pub use clast_browser_protocol::{HistoryEntry, Initiator};
 pub use clast_browser_protocol::{
     JournalCondition, JournalCursor, JournalDay, JournalEvent, JournalOutcome, JournalStep,
     JournalTarget,
@@ -646,6 +647,38 @@ impl Client {
     pub async fn stats(&mut self) -> Result<Stats> {
         match self.request(Op::Stats).await? {
             Reply::Stats(stats) => Ok(stats),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: history entries, newest first; with `text`, those whose
+    /// URL or title contains it, ignoring case.
+    pub async fn history(
+        &mut self,
+        text: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<HistoryEntry>> {
+        let text = text.map(str::to_owned);
+        match self.request(Op::HistoryList { text, limit }).await? {
+            Reply::History { entries } => Ok(entries),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: removes the history entries with these ids.
+    pub async fn history_delete(&mut self, ids: &[String]) -> Result<()> {
+        let ids = ids.to_vec();
+        match self.request(Op::HistoryDelete { ids }).await? {
+            Reply::Done => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: removes every history entry, or those visited at or
+    /// after `since` (Unix milliseconds).
+    pub async fn history_clear(&mut self, since: Option<u64>) -> Result<()> {
+        match self.request(Op::HistoryClear { since }).await? {
+            Reply::Done => Ok(()),
             other => Err(unexpected(other)),
         }
     }

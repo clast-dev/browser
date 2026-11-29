@@ -1223,6 +1223,7 @@ async fn publish(
                     revision_hint: info.revision,
                     can_go_back: info.can_go_back,
                     can_go_forward: info.can_go_forward,
+                    initiator: None,
                 },
             )
             .await?;

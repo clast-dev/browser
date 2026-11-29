@@ -279,7 +279,11 @@ impl FakeContext {
         }
         let url = url.to_owned();
         self.emit(tab, TabEventKind::NavigationStarted { url: url.clone() });
-        self.emit(tab, TabEventKind::NavigationCommitted { url: url.clone() });
+        let committed = TabEventKind::NavigationCommitted {
+            url: url.clone(),
+            person: false,
+        };
+        self.emit(tab, committed);
         self.emit(tab, TabEventKind::Load(LoadState::Loading));
         let title = FAKE_TITLE.to_owned();
         self.emit(tab, TabEventKind::TitleChanged { url, title });
