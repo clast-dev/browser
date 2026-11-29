@@ -246,7 +246,7 @@ impl Daemon {
         let mut owner = Client::connect(&self.socket, &self.owner_token)
             .await
             .map_err(err)?;
-        let grant = owner.create_workspace().await.map_err(err)?;
+        let grant = owner.create_chromium_workspace().await.map_err(err)?;
         Client::connect(&self.socket, &grant.token)
             .await
             .map_err(err)

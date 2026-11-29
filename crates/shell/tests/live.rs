@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_sdk::{Client, Endpoint, ErrorCode, Event, NoteStatus, Tab};
+use clast_browser_sdk::{Client, Endpoint, ErrorCode, Event, NoteStatus, Tab, WorkspaceEngine};
 use clast_browser_shell::{
     Action, ActionError, DevServers, Frame, NotesAction, PickerState, Session, SessionEvent,
 };
@@ -97,7 +97,7 @@ async fn prepare_workspace((daemon, mut endpoint): (Daemon, Endpoint)) -> (Daemo
     let mut owner = Client::connect(&endpoint.socket, owner.trim())
         .await
         .unwrap();
-    let grant = owner.create_workspace().await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
     // The session acts for the person; peers use the agents' token.
     endpoint.token = Some(grant.token);
     endpoint.host_token = Some(grant.host_token);
@@ -551,7 +551,7 @@ async fn shell_connects_after_its_workspace_browser_crashed() {
         token: None,
         ..endpoint.clone()
     }
-    .workspace_token()
+    .workspace_token_on(Some(WorkspaceEngine::Chromium))
     .await
     .unwrap();
     let mut observer = Client::connect(&endpoint.socket, &observer_token)

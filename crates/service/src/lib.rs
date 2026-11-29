@@ -171,6 +171,7 @@ pub struct Service<E: Engine> {
     relaunch: Option<Relaunch<E>>,
     capabilities: &'static [Capability],
     engine_name: &'static str,
+    prefer_webkit: bool,
     /// Generations of browsers that crashed, rather than exiting while idle.
     crashed: std::sync::Mutex<HashSet<u64>>,
     /// Since when the running browser was seen with no loaded tab, for the
@@ -788,22 +789,24 @@ impl<E: Engine> Service<E> {
         Self::with_config(engine, config)
     }
 
-    /// A service around a running engine. Returns it with the owner token.
+    /// A service around a running engine, which is its default workspace
+    /// engine. Returns it with the owner token.
     pub fn with_config(engine: E, config: Config<E>) -> (Arc<Self>, String) {
         let (name, capabilities) = (engine.name(), engine.capabilities());
-        Self::build(Some(engine), name, capabilities, config)
+        Self::build(Some(engine), name, capabilities, config, false)
     }
 
     /// A service with no browser yet: the first call that needs one starts
     /// it through [`Config::relaunch`], so a service no agent uses never
     /// starts a browser. `name` and `capabilities` are what that engine
-    /// will report. Returns it with the owner token.
+    /// will report. New workspaces default to WebKit on macOS and the
+    /// supplied engine elsewhere. Returns it with the owner token.
     pub fn unstarted(
         name: &'static str,
         capabilities: &'static [Capability],
         config: Config<E>,
     ) -> (Arc<Self>, String) {
-        Self::build(None, name, capabilities, config)
+        Self::build(None, name, capabilities, config, cfg!(target_os = "macos"))
     }
 
     fn build(
@@ -811,6 +814,7 @@ impl<E: Engine> Service<E> {
         engine_name: &'static str,
         capabilities: &'static [Capability],
         config: Config<E>,
+        prefer_webkit: bool,
     ) -> (Arc<Self>, String) {
         let owner = random_hex();
         let generation = u64::from(engine.is_some());
@@ -818,6 +822,7 @@ impl<E: Engine> Service<E> {
         let service = Arc::new_cyclic(|me| Self {
             capabilities,
             engine_name,
+            prefer_webkit,
             browser: tokio::sync::Mutex::new(Slot {
                 running: engine.map(|engine| Arc::new(Running { engine, generation })),
                 generation,
@@ -2112,10 +2117,6 @@ impl<E: Engine> Service<E> {
             // to completion or timeout. Bytes it sends meanwhile are kept
             // for the next message, so the watch never stops.
             let tab = tab_of(&mut op).map(|t| canonical_tab(t));
-            let creating = match &op {
-                Op::CreateWorkspace { engine, .. } => Some(self.initial_identity(engine.is_some())),
-                _ => None,
-            };
             // The receipt starts before the call and, should the client hang
             // up, records it as unknown wherever it stood.
             let receipt = match (action.as_ref(), grant) {
@@ -2210,7 +2211,7 @@ impl<E: Engine> Service<E> {
                     let (identity, reason) = self.reply_identity(w, tab, &mut result);
                     (Some(identity), reason)
                 }
-                Grant::Owner => (creating, None),
+                Grant::Owner => (self.created_identity(&result).await, None),
                 Grant::Pairing => (None, None),
             };
             if let Some(pending) = pending {
@@ -2248,16 +2249,13 @@ impl<E: Engine> Service<E> {
         Ok(())
     }
 
-    fn initial_identity(&self, hosted: bool) -> ReplyIdentity {
-        let (engine, mode) = if hosted {
-            (None, BrowserMode::Visible)
-        } else {
-            (Some(self.engine_name.to_owned()), BrowserMode::Headless)
+    async fn created_identity(&self, result: &Result<Reply, ErrorBody>) -> Option<ReplyIdentity> {
+        let Ok(Reply::Workspace { token, .. } | Reply::Resumed { token, .. }) = result else {
+            return None;
         };
-        ReplyIdentity {
-            engine,
-            mode,
-            incarnation: None,
+        match self.grants.read().await.get(&digest(token)) {
+            Some(Grant::Workspace(w, _)) => Some(self.workspace_identity(w)),
+            _ => None,
         }
     }
 
@@ -2295,11 +2293,15 @@ impl<E: Engine> Service<E> {
     }
 
     fn workspace_identity(&self, workspace: &WorkspaceEntry<Ctx<E::Context>>) -> ReplyIdentity {
-        let mut identity = self.initial_identity(workspace.hosted.is_some());
-        if let Some(hosted) = &workspace.hosted {
-            identity.engine = hosted.engine();
+        let (engine, mode) = match &workspace.hosted {
+            Some(hosted) => (hosted.engine(), BrowserMode::Visible),
+            None => (Some(self.engine_name.to_owned()), BrowserMode::Headless),
+        };
+        ReplyIdentity {
+            engine,
+            mode,
+            incarnation: None,
         }
-        identity
     }
 
     /// [`Service::run_op`], with a workflow's secrets redacted from every
@@ -4329,12 +4331,13 @@ impl<E: Engine> Service<E> {
         session_key: Option<String>,
     ) -> Result<Reply, ErrorBody> {
         let _active = Active::enter(&self.activity);
+        let engine = resolve_workspace_engine(engine, self.prefer_webkit);
         let key = session_key.as_deref().map(digest);
         // A keyed workspace is looked up and made under one write lock, so
         // two harness processes with the same key share one session.
         let mut keyed = None;
         if let Some(key) = &key {
-            if engine == Some(WorkspaceEngine::Hosted) {
+            if engine == WorkspaceEngine::Hosted {
                 let refused =
                     "a session key names an agent's own workspace, which is not hosted by an app";
                 return Err(err(ErrorCode::BadRequest, refused));
@@ -4360,7 +4363,7 @@ impl<E: Engine> Service<E> {
         let (binding, hosted) = match engine {
             // Its context is made by its first call that needs the browser
             // ([`Service::context`]), which starts one if none runs.
-            None => {
+            WorkspaceEngine::Chromium => {
                 let binding = Binding {
                     context: None,
                     epoch: 0,
@@ -4370,11 +4373,9 @@ impl<E: Engine> Service<E> {
                 };
                 (binding, None)
             }
-            Some(
-                kind @ (WorkspaceEngine::Hosted
-                | WorkspaceEngine::Firefox
-                | WorkspaceEngine::Webkit),
-            ) => {
+            kind @ (WorkspaceEngine::Hosted
+            | WorkspaceEngine::Firefox
+            | WorkspaceEngine::Webkit) => {
                 if kind == WorkspaceEngine::Firefox
                     && !(cfg!(target_os = "linux") && lock(&self.firefox).is_some())
                 {
@@ -4382,8 +4383,12 @@ impl<E: Engine> Service<E> {
                     return Err(err(ErrorCode::Unsupported, why));
                 }
                 if kind == WorkspaceEngine::Webkit && lock(&self.webkit).is_none() {
-                    let why = "WebKit workspaces run on macOS, in a service that can reach the app";
-                    return Err(err(ErrorCode::Unsupported, why));
+                    let why = if cfg!(target_os = "macos") {
+                        "this service cannot locate the Mac app"
+                    } else {
+                        "WebKit workspaces require macOS"
+                    };
+                    return Err(webkit_unavailable(ErrorCode::Unsupported, why));
                 }
                 let timing = *lock(&self.host_timing);
                 let context = HostedEngine(timing).create_context().await.map_err(error)?;
@@ -4433,11 +4438,10 @@ impl<E: Engine> Service<E> {
             host_process: std::sync::Mutex::new(None),
             host_lost: AtomicBool::new(false),
             service_host: service_host(engine),
-            webkit_store: (engine == Some(WorkspaceEngine::Webkit))
-                .then(|| random_hex()[..32].into()),
+            webkit_store: (engine == WorkspaceEngine::Webkit).then(|| random_hex()[..32].into()),
             rehosting: Arc::default(),
             startup: tokio::sync::watch::channel(match engine {
-                Some(WorkspaceEngine::Firefox | WorkspaceEngine::Webkit) => None,
+                WorkspaceEngine::Firefox | WorkspaceEngine::Webkit => None,
                 _ => Some(Ok(())),
             })
             .0,
@@ -4485,7 +4489,7 @@ impl<E: Engine> Service<E> {
             // Declared after `unstarted`, so dropped first: a resume hears
             // the failure before the grants go.
             let guard = StartupGuard(&entry.startup);
-            let started = if engine == Some(WorkspaceEngine::Webkit) {
+            let started = if engine == WorkspaceEngine::Webkit {
                 let one = entry.rehosting.clone().lock_owned().await;
                 self.hand_off(&entry, one, host_token.clone()).await
             } else {
@@ -4572,22 +4576,20 @@ impl<E: Engine> Service<E> {
     ) -> Result<(), ErrorBody> {
         let launcher = lock(&self.webkit).clone();
         let (Some(launcher), Some(hosted)) = (launcher, ws.hosted.clone()) else {
-            return Err(err(ErrorCode::Unsupported, "this service reaches no app"));
+            return Err(webkit_unavailable(
+                ErrorCode::Unsupported,
+                "this service cannot reach the Mac app",
+            ));
         };
         launcher
             .hand(host_token, ws.webkit_store.as_deref())
             .await
-            .map_err(|e| {
-                err(
-                    ErrorCode::Engine,
-                    &format!("hand the workspace to the app: {e}"),
-                )
-            })?;
+            .map_err(|e| webkit_unavailable(ErrorCode::Engine, &e))?;
         let deadline = Instant::now() + launcher.attach_within;
         while hosted.capabilities().is_none() {
             if Instant::now() >= deadline {
-                let why = "the app took the WebKit workspace but did not attach in time";
-                return Err(err(ErrorCode::Timeout, why));
+                let why = "the app took the workspace but did not attach in time";
+                return Err(webkit_unavailable(ErrorCode::Timeout, why));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -4649,9 +4651,12 @@ impl<E: Engine> Service<E> {
                 None => Ok(()),
             }
         });
-        handoff
-            .await
-            .unwrap_or_else(|_| Err(err(ErrorCode::Engine, "the WebKit handoff failed")))
+        handoff.await.unwrap_or_else(|_| {
+            Err(webkit_unavailable(
+                ErrorCode::Engine,
+                "the app handoff failed",
+            ))
+        })
     }
 
     /// Tells the running app to delete WebKit workspace `ws`'s store, after
@@ -6700,13 +6705,30 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn resolve_workspace_engine(
+    engine: Option<WorkspaceEngine>,
+    prefer_webkit: bool,
+) -> WorkspaceEngine {
+    engine.unwrap_or(if prefer_webkit {
+        WorkspaceEngine::Webkit
+    } else {
+        WorkspaceEngine::Chromium
+    })
+}
+
+fn webkit_unavailable(code: ErrorCode, why: &str) -> ErrorBody {
+    err(
+        code,
+        &format!(
+            r#"WebKit unavailable: {why}. Choose Chromium with engine: "chromium" or --engine chromium."#
+        ),
+    )
+}
+
 /// Whether the service, not a client, finds the host of a workspace on
 /// `engine`: no client gets its host token.
-fn service_host(engine: Option<WorkspaceEngine>) -> bool {
-    matches!(
-        engine,
-        Some(WorkspaceEngine::Firefox | WorkspaceEngine::Webkit)
-    )
+fn service_host(engine: WorkspaceEngine) -> bool {
+    matches!(engine, WorkspaceEngine::Firefox | WorkspaceEngine::Webkit)
 }
 
 fn random_hex() -> String {
@@ -6744,6 +6766,27 @@ mod tests {
         Activity, Arc, Duration, ErrorBody, Event, Instant, Kind, MAX_EVENT_URL, Notice, Pipe,
         Stream, client_tab, engine_tab, finish, lock, origin, prune, streamed_notice, take_line,
     };
+
+    #[test]
+    fn workspace_engine_defaults_by_platform_and_explicit_choice_wins() {
+        use super::{WorkspaceEngine, resolve_workspace_engine};
+        assert_eq!(
+            resolve_workspace_engine(None, true),
+            WorkspaceEngine::Webkit
+        );
+        assert_eq!(
+            resolve_workspace_engine(None, false),
+            WorkspaceEngine::Chromium
+        );
+        assert_eq!(
+            resolve_workspace_engine(Some(WorkspaceEngine::Chromium), true),
+            WorkspaceEngine::Chromium
+        );
+        assert_eq!(
+            resolve_workspace_engine(Some(WorkspaceEngine::Webkit), false),
+            WorkspaceEngine::Webkit
+        );
+    }
 
     #[test]
     fn a_streamed_reload_notice_has_a_bounded_url() {

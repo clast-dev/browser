@@ -492,13 +492,17 @@ between untrusted-page-content markers.
 - Firefox (Linux): add `--engine firefox` (or set `CLAST_BROWSER_ENGINE=firefox`),
   as in `claude mcp add browser -- clast-browser mcp --engine firefox`.
 
-`--engine` takes `chromium` (the default) or `firefox`; the flag wins over the
-variable and any other value fails at start. With `firefox` the server does
-not join the visible window: it makes its own headless [Firefox
-workspace](#firefox-workspaces), once per harness session, so a restarted
-server resumes the same one. A `CLAST_BROWSER_TOKEN` names its workspace and
-wins; the engine choice is then ignored, with a note on stderr. Tools Firefox
-lacks fail with `unsupported`.
+`--engine` takes `auto`, `chromium`, `webkit`, or `firefox`. The flag wins over
+`CLAST_BROWSER_ENGINE`. For a new workspace, `auto` uses WebKit on macOS and
+Chromium on Linux and Windows, including headless sessions. WebKit needs the
+Mac app and a graphical login session. If the app cannot host the workspace,
+the call fails with the cause. Select `--engine chromium` to use Chromium.
+
+An explicit engine skips joining the visible window and creates a workspace
+on that engine. Firefox workspaces are [Linux only](#firefox-workspaces).
+A restarted server still resumes its harness session with the same engine.
+A `CLAST_BROWSER_TOKEN` selects its existing workspace. The server reports
+on stderr when it ignores an explicit engine in favor of that token.
 
 With the Clast Browser window open, the CLI needs no token: its first run
 joins the window and acts there (see [Joining](#joining-by-approval) for
@@ -517,6 +521,10 @@ clast-browser click "$tab" e1
 clast-browser tabs
 clast-browser close "$tab"
 ```
+
+Use `clast-browser workspace --engine chromium` to select Chromium explicitly.
+A replay that creates its own workspace accepts the same option as
+`clast-browser run NAME --engine chromium`.
 
 ## Snapshots and refs
 
