@@ -302,8 +302,10 @@ impl Stream {
                                 // is down; a failure here surfaces on the
                                 // next input.
                                 if let (Some(client), Some(scale)) = (current, density.due()) {
-                                    let scale = DriveInput::Scale { scale };
-                                    let _ = client.drive(&session, &tab, scale).await;
+                                    let sent = DriveInput::Scale { scale };
+                                    if client.drive(&session, &tab, sent).await.is_ok() {
+                                        density.applied(scale);
+                                    }
                                 }
                                 None
                             }
@@ -345,8 +347,12 @@ impl Stream {
                                         // After the first gesture, so it lands
                                         // on the layout it was aimed at.
                                         if let Some(scale) = density.due() {
-                                            let scale = DriveInput::Scale { scale };
-                                            let _ = driver.drive(&session, &tab, scale).await;
+                                            let change = DriveInput::Scale { scale };
+                                            // Refused (behind an alert, say): it stays
+                                            // due for the next gesture.
+                                            if driver.drive(&session, &tab, change).await.is_ok() {
+                                                density.applied(scale);
+                                            }
                                         }
                                     }
                                     sent

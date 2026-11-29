@@ -181,16 +181,18 @@ impl DensityPlan {
         }
     }
 
-    /// The scale to send now, once: the display's, when it differs from the
+    /// The scale to send now: the display's, when it differs from the
     /// tab's and no button is down. A move to a display of 1 sends 1, which
-    /// restores the tab's own density.
-    pub(crate) fn due(&mut self) -> Option<f64> {
+    /// restores the tab's own density. It stays due until
+    /// [`DensityPlan::applied`] says the tab took it.
+    pub(crate) fn due(&self) -> Option<f64> {
         let scale = self.wanted.filter(|scale| *scale != self.applied)?;
-        if self.pressed {
-            return None;
-        }
+        (!self.pressed).then_some(scale)
+    }
+
+    /// The tab took `scale`; a refused one stays due for the next gesture.
+    pub(crate) fn applied(&mut self, scale: f64) {
         self.applied = scale;
-        Some(scale)
     }
 }
 
@@ -952,6 +954,7 @@ mod tests {
         assert_eq!(plan.due(), None);
         plan.sent(&up);
         assert_eq!(plan.due(), Some(2.0));
+        plan.applied(2.0);
         assert_eq!(plan.due(), None, "once");
         // A click is a whole gesture; a new driver starts over.
         plan.new_driver();
@@ -961,6 +964,7 @@ mod tests {
             count: 1,
         });
         assert_eq!(plan.due(), Some(2.0));
+        plan.applied(2.0);
         // A display of 1 never needs one...
         let mut plain = DensityPlan::default();
         plain.display(1.0);
@@ -969,10 +973,33 @@ mod tests {
         // keeps its override until a scale of 1 restores it.
         plan.display(1.0);
         assert_eq!(plan.due(), Some(1.0));
+        plan.applied(1.0);
         assert_eq!(plan.due(), None, "once");
         plan.display(2.0);
         assert_eq!(plan.due(), Some(2.0));
+        plan.applied(2.0);
         plan.display(2.0);
         assert_eq!(plan.due(), None, "the same density again");
+    }
+
+    #[test]
+    fn a_density_the_tab_refused_stays_due_for_the_next_gesture() {
+        let click = DriveInput::Click {
+            x: 1.0,
+            y: 1.0,
+            count: 1,
+        };
+        let mut plan = DensityPlan::default();
+        plan.display(2.0);
+        plan.new_driver();
+        plan.sent(&click);
+        // The first gesture opened an alert: the scale was refused, and
+        // nothing says it was applied.
+        assert_eq!(plan.due(), Some(2.0));
+        assert_eq!(plan.due(), Some(2.0), "still due until the tab took it");
+        plan.sent(&click);
+        assert_eq!(plan.due(), Some(2.0), "the next gesture asks again");
+        plan.applied(2.0);
+        assert_eq!(plan.due(), None);
     }
 }

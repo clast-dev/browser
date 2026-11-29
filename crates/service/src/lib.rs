@@ -2672,6 +2672,7 @@ impl<E: Engine> Service<E> {
         let closes = matches!(op, Op::CloseTab { .. });
         let mut person_closes = None;
         let input = holds::is_input(&op);
+        let runs_steps = matches!(op, Op::Workflow { .. } | Op::RunSaved { .. });
         if let Some(tab) = tab_of(&mut op) {
             match engine_tab(tab, epoch) {
                 Some(id) => {
@@ -2709,8 +2710,9 @@ impl<E: Engine> Service<E> {
                         return (Err(self.dialog_refusal(dialog)), restarted);
                     }
                     // What a hand back could not close in this page is
-                    // closed before this input reaches it.
-                    if mutates || input {
+                    // closed before this input reaches it, a workflow's
+                    // steps included.
+                    if mutates || input || runs_steps {
                         let raw = TabId(id.clone());
                         self.drain_stranded(&ws.id, &client, context.as_ref(), &raw)
                             .await;

@@ -821,3 +821,29 @@ async fn input_from_two_connections_waits_for_the_whole_cleanup_of_a_stranded_ta
         "input got between the cleanup's move and its release: {log:?}"
     );
 }
+
+#[tokio::test]
+async fn a_workflow_waits_for_the_cleanup_a_hand_back_could_not_finish() {
+    use clast_browser_sdk::Step;
+    let env = start().await;
+    let tab = refusing_tab(&env).await;
+    let mut driver = env.owner().await;
+    driver
+        .drive(&env.session, &tab, down(1.0, 2.0))
+        .await
+        .unwrap();
+    driver.drive_end(&env.session, &tab).await.unwrap();
+    assert!(env.lines("drive_up").is_empty(), "{:?}", env.log());
+
+    // The agent's workflow is the first thing to reach the page again.
+    let steps = [Step::Navigate {
+        url: "http://fixture.test/refuse-once/next".into(),
+    }];
+    env.agent().await.workflow(&tab, steps).await.unwrap();
+    assert_eq!(
+        env.lines("drive_up"),
+        [format!("drive_up {} -1,-1 0", tab.0)],
+        "{:?}",
+        env.log()
+    );
+}
