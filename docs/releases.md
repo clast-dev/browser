@@ -12,6 +12,11 @@ maintainer runs **Actions → Release → Run workflow** on `main`
 | `clast-browser-<label>-linux-x86_64.tar.gz` | The `clast-browser` command (service, MCP server, CLI), `LICENSE`, `NOTICE`, third-party notices. |
 | `SHA256SUMS`                             | SHA-256 of both.                                                                               |
 
+Unpack the Mac zip with Finder or `ditto -x -k`. Plain `unzip` drops
+extended attributes, and with them the signature of the shell script
+`Contents/MacOS/login-clast-browser`, so the bundle then fails
+`codesign --verify`. A Mach-O login launcher would remove that limit.
+
 Both download their pinned browser engine on first start; no engine ships in
 an asset. The Linux binary links the glibc of the `forge-ubuntu` runner, which
 the run's summary names. Linux arm64 and a standalone macOS CLI are not built

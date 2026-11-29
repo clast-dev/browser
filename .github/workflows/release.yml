@@ -262,7 +262,7 @@ jobs:
               echo "**Preview build of $SHA.** The macOS app is ad-hoc signed, not notarized: Gatekeeper blocks it on first open. To run it anyway, unzip it, move it to /Applications and run \`xattr -dr com.apple.quarantine \"/Applications/Clast Browser.app\"\`."
               echo
             fi
-            echo "- \`Clast-Browser-*-macos-arm64.zip\`: the Mac app (Apple silicon, macOS 13 or later), with \`clast-browser\` inside \`Contents/MacOS\`."
+            echo "- \`Clast-Browser-*-macos-arm64.zip\`: the Mac app (Apple silicon, macOS 13 or later), with \`clast-browser\` inside \`Contents/MacOS\`. Open the zip in Finder or with \`ditto -x -k\`; plain \`unzip\` drops the login launcher's signature."
             echo "- \`clast-browser-*-linux-x86_64.tar.gz\`: the \`clast-browser\` command for x86_64 Linux (service, MCP server and CLI)."
             echo "- Both download their pinned browser engine on first start. Verify downloads with \`SHA256SUMS\`."
             echo
