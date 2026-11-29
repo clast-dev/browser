@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use clast_browser_sdk::{Endpoint, ErrorCode};
 use clast_browser_shell::instance::{Claim, Request, claim};
 use clast_browser_shell::{EndpointSource, ShellAssets, open_settings, run_app};
 use gpui::{AnyWindowHandle, AsyncApp};
@@ -64,11 +65,40 @@ async fn launch_again(runtime: &tokio::runtime::Handle, dir: &Path, request: Req
     );
 }
 
+/// #94: the app holds the service's profile host role, which a second
+/// `attach_profile` finds taken. Waits for the app's own registration, which
+/// follows its start.
+async fn profile_host_is_registered(runtime: &tokio::runtime::Handle, endpoint: &Endpoint) {
+    if !objc2::available!(macos = 14.0) {
+        return;
+    }
+    let endpoint = endpoint.clone();
+    runtime
+        .spawn(async move {
+            tokio::time::timeout(Duration::from_secs(20), async move {
+                loop {
+                    match endpoint.attach_profile().await {
+                        // Nobody held it yet; give it back for the app to take.
+                        Ok(host) => drop(host),
+                        Err(error) if error.code() == Some(ErrorCode::HostTaken) => return,
+                        Err(error) => panic!("attach_profile: {error}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+        })
+        .await
+        .unwrap()
+        .expect("the app registers as the profile host with no window open");
+}
+
 async fn background_app_lives_in_the_menu_bar(
     cx: &mut AsyncApp,
     runtime: &tokio::runtime::Handle,
     dir: &Path,
     frontmost: Option<i32>,
+    endpoint: &Endpoint,
 ) {
     delay(cx, Duration::from_millis(500)).await;
     assert!(first_window(cx).is_none(), "--background opens no window");
@@ -78,6 +108,7 @@ async fn background_app_lives_in_the_menu_bar(
         "--background shows no Dock icon"
     );
     assert_eq!(frontmost_pid(), frontmost, "the frontmost app is unchanged");
+    profile_host_is_registered(runtime, endpoint).await;
 
     launch_again(runtime, dir, Request::Background).await;
     delay(cx, Duration::from_millis(300)).await;
@@ -136,6 +167,7 @@ async fn background_app_lives_in_the_menu_bar(
     assert!(first_window(cx).is_some());
     assert_eq!(policy(), NSApplicationActivationPolicy::Regular);
     assert_eq!(frontmost_pid(), frontmost, "the frontmost app is unchanged");
+    profile_host_is_registered(runtime, endpoint).await;
 }
 
 pub(crate) fn run() {
@@ -172,6 +204,7 @@ pub(crate) fn run() {
                 async {}
             })
             .detach();
+            let probe = endpoint.clone();
             let source: EndpointSource = Rc::new(move || Ok(endpoint.clone()));
             run_app(
                 cx,
@@ -183,8 +216,14 @@ pub(crate) fn run() {
             cx.spawn(async move |cx| {
                 let result = {
                     let mut test = std::pin::pin!(async {
-                        background_app_lives_in_the_menu_bar(cx, runtime.handle(), &dir, frontmost)
-                            .await;
+                        background_app_lives_in_the_menu_bar(
+                            cx,
+                            runtime.handle(),
+                            &dir,
+                            frontmost,
+                            &probe,
+                        )
+                        .await;
                         if let Some(watch) = &activation_watch {
                             watch.assert_inactive();
                         }

@@ -9,6 +9,7 @@ mod notify;
 mod page_slot;
 mod pairing;
 mod popup;
+mod profile;
 mod sessions;
 mod settings;
 mod show;
@@ -1425,12 +1426,19 @@ async fn connect_workspace(
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
         let mtm = MainThreadMarker::new().expect("AppKit startup runs on the main thread");
+        // The person's windows share the profile's store (#94).
+        let probe = endpoint.clone();
+        let store = runtime
+            .spawn(async move { profile::store(&probe).await })
+            .await
+            .map_err(|error| error.to_string())?;
         let result = runtime
-            .spawn(AppKitHost::connect_with_state_dir(
+            .spawn(AppKitHost::connect_in_store(
                 mtm,
                 &endpoint.socket,
                 &tokens.host_token,
                 endpoint.state_dir.as_deref(),
+                store,
             ))
             .await
             .map_err(|error| error.to_string())?;

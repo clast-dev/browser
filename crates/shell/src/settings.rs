@@ -20,10 +20,11 @@ pub enum Section {
     NewTab,
     Service,
     AgentCursor,
+    Profile,
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 8] = [
         Section::Tabs,
         Section::Sessions,
         Section::Agents,
@@ -31,6 +32,7 @@ impl Section {
         Section::NewTab,
         Section::Service,
         Section::AgentCursor,
+        Section::Profile,
     ];
 
     pub fn label(self) -> &'static str {
@@ -42,6 +44,7 @@ impl Section {
             Section::NewTab => "New tab",
             Section::Service => "Service",
             Section::AgentCursor => "Agent cursor",
+            Section::Profile => "Profile",
         }
     }
 
@@ -60,6 +63,7 @@ impl Section {
             Section::AgentCursor => {
                 "The glass cursor shown while an agent points. Changes apply to the next cursor."
             }
+            Section::Profile => profile_description(true),
         }
     }
 
@@ -87,8 +91,18 @@ impl Section {
             ],
             Section::NewTab => &[Key::ScanPorts, Key::PortRange],
             Section::Service => &[Key::ServiceExitIdleAfter],
-            Section::AgentCursor => &[],
+            Section::AgentCursor | Section::Profile => &[],
         }
+    }
+}
+
+/// What the Profile section says: your windows share one profile on macOS 14
+/// and later, which has the persistent stores it keeps it in.
+pub fn profile_description(available: bool) -> &'static str {
+    if available {
+        "Your windows share one browser profile: a sign-in in one window holds in the others."
+    } else {
+        "Profile features need macOS 14 or later, so each window starts signed out."
     }
 }
 
@@ -288,6 +302,15 @@ mod tests {
             value: value.into(),
             source,
         }
+    }
+
+    #[test]
+    fn the_profile_section_says_why_it_is_unavailable_before_macos_14() {
+        let before = profile_description(false);
+        assert!(before.contains("macOS 14"), "{before}");
+        assert!(!before.contains('\n'), "one line");
+        assert_ne!(before, profile_description(true));
+        assert!(Section::Profile.keys().is_empty());
     }
 
     #[test]

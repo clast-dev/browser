@@ -241,6 +241,8 @@ pub fn run_app(
         });
     }
     handle(cx, first);
+    // The profile host role lasts as long as the app runs, windows or not.
+    super::profile::keep(runtime, endpoint());
     // One read at a time, so an older list never answers after a newer
     // one and brings back a request that ended.
     let mut polling = false;
@@ -257,6 +259,7 @@ pub fn run_app(
                 Event::Quit => cx.update(|cx| cx.quit()),
                 Event::Poll if polling => {}
                 Event::Poll => {
+                    super::profile::keep(&runtime, endpoint());
                     polling = true;
                     let events = events.clone();
                     let endpoint = endpoint();

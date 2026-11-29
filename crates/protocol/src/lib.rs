@@ -1518,6 +1518,15 @@ pub enum Op {
         session: String,
         tab: String,
     },
+    /// Owner only: registers this connection as the profile host, the app
+    /// whose windows share the person's one persistent browser profile.
+    /// Answers [`Reply::Profile`] and then keeps the connection open: the
+    /// registration lasts as long as it does, whatever windows the app has
+    /// (none, in the menu bar). The service holds one profile host at a
+    /// time; a second `attach_profile` while one is registered answers
+    /// [`ErrorCode::HostTaken`]. A workspace token answers
+    /// [`ErrorCode::Forbidden`]. Sending anything more closes the connection.
+    AttachProfile,
     /// Pins a draft note on a ref from the tab's snapshot or picker at its
     /// current `revision`. With `screenshot`, keeps a PNG of the element.
     /// Drafts stay with the person until [`Op::NoteSend`].
@@ -3013,6 +3022,12 @@ pub enum Outcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
     Done,
+    /// Answers [`Op::AttachProfile`]: the persistent WebKit data store the
+    /// service names for the profile, 32 hex digits. Stable across service
+    /// restarts. Never a workspace's own store.
+    Profile {
+        store: String,
+    },
     JournalList {
         days: Vec<JournalDay>,
     },
@@ -3738,7 +3753,8 @@ pub enum ErrorCode {
     /// the call never reached it. The call did not run; retry once a host
     /// is back.
     HostUnavailable,
-    /// The workspace already has a live host.
+    /// The workspace already has a live host, or the service already has a
+    /// profile host ([`Op::AttachProfile`]).
     HostTaken,
     /// A change (navigate, click, type, open or close a tab) was sent to the
     /// host and no answer came: it dropped or timed out. It may have run;
@@ -5165,6 +5181,21 @@ mod tests {
         );
         let newer: NoteStatus = serde_json::from_str(r#""archived""#).unwrap();
         assert_eq!(newer, NoteStatus::Unknown);
+    }
+
+    #[test]
+    fn attach_profile_has_a_stable_wire_form() {
+        let json = serde_json::to_string(&Op::AttachProfile).unwrap();
+        assert_eq!(json, r#"{"op":"attach_profile"}"#);
+        assert_eq!(
+            serde_json::from_str::<Op>(&json).unwrap(),
+            Op::AttachProfile
+        );
+        let reply = Reply::Profile {
+            store: "0f".repeat(16),
+        };
+        let json = serde_json::to_string(&reply).unwrap();
+        assert_eq!(serde_json::from_str::<Reply>(&json).unwrap(), reply);
     }
 
     #[test]

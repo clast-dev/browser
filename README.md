@@ -1526,6 +1526,21 @@ on the same socket, `host_hello`), receives each engine call as a `host_call`
 use the workspace token or a grant. One host per workspace: a second gets
 `host_taken`. `docs/view-hosting.md` has the design.
 
+### The profile host
+
+The person's windows share one persistent WebKit data store, the profile, which
+the service names: 32 hex digits kept in `profile-store` in the state directory,
+the same after a restart. The app registers as the **profile host** with the
+owner token (`attach_profile`, SDK `Client::attach_profile`, which answers
+`profile` with the store name) and keeps that connection open: the role lasts
+as long as the connection, with or without a window, so the menu-bar-only app
+holds it too. One profile host at a time: a second `attach_profile` answers
+`host_taken`, and a workspace token answers `forbidden`. Agents' own WebKit
+workspaces keep separate stores, and ending one never touches the profile's.
+Only a "Clear browsing data" action removes data from the profile; Settings has
+none yet, so nothing does. Persistent stores need macOS 14; before it the role
+is not taken and each window keeps its own store.
+
 ### Firefox workspaces
 
 On Linux an owner can create a workspace on the pinned Firefox with

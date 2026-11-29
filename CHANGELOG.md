@@ -85,6 +85,9 @@ this repository existed; its full history is in `git log`.
   request, even from the menu bar. Clicking it brings the browser forward on
   that tab. Without notification permission, or in a development build, a
   banner in the window shows the request instead.
+- Your windows share one browser profile: a cookie set in one window shows in
+  the others and outlives the agents' workspaces. It needs macOS 14; Settings →
+  Profile says so on older macOS.
 
 ### Benchmarks
 

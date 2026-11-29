@@ -23,6 +23,15 @@ If the host disconnects, the shell does not reattach in place. To reopen a
 workspace, relaunch with its host token once the old host has
 disconnected. A relaunch without a token creates a fresh workspace.
 
+The shell registers as the service's profile host at start (`attach_profile`)
+and keeps the role while it runs, with no window open too. Every window you open
+keeps its cookies and site storage in the one profile store the service names,
+so a sign-in in one window holds in the others and in windows opened later.
+Agents' own WebKit workspaces keep stores of their own; ending one never deletes
+the profile. This needs macOS 14: before it the role is not taken, each window
+starts signed out, and **Settings… → Profile** says so. If another shell already
+holds the role, a window keeps a store of its own, as before.
+
 The shell uses the public SDK for all service calls and the app-side
 `clast-browser-view` API to present the active tab. Switching tabs detaches
 the previous view and keeps its document alive.
