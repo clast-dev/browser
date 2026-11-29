@@ -709,9 +709,10 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
 
     // #15: a press on a select shows its menu natively over the frame, as
     // no frame shows Chromium's; the item picked from it reaches the page.
+    // A hidden option is left out.
     let menu = "data:text/html,<body style='margin:0'><select id=s style='position:fixed;\
                 left:0;top:0;width:100vw;height:100vh;font-size:40px'><option>Apple</option>\
-                <optgroup label=Citrus><option>Lemon</option><option disabled>Lime</option>\
+                <option hidden>Lychee</option><optgroup label=Citrus><option>Lemon</option><option disabled>Lime</option>\
                 </optgroup></select><p id=log style='position:fixed;bottom:0;margin:0'>\
                 picked none</p><script>s.onchange=()=>log.textContent='picked '+s.value\
                 </script>";

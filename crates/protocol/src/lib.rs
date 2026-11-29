@@ -1497,13 +1497,19 @@ pub enum Op {
     /// connection hands the tab back ([`Event::HandedBack`],
     /// `disconnected`). An engine without drive input answers
     /// [`ErrorCode::Unsupported`]. Answers [`Reply::Done`], or
-    /// [`Reply::Copied`] for [`DriveInput::Copy`], [`Reply::Cursor`] for
-    /// a hover, and [`Reply::Popup`] for a press on a `<select>` or a color
-    /// input, whose own popup Chromium would draw in no frame (#15).
+    /// [`Reply::Copied`] for [`DriveInput::Copy`] and [`Reply::Cursor`] for
+    /// a hover. With `popups`, from a client that shows popups itself
+    /// (#15), a press on a `<select>` or a color input, whose own popup
+    /// Chromium would draw in no frame, keeps it closed and answers
+    /// [`Reply::Popup`], and a date or time field keeps its picker closed.
+    /// Without, popups open in the page as before; a service older than
+    /// the field ignores it.
     Drive {
         session: String,
         tab: String,
         input: DriveInput,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        popups: bool,
     },
     /// Owner only: ends this connection's [`Op::Drive`] of the tab as
     /// [`Op::HandBack`] does: refs issued before are stale, and the watch
@@ -2626,43 +2632,61 @@ pub enum DriveInput {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cut: bool,
     },
-    /// Chooses the option at `index` of the `<select>` whose menu the last
-    /// press answered with ([`Popup::Select`]), as a person's pick does:
-    /// the page gets `input` and `change`, unless it was already chosen.
-    /// A menu chooses once. Like `move`, it only continues a drive and
-    /// never takes the tab. With no menu open, or a disabled option, it is
-    /// [`ErrorCode::NotInteractable`].
-    Choose { index: u32 },
-    /// Sets the color input the last press answered with
-    /// ([`Popup::Color`]) to `value`, `#rrggbb`, with `input` and `change`
-    /// events. It may follow several times while the picker stays open,
-    /// and, like `choose`, never takes the tab.
-    Color { value: String },
+    /// Chooses the option at `index` (a [`PopupOption::index`]) of the
+    /// `<select>` whose menu [`Popup::Select`] `popup` names, as a person's
+    /// pick does: the page gets `input` and `change`, unless it was already
+    /// chosen. A menu chooses once. Like `move`, it only continues a drive
+    /// and never takes the tab. Unless that menu is the one this drive's
+    /// last press opened and the option is still the one it showed, enabled
+    /// and visible, it is [`ErrorCode::NotInteractable`].
+    Choose { popup: u64, index: u32 },
+    /// Sets the color input whose picker [`Popup::Color`] `popup` names to
+    /// `value`, `#rrggbb`, with `input` and `change` events. It may follow
+    /// several times while the picker stays open, and, like `choose`, never
+    /// takes the tab or reaches another popup.
+    Color { popup: u64, value: String },
 }
 
 /// A native control the page would have opened for a person's press
-/// (#15), which Chromium draws in no frame. The press answers with it
-/// ([`Reply::Popup`]) instead, the shell shows it, and
-/// [`DriveInput::Choose`] or [`DriveInput::Color`] sends the person's pick.
+/// (#15), which Chromium draws in no frame. A press sent with
+/// [`Op::Drive`]'s `popups` answers with it ([`Reply::Popup`]) instead,
+/// the shell shows it, and [`DriveInput::Choose`] or [`DriveInput::Color`]
+/// sends the person's pick, naming it by `id`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Popup {
-    /// A `<select>`'s menu: its options in order, and the index of the
-    /// one it shows, if any.
+    /// A `<select>`'s menu: the options a person can see, in order, and
+    /// the index of the one it shows, if any.
     Select {
+        id: u64,
         bounds: Bounds,
         options: Vec<PopupOption>,
         #[serde(default)]
         selected: Option<u32>,
     },
     /// A color input's picker, at its value, `#rrggbb`.
-    Color { bounds: Bounds, value: String },
+    Color {
+        id: u64,
+        bounds: Bounds,
+        value: String,
+    },
 }
 
-/// One option of a [`Popup::Select`].
+impl Popup {
+    pub fn id(&self) -> u64 {
+        match self {
+            Popup::Select { id, .. } | Popup::Color { id, .. } => *id,
+        }
+    }
+}
+
+/// One option of a [`Popup::Select`]. Hidden options are left out.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PopupOption {
+    /// Its index among the select's options, hidden ones included, for
+    /// [`DriveInput::Choose`].
+    pub index: u32,
     pub label: String,
     pub value: String,
     /// Disabled itself or by its group: a person cannot choose it.
@@ -2770,7 +2794,7 @@ impl DriveInput {
             DriveInput::Text { .. } => Ok(()),
             DriveInput::Key { key } => check_drive_key(key),
             DriveInput::Paste { text } if text.is_empty() => Err("no text to paste".to_owned()),
-            DriveInput::Color { value } if !is_hex_color(value) => {
+            DriveInput::Color { value, .. } if !is_hex_color(value) => {
                 Err(format!("a color is #rrggbb, not {value:?}"))
             }
             DriveInput::Compose { .. }
@@ -3847,35 +3871,70 @@ mod tests {
             "kind": "popup",
             "popup": {
                 "kind": "select",
+                "id": 7,
                 "bounds": { "x": 1.0, "y": 2.0, "width": 3.0, "height": 4.0 },
                 "options": [
-                    { "label": "One", "value": "1" },
-                    { "label": "Two", "value": "2", "disabled": true, "group": "G" },
+                    { "index": 0, "label": "One", "value": "1" },
+                    { "index": 2, "label": "Two", "value": "2", "disabled": true, "group": "G" },
                 ],
                 "selected": 0,
             },
         }))
         .unwrap();
-        let Reply::Popup {
-            popup: Popup::Select {
-                options, selected, ..
-            },
-        } = reply
-        else {
+        let Reply::Popup { popup } = reply else {
             panic!("a select popup: {reply:?}");
         };
+        assert_eq!(popup.id(), 7);
+        let Popup::Select {
+            options, selected, ..
+        } = popup
+        else {
+            panic!("a select popup: {popup:?}");
+        };
         assert_eq!(selected, Some(0));
+        assert_eq!(options[1].index, 2);
         assert_eq!(options[1].group.as_deref(), Some("G"));
         assert!(options[1].disabled && !options[0].disabled);
-        assert_eq!(DriveInput::Choose { index: 3 }.check(), Ok(()));
+        let choose = DriveInput::Choose { popup: 7, index: 3 };
+        assert_eq!(choose.check(), Ok(()));
         for good in ["#00ff7F", "#123456"] {
-            let color = DriveInput::Color { value: good.into() };
+            let color = DriveInput::Color {
+                popup: 1,
+                value: good.into(),
+            };
             assert_eq!(color.check(), Ok(()), "{good}");
         }
         for bad in ["", "red", "#fff", "#12345g", "0123456", "#1234567"] {
-            let color = DriveInput::Color { value: bad.into() };
+            let color = DriveInput::Color {
+                popup: 1,
+                value: bad.into(),
+            };
             assert!(color.check().is_err(), "{bad}");
         }
+    }
+
+    /// A client opts in to popups (#15): without the flag, the drive is
+    /// the one an older client sends and an older service reads.
+    #[test]
+    fn a_drive_opts_in_to_popups_and_leaves_the_flag_out_otherwise() {
+        let drive = |popups| Op::Drive {
+            session: "s".into(),
+            tab: "t1".into(),
+            input: DriveInput::Click {
+                x: 1.0,
+                y: 2.0,
+                count: 1,
+            },
+            popups,
+        };
+        let plain = serde_json::to_value(drive(false)).unwrap();
+        assert_eq!(plain.get("popups"), None, "{plain}");
+        let opted = serde_json::to_value(drive(true)).unwrap();
+        assert_eq!(opted["popups"], true);
+        let mut old = opted.clone();
+        old.as_object_mut().unwrap().remove("popups");
+        assert_eq!(serde_json::from_value::<Op>(old).unwrap(), drive(false));
+        assert_eq!(serde_json::from_value::<Op>(opted).unwrap(), drive(true));
     }
 
     /// Every idle clock (tab unloading, engine sleep, session settling)

@@ -860,31 +860,44 @@ async fn select_tab(env: &Env) -> Tab {
         .unwrap()
 }
 
+/// The menu a press with popups answers on a [`select_tab`].
+async fn menu(env: &Env, driver: &mut Client, tab: &Tab) -> (u64, Popup) {
+    let popup = driver
+        .drive_popups(&env.session, tab, down(15.0, 25.0))
+        .await;
+    let popup = popup
+        .unwrap()
+        .expect("a press on the select answers its menu");
+    (popup.id(), popup)
+}
+
 #[tokio::test]
 async fn a_press_on_a_select_answers_its_menu_and_the_driver_chooses_from_it() {
     let env = start().await;
     let tab = select_tab(&env).await;
     let mut driver = env.owner().await;
-    let popup = driver.drive(&env.session, &tab, down(15.0, 25.0)).await;
-    let Some(Popup::Select {
+    let (popup, menu_shown) = menu(&env, &mut driver, &tab).await;
+    let Popup::Select {
         bounds,
         options,
         selected,
-    }) = popup.unwrap()
+        ..
+    } = menu_shown
     else {
-        panic!("a press on the select answers its menu");
+        panic!("a select's menu: {menu_shown:?}");
     };
     assert_eq!((bounds.x, bounds.y, bounds.width), (10.0, 20.0, 200.0));
     assert_eq!(selected, Some(0));
     let labels: Vec<_> = options.iter().map(|o| o.label.as_str()).collect();
     assert_eq!(labels, ["One", "Two"]);
+    assert_eq!((options[1].index, options[1].value.as_str()), (1, "two"));
     assert_eq!(options[1].group.as_deref(), Some("More"));
-    assert_eq!(options[1].value, "two");
 
-    let choose = |index| DriveInput::Choose { index };
-    let chose = driver.drive(&env.session, &tab, choose(1)).await.unwrap();
-    assert_eq!(chose, None);
+    let choose = |popup, index| DriveInput::Choose { popup, index };
+    let chose = driver.drive_popups(&env.session, &tab, choose(popup, 1));
+    assert_eq!(chose.await.unwrap(), None);
     let color = DriveInput::Color {
+        popup,
         value: "#ABCDEF".into(),
     };
     driver.drive(&env.session, &tab, color).await.unwrap();
@@ -893,12 +906,12 @@ async fn a_press_on_a_select_answers_its_menu_and_the_driver_chooses_from_it() {
         env.lines("drive_"),
         [
             format!("drive_down {id} 15,25 1"),
-            format!("drive_choose {id} 1"),
-            format!("drive_color {id} #abcdef"),
+            format!("drive_choose {id} {popup} 1"),
+            format!("drive_color {id} {popup} #abcdef"),
         ]
     );
     // An option the page cannot choose leaves the person driving.
-    let refused = driver.drive(&env.session, &tab, choose(7)).await;
+    let refused = driver.drive(&env.session, &tab, choose(popup, 7)).await;
     assert_eq!(code(refused), Some(ErrorCode::NotInteractable));
     let refused = env
         .agent()
@@ -907,10 +920,47 @@ async fn a_press_on_a_select_answers_its_menu_and_the_driver_chooses_from_it() {
         .await;
     assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
     let bad = DriveInput::Color {
+        popup,
         value: "blue".into(),
     };
     let refused = driver.drive(&env.session, &tab, bad).await;
     assert_eq!(code(refused), Some(ErrorCode::BadRequest));
+    // A pick for a menu a later press replaced reaches nothing.
+    let (later, _) = menu(&env, &mut driver, &tab).await;
+    assert_ne!(later, popup);
+    let late = driver.drive(&env.session, &tab, choose(popup, 0)).await;
+    assert_eq!(code(late), Some(ErrorCode::NotInteractable));
+    driver
+        .drive(&env.session, &tab, choose(later, 0))
+        .await
+        .unwrap();
+    assert_eq!(
+        env.lines("drive_choose"),
+        [
+            format!("drive_choose {id} {popup} 1"),
+            format!("drive_choose {id} {later} 0"),
+        ]
+    );
+}
+
+/// A client opts in to popups (#15): without, as an older shell, a press
+/// on a select answers no popup, which that shell could not read.
+#[tokio::test]
+async fn a_press_answers_a_popup_only_to_a_client_that_shows_them() {
+    let env = start().await;
+    let tab = select_tab(&env).await;
+    let mut driver = env.owner().await;
+    driver
+        .drive(&env.session, &tab, down(15.0, 25.0))
+        .await
+        .unwrap();
+    // Nothing is open to pick from.
+    let pick = DriveInput::Choose { popup: 1, index: 0 };
+    let refused = driver.drive(&env.session, &tab, pick).await;
+    assert_eq!(code(refused), Some(ErrorCode::NotInteractable));
+    let (popup, _) = menu(&env, &mut driver, &tab).await;
+    let pick = DriveInput::Choose { popup, index: 0 };
+    driver.drive(&env.session, &tab, pick).await.unwrap();
 }
 
 #[tokio::test]
@@ -918,37 +968,35 @@ async fn only_the_driver_chooses_and_a_choice_never_takes_the_tab() {
     let env = start().await;
     let tab = select_tab(&env).await;
     let (mut driver, mut other) = (env.owner().await, env.owner().await);
-    let picks = || {
+    let picks = |popup| {
         [
-            DriveInput::Choose { index: 0 },
+            DriveInput::Choose { popup, index: 0 },
             DriveInput::Color {
+                popup,
                 value: "#000000".into(),
             },
         ]
     };
     // Nobody drives: a pick takes nothing.
-    for pick in picks() {
+    for pick in picks(1) {
         let refused = other.drive(&env.session, &tab, pick).await;
         assert_eq!(code(refused), Some(ErrorCode::BadRequest));
     }
-    driver
-        .drive(&env.session, &tab, down(1.0, 2.0))
-        .await
-        .unwrap();
+    let (popup, _) = menu(&env, &mut driver, &tab).await;
     // Another owner connection, or an agent, cannot pick for the person.
-    for pick in picks() {
+    for pick in picks(popup) {
         let refused = other.drive(&env.session, &tab, pick).await;
         assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
     }
     let refused = env
         .agent()
         .await
-        .drive(&env.session, &tab, picks()[0].clone())
+        .drive(&env.session, &tab, picks(popup)[0].clone())
         .await;
     assert_eq!(code(refused), Some(ErrorCode::Forbidden));
     // After the hand back, a late pick does not take the tab again.
     driver.drive_end(&env.session, &tab).await.unwrap();
-    for pick in picks() {
+    for pick in picks(popup) {
         let refused = driver.drive(&env.session, &tab, pick).await;
         assert_eq!(code(refused), Some(ErrorCode::BadRequest));
     }
@@ -959,4 +1007,44 @@ async fn only_the_driver_chooses_and_a_choice_never_takes_the_tab() {
         .unwrap();
     let picked = |l: &String| l.starts_with("drive_choose") || l.starts_with("drive_color");
     assert!(!env.log().iter().any(picked), "{:?}", env.log());
+}
+
+/// The popup a driver left open is forgotten with the hand back, even when
+/// the page refused its cleanup (stranded): a later driver's pick for it,
+/// without a press of its own that opened one, reaches nothing.
+#[tokio::test]
+async fn a_later_driver_picks_from_no_popup_an_earlier_one_left() {
+    for url in [
+        "http://fixture.test/select",
+        "http://fixture.test/select/refuse-once",
+    ] {
+        let env = start().await;
+        let tab = env.agent().await.open_tab(Some(url)).await.unwrap();
+        let mut earlier = env.owner().await;
+        let (popup, _) = menu(&env, &mut earlier, &tab).await;
+        earlier.drive_end(&env.session, &tab).await.unwrap();
+        drop(earlier);
+        let mut later = env.owner().await;
+        let key = DriveInput::Key { key: "Tab".into() };
+        later.drive(&env.session, &tab, key).await.unwrap();
+        for pick in [
+            DriveInput::Choose { popup, index: 0 },
+            DriveInput::Color {
+                popup,
+                value: "#000000".into(),
+            },
+        ] {
+            let refused = later.drive(&env.session, &tab, pick).await;
+            assert_eq!(code(refused), Some(ErrorCode::NotInteractable), "{url}");
+        }
+        let picked = |l: &String| l.starts_with("drive_choose") || l.starts_with("drive_color");
+        assert!(!env.log().iter().any(picked), "{url}: {:?}", env.log());
+        // The earlier drive's release, stranded or not, came first.
+        assert_eq!(
+            env.lines("drive_up"),
+            [format!("drive_up {} -1,-1 0", tab.0)],
+            "{url}: {:?}",
+            env.log()
+        );
+    }
 }

@@ -106,6 +106,7 @@ impl<C: Context> Context for Ctx<C> {
         record_start(tab: &TabId, out: &Path) -> ();
         record_stop(tab: &TabId) -> Recording;
         drive(tab: &TabId, input: &DriveInput) -> Driven;
+        drive_popups(tab: &TabId, input: &DriveInput) -> Driven;
         frames(tab: &TabId) -> FrameStream;
         viewport(tab: &TabId) -> [f64; 2];
     }

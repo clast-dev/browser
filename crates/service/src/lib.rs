@@ -253,6 +253,9 @@ struct Open {
     composing: bool,
     /// Where the left button is down.
     pressed: Option<[f64; 2]>,
+    /// The popup the person's last press answered (#15), which only they
+    /// may pick from; a hand back forgets it.
+    popup: Option<u64>,
     /// The tab renders at the density the person's display asked for.
     scaled: bool,
 }
@@ -3564,9 +3567,9 @@ impl<E: Engine> Service<E> {
                 self.forget_drive(&driven);
                 Ok(Reply::Done)
             }
-            Op::Drive { tab, input, .. } => {
-                Box::pin(self.drive(entry, ws, epoch, conn, tab, &input)).await
-            }
+            Op::Drive {
+                tab, input, popups, ..
+            } => Box::pin(self.drive(entry, ws, epoch, conn, tab, &input, popups)).await,
             Op::NoteCreate {
                 tab,
                 r#ref,
@@ -3721,7 +3724,9 @@ impl<E: Engine> Service<E> {
 
     /// [`Op::Drive`]: takes the tab for `conn` unless it drives it already,
     /// handing the machine's earlier drive back first, then sends `input`
-    /// once, after any call running in the tab.
+    /// once, after any call running in the tab. With `popups`, the engine
+    /// keeps the popups `input` would open closed and answers them.
+    #[allow(clippy::too_many_arguments)]
     async fn drive(
         &self,
         entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
@@ -3730,6 +3735,7 @@ impl<E: Engine> Service<E> {
         conn: u64,
         tab: String,
         input: &DriveInput,
+        popups: bool,
     ) -> Result<Reply, Failure> {
         let input = drive_input(input)?;
         let client = client_tab(tab.clone(), epoch);
@@ -3765,6 +3771,8 @@ impl<E: Engine> Service<E> {
             if let Some(earlier) = earlier.filter(elsewhere) {
                 self.end_drive(&earlier, false).await?;
             }
+            // A new drive picks from no popup of an earlier one.
+            lock(&self.open).popup = None;
             // Before the takeover: should this call be dropped midway, the
             // connection's close still finds the tab to hand back.
             self.drive.send_replace(Some(driven));
@@ -3783,6 +3791,17 @@ impl<E: Engine> Service<E> {
             D::Text(_) => Some(false),
             _ => None,
         };
+        // A pick reaches only the popup this drive's last press opened: not
+        // one an earlier driver left, nor one a newer press replaced.
+        if let D::Choose { popup, .. } | D::Color { popup, .. } = &input
+            && lock(&self.open).popup != Some(*popup)
+        {
+            let what = format!("popup {popup}");
+            return Err(fail(EngineError::NotInteractable(
+                what,
+                "it is not open".into(),
+            )));
+        }
         // Recorded before it is sent: a press or a density that fails
         // midway may still have landed, and undoing it is harmless.
         match &input {
@@ -3792,8 +3811,19 @@ impl<E: Engine> Service<E> {
             D::Scale(scale) => lock(&self.open).scaled = *scale != 1.0,
             _ => {}
         }
+        // A press closes the popup of the one before.
+        if matches!(input, D::Down { .. } | D::Click { .. }) {
+            lock(&self.open).popup = None;
+        }
         let hover = matches!(input, D::Move { pressed: false, .. });
-        let reply = ws.drive(&TabId(tab), &input).await.map_err(fail)?;
+        let reply = match popups {
+            true => ws.drive_popups(&TabId(tab), &input).await,
+            false => ws.drive(&TabId(tab), &input).await,
+        }
+        .map_err(fail)?;
+        if let clast_browser_engine::Driven::Popup(popup) = &reply {
+            lock(&self.open).popup = Some(popup.id());
+        }
         // Only a release that landed leaves nothing to release.
         if matches!(input, D::Up { .. }) {
             lock(&self.open).pressed = None;
@@ -5466,7 +5496,12 @@ fn continues(input: &clast_browser_engine::DriveInput) -> bool {
     use clast_browser_engine::DriveInput as D;
     matches!(
         input,
-        D::Move { .. } | D::Up { .. } | D::Wheel(..) | D::Scale(_) | D::Choose(_) | D::Color(_)
+        D::Move { .. }
+            | D::Up { .. }
+            | D::Wheel(..)
+            | D::Scale(_)
+            | D::Choose { .. }
+            | D::Color { .. }
     )
 }
 
@@ -5476,6 +5511,9 @@ fn continues(input: &clast_browser_engine::DriveInput) -> bool {
 async fn settle<C: Context>(ws: &C, id: &TabId, open: &std::sync::Mutex<Open>) -> bool {
     use clast_browser_engine::DriveInput as D;
     let gone = |e: &EngineError| matches!(e, EngineError::UnknownTab(_) | EngineError::Crashed(_));
+    // The page keeps no popup open ([`Context::drive_popups`]): forgetting
+    // it is all it takes.
+    lock(open).popup = None;
     let record = lock(open).clone();
     if record.composing {
         match ws.drive(id, &D::Compose(String::new())).await {
@@ -5677,8 +5715,14 @@ fn drive_input(input: &DriveInput) -> Result<clast_browser_engine::DriveInput, E
         DriveInput::Compose { text } => D::Compose(text.clone()),
         DriveInput::Paste { text } => D::Paste(text.clone()),
         DriveInput::Copy { cut } => D::Copy { cut: *cut },
-        DriveInput::Choose { index } => D::Choose(*index),
-        DriveInput::Color { value } => D::Color(value.to_ascii_lowercase()),
+        DriveInput::Choose { popup, index } => D::Choose {
+            popup: *popup,
+            index: *index,
+        },
+        DriveInput::Color { popup, value } => D::Color {
+            popup: *popup,
+            value: value.to_ascii_lowercase(),
+        },
     })
 }
 
@@ -5694,14 +5738,17 @@ fn client_popup(popup: clast_browser_engine::Popup) -> clast_browser_protocol::P
     };
     match popup {
         P::Select {
+            id,
             bounds: b,
             options,
             selected,
         } => Popup::Select {
+            id,
             bounds: bounds(b),
             options: options
                 .into_iter()
                 .map(|o| PopupOption {
+                    index: o.index,
                     label: o.label,
                     value: o.value,
                     disabled: o.disabled,
@@ -5710,7 +5757,12 @@ fn client_popup(popup: clast_browser_engine::Popup) -> clast_browser_protocol::P
                 .collect(),
             selected,
         },
-        P::Color { bounds: b, value } => Popup::Color {
+        P::Color {
+            id,
+            bounds: b,
+            value,
+        } => Popup::Color {
+            id,
             bounds: bounds(b),
             value,
         },

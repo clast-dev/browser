@@ -1,10 +1,14 @@
 //! Popups in a driven tab (#15): Chromium draws a `<select>`'s menu and a
-//! color picker in no frame, so a press on one answers the popup for the
-//! shell to show and the person's pick is set through the page; a date
-//! picker stays closed and the field takes typed digits.
+//! color picker in no frame, so a person's press on one, from a client
+//! that shows popups itself, answers the popup and the person's pick is
+//! set through the page; a date picker stays closed and the field takes
+//! typed digits. Other input, an agent's or a client's that did not opt
+//! in, opens popups as before.
+
+use std::time::Duration;
 
 use clast_browser_engine::{
-    Context, DriveInput, Driven, Engine, EngineError, Popup, PopupOption, TabId,
+    Area, Context, DriveInput, Driven, Engine, EngineError, Popup, PopupOption, TabId,
 };
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
@@ -33,11 +37,15 @@ async fn open() -> (Chromium, ChromiumContext, TabId) {
     (chromium, context, tab)
 }
 
-/// The fixture's event log, without its `log:` prefix.
-async fn log(context: &ChromiumContext, tab: &TabId) -> String {
+/// The fixture's line that starts with `name:`, without that prefix.
+async fn line(context: &ChromiumContext, tab: &TabId, name: &str) -> String {
     let text = context.snapshot(tab).await.unwrap().text;
-    let line = text.lines().find(|l| l.contains("\"log:")).unwrap();
-    line.split_once("log:")
+    let prefix = format!("{name}:");
+    let line = text
+        .lines()
+        .find(|l| l.contains(&format!("\"{prefix}")))
+        .unwrap();
+    line.split_once(&prefix)
         .unwrap()
         .1
         .trim_end_matches('"')
@@ -45,18 +53,64 @@ async fn log(context: &ChromiumContext, tab: &TabId) -> String {
         .to_owned()
 }
 
-/// A press and a release at `at`: what each answered.
+/// The fixture's event log.
+async fn log(context: &ChromiumContext, tab: &TabId) -> String {
+    line(context, tab, "log").await
+}
+
+/// The events whose default something prevented, `id:type`, once their
+/// dispatch is over.
+async fn prevented(context: &ChromiumContext, tab: &TabId) -> String {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    line(context, tab, "prevented").await
+}
+
+/// A person's press and release at `at`, from a client that shows popups:
+/// what each answered.
 async fn click(context: &ChromiumContext, tab: &TabId, at: [f64; 2]) -> (Driven, Driven) {
     let (down, up) = (
         DriveInput::Down { at, count: 1 },
         DriveInput::Up { at, count: 1 },
     );
-    let down = context.drive(tab, &down).await.unwrap();
-    (down, context.drive(tab, &up).await.unwrap())
+    let down = context.drive_popups(tab, &down).await.unwrap();
+    (down, context.drive_popups(tab, &up).await.unwrap())
 }
 
-fn option(label: &str, value: &str, disabled: bool, group: Option<&str>) -> PopupOption {
+/// The id of the menu a press at `at` answers.
+async fn menu(context: &ChromiumContext, tab: &TabId, at: [f64; 2]) -> u64 {
+    match click(context, tab, at).await {
+        (Driven::Popup(popup @ Popup::Select { .. }), Driven::Done) => popup.id(),
+        other => panic!("a press on a select answers its menu, not {other:?}"),
+    }
+}
+
+async fn choose(
+    context: &ChromiumContext,
+    tab: &TabId,
+    popup: u64,
+    index: u32,
+) -> Result<Driven, EngineError> {
+    context
+        .drive_popups(tab, &DriveInput::Choose { popup, index })
+        .await
+}
+
+fn not_interactable(result: Result<Driven, EngineError>) {
+    assert!(
+        matches!(result, Err(EngineError::NotInteractable(..))),
+        "{result:?}"
+    );
+}
+
+fn option(
+    index: u32,
+    label: &str,
+    value: &str,
+    disabled: bool,
+    group: Option<&str>,
+) -> PopupOption {
     PopupOption {
+        index,
         label: label.into(),
         value: value.into(),
         disabled,
@@ -65,10 +119,11 @@ fn option(label: &str, value: &str, disabled: bool, group: Option<&str>) -> Popu
 }
 
 #[tokio::test]
-async fn a_press_on_a_select_answers_its_menu_and_a_choice_reaches_the_page() {
+async fn a_press_on_a_select_answers_its_visible_options_and_a_choice_reaches_the_page() {
     let (_chromium, context, tab) = open().await;
     let (down, up) = click(&context, &tab, [100.0, 35.0]).await;
     let Driven::Popup(Popup::Select {
+        id,
         bounds,
         options,
         selected,
@@ -77,17 +132,19 @@ async fn a_press_on_a_select_answers_its_menu_and_a_choice_reaches_the_page() {
         panic!("a press on the select answers its menu, not {down:?}");
     };
     assert_eq!(up, Driven::Done, "the release opens nothing more");
+    // Hidden options are left out, by the attribute, by their style or by
+    // their group's; the others keep the select's own indices.
     assert_eq!(
         options,
         [
-            option("Pick one", "", false, None),
-            option("Apple", "apple", false, None),
-            option("Lemon", "lemon", false, Some("Citrus")),
-            option("Lime", "lime", true, Some("Citrus")),
-            option("Quince", "quince", true, Some("Gone")),
+            option(0, "Pick one", "", false, None),
+            option(2, "Apple", "apple", false, None),
+            option(3, "Lemon", "lemon", false, Some("Citrus")),
+            option(4, "Lime", "lime", true, Some("Citrus")),
+            option(6, "Quince", "quince", true, Some("Gone")),
         ]
     );
-    assert_eq!(selected, Some(1));
+    assert_eq!(selected, Some(2));
     assert_eq!(
         [bounds.x, bounds.y, bounds.width, bounds.height],
         [20.0, 20.0, 200.0, 30.0]
@@ -102,17 +159,13 @@ async fn a_press_on_a_select_answers_its_menu_and_a_choice_reaches_the_page() {
     assert!(snapshot.contains("[expanded=false]"), "{snapshot}");
     assert!(!snapshot.contains("[expanded=true]"), "{snapshot}");
 
-    // A disabled option is refused; a press opens the menu again.
-    for disabled in [3, 4] {
-        let refused = context.drive(&tab, &DriveInput::Choose(disabled)).await;
-        assert!(
-            matches!(refused, Err(EngineError::NotInteractable(..))),
-            "{refused:?}"
-        );
-        let (down, _) = click(&context, &tab, [100.0, 35.0]).await;
-        assert!(matches!(down, Driven::Popup(_)), "{down:?}");
+    // A hidden or disabled option is refused; a press opens the menu again.
+    let mut id = id;
+    for refused in [1, 5, 7, 4, 6] {
+        not_interactable(choose(&context, &tab, id, refused).await);
+        id = menu(&context, &tab, [100.0, 35.0]).await;
     }
-    let chose = context.drive(&tab, &DriveInput::Choose(2)).await.unwrap();
+    let chose = choose(&context, &tab, id, 3).await.unwrap();
     assert_eq!(chose, Driven::Done);
     let events = log(&context, &tab).await;
     assert!(
@@ -120,18 +173,14 @@ async fn a_press_on_a_select_answers_its_menu_and_a_choice_reaches_the_page() {
         "a pick is a person's change: {events}"
     );
     // A menu chooses once.
-    let again = context.drive(&tab, &DriveInput::Choose(1)).await;
-    assert!(
-        matches!(again, Err(EngineError::NotInteractable(..))),
-        "{again:?}"
-    );
+    not_interactable(choose(&context, &tab, id, 2).await);
 }
 
 #[tokio::test]
 async fn choosing_the_shown_option_changes_nothing() {
     let (_chromium, context, tab) = open().await;
-    click(&context, &tab, [100.0, 35.0]).await;
-    context.drive(&tab, &DriveInput::Choose(1)).await.unwrap();
+    let id = menu(&context, &tab, [100.0, 35.0]).await;
+    choose(&context, &tab, id, 2).await.unwrap();
     let events = log(&context, &tab).await;
     assert!(
         !events.contains("input") && !events.contains("change"),
@@ -139,14 +188,49 @@ async fn choosing_the_shown_option_changes_nothing() {
     );
 }
 
+/// A pick names its menu: one for a menu a later press replaced is
+/// refused, even when that press opened the same select's.
 #[tokio::test]
-async fn a_select_the_page_handles_and_a_listbox_open_no_popup() {
+async fn a_pick_for_an_earlier_menu_is_refused() {
+    let (_chromium, context, tab) = open().await;
+    let earlier = menu(&context, &tab, [100.0, 35.0]).await;
+    let later = menu(&context, &tab, [100.0, 35.0]).await;
+    assert_ne!(earlier, later);
+    not_interactable(choose(&context, &tab, earlier, 3).await);
+    choose(&context, &tab, later, 3).await.unwrap();
+    assert!(log(&context, &tab).await.ends_with("s:change=lemon"));
+}
+
+/// The page adds an option while the menu shows: the index the person
+/// picked now names another option, so the pick is refused.
+#[tokio::test]
+async fn an_option_added_while_the_menu_shows_refuses_the_pick() {
+    let (_chromium, context, tab) = open().await;
+    let (down, up) = click(&context, &tab, [100.0, 265.0]).await;
+    let Driven::Popup(Popup::Select { id, options, .. }) = down else {
+        panic!("a menu, not {down:?}");
+    };
+    assert_eq!(up, Driven::Done);
+    assert_eq!(options[1], option(1, "B", "b", false, None));
+    not_interactable(choose(&context, &tab, id, 1).await);
+    let events = log(&context, &tab).await;
+    assert!(!events.contains("grow:change"), "{events}");
+}
+
+#[tokio::test]
+async fn a_select_the_page_handles_itself_or_by_delegation_and_a_listbox_open_no_popup() {
     let (_chromium, context, tab) = open().await;
     let custom = click(&context, &tab, [100.0, 85.0]).await;
     assert_eq!(
         custom,
         (Driven::Done, Driven::Done),
         "the page's own dropdown"
+    );
+    let delegated = click(&context, &tab, [100.0, 215.0]).await;
+    assert_eq!(
+        delegated,
+        (Driven::Done, Driven::Done),
+        "a dropdown whose handler is on the document"
     );
     let listbox = click(&context, &tab, [100.0, 150.0]).await;
     assert_eq!(
@@ -159,69 +243,163 @@ async fn a_select_the_page_handles_and_a_listbox_open_no_popup() {
         events.contains("multi:change=B"),
         "the listbox took the click: {events}"
     );
+    // Only the pages' own handlers prevented anything.
+    assert_eq!(
+        prevented(&context, &tab).await,
+        "custom:mousedown delegated:mousedown"
+    );
+}
+
+/// Only the person's input while it is sent keeps popups closed: an
+/// agent's click afterwards opens them as before, and so does input from
+/// a client that shows no popups.
+#[tokio::test]
+async fn other_input_opens_popups_as_before() {
+    let (_chromium, context, tab) = open().await;
+    menu(&context, &tab, [100.0, 35.0]).await;
+    assert_eq!(prevented(&context, &tab).await, "s:mousedown");
+    for selector in ["#c", "#s"] {
+        let found = context.locate(&tab, selector).await.unwrap().unwrap();
+        context.click(&tab, &found.r#ref).await.unwrap();
+    }
+    assert_eq!(
+        prevented(&context, &tab).await,
+        "s:mousedown",
+        "the agent's clicks kept their default"
+    );
+    let (down, up) = (
+        DriveInput::Down {
+            at: [100.0, 265.0],
+            count: 1,
+        },
+        DriveInput::Up {
+            at: [100.0, 265.0],
+            count: 1,
+        },
+    );
+    for input in [down, up] {
+        assert_eq!(context.drive(&tab, &input).await.unwrap(), Driven::Done);
+    }
+    assert_eq!(prevented(&context, &tab).await, "s:mousedown");
+}
+
+/// The viewport's pixels in `[x, y, width, height]` CSS pixels, at one
+/// device pixel each.
+async fn pixels(context: &ChromiumContext, tab: &TabId, [x, y, w, h]: [usize; 4]) -> Vec<u8> {
+    let shot = context.screenshot(tab, &Area::Viewport).await.unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(&shot.png))
+        .read_info()
+        .unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    let (channels, stride) = (info.color_type.samples(), info.line_size);
+    (y..y + h)
+        .flat_map(|row| {
+            buf[row * stride + x * channels..row * stride + (x + w) * channels].to_vec()
+        })
+        .collect()
 }
 
 #[tokio::test]
 async fn digits_typed_into_a_date_field_set_its_value_with_its_picker_closed() {
     let (_chromium, context, tab) = open().await;
+    // Below the field, where its picker opens: empty page.
+    let below = [540, 60, 200, 200];
+    let empty = pixels(&context, &tab, below).await;
     // The picker button at the field's right end opens nothing.
     assert_eq!(
-        click(&context, &tab, [205.0, 215.0]).await,
+        click(&context, &tab, [725.0, 35.0]).await,
         (Driven::Done, Driven::Done)
     );
     // The first part of the date, then digits as a person types them. Day
     // and month first, in either order: 01 01 is the same date.
-    click(&context, &tab, [30.0, 215.0]).await;
+    click(&context, &tab, [550.0, 35.0]).await;
     for text in ["0", "1", "0", "1", "2", "0", "2", "6"] {
         let typed = DriveInput::Text(text.into());
-        assert_eq!(context.drive(&tab, &typed).await.unwrap(), Driven::Done);
+        let driven = context.drive_popups(&tab, &typed).await.unwrap();
+        assert_eq!(driven, Driven::Done);
     }
     let events = log(&context, &tab).await;
     assert!(
         events.contains("d:input=2026-01-01") && events.ends_with("d:change=2026-01-01"),
         "{events}"
     );
+    assert!(
+        pixels(&context, &tab, below).await == empty,
+        "no picker under the field"
+    );
+    // Without the opt-in the button opens Chromium's picker there.
+    for input in [
+        DriveInput::Down {
+            at: [725.0, 35.0],
+            count: 1,
+        },
+        DriveInput::Up {
+            at: [725.0, 35.0],
+            count: 1,
+        },
+    ] {
+        context.drive(&tab, &input).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        pixels(&context, &tab, below).await != empty,
+        "the picker shows in a screenshot"
+    );
 }
 
+/// Text outside a date field is inserted whole: one `input`, no keys.
 #[tokio::test]
-async fn text_still_goes_in_whole_outside_a_date_field() {
+async fn text_goes_in_whole_into_a_text_field() {
     let (_chromium, context, tab) = open().await;
-    click(&context, &tab, [100.0, 35.0]).await;
-    // A select is no date field: the text is inserted as before, and a
-    // select takes no inserted text.
+    click(&context, &tab, [100.0, 365.0]).await;
     let typed = DriveInput::Text("Lem".into());
-    assert_eq!(context.drive(&tab, &typed).await.unwrap(), Driven::Done);
-    assert!(!log(&context, &tab).await.contains("s:input"));
+    let driven = context.drive_popups(&tab, &typed).await.unwrap();
+    assert_eq!(driven, Driven::Done);
+    let events = log(&context, &tab).await;
+    assert_eq!(events.matches("t:input").count(), 1, "{events}");
+    assert!(events.ends_with("t:input=Lem"), "{events}");
+    assert!(!events.contains("t:keydown"), "{events}");
 }
 
 #[tokio::test]
 async fn a_click_on_a_color_input_answers_its_picker_and_colors_set_it() {
     let (_chromium, context, tab) = open().await;
-    let (down, up) = click(&context, &tab, [50.0, 265.0]).await;
+    let (down, up) = click(&context, &tab, [50.0, 315.0]).await;
     assert_eq!(down, Driven::Done, "the picker opens on the click");
-    let Driven::Popup(Popup::Color { bounds, value }) = up else {
+    let Driven::Popup(Popup::Color { id, bounds, value }) = up else {
         panic!("the click answers the color picker, not {up:?}");
     };
     assert_eq!(value, "#000000");
-    assert_eq!([bounds.x, bounds.y, bounds.width], [20.0, 250.0, 60.0]);
+    assert_eq!([bounds.x, bounds.y, bounds.width], [20.0, 300.0, 60.0]);
     for color in ["#00ff00", "#00ff00", "#336699"] {
-        let set = DriveInput::Color(color.into());
-        assert_eq!(context.drive(&tab, &set).await.unwrap(), Driven::Done);
+        let set = DriveInput::Color {
+            popup: id,
+            value: color.into(),
+        };
+        assert_eq!(
+            context.drive_popups(&tab, &set).await.unwrap(),
+            Driven::Done
+        );
     }
     let events = log(&context, &tab).await;
     assert!(
         events.ends_with("c:input=#00ff00 c:change=#00ff00 c:input=#336699 c:change=#336699"),
         "a repeated color changes nothing: {events}"
     );
+    // A select's menu id is no color picker's.
+    let other = DriveInput::Color {
+        popup: id + 1,
+        value: "#ffffff".into(),
+    };
+    not_interactable(context.drive_popups(&tab, &other).await);
     // The next press closes the picker.
     click(&context, &tab, [500.0, 500.0]).await;
-    let late = context
-        .drive(&tab, &DriveInput::Color("#ffffff".into()))
-        .await;
-    assert!(
-        matches!(late, Err(EngineError::NotInteractable(..))),
-        "{late:?}"
-    );
+    let late = DriveInput::Color {
+        popup: id,
+        value: "#ffffff".into(),
+    };
+    not_interactable(context.drive_popups(&tab, &late).await);
 }
 
 /// On a Mac the arrows open a focused select's menu, out of sight like a
@@ -232,12 +410,12 @@ async fn an_arrow_on_a_focused_select_answers_its_menu() {
     click(&context, &tab, [100.0, 35.0]).await;
     for key in ["ArrowDown", "ArrowUp", "Alt+ArrowDown"] {
         let pressed = DriveInput::Key(key.parse().unwrap());
-        let driven = context.drive(&tab, &pressed).await.unwrap();
+        let driven = context.drive_popups(&tab, &pressed).await.unwrap();
         assert!(
             matches!(
                 driven,
                 Driven::Popup(Popup::Select {
-                    selected: Some(1),
+                    selected: Some(2),
                     ..
                 })
             ),
@@ -245,7 +423,8 @@ async fn an_arrow_on_a_focused_select_answers_its_menu() {
         );
     }
     let enter = DriveInput::Key("Enter".parse().unwrap());
-    assert_eq!(context.drive(&tab, &enter).await.unwrap(), Driven::Done);
+    let driven = context.drive_popups(&tab, &enter).await.unwrap();
+    assert_eq!(driven, Driven::Done);
     let snapshot = context.snapshot(&tab).await.unwrap().text;
     assert!(!snapshot.contains("[expanded=true]"), "{snapshot}");
 }

@@ -6401,31 +6401,43 @@ async fn a_person_changes_a_select_a_date_and_a_color_in_a_watched_tab() {
     let release = |x, y| DriveInput::Up { x, y, count: 1 };
 
     // The select: its menu, then the person's pick.
-    let menu = driver.drive(&session, &tab, press(100.0, 35.0)).await;
+    let menu = driver
+        .drive_popups(&session, &tab, press(100.0, 35.0))
+        .await;
     let Some(Popup::Select {
-        options, selected, ..
+        id,
+        options,
+        selected,
+        ..
     }) = menu.unwrap()
     else {
         panic!("a press on the select answers its menu");
     };
-    assert_eq!((options.len(), selected), (5, Some(1)));
-    assert_eq!(options[2].label, "Lemon");
-    let up = driver.drive(&session, &tab, release(100.0, 35.0)).await;
+    // Its hidden options are left out.
+    assert_eq!((options.len(), selected), (5, Some(2)));
+    assert_eq!((options[2].index, options[2].label.as_str()), (3, "Lemon"));
+    let up = driver
+        .drive_popups(&session, &tab, release(100.0, 35.0))
+        .await;
     assert_eq!(up.unwrap(), None);
-    let pick = DriveInput::Choose { index: 2 };
+    let pick = DriveInput::Choose {
+        popup: id,
+        index: 3,
+    };
     driver.drive(&session, &tab, pick).await.unwrap();
     let log = popup_log(&mut agent, &tab).await;
     assert!(log.ends_with("s:input=lemon s:change=lemon"), "{log}");
 
     // The date: its first part, then typed digits (day and month are 01).
-    for input in [press(30.0, 215.0), release(30.0, 215.0)] {
-        assert_eq!(driver.drive(&session, &tab, input).await.unwrap(), None);
+    for input in [press(550.0, 35.0), release(550.0, 35.0)] {
+        let answered = driver.drive_popups(&session, &tab, input).await;
+        assert_eq!(answered.unwrap(), None);
     }
     for digit in "01012026".chars() {
         let text = DriveInput::Text {
             text: digit.to_string(),
         };
-        driver.drive(&session, &tab, text).await.unwrap();
+        driver.drive_popups(&session, &tab, text).await.unwrap();
     }
     let log = popup_log(&mut agent, &tab).await;
     assert!(
@@ -6435,15 +6447,18 @@ async fn a_person_changes_a_select_a_date_and_a_color_in_a_watched_tab() {
 
     // The color: the click answers the picker, a color sets the input.
     driver
-        .drive(&session, &tab, press(50.0, 265.0))
+        .drive_popups(&session, &tab, press(50.0, 315.0))
         .await
         .unwrap();
-    let picker = driver.drive(&session, &tab, release(50.0, 265.0)).await;
-    let Some(Popup::Color { value, .. }) = picker.unwrap() else {
+    let picker = driver
+        .drive_popups(&session, &tab, release(50.0, 315.0))
+        .await;
+    let Some(Popup::Color { id, value, .. }) = picker.unwrap() else {
         panic!("a click on the color input answers its picker");
     };
     assert_eq!(value, "#000000");
     let color = DriveInput::Color {
+        popup: id,
         value: "#336699".into(),
     };
     driver.drive(&session, &tab, color).await.unwrap();

@@ -2056,18 +2056,44 @@ impl Shared {
         }
     }
 
-    /// The popup the press just sent kept closed ([`popup::TAKE`]). A page
+    /// With `popups`, keeps the popups the person's next input would open
+    /// closed ([`popup::ARM`]) until [`Shared::taken`]; `fresh` for a press,
+    /// which closes the popup of the one before. The guard disarms should
+    /// the input be dropped first. A page that cannot be read now has no
+    /// popup to keep closed.
+    async fn arm(&self, tab: &Tab, popups: bool, fresh: bool) -> Option<Undo> {
+        if !popups {
+            return None;
+        }
+        let context = self.isolated_world(tab).await.ok()?;
+        let armed = format!("({})({}, {fresh})", popup::ARM, popup::next_id());
+        self.in_world(tab, &armed).await.ok()?;
+        let disarm = json!({ "expression": popup::DISARM, "contextId": context });
+        Some(Undo::new(&self.cdp, tab, "Runtime.evaluate", disarm))
+    }
+
+    /// Disarms what [`Shared::arm`] armed: the popup the input `sent`
+    /// kept closed ([`popup::TAKE`]), else what `sent` answered. A page
     /// that cannot be read opened none that this could tell.
-    async fn take_popup(&self, tab: &Tab) -> Driven {
+    async fn taken(&self, tab: &Tab, armed: Option<Undo>, sent: Result<()>) -> Result<Driven> {
+        let Some(armed) = armed else {
+            return sent.map(|()| Driven::Done);
+        };
         match self.in_world(tab, popup::TAKE).await {
-            Ok(taken) => popup::parse(&taken).map_or(Driven::Done, Driven::Popup),
-            Err(_) => Driven::Done,
+            Ok(taken) => {
+                armed.disarm();
+                sent?;
+                Ok(popup::parse(&taken).map_or(Driven::Done, Driven::Popup))
+            }
+            // The guard disarms, once a dialog in the way has closed.
+            Err(_) => sent.map(|()| Driven::Done),
         }
     }
 
-    /// Sets the person's pick in the popup the last press answered.
-    async fn pick(&self, tab: &Tab, kind: &str, wanted: Value) -> Result<Driven> {
-        let call = format!("({})({}, {wanted})", popup::PICK, json!(kind));
+    /// Sets the person's pick in the popup `id`, the one the last press
+    /// answered.
+    async fn pick(&self, tab: &Tab, kind: &str, id: u64, wanted: Value) -> Result<Driven> {
+        let call = format!("({})({}, {id}, {wanted})", popup::PICK, json!(kind));
         let why = self.in_world(tab, &call).await?;
         match why.as_str() {
             Some("") => Ok(Driven::Done),
@@ -2378,6 +2404,187 @@ impl Shared {
             right - left,
             bottom - top,
         ))
+    }
+}
+
+impl ChromiumContext {
+    /// [`Context::drive`], or with `popups` [`Context::drive_popups`].
+    async fn drive_input(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
+        if let DriveInput::Paste(text) = input {
+            // It takes the tab's turn itself.
+            return self.paste(tab, None, text).await.map(|()| Driven::Done);
+        }
+        if let DriveInput::Scale(scale) = input {
+            let viewport = match scale {
+                1.0 => None,
+                _ => Some(self.viewport(tab).await?),
+            };
+            let tab = self.tab(tab).await?;
+            return self
+                .set_density(&tab, viewport, *scale)
+                .await
+                .map(|()| Driven::Done);
+        }
+        let tab = self.tab(tab).await?;
+        let busy = Arc::clone(&tab.busy).lock_owned().await;
+        tab.mark_input();
+        let mouse = "Input.dispatchMouseEvent";
+        match input {
+            DriveInput::Click { at: [x, y], count } => {
+                let button = |kind| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": count });
+                self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
+                    .await?;
+                let armed = self.arm(&tab, popups, true).await;
+                let clicked = async {
+                    // A press is always followed by a release, so a dropped
+                    // click never leaves the button down in the page.
+                    let release = Undo::new(&self.cdp, &tab, mouse, button("mouseReleased"));
+                    self.call(&tab, mouse, button("mousePressed")).await?;
+                    release.disarm();
+                    self.call(&tab, mouse, button("mouseReleased")).await?;
+                    // A click commits a composition, as in a browser.
+                    tab.composing.store(false, Ordering::Relaxed);
+                    Ok(())
+                };
+                let clicked = clicked.await;
+                return self.taken(&tab, armed, clicked).await;
+            }
+            DriveInput::Wheel([x, y], [dx, dy]) => {
+                let wheel =
+                    json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy });
+                self.call(&tab, mouse, wheel).await?;
+            }
+            DriveInput::Down { at: [x, y], count } => {
+                tab.pressed.store(true, Ordering::Relaxed);
+                // Input is never held up by a capture for long, and ends
+                // the stream's idle wait.
+                tab.restyled.notify_one();
+                drop(tab.capture.lock().await);
+                // Over the point first, so :hover and enter events precede
+                // the press as a pointer's travel does.
+                self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
+                    .await?;
+                let armed = self.arm(&tab, popups, true).await;
+                let press = json!({
+                    "type": "mousePressed", "x": x, "y": y,
+                    "button": "left", "buttons": 1, "clickCount": count,
+                });
+                let pressed = self.call(&tab, mouse, press).await.map(drop);
+                if pressed.is_ok() {
+                    tab.composing.store(false, Ordering::Relaxed);
+                }
+                return self.taken(&tab, armed, pressed).await;
+            }
+            DriveInput::Move {
+                at: [x, y],
+                pressed,
+            } => {
+                let (button, buttons) = if *pressed { ("left", 1) } else { ("none", 0) };
+                let moved = json!({
+                    "type": "mouseMoved", "x": x, "y": y,
+                    "button": button, "buttons": buttons,
+                });
+                self.call(&tab, mouse, moved).await?;
+                if !pressed {
+                    return self.cursor_at(&tab, [*x, *y]).await.map(Driven::Text);
+                }
+            }
+            DriveInput::Up { at: [x, y], count } => {
+                let release = json!({
+                    "type": "mouseReleased", "x": x, "y": y,
+                    "button": "left", "buttons": 0, "clickCount": count,
+                });
+                // A color input opens its picker on the click; the menu a
+                // press answered stays open.
+                let armed = self.arm(&tab, popups, false).await;
+                // Under a dialog the release is sent once it closes, never
+                // dropped: the button would stay down in the page.
+                let released = self.release_input(&tab, mouse, release).await;
+                if released.is_ok() {
+                    tab.pressed.store(false, Ordering::Relaxed);
+                    tab.restyled.notify_one();
+                }
+                return self.taken(&tab, armed, released).await;
+            }
+            DriveInput::Text(text) => {
+                if !self.type_temporal(&tab, text).await? {
+                    self.call(&tab, "Input.insertText", json!({ "text": text }))
+                        .await?;
+                }
+                tab.composing.store(false, Ordering::Relaxed);
+            }
+            DriveInput::Key(chord) => {
+                // The arrows open a focused select's menu on a Mac.
+                let opens = ["ArrowDown", "ArrowUp"].contains(&chord.key.code.as_str());
+                let armed = self.arm(&tab, popups && opens, false).await;
+                let pressed = self.press_keys(&tab, chord, busy).await;
+                return self.taken(&tab, armed, pressed).await;
+            }
+            DriveInput::Choose { popup, index } => {
+                return self.pick(&tab, "select", *popup, json!(index)).await;
+            }
+            DriveInput::Color { popup, value } => {
+                return self.pick(&tab, "color", *popup, json!(value)).await;
+            }
+            DriveInput::Compose(text) => {
+                // Cancelling with none open would delete the selection.
+                if text.is_empty() && !tab.composing.load(Ordering::Relaxed) {
+                    return Ok(Driven::Done);
+                }
+                // The caret stays at the composition's end, in UTF-16 units.
+                let end = text.encode_utf16().count();
+                let compose = json!({ "text": text, "selectionStart": end, "selectionEnd": end });
+                let method = "Input.imeSetComposition";
+                match self.call(&tab, method, compose.clone()).await {
+                    // A cancel is teardown (a hand back): under a dialog it
+                    // is sent once the dialog closes, never dropped.
+                    Err(EngineError::DialogOpen(_)) if text.is_empty() => {
+                        self.after_dialog(&tab, method, compose);
+                    }
+                    reply => {
+                        reply?;
+                    }
+                }
+                tab.composing.store(!text.is_empty(), Ordering::Relaxed);
+            }
+            DriveInput::Paste(_) | DriveInput::Scale(_) => unreachable!("sent above"),
+            DriveInput::Copy { cut } => {
+                let context = self.isolated_world(&tab).await?;
+                let reply = self
+                    .call(
+                        &tab,
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": COPY_SELECTION,
+                            "contextId": context,
+                            "returnByValue": true,
+                        }),
+                    )
+                    .await;
+                if reply.is_err() {
+                    self.forget_world(&tab).await;
+                }
+                let reply = reply?;
+                let value = |i: usize| reply.pointer(&format!("/result/value/{i}")).cloned();
+                let (Some(Value::String(text)), Some(Value::Bool(editable))) = (value(0), value(1))
+                else {
+                    return Err(EngineError::Engine(
+                        "the selection could not be read".into(),
+                    ));
+                };
+                if *cut && editable && !text.is_empty() {
+                    let delete = "Backspace".parse().expect("a named key");
+                    match self.press_keys(&tab, &delete, busy).await {
+                        // The selection is gone: its text must still reach
+                        // the clipboard. The dialog shows on the next input.
+                        Ok(()) | Err(EngineError::DialogOpened(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                return Ok(Driven::Text(text));
+            }
+        }
+        Ok(Driven::Done)
     }
 }
 
@@ -3681,173 +3888,11 @@ impl Context for ChromiumContext {
     }
 
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
-        if let DriveInput::Paste(text) = input {
-            // It takes the tab's turn itself.
-            return self.paste(tab, None, text).await.map(|()| Driven::Done);
-        }
-        if let DriveInput::Scale(scale) = input {
-            let viewport = match scale {
-                1.0 => None,
-                _ => Some(self.viewport(tab).await?),
-            };
-            let tab = self.tab(tab).await?;
-            return self
-                .set_density(&tab, viewport, *scale)
-                .await
-                .map(|()| Driven::Done);
-        }
-        let tab = self.tab(tab).await?;
-        let busy = Arc::clone(&tab.busy).lock_owned().await;
-        tab.mark_input();
-        let mouse = "Input.dispatchMouseEvent";
-        match input {
-            DriveInput::Click { at: [x, y], count } => {
-                let button = |kind| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": count });
-                self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
-                    .await?;
-                // A page that cannot be read now has no popup to keep closed.
-                let _ = self.in_world(&tab, popup::ARM).await;
-                // A press is always followed by a release, so a dropped
-                // click never leaves the button down in the page.
-                let release = Undo::new(&self.cdp, &tab, mouse, button("mouseReleased"));
-                self.call(&tab, mouse, button("mousePressed")).await?;
-                release.disarm();
-                self.call(&tab, mouse, button("mouseReleased")).await?;
-                // A click commits a composition, as in a browser.
-                tab.composing.store(false, Ordering::Relaxed);
-                return Ok(self.take_popup(&tab).await);
-            }
-            DriveInput::Wheel([x, y], [dx, dy]) => {
-                let wheel =
-                    json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy });
-                self.call(&tab, mouse, wheel).await?;
-            }
-            DriveInput::Down { at: [x, y], count } => {
-                tab.pressed.store(true, Ordering::Relaxed);
-                // Input is never held up by a capture for long, and ends
-                // the stream's idle wait.
-                tab.restyled.notify_one();
-                drop(tab.capture.lock().await);
-                // Over the point first, so :hover and enter events precede
-                // the press as a pointer's travel does.
-                self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
-                    .await?;
-                let _ = self.in_world(&tab, popup::ARM).await;
-                let press = json!({
-                    "type": "mousePressed", "x": x, "y": y,
-                    "button": "left", "buttons": 1, "clickCount": count,
-                });
-                self.call(&tab, mouse, press).await?;
-                tab.composing.store(false, Ordering::Relaxed);
-                return Ok(self.take_popup(&tab).await);
-            }
-            DriveInput::Move {
-                at: [x, y],
-                pressed,
-            } => {
-                let (button, buttons) = if *pressed { ("left", 1) } else { ("none", 0) };
-                let moved = json!({
-                    "type": "mouseMoved", "x": x, "y": y,
-                    "button": button, "buttons": buttons,
-                });
-                self.call(&tab, mouse, moved).await?;
-                if !pressed {
-                    return self.cursor_at(&tab, [*x, *y]).await.map(Driven::Text);
-                }
-            }
-            DriveInput::Up { at: [x, y], count } => {
-                let release = json!({
-                    "type": "mouseReleased", "x": x, "y": y,
-                    "button": "left", "buttons": 0, "clickCount": count,
-                });
-                // Under a dialog the release is sent once it closes, never
-                // dropped: the button would stay down in the page.
-                self.release_input(&tab, mouse, release).await?;
-                tab.pressed.store(false, Ordering::Relaxed);
-                tab.restyled.notify_one();
-                // A color input opens its picker on the click.
-                return Ok(self.take_popup(&tab).await);
-            }
-            DriveInput::Text(text) => {
-                if !self.type_temporal(&tab, text).await? {
-                    self.call(&tab, "Input.insertText", json!({ "text": text }))
-                        .await?;
-                }
-                tab.composing.store(false, Ordering::Relaxed);
-            }
-            DriveInput::Key(chord) => {
-                // The arrows open a focused select's menu on a Mac.
-                let opens = ["ArrowDown", "ArrowUp"].contains(&chord.key.code.as_str());
-                if opens {
-                    let _ = self.in_world(&tab, popup::ARM).await;
-                }
-                self.press_keys(&tab, chord, busy).await?;
-                return Ok(match opens {
-                    true => self.take_popup(&tab).await,
-                    false => Driven::Done,
-                });
-            }
-            DriveInput::Choose(index) => return self.pick(&tab, "select", json!(index)).await,
-            DriveInput::Color(value) => return self.pick(&tab, "color", json!(value)).await,
-            DriveInput::Compose(text) => {
-                // Cancelling with none open would delete the selection.
-                if text.is_empty() && !tab.composing.load(Ordering::Relaxed) {
-                    return Ok(Driven::Done);
-                }
-                // The caret stays at the composition's end, in UTF-16 units.
-                let end = text.encode_utf16().count();
-                let compose = json!({ "text": text, "selectionStart": end, "selectionEnd": end });
-                let method = "Input.imeSetComposition";
-                match self.call(&tab, method, compose.clone()).await {
-                    // A cancel is teardown (a hand back): under a dialog it
-                    // is sent once the dialog closes, never dropped.
-                    Err(EngineError::DialogOpen(_)) if text.is_empty() => {
-                        self.after_dialog(&tab, method, compose);
-                    }
-                    reply => {
-                        reply?;
-                    }
-                }
-                tab.composing.store(!text.is_empty(), Ordering::Relaxed);
-            }
-            DriveInput::Paste(_) | DriveInput::Scale(_) => unreachable!("sent above"),
-            DriveInput::Copy { cut } => {
-                let context = self.isolated_world(&tab).await?;
-                let reply = self
-                    .call(
-                        &tab,
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": COPY_SELECTION,
-                            "contextId": context,
-                            "returnByValue": true,
-                        }),
-                    )
-                    .await;
-                if reply.is_err() {
-                    self.forget_world(&tab).await;
-                }
-                let reply = reply?;
-                let value = |i: usize| reply.pointer(&format!("/result/value/{i}")).cloned();
-                let (Some(Value::String(text)), Some(Value::Bool(editable))) = (value(0), value(1))
-                else {
-                    return Err(EngineError::Engine(
-                        "the selection could not be read".into(),
-                    ));
-                };
-                if *cut && editable && !text.is_empty() {
-                    let delete = "Backspace".parse().expect("a named key");
-                    match self.press_keys(&tab, &delete, busy).await {
-                        // The selection is gone: its text must still reach
-                        // the clipboard. The dialog shows on the next input.
-                        Ok(()) | Err(EngineError::DialogOpened(_)) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                return Ok(Driven::Text(text));
-            }
-        }
-        Ok(Driven::Done)
+        self.drive_input(tab, input, false).await
+    }
+
+    async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.drive_input(tab, input, true).await
     }
 
     async fn frames(&self, tab: &TabId) -> Result<FrameStream> {

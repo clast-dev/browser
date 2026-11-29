@@ -78,23 +78,25 @@ pub const FAKE_JPEG: &[u8] = b"\xff\xd8 fake";
 /// The viewport of a [`DrivingEngine`] tab, in CSS pixels.
 pub const FAKE_VIEWPORT: [f64; 2] = [800.0, 600.0];
 
-/// The menu a press answers on a [`DrivingEngine`] tab whose URL contains
-/// `select`: `One` chosen, `Two` in a group.
-pub fn fake_select() -> Popup {
-    let option = |label: &str, group: Option<&str>| PopupOption {
+/// The menu `id` a press answers on a [`DrivingEngine`] tab whose URL
+/// contains `select`: `One` chosen, `Two` in a group.
+pub fn fake_select(id: u64) -> Popup {
+    let option = |index: u32, label: &str, group: Option<&str>| PopupOption {
+        index,
         label: label.into(),
         value: label.to_lowercase(),
         disabled: false,
         group: group.map(Into::into),
     };
     Popup::Select {
+        id,
         bounds: Bounds {
             x: 10.0,
             y: 20.0,
             width: 200.0,
             height: 30.0,
         },
-        options: vec![option("One", None), option("Two", Some("More"))],
+        options: vec![option(0, "One", None), option(1, "Two", Some("More"))],
         selected: Some(0),
     }
 }
@@ -182,6 +184,8 @@ pub struct FakeContext {
     shows: bool,
     /// Whether the one refusal of a release ([`FakeContext::drive`]) is used.
     refused: std::sync::atomic::AtomicBool,
+    /// The id of the last popup a press answered.
+    popups: std::sync::atomic::AtomicU64,
 }
 
 impl Default for FakeContext {
@@ -193,6 +197,7 @@ impl Default for FakeContext {
             log: None,
             shows: false,
             refused: Default::default(),
+            popups: Default::default(),
         }
     }
 }
@@ -313,6 +318,100 @@ impl FakeContext {
 
     fn with_page<T>(&self, tab: &TabId, f: impl FnOnce(&mut Page) -> T) -> Result<T> {
         self.with_tab(tab, |tabs, i| f(&mut tabs[i].1))
+    }
+
+    /// Only a driving context: logs `drive_click t1 x,y count`,
+    /// `drive_wheel t1 x,y dx,dy`, `drive_text t1 <text>` or
+    /// `drive_key t1 <code>`, `drive_compose t1 <text>`, `drive_paste t1
+    /// <text>` or `drive_copy t1 <cut>`; `drive_scale t1 <scale>`,
+    /// `drive_down t1 x,y count`,
+    /// `drive_move t1 x,y <pressed>` and `drive_up t1 x,y count`. A copy
+    /// copies `fake selection`; a hover's cursor is `pointer`. A tab whose
+    /// URL contains `refuse-once` refuses the first cleanup `up` (count 0) or
+    /// `scale` 1 it gets. With `popups`, a press on a tab whose URL
+    /// contains `select` answers [`fake_select`] with the next id;
+    /// `drive_choose t1 <popup> <index>` and `drive_color t1 <popup>
+    /// <value>` log a pick, and a choose of index 2 or beyond is not
+    /// interactable.
+    async fn drive_fake(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
+        if !self.shows {
+            return Err(EngineError::Unsupported(Capability::Drive));
+        }
+        let (refuses, select) = self.with_page(tab, |page| {
+            let url = &page.history[page.index].0;
+            (url.contains("refuse-once"), url.contains("select"))
+        })?;
+        // A tab whose URL contains `refuse-once` refuses the first cleanup
+        // release or density restore it is sent, as a page behind a dialog
+        // does.
+        if refuses
+            && (matches!(input, DriveInput::Up { count: 0, .. })
+                || matches!(input, DriveInput::Scale(scale) if *scale == 1.0))
+            && !self
+                .refused
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(EngineError::Engine("refused once".into()));
+        }
+        // That tab's cleanup release takes its time, so a test can tell
+        // whether other input waits for it.
+        if refuses && matches!(input, DriveInput::Up { count: 0, .. }) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if let DriveInput::Choose {
+            index: index @ 2.., ..
+        } = input
+        {
+            return Err(EngineError::NotInteractable(
+                format!("option {index}"),
+                "no such option".into(),
+            ));
+        }
+        let mut driven = Driven::Done;
+        let line = match input {
+            DriveInput::Click { at, count } => {
+                format!("drive_click {} {},{} {count}", tab.0, at[0], at[1])
+            }
+            DriveInput::Wheel(at, delta) => format!(
+                "drive_wheel {} {},{} {},{}",
+                tab.0, at[0], at[1], delta[0], delta[1]
+            ),
+            DriveInput::Down { at, count } => {
+                if popups && select {
+                    let id = self
+                        .popups
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    driven = Driven::Popup(fake_select(id + 1));
+                }
+                format!("drive_down {} {},{} {count}", tab.0, at[0], at[1])
+            }
+            DriveInput::Move { at, pressed } => {
+                if !pressed {
+                    driven = Driven::Text("pointer".to_owned());
+                }
+                format!("drive_move {} {},{} {pressed}", tab.0, at[0], at[1])
+            }
+            DriveInput::Up { at, count } => {
+                format!("drive_up {} {},{} {count}", tab.0, at[0], at[1])
+            }
+            DriveInput::Scale(scale) => format!("drive_scale {} {scale}", tab.0),
+            DriveInput::Text(text) => format!("drive_text {} {text}", tab.0),
+            DriveInput::Key(chord) => format!("drive_key {} {}", tab.0, chord.key.code),
+            DriveInput::Compose(text) => format!("drive_compose {} {text}", tab.0),
+            DriveInput::Paste(text) => format!("drive_paste {} {text}", tab.0),
+            DriveInput::Copy { cut } => {
+                driven = Driven::Text("fake selection".to_owned());
+                format!("drive_copy {} {cut}", tab.0)
+            }
+            DriveInput::Choose { popup, index } => {
+                format!("drive_choose {} {popup} {index}", tab.0)
+            }
+            DriveInput::Color { popup, value } => {
+                format!("drive_color {} {popup} {value}", tab.0)
+            }
+        };
+        self.log(line);
+        Ok(driven)
     }
 }
 
@@ -784,87 +883,12 @@ impl Context for FakeContext {
         })
     }
 
-    /// Only a driving context: logs `drive_click t1 x,y count`,
-    /// `drive_wheel t1 x,y dx,dy`, `drive_text t1 <text>` or
-    /// `drive_key t1 <code>`, `drive_compose t1 <text>`, `drive_paste t1
-    /// <text>` or `drive_copy t1 <cut>`; `drive_scale t1 <scale>`,
-    /// `drive_down t1 x,y count`,
-    /// `drive_move t1 x,y <pressed>` and `drive_up t1 x,y count`. A copy
-    /// copies `fake selection`; a hover's cursor is `pointer`. A tab whose
-    /// URL contains `refuse-once` refuses the first cleanup `up` (count 0) or
-    /// `scale` 1 it gets. On a tab whose URL contains `select`, a press
-    /// answers [`fake_select`]; `drive_choose t1 <index>` and
-    /// `drive_color t1 <value>` log a pick, and a choose of index 2 or
-    /// beyond is not interactable.
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
-        if !self.shows {
-            return Err(EngineError::Unsupported(Capability::Drive));
-        }
-        let (refuses, select) = self.with_page(tab, |page| {
-            let url = &page.history[page.index].0;
-            (url.contains("refuse-once"), url.contains("select"))
-        })?;
-        // A tab whose URL contains `refuse-once` refuses the first cleanup
-        // release or density restore it is sent, as a page behind a dialog
-        // does.
-        if refuses
-            && (matches!(input, DriveInput::Up { count: 0, .. })
-                || matches!(input, DriveInput::Scale(scale) if *scale == 1.0))
-            && !self
-                .refused
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-        {
-            return Err(EngineError::Engine("refused once".into()));
-        }
-        // That tab's cleanup release takes its time, so a test can tell
-        // whether other input waits for it.
-        if refuses && matches!(input, DriveInput::Up { count: 0, .. }) {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        if let DriveInput::Choose(index @ 2..) = input {
-            return Err(EngineError::NotInteractable(
-                format!("option {index}"),
-                "no such option".into(),
-            ));
-        }
-        let mut driven = Driven::Done;
-        let line = match input {
-            DriveInput::Click { at, count } => {
-                format!("drive_click {} {},{} {count}", tab.0, at[0], at[1])
-            }
-            DriveInput::Wheel(at, delta) => format!(
-                "drive_wheel {} {},{} {},{}",
-                tab.0, at[0], at[1], delta[0], delta[1]
-            ),
-            DriveInput::Down { at, count } => {
-                if select {
-                    driven = Driven::Popup(fake_select());
-                }
-                format!("drive_down {} {},{} {count}", tab.0, at[0], at[1])
-            }
-            DriveInput::Move { at, pressed } => {
-                if !pressed {
-                    driven = Driven::Text("pointer".to_owned());
-                }
-                format!("drive_move {} {},{} {pressed}", tab.0, at[0], at[1])
-            }
-            DriveInput::Up { at, count } => {
-                format!("drive_up {} {},{} {count}", tab.0, at[0], at[1])
-            }
-            DriveInput::Scale(scale) => format!("drive_scale {} {scale}", tab.0),
-            DriveInput::Text(text) => format!("drive_text {} {text}", tab.0),
-            DriveInput::Key(chord) => format!("drive_key {} {}", tab.0, chord.key.code),
-            DriveInput::Compose(text) => format!("drive_compose {} {text}", tab.0),
-            DriveInput::Paste(text) => format!("drive_paste {} {text}", tab.0),
-            DriveInput::Copy { cut } => {
-                driven = Driven::Text("fake selection".to_owned());
-                format!("drive_copy {} {cut}", tab.0)
-            }
-            DriveInput::Choose(index) => format!("drive_choose {} {index}", tab.0),
-            DriveInput::Color(value) => format!("drive_color {} {value}", tab.0),
-        };
-        self.log(line);
-        Ok(driven)
+        self.drive_fake(tab, input, false).await
+    }
+
+    async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.drive_fake(tab, input, true).await
     }
 
     /// Only a driving context: one [`FAKE_JPEG`] frame. Logs

@@ -36,8 +36,8 @@ use tokio::sync::{mpsc, oneshot};
 use super::page_slot::{self, FILL};
 use super::{Command, Shell, Update, popup};
 use crate::drive::{
-    Composer, DensityPlan, Modifiers, PageCursor, ViewEvent, ViewFocus, ViewInput, merge,
-    page_point, page_point_clamped,
+    Composer, DensityPlan, Modifiers, OpenPopup, PageCursor, ViewEvent, ViewFocus, ViewInput,
+    merge, page_point, page_point_clamped,
 };
 
 /// A frame to draw: the encoded image (PNG or JPEG) and the viewport it
@@ -245,6 +245,7 @@ impl Stream {
                 // A popup a press answered, shown once its button is up: a
                 // menu shown under a held button would swallow the release.
                 let mut pressed_popup: Option<Popup> = None;
+                let mut open_popup = OpenPopup::default();
                 while let Some(first) = drive.recv().await {
                     for command in coalesce(first, &mut drive) {
                         let mut popup = None;
@@ -321,13 +322,15 @@ impl Stream {
                                 None
                             }
                             (DriveCommand::Input(input), None) if !takes_the_tab(&input) => None,
+                            // A pick for a popup this drive no longer has open.
+                            (DriveCommand::Input(input), _) if !open_popup.admits(&input) => None,
                             (
                                 DriveCommand::Input(
                                     pick @ (DriveInput::Choose { .. } | DriveInput::Color { .. }),
                                 ),
                                 Some(client),
                             ) => match client.drive(&session, &tab, pick).await {
-                                Ok(_) => None,
+                                Ok(()) => None,
                                 // The popup closed meanwhile (another press,
                                 // another page): there is nothing to set.
                                 Err(error) if error.code() == Some(ErrorCode::NotInteractable) => {
@@ -376,7 +379,9 @@ impl Stream {
                                         density.new_driver();
                                     }
                                     let driver = driver.as_mut().expect("connected above");
-                                    let sent = driver.drive(&session, &tab, input.clone()).await;
+                                    open_popup.sending(&input);
+                                    let sent =
+                                        driver.drive_popups(&session, &tab, input.clone()).await;
                                     if sent.is_ok() {
                                         density.sent(&input);
                                         // After the first gesture, so it lands
@@ -393,6 +398,9 @@ impl Stream {
                                     sent
                                 };
                                 let sent = sent.await.map(|answered| {
+                                    if let Some(answered) = &answered {
+                                        open_popup.answered(answered);
+                                    }
                                     if down {
                                         pressed_popup = answered;
                                     } else if up {
@@ -416,13 +424,19 @@ impl Stream {
                                 }
                             }
                             (DriveCommand::HandBack, _) => {
-                                pressed_popup = None;
                                 if let Some(mut driver) = driver.take() {
                                     let _ = driver.drive_end(&session, &tab).await;
                                 }
                                 None
                             }
                         };
+                        // Handed back or failed: no popup of that drive is
+                        // shown or picked from.
+                        if driver.is_none() {
+                            pressed_popup = None;
+                            open_popup.close();
+                            popup = None;
+                        }
                         for update in update.into_iter().chain(popup.map(WatchUpdate::Popup)) {
                             if updates
                                 .send(Update::Watch(slot.clone(), update))
@@ -1119,10 +1133,12 @@ impl Shell {
                 watching.driving = false;
                 watching.cursor = PageCursor::Arrow;
                 self.watch_view.blur();
+                popup::dismiss();
                 self.error = Some(message);
             }
             WatchUpdate::Ended(message) => {
                 self.watching = None;
+                popup::dismiss();
                 self.error = Some(message);
             }
         }

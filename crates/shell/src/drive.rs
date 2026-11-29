@@ -3,7 +3,7 @@
 //! on, and how the input method's composition reaches the page (#14).
 //! Pure, so it is tested without a window.
 
-use clast_browser_sdk::{DriveInput, PopupOption};
+use clast_browser_sdk::{DriveInput, Popup, PopupOption};
 
 /// The page point, in CSS pixels, under `point` of a view `view` points
 /// large that shows a viewport of `css` CSS pixels scaled to fit and
@@ -95,7 +95,7 @@ pub(crate) enum MenuRow {
 pub(crate) fn menu_rows(options: &[PopupOption], selected: Option<u32>) -> Vec<MenuRow> {
     let mut rows = Vec::with_capacity(options.len());
     let mut group = None;
-    for (index, option) in (0..).zip(options) {
+    for option in options {
         if option.group != group {
             group.clone_from(&option.group);
             if let Some(label) = &group {
@@ -104,9 +104,9 @@ pub(crate) fn menu_rows(options: &[PopupOption], selected: Option<u32>) -> Vec<M
         }
         rows.push(MenuRow::Option {
             title: option.label.clone(),
-            index,
+            index: option.index,
             enabled: !option.disabled,
-            chosen: selected == Some(index),
+            chosen: selected == Some(option.index),
             grouped: group.is_some(),
         });
     }
@@ -132,6 +132,40 @@ pub(crate) fn color_components(value: &str) -> Option<[f64; 3]> {
         Some(f64::from(byte) / 255.0)
     };
     Some([channel(0)?, channel(2)?, channel(4)?])
+}
+
+/// The popup the person may pick from (#15): the one a press of the
+/// current drive answered last. A new press or the drive's end closes it,
+/// so a pick from a menu or panel still on screen, sent late, is dropped.
+#[derive(Debug, Default)]
+pub(crate) struct OpenPopup(Option<u64>);
+
+impl OpenPopup {
+    /// Before `input` goes to the page: a press closes the popup.
+    pub(crate) fn sending(&mut self, input: &DriveInput) {
+        if matches!(input, DriveInput::Click { .. } | DriveInput::Down { .. }) {
+            self.0 = None;
+        }
+    }
+
+    pub(crate) fn answered(&mut self, popup: &Popup) {
+        self.0 = Some(popup.id());
+    }
+
+    /// The drive ended: handed back, or it failed.
+    pub(crate) fn close(&mut self) {
+        self.0 = None;
+    }
+
+    /// Whether `input` may go to the page: a pick only to the open popup.
+    pub(crate) fn admits(&self, input: &DriveInput) -> bool {
+        match input {
+            DriveInput::Choose { popup, .. } | DriveInput::Color { popup, .. } => {
+                self.0 == Some(*popup)
+            }
+            _ => true,
+        }
+    }
 }
 
 /// The cursor the page shows under the pointer, as the view draws it: the
@@ -1087,18 +1121,21 @@ mod tests {
 
     #[test]
     fn a_selects_options_map_to_menu_rows_with_group_headings() {
-        let option = |label: &str, disabled: bool, group: Option<&str>| PopupOption {
+        let option = |index, label: &str, disabled: bool, group: Option<&str>| PopupOption {
+            index,
             label: label.into(),
             value: label.to_lowercase(),
             disabled,
             group: group.map(Into::into),
         };
+        // The select's option 1 is hidden: the rows keep the select's
+        // indices.
         let options = [
-            option("Pick one", false, None),
-            option("Lemon", false, Some("Citrus")),
-            option("Lime", true, Some("Citrus")),
-            option("Quince", true, Some("Gone")),
-            option("Other", false, None),
+            option(0, "Pick one", false, None),
+            option(2, "Lemon", false, Some("Citrus")),
+            option(3, "Lime", true, Some("Citrus")),
+            option(4, "Quince", true, Some("Gone")),
+            option(5, "Other", false, None),
         ];
         let row = |title: &str, index, enabled, chosen, grouped| MenuRow::Option {
             title: title.into(),
@@ -1108,20 +1145,65 @@ mod tests {
             grouped,
         };
         assert_eq!(
-            menu_rows(&options, Some(1)),
+            menu_rows(&options, Some(2)),
             [
                 row("Pick one", 0, true, false, false),
                 MenuRow::Group("Citrus".into()),
-                row("Lemon", 1, true, true, true),
-                row("Lime", 2, false, false, true),
+                row("Lemon", 2, true, true, true),
+                row("Lime", 3, false, false, true),
                 MenuRow::Group("Gone".into()),
-                row("Quince", 3, false, false, true),
-                row("Other", 4, true, false, false),
+                row("Quince", 4, false, false, true),
+                row("Other", 5, true, false, false),
             ]
         );
         assert_eq!(menu_rows(&[], None), []);
         let none_chosen = menu_rows(&options[..1], None);
         assert_eq!(none_chosen, [row("Pick one", 0, true, false, false)]);
+    }
+
+    #[test]
+    fn a_pick_reaches_only_the_popup_the_last_press_opened_in_this_drive() {
+        let color = |id| Popup::Color {
+            id,
+            bounds: clast_browser_sdk::Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            value: "#000000".into(),
+        };
+        let pick = |popup| DriveInput::Color {
+            popup,
+            value: "#ffffff".into(),
+        };
+        let choose = |popup| DriveInput::Choose { popup, index: 0 };
+        let mut open = OpenPopup::default();
+        assert!(!open.admits(&pick(1)), "no popup open");
+        let at = |x| DriveInput::Down {
+            x,
+            y: 0.0,
+            count: 1,
+        };
+        open.sending(&at(1.0));
+        open.answered(&color(1));
+        assert!(open.admits(&pick(1)) && !open.admits(&pick(2)));
+        assert!(open.admits(&choose(1)));
+        // The release, a key and text leave it open.
+        open.sending(&DriveInput::Up {
+            x: 1.0,
+            y: 0.0,
+            count: 1,
+        });
+        open.sending(&DriveInput::Text { text: "a".into() });
+        assert!(open.admits(&pick(1)));
+        assert!(open.admits(&at(2.0)), "other input always goes");
+        // The next press closes it, as a hand back does.
+        open.sending(&at(2.0));
+        assert!(!open.admits(&pick(1)));
+        open.answered(&color(3));
+        open.close();
+        assert!(!open.admits(&pick(3)));
     }
 
     #[test]
