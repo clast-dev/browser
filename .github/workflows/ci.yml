@@ -74,7 +74,10 @@ jobs:
           # minimal runner images lack.
           if ! ldconfig -p | grep -q 'libgtk-3\.so\.0' || ! ldconfig -p | grep -q 'libasound\.so\.2'; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends libgtk-3-0 libasound2 libx11-xcb1 libdbus-glib-1-2
+            # Ubuntu 24.04 renamed ALSA's package for the 64-bit time_t transition.
+            alsa=libasound2t64
+            apt-cache show "$alsa" >/dev/null 2>&1 || alsa=libasound2
+            sudo apt-get install -y -qq --no-install-recommends libgtk-3-0 "$alsa" libx11-xcb1 libdbus-glib-1-2
           fi
           # Ubuntu 24.04 blocks the unprivileged user namespaces Chromium's
           # sandbox needs; run without it only where the kernel says so.
@@ -89,7 +92,11 @@ jobs:
 
       - name: Libraries the downloaded Firefox lacks
         if: failure()
-        run: find .browser-cache -name libxul.so -exec ldd {} + | grep 'not found' || true
+        # Firefox loads its bundled libraries from its own directory.
+        run: |
+          for lib in .browser-cache/firefox-*/firefox/libxul.so; do
+            [ -e "$lib" ] && LD_LIBRARY_PATH="$(dirname "$lib")" ldd "$lib" | grep 'not found' || true
+          done
 
   # Licences and RustSec advisories over the Linux and macOS graphs; policy in
   # deny.toml and about.toml.
