@@ -39,7 +39,8 @@ impl Alert {
 /// What the active Space allows the window to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowVisibility {
-    /// In another Space, under a fullscreen app, or no native window.
+    /// In use by the person (key in the active app), in another Space,
+    /// under a fullscreen app, or no native window.
     Unavailable,
     Visible,
     Hidden,

@@ -2164,7 +2164,10 @@ fn window_visibility(window: &NSWindow) -> WindowVisibility {
     let presentation = app.currentSystemPresentationOptions();
     // AppKit knows where a hidden window would land. The active app's
     // presentation flags also catch fullscreen on a different display.
-    if !window.isOnActiveSpace()
+    // The person is using this window: switching its tab under them would
+    // take their page away, so they only hear about the agent's tab.
+    if (app.isActive() && window.isKeyWindow())
+        || !window.isOnActiveSpace()
         || presentation.contains(NSApplicationPresentationOptions::FullScreen)
         || presentation.contains(
             NSApplicationPresentationOptions::HideDock

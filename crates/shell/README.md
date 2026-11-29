@@ -24,8 +24,9 @@ needed, brings the window onscreen without taking keyboard focus. Later tabs
 from the same grant just join the tab list, even if the agent reconnects.
 Click the “opened a visible tab” notification to activate the app on that
 tab. If notifications are unavailable, **Show** in the window selects it.
-The app only notifies when AppKit reports that ordering the window would put
-it outside the active Space, or the foreground app's system presentation
+The app only notifies, without switching tabs, when you are using the window
+(it is key in the active app), when AppKit reports that ordering the window
+would put it outside the active Space, or when the foreground app's system presentation
 options indicate fullscreen or hide both the Dock and menu bar. Those flags
 are a heuristic for fullscreen, so an app with a custom fullscreen mode may
 be detected only by the Space check.
