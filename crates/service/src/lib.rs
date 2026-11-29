@@ -68,6 +68,7 @@ mod saved;
 pub use install::{Installer, Progress};
 mod notes;
 mod pairing;
+mod profile;
 mod receipts;
 mod scope;
 mod secrets;
@@ -205,6 +206,8 @@ pub struct Service<E: Engine> {
     /// How to hand a WebKit workspace to the Mac app; unset in a service
     /// that cannot ([`Service::set_webkit_host`]).
     webkit: std::sync::Mutex<Option<webkit_host::Launcher>>,
+    /// The connection registered as the profile host ([`Op::AttachProfile`]).
+    profile: profile::Profile,
     join_timeout: std::sync::Mutex<Duration>,
     /// `sessions.auto_allow_join`: a join request is granted with no prompt.
     auto_allow_join: std::sync::atomic::AtomicBool,
@@ -846,6 +849,7 @@ impl<E: Engine> Service<E> {
             host_timing: std::sync::Mutex::new(Timing::default()),
             firefox: std::sync::Mutex::new(None),
             webkit: std::sync::Mutex::new(None),
+            profile: profile::Profile::default(),
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
             auto_allow_join: pairing::auto_allow_join(&config.settings).into(),
             keep_settled_ms: u64::MAX.into(),
@@ -2091,6 +2095,41 @@ impl<E: Engine> Service<E> {
                 let streams = (events, &mut reader, &mut ahead, &mut write);
                 return self.claim_stream(grant, w, conn, streams).await;
             }
+            if let (Op::AttachProfile, Grant::Owner) = (&op, grant)
+                && action.is_none()
+            {
+                // Registered first: only the host reads or creates the store's
+                // name, so two first attaches never write different names.
+                let registered = match self.profile.register(conn) {
+                    Some(registered) => match profile::store(&self.files_dir) {
+                        Ok(store) => Ok((registered, store)),
+                        Err(e) => Err(err(ErrorCode::Engine, &format!("profile store: {e}"))),
+                    },
+                    None => Err(err(ErrorCode::HostTaken, "the profile already has a host")),
+                };
+                let result = match &registered {
+                    Ok((_, store)) => Outcome::Ok(Reply::Profile {
+                        store: store.clone(),
+                    }),
+                    Err(e) => Outcome::Err(e.clone()),
+                };
+                let reply = ServerMessage::Response {
+                    id,
+                    result,
+                    notice: None,
+                    identity: None,
+                    close_reason: None,
+                };
+                send(&mut write, &reply).await?;
+                let Ok(_registered) = registered else {
+                    continue;
+                };
+                // Registered until the app sends anything or hangs up.
+                if ahead.is_empty() {
+                    let _ = reader.fill_buf().await;
+                }
+                return Ok(());
+            }
             if let (Op::Watch { session, tab }, Grant::Owner) = (&op, grant)
                 && action.is_none()
             {
@@ -2470,6 +2509,10 @@ impl<E: Engine> Service<E> {
             }
             (Grant::Workspace(..), Op::Watch { .. }) => {
                 let denied = forbidden("only the owner token watches a tab");
+                return (Err(denied), None);
+            }
+            (Grant::Workspace(..), Op::AttachProfile) => {
+                let denied = forbidden("only the owner token attaches the profile host");
                 return (Err(denied), None);
             }
             (Grant::Workspace(..), Op::Settings) => {
@@ -2981,6 +3024,7 @@ impl<E: Engine> Service<E> {
             | Op::Stats
             | Op::ListSessions
             | Op::Watch { .. }
+            | Op::AttachProfile
             | Op::JournalList
             | Op::JournalShow { .. }
             | Op::JournalSave { .. }
@@ -6403,6 +6447,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Stats
         | Op::ListSessions
         | Op::Watch { .. }
+        | Op::AttachProfile
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }
@@ -6484,6 +6529,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Stats
         | Op::ListSessions
         | Op::Watch { .. }
+        | Op::AttachProfile
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }
@@ -6546,6 +6592,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Stats
         | Op::ListSessions
         | Op::Watch { .. }
+        | Op::AttachProfile
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }

@@ -274,6 +274,12 @@ impl Endpoint {
         self.owner().await?.settings().await
     }
 
+    /// Registers this process as the service's profile host with the owner
+    /// token ([`Client::attach_profile`]).
+    pub async fn attach_profile(&self) -> Result<crate::ProfileHost> {
+        self.owner().await?.attach_profile().await
+    }
+
     /// Every workspace, read with the owner token.
     pub async fn list_sessions(&self) -> Result<Vec<crate::SessionInfo>> {
         self.owner().await?.list_sessions().await

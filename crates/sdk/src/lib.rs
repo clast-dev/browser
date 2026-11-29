@@ -1589,6 +1589,23 @@ impl Client {
         })
     }
 
+    /// Owner only: registers this connection as the profile host, the app
+    /// whose windows share the person's persistent browser profile. The
+    /// registration lasts until the returned [`ProfileHost`] is dropped or
+    /// the service goes away, with or without windows. One profile host at
+    /// a time: while another is registered this answers
+    /// [`ErrorCode::HostTaken`].
+    pub async fn attach_profile(mut self) -> Result<ProfileHost> {
+        match self.request(Op::AttachProfile).await? {
+            Reply::Profile { store } => Ok(ProfileHost {
+                store,
+                reader: self.reader,
+                _writer: self.writer,
+            }),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Pins a draft note on the element behind `r`, a ref from the tab's
     /// snapshot or picker at `revision`. With `screenshot`, the service
     /// keeps a PNG of the element ([`NoteImage::Pinned`]). Agents see the
@@ -1822,6 +1839,37 @@ impl Subscription {
         match message {
             ServerMessage::Event { event } => Ok(Some(event)),
             other => Err(Error::Protocol(format!("expected an event, got {other:?}"))),
+        }
+    }
+}
+
+/// The registered profile host, from [`Client::attach_profile`]. Dropping
+/// it unregisters.
+pub struct ProfileHost {
+    store: String,
+    reader: BufReader<OwnedReadHalf>,
+    /// Kept open: the service ends the registration when this side closes.
+    _writer: OwnedWriteHalf,
+}
+
+impl ProfileHost {
+    /// The persistent WebKit data store the service names for the profile:
+    /// 32 hex digits, the same after a service restart.
+    pub fn store(&self) -> &str {
+        &self.store
+    }
+
+    /// Returns once the service has closed the connection, which ends the
+    /// registration. Cancellation safe.
+    pub async fn closed(&mut self) {
+        let mut sink = Vec::new();
+        while self
+            .reader
+            .read_until(b'\n', &mut sink)
+            .await
+            .is_ok_and(|n| n > 0)
+        {
+            sink.clear();
         }
     }
 }

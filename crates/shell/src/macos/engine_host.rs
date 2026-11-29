@@ -124,6 +124,10 @@ pub(super) fn forget(cx: &mut App, runtime: &Handle, store: &str) {
     let Some(store) = StoreId::parse(store) else {
         return;
     };
+    // Only the person's "Clear browsing data" removes the profile's data.
+    if super::profile::is_profile_store(&store) {
+        return;
+    }
     let runtime = runtime.clone();
     let mtm = MainThreadMarker::new().expect("the shell app runs on the main thread");
     cx.spawn(async move |_| remove(&runtime, mtm, store).await)

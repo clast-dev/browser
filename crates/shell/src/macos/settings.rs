@@ -162,6 +162,7 @@ fn section_icon(section: Section) -> IconName {
         Section::NewTab => IconName::Network,
         Section::Service => IconName::Server,
         Section::AgentCursor => IconName::MousePointer2,
+        Section::Profile => IconName::User,
     }
 }
 
@@ -660,10 +661,18 @@ impl Shell {
                             .flex_col()
                             .gap_1()
                             .child(div().text_lg().text_color(theme::FG).child(section.label()))
-                            .child(div().text_color(theme::FG_2).child(section.description())),
+                            .child(div().text_color(theme::FG_2).child(
+                                if section == Section::Profile {
+                                    model::profile_description(super::profile::available())
+                                } else {
+                                    section.description()
+                                },
+                            )),
                     )
                     .map(|page| {
-                        if section == Section::AgentCursor {
+                        if section == Section::Profile {
+                            page
+                        } else if section == Section::AgentCursor {
                             page.child(self.cursor_controls(ui, cx))
                         } else if section == Section::Agents {
                             page.child(self.agent_apps_card(ui, cx))
