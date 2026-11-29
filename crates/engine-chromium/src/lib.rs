@@ -2053,8 +2053,18 @@ impl Shared {
                     "width": width, "height": height,
                     "deviceScaleFactor": scale, "mobile": false,
                 });
-                self.call(tab, "Emulation.setDeviceMetricsOverride", metrics)
-                    .await?;
+                // Published first: a screencast frame the override paints
+                // has its device size, which the stream must not take for
+                // the CSS size. A failed override puts the old one back.
+                let was = std::mem::replace(
+                    &mut *tab.scaled.lock().unwrap_or_else(|e| e.into_inner()),
+                    scaled,
+                );
+                let set = self.call(tab, "Emulation.setDeviceMetricsOverride", metrics);
+                if let Err(e) = set.await {
+                    *tab.scaled.lock().unwrap_or_else(|e| e.into_inner()) = was;
+                    return Err(e);
+                }
             }
             None => {
                 // Under a dialog it is sent once the dialog closes, so a
@@ -4124,7 +4134,6 @@ async fn stream_frames(
         };
         let Some(live) = tab.upgrade() else { break };
         let revision = live.revision.get();
-        let scaled = *live.scaled.lock().unwrap_or_else(|e| e.into_inner());
         ack(&frame);
         // The newest frame is the one to use, not an older one behind it.
         while let Ok(next) = routed.rx.try_recv() {
@@ -4133,6 +4142,9 @@ async fn stream_frames(
                 frame = next;
             }
         }
+        // Read after the frame arrived: an override is published before it
+        // is sent, so a frame it painted is never taken as unscaled.
+        let scaled = *live.scaled.lock().unwrap_or_else(|e| e.into_inner());
         // An older frame is no frame: a wakeup it came with (a release, a
         // density change) still gets its capture.
         if older(&frame, painted) {
