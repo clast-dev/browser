@@ -365,7 +365,7 @@ struct State {
     /// Tabs a person holds.
     held: HashSet<String>,
     /// Each tab's last stored entry, for the title its page reports.
-    entry: HashMap<String, String>,
+    entry: HashMap<String, Entry>,
     calls: Vec<Call>,
     next_call: u64,
     /// Tabs whose open call answered before the stream announced them.
@@ -378,6 +378,32 @@ struct State {
     /// Waiting tabs that closed: their held commits still wait for the
     /// call that names the tab, and go unstored if none does.
     closed: HashSet<String>,
+}
+
+/// A tab's stored entry and where its document is now.
+#[derive(Clone)]
+struct Entry {
+    id: String,
+    /// The URL the entry records: where the document committed.
+    committed: String,
+    /// Where a same-document change (`pushState`, a fragment) took it
+    /// since; its titles are the entry's too.
+    moved: Option<String>,
+}
+
+impl Entry {
+    fn new(id: String, committed: &str) -> Self {
+        Self {
+            id,
+            committed: committed.to_owned(),
+            moved: None,
+        }
+    }
+
+    /// Whether a title reported at `url` is this document's.
+    fn shows(&self, url: &str) -> bool {
+        self.committed == url || self.moved.as_deref() == Some(url)
+    }
 }
 
 /// A commit of a tab whose caller is not known yet.
@@ -567,9 +593,14 @@ impl Tabs {
                 let by = state.commit_by(tab, person, now, session);
                 state.commit(history, tab, url, by, unix_ms());
             }
+            Event::UrlChanged { tab, url } => {
+                if let Some(entry) = state.entry.get_mut(tab) {
+                    entry.moved = Some(url.clone());
+                }
+            }
             Event::TitleChanged { tab, title, url } => {
-                if let Some(id) = state.entry.get(tab) {
-                    history.title(id, url, &title.text);
+                if let Some(entry) = state.entry.get(tab).filter(|e| e.shows(url)) {
+                    history.title(&entry.id, &entry.committed, &title.text);
                 }
             }
             Event::LoadState {
@@ -656,7 +687,7 @@ impl State {
     /// Stores a commit on `tab` as `by`'s.
     fn commit(&mut self, history: &History, tab: &str, url: &str, by: By, at: u64) {
         match history.record_at(url, &by, at) {
-            Some(id) => self.entry.insert(tab.to_owned(), id),
+            Some(id) => self.entry.insert(tab.to_owned(), Entry::new(id, url)),
             None => self.entry.remove(tab),
         };
         self.by.insert(tab.to_owned(), by.clone());
@@ -681,8 +712,8 @@ impl State {
         self.by.insert(tab.to_owned(), by.clone());
         for held in commits {
             self.commit(history, tab, &held.url, by.clone(), held.at);
-            if let (Some(id), false) = (self.entry.get(tab), held.title.is_empty()) {
-                history.title(id, &held.url, &held.title);
+            if let (Some(entry), false) = (self.entry.get(tab), held.title.is_empty()) {
+                history.title(&entry.id, &held.url, &held.title);
             }
         }
         if let Some((latest, entry, last)) = kept {
@@ -690,7 +721,7 @@ impl State {
                 self.by.insert(tab.to_owned(), latest);
             }
             match entry {
-                Some(id) => self.entry.insert(tab.to_owned(), id),
+                Some(entry) => self.entry.insert(tab.to_owned(), entry),
                 None => self.entry.remove(tab),
             };
             self.last = last;
@@ -1129,6 +1160,50 @@ mod tests {
                 person("http://popup/"),
             ]
         );
+    }
+
+    #[test]
+    fn titles_after_a_same_document_url_change_reach_the_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        commit(&tabs, "t1", "http://app/", false);
+        let moved = Event::UrlChanged {
+            tab: "t1".into(),
+            url: "http://app/inbox".into(),
+        };
+        tabs.event(&moved, false);
+        title(&tabs, "t1", "http://app/inbox", "Inbox");
+        assert_eq!(history.list(Some("inbox"), None).len(), 1, "title search");
+        // A title for another document's URL is not this entry's.
+        title(&tabs, "t1", "http://elsewhere/", "Elsewhere");
+        let titles: Vec<_> = history
+            .list(None, None)
+            .into_iter()
+            .map(|e| e.title)
+            .collect();
+        assert_eq!(titles, ["Inbox"]);
+        // The next commit starts a document of its own.
+        commit(&tabs, "t1", "http://next/", false);
+        title(&tabs, "t1", "http://app/inbox", "Stale");
+        let titles: Vec<_> = history
+            .list(None, None)
+            .into_iter()
+            .map(|e| e.title)
+            .collect();
+        assert_eq!(titles, ["", "Inbox"]);
+    }
+
+    fn title(tabs: &Tabs, tab: &str, url: &str, text: &str) {
+        let event = Event::TitleChanged {
+            tab: tab.into(),
+            title: clast_browser_protocol::Untrusted {
+                origin: url.into(),
+                nonce: "n".into(),
+                text: text.into(),
+            },
+            url: url.into(),
+        };
+        tabs.event(&event, false);
     }
 
     #[test]
