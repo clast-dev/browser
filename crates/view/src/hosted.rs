@@ -454,8 +454,20 @@ impl HostedViews {
             let polled = std::future::poll_fn(|cx| Poll::Ready(navigation.as_mut().poll(cx))).await;
             let metadata = self.context.tab_metadata(&page).await;
             let baseline = metadata.map_err(engine_error)?.info.revision;
-            if let Some(mark) = self.person_navigations.lock().unwrap().get_mut(&tab) {
-                *mark = Some(baseline);
+            {
+                // Under the marks lock, which `publish_tab` takes after it
+                // stores a tab: a commit past the baseline that was already
+                // published went out unmarked, so the mark must not outlive
+                // it; a later one sees the armed mark.
+                let mut marks = self.person_navigations.lock().unwrap();
+                let published = self
+                    .tab(&tab)
+                    .is_some_and(|t| t.info.revision.saturating_sub(t.base) > baseline);
+                if published {
+                    marks.remove(&tab);
+                } else if let Some(mark) = marks.get_mut(&tab) {
+                    *mark = Some(baseline);
+                }
             }
             match polled {
                 Poll::Ready(result) => result?,
