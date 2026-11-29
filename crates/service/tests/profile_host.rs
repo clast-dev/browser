@@ -127,3 +127,23 @@ async fn a_registered_host_stays_registered_while_workspaces_come_and_go() {
     let refused = service.owner().await.attach_profile().await.err().unwrap();
     assert_eq!(refused.code(), Some(ErrorCode::HostTaken), "{refused}");
 }
+
+/// Concurrent first attaches: the one that becomes the host is the one whose
+/// store name is kept, and a refused attach writes no name of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_attaches_keep_the_winners_store_name() {
+    for _ in 0..20 {
+        let service = start().await;
+        let mut attaches = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let client = service.owner().await;
+            attaches.spawn(async move { client.attach_profile().await });
+        }
+        let results = attaches.join_all().await;
+        let mut hosts = results.into_iter().filter_map(Result::ok);
+        let host = hosts.next().expect("one attach wins");
+        assert!(hosts.next().is_none(), "only one host");
+        let kept = std::fs::read_to_string(service.files.join("profile-store")).unwrap();
+        assert_eq!(kept.trim(), host.store());
+    }
+}

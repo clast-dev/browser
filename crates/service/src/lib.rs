@@ -2098,12 +2098,14 @@ impl<E: Engine> Service<E> {
             if let (Op::AttachProfile, Grant::Owner) = (&op, grant)
                 && action.is_none()
             {
-                let registered = match profile::store(&self.files_dir) {
-                    Ok(store) => match self.profile.register(conn) {
-                        Some(registered) => Ok((registered, store)),
-                        None => Err(err(ErrorCode::HostTaken, "the profile already has a host")),
+                // Registered first: only the host reads or creates the store's
+                // name, so two first attaches never write different names.
+                let registered = match self.profile.register(conn) {
+                    Some(registered) => match profile::store(&self.files_dir) {
+                        Ok(store) => Ok((registered, store)),
+                        Err(e) => Err(err(ErrorCode::Engine, &format!("profile store: {e}"))),
                     },
-                    Err(e) => Err(err(ErrorCode::Engine, &format!("profile store: {e}"))),
+                    None => Err(err(ErrorCode::HostTaken, "the profile already has a host")),
                 };
                 let result = match &registered {
                     Ok((_, store)) => Outcome::Ok(Reply::Profile {
