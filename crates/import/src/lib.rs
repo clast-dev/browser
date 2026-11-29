@@ -333,7 +333,20 @@ fn snapshot(path: &Path) -> Result<Connection, Error> {
         source,
     };
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let source = Connection::open_with_flags(path, flags).map_err(sqlite)?;
+    // A read-only connection to a WAL-mode file whose log is gone still
+    // creates `-wal` and `-shm`. With no log no writer has it open, so the
+    // main file holds every row and can be read as immutable.
+    let source = if is_wal_mode(path) && !sidecar(path, "-wal").exists() {
+        Connection::open_with_flags(
+            format!("file:{}?immutable=1", uri_path(path)),
+            flags | OpenFlags::SQLITE_OPEN_URI,
+        )
+    } else {
+        Connection::open_with_flags(path, flags)
+    }
+    .map_err(sqlite)?;
+    // The loop below retries itself; SQLite's own wait would stretch each try.
+    source.busy_timeout(Duration::ZERO).map_err(sqlite)?;
     let mut copy = Connection::open_in_memory().map_err(sqlite)?;
     {
         let backup = backup::Backup::new(&source, &mut copy).map_err(sqlite)?;
@@ -354,6 +367,35 @@ fn snapshot(path: &Path) -> Result<Connection, Error> {
         }
     }
     Ok(copy)
+}
+
+/// The header's read and write versions are 2 for a WAL-mode database.
+fn is_wal_mode(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0; 20];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .is_ok_and(|()| header[18] == 2 && header[19] == 2)
+}
+
+fn sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// `path` for a SQLite URI: `%`, `?` and `#` escaped.
+fn uri_path(path: &Path) -> String {
+    let mut out = String::new();
+    for c in path.to_string_lossy().chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3f"),
+            '#' => out.push_str("%23"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// The `meta` table's `version`; 0 when it has none.

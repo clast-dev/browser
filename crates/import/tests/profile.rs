@@ -160,6 +160,69 @@ fn a_committed_row_still_in_the_wal_is_read_and_the_source_is_untouched() {
 }
 
 #[test]
+fn an_exclusive_lock_is_reported_within_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = cookies_db(dir.path(), 24);
+    // A browser that keeps its database locked while it runs.
+    db.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;")
+        .unwrap();
+    let started = std::time::Instant::now();
+    let e = cookies(Browser::Brave, dir.path(), &Fixed(PASSWORD), None).unwrap_err();
+    assert!(
+        matches!(e, clast_browser_import::Error::Locked { .. }),
+        "{e}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    drop(db);
+}
+
+#[test]
+fn a_closed_wal_database_in_an_odd_directory_name_reads() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join("Profile ?1 #2 %3");
+    std::fs::create_dir(&dir).unwrap();
+    let db = cookies_db(&dir, 24);
+    db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+    let enc = v10(&digest_prefixed(".example.com", "kept"));
+    add_cookie(&db, ".example.com", "", "sid", "", &enc, None, 1);
+    drop(db);
+    let read = cookies(Browser::Brave, &dir, &Fixed(PASSWORD), None).unwrap();
+    assert_eq!(by_name(&read.items, "sid").value, "kept");
+    assert_eq!(file_names(&dir), ["Cookies"]);
+}
+
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_closed_wal_database_gets_no_sidecar_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = cookies_db(dir.path(), 24);
+    db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+    let enc = v10(&digest_prefixed(".example.com", "kept"));
+    add_cookie(&db, ".example.com", "", "sid", "", &enc, None, 1);
+    // Closing checkpoints the WAL and removes the sidecars, as a browser that quit.
+    drop(db);
+    assert_eq!(file_names(dir.path()), ["Cookies"]);
+    let before = std::fs::read(dir.path().join("Cookies")).unwrap();
+
+    let read = cookies(Browser::Brave, dir.path(), &Fixed(PASSWORD), None).unwrap();
+    assert_eq!(by_name(&read.items, "sid").value, "kept");
+    assert_eq!(file_names(dir.path()), ["Cookies"]);
+    assert_eq!(std::fs::read(dir.path().join("Cookies")).unwrap(), before);
+}
+
+#[test]
 fn partitioned_and_undecryptable_cookies_are_skipped_and_counted() {
     let dir = tempfile::tempdir().unwrap();
     let db = cookies_db(dir.path(), 24);
