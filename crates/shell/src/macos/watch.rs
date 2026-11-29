@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
-use clast_browser_sdk::{Client, DriveInput, Endpoint, ErrorCode, Tab};
+use clast_browser_sdk::{Client, DriveInput, Endpoint, ErrorCode, Popup, Tab};
 use gpui::{
     Bounds, Context, EntityInputHandler, FocusHandle, Pixels, Subscription, UTF16Selection, Window,
 };
@@ -35,10 +35,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::page_slot::{self, FILL};
 use super::show::Showing;
-use super::{Command, Shell, Update};
+use super::{Command, Shell, Update, popup};
 use crate::drive::{
-    Composer, DensityPlan, Modifiers, PageCursor, ViewEvent, ViewFocus, ViewInput, merge,
-    page_point, page_point_clamped,
+    Composer, DensityPlan, Modifiers, OpenPopup, PageCursor, ViewEvent, ViewFocus, ViewInput,
+    merge, page_point, page_point_clamped,
 };
 
 /// A frame to draw: the encoded image (PNG or JPEG) and the viewport it
@@ -94,6 +94,10 @@ pub(super) enum DriveCommand {
     /// renders at it from the person's next press until the hand back, so
     /// the frames are sharp (#15).
     Density(f64),
+    /// The count of [`popup::dismiss`]es as the inputs after it were sent:
+    /// a popup one of them answers is shown only while no later dismiss
+    /// (a press elsewhere) has come.
+    Dismissed(u64),
     HandBack,
 }
 
@@ -126,7 +130,11 @@ fn coalesce(
 fn takes_the_tab(input: &DriveInput) -> bool {
     !matches!(
         input,
-        DriveInput::Move { .. } | DriveInput::Up { .. } | DriveInput::Wheel { .. }
+        DriveInput::Move { .. }
+            | DriveInput::Up { .. }
+            | DriveInput::Wheel { .. }
+            | DriveInput::Choose { .. }
+            | DriveInput::Color { .. }
     )
 }
 
@@ -177,6 +185,10 @@ pub(super) enum WatchUpdate {
     Clicked,
     /// The cursor the page shows under the pointer.
     Cursor(PageCursor),
+    /// The person's press would have opened this popup in the page, where
+    /// no frame shows it (#15): the shell shows it, unless a dismiss came
+    /// after the input it answers ([`DriveCommand::Dismissed`]).
+    Popup(Popup, u64),
     /// The service refused the person's input; the tab is not driven.
     DriveFailed(String),
     /// The input landed and opened a dialog the view cannot show; the tab
@@ -236,12 +248,22 @@ impl Stream {
             let driving = async {
                 let mut driver: Option<Client> = None;
                 let mut density = DensityPlan::default();
+                // A popup a press answered, shown once its button is up: a
+                // menu shown under a held button would swallow the release.
+                let mut pressed_popup: Option<Popup> = None;
+                let mut open_popup = OpenPopup::default();
+                let mut dismissed = 0;
                 while let Some(first) = drive.recv().await {
                     for command in coalesce(first, &mut drive) {
+                        let mut popup = None;
                         // The clipboard is read and written here, in command
                         // order: a paste after a copy pastes what it copied.
                         // Only while driving: a copy or paste never takes the tab.
                         let update = match (command, driver.as_mut()) {
+                            (DriveCommand::Dismissed(count), _) => {
+                                dismissed = count;
+                                None
+                            }
                             (DriveCommand::Copy { done, .. }, None) => {
                                 done.set();
                                 None
@@ -252,6 +274,7 @@ impl Stream {
                             (DriveCommand::CancelComposition, Some(client)) => {
                                 let cancel = DriveInput::Compose {
                                     text: String::new(),
+                                    selection: None,
                                 };
                                 // A failure here surfaces on the next input.
                                 let _ = client.drive(&session, &tab, cancel).await;
@@ -281,7 +304,7 @@ impl Stream {
                                     Some(text) => {
                                         let paste = DriveInput::Paste { text };
                                         match client.drive(&session, &tab, paste).await {
-                                            Ok(()) => None,
+                                            Ok(_) => None,
                                             Err(clast_browser_sdk::Error::DialogOpened(dialog)) => {
                                                 Some(WatchUpdate::Dialog(
                                                     false,
@@ -305,6 +328,28 @@ impl Stream {
                                 None
                             }
                             (DriveCommand::Input(input), None) if !takes_the_tab(&input) => None,
+                            // A pick for a popup this drive no longer has open.
+                            (DriveCommand::Input(input), _) if !open_popup.admits(&input) => None,
+                            (
+                                DriveCommand::Input(
+                                    pick @ (DriveInput::Choose { .. } | DriveInput::Color { .. }),
+                                ),
+                                Some(client),
+                            ) => match client.drive(&session, &tab, pick).await {
+                                Ok(()) => None,
+                                // The popup closed meanwhile (another press,
+                                // another page): there is nothing to set.
+                                Err(error) if error.code() == Some(ErrorCode::NotInteractable) => {
+                                    None
+                                }
+                                Err(clast_browser_sdk::Error::DialogOpened(dialog)) => {
+                                    Some(WatchUpdate::Dialog(false, dialog_notice(dialog.kind)))
+                                }
+                                Err(error) => {
+                                    driver = None;
+                                    Some(WatchUpdate::DriveFailed(drive_failed(&error)))
+                                }
+                            },
                             (
                                 DriveCommand::Input(DriveInput::Move {
                                     x,
@@ -330,13 +375,19 @@ impl Stream {
                                     input,
                                     DriveInput::Click { .. } | DriveInput::Down { .. }
                                 );
+                                let (down, up) = (
+                                    matches!(input, DriveInput::Down { .. }),
+                                    matches!(input, DriveInput::Up { .. }),
+                                );
                                 let sent = async {
                                     if driver.is_none() {
                                         driver = Some(endpoint.driver().await?);
                                         density.new_driver();
                                     }
                                     let driver = driver.as_mut().expect("connected above");
-                                    let sent = driver.drive(&session, &tab, input.clone()).await;
+                                    open_popup.sending(&input);
+                                    let sent =
+                                        driver.drive_popups(&session, &tab, input.clone()).await;
                                     if sent.is_ok() {
                                         density.sent(&input);
                                         // After the first gesture, so it lands
@@ -352,7 +403,19 @@ impl Stream {
                                     }
                                     sent
                                 };
-                                match sent.await {
+                                let sent = sent.await.map(|answered| {
+                                    if let Some(answered) = &answered {
+                                        open_popup.answered(answered);
+                                    }
+                                    if down {
+                                        pressed_popup = answered;
+                                    } else if up {
+                                        popup = answered.or(pressed_popup.take());
+                                    } else {
+                                        popup = answered;
+                                    }
+                                });
+                                match sent {
                                     Ok(()) if first => Some(WatchUpdate::Driving),
                                     Ok(()) => click.then_some(WatchUpdate::Clicked),
                                     // The input landed and the page opened a
@@ -373,13 +436,22 @@ impl Stream {
                                 None
                             }
                         };
-                        if let Some(update) = update
-                            && updates
+                        // Handed back or failed: no popup of that drive is
+                        // shown or picked from.
+                        if driver.is_none() {
+                            pressed_popup = None;
+                            open_popup.close();
+                            popup = None;
+                        }
+                        let popup = popup.map(|popup| WatchUpdate::Popup(popup, dismissed));
+                        for update in update.into_iter().chain(popup) {
+                            if updates
                                 .send(Update::Watch(slot.clone(), update))
                                 .await
                                 .is_err()
-                        {
-                            return;
+                            {
+                                return;
+                            }
                         }
                     }
                 }
@@ -488,6 +560,9 @@ struct Target {
     /// The display density last sent ([`DriveCommand::Density`]); 1 until
     /// a press on a denser display.
     density: f64,
+    /// The dismiss count last sent ([`DriveCommand::Dismissed`]); `None`
+    /// until the first input to the stream.
+    dismissed: Option<u64>,
 }
 
 impl Target {
@@ -597,12 +672,19 @@ impl Target {
             // the focus; a click anywhere else drops what was held.
             let click = matches!(input, Some(ViewInput::Drive(DriveInput::Down { .. })));
             self.queued = click.then(Vec::new);
+            // A press elsewhere ends a color input's picking, as in a page.
+            popup::dismiss();
         }
         let (Some(input), Some(drive)) = (input, &self.drive) else {
             return false;
         };
         let command = match input {
             ViewInput::Drive(input) => {
+                let dismissed = popup::dismissed();
+                if self.dismissed != Some(dismissed) {
+                    self.dismissed = Some(dismissed);
+                    let _ = drive.send(DriveCommand::Dismissed(dismissed));
+                }
                 // The display's density goes ahead of a press; the tab
                 // takes it once that gesture is over ([`DensityPlan`]).
                 let backing = self.backing();
@@ -726,9 +808,8 @@ impl EntityInputHandler for PageKeys {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let end = self.marked_len();
         Some(UTF16Selection {
-            range: end..end,
+            range: self.composer.selected(),
             reversed: false,
         })
     }
@@ -761,11 +842,11 @@ impl EntityInputHandler for PageKeys {
         &mut self,
         _range: Option<Range<usize>>,
         new_text: &str,
-        _new_selected_range: Option<Range<usize>>,
+        new_selected_range: Option<Range<usize>>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        let input = self.composer.mark(new_text);
+        let input = self.composer.mark(new_text, new_selected_range);
         self.send(input);
     }
 
@@ -844,6 +925,12 @@ impl WatchView {
         if let Some(shown) = &self.shown {
             let mut target = shown.target.borrow_mut();
             target.css_size = frame.css_size;
+            let same =
+                matches!((&target.drive, drive), (Some(old), Some(new)) if old.same_channel(new));
+            if !same {
+                // A new stream has seen no dismiss count yet.
+                target.dismissed = None;
+            }
             target.drive = drive.cloned();
             target.focus.driving = driving;
             if target.view.frame() != rect {
@@ -876,6 +963,7 @@ impl WatchView {
                     queued: None,
                     copying: None,
                     density: 1.0,
+                    dismissed: None,
                 }));
                 let Some(monitor) = InputMonitor::new(target.clone()) else {
                     target.borrow().view.removeFromSuperview();
@@ -938,8 +1026,19 @@ impl WatchView {
     pub(super) fn clear(&mut self) {
         if let Some(shown) = self.shown.take() {
             shown.target.borrow().view.removeFromSuperview();
+            popup::dismiss();
         }
         self.keys.page.set(false);
+    }
+
+    /// Shows the popup the page would have opened, over the frame; the
+    /// person's pick goes to `drive`.
+    fn show_popup(&self, popup: Popup, drive: &mpsc::UnboundedSender<DriveCommand>) {
+        let Some(shown) = &self.shown else { return };
+        let target = shown.target.borrow();
+        if let Some(css) = target.css_size {
+            popup::show(popup, target.view.clone(), css, drive.clone());
+        }
     }
 }
 
@@ -1011,6 +1110,7 @@ impl Shell {
         watching.cursor = PageCursor::Arrow;
         let _ = watching.drive.send(DriveCommand::HandBack);
         self.watch_view.blur();
+        popup::dismiss();
         cx.notify();
     }
 
@@ -1052,6 +1152,13 @@ impl Shell {
                 return watching.driving
                     && std::mem::replace(&mut watching.cursor, cursor) != cursor;
             }
+            WatchUpdate::Popup(popup, dismissed) => {
+                // A press elsewhere since the one it answers: it is stale.
+                if watching.driving && dismissed == popup::dismissed() {
+                    self.watch_view.show_popup(popup, &watching.drive);
+                }
+                return false;
+            }
             WatchUpdate::Frame => {
                 if let Some(frame) = slot.take() {
                     watching.frame = Some(frame);
@@ -1067,10 +1174,12 @@ impl Shell {
                 watching.driving = false;
                 watching.cursor = PageCursor::Arrow;
                 self.watch_view.blur();
+                popup::dismiss();
                 self.error = Some(message);
             }
             WatchUpdate::Ended(message) => {
                 self.watching = None;
+                popup::dismiss();
                 self.error = Some(message);
             }
         }
@@ -1148,6 +1257,8 @@ mod tests {
             DriveCommand::Density(2.0),
             input(wheel(5.0)),
             input(wheel(7.0)),
+            DriveCommand::Dismissed(3),
+            input(wheel(1.0)),
             DriveCommand::HandBack,
         ] {
             queue.send(command).unwrap();
@@ -1160,6 +1271,9 @@ mod tests {
                 input(up),
                 DriveCommand::Density(2.0),
                 input(wheel(12.0)),
+                // An input after a dismiss count stays after it.
+                DriveCommand::Dismissed(3),
+                input(wheel(1.0)),
                 DriveCommand::HandBack,
             ]
         );

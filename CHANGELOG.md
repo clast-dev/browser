@@ -56,6 +56,12 @@ this repository existed; its full history is in `git log`.
   shadow roots, a move to a display of another density applies after the
   next gesture, and a hand back returns the tab to its own density with no
   stale 2x frame.
+- In a driven Chromium tab a `<select>` opens a native menu in the Mac shell
+  and the pick reaches the page, a color input opens the system color panel,
+  and date and time fields take typed digits. Chromium's own popups for them
+  would show in no frame. A `drive` with `popups: true` answers `popup`, and
+  `choose` and `color` name the popup they pick for; without the flag popups
+  open as before. Selects and date fields inside iframes are not covered.
 
 ### macOS app
 

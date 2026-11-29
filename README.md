@@ -1258,7 +1258,7 @@ the second click of a double-click), `wheel` at `x`, `y` by `delta_x`,
 `delta_y`, `down` at `x`, `y` (`count` 2 for a double-click's second press),
 `move` at `x`, `y` and `up` at `x`, `y` (`count` as `down`'s), `scale`,
 `text` (plain text where the page's focus is; it commits a
-composition), `key`, `compose`, `paste` or `copy`. A `down` leaves the left
+composition), `key`, `compose`, `paste`, `copy`, `choose` or `color`. A `down` leaves the left
 button pressed until `up`, and `move` with `pressed` drags it, so a press,
 moves and a release reach the page as one gesture: sliders, selections, HTML5
 drag and drop. The service releases a button still down when the tab is handed
@@ -1288,12 +1288,58 @@ other input reaches that tab. A `key` is `Enter`,
 capital letter for a page shortcut (`Mod+A`, `Mod+Shift+Z`); `Mod` is ⌘ on
 macOS and Ctrl elsewhere. `compose` shows its `text` at the focus as text
 being composed, as a dead key or an input method does, replacing the last
-composition (empty text cancels it). `paste` pastes `text` from the person's
-clipboard with a `paste` event the page may cancel. `copy` answers `copied`
-with the page's selected text (the focused field's selection, else the
-document's; a password field copies nothing), and with `cut` deletes a
-selection in an editable field. Clipboard shortcuts are never a `key`: the
+composition (empty text cancels it); an optional `selection`, `[start, end]`
+in UTF-16 units of `text`, is the input method's active segment, else the
+caret is at the end. `paste` pastes `text` from the person's
+clipboard with a `paste` event the page may cancel. `copy` sends the focused
+element a cancelable `copy` (with `cut`, `cut`) event; a page that cancels it
+answers with the `text/plain` it set and nothing is deleted. One limit: a
+handler that opens a dialog blocks the page before its text can be read, so
+that copy fails with `dialog_open` and copies nothing, even if the handler
+already deleted its selection. Otherwise `copy`
+answers `copied` with the page's selected text (the focused field's
+selection, else the document's; a password field copies nothing), and with
+`cut` deletes a selection in an editable field. Clipboard shortcuts are never a `key`: the
 client reads and writes its own clipboard (SDK: `Client::drive_copy`).
+
+Chromium draws a `<select>`'s menu in no frame, and a date or color picker in
+no screencast frame. A client that shows these popups itself sends `drive`
+with `popups: true` (SDK: `Client::drive_popups`); then the popups of its
+input stay closed. Without the flag, and for agents' input, they open in the
+page as before, and a service older than the flag ignores it.
+
+With the flag, a `down` on a `<select>`, or an `ArrowUp` or `ArrowDown` key
+on a focused one (also `Enter` where Chromium does not run on macOS, since
+it opens the menu there), answers `popup` with an `id`, the options a person can see
+(index, label, value, disabled, `<optgroup>` label; hidden options are left
+out), the index it shows and its box. The `click` or `up` on a color input
+answers `popup` with an `id` and its `#rrggbb` value. The client shows its
+own control, then sends `choose` with the popup's `id` and an option's index,
+or `color` with the `id` and a `#rrggbb` value. The page gets the value with
+`input` and `change` events, as from a person's pick (untrusted events, as
+`select` sends for agents). A menu chooses once; a color picker takes colors
+until the next press. Like `move`, `choose` and `color` only continue a
+drive. They are `not_interactable` unless the popup is the one this drive's
+last press opened (a later press, a hand back or another driver closes it)
+and, for a menu, the option still has the label and value it showed and is
+enabled.
+
+A listbox (`multiple`, or `size` over 1), a customizable select and a select
+whose page prevents the press's default (its own dropdown, with its handler
+on the select or delegated to an ancestor) are left to the page. Date, time,
+month and week fields keep their picker closed and take `text` digit by digit
+as key presses, since they ignore inserted text.
+
+Not covered: selects and date fields inside iframes, whose popups open in the
+page out of sight; a page that stops the press's propagation before it
+reaches the window, which keeps Chromium's popup; and a picker opened by the
+page's own `showPicker()`.
+
+The Mac shell opts in. It shows a select's menu as a native menu over it,
+once the button is up, and a color input's picker as the system color panel.
+Both close on the next press, the hand-back or a failed drive, and a pick
+from either reaches only the popup it was shown for.
+
 The first input takes the tab over for the connection as `takeover` does,
 with the same lease, events and refusals: the agent's call in flight
 finishes, a drag stops, then the input reaches the page once. Malformed

@@ -28,7 +28,7 @@ gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features =
 objc2.workspace = true
 block2.workspace = true
 dispatch2 = { workspace = true, features = ["block2"] }
-objc2-app-kit = { workspace = true, features = ["block2", "NSApplication", "NSButton", "NSCell", "NSControl", "NSEvent", "NSGraphics", "NSImage", "NSImageView", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "objc2-core-foundation"] }
+objc2-app-kit = { workspace = true, features = ["block2", "NSApplication", "NSButton", "NSCell", "NSColor", "NSColorPanel", "NSColorSpace", "NSControl", "NSEvent", "NSGraphics", "NSImage", "NSImageView", "NSMenu", "NSMenuItem", "NSPanel", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "objc2-core-foundation"] }
 objc2-foundation = { workspace = true, features = ["NSArray", "NSBundle", "NSData", "NSError", "NSGeometry", "NSString"] }
 objc2-service-management = { workspace = true, features = ["SMAppService", "objc2", "objc2-foundation"] }
 objc2-user-notifications = { workspace = true, features = ["UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter", "bitflags", "block2"] }
