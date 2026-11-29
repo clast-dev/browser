@@ -4100,12 +4100,14 @@ async fn stream_frames(
     let (mut was_scaled, mut unscaling) = (None::<Scaled>, None);
     // When the newest frame used was painted. Chromium encodes up to three
     // frames at once and sends each when it is done, so an older frame can
-    // arrive after a newer one: it never replaces it.
+    // arrive after a newer one: it never replaces it. A frame without the
+    // time is not ordered.
     let painted_at = |frame: &Value| {
         let at = frame.pointer("/metadata/monotonicTimestamp");
-        at.and_then(Value::as_f64).unwrap_or(f64::NEG_INFINITY)
+        at.and_then(Value::as_f64)
     };
-    let mut painted = f64::NEG_INFINITY;
+    let older = |frame: &Value, than: Option<f64>| matches!((painted_at(frame), than), (Some(at), Some(than)) if at < than);
+    let mut painted = None;
     loop {
         let recheck = settled + Duration::from_millis(40 * u64::from(unchanged.min(25)));
         // A frame, a change of density or button that may bring none, or
@@ -4126,14 +4128,16 @@ async fn stream_frames(
         // The newest frame is the one to use, not an older one behind it.
         while let Ok(next) = routed.rx.try_recv() {
             ack(&next);
-            if frame.is_null() || painted_at(&next) >= painted_at(&frame) {
+            if frame.is_null() || !older(&next, painted_at(&frame)) {
                 frame = next;
             }
         }
-        if unchanged > 0 && !frame.is_null() && settled.elapsed() < SELF_PAINT {
-            continue;
+        // An older frame is no frame: a wakeup it came with (a release, a
+        // density change) still gets its capture.
+        if older(&frame, painted) {
+            frame = Value::Null;
         }
-        if !frame.is_null() && painted_at(&frame) < painted {
+        if unchanged > 0 && !frame.is_null() && settled.elapsed() < SELF_PAINT {
             continue;
         }
         // Under an override the screencast's size is in device pixels, and
@@ -4161,8 +4165,8 @@ async fn stream_frames(
                 }
             }
         }
-        if !frame.is_null() {
-            painted = painted.max(painted_at(&frame));
+        if let Some(at) = painted_at(&frame) {
+            painted = Some(painted.map_or(at, |was: f64| was.max(at)));
         }
         let css = scaled.map(|scaled| scaled.css).or(known);
         let shot = match scaled {
