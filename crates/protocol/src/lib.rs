@@ -1039,10 +1039,9 @@ pub enum Role {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
-    /// Owner only. `engine` absent: a workspace on the service's own
-    /// engine. `hosted`: one whose tabs live in an app that connects as its
-    /// host ([`ClientMessage::HostHello`]). `firefox`: one the service
-    /// hosts itself on Firefox; it needs no host from the client.
+    /// Owner only. An absent `engine` selects WebKit on macOS and Chromium
+    /// elsewhere. `hosted` gives the client a token for connecting its own
+    /// host ([`ClientMessage::HostHello`]).
     CreateWorkspace {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         engine: Option<WorkspaceEngine>,
@@ -1975,6 +1974,8 @@ pub enum JoinEnd {
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceEngine {
     Hosted,
+    /// A workspace in the service's shared headless Chromium.
+    Chromium,
     /// A workspace the service hosts itself on the pinned Firefox
     /// (`docs/firefox.md`). Linux only; elsewhere it answers
     /// [`ErrorCode::Unsupported`].
@@ -4258,6 +4259,14 @@ mod tests {
             }
         );
         assert_eq!(serde_json::to_string(&op).unwrap(), plain);
+        let chromium = Op::CreateWorkspace {
+            engine: Some(WorkspaceEngine::Chromium),
+            provenance: None,
+            session_key: None,
+        };
+        let line = serde_json::to_string(&chromium).unwrap();
+        assert_eq!(line, r#"{"op":"create_workspace","engine":"chromium"}"#);
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), chromium);
         let hosted = Op::CreateWorkspace {
             engine: Some(WorkspaceEngine::Hosted),
             provenance: None,

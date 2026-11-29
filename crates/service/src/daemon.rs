@@ -484,7 +484,7 @@ async fn run(
         // WebKit workspaces go to the Mac app beside this binary
         // (`Contents/MacOS` in the bundle).
         let app = exe.with_file_name("clast-browser-shell");
-        if cfg!(target_os = "macos") && app.is_file() {
+        if cfg!(target_os = "macos") {
             service.set_webkit_host(app, args.socket.clone(), Some(args.state_dir.clone()));
         }
         service.set_firefox_host(exe, args.socket.clone(), args.cache_dir.clone());

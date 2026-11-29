@@ -15,7 +15,23 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::{Client, Ensured, Error, Result, start};
+use crate::{Client, Ensured, Error, Provenance, Result, WorkspaceEngine, start};
+
+/// Converts a CLI or MCP engine name into the wire choice. An absent name
+/// and `auto` both defer to the service's platform default.
+pub fn parse_workspace_engine(
+    name: Option<&str>,
+) -> std::result::Result<Option<WorkspaceEngine>, String> {
+    match name {
+        None | Some("auto") => Ok(None),
+        Some("chromium") => Ok(Some(WorkspaceEngine::Chromium)),
+        Some("webkit") => Ok(Some(WorkspaceEngine::Webkit)),
+        Some("firefox") => Ok(Some(WorkspaceEngine::Firefox)),
+        Some(other) => Err(format!(
+            "unknown engine {other:?}: use auto, chromium, webkit or firefox"
+        )),
+    }
+}
 
 #[derive(Clone)]
 pub struct Endpoint {
@@ -146,10 +162,21 @@ impl Endpoint {
     /// the owner token. Each call without a configured token makes a new
     /// workspace, so callers keep the result for reconnects.
     pub async fn workspace_token(&self) -> Result<String> {
+        self.workspace_token_on(None).await
+    }
+
+    /// [`Endpoint::workspace_token`] with an optional engine for the new
+    /// workspace.
+    pub async fn workspace_token_on(&self, engine: Option<WorkspaceEngine>) -> Result<String> {
         if let Some(token) = &self.token {
             return Ok(token.clone());
         }
-        Ok(self.owner().await?.create_workspace().await?.token)
+        Ok(self
+            .owner()
+            .await?
+            .new_workspace(engine, Provenance::Explicit)
+            .await?
+            .token)
     }
 
     /// [`Endpoint::workspace_token`] for the MCP server: a workspace it
@@ -158,27 +185,36 @@ impl Endpoint {
     /// With `session_key` it is that harness session's workspace, made or
     /// resumed (#926).
     pub async fn auto_workspace_token(&self, session_key: Option<&str>) -> Result<String> {
+        self.auto_workspace_token_on(session_key, None).await
+    }
+
+    /// [`Endpoint::auto_workspace_token`] with an optional engine for the
+    /// new workspace. A resumed workspace keeps its engine.
+    pub async fn auto_workspace_token_on(
+        &self,
+        session_key: Option<&str>,
+        engine: Option<WorkspaceEngine>,
+    ) -> Result<String> {
         if let Some(token) = &self.token {
             return Ok(token.clone());
         }
         let mut owner = self.owner().await?;
         Ok(match session_key {
-            Some(key) => owner.create_keyed_workspace(key).await?.token,
-            None => owner.create_auto_workspace().await?.token,
+            Some(key) => owner.keyed_workspace(engine, key).await?.token,
+            None => {
+                owner
+                    .new_workspace(engine, Provenance::McpAuto)
+                    .await?
+                    .token
+            }
         })
     }
 
     /// [`Endpoint::auto_workspace_token`] for a workspace on the pinned
     /// Firefox (Linux only; elsewhere [`crate::ErrorCode::Unsupported`]).
     pub async fn auto_firefox_workspace_token(&self, session_key: Option<&str>) -> Result<String> {
-        if let Some(token) = &self.token {
-            return Ok(token.clone());
-        }
-        let mut owner = self.owner().await?;
-        Ok(match session_key {
-            Some(key) => owner.create_keyed_firefox_workspace(key).await?.token,
-            None => owner.create_auto_firefox_workspace().await?.token,
-        })
+        self.auto_workspace_token_on(session_key, Some(WorkspaceEngine::Firefox))
+            .await
     }
 
     /// A new agent token for the workspace made for harness session
@@ -193,13 +229,18 @@ impl Endpoint {
     }
 
     /// The token an app acting for the person uses: the configured host
-    /// token, else the configured workspace token, else a new workspace's
-    /// host token (which alone may take tabs over).
+    /// token, else the configured workspace token, else a new Chromium
+    /// workspace's host token (which alone may take tabs over).
     pub async fn person_token(&self) -> Result<String> {
         if let Some(token) = self.host_token.as_ref().or(self.token.as_ref()) {
             return Ok(token.clone());
         }
-        Ok(self.owner().await?.create_workspace().await?.host_token)
+        Ok(self
+            .owner()
+            .await?
+            .create_chromium_workspace()
+            .await?
+            .host_token)
     }
 
     /// The configured host token, or a new hosted workspace's tokens. An
