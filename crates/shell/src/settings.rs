@@ -111,6 +111,10 @@ pub fn key_label(key: Key) -> &'static str {
         Key::ScanPorts => "List local dev servers",
         Key::PortRange => "Ports to scan",
         Key::ServiceExitIdleAfter => "Stop the service when unused after",
+        Key::SearchEngine => "Search engine",
+        Key::SearchSuggest => "Show search suggestions",
+        Key::HistoryRecordAgents => "Record agent browsing in history",
+        Key::HistoryRetention => "Keep history for",
     }
 }
 
@@ -120,27 +124,35 @@ pub fn key_hint(key: Key) -> &'static str {
         | Key::UnloadIdleAfter
         | Key::EngineSleepAfter
         | Key::SettleAfter
-        | Key::ServiceExitIdleAfter => "500ms, 90s, 10m, 24h or off",
+        | Key::ServiceExitIdleAfter
+        | Key::HistoryRetention => "500ms, 90s, 10m, 24h or off",
         Key::KeepSettled => "From 1h to 30d",
         Key::JournalRetention => "At least 1m, like 7d",
         Key::JournalMaxSize => "Bytes, KiB, MiB or GiB",
         Key::MaxLoaded => "A whole number, or off",
         Key::WatchFps => "From 1 to 30",
         Key::DriveFps => "From 1 to 60",
-        Key::AutoAllowJoin | Key::CursorRefActions | Key::JournalFullUrls | Key::ScanPorts => {
-            "on or off"
-        }
+        Key::AutoAllowJoin
+        | Key::CursorRefActions
+        | Key::JournalFullUrls
+        | Key::ScanPorts
+        | Key::SearchSuggest
+        | Key::HistoryRecordAgents => "on or off",
         Key::JournalRecord => "all or off",
         Key::PortRange => "Like 3000-9999",
+        Key::SearchEngine => "google, duckduckgo, bing, brave, kagi, ecosia or a URL with %s",
     }
 }
 
 /// The values a switch writes, on then off; `None` for a text field.
 pub fn switch_values(key: Key) -> Option<(&'static str, &'static str)> {
     match key {
-        Key::AutoAllowJoin | Key::CursorRefActions | Key::JournalFullUrls | Key::ScanPorts => {
-            Some(("on", "off"))
-        }
+        Key::AutoAllowJoin
+        | Key::CursorRefActions
+        | Key::JournalFullUrls
+        | Key::ScanPorts
+        | Key::SearchSuggest
+        | Key::HistoryRecordAgents => Some(("on", "off")),
         Key::JournalRecord => Some(("all", "off")),
         _ => None,
     }
@@ -293,6 +305,13 @@ mod tests {
     #[test]
     fn every_service_key_has_one_section() {
         let mut shown: Vec<_> = Section::ALL.iter().flat_map(|s| s.keys()).collect();
+        // Their sections come with the address bar and history view.
+        shown.extend(&[
+            Key::SearchEngine,
+            Key::SearchSuggest,
+            Key::HistoryRecordAgents,
+            Key::HistoryRetention,
+        ]);
         shown.sort_by_key(|k| k.name());
         let mut all: Vec<_> = Key::ALL.iter().collect();
         all.sort_by_key(|k| k.name());

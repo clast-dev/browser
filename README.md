@@ -212,13 +212,21 @@ full_urls = "off"         # --journal-full-urls, CLAST_BROWSER_JOURNAL_FULL_URLS
 [newtab]
 scan_ports = "on"         # --scan-ports, CLAST_BROWSER_SCAN_PORTS; "off" skips the scan
 port_range = "3000-9999"  # --port-range, CLAST_BROWSER_PORT_RANGE; inclusive TCP ports
+
+[search]
+engine = "google"         # duckduckgo, bing, brave, kagi, ecosia, or an http(s) URL with %s for the query
+suggest = "on"            # "off" shows no suggestions
+
+[history]
+record_agents = "off"     # "on" also records agent browsing
+retention = "90d"         # "off" keeps everything
 ```
 
 Times are a whole number with `ms`, `s`, `m`, `h` or `d`, or `off`.
 
 A flag wins over its variable, the variable over the file, and the file over
 the default. The file's sections are `sessions`, `tabs`, `journal`, `view`,
-`newtab` and `service`. An unknown section or key, or a bad
+`newtab`, `service`, `search` and `history`. An unknown section or key, or a bad
 value in the file, a flag or a variable, refuses the start with
 `config_invalid: KEY: ...`.
 
@@ -240,7 +248,8 @@ keys and comments. A bad value leaves the file as it was. Startup settings
 take effect when the daemon next starts. The shell reads
 `view.cursor_ref_actions` before each ref action and the service reads
 `view.watch_fps` and `view.drive_fps` at each watch, so `list` and `get`
-show their current file values. See [Agent cursor](docs/agent-cursor.md).
+show their current file values, as they do for the `search` and `history`
+keys, which have no flag or variable. See [Agent cursor](docs/agent-cursor.md).
 
 ## Sessions
 

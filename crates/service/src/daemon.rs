@@ -187,7 +187,7 @@ fn resolve_settings(
     };
     for (key, flag) in Key::ALL.into_iter().zip(flags) {
         let Some(name) = key.env() else {
-            // View settings are read live by the host and by config queries.
+            // Read live where they are used and by config queries.
             continue;
         };
         let env = std::env::var(name).ok().filter(|v| !v.is_empty());
