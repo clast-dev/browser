@@ -34,6 +34,7 @@ use objc2_foundation::{NSData, NSString};
 use tokio::sync::{mpsc, oneshot};
 
 use super::page_slot::{self, FILL};
+use super::show::Showing;
 use super::{Command, Shell, Update};
 use crate::drive::{Composer, Modifiers, ViewEvent, ViewFocus, ViewInput, page_point};
 
@@ -803,15 +804,24 @@ impl WatchView {
 }
 
 impl Shell {
-    /// Shows `tab` of the headless session `session` live in the page area.
+    /// Shows `tab` of the headless session `session` live in the page
+    /// area: a tab this app hosts out of sight as its own view (#23), any
+    /// other as the service's stream.
     pub fn watch_tab(&mut self, session: String, tab: Tab, banner: String, cx: &mut Context<Self>) {
-        if self
-            .watching
-            .as_ref()
-            .is_some_and(|w| w.session == session && w.tab == tab)
-        {
+        if self.watched() == Some((&session, &tab)) {
             return;
         }
+        if super::engine_host::backstaged(cx, &session).is_some() {
+            self.watching = None;
+            self.showing = Some(Showing {
+                session,
+                tab,
+                banner,
+            });
+            cx.notify();
+            return;
+        }
+        self.showing = None;
         let slot = Arc::new(FrameSlot::default());
         let (stop, stopped) = oneshot::channel();
         let (drive, inputs) = mpsc::unbounded_channel();
@@ -838,7 +848,7 @@ impl Shell {
 
     /// Stops watching and shows the window's own tab again.
     pub fn stop_watching(&mut self, cx: &mut Context<Self>) {
-        if self.watching.take().is_some() {
+        if self.watching.take().is_some() | self.showing.take().is_some() {
             cx.notify();
         }
     }
@@ -857,8 +867,8 @@ impl Shell {
 
     /// The banner for watching `tab` of `session`, when the sessions
     /// section offers that tab.
-    pub fn watch_offer(&self, session: &str, tab: &Tab) -> Option<String> {
-        let groups = self.session_groups();
+    pub fn watch_offer(&self, session: &str, tab: &Tab, cx: &gpui::App) -> Option<String> {
+        let groups = self.offered_groups(cx);
         groups
             .active
             .iter()
@@ -868,7 +878,10 @@ impl Shell {
 
     /// What the person is watching, as session id and tab.
     pub fn watched(&self) -> Option<(&str, &Tab)> {
-        self.watching.as_ref().map(|w| (w.session.as_str(), &w.tab))
+        self.watching
+            .as_ref()
+            .map(|w| (w.session.as_str(), &w.tab))
+            .or_else(|| self.showing.as_ref().map(|s| (s.session.as_str(), &s.tab)))
     }
 
     /// Whether the person drives the watched tab.

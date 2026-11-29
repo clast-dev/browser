@@ -1,22 +1,25 @@
 //! The sidebar's Browser sessions section against a real service: the
 //! Active and Settled groups, End with Undo, End without it, Revive and the
-//! open state kept on disk. Set `CLAST_SHELL_CAPTURE_DIR` to save
+//! open state kept on disk, and showing a tab the app hosts out of sight
+//! (#23). Set `CLAST_SHELL_CAPTURE_DIR` to save
 //! `sessions-section.png`.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clast_browser_sdk::{Client, Endpoint, HumanReason, SessionInfo, SessionState, Tab};
 use clast_browser_shell::alerts::{Alerts, Permission, Step, Target};
-use clast_browser_shell::{Shell, open_shell};
+use clast_browser_shell::instance::{Claim, Request, claim};
+use clast_browser_shell::{Shell, host_workspace, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
-use objc2::{MainThreadMarker, rc::Retained};
+use objc2::{ClassType as _, MainThreadMarker, rc::Retained, runtime::NSObjectProtocol as _};
 use objc2_app_kit::{
     NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImageView, NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSString};
+use objc2_web_kit::WKWebView;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 struct Env<'a> {
@@ -205,6 +208,142 @@ async fn field_value(
         .unwrap()
 }
 
+/// The WebKit page views in `window`.
+fn web_views(window: &NSWindow) -> usize {
+    fn count(view: &NSView) -> usize {
+        let own = usize::from(view.isKindOfClass(WKWebView::class()));
+        own + view.subviews().iter().map(|v| count(&v)).sum::<usize>()
+    }
+    window.contentView().map_or(0, |view| count(&view))
+}
+
+type Agent = std::sync::Arc<tokio::sync::Mutex<Client>>;
+
+/// The hidden page's text: the id it drew at load, and its tick count.
+async fn backstage_page(env: &Env<'_>, agent: &Agent, tab: &Tab) -> (String, u64) {
+    let (agent, tab) = (agent.clone(), tab.clone());
+    let text = env
+        .runtime
+        .spawn(async move {
+            agent
+                .lock()
+                .await
+                .snapshot(&tab)
+                .await
+                .unwrap()
+                .content
+                .text
+        })
+        .await
+        .unwrap();
+    let line = text
+        .lines()
+        .find_map(|line| line.split_once("load ").map(|(_, rest)| rest.to_owned()))
+        .unwrap_or_else(|| panic!("the page shows its load id:\n{text}"));
+    let (id, ticks) = line.split_once(" tick ").unwrap();
+    let ticks = ticks.trim_matches(|c: char| !c.is_ascii_digit());
+    (id.to_owned(), ticks.parse().unwrap())
+}
+
+/// #23: a WebKit workspace this app hosts out of sight. The sessions
+/// section offers its tab; watching it moves the live view into the page
+/// area, without a reload, and stopping parks it again, still running.
+async fn show_a_backstage_tab(
+    cx: &mut AsyncApp,
+    env: &Env<'_>,
+    state_dir: &Path,
+    native: &NSWindow,
+) {
+    // This test is the app the service hands WebKit workspaces to.
+    let Claim::First(instance) =
+        claim(&env.endpoint.socket, Request::Open { activate: false }).unwrap()
+    else {
+        panic!("another app serves this test's service");
+    };
+    let mut requests = {
+        let _runtime = env.runtime.enter();
+        instance.serve().unwrap()
+    };
+    let owner = std::fs::read_to_string(state_dir.join("owner-token")).unwrap();
+    let socket = env.endpoint.socket.clone();
+    let grant = env.runtime.spawn(async move {
+        let mut owner = Client::connect(&socket, &owner).await.unwrap();
+        let grant = owner.create_webkit_workspace().await.unwrap();
+        (owner, grant)
+    });
+    let Some(Request::Host { token, store }) = env
+        .runtime
+        .spawn(async move { requests.recv().await })
+        .await
+        .unwrap()
+    else {
+        panic!("the service hands the workspace to the app");
+    };
+    let (endpoint, handle) = (env.endpoint.clone(), env.runtime.handle().clone());
+    cx.update(|cx| host_workspace(cx, &handle, Ok(endpoint), &token, store.as_deref()));
+    let (mut owner, grant) = grant.await.unwrap();
+    let socket = env.endpoint.socket.clone();
+    let token = grant.token.clone();
+    let page = "data:text/html,<title>backstage</title><p id=p></p><script>\
+                const id=Math.random().toString(36).slice(2);let n=0;\
+                setInterval(()=>{p.textContent='load '+id+' tick '+(++n)},50)</script>";
+    let (agent, tab) = env
+        .runtime
+        .spawn(async move {
+            let mut agent = Client::connect(socket, &token).await.unwrap();
+            let tab = agent.open_tab(Some(page)).await.unwrap();
+            (Agent::new(agent.into()), tab)
+        })
+        .await
+        .unwrap();
+    let banner = wait_for(cx, "the backstage tab offered to watch", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            shell.watch_offer(&grant.workspace, &tab, cx)
+        })
+    })
+    .await;
+    assert!(banner.ends_with(" · WebKit"), "banner: {banner}");
+    let own_views = web_views(native);
+    let (loaded, before) = backstage_page(env, &agent, &tab).await;
+
+    let (workspace, shown) = (grant.workspace.clone(), tab.clone());
+    env.act(cx, |shell, cx| {
+        shell.watch_tab(workspace, shown, banner, cx)
+    });
+    // The page area lays out when the window draws, which an occluded one
+    // does not.
+    native.orderFrontRegardless();
+    wait_for(cx, "the backstage view in the window", |_| {
+        (web_views(native) == own_views + 1).then_some(())
+    })
+    .await;
+    cx.background_executor()
+        .timer(Duration::from_millis(500))
+        .await;
+    capture(native, "show-backstage-tab");
+    let (id, shown_ticks) = backstage_page(env, &agent, &tab).await;
+    assert_eq!(id, loaded, "showing the tab reloaded it");
+    assert!(shown_ticks > before, "the shown page runs");
+
+    env.act(cx, |shell, cx| shell.stop_watching(cx));
+    wait_for(cx, "the view back in the backstage", |_| {
+        (web_views(native) == own_views).then_some(())
+    })
+    .await;
+    cx.background_executor()
+        .timer(Duration::from_millis(500))
+        .await;
+    let (id, parked) = backstage_page(env, &agent, &tab).await;
+    assert_eq!(id, loaded, "parking the tab reloaded it");
+    assert!(parked > shown_ticks, "the parked page runs");
+    let workspace = grant.workspace.clone();
+    env.runtime
+        .spawn(async move { owner.end_session(&workspace).await.unwrap() })
+        .await
+        .unwrap();
+    println!("ok show_a_backstage_tab_and_park_it_again");
+}
+
 fn capture(window: &NSWindow, name: &str) {
     let Some(dir) = std::env::var_os("CLAST_SHELL_CAPTURE_DIR") else {
         return;
@@ -313,7 +452,7 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
             .unwrap()
     };
     let banner = wait_for(cx, "the tab offered to watch", |cx| {
-        cx.read_entity(&env.shell, |shell, _| shell.watch_offer(&first, &tab))
+        cx.read_entity(&env.shell, |shell, cx| shell.watch_offer(&first, &tab, cx))
     })
     .await;
     assert!(banner.ends_with(" · Chromium"), "banner: {banner}");
@@ -538,6 +677,9 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     env.act(cx, |shell, cx| shell.revive_session(settled.clone(), cx));
     env.counts_become(cx, "the revived session", (3, 0)).await;
     println!("ok revive_moves_a_settled_session_to_active");
+
+    // Last: its session would change the counts above.
+    show_a_backstage_tab(cx, &env, &state_dir, &native).await;
 }
 
 pub(crate) fn run() {
