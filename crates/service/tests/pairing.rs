@@ -122,6 +122,20 @@ fn code<T: std::fmt::Debug>(result: clast_browser_sdk::Result<T>) -> ErrorCode {
 }
 
 #[tokio::test]
+async fn opening_the_browser_requires_pairing_and_an_app() {
+    let env = start().await;
+    let missing_app = env._dir.path().join("missing-app");
+    env.service
+        .set_webkit_host(missing_app, env.socket.clone(), None);
+    let mut owner = env.client(&env.owner).await;
+    assert_eq!(code(owner.open_browser().await), ErrorCode::Forbidden);
+    assert_eq!(
+        code(env.pair().await.open_browser().await),
+        ErrorCode::Unsupported
+    );
+}
+
+#[tokio::test]
 async fn an_approved_agent_joins_with_its_own_grant() {
     let env = start().await;
     let mut shown = env.shown("Clast Browser").await;

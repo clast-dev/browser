@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! clast-browser serve --socket PATH --state-dir DIR [...]  # the service; see clast_browser_service::daemon
-//! clast-browser mcp [--engine auto|chromium|webkit|firefox]  # the MCP server on stdio
+//! clast-browser mcp [--mode visible | --engine auto|chromium|webkit|firefox]  # MCP on stdio
 //! clast-browser --version                # the build id, as the app bundle's script set it
 //! eval "$(clast-browser workspace)"      # export CLAST_BROWSER_TOKEN=...
 //! clast-browser open [URL]               # prints the tab id
@@ -105,7 +105,7 @@ use clast_browser_sdk::{
     WorkspaceEngine, describe_notice, describe_receipt, parse_workspace_engine, settings,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -124,17 +124,24 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(first) if first == "mcp" => {
-            let engine = match (raw.next(), raw.next(), raw.next()) {
-                (None, ..) => None,
-                (Some(flag), Some(engine), None) if flag == "--engine" => {
-                    Some(engine.to_string_lossy().into_owned())
+            let args: Vec<_> = raw.collect();
+            let (engine, mode) = match args.as_slice() {
+                [] => (None, None),
+                [flag, engine] if flag == "--engine" => (Some(engine), None),
+                [flag, mode] if flag == "--mode" => (None, Some(mode)),
+                [first, mode, second, engine] | [second, engine, first, mode]
+                    if first == "--mode" && second == "--engine" =>
+                {
+                    (Some(engine), Some(mode))
                 }
                 _ => {
                     eprintln!("{USAGE}");
                     return ExitCode::from(2);
                 }
             };
-            clast_browser_mcp::serve_on(engine.as_deref())
+            let engine = engine.map(|v| v.to_string_lossy());
+            let mode = mode.map(|v| v.to_string_lossy());
+            clast_browser_mcp::serve_with_options(engine.as_deref(), mode.as_deref())
         }
         _ => verbs(),
     }

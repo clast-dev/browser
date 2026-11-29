@@ -139,8 +139,8 @@ pub enum ClientMessage {
     },
     /// Opens a pairing connection: a client with no token asks to join a
     /// workspace the person shows (#814). It may only send
-    /// [`Op::ListJoinable`] and [`Op::RequestJoin`]; the service answers
-    /// [`ServerMessage::Welcome`] with [`Role::Pairing`].
+    /// [`Op::ListJoinable`], [`Op::OpenBrowser`] and [`Op::RequestJoin`].
+    /// The service answers [`ServerMessage::Welcome`] with [`Role::Pairing`].
     Pair {
         protocol: u32,
     },
@@ -1632,6 +1632,10 @@ pub enum Op {
     /// Pairing only: the workspaces a person lets agents ask to join, most
     /// recently focused first, and whether any host app is connected.
     ListJoinable,
+    /// Pairing only: asks the Mac app to show a window without activating
+    /// it. [`Reply::Done`] acknowledges the request before the window is
+    /// ready. A service without a Mac app answers [`ErrorCode::Unsupported`].
+    OpenBrowser,
     /// Pairing only: asks the person to let `name` join `workspace`. The
     /// reply waits for the answer: [`Reply::Joined`] with a grant token on
     /// approval, else [`ErrorCode::JoinDenied`], [`ErrorCode::JoinTimeout`]
@@ -4412,6 +4416,10 @@ mod tests {
         };
         let line = serde_json::to_string(&welcome).unwrap();
         assert_eq!(line, r#"{"type":"welcome","role":{"kind":"pairing"}}"#);
+        let line = serde_json::to_string(&Op::OpenBrowser).unwrap();
+        assert_eq!(line, r#"{"op":"open_browser"}"#);
+        let decoded: Op = serde_json::from_str(&line).unwrap();
+        assert!(matches!(decoded, Op::OpenBrowser));
         let join = Op::RequestJoin {
             workspace: "w1".into(),
             name: "agent".into(),

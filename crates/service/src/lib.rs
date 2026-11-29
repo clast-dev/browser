@@ -2379,8 +2379,9 @@ impl<E: Engine> Service<E> {
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
         let (ws, access, mut op) = match (grant, op) {
             (Grant::Pairing, op) => return (self.pair(op).await, None),
-            (_, Op::ListJoinable | Op::RequestJoin { .. }) => {
-                let denied = forbidden("only a connection that sent pair asks to join");
+            (_, Op::ListJoinable | Op::OpenBrowser | Op::RequestJoin { .. }) => {
+                let denied =
+                    forbidden("only a connection that sent pair can use pairing operations");
                 return (Err(denied), None);
             }
             (
@@ -3036,6 +3037,7 @@ impl<E: Engine> Service<E> {
             | Op::ReviveSession { .. }
             | Op::ResumeSession { .. }
             | Op::ListJoinable
+            | Op::OpenBrowser
             | Op::RequestJoin { .. }
             | Op::SetJoinable { .. }
             | Op::Focused
@@ -5046,6 +5048,22 @@ impl<E: Engine> Service<E> {
     async fn pair(&self, op: Op) -> Result<Reply, ErrorBody> {
         let all = workspaces(&*self.grants.read().await);
         match op {
+            Op::OpenBrowser => {
+                let launcher = lock(&self.webkit).clone();
+                let launcher = launcher
+                    .filter(|launcher| cfg!(target_os = "macos") && launcher.app.is_file())
+                    .ok_or_else(|| {
+                        err(
+                            ErrorCode::Unsupported,
+                            "this service cannot locate the Mac app",
+                        )
+                    })?;
+                launcher
+                    .open()
+                    .await
+                    .map_err(|e| err(ErrorCode::Engine, &e))?;
+                Ok(Reply::Done)
+            }
             Op::ListJoinable => {
                 let host_connected = all.iter().filter(|w| !w.service_host).any(|w| {
                     w.hosted
@@ -5132,7 +5150,7 @@ impl<E: Engine> Service<E> {
                 }
             }
             _ => Err(forbidden(
-                "a pairing connection may only list joinable workspaces and ask to join",
+                "a pairing connection may only list joinable workspaces, open a window, and ask to join",
             )),
         }
     }
@@ -6472,6 +6490,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::NoteReopen { .. }
         | Op::NoteImage { .. }
         | Op::ListJoinable
+        | Op::OpenBrowser
         | Op::RequestJoin { .. }
         | Op::SetJoinable { .. }
         | Op::Focused
@@ -6563,6 +6582,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteRelease { .. }
         | Op::RequestHuman { .. }
         | Op::ListJoinable
+        | Op::OpenBrowser
         | Op::RequestJoin { .. }
         | Op::SetJoinable { .. }
         | Op::Focused
@@ -6581,6 +6601,7 @@ fn needs_page(op: &Op) -> Option<&str> {
 fn capability(op: &Op) -> Option<Capability> {
     Some(match op {
         Op::ListJoinable
+        | Op::OpenBrowser
         | Op::RequestJoin { .. }
         | Op::SetJoinable { .. }
         | Op::Focused

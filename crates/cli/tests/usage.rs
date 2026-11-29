@@ -8,6 +8,7 @@ fn run(args: &[&str]) -> (i32, String) {
         .args(args)
         .env_remove("CLAST_BROWSER_TOKEN")
         .env_remove("CLAST_BROWSER_SOCKET")
+        .env_remove("CLAST_BROWSER_MODE")
         .env("CLAST_BROWSER_STATE_DIR", "/nonexistent/clast-browser")
         .output()
         .unwrap();
@@ -15,6 +16,26 @@ fn run(args: &[&str]) -> (i32, String) {
         out.status.code().unwrap(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+#[test]
+fn mcp_rejects_invalid_mode_and_an_explicit_engine_in_visible_mode() {
+    let (code, stderr) = run(&["mcp", "--mode", "other"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("unknown MCP mode \"other\""), "{stderr}");
+
+    for flags in [
+        ["--mode", "visible", "--engine", "auto"],
+        ["--engine", "chromium", "--mode", "visible"],
+    ] {
+        let [first, value, second, other] = flags;
+        let (code, stderr) = run(&["mcp", first, value, second, other]);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(
+            stderr.contains("cannot be combined with --engine"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]

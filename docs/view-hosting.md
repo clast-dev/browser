@@ -41,6 +41,11 @@ The shell process hosts the page view. The service stays the one authority.
    joins with the workspace token the person hands over (for example
    `CLAST_BROWSER_TOKEN`) or by asking and being approved (#814). Both see
    the same service tab ids.
+   In visible MCP mode, if no host is connected, the pairing client calls
+   `open_browser`. The service sends `open` over `browser.shell.sock`,
+   starting the shell with `--background` first if needed. The shell opens a
+   window without activating the app. MCP waits for it to advertise and
+   then uses the existing `request_join` flow.
 5. **The picker is an engine call.** `pick{tab}` returns
    `{ref, revision, rect, label}` from the same per-document ref map as
    snapshots. The shell's UI calls it on its ordinary SDK connection, the
