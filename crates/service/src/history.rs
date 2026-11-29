@@ -68,13 +68,13 @@ pub(crate) struct History {
 struct Entries {
     /// Oldest first.
     list: Vec<HistoryEntry>,
-    /// Title lines in the file since it was last rewritten.
-    titles: usize,
+    /// Lines in the file no entry needs since it was last rewritten: old
+    /// titles and expired visits.
+    obsolete: usize,
 }
 
-/// Title lines the file may hold beyond its entry count before a rewrite
-/// drops the obsolete ones.
-const MAX_TITLE_LINES: usize = 1000;
+/// Obsolete lines the file may hold, at least, before a rewrite drops them.
+const MAX_OBSOLETE_LINES: usize = 1000;
 
 impl History {
     /// Reads what an earlier run kept in `state`.
@@ -129,7 +129,13 @@ impl History {
 
     /// Stores a visit of `url`, unless it is an agent's and agents are not
     /// recorded, or a blank page. Answers the new entry's id.
+    #[cfg(test)]
     fn record(&self, url: &str, by: &By) -> Option<String> {
+        self.record_at(url, by, unix_ms())
+    }
+
+    /// As a visit at `at`, Unix milliseconds.
+    fn record_at(&self, url: &str, by: &By, at: u64) -> Option<String> {
         let agent = match by {
             By::Person => None,
             By::Agent(_) if !self.record_agents => return None,
@@ -144,15 +150,16 @@ impl History {
             id: format!("h{}", &crate::random_hex()[..16]),
             url: url.to_owned(),
             title: String::new(),
-            at: unix_ms(),
+            at,
             agent,
         };
         let id = entry.id.clone();
         self.append(&Line::Visit(entry.clone()));
-        entries.list.push(entry);
-        if self.prune(&mut entries) {
-            self.compact(&mut entries);
-        }
+        // A visit that waited for its open call goes before later ones.
+        let place = entries.list.partition_point(|e| e.at <= at);
+        entries.list.insert(place, entry);
+        self.prune(&mut entries);
+        self.compact_if_due(&mut entries);
         Some(id)
     }
 
@@ -170,19 +177,25 @@ impl History {
             title_of: id.to_owned(),
             title: title.to_owned(),
         });
-        entries.titles += 1;
         // A page that keeps changing its title would grow the file forever.
-        if entries.titles > entries.list.len().max(MAX_TITLE_LINES) {
-            self.compact(&mut entries);
+        entries.obsolete += 1;
+        self.compact_if_due(&mut entries);
+    }
+
+    /// Rewrites the file once its obsolete lines (old titles, expired
+    /// visits) outnumber its live ones, so the cost of a rewrite is spread
+    /// over as many appends.
+    fn compact_if_due(&self, entries: &mut Entries) {
+        if entries.obsolete > entries.list.len().max(MAX_OBSOLETE_LINES) {
+            self.compact(entries);
         }
     }
 
     /// Newest first; with `text`, the entries whose URL or title holds it.
     pub(crate) fn list(&self, text: Option<&str>, limit: Option<usize>) -> Vec<HistoryEntry> {
         let mut entries = lock(&self.entries);
-        if self.prune(&mut entries) {
-            self.compact(&mut entries);
-        }
+        self.prune(&mut entries);
+        self.compact_if_due(&mut entries);
         let text = text.map(str::to_lowercase).filter(|t| !t.is_empty());
         let matches = |e: &&HistoryEntry| {
             text.as_ref().is_none_or(|t| {
@@ -217,20 +230,22 @@ impl History {
         if kept.len() != entries.list.len() {
             self.rewrite(&kept)?;
             entries.list = kept;
-            entries.titles = 0;
+            entries.obsolete = 0;
         }
         Ok(())
     }
 
-    /// Drops entries older than the retention; whether any went.
+    /// Drops entries older than the retention from memory; their lines stay
+    /// in the file until [`History::compact_if_due`]. Whether any went.
     fn prune(&self, entries: &mut Entries) -> bool {
         let Some(retention) = self.retention else {
             return false;
         };
         let oldest = unix_ms().saturating_sub(retention.as_millis() as u64);
-        let before = entries.list.len();
-        entries.list.retain(|e| e.at >= oldest);
-        entries.list.len() != before
+        let expired = entries.list.partition_point(|e| e.at < oldest);
+        entries.list.drain(..expired);
+        entries.obsolete += expired;
+        expired > 0
     }
 
     fn append(&self, line: &Line) {
@@ -247,7 +262,7 @@ impl History {
     /// Rewrites the file from memory, dropping obsolete lines.
     fn compact(&self, entries: &mut Entries) {
         match self.rewrite(&entries.list) {
-            Ok(()) => entries.titles = 0,
+            Ok(()) => entries.obsolete = 0,
             Err(e) => eprintln!("clast-browserd: cannot write the history: {e}"),
         }
     }
@@ -301,6 +316,8 @@ fn load(path: &Path) -> io::Result<(Entries, bool)> {
             Err(_) => untidy = true,
         }
     }
+    // Appended in arrival order; a visit that waited for its open is older.
+    entries.list.sort_by_key(|e| e.at);
     Ok((entries, untidy))
 }
 
@@ -333,8 +350,18 @@ struct State {
     /// Tabs whose open call answered before the stream announced them.
     opened: HashMap<String, By>,
     /// New tabs that opening calls of different callers could have made:
-    /// their commits (URL, title) wait for the call that names the tab.
-    waiting: HashMap<String, Vec<(String, String)>>,
+    /// their commits wait for the call that names the tab.
+    waiting: HashMap<String, Vec<Held>>,
+    /// Waiting tabs whose latest commit is held, so its title is too.
+    waiting_last: HashSet<String>,
+}
+
+/// A commit of a tab whose caller is not known yet.
+struct Held {
+    url: String,
+    title: String,
+    /// When it committed, Unix milliseconds.
+    at: u64,
 }
 
 struct Call {
@@ -433,6 +460,7 @@ impl Tabs {
         state.entry.clear();
         state.opened.clear();
         state.waiting.clear();
+        state.waiting_last.clear();
     }
 
     /// Takes in one event of the workspace's stream. `person`: the host
@@ -462,21 +490,25 @@ impl Tabs {
                 if !person && !state.held.contains(tab) && state.waiting.contains_key(tab) =>
             {
                 let commits = state.waiting.get_mut(tab).expect("checked");
-                commits.push((url.clone(), String::new()));
+                commits.push(Held {
+                    url: url.clone(),
+                    title: String::new(),
+                    at: unix_ms(),
+                });
+                state.waiting_last.insert(tab.clone());
             }
-            Event::TitleChanged { tab, title, url } if state.waiting.contains_key(tab) => {
-                let commits = state.waiting.get_mut(tab).expect("checked");
-                if let Some(last) = commits.last_mut().filter(|(u, _)| u == url) {
-                    last.1 = title.text.clone();
+            Event::TitleChanged { tab, title, url } if state.waiting_last.contains(tab) => {
+                let commits = state.waiting.get_mut(tab).expect("waiting");
+                if let Some(last) = commits.last_mut().filter(|h| h.url == *url) {
+                    last.title = title.text.clone();
                 }
             }
             Event::NavigationCommitted { tab, url } => {
-                if let Some(commits) = state.waiting.remove(tab) {
-                    let by = state.fallback(now, session);
-                    state.flush(history, tab, by, commits);
-                }
+                // On a waiting tab this is the person's commit: it is
+                // theirs, and the held ones still wait for their open call.
+                state.waiting_last.remove(tab);
                 let by = state.commit_by(tab, person, now, session);
-                state.commit(history, tab, url, by);
+                state.commit(history, tab, url, by, unix_ms());
             }
             Event::TitleChanged { tab, title, url } => {
                 if let Some(id) = state.entry.get(tab) {
@@ -566,8 +598,8 @@ impl State {
     }
 
     /// Stores a commit on `tab` as `by`'s.
-    fn commit(&mut self, history: &History, tab: &str, url: &str, by: By) {
-        match history.record(url, &by) {
+    fn commit(&mut self, history: &History, tab: &str, url: &str, by: By, at: u64) {
+        match history.record_at(url, &by, at) {
             Some(id) => self.entry.insert(tab.to_owned(), id),
             None => self.entry.remove(tab),
         };
@@ -580,14 +612,30 @@ impl State {
         }
     }
 
-    /// Stores a waiting tab's commits as `by`'s.
-    fn flush(&mut self, history: &History, tab: &str, by: By, commits: Vec<(String, String)>) {
+    /// Stores a waiting tab's commits as `by`'s, at the times they came.
+    fn flush(&mut self, history: &History, tab: &str, by: By, commits: Vec<Held>) {
+        // A commit the person made since stays the tab's latest.
+        let later = !self.waiting_last.remove(tab) && self.by.contains_key(tab);
+        let kept = later.then(|| {
+            let entry = self.entry.get(tab).cloned();
+            (self.by.get(tab).cloned(), entry, self.last.clone())
+        });
         self.by.insert(tab.to_owned(), by.clone());
-        for (url, title) in commits {
-            self.commit(history, tab, &url, by.clone());
-            if let (Some(id), false) = (self.entry.get(tab), title.is_empty()) {
-                history.title(id, &url, &title);
+        for held in commits {
+            self.commit(history, tab, &held.url, by.clone(), held.at);
+            if let (Some(id), false) = (self.entry.get(tab), held.title.is_empty()) {
+                history.title(id, &held.url, &held.title);
             }
+        }
+        if let Some((latest, entry, last)) = kept {
+            if let Some(latest) = latest {
+                self.by.insert(tab.to_owned(), latest);
+            }
+            match entry {
+                Some(id) => self.entry.insert(tab.to_owned(), id),
+                None => self.entry.remove(tab),
+            };
+            self.last = last;
         }
     }
 
@@ -688,17 +736,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let history = history(dir.path(), &[]);
         let a = history.record("http://a/", &By::Person).unwrap();
-        for n in 0..=2 * MAX_TITLE_LINES {
+        for n in 0..=2 * MAX_OBSOLETE_LINES {
             history.title(&a, "http://a/", &format!("tick {n}"));
         }
         let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
         assert!(
-            text.lines().count() <= MAX_TITLE_LINES + 1,
+            text.lines().count() <= MAX_OBSOLETE_LINES + 1,
             "{}",
             text.lines().count()
         );
-        let title = format!("tick {}", 2 * MAX_TITLE_LINES);
+        let title = format!("tick {}", 2 * MAX_OBSOLETE_LINES);
         assert_eq!(history.list(None, None)[0].title, title);
+    }
+
+    #[test]
+    fn expired_visits_leave_memory_at_once_and_the_file_in_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = history(dir.path(), &[("history.retention", "1d")]);
+        let old = unix_ms() - 2 * 24 * 3600 * 1000;
+        history.record_at("http://old/", &By::Person, old).unwrap();
+        history.record("http://new/", &By::Person).unwrap();
+        let urls: Vec<_> = history
+            .list(None, None)
+            .into_iter()
+            .map(|e| e.url)
+            .collect();
+        assert_eq!(urls, ["http://new/"]);
+        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(
+            text.contains("http://old/"),
+            "one expired line costs no rewrite"
+        );
     }
 
     #[test]
@@ -763,6 +831,36 @@ mod tests {
         assert_eq!(
             visits(&history),
             [person("http://person/"), agent("http://requested/")]
+        );
+    }
+
+    #[test]
+    fn a_person_commit_on_a_waiting_tab_leaves_the_held_visits_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        let agent_open = tabs.call(None, By::Agent("w1".into()));
+        let person_open = tabs.call(None, By::Person);
+        let opened = Event::TabOpened {
+            tab: "t1".into(),
+            identity: None,
+        };
+        tabs.event(&opened, false);
+        commit(&tabs, "t1", "http://agent-opened/", false);
+        std::thread::sleep(Duration::from_millis(2));
+        commit(&tabs, "t1", "http://person-typed/", true);
+        agent_open.opened("t1");
+        drop((agent_open, person_open));
+        // In visit order, the held one first; the tab stays the person's.
+        settle(&tabs, "t1");
+        std::thread::sleep(LINGER);
+        commit(&tabs, "t1", "http://redirect/", false);
+        assert_eq!(
+            visits(&history),
+            [
+                agent("http://agent-opened/"),
+                person("http://person-typed/"),
+                person("http://redirect/"),
+            ]
         );
     }
 
