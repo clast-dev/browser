@@ -114,10 +114,6 @@ jobs:
             .browser-cache
           key: browser-release-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
-      # Linux CI never compiles the macOS-gated crates, so test them here.
-      - name: Native macOS tests
-        run: cargo test --locked -p clast-browser-shell -p clast-browser-engine-webkit -p clast-browser-view
-
       - name: Developer ID identity and notary credentials
         if: inputs.channel == 'release'
         env:
@@ -159,6 +155,27 @@ jobs:
         env:
           LABEL: ${{ needs.prepare.outputs.label }}
         run: scripts/release-package.sh macos "$LABEL" dist
+
+      # The native macOS tests gate macOS PRs before merge (AGENTS.md); some
+      # depend on the desktop session's window occlusion, so a release does
+      # not rerun them. It checks that the packaged app opens instead.
+      - name: Open the packaged app
+        run: |
+          unpacked="$RUNNER_TEMP/smoke"
+          ditto -x -k dist/*.zip "$unpacked"
+          app="$unpacked/Clast Browser.app"
+          open -n "$app"
+          for _ in $(seq 30); do
+            pgrep -f "$app/Contents/MacOS/clast-browser-shell" >/dev/null && break
+            sleep 1
+          done
+          pgrep -f "$app/Contents/MacOS/clast-browser-shell" >/dev/null || {
+            echo "::error::The packaged app did not start within 30 s"
+            exit 1
+          }
+          osascript -e 'quit app "Clast Browser"' || true
+          # Quitting leaves the service it started running.
+          pkill -f "$app/Contents/MacOS/clast-browser" || true
 
       - name: Remove the signing keychain
         if: always() && inputs.channel == 'release'

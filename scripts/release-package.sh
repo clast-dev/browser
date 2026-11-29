@@ -68,13 +68,18 @@ case "$platform" in
     app="target/release/Clast Browser.app"
     zip="$out/Clast-Browser-$label-macos-arm64.zip"
     rm -f "$zip"
-    # ditto keeps the bundle's symlinks, modes and signature; notarytool takes it.
-    ditto -c -k --keepParent "$app" "$zip"
+    # ditto keeps the bundle's symlinks, modes and signature; notarytool takes
+    # it. --sequesterRsrc stores extended attributes (the shell script's
+    # signature among them) under __MACOSX/, which Archive Utility merges
+    # back, instead of as ._ files beside each file, which `unzip` would
+    # leave inside the sealed bundle.
+    zip_app() { ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"; }
+    zip_app
     if [ "$identity" != - ]; then
       xcrun notarytool submit "$zip" --keychain-profile "$CLAST_BROWSER_NOTARY_PROFILE" --wait
       xcrun stapler staple "$app"
       rm -f "$zip"
-      ditto -c -k --keepParent "$app" "$zip"
+      zip_app
     fi
     # Check the copy a download would give, not the build tree.
     ditto -x -k "$zip" "$scratch"

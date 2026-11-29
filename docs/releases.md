@@ -41,13 +41,14 @@ from the Releases page. The tag is created when the release is published.
 2. The tag and any release (draft included) with that name must not exist.
 3. CI's `test` and `licenses` jobs passed on the commit. The run does not
    repeat them.
-4. The macOS job runs the native tests of `crates/shell`,
-   `crates/engine-webkit` and `crates/view`, which Linux CI never compiles.
+4. The native macOS tests are not rerun: they gate macOS PRs before merge
+   (`AGENTS.md`), and some depend on the desktop session's window occlusion.
 5. `scripts/release-package.sh` builds each asset from a clean tree, unpacks
    it again and checks that the packaged `clast-browser --version` names the
    commit. It verifies the app's signature, and for the release channel the
    stapled ticket and a Gatekeeper assessment.
-6. Assets go to a draft first; it is published only when all three are there.
+6. The macOS job opens the unpacked app and waits for its shell process.
+7. Assets go to a draft first; it is published only when all three are there.
 
 Run the packaging locally the same way:
 
