@@ -139,15 +139,19 @@ pub(crate) fn merge(last: &mut DriveInput, next: DriveInput) -> Option<DriveInpu
 }
 
 /// When the display's density reaches a driven tab (#15): only once the
-/// person's first gesture is over, so that gesture lands on the layout of
+/// person's next gesture is over, so that gesture lands on the layout of
 /// the frame it was aimed at (a `min-resolution` layout may move its
-/// target at 2x). Later gestures aim at frames at the density.
+/// target at 2x). That holds for the first density and for a later
+/// change, as when the window moves to another display (#91). Later
+/// gestures aim at frames at the density.
 #[derive(Debug)]
 pub(crate) struct DensityPlan {
     wanted: Option<f64>,
     /// The density the tab renders at now: 1 for its own.
     applied: f64,
     pressed: bool,
+    /// The display changed since the last gesture ended.
+    changed: bool,
 }
 
 impl Default for DensityPlan {
@@ -156,6 +160,7 @@ impl Default for DensityPlan {
             wanted: None,
             applied: 1.0,
             pressed: false,
+            changed: false,
         }
     }
 }
@@ -163,6 +168,7 @@ impl Default for DensityPlan {
 impl DensityPlan {
     /// The display's pixels per point, as the view reports it.
     pub(crate) fn display(&mut self, scale: f64) {
+        self.changed |= self.wanted != Some(scale);
         self.wanted = Some(scale);
     }
 
@@ -170,24 +176,30 @@ impl DensityPlan {
     pub(crate) fn new_driver(&mut self) {
         self.applied = 1.0;
         self.pressed = false;
+        self.changed = true;
     }
 
-    /// `input` reached the tab.
+    /// `input` reached the tab. Any input but a press ends a gesture once
+    /// no button is down.
     pub(crate) fn sent(&mut self, input: &DriveInput) {
         match input {
             DriveInput::Down { .. } => self.pressed = true,
             DriveInput::Up { .. } | DriveInput::Click { .. } => self.pressed = false,
             _ => {}
         }
+        if !self.pressed {
+            self.changed = false;
+        }
     }
 
     /// The scale to send now: the display's, when it differs from the
-    /// tab's and no button is down. A move to a display of 1 sends 1, which
-    /// restores the tab's own density. It stays due until
-    /// [`DensityPlan::applied`] says the tab took it.
+    /// tab's, no button is down and a gesture ended since the display
+    /// changed. A move to a display of 1 sends 1, which restores the tab's
+    /// own density. It stays due until [`DensityPlan::applied`] says the
+    /// tab took it.
     pub(crate) fn due(&self) -> Option<f64> {
         let scale = self.wanted.filter(|scale| *scale != self.applied)?;
-        (!self.pressed).then_some(scale)
+        (!self.pressed && !self.changed).then_some(scale)
     }
 
     /// The tab took `scale`; a refused one stays due for the next gesture.
@@ -970,12 +982,23 @@ mod tests {
         plain.display(1.0);
         assert_eq!(plain.due(), None);
         // ...unless the window moved there from a denser one: the tab
-        // keeps its override until a scale of 1 restores it.
+        // keeps its override until a scale of 1 restores it, after the next
+        // gesture as for the first density (#91).
         plan.display(1.0);
+        assert_eq!(plan.due(), None, "the next press aims at the 2x frame");
+        plan.sent(&down);
+        assert_eq!(plan.due(), None, "a button is down");
+        plan.sent(&up);
         assert_eq!(plan.due(), Some(1.0));
         plan.applied(1.0);
         assert_eq!(plan.due(), None, "once");
         plan.display(2.0);
+        assert_eq!(plan.due(), None);
+        plan.sent(&DriveInput::Click {
+            x: 1.0,
+            y: 1.0,
+            count: 1,
+        });
         assert_eq!(plan.due(), Some(2.0));
         plan.applied(2.0);
         plan.display(2.0);
