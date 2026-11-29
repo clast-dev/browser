@@ -380,6 +380,42 @@ async fn killing_the_host_takes_firefox_with_it() {
     assert_eq!(kept.code(), Some(clast_browser_sdk::ErrorCode::BadRequest));
 }
 
+/// The `--profile` directory the Firefox below `host` runs with.
+fn profile_of(host: u32) -> PathBuf {
+    let firefox = processes()
+        .into_iter()
+        .find(|p| p.ppid == host && p.comm.contains("firefox"))
+        .expect("the host's Firefox");
+    let cmdline = std::fs::read(format!("/proc/{}/cmdline", firefox.pid)).unwrap();
+    let mut args = cmdline.split(|b| *b == 0);
+    args.find(|a| *a == b"--profile").expect("a --profile flag");
+    PathBuf::from(String::from_utf8(args.next().unwrap().to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn a_killed_host_leaves_no_profile_after_the_next_start() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let host = service.hosts()[0];
+    let profile = profile_of(host);
+    assert!(
+        profile.join("user.js").exists(),
+        "{profile:?} is the profile"
+    );
+    let everything = tree(host);
+
+    kill("-KILL", host);
+    until_host_lost(&mut ws, &tab).await;
+    gone(&everything, "the host and its Firefox").await;
+
+    service.firefox_workspace().await;
+    assert!(!profile.exists(), "{profile:?} outlived its host");
+}
+
 #[tokio::test]
 async fn ending_the_service_stops_the_host_and_firefox() {
     let (service, base) = (Service::start().await, fixtures().await);
