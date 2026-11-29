@@ -270,6 +270,39 @@ const PASTE_EVENT: &str = "(text) => {
     return target.dispatchEvent(event) ? 'insert' : 'cancelled';
 }";
 
+/// The CSS cursor under a point, as a browser would show it, called with
+/// the point: the page's own keyword (the last of a `cursor` list, which
+/// ends in one), and for `auto` what the browser picks, a text cursor
+/// over an editable field or text, the arrow otherwise. A link's computed
+/// cursor is already `pointer`, from the user agent style. Runs in the
+/// isolated world: the page's scripts cannot see or answer it.
+const CURSOR_AT: &str = "((x, y) => {
+    const el = document.elementFromPoint(x, y);
+    if (!el) return 'default';
+    const list = getComputedStyle(el).cursor.split(',');
+    const set = list[list.length - 1].trim();
+    if (set !== 'auto') return set;
+    if (el.isContentEditable) return 'text';
+    if (el instanceof HTMLTextAreaElement) return 'text';
+    if (el instanceof HTMLInputElement) {
+        const textual = ['', 'text', 'search', 'url', 'tel', 'email', 'password', 'number'];
+        return textual.includes(el.type) ? 'text' : 'default';
+    }
+    if (getComputedStyle(el).userSelect === 'none') return 'default';
+    const at = document.caretPositionFromPoint?.(x, y);
+    const node = at?.offsetNode;
+    if (node?.nodeType !== Node.TEXT_NODE || !node.length) return 'default';
+    const range = document.createRange();
+    for (const [from, to] of [[at.offset, Math.min(at.offset + 1, node.length)], [Math.max(at.offset - 1, 0), at.offset]]) {
+        range.setStart(node, from);
+        range.setEnd(node, to);
+        for (const r of range.getClientRects()) {
+            if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return 'text';
+        }
+    }
+    return 'default';
+})";
+
 /// Evaluated in an isolated world for a person's copy (#14): `[text,
 /// editable]`, the selected part of the focused field's value or else its
 /// document's selection, and whether that selection is in an editable
@@ -743,6 +776,18 @@ struct Tab {
     held: std::sync::Mutex<Vec<HeldKey>>,
     /// The pointer button left down by `Pointer::Down`.
     button: std::sync::Mutex<pointer::Button>,
+    /// The pixels per CSS pixel a person's display asked for
+    /// ([`DriveInput::Scale`]); 1 is the tab's own. While it is not 1, the
+    /// frame stream takes screenshots.
+    density: std::sync::Mutex<f64>,
+    /// A person's button is down ([`DriveInput::Down`]): a scaled stream
+    /// takes no screenshot meanwhile.
+    pressed: AtomicBool,
+    /// Held through a scaled stream's screenshot.
+    capture: Mutex<()>,
+    /// Wakes the frame stream once the density or the button changed, so
+    /// a page that does not paint still gets a frame at the new density.
+    restyled: Arc<tokio::sync::Notify>,
 }
 
 /// Fails with [`EngineError::DialogOpen`] while the page has a dialog open.
@@ -1569,6 +1614,10 @@ impl Shared {
             pick_gate: Mutex::default(),
             held: Default::default(),
             button: Default::default(),
+            density: std::sync::Mutex::new(1.0),
+            pressed: AtomicBool::default(),
+            capture: Mutex::default(),
+            restyled: Arc::default(),
         };
         self.call(&tab, "Page.enable", json!({})).await?;
         self.call(&tab, "Runtime.enable", json!({})).await?;
@@ -1928,6 +1977,59 @@ impl Shared {
     /// without a new document, so the next check makes another.
     async fn forget_world(&self, tab: &Tab) {
         *tab.world.lock().await = None;
+    }
+
+    /// Renders the tab at `scale` pixels per CSS pixel, or at its own for 1
+    /// ([`DriveInput::Scale`]). The override names the viewport's own CSS
+    /// size, so only the density changes (a size of 0, which also keeps
+    /// it, left the page's pointer events dead after an HTML5 drag).
+    async fn set_density(&self, tab: &Tab, viewport: Option<[f64; 2]>, scale: f64) -> Result<()> {
+        match viewport {
+            Some([width, height]) => {
+                let metrics = json!({
+                    "width": width, "height": height,
+                    "deviceScaleFactor": scale, "mobile": false,
+                });
+                self.call(tab, "Emulation.setDeviceMetricsOverride", metrics)
+                    .await?;
+            }
+            None => {
+                self.call(tab, "Emulation.clearDeviceMetricsOverride", json!({}))
+                    .await?;
+            }
+        }
+        *tab.density.lock().unwrap_or_else(|e| e.into_inner()) = scale;
+        tab.restyled.notify_one();
+        Ok(())
+    }
+
+    /// The CSS cursor under `at` ([`CURSOR_AT`]). A page that cannot be
+    /// read (between documents, a dialog) shows the arrow: a hover never
+    /// fails for it.
+    async fn cursor_at(&self, tab: &Tab, at: [f64; 2]) -> Result<String> {
+        let read = async {
+            let context = self.isolated_world(tab).await?;
+            let reply = self
+                .call(
+                    tab,
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": format!("({CURSOR_AT})({}, {})", at[0], at[1]),
+                        "contextId": context,
+                        "returnByValue": true,
+                    }),
+                )
+                .await;
+            if reply.is_err() {
+                self.forget_world(tab).await;
+            }
+            reply
+        };
+        let cursor = read
+            .await
+            .ok()
+            .and_then(|reply| reply.pointer("/result/value")?.as_str().map(str::to_owned));
+        Ok(cursor.unwrap_or_else(|| "default".into()))
     }
 
     /// The element `expression` evaluates to in the isolated world, as a
@@ -3516,6 +3618,17 @@ impl Context for ChromiumContext {
             // It takes the tab's turn itself.
             return self.paste(tab, None, text).await.map(|()| None);
         }
+        if let DriveInput::Scale(scale) = input {
+            let viewport = match scale {
+                1.0 => None,
+                _ => Some(self.viewport(tab).await?),
+            };
+            let tab = self.tab(tab).await?;
+            return self
+                .set_density(&tab, viewport, *scale)
+                .await
+                .map(|()| None);
+        }
         let tab = self.tab(tab).await?;
         let busy = Arc::clone(&tab.busy).lock_owned().await;
         tab.mark_input();
@@ -3538,6 +3651,43 @@ impl Context for ChromiumContext {
                 let wheel =
                     json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy });
                 self.call(&tab, mouse, wheel).await?;
+            }
+            DriveInput::Down { at: [x, y], count } => {
+                tab.pressed.store(true, Ordering::Relaxed);
+                drop(tab.capture.lock().await);
+                // Over the point first, so :hover and enter events precede
+                // the press as a pointer's travel does.
+                self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
+                    .await?;
+                let press = json!({
+                    "type": "mousePressed", "x": x, "y": y,
+                    "button": "left", "buttons": 1, "clickCount": count,
+                });
+                self.call(&tab, mouse, press).await?;
+                tab.composing.store(false, Ordering::Relaxed);
+            }
+            DriveInput::Move {
+                at: [x, y],
+                pressed,
+            } => {
+                let (button, buttons) = if *pressed { ("left", 1) } else { ("none", 0) };
+                let moved = json!({
+                    "type": "mouseMoved", "x": x, "y": y,
+                    "button": button, "buttons": buttons,
+                });
+                self.call(&tab, mouse, moved).await?;
+                if !pressed {
+                    return self.cursor_at(&tab, [*x, *y]).await.map(Some);
+                }
+            }
+            DriveInput::Up { at: [x, y], count } => {
+                let release = json!({
+                    "type": "mouseReleased", "x": x, "y": y,
+                    "button": "left", "buttons": 0, "clickCount": count,
+                });
+                self.call(&tab, mouse, release).await?;
+                tab.pressed.store(false, Ordering::Relaxed);
+                tab.restyled.notify_one();
             }
             DriveInput::Text(text) => {
                 self.call(&tab, "Input.insertText", json!({ "text": text }))
@@ -3568,7 +3718,7 @@ impl Context for ChromiumContext {
                 }
                 tab.composing.store(!text.is_empty(), Ordering::Relaxed);
             }
-            DriveInput::Paste(_) => unreachable!("pasted above"),
+            DriveInput::Paste(_) | DriveInput::Scale(_) => unreachable!("sent above"),
             DriveInput::Copy { cut } => {
                 let context = self.isolated_world(&tab).await?;
                 let reply = self
@@ -3645,6 +3795,7 @@ impl Context for ChromiumContext {
             tab.session.clone(),
             routed,
             sender,
+            tab.restyled.clone(),
         ));
         Ok(frames)
     }
@@ -3707,16 +3858,9 @@ async fn stream_frames(
     session: String,
     mut routed: Routed,
     sender: tokio::sync::watch::Sender<Option<StreamFrame>>,
+    restyled: Arc<tokio::sync::Notify>,
 ) {
-    loop {
-        let frame = tokio::select! {
-            frame = routed.rx.recv() => frame,
-            () = sender.closed() => None,
-        };
-        let Some(frame) = frame else { break };
-        let Some(revision) = tab.upgrade().map(|t| t.revision.get()) else {
-            break;
-        };
+    let ack = |frame: &Value| {
         if let Some(id) = frame.get("sessionId").and_then(Value::as_i64) {
             cdp.send_and_forget(
                 Some(&session),
@@ -3724,14 +3868,78 @@ async fn stream_frames(
                 json!({ "sessionId": id }),
             );
         }
-        let jpeg = frame
-            .get("data")
-            .and_then(Value::as_str)
-            .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok());
+    };
+    // The screencast stays at CSS size whatever the tab's density, so at a
+    // density other than 1 each frame is taken as a screenshot instead,
+    // which has it. That screenshot makes Chromium paint, so the stream
+    // would capture itself forever on a page that does not change:
+    // captures that match the last wait longer each time, and the paints
+    // they cause are skipped; one that differs ends the wait. While the
+    // person's button is down the screencast's frames stay: a screenshot
+    // taken during an HTML5 drag left the page's pointer events dead
+    // after the drop.
+    let (mut last, mut unchanged, mut known) = (Vec::new(), 0u32, None);
+    loop {
+        // A frame, or a change of density or button that may bring none.
+        let frame = tokio::select! {
+            frame = routed.rx.recv() => match frame {
+                Some(frame) => frame,
+                None => break,
+            },
+            () = restyled.notified() => Value::Null,
+            () = sender.closed() => break,
+        };
+        let Some(live) = tab.upgrade() else { break };
+        let revision = live.revision.get();
+        let density = *live.density.lock().unwrap_or_else(|e| e.into_inner());
+        ack(&frame);
+        if unchanged > 0 {
+            let wait = Duration::from_millis(40 * u64::from(unchanged.min(5)));
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = sender.closed() => break,
+            }
+            while let Ok(skipped) = routed.rx.try_recv() {
+                ack(&skipped);
+            }
+        }
         let size = |key| frame.pointer(&format!("/metadata/{key}"))?.as_f64();
-        if let (Some(jpeg), Some(width), Some(height)) =
-            (jpeg, size("deviceWidth"), size("deviceHeight"))
-        {
+        if let (Some(width), Some(height)) = (size("deviceWidth"), size("deviceHeight")) {
+            known = Some([width, height]);
+        }
+        let (width, height) = (known.map(|[w, _]| w), known.map(|[_, h]| h));
+        let shot = match (density != 1.0, width, height) {
+            (true, Some(width), Some(height)) => {
+                // Held, so a press waits for a capture already running.
+                let _capturing = live.capture.lock().await;
+                match live.pressed.load(Ordering::Relaxed) {
+                    true => None,
+                    false => scaled_shot(&cdp, &session, [width, height], density).await,
+                }
+            }
+            _ => None,
+        };
+        drop(live);
+        match &shot {
+            Some(shot) if *shot == last => unchanged += 1,
+            Some(shot) => {
+                last.clone_from(shot);
+                unchanged = 0;
+            }
+            // The next capture is news: it replaces this frame's size.
+            None => {
+                unchanged = 0;
+                last.clear();
+            }
+        }
+        if unchanged > 0 {
+            continue;
+        }
+        let jpeg = shot.or_else(|| {
+            let data = frame.get("data")?.as_str()?;
+            base64::engine::general_purpose::STANDARD.decode(data).ok()
+        });
+        if let (Some(jpeg), Some(width), Some(height)) = (jpeg, width, height) {
             sender.send_replace(Some(StreamFrame {
                 jpeg,
                 css_size: [width, height],
@@ -3746,6 +3954,27 @@ async fn stream_frames(
             .await;
         tab.streaming.store(false, Ordering::Relaxed);
     }
+}
+
+/// The viewport of `css` size as a JPEG at the tab's device scale `scale`,
+/// shrunk to fit [`RECORDING_MAX_SIDE`]; `None` when the page cannot be
+/// captured now (a dialog, a page between documents): the frame is skipped.
+async fn scaled_shot(cdp: &Cdp, session: &str, css: [f64; 2], scale: f64) -> Option<Vec<u8>> {
+    let longest = css[0].max(css[1]) * scale;
+    let mut params = json!({ "format": "jpeg", "quality": RECORDING_QUALITY });
+    if longest > f64::from(RECORDING_MAX_SIDE) {
+        let clip = json!({
+            "x": 0, "y": 0, "width": css[0], "height": css[1],
+            "scale": f64::from(RECORDING_MAX_SIDE) / longest,
+        });
+        params["clip"] = clip;
+    }
+    let shot = cdp
+        .call(Some(session), "Page.captureScreenshot", params)
+        .await
+        .ok()?;
+    let data = shot.get("data")?.as_str()?;
+    base64::engine::general_purpose::STANDARD.decode(data).ok()
 }
 
 /// Writes screencast frames into `movie` until `stop` fires or the frames

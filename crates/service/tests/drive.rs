@@ -480,3 +480,145 @@ async fn a_clipboard_chord_or_a_bare_letter_is_refused_as_a_drive_key() {
     assert_eq!(code(refused), Some(ErrorCode::Forbidden), "owner only");
     assert!(env.lines("drive_").is_empty());
 }
+
+// #15: a press, moves and a release as one gesture, hover cursors, and
+// frames at the watching display's density.
+
+fn down(x: f64, y: f64) -> DriveInput {
+    DriveInput::Down { x, y, count: 1 }
+}
+
+fn pressed_move(x: f64, y: f64) -> DriveInput {
+    DriveInput::Move {
+        x,
+        y,
+        pressed: true,
+    }
+}
+
+#[tokio::test]
+async fn a_press_moves_and_release_reach_the_engine_in_order_and_a_hover_answers_a_cursor() {
+    let env = start().await;
+    let (mut driver, mut events) = (env.owner().await, env.events().await);
+    // The press takes the tab, as a click does, and lands once.
+    driver
+        .drive(&env.session, &env.tab, down(10.0, 20.0))
+        .await
+        .unwrap();
+    let taken = Event::TakenOver {
+        tab: env.tab.0.clone(),
+    };
+    assert_eq!(lease_event(&mut events).await, taken);
+    driver
+        .drive(&env.session, &env.tab, pressed_move(30.0, 40.0))
+        .await
+        .unwrap();
+    let up = DriveInput::Up {
+        x: 50.0,
+        y: 60.0,
+        count: 1,
+    };
+    driver.drive(&env.session, &env.tab, up).await.unwrap();
+    let cursor = driver
+        .drive_hover(&env.session, &env.tab, [5.0, 6.0])
+        .await
+        .unwrap();
+    assert_eq!(cursor, "pointer");
+    assert_eq!(
+        env.lines("drive_"),
+        [
+            "drive_down t1 10,20 1",
+            "drive_move t1 30,40 true",
+            "drive_up t1 50,60 1",
+            "drive_move t1 5,6 false",
+        ]
+    );
+    let bad = DriveInput::Down {
+        x: 1.0,
+        y: 1.0,
+        count: 3,
+    };
+    let refused = driver.drive(&env.session, &env.tab, bad).await;
+    assert_eq!(code(refused), Some(ErrorCode::BadRequest));
+}
+
+#[tokio::test]
+async fn handing_back_or_disconnecting_releases_a_button_the_person_left_down() {
+    let env = start().await;
+    let mut driver = env.owner().await;
+    driver
+        .drive(&env.session, &env.tab, down(10.0, 20.0))
+        .await
+        .unwrap();
+    driver
+        .drive(&env.session, &env.tab, pressed_move(30.0, 40.0))
+        .await
+        .unwrap();
+    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    // Released where the pointer last was.
+    assert_eq!(env.lines("drive_up"), ["drive_up t1 30,40 1"]);
+    // A release the person sent leaves nothing to undo.
+    let up = DriveInput::Up {
+        x: 1.0,
+        y: 2.0,
+        count: 1,
+    };
+    driver
+        .drive(&env.session, &env.tab, down(1.0, 2.0))
+        .await
+        .unwrap();
+    driver.drive(&env.session, &env.tab, up).await.unwrap();
+    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    assert_eq!(env.lines("drive_up").len(), 2, "{:?}", env.log());
+
+    // The connection closing mid-drag releases it too.
+    driver
+        .drive(&env.session, &env.tab, down(7.0, 8.0))
+        .await
+        .unwrap();
+    drop(driver);
+    until(&env, |log| log.iter().any(|l| l == "drive_up t1 7,8 1")).await;
+}
+
+#[tokio::test]
+async fn a_display_scale_reaches_the_engine_and_hand_back_restores_the_tabs_own() {
+    let env = start().await;
+    let mut driver = env.owner().await;
+    // The scale takes the tab like any drive input, before the first press.
+    let scale = DriveInput::Scale { scale: 2.0 };
+    driver.drive(&env.session, &env.tab, scale).await.unwrap();
+    driver
+        .drive(&env.session, &env.tab, down(1.0, 2.0))
+        .await
+        .unwrap();
+    for bad in [0.5, 5.0] {
+        let refused = driver
+            .drive(&env.session, &env.tab, DriveInput::Scale { scale: bad })
+            .await;
+        assert_eq!(code(refused), Some(ErrorCode::BadRequest), "{bad}");
+    }
+    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    assert_eq!(
+        env.lines("drive_"),
+        [
+            "drive_scale t1 2",
+            "drive_down t1 1,2 1",
+            "drive_up t1 1,2 1",
+            "drive_scale t1 1",
+        ]
+    );
+    // At 1 there is nothing to restore.
+    let one = DriveInput::Scale { scale: 1.0 };
+    driver.drive(&env.session, &env.tab, one).await.unwrap();
+    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    assert_eq!(env.lines("drive_scale").len(), 3, "{:?}", env.log());
+
+    // The connection closing restores it too.
+    let scale = DriveInput::Scale { scale: 2.0 };
+    driver.drive(&env.session, &env.tab, scale).await.unwrap();
+    drop(driver);
+    until(&env, |log| {
+        log.iter().filter(|l| *l == "drive_scale t1 1").count() == 3
+    })
+    .await;
+}

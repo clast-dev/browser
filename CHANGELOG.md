@@ -48,6 +48,11 @@ this repository existed; its full history is in `git log`.
   DOM anchor, and notes on another page show as elsewhere, not missing.
 - A person can take over a tab and hand it back, and see which agent holds a
   tab's notes.
+- In a driven Chromium tab the person's drag reaches the page as one gesture
+  (HTML5 drag and drop and pointer-captured handles included), the cursor
+  follows the page (hand over a link, text cursor over a field), trackpad
+  scrolling with momentum is forwarded, and frames are sharp on a Retina
+  display.
 
 ### macOS app
 

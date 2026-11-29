@@ -41,7 +41,7 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
-pub use clast_browser_protocol::{DRIVE_KEYS, DriveInput, FrameFormat};
+pub use clast_browser_protocol::{DRIVE_KEYS, DriveInput, FrameFormat, MAX_DRIVE_SCALE};
 pub use clast_browser_protocol::{DevServer, DevServerProject};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 pub use clast_browser_protocol::{
@@ -975,6 +975,24 @@ impl Client {
         };
         match self.request(op).await? {
             Reply::Copied { text } => Ok(text),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: a hover ([`DriveInput::Move`] without `pressed`) of a tab
+    /// the person drives (#15): the CSS cursor keyword under the pointer.
+    pub async fn drive_hover(&mut self, session: &str, tab: &Tab, at: [f64; 2]) -> Result<String> {
+        let op = Op::Drive {
+            session: session.to_owned(),
+            tab: tab.0.clone(),
+            input: DriveInput::Move {
+                x: at[0],
+                y: at[1],
+                pressed: false,
+            },
+        };
+        match self.request(op).await? {
+            Reply::Cursor { cursor } => Ok(cursor),
             other => Err(unexpected(other)),
         }
     }

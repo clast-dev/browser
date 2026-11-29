@@ -1,0 +1,100 @@
+<!doctype html>
+<title>Drive pointer</title>
+<style>
+	body {
+		margin: 0;
+	}
+	p#log {
+		position: absolute;
+		left: 20px;
+		top: 400px;
+		margin: 0;
+	}
+	#card,
+	#zone,
+	#knob {
+		position: absolute;
+		box-sizing: border-box;
+	}
+	/* An HTML5 draggable and the zone it drops on. */
+	#card {
+		left: 20px;
+		top: 20px;
+		width: 80px;
+		height: 40px;
+		background: #9cf;
+	}
+	#zone {
+		left: 200px;
+		top: 20px;
+		width: 120px;
+		height: 80px;
+		border: 2px dashed #555;
+	}
+	/* A handle that follows the pointer while it is pressed. */
+	#knob {
+		left: 20px;
+		top: 120px;
+		width: 40px;
+		height: 40px;
+		background: #f96;
+		touch-action: none;
+	}
+	#plain,
+	#field,
+	#hand,
+	#custom {
+		position: absolute;
+		left: 20px;
+		width: 160px;
+		height: 24px;
+	}
+	#hover:hover {
+		background: #cfc;
+	}
+</style>
+<p id="log"></p>
+<div id="card" draggable="true" aria-label="Card"></div>
+<div id="zone" aria-label="Zone"></div>
+<div id="knob" aria-label="Knob"></div>
+<a id="hand" href="#hand" style="top: 200px" aria-label="Link">link</a>
+<input id="field" style="top: 240px" aria-label="Field" />
+<div id="plain" style="top: 280px" aria-label="Plain"></div>
+<div id="custom" style="top: 320px; cursor: crosshair" aria-label="Custom"></div>
+<script>
+	const log = document.getElementById('log');
+	const lines = [];
+	const say = (line) => {
+		lines.push(line);
+		log.textContent = lines.join(' | ');
+	};
+	const zone = document.getElementById('zone');
+	document.getElementById('card').addEventListener('dragstart', (e) => {
+		e.dataTransfer.setData('text/plain', 'card');
+		say('dragstart');
+	});
+	zone.addEventListener('dragover', (e) => e.preventDefault());
+	zone.addEventListener('drop', (e) => {
+		e.preventDefault();
+		say(`dropped ${e.dataTransfer.getData('text/plain')}`);
+	});
+	const knob = document.getElementById('knob');
+	let grab = null;
+	knob.addEventListener('pointerdown', (e) => {
+		knob.setPointerCapture(e.pointerId);
+		grab = [e.clientX, e.clientY];
+	});
+	knob.addEventListener('pointermove', (e) => {
+		if (!grab || e.buttons !== 1) return;
+		knob.style.left = `${20 + e.clientX - grab[0]}px`;
+		knob.style.top = `${120 + e.clientY - grab[1]}px`;
+	});
+	knob.addEventListener('pointercancel', () => say('knob cancelled'));
+	knob.addEventListener('pointerup', () => {
+		grab = null;
+		say(`knob ${knob.style.left},${knob.style.top}`);
+	});
+	document.getElementById('plain').addEventListener('mouseenter', () => say('hover'));
+	document.getElementById('field').addEventListener('click', () => say('field clicked'));
+	document.body.addEventListener('dblclick', (e) => say(`dblclick ${e.detail}`));
+</script>

@@ -1497,7 +1497,8 @@ pub enum Op {
     /// connection hands the tab back ([`Event::HandedBack`],
     /// `disconnected`). An engine without drive input answers
     /// [`ErrorCode::Unsupported`]. Answers [`Reply::Done`], or
-    /// [`Reply::Copied`] for [`DriveInput::Copy`].
+    /// [`Reply::Copied`] for [`DriveInput::Copy`] and [`Reply::Cursor`] for
+    /// a hover.
     Drive {
         session: String,
         tab: String,
@@ -2557,6 +2558,45 @@ pub enum DriveInput {
         #[serde(default)]
         delta_y: f64,
     },
+    /// Presses the left button there and leaves it down (#15), so a press,
+    /// [`DriveInput::Move`]s and a [`DriveInput::Up`] reach the page as one
+    /// continuous gesture: a drag, a slider, an HTML5 drag and drop. `count`
+    /// 2 is the second press of a double-click. The press takes the tab
+    /// like a click. The service releases a button still down when the tab
+    /// is handed back or the driving connection closes.
+    Down {
+        x: f64,
+        y: f64,
+        #[serde(default = "one_click")]
+        count: u8,
+    },
+    /// Moves the pointer there. With `pressed`, the left button is held
+    /// (a drag segment); without, it is a hover, and the reply is
+    /// [`Reply::Cursor`]. Never takes the tab: it drives one the person
+    /// already drives.
+    Move {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        pressed: bool,
+    },
+    /// Moves there and releases the button [`DriveInput::Down`] left down;
+    /// `count` is the press's. With none down it is a plain release, which
+    /// the page ignores.
+    Up {
+        x: f64,
+        y: f64,
+        #[serde(default = "one_click")]
+        count: u8,
+    },
+    /// The pixels per CSS pixel of the display showing the driven tab (#15;
+    /// 2 on a Retina Mac), between 1 and 4. From then until the hand back
+    /// the watch's frames are rendered at that density: the page's
+    /// `devicePixelRatio` follows, its CSS viewport does not. The shell
+    /// sends it before its first press, so no gesture is under way when
+    /// the page's density changes. Takes the tab like any drive input; 1
+    /// restores the tab's own density, as the hand back does.
+    Scale { scale: f64 },
     /// Inserts plain text where the page's focus is, and ends a
     /// [`DriveInput::Compose`] in progress with it.
     Text { text: String },
@@ -2583,6 +2623,9 @@ pub enum DriveInput {
         cut: bool,
     },
 }
+
+/// The densest display [`DriveInput::Scale`] takes.
+pub const MAX_DRIVE_SCALE: f64 = 4.0;
 
 /// The keys [`DriveInput::Key`] presses.
 pub const DRIVE_KEYS: [&str; 12] = [
@@ -2650,7 +2693,19 @@ impl DriveInput {
             DriveInput::Click { count, .. } if !(1..=2).contains(count) => {
                 Err(format!("a click count is 1 or 2, not {count}"))
             }
-            DriveInput::Click { x, y, .. } => point(*x, *y),
+            DriveInput::Down { count, .. } | DriveInput::Up { count, .. }
+                if !(1..=2).contains(count) =>
+            {
+                Err(format!("a press count is 1 or 2, not {count}"))
+            }
+            DriveInput::Scale { scale } if !(1.0..=MAX_DRIVE_SCALE).contains(scale) => Err(
+                format!("a display scale is from 1 to {MAX_DRIVE_SCALE}, not {scale}"),
+            ),
+            DriveInput::Scale { .. } => Ok(()),
+            DriveInput::Click { x, y, .. }
+            | DriveInput::Down { x, y, .. }
+            | DriveInput::Move { x, y, .. }
+            | DriveInput::Up { x, y, .. } => point(*x, *y),
             DriveInput::Wheel {
                 x,
                 y,
@@ -2930,6 +2985,14 @@ pub enum Reply {
     /// empty when nothing was selected.
     Copied {
         text: String,
+    },
+    /// The CSS cursor keyword under the pointer after a hover
+    /// ([`DriveInput::Move`] without `pressed`): `pointer` over a link,
+    /// `text` over a field, `default` otherwise, or the page's own
+    /// (`crosshair`, `grab`, ...). Open set: a client maps the ones it
+    /// knows and shows the arrow for the rest.
+    Cursor {
+        cursor: String,
     },
     /// The field's value after [`Op::Fill`]; the page may have changed it.
     Filled {
@@ -3661,6 +3724,47 @@ mod tests {
         assert_eq!(paste("x"), Ok(()));
         let compose = DriveInput::Compose { text: "".into() };
         assert_eq!(compose.check(), Ok(()), "empty cancels a composition");
+    }
+
+    #[test]
+    fn pointer_inputs_check_their_points_and_counts_and_default_to_one_press() {
+        let down: DriveInput =
+            serde_json::from_value(serde_json::json!({ "kind": "down", "x": 1, "y": 2 })).unwrap();
+        assert_eq!(
+            down,
+            DriveInput::Down {
+                x: 1.0,
+                y: 2.0,
+                count: 1
+            }
+        );
+        let hover: DriveInput =
+            serde_json::from_value(serde_json::json!({ "kind": "move", "x": 1, "y": 2 })).unwrap();
+        assert_eq!(
+            hover,
+            DriveInput::Move {
+                x: 1.0,
+                y: 2.0,
+                pressed: false
+            }
+        );
+        let (x, y) = (1.0, 2.0);
+        assert_eq!(DriveInput::Down { x, y, count: 2 }.check(), Ok(()));
+        assert!(DriveInput::Down { x, y, count: 3 }.check().is_err());
+        assert!(DriveInput::Up { x, y, count: 0 }.check().is_err());
+        assert_eq!(DriveInput::Up { x, y, count: 1 }.check(), Ok(()));
+        let nan = DriveInput::Move {
+            x: f64::NAN,
+            y,
+            pressed: true,
+        };
+        assert!(nan.check().is_err());
+        for good in [1.0, 2.0, 4.0] {
+            assert_eq!(DriveInput::Scale { scale: good }.check(), Ok(()));
+        }
+        for bad in [0.0, 0.5, 4.5, f64::NAN, f64::INFINITY] {
+            assert!(DriveInput::Scale { scale: bad }.check().is_err(), "{bad}");
+        }
     }
 
     #[test]

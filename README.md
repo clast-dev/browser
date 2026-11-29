@@ -1255,8 +1255,24 @@ The owner connection drives a headless tab of any session from its
 from `Endpoint::driver`) and hands it back with `drive_end`. Each `drive`
 sends one input at viewport CSS pixels: `click` at `x`, `y` (`count` 2 for
 the second click of a double-click), `wheel` at `x`, `y` by `delta_x`,
-`delta_y`, `text` (plain text where the page's focus is; it commits a
-composition), `key`, `compose`, `paste` or `copy`. A `key` is `Enter`,
+`delta_y`, `down` at `x`, `y` (`count` 2 for a double-click's second press),
+`move` at `x`, `y` and `up` at `x`, `y` (`count` as `down`'s), `scale`,
+`text` (plain text where the page's focus is; it commits a
+composition), `key`, `compose`, `paste` or `copy`. A `down` leaves the left
+button pressed until `up`, and `move` with `pressed` drags it, so a press,
+moves and a release reach the page as one gesture: sliders, selections, HTML5
+drag and drop. The service releases a button still down when the tab is handed
+back or the driving connection closes. A `move` without `pressed` is a hover
+(`:hover`, `mouseenter`) and answers `cursor` with the CSS cursor under the
+pointer (SDK: `Client::drive_hover`): `pointer` over a link, `text` over a field
+or text, `default`, or the page's own keyword. `scale` (1 to 4) is the pixels
+per CSS pixel of the person's display: until the hand-back the page's
+`devicePixelRatio` and the frames follow it while its CSS viewport does not;
+the shell sends it before its first press. Chromium's screencast stays at CSS
+size, so at a scale above 1 each frame is a screenshot, at most about 15 to 25
+a second at 2×; while the button is down the stream sends the screencast's
+frames, because a screenshot taken during an HTML5 drag left the page's
+pointer events dead after the drop. A `key` is `Enter`,
 `Backspace`, `Delete`, `Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`,
 `ArrowRight`, `Home`, `End`, `PageUp` or `PageDown`, optionally after `Mod+`, `Alt+` and `Shift+`, or `Mod+` with a
 capital letter for a page shortcut (`Mod+A`, `Mod+Shift+Z`); `Mod` is ⌘ on
@@ -1271,7 +1287,10 @@ client reads and writes its own clipboard (SDK: `Client::drive_copy`).
 The first input takes the tab over for the connection as `takeover` does,
 with the same lease, events and refusals: the agent's call in flight
 finishes, a drag stops, then the input reaches the page once. Malformed
-input is `bad_request` before anything is taken.
+input is `bad_request` before anything is taken. In the Mac shell only a press
+or a key takes the tab: a scroll, a hover or the end of a gesture never does,
+and queued moves and wheel deltas are folded into one so a drag or a trackpad
+fling does not lag behind the hand.
 
 One tab on the machine is driven at a time: a drive of another tab, from
 any connection or session, hands the earlier one back first. While driven,

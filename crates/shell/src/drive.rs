@@ -27,6 +27,113 @@ pub(crate) fn page_point(point: [f64; 2], view: [f64; 2], css: [f64; 2]) -> Opti
     ((0.0..css[0]).contains(&at[0]) && (0.0..css[1]).contains(&at[1])).then_some(at)
 }
 
+/// [`page_point`] for a pointer that left the drawn frame during a press:
+/// the nearest page point, so a drag that leaves the view, and the release
+/// outside it, still reach the page at its edge. `None` only for a viewport
+/// without a size.
+pub(crate) fn page_point_clamped(
+    point: [f64; 2],
+    view: [f64; 2],
+    css: [f64; 2],
+) -> Option<[f64; 2]> {
+    if css[0] <= 0.0 || css[1] <= 0.0 {
+        return None;
+    }
+    let scale = (view[0] / css[0]).min(view[1] / css[1]);
+    let origin = [
+        (view[0] - css[0] * scale) / 2.0,
+        (view[1] - css[1] * scale) / 2.0,
+    ];
+    // Strictly inside, as `page_point` has it: a page point of `css` is off.
+    let edge = |at: f64, size: f64| at.clamp(0.0, size - f64::EPSILON.max(size * 1e-9));
+    Some([
+        edge((point[0] - origin[0]) / scale, css[0]),
+        edge((point[1] - origin[1]) / scale, css[1]),
+    ])
+}
+
+/// The cursor the page shows under the pointer, as the view draws it: the
+/// CSS keywords a person can tell apart, the arrow for the rest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PageCursor {
+    #[default]
+    Arrow,
+    Hand,
+    Text,
+    Crosshair,
+    OpenHand,
+    ClosedHand,
+    NotAllowed,
+    ResizeHorizontal,
+    ResizeVertical,
+    ResizeDiagonalDown,
+    ResizeDiagonalUp,
+    Copy,
+    Link,
+    ContextMenu,
+}
+
+impl PageCursor {
+    /// The cursor for a CSS `cursor` keyword ([`clast_browser_sdk::Reply::Cursor`]).
+    pub(crate) fn from_css(keyword: &str) -> Self {
+        match keyword {
+            "pointer" => Self::Hand,
+            "text" | "vertical-text" => Self::Text,
+            "crosshair" => Self::Crosshair,
+            "grab" => Self::OpenHand,
+            "grabbing" => Self::ClosedHand,
+            "not-allowed" | "no-drop" => Self::NotAllowed,
+            "e-resize" | "w-resize" | "ew-resize" | "col-resize" => Self::ResizeHorizontal,
+            "n-resize" | "s-resize" | "ns-resize" | "row-resize" => Self::ResizeVertical,
+            "nwse-resize" | "nw-resize" | "se-resize" => Self::ResizeDiagonalDown,
+            "nesw-resize" | "ne-resize" | "sw-resize" => Self::ResizeDiagonalUp,
+            "copy" => Self::Copy,
+            "alias" => Self::Link,
+            "context-menu" => Self::ContextMenu,
+            _ => Self::Arrow,
+        }
+    }
+}
+
+/// Folds `next` into `last` when they are one continuing motion, so a
+/// queue of them costs one round trip: a pointer move replaces an earlier
+/// move with the same button state, and a wheel adds to an earlier wheel.
+/// Gives `next` back when it is something else.
+pub(crate) fn merge(last: &mut DriveInput, next: DriveInput) -> Option<DriveInput> {
+    match (&mut *last, next) {
+        (
+            DriveInput::Move { pressed, .. },
+            next @ DriveInput::Move {
+                pressed: next_pressed,
+                ..
+            },
+        ) if *pressed == next_pressed => {
+            *last = next;
+            None
+        }
+        (
+            DriveInput::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            },
+            DriveInput::Wheel {
+                x: next_x,
+                y: next_y,
+                delta_x: next_delta_x,
+                delta_y: next_delta_y,
+            },
+        ) => {
+            (*x, *y) = (next_x, next_y);
+            *delta_x += next_delta_x;
+            *delta_y += next_delta_y;
+            None
+        }
+        (_, next) => Some(next),
+    }
+}
+
 /// The modifier keys held during a key press.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Modifiers {
@@ -187,6 +294,19 @@ pub(crate) enum ViewEvent<'a> {
         at: Option<[f64; 2]>,
         clicks: isize,
     },
+    /// The pointer moved with the left button down. `at` is clamped to the
+    /// frame: a drag that leaves the view still reaches the page.
+    MouseDrag {
+        at: Option<[f64; 2]>,
+    },
+    /// The left button came up, `at` clamped as in `MouseDrag`.
+    MouseUp {
+        at: Option<[f64; 2]>,
+    },
+    /// The pointer moved with no button down.
+    MouseMove {
+        at: Option<[f64; 2]>,
+    },
     Scroll {
         at: Option<[f64; 2]>,
         delta: [f64; 2],
@@ -202,16 +322,26 @@ pub(crate) enum ViewEvent<'a> {
 }
 
 /// Which of the person's input in the watch view goes to the page. Only a
-/// click or a key takes the tab: a scroll drives a tab already driven.
+/// press or a key takes the tab: a scroll or a hover drives a tab already
+/// driven.
 #[derive(Default)]
 pub(crate) struct ViewFocus {
     /// The person clicked into the frame last, so keys go to the page.
     pub(crate) keys: bool,
     /// The person drives the watched tab.
     pub(crate) driving: bool,
+    /// The click count of the press the page has, until its release.
+    pressed: Option<u8>,
 }
 
 impl ViewFocus {
+    pub(crate) fn new(driving: bool) -> Self {
+        Self {
+            driving,
+            ..Self::default()
+        }
+    }
+
     /// What `event` does, or `None` when the window keeps it. A key the
     /// page does not take (a window shortcut, Escape) gives the keyboard
     /// back to the window, as a click elsewhere does. The Mac clipboard is
@@ -220,14 +350,42 @@ impl ViewFocus {
         let input = match event {
             ViewEvent::MouseDown { at, clicks } => {
                 self.keys = at.is_some();
+                self.pressed = None;
                 let [x, y] = at?;
                 // A third click of a triple-click goes nowhere.
                 let count = u8::try_from(clicks).ok().filter(|n| (1..=2).contains(n))?;
-                DriveInput::Click { x, y, count }
+                self.pressed = Some(count);
+                DriveInput::Down { x, y, count }
+            }
+            ViewEvent::MouseDrag { at } => {
+                self.pressed?;
+                let [x, y] = at?;
+                DriveInput::Move {
+                    x,
+                    y,
+                    pressed: true,
+                }
+            }
+            ViewEvent::MouseUp { at } => {
+                let count = self.pressed.take()?;
+                let [x, y] = at?;
+                DriveInput::Up { x, y, count }
+            }
+            ViewEvent::MouseMove { at } => {
+                let [x, y] = at.filter(|_| self.driving && self.pressed.is_none())?;
+                DriveInput::Move {
+                    x,
+                    y,
+                    pressed: false,
+                }
             }
             ViewEvent::Scroll { at, delta, precise } => {
                 let [x, y] = at.filter(|_| self.driving)?;
                 let [delta_x, delta_y] = wheel_delta(delta, precise);
+                // The end of a scroll or of its momentum scrolls nothing.
+                if delta_x == 0.0 && delta_y == 0.0 {
+                    return None;
+                }
                 DriveInput::Wheel {
                     x,
                     y,
@@ -460,7 +618,7 @@ mod tests {
         let click = |at, clicks| ViewEvent::MouseDown { at, clicks };
         assert_eq!(
             focus.input(click(Some([5.0, 6.0]), 1)),
-            Some(ViewInput::Drive(DriveInput::Click {
+            Some(ViewInput::Drive(DriveInput::Down {
                 x: 5.0,
                 y: 6.0,
                 count: 1
@@ -515,5 +673,195 @@ mod tests {
     fn a_scroll_down_is_a_positive_wheel_delta() {
         assert_eq!(wheel_delta([0.0, -12.5], true), [-0.0, 12.5]);
         assert_eq!(wheel_delta([1.0, 2.0], false), [-40.0, -80.0]);
+    }
+
+    fn drive(input: DriveInput) -> Option<ViewInput> {
+        Some(ViewInput::Drive(input))
+    }
+
+    #[test]
+    fn a_press_drag_and_release_is_one_gesture_and_a_release_needs_its_press() {
+        let mut focus = ViewFocus::default();
+        let at = |x, y| Some([x, y]);
+        assert_eq!(focus.input(ViewEvent::MouseUp { at: at(1.0, 1.0) }), None);
+        assert_eq!(focus.input(ViewEvent::MouseDrag { at: at(1.0, 1.0) }), None);
+        let down = ViewEvent::MouseDown {
+            at: at(5.0, 6.0),
+            clicks: 2,
+        };
+        assert_eq!(
+            focus.input(down),
+            drive(DriveInput::Down {
+                x: 5.0,
+                y: 6.0,
+                count: 2
+            })
+        );
+        assert_eq!(
+            focus.input(ViewEvent::MouseDrag { at: at(7.0, 8.0) }),
+            drive(DriveInput::Move {
+                x: 7.0,
+                y: 8.0,
+                pressed: true
+            })
+        );
+        // The release carries the press's click count, so the page sees the
+        // double-click's second click.
+        assert_eq!(
+            focus.input(ViewEvent::MouseUp { at: at(9.0, 9.0) }),
+            drive(DriveInput::Up {
+                x: 9.0,
+                y: 9.0,
+                count: 2
+            })
+        );
+        assert_eq!(focus.input(ViewEvent::MouseUp { at: at(9.0, 9.0) }), None);
+        // A press that goes nowhere (a triple-click, off the frame) leaves
+        // nothing to drag or release.
+        for press in [
+            ViewEvent::MouseDown {
+                at: at(1.0, 1.0),
+                clicks: 3,
+            },
+            ViewEvent::MouseDown {
+                at: None,
+                clicks: 1,
+            },
+        ] {
+            assert_eq!(focus.input(press), None);
+            assert_eq!(focus.input(ViewEvent::MouseDrag { at: at(2.0, 2.0) }), None);
+            assert_eq!(focus.input(ViewEvent::MouseUp { at: at(2.0, 2.0) }), None);
+        }
+    }
+
+    #[test]
+    fn a_hover_drives_only_a_driven_tab_and_never_during_a_press() {
+        let mut focus = ViewFocus::default();
+        let hover = |at| ViewEvent::MouseMove { at };
+        assert_eq!(focus.input(hover(Some([1.0, 2.0]))), None, "only watching");
+        focus.driving = true;
+        assert_eq!(
+            focus.input(hover(Some([1.0, 2.0]))),
+            drive(DriveInput::Move {
+                x: 1.0,
+                y: 2.0,
+                pressed: false
+            })
+        );
+        assert_eq!(focus.input(hover(None)), None, "off the frame");
+        focus.input(ViewEvent::MouseDown {
+            at: Some([1.0, 2.0]),
+            clicks: 1,
+        });
+        assert_eq!(focus.input(hover(Some([3.0, 4.0]))), None, "button down");
+    }
+
+    #[test]
+    fn a_drag_outside_the_view_stays_on_the_pages_edge() {
+        // An 800x600 viewport in a 400x400 view: bars of 50 above and below.
+        let (view, css) = ([400.0, 400.0], [800.0, 600.0]);
+        assert_eq!(
+            page_point_clamped([200.0, 200.0], view, css),
+            Some([400.0, 300.0])
+        );
+        assert_eq!(
+            page_point_clamped([-50.0, 20.0], view, css),
+            Some([0.0, 0.0])
+        );
+        let far = page_point_clamped([900.0, 900.0], view, css).unwrap();
+        assert!(far[0] < 800.0 && far[0] > 799.0, "{far:?}");
+        assert!(far[1] < 600.0 && far[1] > 599.0, "{far:?}");
+        // Inside, it is `page_point`'s.
+        assert_eq!(
+            page_point_clamped([60.0, 80.0], view, css),
+            page_point([60.0, 80.0], view, css)
+        );
+        assert_eq!(page_point_clamped([1.0, 1.0], view, [0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn queued_moves_and_wheels_fold_into_one_and_other_inputs_keep_their_order() {
+        let moved = |x, pressed| DriveInput::Move { x, y: 0.0, pressed };
+        let wheel = |y, dy| DriveInput::Wheel {
+            x: 1.0,
+            y,
+            delta_x: 0.0,
+            delta_y: dy,
+        };
+        let mut last = moved(1.0, true);
+        assert_eq!(merge(&mut last, moved(2.0, true)), None);
+        assert_eq!(merge(&mut last, moved(3.0, true)), None);
+        assert_eq!(last, moved(3.0, true), "the newest position stands");
+        // A hover is not a drag segment.
+        assert_eq!(merge(&mut last, moved(4.0, false)), Some(moved(4.0, false)));
+        let up = DriveInput::Up {
+            x: 3.0,
+            y: 0.0,
+            count: 1,
+        };
+        assert_eq!(merge(&mut last, up.clone()), Some(up.clone()));
+        let mut last = up;
+        assert_eq!(merge(&mut last, moved(5.0, true)), Some(moved(5.0, true)));
+
+        let mut last = wheel(10.0, 4.0);
+        assert_eq!(merge(&mut last, wheel(12.0, 6.0)), None);
+        assert_eq!(merge(&mut last, wheel(14.0, -1.0)), None);
+        assert_eq!(
+            last,
+            wheel(14.0, 9.0),
+            "the deltas add, at the newest point"
+        );
+        let key = DriveInput::Key { key: "Tab".into() };
+        assert_eq!(merge(&mut last, key.clone()), Some(key));
+    }
+
+    #[test]
+    fn momentum_scrolling_arrives_as_precise_deltas_and_its_end_scrolls_nothing() {
+        let mut focus = ViewFocus::new(true);
+        let scroll = |dy| ViewEvent::Scroll {
+            at: Some([5.0, 6.0]),
+            delta: [0.0, dy],
+            precise: true,
+        };
+        // A trackpad fling: the fingers' deltas, then the momentum phase's
+        // shrinking ones, in the page's direction; the phase end is 0.
+        let sent: Vec<_> = [-30.0, -12.0, -3.0, -0.5, 0.0]
+            .into_iter()
+            .map(|dy| focus.input(scroll(dy)))
+            .collect();
+        let wheel = |delta_y| {
+            drive(DriveInput::Wheel {
+                x: 5.0,
+                y: 6.0,
+                delta_x: -0.0,
+                delta_y,
+            })
+        };
+        assert_eq!(
+            sent,
+            [wheel(30.0), wheel(12.0), wheel(3.0), wheel(0.5), None]
+        );
+    }
+
+    #[test]
+    fn css_cursors_map_to_the_shells_and_unknown_ones_to_the_arrow() {
+        for (css, cursor) in [
+            ("pointer", PageCursor::Hand),
+            ("text", PageCursor::Text),
+            ("default", PageCursor::Arrow),
+            ("auto", PageCursor::Arrow),
+            ("crosshair", PageCursor::Crosshair),
+            ("grab", PageCursor::OpenHand),
+            ("grabbing", PageCursor::ClosedHand),
+            ("not-allowed", PageCursor::NotAllowed),
+            ("col-resize", PageCursor::ResizeHorizontal),
+            ("ns-resize", PageCursor::ResizeVertical),
+            ("nwse-resize", PageCursor::ResizeDiagonalDown),
+            ("copy", PageCursor::Copy),
+            ("zoom-in", PageCursor::Arrow),
+            ("", PageCursor::Arrow),
+        ] {
+            assert_eq!(PageCursor::from_css(css), cursor, "{css}");
+        }
     }
 }

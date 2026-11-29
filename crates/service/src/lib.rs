@@ -236,6 +236,13 @@ pub struct Service<E: Engine> {
     /// The driven tab may show a composition the person has not committed
     /// (#14); handing the tab back cancels it, so no agent inherits it.
     composing: std::sync::atomic::AtomicBool,
+    /// Where the person's left button is down in the driven tab (#15), if
+    /// it is; handing the tab back releases it, so no agent inherits a
+    /// press or a drag in progress.
+    pressed: std::sync::Mutex<Option<[f64; 2]>>,
+    /// The driven tab renders at a density the person's display asked for
+    /// ([`DriveInput::Scale`]); handing the tab back restores its own.
+    scaled: std::sync::atomic::AtomicBool,
 }
 
 /// The tab an owner connection drives: its session, the tab's canonical
@@ -828,6 +835,8 @@ impl<E: Engine> Service<E> {
             drive: tokio::sync::watch::Sender::new(None),
             driving: tokio::sync::Mutex::default(),
             composing: Default::default(),
+            pressed: Default::default(),
+            scaled: Default::default(),
         });
         (service, owner)
     }
@@ -3513,11 +3522,12 @@ impl<E: Engine> Service<E> {
                     tab: client.clone(),
                     conn,
                 };
-                // The person's uncommitted composition goes with them.
+                // What the person left open in the page goes with them.
                 let ours = self.drive.borrow().as_ref() == Some(&driven);
-                if ours && self.composing.swap(false, Ordering::Relaxed) {
-                    let cancel = clast_browser_engine::DriveInput::Compose(String::new());
-                    let _ = ws.drive(&TabId(tab.clone()), &cancel).await;
+                if ours {
+                    for undo in self.leftovers() {
+                        let _ = ws.drive(&TabId(tab.clone()), &undo).await;
+                    }
                 }
                 hand_back(entry, Some((ws, TabId(tab))), client, false).await?;
                 self.forget_drive(&driven);
@@ -3728,17 +3738,38 @@ impl<E: Engine> Service<E> {
             D::Text(_) => Some(false),
             _ => None,
         };
-        let copied = ws.drive(&TabId(tab), &input).await.map_err(fail)?;
+        // Recorded before it is sent: a press or a density that fails
+        // midway may still have landed, and undoing it is harmless.
+        match &input {
+            D::Down { at, .. } | D::Move { at, pressed: true } => {
+                *lock(&self.pressed) = Some(*at);
+            }
+            D::Scale(scale) => self.scaled.store(*scale != 1.0, Ordering::Relaxed),
+            _ => {}
+        }
+        let hover = matches!(input, D::Move { pressed: false, .. });
+        let reply = ws.drive(&TabId(tab), &input).await.map_err(fail)?;
+        // Only a release that landed leaves nothing to release.
+        if matches!(input, D::Up { .. }) {
+            *lock(&self.pressed) = None;
+        }
         if let Some(composing) = composing {
             self.composing.store(composing, Ordering::Relaxed);
         }
-        Ok(copied.map_or(Reply::Done, |text| Reply::Copied { text }))
+        Ok(match reply {
+            Some(cursor) if hover => Reply::Cursor { cursor },
+            _ if hover => Reply::Cursor {
+                cursor: "default".into(),
+            },
+            Some(text) => Reply::Copied { text },
+            None => Reply::Done,
+        })
     }
 
     /// Hands back the tab `driven` names, when its connection still holds
     /// it, and forgets the drive.
     async fn end_drive(&self, driven: &Driven, disconnected: bool) -> Result<(), ErrorBody> {
-        let composing = self.composing.swap(false, Ordering::Relaxed);
+        let leftovers = self.leftovers();
         if let Ok(entry) = self.find_session(&driven.session).await
             && entry.leases.holder(&driven.tab) == Some(driven.conn)
         {
@@ -3750,16 +3781,35 @@ impl<E: Engine> Service<E> {
                 .as_ref()
                 .zip(engine_tab(&driven.tab, epoch))
                 .map(|((_, ws), id)| (ws, TabId(id)));
-            // The person's uncommitted composition goes with them; a failed
-            // cancel (the tab or page gone) leaves nothing to inherit.
-            if let (true, Some((ws, id))) = (composing, &live) {
-                let cancel = clast_browser_engine::DriveInput::Compose(String::new());
-                let _ = ws.drive(id, &cancel).await;
+            // What the person left open in the page goes with them; a failed
+            // undo (the tab or page gone) leaves nothing to inherit.
+            if let Some((ws, id)) = &live {
+                for undo in &leftovers {
+                    let _ = ws.drive(id, undo).await;
+                }
             }
             hand_back(&entry, live, driven.tab.clone(), disconnected).await?;
         }
         self.forget_drive(driven);
         Ok(())
+    }
+
+    /// The inputs that close what the person left open in the page, taken
+    /// from the record: the composition cancelled, the button released,
+    /// the tab's density restored.
+    fn leftovers(&self) -> Vec<clast_browser_engine::DriveInput> {
+        use clast_browser_engine::DriveInput as D;
+        let mut undo = Vec::new();
+        if self.composing.swap(false, Ordering::Relaxed) {
+            undo.push(D::Compose(String::new()));
+        }
+        if let Some(at) = lock(&self.pressed).take() {
+            undo.push(D::Up { at, count: 1 });
+        }
+        if self.scaled.swap(false, Ordering::Relaxed) {
+            undo.push(D::Scale(1.0));
+        }
+        undo
     }
 
     /// Forgets the drive `driven` once it is handed back: its watches go
@@ -5480,6 +5530,19 @@ fn drive_input(input: &DriveInput) -> Result<clast_browser_engine::DriveInput, E
             delta_x,
             delta_y,
         } => D::Wheel([*x, *y], [*delta_x, *delta_y]),
+        DriveInput::Down { x, y, count } => D::Down {
+            at: [*x, *y],
+            count: *count,
+        },
+        DriveInput::Move { x, y, pressed } => D::Move {
+            at: [*x, *y],
+            pressed: *pressed,
+        },
+        DriveInput::Up { x, y, count } => D::Up {
+            at: [*x, *y],
+            count: *count,
+        },
+        DriveInput::Scale { scale } => D::Scale(*scale),
         DriveInput::Text { text } => D::Text(text.clone()),
         DriveInput::Key { key } => D::Key(chord(key)?),
         DriveInput::Compose { text } => D::Compose(text.clone()),

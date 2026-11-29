@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use clast_browser_engine::{Context, Engine, EngineError};
+use clast_browser_engine::{Context, DriveInput, Engine, EngineError};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 
 async fn launch() -> Chromium {
@@ -61,4 +61,95 @@ async fn a_frame_stream_start_dropped_midway_leaves_the_tab_free() {
             }
         }
     }
+}
+
+/// The pixel size of a JPEG, read from its start-of-frame marker.
+fn jpeg_size(jpeg: &[u8]) -> [f64; 2] {
+    let mut at = 2;
+    while at + 9 < jpeg.len() {
+        assert_eq!(jpeg[at], 0xff, "a marker at {at}");
+        let marker = jpeg[at + 1];
+        if (0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker) {
+            let word = |i: usize| f64::from(u16::from_be_bytes([jpeg[at + i], jpeg[at + i + 1]]));
+            return [word(7), word(5)];
+        }
+        at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+    }
+    panic!("no frame header in the JPEG");
+}
+
+/// The page's `devicePixelRatio`, as its own script last wrote it.
+async fn density(context: &impl Context, tab: &clast_browser_engine::TabId) -> String {
+    let text = context.snapshot(tab).await.unwrap().text;
+    let at = text.find("dpr ").expect("the page writes its density");
+    text[at + 4..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect()
+}
+
+async fn until_density(context: &impl Context, tab: &clast_browser_engine::TabId, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while density(context, tab).await != want {
+        assert!(Instant::now() < deadline, "the page never saw {want}x");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// #15: after a display scale of 2, frames are twice the viewport's CSS
+/// size in pixels, the viewport and the frame's CSS size do not change, the
+/// page sees the density, and the tab's own density returns on a scale of 1.
+#[tokio::test]
+async fn a_scaled_frame_stream_is_2x_in_pixels_and_restores_the_density_after() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let page = "data:text/html,<p id=d></p><script>setInterval(() => \
+                d.textContent = 'dpr ' + devicePixelRatio, 20)</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let viewport = context.viewport(&tab).await.unwrap();
+    assert!(viewport[0] < 960.0, "{viewport:?} fits the frame cap at 2x");
+
+    let mut stream = context.frames(&tab).await.unwrap();
+    let newest = |stream: &mut clast_browser_engine::FrameStream| {
+        let frame = stream.borrow_and_update().clone();
+        frame.expect("a frame")
+    };
+    let shown = tokio::time::timeout(Duration::from_secs(5), stream.wait_for(Option::is_some))
+        .await
+        .expect("a frame in time")
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert_eq!(
+        jpeg_size(&shown.jpeg),
+        viewport,
+        "1x: a pixel per CSS pixel"
+    );
+
+    context.drive(&tab, &DriveInput::Scale(2.0)).await.unwrap();
+    assert_eq!(context.viewport(&tab).await.unwrap(), viewport);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // The stream is the same one, now at the new density.
+        stream.changed().await.unwrap();
+        let frame = newest(&mut stream);
+        assert_eq!(frame.css_size, viewport, "the CSS size does not change");
+        if jpeg_size(&frame.jpeg) == [viewport[0] * 2.0, viewport[1] * 2.0] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no 2x frame");
+    }
+    until_density(&context, &tab, "2").await;
+
+    context.drive(&tab, &DriveInput::Scale(1.0)).await.unwrap();
+    until_density(&context, &tab, "1").await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        stream.changed().await.unwrap();
+        if jpeg_size(&newest(&mut stream).jpeg) == viewport {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the frames stayed at 2x");
+    }
+    assert_eq!(context.viewport(&tab).await.unwrap(), viewport);
 }
