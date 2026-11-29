@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! clast-browser serve --socket PATH --state-dir DIR [...]  # the service; see clast_browser_service::daemon
-//! clast-browser mcp [--engine chromium|firefox]  # the MCP server on stdio; firefox: its own workspace on Firefox
+//! clast-browser mcp [--engine auto|chromium|webkit|firefox]  # the MCP server on stdio
 //! clast-browser --version                # the build id, as the app bundle's script set it
 //! eval "$(clast-browser workspace)"      # export CLAST_BROWSER_TOKEN=...
 //! clast-browser open [URL]               # prints the tab id
@@ -102,10 +102,10 @@ use std::process::ExitCode;
 use clast_browser_sdk::{
     Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, Origin,
     Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, WorkflowReport,
-    describe_notice, describe_receipt, settings,
+    WorkspaceEngine, describe_notice, describe_receipt, parse_workspace_engine, settings,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--engine chromium|firefox] | [--action ID] CHANGE | receipt ID | workspace | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB]] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -243,6 +243,7 @@ fn valid(args: &[&str]) -> bool {
             | ["journal", "list", "--json"]
             | ["journal", "show", _, "--json"]
     ) || matches!(args, ["journal", "show", id] if *id != "--json")
+        || matches!(args, ["workspace", "--engine", engine] if parse_workspace_engine(Some(engine)).is_ok())
         || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
         || matches!(args, ["request-human", _, reason] | ["request-human", _, reason, _] if human_reason(reason).is_some())
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
@@ -287,11 +288,12 @@ fn save_options<'a>(options: &[&'a str]) -> Option<SaveOptions<'a>> {
     })
 }
 
-/// `run`'s options: `--session ID` once, `--tab TAB` once, and `--var KEY=VALUE` for each
+/// `run`'s options: `--session ID` or `--engine ENGINE`, `--tab TAB` once, and `--var KEY=VALUE` for each
 /// variable, a `secret_N` going to the workflow's secrets.
 #[derive(Default)]
 struct RunOptions {
     session: Option<String>,
+    engine: Option<WorkspaceEngine>,
     tab: Option<String>,
     vars: BTreeMap<String, String>,
     secrets: BTreeMap<String, SecretValue>,
@@ -299,11 +301,16 @@ struct RunOptions {
 
 fn run_options(options: &[&str]) -> Option<RunOptions> {
     let mut out = RunOptions::default();
+    let mut engine_seen = false;
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
         match *option {
-            "--session" if out.session.is_none() => {
+            "--session" if out.session.is_none() && !engine_seen => {
                 out.session = Some((*rest.next()?).to_owned());
+            }
+            "--engine" if !engine_seen && out.session.is_none() => {
+                out.engine = parse_workspace_engine(Some(rest.next()?)).ok()?;
+                engine_seen = true;
             }
             "--tab" if out.tab.is_none() => out.tab = Some((*rest.next()?).to_owned()),
             "--var" => {
@@ -450,13 +457,14 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         endpoint.ensure_service().await?;
         return journal(&endpoint, args).await;
     }
-    if args == ["workspace"] {
+    if let ["workspace", options @ ..] = args {
+        let engine = parse_workspace_engine(options.last().copied()).expect("checked by valid()");
         endpoint.ensure_service().await?;
         let token = Endpoint {
             token: None,
             ..endpoint
         }
-        .workspace_token()
+        .workspace_token_on(engine)
         .await?;
         println!("export CLAST_BROWSER_TOKEN={token}");
         return Ok(());
@@ -605,9 +613,10 @@ async fn replay(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     let mut owner = endpoint.journal().await?;
     // Without a session the replay gets a workspace of its own, ended once
     // its receipt is printed.
-    let (session, throwaway) = match o.session {
-        Some(session) => (session, false),
-        None => (owner.create_workspace().await?.workspace, true),
+    let (session, throwaway) = match (o.session, o.engine) {
+        (Some(session), _) => (session, false),
+        (None, Some(engine)) => (owner.create_workspace_on(engine).await?.workspace, true),
+        (None, None) => (owner.create_workspace().await?.workspace, true),
     };
     let tab = o.tab.map(Tab);
     let ran = owner
@@ -966,8 +975,14 @@ mod tests {
         assert_eq!(run.tab.as_deref(), Some("t2"));
         assert_eq!(run.vars["value_1"], "a=b");
         assert_eq!(run.secrets["secret_1"], SecretValue("x".into()));
+        assert_eq!(
+            run_options(&["--engine", "chromium"]).unwrap().engine,
+            Some(WorkspaceEngine::Chromium)
+        );
         for bad in [
             &["--tab", "a", "--tab", "b"][..],
+            &["--engine", "auto", "--engine", "chromium"],
+            &["--session", "w1", "--engine", "chromium"],
             &["--var", "=x"],
             &["--var", "value_1=1", "--var", "value_1=2"],
         ] {

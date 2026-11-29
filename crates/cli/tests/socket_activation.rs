@@ -265,7 +265,7 @@ async fn installed_units_start_the_service_on_the_first_connection() {
     assert!(!log.contains("clast-browser: started"), "{log}");
 
     // A session keeps it: the service itself refuses the stop.
-    let out = cli(state, &home, &["workspace"]);
+    let out = cli(state, &home, &["workspace", "--engine", "chromium"]);
     assert!(out.status.success(), "{}", text(&out));
     let out = cli(state, &home, &["uninstall-service"]);
     assert!(!out.status.success(), "{}", text(&out));

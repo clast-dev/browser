@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine::{Engine, fake::FakeEngine};
 use clast_browser_sdk::host::{Host, HostCalls, HostSender};
 use clast_browser_sdk::{Client, ErrorCode};
-use clast_browser_service::Service;
+use clast_browser_service::{Config, Service};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
@@ -26,7 +26,16 @@ async fn start() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
     let listener = UnixListener::bind(&socket).unwrap();
-    let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
+    let (service, owner) = Service::unstarted(
+        "fake",
+        FakeEngine.capabilities(),
+        Config {
+            files_dir: dir.path().join("files"),
+            max_loaded_tabs: None,
+            relaunch: None,
+            settings: Vec::new(),
+        },
+    );
     tokio::spawn(service.clone().serve(listener));
     Env {
         socket,
@@ -361,13 +370,29 @@ async fn an_app_that_cannot_start_is_an_engine_error() {
     let env = start().await;
     env.service
         .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
-    let refused = env
-        .owner()
-        .await
-        .create_webkit_workspace()
-        .await
-        .unwrap_err();
+    let mut owner = env.owner().await;
+    let result = if cfg!(target_os = "macos") {
+        owner.create_workspace().await
+    } else {
+        owner.create_webkit_workspace().await
+    };
+    let refused = result.unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::Engine), "{refused}");
+    let detail = refused.to_string();
+    assert!(
+        detail.contains("could not start") && detail.contains("no-app"),
+        "{detail}"
+    );
+    assert!(detail.contains(r#"engine: "chromium""#), "{detail}");
+    assert!(owner.list_sessions().await.unwrap().is_empty());
+    assert!(
+        !owner
+            .create_chromium_workspace()
+            .await
+            .unwrap()
+            .host_token
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -380,6 +405,10 @@ async fn a_service_that_reaches_no_app_refuses_webkit() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::Unsupported), "{refused}");
+    assert!(
+        refused.to_string().contains("--engine chromium"),
+        "{refused}"
+    );
 }
 
 /// A stand-in app that records its arguments, its service socket and its

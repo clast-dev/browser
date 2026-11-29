@@ -74,8 +74,10 @@ async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() 
     let owner =
         std::fs::read_to_string(endpoint.state_dir.as_ref().unwrap().join("owner-token")).unwrap();
     let mut owner = Client::connect(&endpoint.socket, &owner).await.unwrap();
-    let grant = owner.create_webkit_workspace().await.unwrap();
+    let grant = owner.create_workspace().await.unwrap();
     assert_eq!(grant.host_token, "", "no client hosts this workspace");
+    let created = owner.last_identity().unwrap();
+    assert_eq!(created.engine.as_deref(), Some("webkit"));
 
     let mut agent = Client::connect(&endpoint.socket, &grant.token)
         .await
@@ -88,6 +90,12 @@ async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() 
                 <script>let n=0;const f=()=>{p.textContent='count '+(++n);requestAnimationFrame(f)};\
                 requestAnimationFrame(f)</script>";
     let tab = agent.open_tab(Some(page)).await.unwrap();
+    let identity = agent.last_identity().unwrap();
+    assert_eq!(identity.engine.as_deref(), Some("webkit"));
+    eprintln!(
+        "default workspace identity.engine = {}",
+        identity.engine.as_deref().unwrap()
+    );
     let first = timeout(Duration::from_secs(20), async {
         loop {
             if let Some(n) = ticks(&mut agent, &tab).await.filter(|n| *n > 0) {

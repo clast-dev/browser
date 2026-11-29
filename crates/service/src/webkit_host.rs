@@ -70,8 +70,12 @@ impl Launcher {
         if send(&self.instance, &line).await.is_ok() {
             return Ok(());
         }
+        #[cfg(target_os = "macos")]
+        if self.app.is_file() {
+            check_gui_login().await?;
+        }
         self.start()
-            .map_err(|e| format!("start {}: {e}", self.app.display()))?;
+            .map_err(|e| format!("could not start {}: {e}", self.app.display()))?;
         let deadline = Instant::now() + self.listen_within;
         loop {
             match send(&self.instance, &line).await {
@@ -114,6 +118,25 @@ impl Launcher {
     pub(crate) async fn forget(&self, store: &str) {
         let _ = send(&self.instance, &format!("forget {store}")).await;
     }
+}
+
+/// A daemon outside a user's graphical login may still be able to spawn
+/// the binary, but the app cannot host views without a GUI session.
+#[cfg(target_os = "macos")]
+async fn check_gui_login() -> Result<(), String> {
+    // SAFETY: geteuid(2) cannot fail.
+    let domain = format!("gui/{}", unsafe { libc::geteuid() });
+    let status = tokio::process::Command::new("/bin/launchctl")
+        .args(["print", &domain])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map_err(|e| format!("could not check for a macOS GUI login session: {e}"))?;
+    if !status.success() {
+        return Err("no macOS GUI login session is available for the service user".into());
+    }
+    Ok(())
 }
 
 /// One request line (`host <token> [<store>]` or `forget <store>`) on the

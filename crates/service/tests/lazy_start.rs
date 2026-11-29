@@ -45,7 +45,7 @@ async fn workspace(socket: &Path, owner: &str) -> Client {
     let grant = Client::connect(socket, owner)
         .await
         .unwrap()
-        .create_workspace()
+        .create_chromium_workspace()
         .await
         .unwrap();
     Client::connect(socket, &grant.token).await.unwrap()
@@ -262,7 +262,13 @@ async fn the_daemon_answers_hello_at_once_and_starts_no_browser_unused() {
         "hello after {answered:?}"
     );
 
-    let grant = owner.create_workspace().await.unwrap();
+    let grant = if cfg!(target_os = "macos") {
+        owner.create_chromium_workspace().await.unwrap()
+    } else {
+        owner.create_workspace().await.unwrap()
+    };
+    let created = owner.last_identity().unwrap();
+    assert_eq!(created.engine.as_deref(), Some("chromium"));
     let mut ws = Client::connect(&daemon.socket(), &grant.token)
         .await
         .unwrap();
@@ -293,7 +299,7 @@ async fn a_stopped_daemon_exits_promptly_during_a_download() {
     }
     let token = std::fs::read_to_string(daemon.dir.path().join("state/owner-token")).unwrap();
     let mut owner = Client::connect(&daemon.socket(), &token).await.unwrap();
-    let grant = owner.create_workspace().await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
     let mut ws = Client::connect(&daemon.socket(), &grant.token)
         .await
         .unwrap();

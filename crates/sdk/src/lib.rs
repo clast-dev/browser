@@ -21,7 +21,7 @@ pub mod host;
 mod start;
 mod unit;
 pub use clast_browser_protocol::settings;
-pub use endpoint::{Endpoint, HostedTokens, session_key};
+pub use endpoint::{Endpoint, HostedTokens, parse_workspace_engine, session_key};
 pub use start::{Ensured, serve_args};
 
 use base64::Engine as _;
@@ -480,9 +480,21 @@ impl Client {
         self.close_reason
     }
 
-    /// Owner only: a new isolated workspace in the shared browser.
+    /// Owner only: a new isolated workspace on the platform default engine
+    /// (WebKit on macOS and Chromium elsewhere). A WebKit grant has no
+    /// client host token because the Mac app hosts it.
     pub async fn create_workspace(&mut self) -> Result<WorkspaceGrant> {
         self.new_workspace(None, Provenance::Explicit).await
+    }
+
+    /// Owner only: a new workspace on a specific engine.
+    pub async fn create_workspace_on(&mut self, engine: WorkspaceEngine) -> Result<WorkspaceGrant> {
+        self.new_workspace(Some(engine), Provenance::Explicit).await
+    }
+
+    /// Owner only: a new workspace in the service's shared Chromium.
+    pub async fn create_chromium_workspace(&mut self) -> Result<WorkspaceGrant> {
+        self.create_workspace_on(WorkspaceEngine::Chromium).await
     }
 
     /// Owner only: [`Client::create_workspace`] for a workspace the MCP
@@ -510,7 +522,7 @@ impl Client {
             .await
     }
 
-    async fn keyed_workspace(
+    pub(crate) async fn keyed_workspace(
         &mut self,
         engine: Option<WorkspaceEngine>,
         session_key: &str,
@@ -577,7 +589,7 @@ impl Client {
             .await
     }
 
-    async fn new_workspace(
+    pub(crate) async fn new_workspace(
         &mut self,
         engine: Option<WorkspaceEngine>,
         provenance: Provenance,

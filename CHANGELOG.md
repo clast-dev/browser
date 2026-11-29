@@ -15,6 +15,9 @@ this repository existed; its full history is in `git log`.
 - Clients connect over a local socket with a token and get a workspace: a
   browser context with its own tabs and cookies. No client gets a raw CDP
   endpoint.
+- New workspaces default to WebKit on macOS and Chromium on Linux and
+  Windows, including headless sessions. Use `--engine chromium` to opt in to
+  Chromium on macOS. If the Mac app cannot host WebKit, the call reports why.
 - The service starts fast and loads Chromium only when needed. MCP and the CLI
   start it on demand, and launchd and systemd units can start it on the
   first connection. Idle tabs freeze after 60 s and stop using CPU, idle tabs

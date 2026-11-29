@@ -286,7 +286,7 @@ async fn the_engine_variable_picks_firefox_and_an_explicit_token_wins() {
 
 #[test]
 fn an_unknown_engine_fails_at_start() {
-    for (args, var) in [(&["--engine", "webkit"][..], None), (&[], Some("webkit"))] {
+    for (args, var) in [(&["--engine", "unknown"][..], None), (&[], Some("unknown"))] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_clast-browser"));
         cmd.arg("mcp").args(args).env_remove("CLAST_BROWSER_ENGINE");
         if let Some(var) = var {
@@ -296,7 +296,7 @@ fn an_unknown_engine_fails_at_start() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{stderr}");
         assert!(
-            stderr.contains("unknown engine \"webkit\"") && stderr.contains("firefox"),
+            stderr.contains("unknown engine \"unknown\"") && stderr.contains("firefox"),
             "{stderr}"
         );
     }

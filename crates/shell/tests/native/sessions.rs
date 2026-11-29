@@ -12,7 +12,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use block2::RcBlock;
-use clast_browser_sdk::{Client, Endpoint, HumanReason, SessionInfo, SessionState, Tab};
+use clast_browser_sdk::{
+    Client, Endpoint, HumanReason, SessionInfo, SessionState, Tab, WorkspaceEngine,
+};
 use clast_browser_shell::alerts::{Alerts, Permission, Step, Target};
 use clast_browser_shell::instance::{Claim, Request, claim};
 use clast_browser_shell::{Shell, host_workspace, open_shell};
@@ -77,13 +79,19 @@ impl Env<'_> {
         all.iter().find(|s| s.id == id).map(|s| s.state)
     }
 
-    /// An explicit workspace and its id; the client keeps it active.
+    /// A Chromium workspace and its id; the client keeps it active.
     async fn workspace(&self) -> (String, Client) {
         let before: Vec<_> = self.sessions().await.into_iter().map(|s| s.id).collect();
         let endpoint = self.endpoint.clone();
         let (token, socket) = self
             .runtime
-            .spawn(async move { (endpoint.workspace_token().await.unwrap(), endpoint.socket) })
+            .spawn(async move {
+                let token = endpoint
+                    .workspace_token_on(Some(WorkspaceEngine::Chromium))
+                    .await
+                    .unwrap();
+                (token, endpoint.socket)
+            })
             .await
             .unwrap();
         let id = self
@@ -526,7 +534,12 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     // No agent connects to this one, so it settles.
     let endpoint = env.endpoint.clone();
     env.runtime
-        .spawn(async move { endpoint.workspace_token().await.unwrap() })
+        .spawn(async move {
+            endpoint
+                .workspace_token_on(Some(WorkspaceEngine::Chromium))
+                .await
+                .unwrap()
+        })
         .await
         .unwrap();
     let mut settled = None;

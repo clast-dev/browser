@@ -2056,6 +2056,7 @@ async fn the_first_call_starts_the_service() {
     let mut mcp = Mcp::start_with(|cmd| {
         cmd.env_clear()
             .env("CLAST_BROWSER_STATE_DIR", state.path())
+            .env("CLAST_BROWSER_ENGINE", "chromium")
             .env("CLAST_BROWSERD", &daemon);
     })
     .await;
