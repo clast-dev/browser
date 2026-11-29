@@ -25,8 +25,10 @@ clast-browser-mcp = { path = "crates/mcp" }
 clast-browser-sdk = { path = "crates/sdk" }
 clast-browser-service = { path = "crates/service" }
 clast-browser-view = { path = "crates/view" }
+aes = "=0.9.4"
 base64 = "=0.23.1"
 block2 = "=0.6.2"
+cbc = { version = "=0.2.1", features = ["alloc"] }
 dispatch2 = { version = "=0.3.1", default-features = false, features = ["std"] }
 ed25519-dalek = { version = "=3.0.0", default-features = false }
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
@@ -39,9 +41,12 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = ["
 objc2-service-management = { version = "=0.3.2", default-features = false, features = ["std"] }
 objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std"] }
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std"] }
+pbkdf2 = { version = "=0.13.0", default-features = false, features = ["hmac"] }
 png = "=0.18.1"
+rusqlite = { version = "=0.43.0", features = ["backup", "bundled"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
+sha1 = "=0.11.0"
 sha2 = "=0.11.1"
 tar = { version = "=0.4.46", default-features = false }
 tempfile = "=3.27.0"

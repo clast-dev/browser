@@ -17,6 +17,7 @@ Licensed under [Apache-2.0](LICENSE). Bug reports and pull requests are welcome.
 | `crates/engine-hosted`   | Backend that forwards a workspace's calls to the app hosting its page views (host role, below).            |
 | `crates/cursor`          | The agent cursor shown over a hosted page: settings, motion, wgpu renderer ([docs](docs/agent-cursor.md)). |
 | `crates/avatar`          | A session's avatar from its seed, silhouette and recipe: rounded rectangles on a 32-unit grid.             |
+| `crates/import`          | Reads cookies and saved logins from a Chrome, Arc, Brave or Edge profile, never writing it.                |
 | `crates/service`         | `clast-browser serve`: the socket, token grants, one workspace (engine context) per token.                 |
 | `crates/sdk`             | The only client of the protocol. The MCP adapter and the CLI build on it.                                  |
 | `crates/mcp`             | `clast-browser mcp`: MCP server on stdio. Each tool is one SDK call.                                       |

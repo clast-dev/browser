@@ -43,6 +43,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-cursor", &[]),
     // The avatar generator (#20) likewise knows no other crate.
     ("clast-browser-avatar", &[]),
+    // The Chrome-family importer (#100) reads files and knows no other crate.
+    ("clast-browser-import", &[]),
     (
         "clast-browser-view",
         &[
