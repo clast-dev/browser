@@ -3,7 +3,8 @@
 //! ([`Request::Host`](crate::instance::Request::Host)); the app attaches and
 //! parks every view in its backstage window, so the pages keep running with
 //! no window the person sees. The host lasts until the service ends the
-//! workspace.
+//! workspace. A window that watches one of the tabs mounts its live view
+//! in the page area and parks it again afterwards (`show`).
 //!
 //! A workspace's cookies and site storage live in the persistent WebKit
 //! store the service names with it, so the next app to host it, after this
@@ -13,6 +14,9 @@
 //! connection may also be a host the service dropped for missing a
 //! deadline, whose workspace it hands to an app again.
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use clast_browser_sdk::{Endpoint, Error};
 use clast_browser_view::{AppKitHost, StoreId, ViewEvent};
 use gpui::App;
@@ -21,8 +25,9 @@ use tokio::runtime::Handle;
 use tokio::sync::broadcast::error::RecvError;
 
 /// Hosts the WebKit workspace whose host token is `token`, with its site
-/// data in persistent store `store` when given.
-pub(super) fn host(
+/// data in persistent store `store` when given: what the app does with the
+/// service's [`Request::Host`](crate::instance::Request::Host).
+pub fn host(
     cx: &mut App,
     runtime: &Handle,
     endpoint: Result<Endpoint, Error>,
@@ -45,7 +50,7 @@ pub(super) fn host(
         endpoint.state_dir.as_deref(),
         store,
     ));
-    cx.spawn(async move |_| {
+    cx.spawn(async move |cx| {
         let mut host = match connect.await {
             Ok(Ok(host)) => host,
             Ok(Err(error)) => {
@@ -57,12 +62,24 @@ pub(super) fn host(
         let Some(mut events) = host.take_view_events() else {
             return;
         };
+        let host = Rc::new(host);
+        let workspace = host.workspace().map(str::to_owned);
+        if let Some(id) = &workspace {
+            cx.update(|cx| {
+                cx.default_global::<Backstaged>()
+                    .0
+                    .insert(id.clone(), host.clone());
+                cx.refresh_windows();
+            });
+        }
         loop {
             match events.recv().await {
+                // A window showing the tab mounts the new view on refresh.
                 Ok(ViewEvent::Ready(tab)) => {
                     if let Err(error) = host.park(&tab) {
                         eprintln!("clast-browser-shell: cannot park tab {}: {error}", tab.0);
                     }
+                    cx.update(|cx| cx.refresh_windows());
                 }
                 // Missed `Ready` events: park whatever view they named.
                 Err(RecvError::Lagged(_)) => {
@@ -76,8 +93,30 @@ pub(super) fn host(
                 Err(RecvError::Closed) => break,
             }
         }
+        if let Some(id) = workspace {
+            cx.update(|cx| {
+                let hosts = &mut cx.default_global::<Backstaged>().0;
+                if hosts.get(&id).is_some_and(|known| Rc::ptr_eq(known, &host)) {
+                    hosts.remove(&id);
+                }
+                cx.refresh_windows();
+            });
+        }
     })
     .detach();
+}
+
+/// The workspaces this app hosts out of sight, by id, which is their
+/// session's: the sessions section offers their tabs, and watching one
+/// mounts its live view in the window (`show`).
+#[derive(Default)]
+pub(super) struct Backstaged(HashMap<String, Rc<AppKitHost>>);
+
+impl gpui::Global for Backstaged {}
+
+/// The host of workspace `id`, when this app hosts it out of sight.
+pub(super) fn backstaged(cx: &App, id: &str) -> Option<Rc<AppKitHost>> {
+    cx.try_global::<Backstaged>()?.0.get(id).cloned()
 }
 
 /// Deletes persistent store `store`, whose workspace the service ended.

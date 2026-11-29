@@ -84,6 +84,22 @@ pub fn groups(sessions: &[SessionInfo], now_ms: u64, hidden: &[String]) -> Group
     groups
 }
 
+/// Offers the open tabs of the active sessions this app hosts out of sight
+/// (#23), for which `backstage` is true, as watchable: watching one shows
+/// its live page in the window. The service lists them as hosted, so
+/// [`groups`] alone offers none.
+pub fn add_backstage(
+    groups: &mut Groups,
+    sessions: &[SessionInfo],
+    backstage: impl Fn(&str) -> bool,
+) {
+    for row in groups.active.iter_mut().filter(|row| backstage(&row.id)) {
+        if let Some(session) = sessions.iter().find(|s| s.id == row.id) {
+            row.watchable.clone_from(&session.open_tabs);
+        }
+    }
+}
+
 /// The header's text: active and settled counts, or nothing to count.
 pub fn summary(groups: &Groups) -> String {
     match (groups.active.len(), groups.settled.len()) {
@@ -157,6 +173,9 @@ pub(crate) fn row(session: &SessionInfo, now_ms: u64) -> Row {
 /// "chromium" as "Chromium"; a browser the service does not name, as
 /// "Browser".
 fn engine_name(engine: Option<&str>) -> String {
+    if engine == Some("webkit") {
+        return "WebKit".to_owned();
+    }
     let mut chars = engine.unwrap_or("browser").chars();
     chars
         .next()
@@ -442,6 +461,29 @@ mod tests {
         assert!(all.settled[0].watchable.is_empty());
         assert_eq!(watch_banner(&all.active[0]), "Watching w1 · Chromium");
         assert_eq!(all.active[2].engine, "Browser");
+    }
+
+    /// #23: a hosted session this app keeps out of sight offers its open
+    /// tabs to watch; one hosted elsewhere, or settled, does not.
+    #[test]
+    fn sessions_hosted_backstage_offer_their_tabs_to_watch() {
+        let hosted = |id, state| {
+            let s = with(session(id, state, "explicit"), "mode", "visible".into());
+            let s = with(s, "engine", "webkit".into());
+            with(s, "open_tabs", serde_json::json!(["t1", "t2"]))
+        };
+        let list = [
+            hosted("w1", "active"),
+            hosted("w2", "active"),
+            hosted("w3", "settled"),
+        ];
+        let mut all = groups(&list, NOW, &[]);
+        assert!(all.active.iter().all(|row| row.watchable.is_empty()));
+        add_backstage(&mut all, &list, |id| id != "w2");
+        assert_eq!(all.active[0].watchable, ["t1", "t2"]);
+        assert!(all.active[1].watchable.is_empty());
+        assert!(all.settled[0].watchable.is_empty());
+        assert_eq!(watch_banner(&all.active[0]), "Watching w1 · WebKit");
     }
 
     #[test]

@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clast_browser_protocol::{
-    ClientMessage, HostOutcome, PROTOCOL_VERSION, ServerMessage, monotonic_now_ms,
+    ClientMessage, HostOutcome, PROTOCOL_VERSION, Role, ServerMessage, monotonic_now_ms,
 };
 pub use clast_browser_protocol::{
     DialogKind, HostConsoleMessage, HostDialog, HostElementShot, HostEvent, HostOp, HostResult,
@@ -116,15 +116,19 @@ impl Host {
         if reader.read_line(&mut line).await? == 0 {
             return Err(Error::Protocol("service closed the connection".into()));
         }
-        match serde_json::from_str(&line) {
-            Ok(ServerMessage::Welcome { .. }) => {}
+        let workspace = match serde_json::from_str(&line) {
+            Ok(ServerMessage::Welcome {
+                role: Role::Host { workspace },
+            }) => Some(workspace),
+            Ok(ServerMessage::Welcome { .. }) => None,
             Ok(ServerMessage::Rejected { error }) => return Err(Error::Rejected(error)),
             Ok(other) => return Err(Error::Protocol(format!("expected welcome, got {other:?}"))),
             Err(e) => return Err(Error::Protocol(format!("{e}: {line}"))),
-        }
+        };
         let calls = HostCalls {
             reader,
             partial: Vec::new(),
+            workspace,
         };
         Ok((calls, sender))
     }
@@ -136,9 +140,16 @@ pub struct HostCalls {
     /// The part of the next line read so far, kept so a cancelled
     /// [`HostCalls::next_call`] loses nothing.
     partial: Vec<u8>,
+    workspace: Option<String>,
 }
 
 impl HostCalls {
+    /// The id of the workspace this connection hosts, as the service's
+    /// welcome named it.
+    pub fn workspace(&self) -> Option<&str> {
+        self.workspace.as_deref()
+    }
+
     /// The next call; `None` once the service closed the connection (the
     /// host was dropped as unresponsive, or the service ended). Cancellation
     /// safe.

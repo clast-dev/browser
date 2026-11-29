@@ -14,7 +14,7 @@ pub mod sessions;
 pub mod settings;
 #[cfg(target_os = "macos")]
 pub use macos::{
-    EndpointSource, Shell, ShellAssets, open_browser, open_settings, open_shell,
+    EndpointSource, Shell, ShellAssets, host_workspace, open_browser, open_settings, open_shell,
     open_shell_with_idle_timeout, run_app,
 };
 #[cfg(any(target_os = "macos", test))]
