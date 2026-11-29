@@ -1,0 +1,222 @@
+//! A driven page's popups, shown by the shell (#15): Chromium draws a
+//! `<select>`'s menu and a color picker in no frame, so the press answers
+//! them and the shell shows an `NSMenu` over the select, or the shared
+//! `NSColorPanel`, and sends the person's pick back as drive input.
+
+use std::cell::{Cell, RefCell};
+
+use clast_browser_sdk::{DriveInput, Popup};
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::NSObject;
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSColor, NSColorPanel, NSColorSpace, NSControlStateValueOff, NSControlStateValueOn,
+    NSImageView, NSMenu, NSMenuItem,
+};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSString};
+use tokio::sync::mpsc;
+
+use super::watch::DriveCommand;
+use crate::drive::{MenuRow, color_components, color_value, menu_rows, view_rect};
+
+thread_local! {
+    /// The menu to show from AppKit's own run loop, outside GPUI's update:
+    /// a menu tracks the mouse in a loop of its own until it closes.
+    static DUE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// The color panel's target while it picks for a page: the panel
+    /// holds it weakly.
+    static COLOR: RefCell<Option<Retained<Picker>>> = const { RefCell::new(None) };
+}
+
+#[derive(Default)]
+struct Ivars {
+    /// The option index of the menu item the person chose.
+    chosen: Cell<Option<u32>>,
+    /// Where the color panel's colors go.
+    drive: RefCell<Option<mpsc::UnboundedSender<DriveCommand>>>,
+}
+
+define_class!(
+    // SAFETY: NSObject permits subclassing. AppKit sends menu and color
+    // panel actions on the main thread, where the picker stays.
+    #[unsafe(super(NSObject))]
+    #[name = "ClastBrowserPopupPicker"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Ivars]
+    struct Picker;
+
+    unsafe impl NSObjectProtocol for Picker {}
+
+    impl Picker {
+        #[unsafe(method(pick:))]
+        fn pick(&self, item: &NSMenuItem) {
+            self.ivars().chosen.set(u32::try_from(item.tag()).ok());
+        }
+
+        #[unsafe(method(colorChanged:))]
+        fn color_changed(&self, panel: &NSColorPanel) {
+            let Some(rgb) = panel.color().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+            else {
+                return;
+            };
+            let value = color_value([rgb.redComponent(), rgb.greenComponent(), rgb.blueComponent()]);
+            if let Some(drive) = &*self.ivars().drive.borrow() {
+                let _ = drive.send(DriveCommand::Input(DriveInput::Color { value }));
+            }
+        }
+    }
+);
+
+impl Picker {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars::default());
+        // SAFETY: NSObject's designated initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Shows `popup` for the page drawn in `view` (a viewport of `css` CSS
+/// pixels); the person's pick goes to `drive`.
+pub(super) fn show(
+    popup: Popup,
+    view: Retained<NSImageView>,
+    css: [f64; 2],
+    drive: mpsc::UnboundedSender<DriveCommand>,
+) {
+    match popup {
+        Popup::Select {
+            bounds,
+            options,
+            selected,
+        } => {
+            let rect = [bounds.x, bounds.y, bounds.width, bounds.height];
+            let menu = move || {
+                let rows = menu_rows(&options, selected);
+                if let Some(index) = run_menu(&rows, &view, rect, css) {
+                    let _ = drive.send(DriveCommand::Input(DriveInput::Choose { index }));
+                }
+            };
+            DUE.set(Some(Box::new(menu)));
+            DispatchQueue::main().exec_async(|| {
+                if let Some(menu) = DUE.take() {
+                    menu();
+                }
+            });
+        }
+        Popup::Color { value, .. } => show_colors(&value, drive),
+    }
+}
+
+/// The menu for `rows` over the select at `rect` (CSS pixels) of the page
+/// drawn in `view`, as a Mac pop-up button opens one: the chosen option
+/// over the select. Returns once it closes: the option index chosen, or
+/// `None` when the person dismissed it.
+fn run_menu(rows: &[MenuRow], view: &NSImageView, rect: [f64; 4], css: [f64; 2]) -> Option<u32> {
+    let mtm = MainThreadMarker::new().expect("menus open on AppKit's thread");
+    let picker = Picker::new(mtm);
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+    let mut positioned = None;
+    for row in rows {
+        let item = match row {
+            MenuRow::Group(label) => {
+                let item = menu_item(mtm, label);
+                item.setEnabled(false);
+                item
+            }
+            MenuRow::Option {
+                title,
+                index,
+                enabled,
+                chosen,
+                grouped,
+            } => {
+                let item = menu_item(mtm, title);
+                // SAFETY: `pick:` is the picker's own method, taking the item.
+                unsafe {
+                    item.setAction(Some(sel!(pick:)));
+                    item.setTarget(Some(&picker));
+                }
+                item.setTag(*index as isize);
+                item.setEnabled(*enabled);
+                item.setIndentationLevel(isize::from(*grouped));
+                item.setState(if *chosen {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+                if *chosen {
+                    positioned = Some(item.clone());
+                }
+                item
+            }
+        };
+        menu.addItem(&item);
+    }
+    let bounds = view.bounds();
+    let size = [bounds.size.width, bounds.size.height];
+    let [x, y, width, height] = view_rect(rect, size, css)?;
+    menu.setMinimumWidth(width);
+    // The chosen option over the select's top; with none, below it.
+    let top = if positioned.is_some() { y } else { y + height };
+    let top = match view.isFlipped() {
+        true => bounds.origin.y + top,
+        false => bounds.origin.y + size[1] - top,
+    };
+    let at = NSPoint::new(bounds.origin.x + x, top);
+    menu.popUpMenuPositioningItem_atLocation_inView(positioned.as_deref(), at, Some(view));
+    picker.ivars().chosen.get()
+}
+
+fn menu_item(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {
+    // SAFETY: an item without an action.
+    unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(title),
+            None,
+            &NSString::new(),
+        )
+    }
+}
+
+/// Opens the color panel at `value`; its colors go to `drive` until
+/// [`dismiss`].
+fn show_colors(value: &str, drive: mpsc::UnboundedSender<DriveCommand>) {
+    let mtm = MainThreadMarker::new().expect("panels open on AppKit's thread");
+    let panel = NSColorPanel::sharedColorPanel(mtm);
+    // SAFETY: detached first, so setting the start color sends nothing.
+    unsafe { panel.setTarget(None) };
+    if let Some([r, g, b]) = color_components(value) {
+        panel.setColor(&NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0));
+    }
+    let picker = COLOR.with_borrow_mut(|c| c.get_or_insert_with(|| Picker::new(mtm)).clone());
+    picker.ivars().drive.replace(Some(drive));
+    panel.setShowsAlpha(false);
+    panel.setContinuous(true);
+    // SAFETY: `colorChanged:` is the picker's own method, taking the panel.
+    unsafe {
+        panel.setTarget(Some(&picker));
+        panel.setAction(Some(sel!(colorChanged:)));
+    }
+    panel.orderFront(None);
+}
+
+/// Closes the color panel if it picks for a page: the page's input is
+/// gone, handed back, or the person pressed elsewhere.
+pub(super) fn dismiss() {
+    let Some(picker) = COLOR.with_borrow(Clone::clone) else {
+        return;
+    };
+    if picker.ivars().drive.take().is_none() {
+        return;
+    }
+    let mtm = MainThreadMarker::new().expect("panels close on AppKit's thread");
+    if NSColorPanel::sharedColorPanelExists(mtm) {
+        let panel = NSColorPanel::sharedColorPanel(mtm);
+        // SAFETY: detaching the target sends nothing.
+        unsafe { panel.setTarget(None) };
+        panel.orderOut(None);
+    }
+}

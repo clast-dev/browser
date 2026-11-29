@@ -41,7 +41,9 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
-pub use clast_browser_protocol::{DRIVE_KEYS, DriveInput, FrameFormat, MAX_DRIVE_SCALE};
+pub use clast_browser_protocol::{
+    DRIVE_KEYS, DriveInput, FrameFormat, MAX_DRIVE_SCALE, Popup, PopupOption,
+};
 pub use clast_browser_protocol::{DevServer, DevServerProject};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 pub use clast_browser_protocol::{
@@ -953,14 +955,26 @@ impl Client {
     /// connection closes, and a [`Watch`] of it streams at
     /// `view.drive_fps`. Points are viewport CSS pixels.
     /// A [`DriveInput::Copy`] answers with its text: use
-    /// [`Client::drive_copy`] for it.
-    pub async fn drive(&mut self, session: &str, tab: &Tab, input: DriveInput) -> Result<()> {
+    /// [`Client::drive_copy`] for it. A press or release on a `<select>` or
+    /// a color input answers with the [`Popup`] the page would have opened
+    /// (#15): show it, then send [`DriveInput::Choose`] or
+    /// [`DriveInput::Color`].
+    pub async fn drive(
+        &mut self,
+        session: &str,
+        tab: &Tab,
+        input: DriveInput,
+    ) -> Result<Option<Popup>> {
         let op = Op::Drive {
             session: session.to_owned(),
             tab: tab.0.clone(),
             input,
         };
-        self.done(op).await
+        match self.request(op).await? {
+            Reply::Done => Ok(None),
+            Reply::Popup { popup } => Ok(Some(popup)),
+            other => Err(unexpected(other)),
+        }
     }
 
     /// Owner only: [`Client::drive`] with [`DriveInput::Copy`] (#14): the

@@ -8,6 +8,7 @@ mod notes;
 mod notify;
 mod page_slot;
 mod pairing;
+mod popup;
 mod sessions;
 mod settings;
 mod sidebar;

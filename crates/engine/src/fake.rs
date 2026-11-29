@@ -11,10 +11,10 @@ use tokio::sync::broadcast;
 
 use crate::{
     Area, Bounds, Capability, Chord, CloseReason, Context, Described, Dialog, DialogKind,
-    DriveInput, EVENT_BUFFER, Engine, EngineError, FrameStream, HeldKey, LoadState, Located,
-    PageSnapshot, PointFrame, Pointer, ProcessStats, Result, Screenshot, SelectedOption,
-    StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver, TabStats, UploadFile,
+    DriveInput, Driven, EVENT_BUFFER, Engine, EngineError, FrameStream, HeldKey, LoadState,
+    Located, PageSnapshot, PointFrame, Pointer, Popup, PopupOption, ProcessStats, Result,
+    Screenshot, SelectedOption, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TabStats, UploadFile,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -77,6 +77,27 @@ pub const FAKE_PNG: &[u8] = b"\x89PNG fake";
 pub const FAKE_JPEG: &[u8] = b"\xff\xd8 fake";
 /// The viewport of a [`DrivingEngine`] tab, in CSS pixels.
 pub const FAKE_VIEWPORT: [f64; 2] = [800.0, 600.0];
+
+/// The menu a press answers on a [`DrivingEngine`] tab whose URL contains
+/// `select`: `One` chosen, `Two` in a group.
+pub fn fake_select() -> Popup {
+    let option = |label: &str, group: Option<&str>| PopupOption {
+        label: label.into(),
+        value: label.to_lowercase(),
+        disabled: false,
+        group: group.map(Into::into),
+    };
+    Popup::Select {
+        bounds: Bounds {
+            x: 10.0,
+            y: 20.0,
+            width: 200.0,
+            height: 30.0,
+        },
+        options: vec![option("One", None), option("Two", Some("More"))],
+        selected: Some(0),
+    }
+}
 
 impl Engine for DrivingEngine {
     type Context = FakeContext;
@@ -771,13 +792,17 @@ impl Context for FakeContext {
     /// `drive_move t1 x,y <pressed>` and `drive_up t1 x,y count`. A copy
     /// copies `fake selection`; a hover's cursor is `pointer`. A tab whose
     /// URL contains `refuse-once` refuses the first cleanup `up` (count 0) or
-    /// `scale` 1 it gets.
-    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Option<String>> {
+    /// `scale` 1 it gets. On a tab whose URL contains `select`, a press
+    /// answers [`fake_select`]; `drive_choose t1 <index>` and
+    /// `drive_color t1 <value>` log a pick, and a choose of index 2 or
+    /// beyond is not interactable.
+    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
         if !self.shows {
             return Err(EngineError::Unsupported(Capability::Drive));
         }
-        let refuses = self.with_page(tab, |page| {
-            page.history[page.index].0.contains("refuse-once")
+        let (refuses, select) = self.with_page(tab, |page| {
+            let url = &page.history[page.index].0;
+            (url.contains("refuse-once"), url.contains("select"))
         })?;
         // A tab whose URL contains `refuse-once` refuses the first cleanup
         // release or density restore it is sent, as a page behind a dialog
@@ -796,7 +821,13 @@ impl Context for FakeContext {
         if refuses && matches!(input, DriveInput::Up { count: 0, .. }) {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        let mut copied = None;
+        if let DriveInput::Choose(index @ 2..) = input {
+            return Err(EngineError::NotInteractable(
+                format!("option {index}"),
+                "no such option".into(),
+            ));
+        }
+        let mut driven = Driven::Done;
         let line = match input {
             DriveInput::Click { at, count } => {
                 format!("drive_click {} {},{} {count}", tab.0, at[0], at[1])
@@ -806,11 +837,14 @@ impl Context for FakeContext {
                 tab.0, at[0], at[1], delta[0], delta[1]
             ),
             DriveInput::Down { at, count } => {
+                if select {
+                    driven = Driven::Popup(fake_select());
+                }
                 format!("drive_down {} {},{} {count}", tab.0, at[0], at[1])
             }
             DriveInput::Move { at, pressed } => {
                 if !pressed {
-                    copied = Some("pointer".to_owned());
+                    driven = Driven::Text("pointer".to_owned());
                 }
                 format!("drive_move {} {},{} {pressed}", tab.0, at[0], at[1])
             }
@@ -823,12 +857,14 @@ impl Context for FakeContext {
             DriveInput::Compose(text) => format!("drive_compose {} {text}", tab.0),
             DriveInput::Paste(text) => format!("drive_paste {} {text}", tab.0),
             DriveInput::Copy { cut } => {
-                copied = Some("fake selection".to_owned());
+                driven = Driven::Text("fake selection".to_owned());
                 format!("drive_copy {} {cut}", tab.0)
             }
+            DriveInput::Choose(index) => format!("drive_choose {} {index}", tab.0),
+            DriveInput::Color(value) => format!("drive_color {} {value}", tab.0),
         };
         self.log(line);
-        Ok(copied)
+        Ok(driven)
     }
 
     /// Only a driving context: one [`FAKE_JPEG`] frame. Logs

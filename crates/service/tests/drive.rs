@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::fake::{DrivingEngine, FAKE_JPEG, FAKE_PNG, KeyLog};
 use clast_browser_sdk::{
-    Client, DriveInput, ErrorCode, Event, FrameFormat, Subscription, Tab, Watch, WatchFrame,
+    Client, DriveInput, ErrorCode, Event, FrameFormat, Popup, Subscription, Tab, Watch, WatchFrame,
 };
 use clast_browser_service::Service;
 
@@ -170,7 +170,7 @@ async fn the_first_click_lands_once_after_the_agents_call_in_flight() {
         driver
             .drive(&session, &tab, click(400.5, 300.25))
             .await
-            .map(|()| driver)
+            .map(|_| driver)
     });
 
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -846,4 +846,117 @@ async fn a_workflow_waits_for_the_cleanup_a_hand_back_could_not_finish() {
         "{:?}",
         env.log()
     );
+}
+
+// #15: popups. A press on a `<select>` answers its menu, and the person's
+// pick continues the drive.
+
+/// A tab whose presses answer the fake engine's menu.
+async fn select_tab(env: &Env) -> Tab {
+    env.agent()
+        .await
+        .open_tab(Some("http://fixture.test/select"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_press_on_a_select_answers_its_menu_and_the_driver_chooses_from_it() {
+    let env = start().await;
+    let tab = select_tab(&env).await;
+    let mut driver = env.owner().await;
+    let popup = driver.drive(&env.session, &tab, down(15.0, 25.0)).await;
+    let Some(Popup::Select {
+        bounds,
+        options,
+        selected,
+    }) = popup.unwrap()
+    else {
+        panic!("a press on the select answers its menu");
+    };
+    assert_eq!((bounds.x, bounds.y, bounds.width), (10.0, 20.0, 200.0));
+    assert_eq!(selected, Some(0));
+    let labels: Vec<_> = options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(labels, ["One", "Two"]);
+    assert_eq!(options[1].group.as_deref(), Some("More"));
+    assert_eq!(options[1].value, "two");
+
+    let choose = |index| DriveInput::Choose { index };
+    let chose = driver.drive(&env.session, &tab, choose(1)).await.unwrap();
+    assert_eq!(chose, None);
+    let color = DriveInput::Color {
+        value: "#ABCDEF".into(),
+    };
+    driver.drive(&env.session, &tab, color).await.unwrap();
+    let id = &tab.0;
+    assert_eq!(
+        env.lines("drive_"),
+        [
+            format!("drive_down {id} 15,25 1"),
+            format!("drive_choose {id} 1"),
+            format!("drive_color {id} #abcdef"),
+        ]
+    );
+    // An option the page cannot choose leaves the person driving.
+    let refused = driver.drive(&env.session, &tab, choose(7)).await;
+    assert_eq!(code(refused), Some(ErrorCode::NotInteractable));
+    let refused = env
+        .agent()
+        .await
+        .navigate(&tab, "http://fixture.test/b")
+        .await;
+    assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+    let bad = DriveInput::Color {
+        value: "blue".into(),
+    };
+    let refused = driver.drive(&env.session, &tab, bad).await;
+    assert_eq!(code(refused), Some(ErrorCode::BadRequest));
+}
+
+#[tokio::test]
+async fn only_the_driver_chooses_and_a_choice_never_takes_the_tab() {
+    let env = start().await;
+    let tab = select_tab(&env).await;
+    let (mut driver, mut other) = (env.owner().await, env.owner().await);
+    let picks = || {
+        [
+            DriveInput::Choose { index: 0 },
+            DriveInput::Color {
+                value: "#000000".into(),
+            },
+        ]
+    };
+    // Nobody drives: a pick takes nothing.
+    for pick in picks() {
+        let refused = other.drive(&env.session, &tab, pick).await;
+        assert_eq!(code(refused), Some(ErrorCode::BadRequest));
+    }
+    driver
+        .drive(&env.session, &tab, down(1.0, 2.0))
+        .await
+        .unwrap();
+    // Another owner connection, or an agent, cannot pick for the person.
+    for pick in picks() {
+        let refused = other.drive(&env.session, &tab, pick).await;
+        assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+    }
+    let refused = env
+        .agent()
+        .await
+        .drive(&env.session, &tab, picks()[0].clone())
+        .await;
+    assert_eq!(code(refused), Some(ErrorCode::Forbidden));
+    // After the hand back, a late pick does not take the tab again.
+    driver.drive_end(&env.session, &tab).await.unwrap();
+    for pick in picks() {
+        let refused = driver.drive(&env.session, &tab, pick).await;
+        assert_eq!(code(refused), Some(ErrorCode::BadRequest));
+    }
+    env.agent()
+        .await
+        .navigate(&tab, "http://fixture.test/b")
+        .await
+        .unwrap();
+    let picked = |l: &String| l.starts_with("drive_choose") || l.starts_with("drive_color");
+    assert!(!env.log().iter().any(picked), "{:?}", env.log());
 }

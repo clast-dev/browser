@@ -1258,7 +1258,7 @@ the second click of a double-click), `wheel` at `x`, `y` by `delta_x`,
 `delta_y`, `down` at `x`, `y` (`count` 2 for a double-click's second press),
 `move` at `x`, `y` and `up` at `x`, `y` (`count` as `down`'s), `scale`,
 `text` (plain text where the page's focus is; it commits a
-composition), `key`, `compose`, `paste` or `copy`. A `down` leaves the left
+composition), `key`, `compose`, `paste`, `copy`, `choose` or `color`. A `down` leaves the left
 button pressed until `up`, and `move` with `pressed` drags it, so a press,
 moves and a release reach the page as one gesture: sliders, selections, HTML5
 drag and drop. The service releases a button still down when the tab is handed
@@ -1294,6 +1294,27 @@ with the page's selected text (the focused field's selection, else the
 document's; a password field copies nothing), and with `cut` deletes a
 selection in an editable field. Clipboard shortcuts are never a `key`: the
 client reads and writes its own clipboard (SDK: `Client::drive_copy`).
+
+Chromium draws a `<select>`'s menu in no frame, and a date or color picker in
+no screencast frame, so in a driven tab these popups stay closed. A `down` on
+a `<select>`, or an `ArrowUp` or `ArrowDown` key on a focused one, answers
+`popup` with its options (label, value, disabled, `<optgroup>` label), the
+index it shows and its box; the `click` or `up` on a color input answers
+`popup` with its `#rrggbb` value. The client shows its own control, then sends
+`choose` with the option's index or `color` with a `#rrggbb` value: the page
+gets the value with `input` and `change` events, as from a person's pick
+(untrusted events, as `select` sends for agents). A menu chooses once; a
+color picker takes colors until the next press. Like `move`, `choose` and
+`color` only continue a drive, and with no popup open they are
+`not_interactable`. A listbox (`multiple`, or `size` over 1), a customizable
+select and a select whose page prevents the press's default (its own
+dropdown) are left to the page. Date, time, month and week fields keep their
+picker closed and take `text` digit by digit as key presses, since they ignore
+inserted text. Popups in frames and a picker opened by the page's own
+`showPicker()` are not covered. The Mac shell shows a select's menu as a
+native menu over it, once the button is up, and a color input's picker as the
+system color panel, which closes on the next press or the hand-back.
+
 The first input takes the tab over for the connection as `takeover` does,
 with the same lease, events and refusals: the agent's call in flight
 finishes, a drag stops, then the input reaches the page once. Malformed

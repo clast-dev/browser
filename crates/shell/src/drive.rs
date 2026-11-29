@@ -3,7 +3,7 @@
 //! on, and how the input method's composition reaches the page (#14).
 //! Pure, so it is tested without a window.
 
-use clast_browser_sdk::DriveInput;
+use clast_browser_sdk::{DriveInput, PopupOption};
 
 /// The page point, in CSS pixels, under `point` of a view `view` points
 /// large that shows a viewport of `css` CSS pixels scaled to fit and
@@ -50,6 +50,88 @@ pub(crate) fn page_point_clamped(
         edge((point[0] - origin[0]) / scale, css[0]),
         edge((point[1] - origin[1]) / scale, css[1]),
     ])
+}
+
+/// Where the page box `bounds` (CSS pixels, `[x, y, width, height]`) shows
+/// in a view `view` points large drawing a `css` viewport as
+/// [`page_point`] has it: `[x, y, width, height]` in view points from the
+/// top left corner. `None` for a viewport without a size.
+pub(crate) fn view_rect(bounds: [f64; 4], view: [f64; 2], css: [f64; 2]) -> Option<[f64; 4]> {
+    if css[0] <= 0.0 || css[1] <= 0.0 {
+        return None;
+    }
+    let scale = (view[0] / css[0]).min(view[1] / css[1]);
+    let origin = [
+        (view[0] - css[0] * scale) / 2.0,
+        (view[1] - css[1] * scale) / 2.0,
+    ];
+    Some([
+        origin[0] + bounds[0] * scale,
+        origin[1] + bounds[1] * scale,
+        bounds[2] * scale,
+        bounds[3] * scale,
+    ])
+}
+
+/// One row of the native menu shown for a `<select>` (#15).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MenuRow {
+    /// An `<optgroup>`'s label: a heading, never chosen.
+    Group(String),
+    Option {
+        title: String,
+        /// The option's index in the select, for [`DriveInput::Choose`].
+        index: u32,
+        enabled: bool,
+        /// The option the select shows: checked.
+        chosen: bool,
+        /// Under a group heading: indented.
+        grouped: bool,
+    },
+}
+
+/// The menu for a select's options, as a Mac pop-up button shows one: each
+/// group's label as a heading before its options, which are indented.
+pub(crate) fn menu_rows(options: &[PopupOption], selected: Option<u32>) -> Vec<MenuRow> {
+    let mut rows = Vec::with_capacity(options.len());
+    let mut group = None;
+    for (index, option) in (0..).zip(options) {
+        if option.group != group {
+            group.clone_from(&option.group);
+            if let Some(label) = &group {
+                rows.push(MenuRow::Group(label.clone()));
+            }
+        }
+        rows.push(MenuRow::Option {
+            title: option.label.clone(),
+            index,
+            enabled: !option.disabled,
+            chosen: selected == Some(index),
+            grouped: group.is_some(),
+        });
+    }
+    rows
+}
+
+/// A color input's value, `#rrggbb`, for sRGB components from 0 to 1.
+pub(crate) fn color_value(rgb: [f64; 3]) -> String {
+    let byte = |c: f64| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        byte(rgb[0]),
+        byte(rgb[1]),
+        byte(rgb[2])
+    )
+}
+
+/// The sRGB components, from 0 to 1, of a color input's `#rrggbb` value.
+pub(crate) fn color_components(value: &str) -> Option<[f64; 3]> {
+    let hex = value.strip_prefix('#').filter(|h| h.len() == 6)?;
+    let channel = |i: usize| {
+        let byte = u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()?;
+        Some(f64::from(byte) / 255.0)
+    };
+    Some([channel(0)?, channel(2)?, channel(4)?])
 }
 
 /// The cursor the page shows under the pointer, as the view draws it: the
@@ -1001,5 +1083,71 @@ mod tests {
         assert_eq!(plan.due(), Some(2.0), "the next gesture asks again");
         plan.applied(2.0);
         assert_eq!(plan.due(), None);
+    }
+
+    #[test]
+    fn a_selects_options_map_to_menu_rows_with_group_headings() {
+        let option = |label: &str, disabled: bool, group: Option<&str>| PopupOption {
+            label: label.into(),
+            value: label.to_lowercase(),
+            disabled,
+            group: group.map(Into::into),
+        };
+        let options = [
+            option("Pick one", false, None),
+            option("Lemon", false, Some("Citrus")),
+            option("Lime", true, Some("Citrus")),
+            option("Quince", true, Some("Gone")),
+            option("Other", false, None),
+        ];
+        let row = |title: &str, index, enabled, chosen, grouped| MenuRow::Option {
+            title: title.into(),
+            index,
+            enabled,
+            chosen,
+            grouped,
+        };
+        assert_eq!(
+            menu_rows(&options, Some(1)),
+            [
+                row("Pick one", 0, true, false, false),
+                MenuRow::Group("Citrus".into()),
+                row("Lemon", 1, true, true, true),
+                row("Lime", 2, false, false, true),
+                MenuRow::Group("Gone".into()),
+                row("Quince", 3, false, false, true),
+                row("Other", 4, true, false, false),
+            ]
+        );
+        assert_eq!(menu_rows(&[], None), []);
+        let none_chosen = menu_rows(&options[..1], None);
+        assert_eq!(none_chosen, [row("Pick one", 0, true, false, false)]);
+    }
+
+    #[test]
+    fn a_page_box_maps_back_to_the_view_point_it_is_drawn_at() {
+        // An 800×600 viewport drawn at half size in a 400×400 view, with
+        // bars above and below.
+        let (view, css) = ([400.0, 400.0], [800.0, 600.0]);
+        let rect = view_rect([20.0, 100.0, 200.0, 30.0], view, css).unwrap();
+        assert_eq!(rect, [10.0, 100.0, 100.0, 15.0]);
+        // Its top left corner is the page point it came from.
+        assert_eq!(page_point([10.0, 100.0], view, css), Some([20.0, 100.0]));
+        assert_eq!(view_rect([0.0; 4], view, [0.0, 600.0]), None);
+    }
+
+    #[test]
+    fn a_color_inputs_value_round_trips_through_components() {
+        assert_eq!(color_value([0.0, 1.0, 0.2]), "#00ff33");
+        assert_eq!(color_value([-1.0, 2.0, 0.5]), "#00ff80", "clamped");
+        let parsed = color_components("#336699").unwrap();
+        assert_eq!(color_value(parsed), "#336699");
+        assert_eq!(
+            color_components("#ABCDEF").map(color_value).as_deref(),
+            Some("#abcdef")
+        );
+        for bad in ["", "336699", "#fff", "#12345g", "#1234567"] {
+            assert_eq!(color_components(bad), None, "{bad}");
+        }
     }
 }

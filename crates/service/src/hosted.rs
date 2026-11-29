@@ -8,10 +8,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use clast_browser_engine::{
-    Area, Carried, Chord, ConsoleMessage, Context, Described, Dialog, DriveInput, FrameStream,
-    HeldKey, Located, MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot, PointFrame,
-    Pointer, Recorded, Recording, ResponseBody, Result, Screenshot, SelectedOption, TabEvent,
-    TabId, TabInfo, TabObserver, TabStats, TraceSummary, UploadFile, Usage,
+    Area, Carried, Chord, ConsoleMessage, Context, Described, Dialog, DriveInput, Driven,
+    FrameStream, HeldKey, Located, MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot,
+    PointFrame, Pointer, Recorded, Recording, ResponseBody, Result, Screenshot, SelectedOption,
+    TabEvent, TabId, TabInfo, TabObserver, TabStats, TraceSummary, UploadFile, Usage,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -105,7 +105,7 @@ impl<C: Context> Context for Ctx<C> {
         trace_stop(tab: &TabId, out: &Path) -> TraceSummary;
         record_start(tab: &TabId, out: &Path) -> ();
         record_stop(tab: &TabId) -> Recording;
-        drive(tab: &TabId, input: &DriveInput) -> Option<String>;
+        drive(tab: &TabId, input: &DriveInput) -> Driven;
         frames(tab: &TabId) -> FrameStream;
         viewport(tab: &TabId) -> [f64; 2];
     }

@@ -10,6 +10,7 @@ mod movie;
 mod navigation;
 mod pick;
 mod pointer;
+mod popup;
 mod release;
 mod site_data;
 mod snapshot;
@@ -26,7 +27,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     Area, BodyContent, Capability, Carried, Chord, CloseReason, ConsoleMessage, Context, Described,
-    Dialog, DialogKind, DriveInput, ElementShot, Engine, EngineError, FrameStream, HeldKey,
+    Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine, EngineError, FrameStream, HeldKey,
     Located, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording,
     ResponseBody, Result, Screenshot, SelectedOption, StreamFrame, TabEvent, TabEventKind, TabId,
     TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, TraceSummary, UploadFile,
@@ -2038,6 +2039,66 @@ impl Shared {
         Ok(cursor.unwrap_or_else(|| "default".into()))
     }
 
+    /// The value `expression` evaluates to in the isolated world.
+    async fn in_world(&self, tab: &Tab, expression: &str) -> Result<Value> {
+        let context = self.isolated_world(tab).await?;
+        let params = json!({
+            "expression": expression,
+            "contextId": context,
+            "returnByValue": true,
+        });
+        match self.call(tab, "Runtime.evaluate", params).await {
+            Ok(reply) => Ok(reply.pointer("/result/value").cloned().unwrap_or_default()),
+            Err(e) => {
+                self.forget_world(tab).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The popup the press just sent kept closed ([`popup::TAKE`]). A page
+    /// that cannot be read opened none that this could tell.
+    async fn take_popup(&self, tab: &Tab) -> Driven {
+        match self.in_world(tab, popup::TAKE).await {
+            Ok(taken) => popup::parse(&taken).map_or(Driven::Done, Driven::Popup),
+            Err(_) => Driven::Done,
+        }
+    }
+
+    /// Sets the person's pick in the popup the last press answered.
+    async fn pick(&self, tab: &Tab, kind: &str, wanted: Value) -> Result<Driven> {
+        let call = format!("({})({}, {wanted})", popup::PICK, json!(kind));
+        let why = self.in_world(tab, &call).await?;
+        match why.as_str() {
+            Some("") => Ok(Driven::Done),
+            why => Err(EngineError::NotInteractable(
+                if kind == "select" {
+                    "the menu"
+                } else {
+                    "the color picker"
+                }
+                .into(),
+                why.unwrap_or("it could not be read").to_owned(),
+            )),
+        }
+    }
+
+    /// Types `text` into a focused date or time field key by key, as it
+    /// ignores inserted text ([`popup::TEMPORAL_FOCUS`]); false, sending
+    /// nothing, when the focus is no such field.
+    async fn type_temporal(&self, tab: &Tab, text: &str) -> Result<bool> {
+        if self.in_world(tab, popup::TEMPORAL_FOCUS).await.ok() != Some(Value::Bool(true)) {
+            return Ok(false);
+        }
+        for key in text.chars().map(String::from) {
+            let down = json!({ "type": "keyDown", "key": key, "text": key, "unmodifiedText": key });
+            self.dispatch_key(tab, down).await?;
+            self.dispatch_key(tab, json!({ "type": "keyUp", "key": key }))
+                .await?;
+        }
+        Ok(true)
+    }
+
     /// The element `expression` evaluates to in the isolated world, as a
     /// ref; `None` when it evaluates to no element. Once it found one, the
     /// boolean expression `more`, evaluated in the same world, says whether
@@ -3619,10 +3680,10 @@ impl Context for ChromiumContext {
         Ok(())
     }
 
-    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Option<String>> {
+    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
         if let DriveInput::Paste(text) = input {
             // It takes the tab's turn itself.
-            return self.paste(tab, None, text).await.map(|()| None);
+            return self.paste(tab, None, text).await.map(|()| Driven::Done);
         }
         if let DriveInput::Scale(scale) = input {
             let viewport = match scale {
@@ -3633,7 +3694,7 @@ impl Context for ChromiumContext {
             return self
                 .set_density(&tab, viewport, *scale)
                 .await
-                .map(|()| None);
+                .map(|()| Driven::Done);
         }
         let tab = self.tab(tab).await?;
         let busy = Arc::clone(&tab.busy).lock_owned().await;
@@ -3644,6 +3705,8 @@ impl Context for ChromiumContext {
                 let button = |kind| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": count });
                 self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
                     .await?;
+                // A page that cannot be read now has no popup to keep closed.
+                let _ = self.in_world(&tab, popup::ARM).await;
                 // A press is always followed by a release, so a dropped
                 // click never leaves the button down in the page.
                 let release = Undo::new(&self.cdp, &tab, mouse, button("mouseReleased"));
@@ -3652,6 +3715,7 @@ impl Context for ChromiumContext {
                 self.call(&tab, mouse, button("mouseReleased")).await?;
                 // A click commits a composition, as in a browser.
                 tab.composing.store(false, Ordering::Relaxed);
+                return Ok(self.take_popup(&tab).await);
             }
             DriveInput::Wheel([x, y], [dx, dy]) => {
                 let wheel =
@@ -3668,12 +3732,14 @@ impl Context for ChromiumContext {
                 // the press as a pointer's travel does.
                 self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
                     .await?;
+                let _ = self.in_world(&tab, popup::ARM).await;
                 let press = json!({
                     "type": "mousePressed", "x": x, "y": y,
                     "button": "left", "buttons": 1, "clickCount": count,
                 });
                 self.call(&tab, mouse, press).await?;
                 tab.composing.store(false, Ordering::Relaxed);
+                return Ok(self.take_popup(&tab).await);
             }
             DriveInput::Move {
                 at: [x, y],
@@ -3686,7 +3752,7 @@ impl Context for ChromiumContext {
                 });
                 self.call(&tab, mouse, moved).await?;
                 if !pressed {
-                    return self.cursor_at(&tab, [*x, *y]).await.map(Some);
+                    return self.cursor_at(&tab, [*x, *y]).await.map(Driven::Text);
                 }
             }
             DriveInput::Up { at: [x, y], count } => {
@@ -3699,19 +3765,34 @@ impl Context for ChromiumContext {
                 self.release_input(&tab, mouse, release).await?;
                 tab.pressed.store(false, Ordering::Relaxed);
                 tab.restyled.notify_one();
+                // A color input opens its picker on the click.
+                return Ok(self.take_popup(&tab).await);
             }
             DriveInput::Text(text) => {
-                self.call(&tab, "Input.insertText", json!({ "text": text }))
-                    .await?;
+                if !self.type_temporal(&tab, text).await? {
+                    self.call(&tab, "Input.insertText", json!({ "text": text }))
+                        .await?;
+                }
                 tab.composing.store(false, Ordering::Relaxed);
             }
             DriveInput::Key(chord) => {
-                return self.press_keys(&tab, chord, busy).await.map(|()| None);
+                // The arrows open a focused select's menu on a Mac.
+                let opens = ["ArrowDown", "ArrowUp"].contains(&chord.key.code.as_str());
+                if opens {
+                    let _ = self.in_world(&tab, popup::ARM).await;
+                }
+                self.press_keys(&tab, chord, busy).await?;
+                return Ok(match opens {
+                    true => self.take_popup(&tab).await,
+                    false => Driven::Done,
+                });
             }
+            DriveInput::Choose(index) => return self.pick(&tab, "select", json!(index)).await,
+            DriveInput::Color(value) => return self.pick(&tab, "color", json!(value)).await,
             DriveInput::Compose(text) => {
                 // Cancelling with none open would delete the selection.
                 if text.is_empty() && !tab.composing.load(Ordering::Relaxed) {
-                    return Ok(None);
+                    return Ok(Driven::Done);
                 }
                 // The caret stays at the composition's end, in UTF-16 units.
                 let end = text.encode_utf16().count();
@@ -3763,10 +3844,10 @@ impl Context for ChromiumContext {
                         Err(error) => return Err(error),
                     }
                 }
-                return Ok(Some(text));
+                return Ok(Driven::Text(text));
             }
         }
-        Ok(None)
+        Ok(Driven::Done)
     }
 
     async fn frames(&self, tab: &TabId) -> Result<FrameStream> {

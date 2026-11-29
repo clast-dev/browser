@@ -476,6 +476,49 @@ pub enum DriveInput {
     Copy {
         cut: bool,
     },
+    /// Chooses an option of the `<select>` of the last press's
+    /// [`Popup::Select`], by index, with `input` and `change` events.
+    Choose(u32),
+    /// Sets the color input of the last press's [`Popup::Color`] to a
+    /// `#rrggbb` value, with `input` and `change` events.
+    Color(String),
+}
+
+/// What [`Context::drive`] answers besides landing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Driven {
+    Done,
+    /// The copied text for [`DriveInput::Copy`]; the CSS cursor keyword
+    /// under the pointer for a hover ([`DriveInput::Move`] without
+    /// `pressed`).
+    Text(String),
+    /// The press would have opened a popup the frames do not show.
+    Popup(Popup),
+}
+
+/// A popup a person's press would have opened (#15), which the engine
+/// kept closed: its frames would not show it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Popup {
+    /// A `<select>`'s menu, its options in order and the index shown.
+    Select {
+        bounds: Bounds,
+        options: Vec<PopupOption>,
+        selected: Option<u32>,
+    },
+    /// A color input's picker at its `#rrggbb` value.
+    Color { bounds: Bounds, value: String },
+}
+
+/// One option of a [`Popup::Select`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PopupOption {
+    pub label: String,
+    pub value: String,
+    /// Disabled itself or by its `<optgroup>`.
+    pub disabled: bool,
+    /// The label of its `<optgroup>`.
+    pub group: Option<String>,
 }
 
 /// One frame of a tab's frame stream ([`Context::frames`]).
@@ -1105,15 +1148,16 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::Pointer)) }
     }
 
-    /// Sends a person's `input` to the tab's viewport once. Returns the
-    /// copied text for [`DriveInput::Copy`], the CSS cursor keyword under
-    /// the pointer for a hover ([`DriveInput::Move`] without `pressed`),
-    /// `None` for any other input.
+    /// Sends a person's `input` to the tab's viewport once ([`Driven`]). A
+    /// press, release or arrow key that would open a `<select>`'s menu or a
+    /// color picker keeps it closed and answers [`Driven::Popup`]; one that would
+    /// open a date or time picker keeps it closed too, and the field takes
+    /// typed digits instead.
     fn drive(
         &self,
         tab: &TabId,
         input: &DriveInput,
-    ) -> impl Future<Output = Result<Option<String>>> + Send {
+    ) -> impl Future<Output = Result<Driven>> + Send {
         let _ = (tab, input);
         async { Err(EngineError::Unsupported(Capability::Drive)) }
     }

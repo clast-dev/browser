@@ -1497,8 +1497,9 @@ pub enum Op {
     /// connection hands the tab back ([`Event::HandedBack`],
     /// `disconnected`). An engine without drive input answers
     /// [`ErrorCode::Unsupported`]. Answers [`Reply::Done`], or
-    /// [`Reply::Copied`] for [`DriveInput::Copy`] and [`Reply::Cursor`] for
-    /// a hover.
+    /// [`Reply::Copied`] for [`DriveInput::Copy`], [`Reply::Cursor`] for
+    /// a hover, and [`Reply::Popup`] for a press on a `<select>` or a color
+    /// input, whose own popup Chromium would draw in no frame (#15).
     Drive {
         session: String,
         tab: String,
@@ -2625,6 +2626,56 @@ pub enum DriveInput {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cut: bool,
     },
+    /// Chooses the option at `index` of the `<select>` whose menu the last
+    /// press answered with ([`Popup::Select`]), as a person's pick does:
+    /// the page gets `input` and `change`, unless it was already chosen.
+    /// A menu chooses once. Like `move`, it only continues a drive and
+    /// never takes the tab. With no menu open, or a disabled option, it is
+    /// [`ErrorCode::NotInteractable`].
+    Choose { index: u32 },
+    /// Sets the color input the last press answered with
+    /// ([`Popup::Color`]) to `value`, `#rrggbb`, with `input` and `change`
+    /// events. It may follow several times while the picker stays open,
+    /// and, like `choose`, never takes the tab.
+    Color { value: String },
+}
+
+/// A native control the page would have opened for a person's press
+/// (#15), which Chromium draws in no frame. The press answers with it
+/// ([`Reply::Popup`]) instead, the shell shows it, and
+/// [`DriveInput::Choose`] or [`DriveInput::Color`] sends the person's pick.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Popup {
+    /// A `<select>`'s menu: its options in order, and the index of the
+    /// one it shows, if any.
+    Select {
+        bounds: Bounds,
+        options: Vec<PopupOption>,
+        #[serde(default)]
+        selected: Option<u32>,
+    },
+    /// A color input's picker, at its value, `#rrggbb`.
+    Color { bounds: Bounds, value: String },
+}
+
+/// One option of a [`Popup::Select`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PopupOption {
+    pub label: String,
+    pub value: String,
+    /// Disabled itself or by its group: a person cannot choose it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    /// The label of the `<optgroup>` it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// Whether `value` is a color input's value, `#rrggbb`.
+fn is_hex_color(value: &str) -> bool {
+    value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The densest display [`DriveInput::Scale`] takes.
@@ -2719,9 +2770,14 @@ impl DriveInput {
             DriveInput::Text { .. } => Ok(()),
             DriveInput::Key { key } => check_drive_key(key),
             DriveInput::Paste { text } if text.is_empty() => Err("no text to paste".to_owned()),
-            DriveInput::Compose { .. } | DriveInput::Paste { .. } | DriveInput::Copy { .. } => {
-                Ok(())
+            DriveInput::Color { value } if !is_hex_color(value) => {
+                Err(format!("a color is #rrggbb, not {value:?}"))
             }
+            DriveInput::Compose { .. }
+            | DriveInput::Paste { .. }
+            | DriveInput::Copy { .. }
+            | DriveInput::Choose { .. }
+            | DriveInput::Color { .. } => Ok(()),
         }
     }
 }
@@ -2996,6 +3052,11 @@ pub enum Reply {
     /// knows and shows the arrow for the rest.
     Cursor {
         cursor: String,
+    },
+    /// The control a person's press would have opened in the page
+    /// ([`Popup`]), for the shell to show.
+    Popup {
+        popup: Popup,
     },
     /// The field's value after [`Op::Fill`]; the page may have changed it.
     Filled {
@@ -3778,6 +3839,43 @@ mod tests {
         let cut: DriveInput =
             serde_json::from_value(serde_json::json!({ "kind": "copy", "cut": true })).unwrap();
         assert_eq!(cut, DriveInput::Copy { cut: true });
+    }
+
+    #[test]
+    fn a_popup_reply_carries_the_menu_and_a_pick_is_checked() {
+        let reply: Reply = serde_json::from_value(serde_json::json!({
+            "kind": "popup",
+            "popup": {
+                "kind": "select",
+                "bounds": { "x": 1.0, "y": 2.0, "width": 3.0, "height": 4.0 },
+                "options": [
+                    { "label": "One", "value": "1" },
+                    { "label": "Two", "value": "2", "disabled": true, "group": "G" },
+                ],
+                "selected": 0,
+            },
+        }))
+        .unwrap();
+        let Reply::Popup {
+            popup: Popup::Select {
+                options, selected, ..
+            },
+        } = reply
+        else {
+            panic!("a select popup: {reply:?}");
+        };
+        assert_eq!(selected, Some(0));
+        assert_eq!(options[1].group.as_deref(), Some("G"));
+        assert!(options[1].disabled && !options[0].disabled);
+        assert_eq!(DriveInput::Choose { index: 3 }.check(), Ok(()));
+        for good in ["#00ff7F", "#123456"] {
+            let color = DriveInput::Color { value: good.into() };
+            assert_eq!(color.check(), Ok(()), "{good}");
+        }
+        for bad in ["", "red", "#fff", "#12345g", "0123456", "#1234567"] {
+            let color = DriveInput::Color { value: bad.into() };
+            assert!(color.check().is_err(), "{bad}");
+        }
     }
 
     /// Every idle clock (tab unloading, engine sleep, session settling)

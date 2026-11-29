@@ -1,0 +1,51 @@
+<!doctype html>
+<title>Drive popups</title>
+<style>
+	body {
+		margin: 0;
+	}
+	select,
+	input,
+	p {
+		position: absolute;
+		left: 20px;
+		width: 200px;
+		height: 30px;
+		margin: 0;
+	}
+</style>
+<select id="s" aria-label="Fruit" style="top: 20px">
+	<option value="">Pick one</option>
+	<option value="apple" selected>Apple</option>
+	<optgroup label="Citrus">
+		<option value="lemon">Lemon</option>
+		<option value="lime" disabled>Lime</option>
+	</optgroup>
+	<optgroup label="Gone" disabled>
+		<option value="quince">Quince</option>
+	</optgroup>
+</select>
+<select id="custom" aria-label="Custom" style="top: 70px">
+	<option>Own</option>
+	<option>Menu</option>
+</select>
+<select id="multi" aria-label="Many" multiple size="3" style="top: 120px; height: 60px">
+	<option>A</option>
+	<option>B</option>
+	<option>C</option>
+</select>
+<input id="d" type="date" aria-label="Day" style="top: 200px" />
+<input id="c" type="color" aria-label="Tint" value="#000000" style="top: 250px; width: 60px" />
+<p id="log" style="top: 300px; width: 760px">log:</p>
+<script>
+	const line = document.getElementById('log');
+	const log = (entry) => (line.textContent += ' ' + entry);
+	// The page's own dropdown: it keeps the native menu closed itself.
+	document.getElementById('custom').addEventListener('mousedown', (e) => e.preventDefault());
+	for (const id of ['s', 'custom', 'multi', 'd', 'c']) {
+		const el = document.getElementById(id);
+		for (const type of ['mousedown', 'click', 'focus', 'input', 'change']) {
+			el.addEventListener(type, () => log(`${id}:${type}=${el.value}`));
+		}
+	}
+</script>

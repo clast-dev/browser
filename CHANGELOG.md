@@ -53,6 +53,11 @@ this repository existed; its full history is in `git log`.
   follows the page (hand over a link, text cursor over a field), trackpad
   scrolling with momentum is forwarded, and frames are sharp on a Retina
   display.
+- In a driven Chromium tab a `<select>` opens a native menu in the Mac shell
+  and the pick reaches the page, a color input opens the system color panel,
+  and date and time fields take typed digits. Chromium's own popups for them
+  would show in no frame. The protocol's `drive` answers `popup` and takes
+  `choose` and `color`.
 
 ### macOS app
 

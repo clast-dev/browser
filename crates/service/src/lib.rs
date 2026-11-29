@@ -3801,13 +3801,17 @@ impl<E: Engine> Service<E> {
         if let Some(composing) = composing {
             lock(&self.open).composing = composing;
         }
+        use clast_browser_engine::Driven as R;
         Ok(match reply {
-            Some(cursor) if hover => Reply::Cursor { cursor },
+            R::Text(cursor) if hover => Reply::Cursor { cursor },
             _ if hover => Reply::Cursor {
                 cursor: "default".into(),
             },
-            Some(text) => Reply::Copied { text },
-            None => Reply::Done,
+            R::Text(text) => Reply::Copied { text },
+            R::Popup(popup) => Reply::Popup {
+                popup: client_popup(popup),
+            },
+            R::Done => Reply::Done,
         })
     }
 
@@ -5462,7 +5466,7 @@ fn continues(input: &clast_browser_engine::DriveInput) -> bool {
     use clast_browser_engine::DriveInput as D;
     matches!(
         input,
-        D::Move { .. } | D::Up { .. } | D::Wheel(..) | D::Scale(_)
+        D::Move { .. } | D::Up { .. } | D::Wheel(..) | D::Scale(_) | D::Choose(_) | D::Color(_)
     )
 }
 
@@ -5673,7 +5677,44 @@ fn drive_input(input: &DriveInput) -> Result<clast_browser_engine::DriveInput, E
         DriveInput::Compose { text } => D::Compose(text.clone()),
         DriveInput::Paste { text } => D::Paste(text.clone()),
         DriveInput::Copy { cut } => D::Copy { cut: *cut },
+        DriveInput::Choose { index } => D::Choose(*index),
+        DriveInput::Color { value } => D::Color(value.to_ascii_lowercase()),
     })
+}
+
+/// The engine's popup as clients see it.
+fn client_popup(popup: clast_browser_engine::Popup) -> clast_browser_protocol::Popup {
+    use clast_browser_engine::Popup as P;
+    use clast_browser_protocol::{Popup, PopupOption};
+    let bounds = |b: clast_browser_engine::Bounds| Bounds {
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+    };
+    match popup {
+        P::Select {
+            bounds: b,
+            options,
+            selected,
+        } => Popup::Select {
+            bounds: bounds(b),
+            options: options
+                .into_iter()
+                .map(|o| PopupOption {
+                    label: o.label,
+                    value: o.value,
+                    disabled: o.disabled,
+                    group: o.group,
+                })
+                .collect(),
+            selected,
+        },
+        P::Color { bounds: b, value } => Popup::Color {
+            bounds: bounds(b),
+            value,
+        },
+    }
 }
 
 /// Sends `pointer` to the element behind `r` in `tab` (`client` to clients).
