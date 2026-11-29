@@ -296,6 +296,10 @@ impl Pairing {
         self.state().grants.get(id).map(|g| g.revoked.subscribe())
     }
 
+    pub(crate) fn name(&self, id: &str) -> Option<String> {
+        self.state().grants.get(id).map(|g| g.name.clone())
+    }
+
     pub(crate) fn grants(&self) -> Vec<GrantEntry> {
         let st = self.state();
         let mut grants: Vec<GrantEntry> = st

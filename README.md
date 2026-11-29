@@ -547,6 +547,11 @@ wins over `CLAST_BROWSER_MODE` and cannot be combined with `--engine`.
 `CLAST_BROWSER_ENGINE` applies when visible mode is off. A configured token
 or a resumed harness session still takes precedence.
 
+After an agent joins, its first new tab is selected and the window appears if
+needed, without taking keyboard focus. The app posts an “opened a visible
+tab” notification you can click to show that tab. If you are in a fullscreen
+app or the window is on another Space, the app only notifies you.
+
 `--engine` takes `auto`, `chromium`, `webkit`, or `firefox`. The flag wins over
 `CLAST_BROWSER_ENGINE`. For a new workspace, `auto` uses WebKit on macOS and
 Chromium on Linux and Windows, including headless sessions. WebKit needs the

@@ -1,6 +1,5 @@
-//! Telling the person an agent needs them (#11): one alert per open
-//! `request_human`, as a system notification when the person allows them,
-//! otherwise as a banner in the browser window.
+//! Tell the person about agent requests and newly visible tabs as system
+//! notifications, or as banners when notifications are unavailable.
 
 use std::collections::HashSet;
 
@@ -9,20 +8,62 @@ use clast_browser_sdk::{BrowserMode, SessionInfo, SessionState};
 use crate::sessions::{self, Row};
 use crate::status::reason;
 
-/// One request for the person, worded for a notification or a banner.
+/// An alert worded for a notification or a banner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
     pub session: String,
     pub tab: String,
-    pub request: String,
-    /// "<glyph> <session> needs you: <reason>".
+    /// A request id, or none for an agent's first visible tab.
+    pub request: Option<String>,
     pub text: String,
 }
 
 impl Alert {
-    /// Unique per request: request ids are unique within a session.
     pub fn id(&self) -> String {
-        format!("{}/{}", self.session, self.request)
+        match &self.request {
+            Some(request) => format!("{}/{request}", self.session),
+            None => format!("visible/{}/{}", self.session, self.tab),
+        }
+    }
+
+    pub fn visible_tab(session: String, tab: String, name: &str) -> Self {
+        Self {
+            session,
+            tab,
+            request: None,
+            text: format!("{name} opened a visible tab"),
+        }
+    }
+}
+
+/// What the active Space allows the window to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowVisibility {
+    /// In another Space, under a fullscreen app, or no native window.
+    Unavailable,
+    Visible,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstTab {
+    Notify,
+    Select,
+    ShowAndSelect,
+}
+
+/// One first tab per approved grant in this window, even across the agent's
+/// reconnects and after its first tab closes.
+#[derive(Default)]
+pub struct AgentTabs(HashSet<String>);
+
+impl AgentTabs {
+    pub fn opened(&mut self, grant: String, window: WindowVisibility) -> Option<FirstTab> {
+        self.0.insert(grant).then_some(match window {
+            WindowVisibility::Unavailable => FirstTab::Notify,
+            WindowVisibility::Visible => FirstTab::Select,
+            WindowVisibility::Hidden => FirstTab::ShowAndSelect,
+        })
     }
 }
 
@@ -95,7 +136,7 @@ impl Alerts {
         let mut steps: Vec<Step> = ended.into_iter().map(Step::Withdraw).collect();
         self.told.retain(|id| open.iter().any(|a| a.id() == *id));
         self.held
-            .retain(|held| open.iter().any(|a| a.id() == held.id()));
+            .retain(|held| held.request.is_none() || open.iter().any(|a| a.id() == held.id()));
         for alert in open {
             if self.told.insert(alert.id()) {
                 steps.extend(self.deliver(alert));
@@ -113,7 +154,7 @@ impl Alerts {
             .collect()
     }
 
-    fn deliver(&mut self, alert: Alert) -> Vec<Step> {
+    pub fn deliver(&mut self, alert: Alert) -> Vec<Step> {
         match &self.permission {
             Permission::Granted => vec![Step::Notify(alert)],
             Permission::Unavailable(_) => vec![Step::Banner(alert)],
@@ -139,7 +180,7 @@ fn open_requests(sessions: &[SessionInfo]) -> Vec<Alert> {
             session.human_requests.iter().map(move |request| Alert {
                 session: session.id.clone(),
                 tab: request.tab.clone(),
-                request: request.request.clone(),
+                request: Some(request.request.clone()),
                 text: format!("{name} needs you: {}", reason(request.reason)),
             })
         })
@@ -161,6 +202,18 @@ pub enum Target {
     /// A request id, whose tab the session list names. A notification
     /// clicked after the app restarted knows only that.
     Request(String),
+}
+
+/// Convert a notification's identifier to the session and tab or request
+/// it names. Keep existing request identifiers readable.
+pub fn notification_target(id: &str) -> Option<(&str, Target)> {
+    if let Some(visible) = id.strip_prefix("visible/") {
+        let (session, tab) = visible.rsplit_once('/')?;
+        Some((session, Target::Tab(tab.to_owned())))
+    } else {
+        let (session, request) = id.rsplit_once('/')?;
+        Some((session, Target::Request(request.to_owned())))
+    }
 }
 
 /// The tab `target` names in `session`; none when its request ended.
@@ -265,7 +318,7 @@ mod tests {
             [Step::Notify(Alert {
                 session: "w1".into(),
                 tab: "t1".into(),
-                request: "h1".into(),
+                request: Some("h1".into()),
                 text: "Ab w1 needs you: sign in".into(),
             })]
         );
@@ -326,6 +379,46 @@ mod tests {
         alerts.update(&[session("w1", "headless", &[("t1", "h1")])]);
         alerts.update(&[session("w1", "headless", &[])]);
         assert_eq!(alerts.set_permission(Permission::Granted), []);
+    }
+
+    #[test]
+    fn each_grant_gets_one_first_tab_decision() {
+        let mut tabs = AgentTabs::default();
+        for (grant, visibility, expected) in [
+            ("g1", WindowVisibility::Hidden, FirstTab::ShowAndSelect),
+            ("g2", WindowVisibility::Visible, FirstTab::Select),
+            ("g3", WindowVisibility::Unavailable, FirstTab::Notify),
+        ] {
+            assert_eq!(tabs.opened(grant.into(), visibility), Some(expected));
+            assert_eq!(tabs.opened(grant.into(), WindowVisibility::Hidden), None);
+        }
+        assert_eq!(
+            AgentTabs::default().opened("g1".into(), WindowVisibility::Hidden),
+            Some(FirstTab::ShowAndSelect)
+        );
+    }
+
+    #[test]
+    fn visible_tab_alert_survives_request_polling_and_targets_the_tab() {
+        let mut alerts = Alerts::default();
+        let alert = Alert::visible_tab("w1".into(), "t1".into(), "Example agent");
+        assert_eq!(alert.text, "Example agent opened a visible tab");
+        assert_eq!(alerts.deliver(alert.clone()), [Step::Ask]);
+        assert!(alerts.update(&[]).is_empty());
+        assert_eq!(
+            alerts.set_permission(Permission::Granted),
+            [Step::Notify(alert.clone())]
+        );
+        assert_eq!(
+            notification_target(&alert.id()),
+            Some(("w1", Target::Tab("t1".into())))
+        );
+        assert_eq!(
+            notification_target("w1/h1"),
+            Some(("w1", Target::Request("h1".into())))
+        );
+        let mut dev = Alerts::new(Permission::Unavailable("no bundle id".into()));
+        assert_eq!(dev.deliver(alert.clone()), [Step::Banner(alert)]);
     }
 
     #[test]

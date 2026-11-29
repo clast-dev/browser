@@ -15,7 +15,7 @@ use block2::RcBlock;
 use clast_browser_sdk::{
     Client, Endpoint, HumanReason, SessionInfo, SessionState, Tab, WorkspaceEngine,
 };
-use clast_browser_shell::alerts::{Alerts, Permission, Step, Target};
+use clast_browser_shell::alerts::{Alerts, Permission, Step, Target, notification_target};
 use clast_browser_shell::instance::{Claim, Request, claim};
 use clast_browser_shell::{Shell, host_workspace, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
@@ -1149,9 +1149,10 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     };
     // A click names only "<session>/<request>", as after an app restart:
     // the request's tab comes from a fresh session list.
-    let (session, request) = (alert.session.clone(), alert.request.clone());
+    let id = alert.id();
+    let (session, target) = notification_target(&id).unwrap();
     env.act(cx, |shell, cx| {
-        shell.reveal_request(session, Target::Request(request), cx)
+        shell.reveal_request(session.to_owned(), target, cx)
     });
     let want = (first.clone(), tab.clone());
     wait_for(

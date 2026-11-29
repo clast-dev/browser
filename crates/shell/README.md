@@ -19,6 +19,17 @@ service asks the shell to open a window without taking focus. It starts the
 shell with `--background` if needed. Once the window is ready, the existing
 join flow applies.
 
+The first tab opened through each approved grant selects that tab and, if
+needed, brings the window onscreen without taking keyboard focus. Later tabs
+from the same grant just join the tab list, even if the agent reconnects.
+Click the “opened a visible tab” notification to activate the app on that
+tab. If notifications are unavailable, **Show** in the window selects it.
+The app only notifies when AppKit reports that ordering the window would put
+it outside the active Space, or the foreground app's system presentation
+options indicate fullscreen or hide both the Dock and menu bar. Those flags
+are a heuristic for fullscreen, so an app with a custom fullscreen mode may
+be detected only by the Space check.
+
 If the token is not a hosted workspace's host token, or the workspace has a
 live host, the shell explains the refusal. Choose **Open Fresh Hosted Workspace**
 to start over in the same window when the service's state directory is
@@ -333,6 +344,11 @@ Leave `CLAST_NATIVE_FOCUS_TESTS` unset for agent runs. Each suite watches
 workspace activation notifications and fails if its own process becomes
 frontmost. For a hands-on check, set `CLAST_NATIVE_FOCUS_TESTS=1` to also run
 the key-window and menu checks on an idle desktop.
+
+The `menu_bar` suite checks that the first approved agent tab selects itself
+in an ordered-out or minimized window without making the window key or
+changing the frontmost app. Reconnecting under the same grant and opening
+another tab leaves the window hidden.
 
 The test launches the shell's GPUI window with no workspace token. A second
 SDK client navigates and clicks in the visible tab, and the test checks the

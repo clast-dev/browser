@@ -42,10 +42,15 @@ use gpui_component::{
     input::{Copy, Cut, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo},
 };
 use gpui_kit_assets::IconName;
-use objc2::{MainThreadMarker, runtime::ProtocolObject, sel};
-use objc2_app_kit::{NSApplication, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString};
+use objc2::{MainThreadMarker, MainThreadOnly as _, runtime::ProtocolObject, sel};
+use objc2_app_kit::{
+    NSApplication, NSApplicationPresentationOptions, NSPasteboard, NSPasteboardItem,
+    NSPasteboardTypeString, NSWindow, NSWindowOcclusionState,
+};
 use objc2_foundation::{NSArray, NSData, NSString};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+
+use crate::alerts::{AgentTabs, Alert, FirstTab, WindowVisibility};
 
 pub use self::engine_host::host as host_workspace;
 pub use self::menu_bar::{EndpointSource, open_browser, open_settings, run_app};
@@ -56,7 +61,7 @@ use self::{
     history::{HistoryCommand, HistoryReply, HistoryUi},
     idle::{MemoryPressure, Sweep},
     notes::NotesUi,
-    page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
+    page_slot::{FocusMonitor, PageSlot, chrome_has_focus, chrome_view, focus_chrome},
     pairing::{JOINED_NOTICE_FOR, PairingCommand, PairingUi, PairingUpdate},
     sessions::{SessionCommand, SessionsUi},
     show::{GuestSlot, Showing},
@@ -144,9 +149,19 @@ enum Update {
     Changed(Frame),
     PickerChanged(Tab, Option<PickerState>),
     Pairing(PairingUpdate),
+    PairedTabOpened {
+        tab: Tab,
+        grant: String,
+        name: String,
+    },
     Selected(Frame),
     /// An agent's `select_tab` changed the shown tab: focus stays put.
     SelectedByAgent(Frame),
+    /// The first tab an approved agent opened in this window.
+    OpenedByAgent {
+        frame: Frame,
+        show: bool,
+    },
     Finished(Frame, Option<String>),
     ViewChanged(Option<Tab>),
     /// The person signed in on the tab's page (#102).
@@ -183,6 +198,10 @@ impl Drop for StatsRead {
 enum Command {
     Browser(Action),
     Pairing(PairingCommand),
+    SelectOpenedTab {
+        tab: Tab,
+        show: bool,
+    },
     /// Read the service's effective settings for the settings view.
     Settings,
     Sessions(SessionCommand),
@@ -329,6 +348,22 @@ async fn drive(
                     let action = match action {
                         None => return Ok(None),
                         Some(Command::Browser(action)) => action,
+                        Some(Command::SelectOpenedTab { tab, show }) => {
+                            if !session.select_now(&tab) {
+                                // The operation's event can reach the host
+                                // before the engine's regular TabOpened.
+                                session.frame.replace_tabs(session.requests.list_tabs().await?);
+                                if !session.select_now(&tab) {
+                                    continue;
+                                }
+                            }
+                            sweep = None;
+                            let frame = session.frame().clone();
+                            if updates.send(Update::OpenedByAgent { frame, show }).await.is_err() {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
                         Some(Command::Restart) => {
                             let reopen = Reopen::of(session.frame());
                             // The service ends this workspace with it, so
@@ -481,6 +516,9 @@ async fn drive(
                         }
                         SessionEvent::Browser(Event::Joined { name, .. }) => {
                             Update::Pairing(PairingUpdate::Joined(name))
+                        }
+                        SessionEvent::Browser(Event::PairedTabOpened { tab, grant, name }) => {
+                            Update::PairedTabOpened { tab: Tab(tab), grant, name }
                         }
                         SessionEvent::Browser(Event::Picked { tab, .. } | Event::PickCancelled { tab }) => {
                             let tab = Tab(tab);
@@ -637,6 +675,7 @@ pub struct Shell {
     notes: NotesUi,
     activity: ActivityUi,
     pairing: PairingUi,
+    agent_tabs: AgentTabs,
     wake_on_selection: bool,
     focus_page_on_mount: bool,
     page_should_have_focus: bool,
@@ -807,6 +846,7 @@ impl Shell {
             notes: NotesUi::default(),
             activity: ActivityUi::default(),
             pairing: PairingUi::default(),
+            agent_tabs: AgentTabs::default(),
             wake_on_selection: false,
             focus_page_on_mount: false,
             page_should_have_focus: false,
@@ -950,6 +990,8 @@ impl Shell {
         self.page.retain_inspectable(|_| false);
         self.notes = NotesUi::default();
         self.pairing = PairingUi::default();
+        self.agent_tabs = AgentTabs::default();
+        self.workspace = None;
         self.sessions.list = None;
         self.sessions.stats = None;
         // The connection's end took the stream with it, and the sessions
@@ -1126,9 +1168,49 @@ impl Shell {
         }
     }
 
+    fn paired_tab_opened(
+        &mut self,
+        tab: Tab,
+        grant: String,
+        name: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let native = chrome_view(window).and_then(|view| view.window());
+        let visibility = native
+            .as_deref()
+            .map_or(WindowVisibility::Unavailable, window_visibility);
+        let Some(first) = self.agent_tabs.opened(grant, visibility) else {
+            return;
+        };
+
+        menu_bar::post_alert(cx, Alert::visible_tab(workspace, tab.0.clone(), name));
+        if first == FirstTab::Notify {
+            return;
+        }
+        let show = first == FirstTab::ShowAndSelect;
+        if let Err(mpsc::error::TrySendError::Full(command)) = self
+            .actions
+            .try_send(Command::SelectOpenedTab { tab, show })
+        {
+            let actions = self.actions.clone();
+            cx.spawn(async move |_, _| {
+                let _ = actions.send(command).await;
+            })
+            .detach();
+        }
+    }
+
     fn update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         let selected_from_chrome = matches!(&update, Update::Selected(_));
-        let selected_by_agent = matches!(&update, Update::SelectedByAgent(_));
+        let selected_by_agent = matches!(
+            &update,
+            Update::SelectedByAgent(_) | Update::OpenedByAgent { .. }
+        );
+        let show = matches!(&update, Update::OpenedByAgent { show: true, .. });
         if selected_from_chrome || selected_by_agent {
             self.wake_on_selection = true;
         }
@@ -1148,6 +1230,15 @@ impl Shell {
             }
             Update::Changed(frame) | Update::Selected(frame) | Update::SelectedByAgent(frame) => {
                 frame
+            }
+            Update::OpenedByAgent { frame, .. } => {
+                self.settings = None;
+                self.stop_watching(cx);
+                frame
+            }
+            Update::PairedTabOpened { tab, grant, name } => {
+                self.paired_tab_opened(tab, grant, &name, window, cx);
+                return;
             }
             Update::Pairing(update) => {
                 let joined = matches!(update, PairingUpdate::Joined(_));
@@ -1320,6 +1411,12 @@ impl Shell {
             focus.focus(window, cx);
         }
         self.wake_selected_tab(cx);
+        if show
+            && let Some(native) = chrome_view(window).and_then(|view| view.window())
+            && window_visibility(&native) == WindowVisibility::Hidden
+        {
+            show_inactive(&native);
+        }
         cx.notify();
     }
 
@@ -2060,6 +2157,43 @@ impl Render for Shell {
                     ),
             )
     }
+}
+
+fn window_visibility(window: &NSWindow) -> WindowVisibility {
+    let app = NSApplication::sharedApplication(window.mtm());
+    let presentation = app.currentSystemPresentationOptions();
+    // AppKit knows where a hidden window would land. The active app's
+    // presentation flags also catch fullscreen on a different display.
+    if !window.isOnActiveSpace()
+        || presentation.contains(NSApplicationPresentationOptions::FullScreen)
+        || presentation.contains(
+            NSApplicationPresentationOptions::HideDock
+                | NSApplicationPresentationOptions::HideMenuBar,
+        )
+    {
+        WindowVisibility::Unavailable
+    } else if app.isHidden()
+        || window.isMiniaturized()
+        || !window.isVisible()
+        || !window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible)
+    {
+        WindowVisibility::Hidden
+    } else {
+        WindowVisibility::Visible
+    }
+}
+
+fn show_inactive(window: &NSWindow) {
+    let app = NSApplication::sharedApplication(window.mtm());
+    if app.isHidden() {
+        app.unhideWithoutActivation();
+    }
+    if window.isMiniaturized() {
+        window.deminiaturize(None);
+    }
+    window.orderFrontRegardless();
 }
 
 /// Open the native browser shell and start connecting to the service.
@@ -2808,6 +2942,48 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("allow-join").is_none());
+    }
+
+    #[gpui::test]
+    fn a_first_paired_tab_on_an_unavailable_window_does_not_select_later_tabs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(4);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.workspace = Some("workspace".into());
+                shell.frame.opened(Tab("original".into()));
+                let mut frame = shell.frame.clone();
+                for tab in ["first", "second"] {
+                    let tab = Tab(tab.into());
+                    frame.opened(tab.clone());
+                    shell.update(Update::Changed(frame.clone()), window, cx);
+                    shell.update(
+                        Update::PairedTabOpened {
+                            tab,
+                            grant: "grant".into(),
+                            name: "MCP agent".into(),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                assert_eq!(shell.frame.tabs().len(), 3);
+                assert_eq!(shell.frame.active().unwrap().tab.0, "original");
+                assert_eq!(
+                    shell
+                        .agent_tabs
+                        .opened("grant".into(), WindowVisibility::Hidden),
+                    None
+                );
+            });
+        });
+        assert!(commands.try_recv().is_err(), "no selection was queued");
     }
 
     #[gpui::test]

@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use clast_browser_sdk::{Endpoint, ErrorCode};
+use clast_browser_sdk::{Client, Endpoint, ErrorCode, Tab};
 use clast_browser_shell::instance::{Claim, Request, claim};
-use clast_browser_shell::{EndpointSource, ShellAssets, open_settings, run_app};
+use clast_browser_shell::{EndpointSource, Shell, ShellAssets, open_settings, run_app};
 use gpui::{AnyWindowHandle, AsyncApp};
+use gpui_component::Root;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSWorkspace};
+use objc2_foundation::NSString;
 
 fn policy() -> NSApplicationActivationPolicy {
     NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).activationPolicy()
@@ -93,6 +95,136 @@ async fn profile_host_is_registered(runtime: &tokio::runtime::Handle, endpoint: 
         .expect("the app registers as the profile host with no window open");
 }
 
+async fn first_agent_tab_keeps_keyboard_focus(
+    cx: &mut AsyncApp,
+    runtime: &tokio::runtime::Handle,
+    endpoint: &Endpoint,
+    window: AnyWindowHandle,
+) {
+    let window = window.downcast::<Root>().unwrap();
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let title = NSString::from_str("Clast Browser");
+    let native = app
+        .windows()
+        .to_vec()
+        .into_iter()
+        .find(|window| window.title() == title)
+        .expect("the browser NSWindow");
+    let join = || {
+        let socket = endpoint.socket.clone();
+        runtime.spawn(async move {
+            let mut pairing = Client::pair(&socket).await.unwrap();
+            let workspace = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(workspace) = pairing
+                        .list_joinable()
+                        .await
+                        .unwrap()
+                        .workspaces
+                        .into_iter()
+                        .next()
+                    {
+                        break workspace;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the new shell window is joinable");
+            pairing
+                .request_join(&workspace.workspace, "Example MCP agent")
+                .await
+                .unwrap()
+        })
+    };
+    let grant = join().await.unwrap();
+    let frontmost = frontmost_pid();
+    assert!(frontmost.is_some_and(|pid| pid != std::process::id() as i32));
+    let key = app.keyWindow();
+    native.orderOut(None);
+    assert!(!native.isVisible());
+    assert!(
+        native.isOnActiveSpace(),
+        "the test window must be on the active Space"
+    );
+
+    let open = |token: &str| {
+        let socket = endpoint.socket.clone();
+        let token = token.to_owned();
+        runtime.spawn(async move {
+            Client::connect(&socket, &token)
+                .await
+                .unwrap()
+                .open_tab(None)
+                .await
+                .unwrap()
+        })
+    };
+    let active_and_listed = |cx: &mut AsyncApp, tab: &Tab| {
+        window
+            .update(cx, |root, _, cx| {
+                let shell = root.view().clone().downcast::<Shell>().unwrap();
+                let frame = shell.read(cx).frame();
+                let listed = frame.tabs().iter().any(|item| &item.tab == tab);
+                (listed, frame.active().is_some_and(|item| &item.tab == tab))
+            })
+            .unwrap()
+    };
+
+    let first = open(&grant.token).await.unwrap();
+    wait_for(cx, "the first agent tab to be visible and selected", |cx| {
+        (native.isVisible() && active_and_listed(cx, &first) == (true, true)).then_some(())
+    })
+    .await;
+    assert_eq!(frontmost_pid(), frontmost, "the frontmost app is unchanged");
+    assert_eq!(app.keyWindow(), key, "the shell's key window is unchanged");
+    assert!(
+        !native.isKeyWindow(),
+        "the reordered browser window is non-key"
+    );
+
+    native.orderOut(None);
+    let second = open(&grant.token).await.unwrap();
+    wait_for(cx, "the later tab to be listed", |cx| {
+        active_and_listed(cx, &second).0.then_some(())
+    })
+    .await;
+    // Let the shell consume the paired event too, which may follow TabOpened.
+    delay(cx, Duration::from_millis(300)).await;
+    assert!(
+        !native.isVisible(),
+        "a reconnect under the grant does not re-show the window"
+    );
+    assert_eq!(active_and_listed(cx, &first), (true, true));
+    assert_eq!(frontmost_pid(), frontmost);
+    assert_eq!(app.keyWindow(), key);
+    println!("ok first approved agent tab is selected and shown non-key; later tab stays hidden");
+
+    let other_grant = join().await.unwrap();
+    native.orderFrontRegardless();
+    native.miniaturize(None);
+    wait_for(cx, "the browser window to minimize", |_| {
+        native.isMiniaturized().then_some(())
+    })
+    .await;
+    let other_tab = open(&other_grant.token).await.unwrap();
+    wait_for(
+        cx,
+        "a different grant to restore and select its first tab",
+        |cx| {
+            (native.isVisible()
+                && !native.isMiniaturized()
+                && active_and_listed(cx, &other_tab) == (true, true))
+                .then_some(())
+        },
+    )
+    .await;
+    assert_eq!(frontmost_pid(), frontmost);
+    assert_eq!(app.keyWindow(), key);
+    assert!(!native.isKeyWindow());
+    println!("ok a different grant restores the minimized window without taking focus");
+}
+
 async fn background_app_lives_in_the_menu_bar(
     cx: &mut AsyncApp,
     runtime: &tokio::runtime::Handle,
@@ -140,6 +272,8 @@ async fn background_app_lives_in_the_menu_bar(
     launch_again(runtime, dir, Request::Open { activate: false }).await;
     let window = wait_for(cx, "a window opened from the menu bar", first_window).await;
     assert_eq!(frontmost_pid(), frontmost, "the frontmost app is unchanged");
+
+    first_agent_tab_keeps_keyboard_focus(cx, runtime, endpoint, window).await;
 
     // Settings… shows the settings view in the open window, and choosing
     // it again keeps the view open rather than closing it.

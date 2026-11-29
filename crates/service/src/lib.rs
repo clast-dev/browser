@@ -1321,7 +1321,8 @@ impl<E: Engine> Service<E> {
                             event:
                                 Event::JoinRequested { .. }
                                 | Event::JoinEnded { .. }
-                                | Event::Joined { .. },
+                                | Event::Joined { .. }
+                                | Event::PairedTabOpened { .. },
                             ..
                         }) if !host => continue,
                         Ok(e) => e.event,
@@ -2891,6 +2892,15 @@ impl<E: Engine> Service<E> {
             lock(&ws.tabs).closed_by_person(&tab);
         }
         let result = result.map(|reply| client_tabs(reply, epoch, &ws.id));
+        if let (Access::Paired(grant), Ok(Reply::Tab { tab })) = (access, &result)
+            && let Some(name) = ws.pairing.name(grant)
+        {
+            ws.events.send(Event::PairedTabOpened {
+                tab: tab.clone(),
+                grant: grant.clone(),
+                name,
+            });
+        }
         let reloaded = page
             .zip(reload)
             .map(|(tab, url)| Notice::Reloaded { tab, url });
