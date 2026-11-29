@@ -72,7 +72,7 @@ impl Shell {
                 .iter()
                 .any(|s| s.id == showing.session && s.open_tabs.contains(&showing.tab.0))
         {
-            self.showing = None;
+            self.stop_showing();
         }
         self.expire_ended();
         self.try_reveal(cx);

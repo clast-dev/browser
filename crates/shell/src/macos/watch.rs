@@ -821,7 +821,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        self.showing = None;
+        self.stop_showing();
         let slot = Arc::new(FrameSlot::default());
         let (stop, stopped) = oneshot::channel();
         let (drive, inputs) = mpsc::unbounded_channel();
@@ -848,9 +848,16 @@ impl Shell {
 
     /// Stops watching and shows the window's own tab again.
     pub fn stop_watching(&mut self, cx: &mut Context<Self>) {
-        if self.watching.take().is_some() | self.showing.take().is_some() {
+        if self.watching.take().is_some() | self.stop_showing() {
             cx.notify();
         }
+    }
+
+    /// Parks the shown backstage tab now: an occluded window would lay
+    /// out, and park it, only once it draws again. True if one showed.
+    pub(super) fn stop_showing(&mut self) -> bool {
+        self.guest.park();
+        self.showing.take().is_some()
     }
 
     /// Gives the driven tab back to the agents; the watch goes on at the

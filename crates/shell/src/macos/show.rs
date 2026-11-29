@@ -113,7 +113,7 @@ impl GuestSlot {
     }
 
     /// Returns the shown tab to the backstage, where it keeps running.
-    fn park(&mut self) {
+    pub(super) fn park(&mut self) {
         if let Some(parent) = &self.parent {
             parent.setHidden(true);
         }

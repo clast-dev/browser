@@ -823,7 +823,7 @@ impl Shell {
         // The connection's end took the stream with it, and the sessions
         // list that offered a backstage tab.
         self.watching = None;
-        self.showing = None;
+        self.stop_showing();
         self.watch_view.clear();
         for tab in &mut self.frame.tabs {
             tab.held_by_you = false;
