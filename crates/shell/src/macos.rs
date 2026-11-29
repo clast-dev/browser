@@ -202,6 +202,10 @@ enum Command {
         tab: Tab,
         show: bool,
     },
+    /// Undo an agent's first-tab selection the window declined: the
+    /// session selects `tab` again, and the window keeps what it shows,
+    /// a watched page included.
+    KeepSelection(Tab),
     /// Read the service's effective settings for the settings view.
     Settings,
     Sessions(SessionCommand),
@@ -362,6 +366,10 @@ async fn drive(
                             if updates.send(Update::OpenedByAgent { frame, show }).await.is_err() {
                                 return Ok(None);
                             }
+                            continue;
+                        }
+                        Some(Command::KeepSelection(tab)) => {
+                            session.select_now(&tab);
                             continue;
                         }
                         Some(Command::Restart) => {
@@ -1241,7 +1249,7 @@ impl Shell {
                 });
                 if in_use && let Some(previous) = self.frame.active.clone() {
                     self.wake_on_selection = false;
-                    self.send(Action::Select(previous), cx);
+                    self.send(Command::KeepSelection(previous), cx);
                     return;
                 }
                 self.settings = None;
