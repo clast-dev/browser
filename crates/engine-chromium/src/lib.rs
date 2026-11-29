@@ -4098,6 +4098,14 @@ async fn stream_frames(
     // After an override ends: its CSS size, until a frame shows it again
     // or the wait runs out (the viewport may have changed meanwhile).
     let (mut was_scaled, mut unscaling) = (None::<Scaled>, None);
+    // When the newest frame used was painted. Chromium encodes up to three
+    // frames at once and sends each when it is done, so an older frame can
+    // arrive after a newer one: it never replaces it.
+    let painted_at = |frame: &Value| {
+        let at = frame.pointer("/metadata/monotonicTimestamp");
+        at.and_then(Value::as_f64).unwrap_or(f64::NEG_INFINITY)
+    };
+    let mut painted = f64::NEG_INFINITY;
     loop {
         let recheck = settled + Duration::from_millis(40 * u64::from(unchanged.min(25)));
         // A frame, a change of density or button that may bring none, or
@@ -4116,11 +4124,16 @@ async fn stream_frames(
         let scaled = *live.scaled.lock().unwrap_or_else(|e| e.into_inner());
         ack(&frame);
         // The newest frame is the one to use, not an older one behind it.
-        while let Ok(newer) = routed.rx.try_recv() {
-            ack(&newer);
-            frame = newer;
+        while let Ok(next) = routed.rx.try_recv() {
+            ack(&next);
+            if frame.is_null() || painted_at(&next) >= painted_at(&frame) {
+                frame = next;
+            }
         }
         if unchanged > 0 && !frame.is_null() && settled.elapsed() < SELF_PAINT {
+            continue;
+        }
+        if !frame.is_null() && painted_at(&frame) < painted {
             continue;
         }
         // Under an override the screencast's size is in device pixels, and
@@ -4147,6 +4160,9 @@ async fn stream_frames(
                     known = Some([width, height]);
                 }
             }
+        }
+        if !frame.is_null() {
+            painted = painted.max(painted_at(&frame));
         }
         let css = scaled.map(|scaled| scaled.css).or(known);
         let shot = match scaled {
