@@ -284,11 +284,13 @@ fn open(path: &Path, append: bool) -> io::Result<File> {
 /// lines, a line that does not parse (cut short by a crash), or does not
 /// end on a newline.
 fn load(path: &Path) -> io::Result<(Entries, bool)> {
-    let text = std::fs::read_to_string(path)?;
+    // Bytes, line by line: a write cut inside a UTF-8 character spoils its
+    // own line only.
+    let bytes = std::fs::read(path)?;
     let mut entries = Entries::default();
-    let mut untidy = !text.is_empty() && !text.ends_with('\n');
-    for line in text.lines() {
-        match serde_json::from_str(line) {
+    let mut untidy = !bytes.is_empty() && !bytes.ends_with(b"\n");
+    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        match serde_json::from_slice(line) {
             Ok(Line::Visit(entry)) => entries.list.push(entry),
             Ok(Line::Title { title_of, title }) => {
                 untidy = true;
@@ -342,11 +344,19 @@ struct Call {
     by: By,
     /// When it answered.
     ended: Option<Instant>,
+    /// Its tab committed a document while it ran.
+    committed: bool,
+    /// That navigation settled while it ran: once it answers, it claims
+    /// nothing more.
+    settled: bool,
 }
 
 impl Call {
     fn live(&self, now: Instant) -> bool {
-        self.ended.is_none_or(|t| now.duration_since(t) < LINGER)
+        match self.ended {
+            None => true,
+            Some(t) => !self.settled && now.duration_since(t) < LINGER,
+        }
     }
 }
 
@@ -406,6 +416,8 @@ impl Tabs {
             tab: tab.map(str::to_owned),
             by,
             ended: None,
+            committed: false,
+            settled: false,
         });
         Running {
             tabs: self.clone(),
@@ -476,10 +488,16 @@ impl Tabs {
                 state: LoadState::Complete,
             }
             | Event::NavigationFailed { tab, .. } => {
-                // Its navigation settled: ended calls stop claiming it.
+                // Its navigation settled: ended calls stop claiming it, and
+                // running ones that saw it commit stop once they answer.
                 state
                     .calls
                     .retain(|c| c.ended.is_none() || c.tab.as_ref() != Some(tab));
+                for call in &mut state.calls {
+                    if call.tab.as_ref() == Some(tab) && call.committed {
+                        call.settled = true;
+                    }
+                }
             }
             Event::TakenOver { tab } => {
                 state.held.insert(tab.clone());
@@ -555,6 +573,11 @@ impl State {
         };
         self.by.insert(tab.to_owned(), by.clone());
         self.last = Some(by);
+        for call in &mut self.calls {
+            if call.ended.is_none() && call.tab.as_deref() == Some(tab) {
+                call.committed = true;
+            }
+        }
     }
 
     /// Stores a waiting tab's commits as `by`'s.
@@ -686,6 +709,41 @@ mod tests {
         history.record("http://a/", &By::Agent("w7".into()));
         history.record("http://b/", &By::Agent("w3".into()));
         assert_eq!(history.last_workspace(), 7);
+    }
+
+    #[test]
+    fn a_call_whose_navigation_settled_before_it_answered_claims_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        let host = tabs.call(Some("t1"), By::Person);
+        commit(&tabs, "t1", "http://person/", false);
+        settle(&tabs, "t1");
+        drop(host);
+        let agent_call = tabs.call(Some("t1"), By::Agent("w1".into()));
+        commit(&tabs, "t1", "http://agent/", false);
+        drop(agent_call);
+        assert_eq!(
+            visits(&history),
+            [person("http://person/"), agent("http://agent/")]
+        );
+    }
+
+    #[test]
+    fn a_line_cut_inside_a_character_spoils_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE_NAME);
+        let kept = format!(r#"{{"id":"ha","url":"http://a/","at":{}}}"#, unix_ms());
+        let mut bytes =
+            format!("{kept}\n{{\"id\":\"hb\",\"url\":\"http://b/\",\"title\":\"").into_bytes();
+        bytes.extend_from_slice(&"é".as_bytes()[..1]);
+        std::fs::write(&file, bytes).unwrap();
+        let urls: Vec<_> = history(dir.path(), &[])
+            .list(None, None)
+            .into_iter()
+            .map(|e| e.url)
+            .collect();
+        assert_eq!(urls, ["http://a/"]);
+        assert!(std::fs::read_to_string(&file).is_ok(), "rewritten as UTF-8");
     }
 
     #[test]
