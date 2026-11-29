@@ -1302,7 +1302,8 @@ input stay closed. Without the flag, and for agents' input, they open in the
 page as before, and a service older than the flag ignores it.
 
 With the flag, a `down` on a `<select>`, or an `ArrowUp` or `ArrowDown` key
-on a focused one, answers `popup` with an `id`, the options a person can see
+on a focused one (also `Enter` where Chromium does not run on macOS, since
+it opens the menu there), answers `popup` with an `id`, the options a person can see
 (index, label, value, disabled, `<optgroup>` label; hidden options are left
 out), the index it shows and its box. The `click` or `up` on a color input
 answers `popup` with an `id` and its `#rrggbb` value. The client shows its

@@ -445,13 +445,19 @@ async fn a_click_on_a_color_input_answers_its_picker_and_colors_set_it() {
     not_interactable(context.drive_popups(&tab, &late).await);
 }
 
-/// On a Mac the arrows open a focused select's menu, out of sight like a
-/// press's: they answer it too, and other keys open nothing.
+/// The keys that open a focused select's menu, out of sight like a press's
+/// (the arrows on a Mac, Return elsewhere), answer it too; on every
+/// platform the arrows do, and other keys open nothing.
 #[tokio::test]
 async fn an_arrow_on_a_focused_select_answers_its_menu() {
     let (_chromium, context, tab) = open().await;
     click(&context, &tab, [100.0, 35.0]).await;
-    for key in ["ArrowDown", "ArrowUp", "Alt+ArrowDown"] {
+    let (opening, other): (&[&str], &str) = if cfg!(target_os = "macos") {
+        (&["ArrowDown", "ArrowUp", "Alt+ArrowDown"], "Enter")
+    } else {
+        (&["ArrowDown", "ArrowUp", "Alt+ArrowDown", "Enter"], "Tab")
+    };
+    for &key in opening {
         let pressed = DriveInput::Key(key.parse().unwrap());
         let driven = context.drive_popups(&tab, &pressed).await.unwrap();
         assert!(
@@ -465,8 +471,8 @@ async fn an_arrow_on_a_focused_select_answers_its_menu() {
             "{key}: {driven:?}"
         );
     }
-    let enter = DriveInput::Key("Enter".parse().unwrap());
-    let driven = context.drive_popups(&tab, &enter).await.unwrap();
+    let other = DriveInput::Key(other.parse().unwrap());
+    let driven = context.drive_popups(&tab, &other).await.unwrap();
     assert_eq!(driven, Driven::Done);
     let snapshot = context.snapshot(&tab).await.unwrap().text;
     assert!(!snapshot.contains("[expanded=true]"), "{snapshot}");

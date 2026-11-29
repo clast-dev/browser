@@ -2066,7 +2066,12 @@ impl Shared {
             return None;
         }
         let context = self.isolated_world(tab).await.ok()?;
-        let armed = format!("({})({}, {fresh})", popup::ARM, popup::next_id());
+        let armed = format!(
+            "({})({}, {fresh}, {})",
+            popup::ARM,
+            popup::next_id(),
+            popup::MENU_KEYS
+        );
         self.in_world(tab, &armed).await.ok()?;
         let disarm = json!({ "expression": popup::DISARM, "contextId": context });
         Some(Undo::new(&self.cdp, tab, "Runtime.evaluate", disarm))

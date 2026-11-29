@@ -32,11 +32,11 @@ pub(crate) fn next_id() -> u64 {
 /// event's propagation before the window keeps Chromium's popup. Only
 /// trusted events count. A `<select>` keeps its menu closed on `mousedown`,
 /// where Chromium opens it, and takes the focus the default would have
-/// given it, and on the arrow keys that open it on a Mac; a listbox
-/// (`multiple` or `size` over 1) and a customizable select draw in the page
-/// and are left alone. A color input keeps its picker closed on `click`,
-/// as a date or time input does.
-pub(crate) const ARM: &str = "((id, fresh) => {
+/// given it, and on the [`MENU_KEYS`]; a listbox (`multiple`, or a `size`
+/// over one) and a customizable select draw in the page and are left
+/// alone. A color input keeps its picker closed on `click`, as a date or
+/// time input does.
+pub(crate) const ARM: &str = "((id, fresh, keys) => {
     const state = globalThis.clastPopup ??= (() => {
         const state = { armed: null, pending: null, open: null };
         const temporal = ['date', 'time', 'datetime-local', 'month', 'week'];
@@ -48,7 +48,7 @@ pub(crate) const ARM: &str = "((id, fresh) => {
             const opens = event.type === 'mousedown'
                 ? event.button === 0 && menu(el)
                 : event.type === 'keydown'
-                ? ['ArrowDown', 'ArrowUp'].includes(event.key) && menu(el)
+                ? state.keys.includes(event.key) && menu(el)
                 : el instanceof HTMLInputElement
                     && (el.type === 'color' || temporal.includes(el.type));
             if (!opens) return;
@@ -66,9 +66,21 @@ pub(crate) const ARM: &str = "((id, fresh) => {
         window.addEventListener(type, state.decide);
     }
     state.armed = id;
+    state.keys = keys;
     state.pending = null;
     if (fresh) state.open = null;
 })";
+
+/// The keys that open a focused select's menu, as a JavaScript array for
+/// [`ARM`]. Chromium on a Mac opens it on the arrows; elsewhere it opens it
+/// on Return (`LayoutTheme::PopsMenuByReturnKey`), and the arrows step the
+/// value. The arrows show the menu everywhere, as the person sees it on the
+/// Mac; Return stays with the page on a Mac, where it can submit a form.
+pub(crate) const MENU_KEYS: &str = if cfg!(target_os = "macos") {
+    "['ArrowDown', 'ArrowUp']"
+} else {
+    "['ArrowDown', 'ArrowUp', 'Enter']"
+};
 
 /// Evaluated in the isolated world when an input [`ARM`] armed for is
 /// dropped before [`TAKE`]: popups open as the page has them again.
