@@ -660,7 +660,12 @@ pub enum HostEvent {
     /// send it.
     Opened,
     /// A new main-frame document, by anyone: an agent, the person or the
-    /// page. `revision_hint` is the host's revision of it.
+    /// page. `revision_hint` is the host's revision of it. `initiator` is
+    /// [`Initiator::Person`] when the host started this navigation itself
+    /// (its address bar, back, forward or reload, also in a held native
+    /// tab) or the person drives the tab; history then counts the
+    /// document as the person's whatever agent call runs. Older hosts
+    /// omit it.
     Committed {
         url: String,
         revision_hint: u64,
@@ -668,6 +673,8 @@ pub enum HostEvent {
         can_go_back: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         can_go_forward: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initiator: Option<Initiator>,
     },
     NavigationStarted {
         url: String,
@@ -741,6 +748,13 @@ pub struct HostDialog {
     /// it the service uses the tab's URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+/// Who started a navigation a host reports ([`HostEvent::Committed`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Initiator {
+    Person,
 }
 
 /// What kind of modal dialog the page opened.
@@ -1093,6 +1107,28 @@ pub enum Op {
         name: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         force: bool,
+    },
+    /// Owner only, never over MCP: history entries, newest first, as
+    /// [`Reply::History`]. With `text`, only entries whose URL or title
+    /// contains it, ignoring case. At most `limit` (default 100, at most
+    /// 1000).
+    HistoryList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    /// Owner only: removes the history entries with these ids; unknown
+    /// ids are skipped. Answers [`Reply::Done`].
+    HistoryDelete {
+        ids: Vec<String>,
+    },
+    /// Owner only: removes every history entry, or with `since` (Unix
+    /// milliseconds) those visited then or later, such as the last hour.
+    /// Answers [`Reply::Done`].
+    HistoryClear {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
     },
     /// A workspace connection says who it is (#907): its fields are stored
     /// on the session as reported, and the pid is checked against the
@@ -1693,6 +1729,22 @@ pub struct JournalDay {
     /// YYYY-MM-DD (UTC).
     pub day: String,
     pub events: u64,
+}
+
+/// One top-level document a tab committed ([`Op::HistoryList`]). URLs and
+/// titles are page-controlled.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// Unix milliseconds, UTC.
+    pub at: u64,
+    /// The session whose agent browsed here; absent for the person's own
+    /// browsing. Only stored with `history.record_agents = "on"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// Position immediately after the last event in a page of results.
@@ -3030,6 +3082,10 @@ pub enum Reply {
     },
     JournalList {
         days: Vec<JournalDay>,
+    },
+    /// Answers [`Op::HistoryList`].
+    History {
+        entries: Vec<HistoryEntry>,
     },
     JournalShow {
         events: Vec<JournalEvent>,
@@ -4382,6 +4438,7 @@ mod tests {
                 revision_hint: 2,
                 can_go_back: true,
                 can_go_forward: false,
+                initiator: None,
             },
         };
         let line = serde_json::to_string(&event).unwrap();
@@ -4390,6 +4447,15 @@ mod tests {
             r#"{"type":"host_event","tab":"t1","event":{"kind":"committed","url":"http://a/","revision_hint":2,"can_go_back":true}}"#
         );
         assert_eq!(serde_json::from_str::<ClientMessage>(&line).unwrap(), event);
+        let person =
+            r#"{"kind":"committed","url":"http://a/","revision_hint":3,"initiator":"person"}"#;
+        assert!(matches!(
+            serde_json::from_str::<HostEvent>(person).unwrap(),
+            HostEvent::Committed {
+                initiator: Some(Initiator::Person),
+                ..
+            }
+        ));
         let view = r#"{"type":"host_event","tab":"t1","event":{"kind":"view","state":"asleep"}}"#;
         assert!(matches!(
             serde_json::from_str::<ClientMessage>(view).unwrap(),

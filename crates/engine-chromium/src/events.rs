@@ -133,13 +133,13 @@ impl Page {
                 if str_at(p, "/type") == Some("BackForwardCacheRestore") {
                     self.loading = None;
                     return vec![
-                        TabEventKind::NavigationCommitted { url },
+                        TabEventKind::NavigationCommitted { url, person: false },
                         TabEventKind::Load(LoadState::Complete),
                     ];
                 }
                 self.loading = Some(url.clone());
                 vec![
-                    TabEventKind::NavigationCommitted { url },
+                    TabEventKind::NavigationCommitted { url, person: false },
                     TabEventKind::Load(LoadState::Loading),
                 ]
             }
@@ -229,7 +229,8 @@ mod tests {
             page.on("Page.frameNavigated", &main),
             vec![
                 TabEventKind::NavigationCommitted {
-                    url: "http://a/#top".into()
+                    url: "http://a/#top".into(),
+                    person: false,
                 },
                 TabEventKind::Load(LoadState::Loading),
             ]
@@ -271,7 +272,8 @@ mod tests {
             page.on("Page.frameNavigated", &restored),
             vec![
                 TabEventKind::NavigationCommitted {
-                    url: "http://a/".into()
+                    url: "http://a/".into(),
+                    person: false,
                 },
                 TabEventKind::Load(LoadState::Complete),
             ]

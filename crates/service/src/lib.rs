@@ -56,6 +56,7 @@ mod claims;
 pub mod daemon;
 mod dev_servers;
 mod firefox_host;
+mod history;
 mod holds;
 mod hosted;
 mod human;
@@ -220,6 +221,7 @@ pub struct Service<E: Engine> {
     hold_timeout: std::sync::Mutex<Duration>,
     receipt_limits: std::sync::Mutex<receipts::Limits>,
     journal: journal::Journal,
+    history: Arc<history::History>,
     settings: Vec<Setting>,
     /// How long an ending session waits before it closes.
     end_grace: std::sync::Mutex<Duration>,
@@ -577,6 +579,8 @@ struct Stream {
     /// its browser's exit, releases them as the stream records it.
     tab_secrets: secrets::Tabs,
     journal: journal::Session,
+    /// Who each of its commits belongs to, for the history (#97).
+    history: Arc<history::Tabs>,
     /// Its session's identity, which each tab open carries (#907).
     identity: std::sync::OnceLock<Arc<std::sync::Mutex<clast_browser_protocol::SessionIdentity>>>,
 }
@@ -593,12 +597,19 @@ impl Stream {
             secrets: secrets::Live::default(),
             tab_secrets: secrets::Tabs::default(),
             journal: journal::Session::default(),
+            history: Arc::default(),
             identity: std::sync::OnceLock::new(),
         })
     }
 
-    fn send(&self, mut event: Event) {
+    fn send(&self, event: Event) {
+        self.send_marked(event, false);
+    }
+
+    /// Sends `event`; `person`: a host said the person started this commit.
+    fn send_marked(&self, mut event: Event, person: bool) {
         self.secrets.event(&mut event);
+        self.history.event(&event, person);
         if let Event::TabOpened { identity, .. } = &mut event
             && let Some(cell) = self.identity.get()
         {
@@ -621,7 +632,8 @@ impl Stream {
 
     /// An event from the engine events of `generation`, unless that browser
     /// ended.
-    fn feed(&self, generation: u64, event: Event) {
+    /// `person` as for [`Stream::send_marked`].
+    fn feed(&self, generation: u64, event: Event, person: bool) {
         let feeding = lock(&self.feeding);
         if *feeding == Some(generation) {
             if let Event::TabClosed { tab } = &event {
@@ -630,7 +642,7 @@ impl Stream {
             if let Event::Picked { tab, .. } | Event::PickCancelled { tab } = &event {
                 self.pickers.disarm(tab);
             }
-            self.send(event);
+            self.send_marked(event, person);
         }
     }
 
@@ -659,6 +671,7 @@ impl Stream {
         self.tab_secrets.clear();
         self.journal.clear();
         self.human.clear();
+        self.history.clear();
         let exit = Some(self.claims.end_browser());
         let _ = self.sender.send(Recorded { event: last, exit });
     }
@@ -696,13 +709,24 @@ impl<C: Context> Pipe<C> {
     async fn run(self, mut from: broadcast::Receiver<clast_browser_engine::TabEvent>) {
         let (generation, epoch) = self.feed;
         loop {
-            let event = match from.recv().await {
-                Ok(e) => client_event(e, epoch, &self.nonce),
-                Err(broadcast::error::RecvError::Lagged(n)) => Event::Lagged { missed: Some(n) },
+            let (event, person) = match from.recv().await {
+                Ok(e) => {
+                    let person = matches!(
+                        e.kind,
+                        clast_browser_engine::TabEventKind::NavigationCommitted {
+                            person: true,
+                            ..
+                        }
+                    );
+                    (client_event(e, epoch, &self.nonce), person)
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    (Event::Lagged { missed: Some(n) }, false)
+                }
                 Err(broadcast::error::RecvError::Closed) => return,
             };
             let lagged = matches!(event, Event::Lagged { .. });
-            self.to.feed(generation, event);
+            self.to.feed(generation, event, person);
             if lagged {
                 self.reconcile().await;
             }
@@ -822,6 +846,7 @@ impl<E: Engine> Service<E> {
         let owner = random_hex();
         let generation = u64::from(engine.is_some());
         let journal = journal::Journal::new(&config.files_dir, &config.settings);
+        let history = Arc::new(history::History::new(&config.files_dir, &config.settings));
         let service = Arc::new_cyclic(|me| Self {
             capabilities,
             engine_name,
@@ -857,6 +882,7 @@ impl<E: Engine> Service<E> {
             hold_timeout: std::sync::Mutex::new(holds::HOLD_TIMEOUT),
             receipt_limits: std::sync::Mutex::default(),
             journal,
+            history,
             dev_servers: dev_servers::Discovery::new(&config.settings),
             settings: config.settings,
             end_grace: std::sync::Mutex::new(sessions::END_GRACE),
@@ -2216,6 +2242,20 @@ impl<E: Engine> Service<E> {
                 }
                 _ => None,
             };
+            // The history counts the commits it causes as its caller's (#97).
+            let running = match (grant, &replay_ws) {
+                (Grant::Workspace(w, access), _) if receipts::takes_action(&op) => {
+                    let by = match access {
+                        Access::Host | Access::Owner => history::By::Person,
+                        _ => history::By::Agent(w.id.clone()),
+                    };
+                    Some(w.events.history.call(tab.as_deref(), by))
+                }
+                (Grant::Owner, Some(w)) => {
+                    Some(w.events.history.call(tab.as_deref(), history::By::Person))
+                }
+                _ => None,
+            };
             let dispatched = Dispatch {
                 describe: audit.is_some(),
                 ..Dispatch::default()
@@ -2241,6 +2281,7 @@ impl<E: Engine> Service<E> {
                     (result, notice, pending)
                 }
             };
+            drop(running);
             let retained = match (grant, &audit, tab.as_deref()) {
                 (Grant::Workspace(w, _), Some(_), Some(tab)) => w.events.tab_secrets.typed(tab),
                 _ => None,
@@ -2407,6 +2448,18 @@ impl<E: Engine> Service<E> {
             (Grant::Owner, Op::JournalList) => {
                 return (self.journal.read(journal::Query::List).await, None);
             }
+            (Grant::Owner, Op::HistoryList { text, limit }) => {
+                let entries = self.history.list(text.as_deref(), limit);
+                return (Ok(Reply::History { entries }), None);
+            }
+            (Grant::Owner, Op::HistoryDelete { ids }) => {
+                self.history.delete(&ids);
+                return (Ok(Reply::Done), None);
+            }
+            (Grant::Owner, Op::HistoryClear { since }) => {
+                self.history.clear(since);
+                return (Ok(Reply::Done), None);
+            }
             (Grant::Owner, Op::JournalShow { session, cursor }) => {
                 return (
                     self.journal
@@ -2532,6 +2585,13 @@ impl<E: Engine> Service<E> {
                     Err(forbidden("only the owner token reads the journal")),
                     None,
                 );
+            }
+            (
+                Grant::Workspace(..),
+                Op::HistoryList { .. } | Op::HistoryDelete { .. } | Op::HistoryClear { .. },
+            ) => {
+                let denied = forbidden("only the owner token reads or clears the history");
+                return (Err(denied), None);
             }
             (
                 Grant::Workspace(..),
@@ -3029,6 +3089,9 @@ impl<E: Engine> Service<E> {
             | Op::JournalList
             | Op::JournalShow { .. }
             | Op::JournalSave { .. }
+            | Op::HistoryList { .. }
+            | Op::HistoryDelete { .. }
+            | Op::HistoryClear { .. }
             | Op::ReportContext { .. }
             | Op::EndSession { .. }
             | Op::CancelEnd { .. }
@@ -4469,6 +4532,7 @@ impl<E: Engine> Service<E> {
             .next_workspace
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = format!("w{n}");
+        events.history.start(self.history.clone(), id.clone());
         let entry = Arc::new(WorkspaceEntry {
             id: id.clone(),
             binding: tokio::sync::Mutex::new(binding),
@@ -6308,7 +6372,7 @@ fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> E
         },
         K::Closed => Event::TabClosed { tab },
         K::NavigationStarted { url } => Event::NavigationStarted { tab, url },
-        K::NavigationCommitted { url } => Event::NavigationCommitted { tab, url },
+        K::NavigationCommitted { url, .. } => Event::NavigationCommitted { tab, url },
         K::NavigationFailed { url } => Event::NavigationFailed { tab, url },
         K::UrlChanged { url } => Event::UrlChanged { tab, url },
         K::TitleChanged { url, title } => Event::TitleChanged {
@@ -6452,6 +6516,9 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }
+        | Op::HistoryList { .. }
+        | Op::HistoryDelete { .. }
+        | Op::HistoryClear { .. }
         | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
@@ -6534,6 +6601,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }
+        | Op::HistoryList { .. }
+        | Op::HistoryDelete { .. }
+        | Op::HistoryClear { .. }
         | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
@@ -6597,6 +6667,9 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }
+        | Op::HistoryList { .. }
+        | Op::HistoryDelete { .. }
+        | Op::HistoryClear { .. }
         | Op::ReportContext { .. }
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
@@ -6864,9 +6937,9 @@ mod tests {
         let exited = Event::BrowserExited { crashed: true };
 
         stream.start_feed(1);
-        stream.feed(1, opened("t1"));
+        stream.feed(1, opened("t1"), false);
         stream.end_feed(1, exited.clone());
-        stream.feed(1, opened("t2"));
+        stream.feed(1, opened("t2"), false);
         assert_eq!(events.try_recv().unwrap().event, opened("t1"));
         let exit = events.try_recv().unwrap();
         assert_eq!((exit.event, exit.exit), (exited.clone(), Some(1)));
@@ -6877,7 +6950,7 @@ mod tests {
 
         stream.start_feed(3);
         stream.end_feed(2, exited.clone());
-        stream.feed(3, opened("t1@2"));
+        stream.feed(3, opened("t1@2"), false);
         assert_eq!(events.try_recv().unwrap().event, opened("t1@2"));
         assert!(events.try_recv().is_err(), "the late exit sent nothing");
     }

@@ -1389,6 +1389,7 @@ impl HostSession {
                 revision_hint,
                 can_go_back,
                 can_go_forward,
+                initiator,
             } => {
                 t.url = url.clone();
                 t.adopt(revision_hint);
@@ -1396,7 +1397,8 @@ impl HostSession {
                 t.dialog = None;
                 t.can_go_back = can_go_back;
                 t.can_go_forward = can_go_forward;
-                Some(TabEventKind::NavigationCommitted { url })
+                let person = initiator == Some(wire::Initiator::Person);
+                Some(TabEventKind::NavigationCommitted { url, person })
             }
             H::NavigationStarted { url } => Some(TabEventKind::NavigationStarted { url }),
             H::NavigationFailed { url } => Some(TabEventKind::NavigationFailed { url }),
@@ -2106,6 +2108,7 @@ mod tests {
                 revision_hint: 4,
                 can_go_back: true,
                 can_go_forward: false,
+                initiator: None,
             },
         );
         let before = ctx.tab_info(&tab).await.unwrap();

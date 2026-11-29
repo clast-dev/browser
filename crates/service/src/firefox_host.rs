@@ -492,6 +492,7 @@ impl Session {
                 revision_hint: info.revision,
                 can_go_back: false,
                 can_go_forward: false,
+                initiator: None,
             };
             self.sender.event(tab, committed).await?;
             let state = HostEvent::LoadState {

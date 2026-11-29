@@ -67,7 +67,7 @@ pub(crate) fn watch(mut events: broadcast::Receiver<TabEvent>, origins: Weak<Ori
             let Some(origins) = origins.upgrade() else {
                 return;
             };
-            if let TabEventKind::NavigationCommitted { url } = &event.kind {
+            if let TabEventKind::NavigationCommitted { url, .. } = &event.kind {
                 origins.note(url);
             }
         }

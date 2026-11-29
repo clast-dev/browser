@@ -360,6 +360,33 @@ A `run_saved` replay (see [Saved workflows](#saved-workflows)) produces one
 event with `name` set to the saved workflow, and the values it types join the
 session's `{value_N}` placeholders. It lists no steps.
 
+### History
+
+The service keeps each top-level document a tab commits in
+`<state-dir>/history.jsonl`, readable by the daemon user. Only the owner
+token reads it, and MCP never exposes it: `history_list` (newest first, with
+an optional `text` matched against URL and title, ignoring case, and a
+`limit`), `history_delete` by entry id, and `history_clear`, all of it or
+the entries since a time (SDK `Client::history`, `history_delete`,
+`history_clear`). A workspace token answers `forbidden`.
+
+Each commit belongs to the person or to a session's agent, first match wins:
+
+1. The person's: the host app reports it started the navigation
+   (`initiator: "person"` on its `committed` event, also for a held native
+   tab), the person holds the tab (takeover or drive), or a call from the
+   person's app on that tab is running.
+2. An agent's: that agent's call on the tab is running, from the request
+   until the tab's navigation settles after the reply (at most one second
+   after it).
+3. Otherwise the tab's previous commit's. A tab a call opened is its
+   caller's. Engines name no opener, so a tab a page opened takes the
+   attribution of a call running in the session, else of its last commit.
+
+Agent entries carry the session id in `agent` and are stored only with
+`history.record_agents = "on"`. Entries older than `history.retention` are
+removed. Both keys take effect when the daemon next starts.
+
 ### Asking for the person
 
 An agent stuck on a login, CAPTCHA or confirmation calls

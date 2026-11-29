@@ -478,13 +478,14 @@ async fn relay(ctx: Arc<FakeContext>, ids: Ids, sender: HostSender, mute: Arc<At
         };
         let info = ctx.tab_info(&event.tab).await;
         let host_event = match event.kind {
-            TabEventKind::NavigationCommitted { url } => {
+            TabEventKind::NavigationCommitted { url, .. } => {
                 let info = info.unwrap();
                 HostEvent::Committed {
                     url,
                     revision_hint: info.revision,
                     can_go_back: info.can_go_back,
                     can_go_forward: info.can_go_forward,
+                    initiator: None,
                 }
             }
             TabEventKind::NavigationStarted { url } => HostEvent::NavigationStarted { url },
@@ -1942,6 +1943,7 @@ async fn press_and_fill_reach_a_host_that_declares_them() {
                 revision_hint: 2,
                 can_go_back: true,
                 can_go_forward: false,
+                initiator: None,
             },
         )
         .await
