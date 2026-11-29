@@ -457,6 +457,38 @@ async fn a_click_on_a_color_input_answers_its_picker_and_colors_set_it() {
     not_interactable(context.drive_popups(&tab, &late).await);
 }
 
+/// Return and Space on a focused color input open its picker through the
+/// click they activate, on every platform, a Mac's included, where Return
+/// opens no select's menu: they answer the picker, which stays closed. On
+/// a select, Return still reaches the page on a Mac.
+#[tokio::test]
+async fn return_or_space_on_a_focused_color_input_answers_its_picker() {
+    let (_chromium, context, tab) = open().await;
+    click(&context, &tab, [50.0, 315.0]).await;
+    for key in ["Enter", "Space"] {
+        let pressed = DriveInput::Key(key.parse().unwrap());
+        let driven = context.drive_popups(&tab, &pressed).await.unwrap();
+        assert!(
+            matches!(driven, Driven::Popup(Popup::Color { .. })),
+            "{key}: {driven:?}"
+        );
+    }
+    assert_eq!(
+        prevented(&context, &tab).await,
+        "c:click c:click c:click",
+        "the press and both keys kept the picker closed"
+    );
+    if cfg!(target_os = "macos") {
+        click(&context, &tab, [100.0, 35.0]).await;
+        let enter = DriveInput::Key("Enter".parse().unwrap());
+        let driven = context.drive_popups(&tab, &enter).await.unwrap();
+        assert_eq!(driven, Driven::Done);
+        let events = log(&context, &tab).await;
+        assert!(events.contains("s:keydown"), "{events}");
+        assert!(!prevented(&context, &tab).await.contains("s:keydown"));
+    }
+}
+
 /// The keys that open a focused select's menu, out of sight like a press's
 /// (the arrows on a Mac, Return elsewhere), answer it too; on every
 /// platform the arrows do, and other keys open nothing.

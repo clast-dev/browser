@@ -85,6 +85,11 @@ pub(crate) const MENU_KEYS: &[&str] = if cfg!(target_os = "macos") {
     &["ArrowDown", "ArrowUp", "Enter"]
 };
 
+/// The keys that activate a focused control with a click, which opens a
+/// color input's picker on every platform: the engine arms [`ARM`] for
+/// them as well, and its `click` listener keeps the picker closed.
+pub(crate) const CLICK_KEYS: &[&str] = &["Enter", "Space"];
+
 /// Evaluated in the isolated world when an input [`ARM`] armed for is
 /// dropped before [`TAKE`]: popups open as the page has them again.
 pub(crate) const DISARM: &str = "(() => {

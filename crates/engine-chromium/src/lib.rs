@@ -2536,7 +2536,8 @@ impl ChromiumContext {
                 tab.composing.store(false, Ordering::Relaxed);
             }
             DriveInput::Key(chord) => {
-                let opens = popup::MENU_KEYS.contains(&chord.key.code.as_str());
+                let code = chord.key.code.as_str();
+                let opens = popup::MENU_KEYS.contains(&code) || popup::CLICK_KEYS.contains(&code);
                 let armed = self.arm(&tab, popups && opens, false).await;
                 let pressed = self.press_keys(&tab, chord, busy).await;
                 return self.taken(&tab, armed, pressed).await;
