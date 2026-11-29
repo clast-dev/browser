@@ -346,6 +346,18 @@ async fn digits_typed_into_a_date_field_set_its_value_with_its_picker_closed() {
         pixels(&context, &tab, below).await == empty,
         "no picker under the field"
     );
+    // Alt+ArrowDown, which opens the picker from the keyboard, opens
+    // nothing either.
+    for key in ["Alt+ArrowDown", "Alt+ArrowUp"] {
+        let pressed = DriveInput::Key(key.parse().unwrap());
+        let driven = context.drive_popups(&tab, &pressed).await.unwrap();
+        assert_eq!(driven, Driven::Done, "{key}");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        pixels(&context, &tab, below).await == empty,
+        "no picker after Alt+ArrowDown"
+    );
     // Without the opt-in the button opens Chromium's picker there.
     for input in [
         DriveInput::Down {

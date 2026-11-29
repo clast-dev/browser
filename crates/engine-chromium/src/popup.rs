@@ -35,7 +35,7 @@ pub(crate) fn next_id() -> u64 {
 /// given it, and on the [`MENU_KEYS`]; a listbox (`multiple`, or a `size`
 /// over one) and a customizable select draw in the page and are left
 /// alone. A color input keeps its picker closed on `click`, as a date or
-/// time input does.
+/// time input does, and on Alt with an arrow too.
 pub(crate) const ARM: &str = "((id, fresh, keys) => {
     const state = globalThis.clastPopup ??= (() => {
         const state = { armed: null, pending: null, open: null };
@@ -49,6 +49,8 @@ pub(crate) const ARM: &str = "((id, fresh, keys) => {
                 ? event.button === 0 && menu(el)
                 : event.type === 'keydown'
                 ? state.keys.includes(event.key) && menu(el)
+                    || event.altKey && ['ArrowDown', 'ArrowUp'].includes(event.key)
+                        && el instanceof HTMLInputElement && temporal.includes(el.type)
                 : el instanceof HTMLInputElement
                     && (el.type === 'color' || temporal.includes(el.type));
             if (!opens) return;
