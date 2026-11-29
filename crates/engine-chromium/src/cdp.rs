@@ -116,7 +116,21 @@ pub struct Cdp {
 
 impl Cdp {
     pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Reply {
-        self.call_inner(session, method, params, None).await
+        self.call_inner(session, method, params, None, self.timeout)
+            .await
+    }
+
+    /// Like [`Cdp::call`], with its own deadline instead of the configured
+    /// one.
+    pub async fn call_within(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Reply {
+        self.call_inner(session, method, params, None, timeout)
+            .await
     }
 
     /// Like [`Cdp::call`], for a command that creates something: when the
@@ -129,7 +143,7 @@ impl Cdp {
         params: Value,
         on_late: Late,
     ) -> Reply {
-        self.call_inner(session, method, params, Some(on_late))
+        self.call_inner(session, method, params, Some(on_late), self.timeout)
             .await
     }
 
@@ -139,6 +153,7 @@ impl Cdp {
         method: &str,
         params: Value,
         on_late: Option<Late>,
+        timeout: Duration,
     ) -> Reply {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut msg = json!({ "id": id, "method": method, "params": params });
@@ -168,7 +183,7 @@ impl Cdp {
         if self.out.send(bytes).is_err() {
             return Err(CdpError::exited("browser pipe closed"));
         }
-        if let Ok(reply) = tokio::time::timeout(self.timeout, &mut waiting.rx).await {
+        if let Ok(reply) = tokio::time::timeout(timeout, &mut waiting.rx).await {
             return reply
                 .unwrap_or_else(|_| Err(CdpError::exited("browser pipe closed")))
                 .map_err(|mut e| {
@@ -181,7 +196,7 @@ impl Cdp {
         waiting.settle().unwrap_or_else(|| {
             Err(CdpError {
                 timed_out: true,
-                ..CdpError::new(format!("{method}: no reply within {:?}", self.timeout))
+                ..CdpError::new(format!("{method}: no reply within {timeout:?}"))
             })
         })
     }
