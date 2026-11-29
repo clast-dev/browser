@@ -791,6 +791,11 @@ impl Context for FakeContext {
         {
             return Err(EngineError::Engine("refused once".into()));
         }
+        // That tab's cleanup release takes its time, so a test can tell
+        // whether other input waits for it.
+        if refuses && matches!(input, DriveInput::Up { count: 0, .. }) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         let mut copied = None;
         let line = match input {
             DriveInput::Click { at, count } => {

@@ -788,3 +788,36 @@ async fn a_disconnect_does_not_drop_a_cleanup_the_page_refused() {
         env.log()
     );
 }
+
+#[tokio::test]
+async fn input_from_two_connections_waits_for_the_whole_cleanup_of_a_stranded_tab() {
+    let env = start().await;
+    let tab = refusing_tab(&env).await;
+    let mut driver = env.owner().await;
+    driver
+        .drive(&env.session, &tab, down(1.0, 2.0))
+        .await
+        .unwrap();
+    driver.drive_end(&env.session, &tab).await.unwrap();
+
+    // Two agents act at once; the cleanup (a move out, a slow release)
+    // is owed first, and neither gets between its parts.
+    let (mut one, mut two) = (env.agent().await, env.agent().await);
+    let (a, b) = tokio::join!(one.key_down(&tab, "a"), two.key_down(&tab, "b"));
+    let _ = (a, b);
+    let log = env.log();
+    let at = |line: &str| log.iter().position(|l| l == line).expect(line);
+    let id = &tab.0;
+    let (away, up) = (
+        at(&format!("drive_move {id} -1,-1 true")),
+        at(&format!("drive_up {id} -1,-1 0")),
+    );
+    let keys: Vec<usize> = (0..log.len())
+        .filter(|i| log[*i].starts_with(&format!("key_down {id}")))
+        .collect();
+    assert!(!keys.is_empty(), "{log:?}");
+    assert!(
+        keys.iter().all(|key| *key > up) && away < up,
+        "input got between the cleanup's move and its release: {log:?}"
+    );
+}

@@ -238,7 +238,9 @@ pub struct Service<E: Engine> {
     open: std::sync::Mutex<Open>,
     /// What an undo could not close, per tab, until it can: drained before
     /// any other input reaches that tab.
-    stranded: std::sync::Mutex<HashMap<(String, String), Open>>,
+    /// A tab's entry stays, and its lock is held, while its recovery runs:
+    /// input to the tab waits for all of it.
+    stranded: std::sync::Mutex<HashMap<(String, String), Stranded>>,
 }
 
 /// What a person left open in a driven page. A hand back closes each part
@@ -254,6 +256,9 @@ struct Open {
     /// The tab renders at the density the person's display asked for.
     scaled: bool,
 }
+
+/// What one tab's recovery still owes, locked while it runs.
+type Stranded = Arc<tokio::sync::Mutex<Open>>;
 
 /// Where a cleanup moves a held button before releasing it: outside the
 /// viewport, so the page sees neither a click on the pressed element nor a
@@ -3836,20 +3841,30 @@ impl<E: Engine> Service<E> {
     async fn settle_driven(&self, session: &str, client: &str, ws: &Ctx<E::Context>, id: &TabId) {
         if !settle(ws, id, &self.open).await {
             let left = std::mem::take(&mut *lock(&self.open));
-            lock(&self.stranded).insert((session.to_owned(), client.to_owned()), left);
+            let key = (session.to_owned(), client.to_owned());
+            lock(&self.stranded).insert(key, Arc::new(tokio::sync::Mutex::new(left)));
         }
     }
 
     /// Closes what an earlier hand back of `client` could not.
     async fn drain_stranded(&self, session: &str, client: &str, ws: &Ctx<E::Context>, id: &TabId) {
         let key = (session.to_owned(), client.to_owned());
-        let Some(left) = lock(&self.stranded).remove(&key) else {
+        let Some(cell) = lock(&self.stranded).get(&key).cloned() else {
             return;
         };
-        let left = std::sync::Mutex::new(left);
-        if !settle(ws, id, &left).await {
-            let left = left.into_inner().unwrap_or_else(|e| e.into_inner());
-            lock(&self.stranded).insert(key, left);
+        // Whoever comes while it runs waits here, and then finds it done.
+        let mut left = cell.lock().await;
+        let record = std::sync::Mutex::new(left.clone());
+        let done = settle(ws, id, &record).await;
+        *left = record.into_inner().unwrap_or_else(|e| e.into_inner());
+        if done {
+            let mut stranded = lock(&self.stranded);
+            if stranded
+                .get(&key)
+                .is_some_and(|now| Arc::ptr_eq(now, &cell))
+            {
+                stranded.remove(&key);
+            }
         }
     }
 

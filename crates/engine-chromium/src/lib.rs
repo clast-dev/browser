@@ -783,8 +783,9 @@ struct Tab {
     /// A person's button is down ([`DriveInput::Down`]): a scaled stream
     /// takes no screenshot meanwhile.
     pressed: AtomicBool,
-    /// Held through a scaled stream's screenshot.
-    capture: Mutex<()>,
+    /// Held until the browser has answered a scaled stream's screenshot, so
+    /// no press starts while one is still being taken.
+    capture: Arc<Mutex<()>>,
     /// Wakes the frame stream once the density or the button changed, so
     /// a page that does not paint still gets a frame at the new density.
     restyled: Arc<tokio::sync::Notify>,
@@ -1616,7 +1617,7 @@ impl Shared {
             button: Default::default(),
             density: std::sync::Mutex::new(1.0),
             pressed: AtomicBool::default(),
-            capture: Mutex::default(),
+            capture: Arc::default(),
             restyled: Arc::default(),
         };
         self.call(&tab, "Page.enable", json!({})).await?;
@@ -3923,13 +3924,25 @@ async fn stream_frames(
         let shot = match (density != 1.0, width, height) {
             (true, Some(width), Some(height)) => {
                 // Held, so a press waits for a capture already running.
-                let _capturing = live.capture.lock().await;
+                let capturing = Arc::clone(&live.capture).lock_owned().await;
                 match live.pressed.load(Ordering::Relaxed) {
                     true => None,
-                    // Bounded, so a slow capture never holds up a press.
+                    // The capture runs on, holding the lock, until the
+                    // browser answers, even when the stream stops waiting
+                    // for it: a press started meanwhile would race it.
                     false => {
-                        let shot = scaled_shot(&cdp, &session, [width, height], density);
-                        tokio::time::timeout(SHOT_BUDGET, shot).await.ok().flatten()
+                        let (cdp, session) = (cdp.clone(), session.clone());
+                        let (done, shot) = tokio::sync::oneshot::channel();
+                        tokio::spawn(async move {
+                            let shot = scaled_shot(&cdp, &session, [width, height], density).await;
+                            drop(capturing);
+                            let _ = done.send(shot);
+                        });
+                        tokio::time::timeout(SHOT_BUDGET, shot)
+                            .await
+                            .ok()
+                            .and_then(|shot| shot.ok())
+                            .flatten()
                     }
                 }
             }
@@ -3979,8 +3992,9 @@ async fn stream_frames(
 /// taken for the paint the capture itself caused.
 const SELF_PAINT: Duration = Duration::from_millis(150);
 
-/// Longest a scaled stream's screenshot may hold the tab's capture lock: a
-/// slow one is skipped and its frame falls back to the screencast's.
+/// Longest the scaled stream waits for a screenshot: a slow one is skipped
+/// and its frame falls back to the screencast's. The capture itself still
+/// holds the tab's capture lock until the browser answers.
 const SHOT_BUDGET: Duration = Duration::from_millis(300);
 
 /// The viewport of `css` size as a JPEG at the tab's device scale `scale`,

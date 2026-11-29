@@ -142,23 +142,33 @@ pub(crate) fn merge(last: &mut DriveInput, next: DriveInput) -> Option<DriveInpu
 /// person's first gesture is over, so that gesture lands on the layout of
 /// the frame it was aimed at (a `min-resolution` layout may move its
 /// target at 2x). Later gestures aim at frames at the density.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct DensityPlan {
     wanted: Option<f64>,
-    applied: bool,
+    /// The density the tab renders at now: 1 for its own.
+    applied: f64,
     pressed: bool,
+}
+
+impl Default for DensityPlan {
+    fn default() -> Self {
+        Self {
+            wanted: None,
+            applied: 1.0,
+            pressed: false,
+        }
+    }
 }
 
 impl DensityPlan {
     /// The display's pixels per point, as the view reports it.
     pub(crate) fn display(&mut self, scale: f64) {
         self.wanted = Some(scale);
-        self.applied = false;
     }
 
     /// A new connection drives: the tab has its own density again.
     pub(crate) fn new_driver(&mut self) {
-        self.applied = false;
+        self.applied = 1.0;
         self.pressed = false;
     }
 
@@ -171,14 +181,15 @@ impl DensityPlan {
         }
     }
 
-    /// The scale to send now, once: the display's, when it is denser than
-    /// the tab's own and no button is down.
+    /// The scale to send now, once: the display's, when it differs from the
+    /// tab's and no button is down. A move to a display of 1 sends 1, which
+    /// restores the tab's own density.
     pub(crate) fn due(&mut self) -> Option<f64> {
-        let scale = self.wanted.filter(|scale| *scale != 1.0)?;
-        if self.applied || self.pressed {
+        let scale = self.wanted.filter(|scale| *scale != self.applied)?;
+        if self.pressed {
             return None;
         }
-        self.applied = true;
+        self.applied = scale;
         Some(scale)
     }
 }
@@ -950,9 +961,18 @@ mod tests {
             count: 1,
         });
         assert_eq!(plan.due(), Some(2.0));
-        // A display of 1 never needs one.
+        // A display of 1 never needs one...
         let mut plain = DensityPlan::default();
         plain.display(1.0);
         assert_eq!(plain.due(), None);
+        // ...unless the window moved there from a denser one: the tab
+        // keeps its override until a scale of 1 restores it.
+        plan.display(1.0);
+        assert_eq!(plan.due(), Some(1.0));
+        assert_eq!(plan.due(), None, "once");
+        plan.display(2.0);
+        assert_eq!(plan.due(), Some(2.0));
+        plan.display(2.0);
+        assert_eq!(plan.due(), None, "the same density again");
     }
 }

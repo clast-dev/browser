@@ -561,8 +561,11 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     );
     // The page sees the density of the display the shell is on, and the
     // streamed frames are at it.
+    // The density follows the first gesture, so it may still be on its way.
     let backing = native.backingScaleFactor();
-    assert_eq!(point("dpr "), backing, "{line}");
+    let want = format!("dpr {backing} ");
+    let (agent, line) = pad_log(&env, agent, &tab, move |line| line.contains(&want)).await;
+    let line = line.unwrap_or_else(|last| panic!("the page never saw {backing}x: {last}"));
     let inner: Vec<f64> = line
         .split(" inner ")
         .nth(1)
