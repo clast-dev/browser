@@ -70,6 +70,12 @@ jobs:
             sudo apt-get install -y -qq --no-install-recommends $deps
           fi
           ldd "$exe" | { ! grep 'not found'; }
+          # The tests download Firefox later; it needs GTK 3 and ALSA, which
+          # minimal runner images lack.
+          if ! ldconfig -p | grep -q 'libgtk-3\.so\.0' || ! ldconfig -p | grep -q 'libasound\.so\.2'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends libgtk-3-0 libasound2 libx11-xcb1 libdbus-glib-1-2
+          fi
           # Ubuntu 24.04 blocks the unprivileged user namespaces Chromium's
           # sandbox needs; run without it only where the kernel says so.
           if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
@@ -80,6 +86,10 @@ jobs:
       # `cargo build` would compile them again without the fake engine.
       - name: Build and test
         run: cargo test --locked
+
+      - name: Libraries the downloaded Firefox lacks
+        if: failure()
+        run: find .browser-cache -name libxul.so -exec ldd {} + | grep 'not found' || true
 
   # Licences and RustSec advisories over the Linux and macOS graphs; policy in
   # deny.toml and about.toml.
