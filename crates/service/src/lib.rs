@@ -2285,7 +2285,13 @@ impl<E: Engine> Service<E> {
                     (result, notice, pending)
                 }
             };
-            if let (Some(running), Ok(Reply::Tab { tab })) = (&running, &result) {
+            // The tab an open, or a replay with no tab, made is its caller's.
+            let made = match &result {
+                Ok(Reply::Tab { tab }) => Some(tab),
+                Ok(Reply::Workflow(report)) => report.tab.as_ref(),
+                _ => None,
+            };
+            if let (Some(running), Some(tab)) = (&running, made) {
                 running.opened(tab);
             }
             drop(running);
