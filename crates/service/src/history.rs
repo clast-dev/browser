@@ -363,11 +363,14 @@ impl Running {
             return;
         };
         let mut state = lock(&self.tabs.state);
-        // Already used up by an announcement that could only be its caller's.
-        let Some(i) = state.calls.iter().position(|c| c.id == self.id) else {
+        let Some(call) = state.calls.iter_mut().find(|c| c.id == self.id) else {
             return;
         };
-        let by = state.calls.remove(i).by;
+        // From now on it is a call on that tab, claiming its commits until
+        // they settle. One an announcement already bound to a tab keeps it:
+        // that tab's caller is the same.
+        let by = call.by.clone();
+        call.tab.get_or_insert_with(|| tab.to_owned());
         if let Some(commits) = state.waiting.remove(tab) {
             state.flush(history, tab, by, commits);
         } else if !state.by.contains_key(tab) {
@@ -434,7 +437,7 @@ impl Tabs {
                 Some(by) => {
                     state.by.insert(tab.clone(), by);
                 }
-                None => match state.opened_by(now, session) {
+                None => match state.opened_by(tab, now, session) {
                     Some(by) => {
                         state.by.insert(tab.clone(), by);
                     }
@@ -523,10 +526,11 @@ impl State {
     }
 
     /// A new tab the stream announces before its open call answered: the
-    /// caller of the running open calls, using one up, when they all have
-    /// the same caller; `None` when callers differ, so only the call's
-    /// answer can tell; [`State::fallback`] when no open call runs.
-    fn opened_by(&mut self, now: Instant, session: &str) -> Option<By> {
+    /// caller of the running open calls when they all have the same caller,
+    /// binding one of them to `tab` so it claims the tab's commits until
+    /// they settle; `None` when callers differ, so only the call's answer
+    /// can tell; [`State::fallback`] when no open call runs.
+    fn opened_by(&mut self, tab: &str, now: Instant, session: &str) -> Option<By> {
         let mut openers = self
             .calls
             .iter()
@@ -538,7 +542,9 @@ impl State {
         if openers.any(|(_, c)| c.by != call.by) {
             return None;
         }
-        Some(self.calls.remove(first).by)
+        let call = &mut self.calls[first];
+        call.tab = Some(tab.to_owned());
+        Some(call.by.clone())
     }
 
     /// Stores a commit on `tab` as `by`'s.
@@ -680,6 +686,26 @@ mod tests {
         history.record("http://a/", &By::Agent("w7".into()));
         history.record("http://b/", &By::Agent("w3".into()));
         assert_eq!(history.last_workspace(), 7);
+    }
+
+    #[test]
+    fn an_open_call_claims_its_tab_after_a_person_commit_in_between() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        let open = tabs.call(None, By::Agent("w1".into()));
+        let opened = Event::TabOpened {
+            tab: "t1".into(),
+            identity: None,
+        };
+        tabs.event(&opened, false);
+        commit(&tabs, "t1", "http://person/", true);
+        commit(&tabs, "t1", "http://requested/", false);
+        open.opened("t1");
+        drop(open);
+        assert_eq!(
+            visits(&history),
+            [person("http://person/"), agent("http://requested/")]
+        );
     }
 
     #[test]
