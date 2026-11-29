@@ -1183,10 +1183,12 @@ impl Session {
                     }
                     Err(error) => return Err(error),
                 }
-                while discovery.workspaces.is_empty() {
-                    tokio::time::sleep(WINDOW_POLL_INTERVAL).await;
-                    discovery = pairing.list_joinable().await?;
-                }
+            }
+            // A connected host may still be setting up its window: the shell
+            // attaches before it advertises the workspace.
+            while discovery.workspaces.is_empty() {
+                tokio::time::sleep(WINDOW_POLL_INTERVAL).await;
+                discovery = pairing.list_joinable().await?;
             }
             self.join_first(&mut pairing, &discovery)
                 .await

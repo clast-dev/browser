@@ -525,6 +525,23 @@ async fn mcp_visible_reports_denial_and_prompt_timeout_once() {
     assert!(shown.requests.list_grants().await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn mcp_visible_waits_for_a_connected_host_to_advertise_its_window() {
+    let mut fixture = PairingFixture::start().await;
+    let mut shown = fixture.hosted(None).await;
+    let mut visible = Mcp::start_configured(fixture.state.path(), None, Some("visible")).await;
+    let tabs = start_tool(&mut visible, "tabs").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    shown.requests.set_joinable(Some("Shell")).await.unwrap();
+    let request = shown.request().await;
+    shown.requests.answer_join(request, true).await.unwrap();
+    let reply = visible.recv("tabs once the window advertises").await;
+    assert_eq!(reply["id"], tabs);
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(reply["result"]["content"][0]["text"], "no open tabs");
+    assert_eq!(shown.requests.list_grants().await.unwrap().len(), 1);
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn mcp_visible_opens_the_shell_and_waits_for_its_join_prompt() {
