@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -15,7 +16,7 @@ use clast_browser_sdk::host::{
     HostSender, MarkerTarget, MouseEvent, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
-use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, LoadState, Tab};
+use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, Initiator, LoadState, Tab};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
@@ -87,6 +88,10 @@ pub(super) struct HostedViews {
     /// Tabs whose open dialog the service has heard of, so each dialog is
     /// reported once whether its event or the open that found it comes first.
     dialogs: Mutex<HashSet<String>>,
+    /// Tabs on which the app started a navigation ([`ViewNavigation`]) that
+    /// has not committed yet, with the native revision before it: the first
+    /// commit past it is the person's.
+    person_navigations: Mutex<HashMap<String, Option<u64>>>,
     /// Woken whenever the app mounts a view, for `select_tab`.
     pub(super) mounted: Notify,
     /// Where the agents' pointer is, for the app's overlay.
@@ -237,6 +242,7 @@ impl HostedViews {
             events,
             delivery,
             dialogs: Mutex::default(),
+            person_navigations: Mutex::default(),
             mounted: Notify::new(),
             cursor: AgentCursor::new(),
             actions: ActionLog::default(),
@@ -425,22 +431,64 @@ impl HostedViews {
             mut reply,
         }: NavigateRequest,
     ) {
+        // Unarmed until its baseline is known: no commit takes it yet.
+        self.person_navigations
+            .lock()
+            .unwrap()
+            .insert(tab.clone(), None);
         let navigate = async {
             let page = self.page(&tab)?;
-            match action {
-                ViewNavigation::Address(url) => self.context.navigate(&page, &url).await,
-                ViewNavigation::Back => self.context.back(&page).await,
-                ViewNavigation::Forward => self.context.forward(&page).await,
-                ViewNavigation::Reload => self.context.reload(&page).await,
+            let navigation = async {
+                match action {
+                    ViewNavigation::Address(url) => self.context.navigate(&page, &url).await,
+                    ViewNavigation::Back => self.context.back(&page).await,
+                    ViewNavigation::Forward => self.context.forward(&page).await,
+                    ViewNavigation::Reload => self.context.reload(&page).await,
+                }
+                .map_err(engine_error)
+            };
+            let mut navigation = std::pin::pin!(navigation);
+            // The first poll queues the load on AppKit, ahead of any Stop
+            // `finish_load` accepts and of the read below, which therefore
+            // sees every commit that came before this navigation.
+            let polled = std::future::poll_fn(|cx| Poll::Ready(navigation.as_mut().poll(cx))).await;
+            let metadata = self.context.tab_metadata(&page).await;
+            let baseline = metadata.map_err(engine_error)?.info.revision;
+            {
+                // Under the marks lock, which `publish_tab` takes after it
+                // stores a tab: a commit past the baseline that was already
+                // published went out unmarked, so the mark must not outlive
+                // it; a later one sees the armed mark.
+                let mut marks = self.person_navigations.lock().unwrap();
+                let published = self
+                    .tab(&tab)
+                    .is_some_and(|t| t.info.revision.saturating_sub(t.base) > baseline);
+                if published {
+                    marks.remove(&tab);
+                } else if let Some(mark) = marks.get_mut(&tab) {
+                    *mark = Some(baseline);
+                }
             }
-            .map_err(engine_error)
+            match polled {
+                Poll::Ready(result) => result?,
+                Poll::Pending => navigation.await?,
+            }
+            // WebKit answers once the load settles, so an unchanged revision
+            // means no document committed: a same-document traversal, even
+            // between entries with the same URL.
+            let metadata = self.context.tab_metadata(&page).await;
+            Ok(metadata.map_err(engine_error)?.info.revision != baseline)
         };
         let result = tokio::select! {
             biased;
-            _ = reply.closed() => return,
+            _ = reply.closed() => Err(Error::Disconnected),
             result = navigate => result,
         };
-        let _ = reply.send(result);
+        if !matches!(result, Ok(true)) {
+            // Nothing the app started commits now; a later commit is not it.
+            self.person_navigations.lock().unwrap().remove(&tab);
+        }
+        let _ = reply.send(result.map(|_| ()));
     }
 
     async fn answer_stop(
@@ -458,6 +506,9 @@ impl HostedViews {
             if let Some(page) = tab.page {
                 self.context.stop(&page).await?;
             }
+            // A stopped navigation commits nothing; the next commit is not
+            // the one the app started.
+            self.person_navigations.lock().unwrap().remove(&call.tab);
             Ok(HostResult::Done)
         }
         .await;
@@ -1112,6 +1163,7 @@ impl HostedViews {
         previous: Option<&HostedTab>,
     ) -> clast_browser_sdk::Result<()> {
         let info = tab.info.clone();
+        let native_revision = info.revision.saturating_sub(tab.base);
         let (started, ended) = load_events(&tab, previous);
         // The agent cursor belongs to the document it acted in: another
         // one committed, or the page went to sleep.
@@ -1122,7 +1174,20 @@ impl HostedViews {
         if let Some(event) = started {
             sender.event(id, event).await?;
         }
-        publish(sender, id, &info, previous.map(|tab| &tab.info)).await?;
+        let previous_info = previous.map(|tab| &tab.info);
+        // Only a commit past the app navigation's baseline is its own; an
+        // earlier commit still queued here is not.
+        let initiator = {
+            let mut marks = self.person_navigations.lock().unwrap();
+            let committed = previous_info.is_none_or(|p| p.revision != info.revision);
+            let baseline = marks.get(id).copied().flatten();
+            let ours = committed && baseline.is_some_and(|b| native_revision > b);
+            if ours {
+                marks.remove(id);
+            }
+            ours.then_some(Initiator::Person)
+        };
+        publish(sender, id, &info, previous_info, initiator).await?;
         if let Some(event) = ended {
             sender.event(id, event).await?;
         }
@@ -1213,6 +1278,7 @@ async fn publish(
     tab: &str,
     info: &TabInfo,
     previous: Option<&TabInfo>,
+    initiator: Option<Initiator>,
 ) -> clast_browser_sdk::Result<()> {
     if previous.is_none_or(|p| p.revision != info.revision) {
         sender
@@ -1223,7 +1289,7 @@ async fn publish(
                     revision_hint: info.revision,
                     can_go_back: info.can_go_back,
                     can_go_forward: info.can_go_forward,
-                    initiator: None,
+                    initiator,
                 },
             )
             .await?;
