@@ -178,9 +178,11 @@ double-clicks, scrolling, typed text, Return, Delete, Tab, the arrow keys,
 Home, End, Page Up and Page Down reach the page. Scrolling only watches until a click has taken the tab.
 Typing goes through the Mac's input method as in any text field, so dead
 keys (^, ´ on a German layout) and input methods show what you compose in
-the page until it is committed. ⌘A, ⌘Z, ⌘⇧Z and ⌘F reach the page, as do ⌘,
+the page until it is committed, with an input method's active segment
+selected. ⌘A, ⌘Z, ⌘⇧Z and ⌘F reach the page, as do ⌘,
 ⌥ and ⇧ with those keys. ⌘C and ⌘X copy the page's
-selection to the Mac clipboard (⌘X deletes it from a field), and ⌘V pastes
+selection to the Mac clipboard (⌘X deletes it from a field), or what the
+page's own `copy` or `cut` handler set, and ⌘V pastes
 the clipboard's text; the clipboard is read or written only while you drive.
 Keys go to the page after a click in the frame; a click anywhere else, a
 window shortcut such as ⌘L, a ⌃ chord, Escape, or focus moving to another

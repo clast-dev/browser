@@ -6506,7 +6506,10 @@ async fn german_typing_with_a_dead_key_gives_the_exact_text_and_submits() {
         count: 1,
     }];
     inputs.extend(["G", "r", "ü", "ß", "e", " "].map(text));
-    inputs.push(DriveInput::Compose { text: "^".into() });
+    inputs.push(DriveInput::Compose {
+        text: "^".into(),
+        selection: None,
+    });
     for input in inputs {
         driver.drive(&session, &tab, input).await.unwrap();
     }
@@ -6658,7 +6661,10 @@ async fn hand_back_after_a_paste_keeps_the_committed_text() {
             count: 1,
         },
         DriveInput::Text { text: "ab".into() },
-        DriveInput::Compose { text: "^".into() },
+        DriveInput::Compose {
+            text: "^".into(),
+            selection: None,
+        },
         DriveInput::Paste { text: "x".into() },
         DriveInput::Key {
             key: "Mod+A".into(),
@@ -6683,7 +6689,10 @@ async fn hand_back_after_a_paste_keeps_the_committed_text() {
             count: 1,
         },
         DriveInput::Text { text: "ok".into() },
-        DriveInput::Compose { text: "^".into() },
+        DriveInput::Compose {
+            text: "^".into(),
+            selection: None,
+        },
     ] {
         driver.drive(&session, &fresh, input).await.unwrap();
     }
@@ -6719,7 +6728,10 @@ async fn a_dialog_defers_the_hand_back_cancel_without_dropping_it() {
             count: 1,
         },
         DriveInput::Text { text: "ok".into() },
-        DriveInput::Compose { text: "^".into() },
+        DriveInput::Compose {
+            text: "^".into(),
+            selection: None,
+        },
     ] {
         driver.drive(&session, &tab, input).await.unwrap();
     }
@@ -6732,6 +6744,141 @@ async fn a_dialog_defers_the_hand_back_cancel_without_dropping_it() {
     assert!(
         shown.contains(r#"textbox "Field" [ref=e1]: "ok""#),
         "the composition outlived the dialog and the hand back:\n{shown}"
+    );
+}
+
+/// A dialog the first composition step opens does not lose the
+/// composition: it was applied, so Hand back still cancels it once the
+/// dialog is answered (#84).
+#[tokio::test]
+async fn a_composition_whose_first_step_opens_a_dialog_is_cancelled_at_hand_back() {
+    use clast_browser_sdk::DriveInput;
+    let service = Service::start().await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = "data:text/html,<body style='margin:0'><input aria-label=Field \
+                style='position:absolute;left:20px;top:40px;width:200px;height:30px' \
+                oninput=\"if(this.value.endsWith('^'))alert('hold')\">";
+    let tab = agent.open_tab(Some(page)).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text { text: "ok".into() },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    let compose = DriveInput::Compose {
+        text: "^".into(),
+        selection: None,
+    };
+    let opened = driver.drive(&session, &tab, compose).await.unwrap_err();
+    assert_eq!(opened.code(), Some(ErrorCode::DialogOpen), "{opened:?}");
+    driver.drive_end(&session, &tab).await.unwrap();
+    agent.answer_dialog(&tab, true, None).await.unwrap();
+    let shown = snapshot_with(&mut agent, &tab, r#"textbox "Field" [ref=e1]: "ok""#).await;
+    assert!(
+        shown.contains(r#"textbox "Field" [ref=e1]: "ok""#),
+        "the agent inherited the composition:\n{shown}"
+    );
+}
+
+/// An input method's selected segment shows as the field's selection
+/// within the composition (#84).
+#[tokio::test]
+async fn a_composition_shows_the_input_method_selected_segment() {
+    use clast_browser_sdk::DriveInput;
+    let service = Service::start().await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = "data:text/html,<body style='margin:0'><input aria-label=Field \
+                style='position:absolute;left:20px;top:40px;width:200px;height:30px'>\
+                <p id=o style='margin-top:100px'></p><script>setInterval(()=>{\
+                const f=document.querySelector('input');\
+                o.textContent='selected '+f.selectionStart+' to '+f.selectionEnd},20)</script>";
+    let tab = agent.open_tab(Some(page)).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Text { text: "ok".into() },
+        DriveInput::Compose {
+            text: "日本語".into(),
+            selection: Some([1, 3]),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    let shown = snapshot_with(&mut agent, &tab, "selected 3 to 5").await;
+    assert!(
+        shown.contains("selected 3 to 5") && shown.contains("ok日本語"),
+        "the segment after the first character is not selected:\n{shown}"
+    );
+    // Without a selection the caret is at the composition's end.
+    let compose = DriveInput::Compose {
+        text: "日本語".into(),
+        selection: None,
+    };
+    driver.drive(&session, &tab, compose).await.unwrap();
+    let shown = snapshot_with(&mut agent, &tab, "selected 5 to 5").await;
+    assert!(shown.contains("selected 5 to 5"), "{shown}");
+}
+
+/// An editor that keeps its own selection answers the copy and cut events
+/// itself: its `text/plain` is what reaches the clipboard, and a cut it
+/// handled deletes nothing (#84).
+#[tokio::test]
+async fn copy_and_cut_take_what_the_page_handler_set() {
+    use clast_browser_sdk::DriveInput;
+    let service = Service::start().await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let page = "data:text/html,<body style='margin:0'><div tabindex=0 role=textbox \
+                contenteditable aria-label=Editor \
+                style='position:absolute;left:20px;top:40px;width:200px;height:30px' \
+                oncopy=\"event.preventDefault();event.clipboardData.setData('text/plain','from the editor')\" \
+                oncut=\"event.preventDefault();event.clipboardData.setData('text/plain','cut by the editor')\"\
+                >kept</div>";
+    let tab = agent.open_tab(Some(page)).await.unwrap();
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    for input in [
+        DriveInput::Click {
+            x: 120.0,
+            y: 55.0,
+            count: 1,
+        },
+        DriveInput::Key {
+            key: "Mod+A".into(),
+        },
+    ] {
+        driver.drive(&session, &tab, input).await.unwrap();
+    }
+    let copied = driver.drive_copy(&session, &tab, false).await.unwrap();
+    assert_eq!(copied, "from the editor");
+    let cut = driver.drive_copy(&session, &tab, true).await.unwrap();
+    assert_eq!(cut, "cut by the editor");
+    let shown = snapshot_with(&mut agent, &tab, "kept").await;
+    assert!(
+        shown.contains("kept"),
+        "the handled cut deleted text:\n{shown}"
     );
 }
 

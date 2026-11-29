@@ -322,7 +322,8 @@ impl FakeContext {
 
     /// Only a driving context: logs `drive_click t1 x,y count`,
     /// `drive_wheel t1 x,y dx,dy`, `drive_text t1 <text>` or
-    /// `drive_key t1 <code>`, `drive_compose t1 <text>`, `drive_paste t1
+    /// `drive_key t1 <code>`, `drive_compose t1 <text>` (and
+    /// `<start>..<end>` with a selection), `drive_paste t1
     /// <text>` or `drive_copy t1 <cut>`; `drive_scale t1 <scale>`,
     /// `drive_down t1 x,y count`,
     /// `drive_move t1 x,y <pressed>` and `drive_up t1 x,y count`. A copy
@@ -397,7 +398,14 @@ impl FakeContext {
             DriveInput::Scale(scale) => format!("drive_scale {} {scale}", tab.0),
             DriveInput::Text(text) => format!("drive_text {} {text}", tab.0),
             DriveInput::Key(chord) => format!("drive_key {} {}", tab.0, chord.key.code),
-            DriveInput::Compose(text) => format!("drive_compose {} {text}", tab.0),
+            DriveInput::Compose {
+                text,
+                selection: None,
+            } => format!("drive_compose {} {text}", tab.0),
+            DriveInput::Compose {
+                text,
+                selection: Some([start, end]),
+            } => format!("drive_compose {} {text} {start}..{end}", tab.0),
             DriveInput::Paste(text) => format!("drive_paste {} {text}", tab.0),
             DriveInput::Copy { cut } => {
                 driven = Driven::Text("fake selection".to_owned());

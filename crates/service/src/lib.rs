@@ -3787,7 +3787,7 @@ impl<E: Engine> Service<E> {
         // it), so it leaves the mark: a cancel with nothing composed is
         // harmless, an inherited composition is not.
         let composing = match &input {
-            D::Compose(text) => Some(!text.is_empty()),
+            D::Compose { text, .. } => Some(!text.is_empty()),
             D::Text(_) => Some(false),
             _ => None,
         };
@@ -3819,18 +3819,21 @@ impl<E: Engine> Service<E> {
         let reply = match popups {
             true => ws.drive_popups(&TabId(tab), &input).await,
             false => ws.drive(&TabId(tab), &input).await,
-        }
-        .map_err(fail)?;
-        if let clast_browser_engine::Driven::Popup(popup) = &reply {
+        };
+        if let Ok(clast_browser_engine::Driven::Popup(popup)) = &reply {
             lock(&self.open).popup = Some(popup.id());
         }
         // Only a release that landed leaves nothing to release.
-        if matches!(input, D::Up { .. }) {
+        if matches!(input, D::Up { .. }) && reply.is_ok() {
             lock(&self.open).pressed = None;
         }
-        if let Some(composing) = composing {
+        // An input whose page opened a dialog was still applied: the
+        // composition it showed is the person's to cancel at Hand back.
+        let applied = matches!(reply, Ok(_) | Err(EngineError::DialogOpened(_)));
+        if let (Some(composing), true) = (composing, applied) {
             lock(&self.open).composing = composing;
         }
+        let reply = reply.map_err(fail)?;
         use clast_browser_engine::Driven as R;
         Ok(match reply {
             R::Text(cursor) if hover => Reply::Cursor { cursor },
@@ -5516,7 +5519,16 @@ async fn settle<C: Context>(ws: &C, id: &TabId, open: &std::sync::Mutex<Open>) -
     lock(open).popup = None;
     let record = lock(open).clone();
     if record.composing {
-        match ws.drive(id, &D::Compose(String::new())).await {
+        match ws
+            .drive(
+                id,
+                &D::Compose {
+                    text: String::new(),
+                    selection: None,
+                },
+            )
+            .await
+        {
             Ok(_) => lock(open).composing = false,
             Err(e) if gone(&e) => return clear(open),
             Err(_) => return false,
@@ -5712,7 +5724,10 @@ fn drive_input(input: &DriveInput) -> Result<clast_browser_engine::DriveInput, E
         DriveInput::Scale { scale } => D::Scale(*scale),
         DriveInput::Text { text } => D::Text(text.clone()),
         DriveInput::Key { key } => D::Key(chord(key)?),
-        DriveInput::Compose { text } => D::Compose(text.clone()),
+        DriveInput::Compose { text, selection } => D::Compose {
+            text: text.clone(),
+            selection: selection.map(|range| range.map(|i| i as usize)),
+        },
         DriveInput::Paste { text } => D::Paste(text.clone()),
         DriveInput::Copy { cut } => D::Copy { cut: *cut },
         DriveInput::Choose { popup, index } => D::Choose {

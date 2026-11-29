@@ -468,7 +468,12 @@ pub enum DriveInput {
     Key(Chord),
     /// The text being composed at the focus (a dead key or an input
     /// method), replacing the previous composition; empty cancels it.
-    Compose(String),
+    /// `selection` is the selected segment of `text`, `[start, end]` in
+    /// UTF-16 units; without it the caret is at the end.
+    Compose {
+        text: String,
+        selection: Option<[usize; 2]>,
+    },
     /// Pasted at the focus as [`Context::paste`] pastes.
     Paste(String),
     /// Copies the page's selection ([`Context::drive`] returns it); `cut`

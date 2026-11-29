@@ -1288,11 +1288,18 @@ other input reaches that tab. A `key` is `Enter`,
 capital letter for a page shortcut (`Mod+A`, `Mod+Shift+Z`); `Mod` is ⌘ on
 macOS and Ctrl elsewhere. `compose` shows its `text` at the focus as text
 being composed, as a dead key or an input method does, replacing the last
-composition (empty text cancels it). `paste` pastes `text` from the person's
-clipboard with a `paste` event the page may cancel. `copy` answers `copied`
-with the page's selected text (the focused field's selection, else the
-document's; a password field copies nothing), and with `cut` deletes a
-selection in an editable field. Clipboard shortcuts are never a `key`: the
+composition (empty text cancels it); an optional `selection`, `[start, end]`
+in UTF-16 units of `text`, is the input method's active segment, else the
+caret is at the end. `paste` pastes `text` from the person's
+clipboard with a `paste` event the page may cancel. `copy` sends the focused
+element a cancelable `copy` (with `cut`, `cut`) event; a page that cancels it
+answers with the `text/plain` it set and nothing is deleted. One limit: a
+handler that opens a dialog blocks the page before its text can be read, so
+that copy fails with `dialog_open` and copies nothing, even if the handler
+already deleted its selection. Otherwise `copy`
+answers `copied` with the page's selected text (the focused field's
+selection, else the document's; a password field copies nothing), and with
+`cut` deletes a selection in an editable field. Clipboard shortcuts are never a `key`: the
 client reads and writes its own clipboard (SDK: `Client::drive_copy`).
 
 Chromium draws a `<select>`'s menu in no frame, and a date or color picker in
