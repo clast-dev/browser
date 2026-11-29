@@ -3,6 +3,7 @@
 //! workspace. The page runs at full speed with no window the person sees.
 #![cfg(target_os = "macos")]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -42,10 +43,10 @@ async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() 
 
     let _host = EngineHost(endpoint.socket.with_extension("shell.sock"));
 
-    let before = stores();
     let owner =
         std::fs::read_to_string(endpoint.state_dir.as_ref().unwrap().join("owner-token")).unwrap();
     let mut owner = Client::connect(&endpoint.socket, &owner).await.unwrap();
+    let before = stores();
     let grant = owner.create_workspace().await.unwrap();
     assert_eq!(grant.host_token, "", "no client hosts this workspace");
     let created = owner.last_identity().unwrap();
@@ -62,6 +63,7 @@ async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() 
                 <script>let n=0;const f=()=>{p.textContent='count '+(++n);requestAnimationFrame(f)};\
                 requestAnimationFrame(f)</script>";
     let tab = agent.open_tab(Some(page)).await.unwrap();
+    let ours = persistent_stores().then(|| new_store(&before));
     let identity = agent.last_identity().unwrap();
     assert_eq!(identity.engine.as_deref(), Some("webkit"));
     eprintln!(
@@ -88,13 +90,9 @@ async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() 
     // The app is killed after the test; ending the workspace first deletes
     // its store.
     owner.end_session(&grant.workspace).await.unwrap();
-    timeout(Duration::from_secs(60), async {
-        while stores() != before {
-            sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .expect("ending the workspace deleted its store");
+    if let Some(ours) = ours {
+        store_deleted(&ours).await;
+    }
 }
 
 /// The process id behind the app's instance socket, if one listens.
@@ -134,6 +132,27 @@ async fn cookie_server() -> String {
         }
     });
     base
+}
+
+/// The store a workspace created after snapshot `before`: the one store
+/// that appeared since. Other tests and a running Clast Browser create and
+/// delete stores in the same directory, so a test follows its own store and
+/// never compares the whole directory.
+fn new_store(before: &BTreeSet<String>) -> String {
+    let ours: Vec<_> = stores().difference(before).cloned().collect();
+    assert_eq!(ours.len(), 1, "one new store: {ours:?}");
+    ours.into_iter().next().unwrap()
+}
+
+/// Waits until ending the workspace deleted its store `ours`.
+async fn store_deleted(ours: &str) {
+    timeout(Duration::from_secs(60), async {
+        while stores().contains(ours) {
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("ending the workspace deleted its store");
 }
 
 /// Held by each test that creates a WebKit workspace, so one test's new
@@ -188,8 +207,7 @@ async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
     let first = app_pid(&instance)
         .await
         .expect("the daemon started the app");
-    let ours: Vec<_> = stores().difference(&before).cloned().collect();
-    assert_eq!(ours.len(), 1, "one new store: {ours:?}");
+    let ours = new_store(&before);
 
     std::process::Command::new("kill")
         .arg(first.to_string())
@@ -220,13 +238,7 @@ async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
     assert_ne!(second, first, "a new app process");
 
     owner.end_session(&grant.workspace).await.unwrap();
-    timeout(Duration::from_secs(60), async {
-        while stores().contains(&ours[0]) {
-            sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .expect("ending the workspace deleted its store");
+    store_deleted(&ours).await;
 }
 
 /// The page's timer ticks and animation frames, read from its paragraph.
