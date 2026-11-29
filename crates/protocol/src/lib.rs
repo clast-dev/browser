@@ -2612,8 +2612,14 @@ pub enum DriveInput {
     Key { key: String },
     /// Shows `text` as the text being composed at the focus, as a dead key
     /// or an input method does (#14), replacing the previous composition;
-    /// empty text cancels it. [`DriveInput::Text`] commits.
-    Compose { text: String },
+    /// empty text cancels it. [`DriveInput::Text`] commits. `selection`
+    /// is the input method's selected segment of `text` as `[start, end]`
+    /// in UTF-16 units; without it the caret is at the composition's end.
+    Compose {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<[u32; 2]>,
+    },
     /// Pastes `text`, which the person's own clipboard held, at the focus:
     /// the page gets a `paste` event it may cancel.
     Paste { text: String },
@@ -2719,6 +2725,12 @@ impl DriveInput {
             DriveInput::Text { .. } => Ok(()),
             DriveInput::Key { key } => check_drive_key(key),
             DriveInput::Paste { text } if text.is_empty() => Err("no text to paste".to_owned()),
+            DriveInput::Compose {
+                text,
+                selection: Some([start, end]),
+            } if start > end || *end as usize > text.encode_utf16().count() => Err(format!(
+                "a composition's selection lies within its text, not [{start}, {end}]"
+            )),
             DriveInput::Compose { .. } | DriveInput::Paste { .. } | DriveInput::Copy { .. } => {
                 Ok(())
             }
@@ -3725,8 +3737,21 @@ mod tests {
         let paste = |text: &str| DriveInput::Paste { text: text.into() }.check();
         assert!(paste("").is_err());
         assert_eq!(paste("x"), Ok(()));
-        let compose = DriveInput::Compose { text: "".into() };
-        assert_eq!(compose.check(), Ok(()), "empty cancels a composition");
+        let compose = |text: &str, selection| DriveInput::Compose {
+            text: text.into(),
+            selection,
+        };
+        assert_eq!(
+            compose("", None).check(),
+            Ok(()),
+            "empty cancels a composition"
+        );
+        assert_eq!(compose("にほん", Some([1, 3])).check(), Ok(()));
+        assert_eq!(compose("にほん", Some([3, 3])).check(), Ok(()));
+        assert!(compose("にほん", Some([2, 1])).check().is_err());
+        assert!(compose("にほん", Some([0, 4])).check().is_err());
+        let json = serde_json::to_value(compose("^", None)).unwrap();
+        assert_eq!(json, serde_json::json!({ "kind": "compose", "text": "^" }));
     }
 
     #[test]

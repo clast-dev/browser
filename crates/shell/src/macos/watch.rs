@@ -252,6 +252,7 @@ impl Stream {
                             (DriveCommand::CancelComposition, Some(client)) => {
                                 let cancel = DriveInput::Compose {
                                     text: String::new(),
+                                    selection: None,
                                 };
                                 // A failure here surfaces on the next input.
                                 let _ = client.drive(&session, &tab, cancel).await;
@@ -732,9 +733,8 @@ impl EntityInputHandler for PageKeys {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let end = self.marked_len();
         Some(UTF16Selection {
-            range: end..end,
+            range: self.composer.selected(),
             reversed: false,
         })
     }
@@ -767,11 +767,11 @@ impl EntityInputHandler for PageKeys {
         &mut self,
         _range: Option<Range<usize>>,
         new_text: &str,
-        _new_selected_range: Option<Range<usize>>,
+        new_selected_range: Option<Range<usize>>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        let input = self.composer.mark(new_text);
+        let input = self.composer.mark(new_text, new_selected_range);
         self.send(input);
     }
 

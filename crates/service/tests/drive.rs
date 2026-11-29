@@ -401,8 +401,18 @@ async fn compositions_shortcuts_and_the_clipboard_reach_the_engine() {
     let mut driver = env.owner().await;
     for input in [
         click(10.0, 20.0),
-        DriveInput::Compose { text: "^".into() },
+        DriveInput::Compose {
+            text: "^".into(),
+            selection: None,
+        },
         DriveInput::Text { text: "^ä".into() },
+        DriveInput::Compose {
+            text: "日本語".into(),
+            selection: Some([1, 3]),
+        },
+        DriveInput::Text {
+            text: "日本語".into(),
+        },
         DriveInput::Key {
             key: "Mod+Shift+Z".into(),
         },
@@ -420,6 +430,8 @@ async fn compositions_shortcuts_and_the_clipboard_reach_the_engine() {
             "drive_click t1 10,20 1",
             "drive_compose t1 ^",
             "drive_text t1 ^ä",
+            "drive_compose t1 日本語 1..3",
+            "drive_text t1 日本語",
             "drive_key t1 KeyZ",
             "drive_paste t1 pasted",
             "drive_copy t1 true",
@@ -431,7 +443,13 @@ async fn compositions_shortcuts_and_the_clipboard_reach_the_engine() {
 async fn handing_back_cancels_a_composition_the_person_left_open() {
     let env = start().await;
     let mut driver = env.owner().await;
-    for input in [click(10.0, 20.0), DriveInput::Compose { text: "^".into() }] {
+    for input in [
+        click(10.0, 20.0),
+        DriveInput::Compose {
+            text: "^".into(),
+            selection: None,
+        },
+    ] {
         driver.drive(&env.session, &env.tab, input).await.unwrap();
     }
     driver.drive_end(&env.session, &env.tab).await.unwrap();
@@ -439,9 +457,15 @@ async fn handing_back_cancels_a_composition_the_person_left_open() {
     // open one as Hand back does.
     for input in [
         click(10.0, 20.0),
-        DriveInput::Compose { text: "´".into() },
+        DriveInput::Compose {
+            text: "´".into(),
+            selection: None,
+        },
         DriveInput::Text { text: "é".into() },
-        DriveInput::Compose { text: "^".into() },
+        DriveInput::Compose {
+            text: "^".into(),
+            selection: None,
+        },
     ] {
         driver.drive(&env.session, &env.tab, input).await.unwrap();
     }

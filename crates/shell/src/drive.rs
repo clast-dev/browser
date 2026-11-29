@@ -3,6 +3,8 @@
 //! on, and how the input method's composition reaches the page (#14).
 //! Pure, so it is tested without a window.
 
+use std::ops::Range;
+
 use clast_browser_sdk::DriveInput;
 
 /// The page point, in CSS pixels, under `point` of a view `view` points
@@ -294,6 +296,9 @@ fn key_input(key_code: u16, text: &str, held: Modifiers, composing: bool) -> Opt
 #[derive(Debug, Default)]
 pub(crate) struct Composer {
     marked: String,
+    /// The input method's selected segment of `marked`, in UTF-16 units;
+    /// `None` is the caret at its end.
+    selected: Option<[usize; 2]>,
 }
 
 impl Composer {
@@ -302,38 +307,67 @@ impl Composer {
         &self.marked
     }
 
+    /// The selected segment of the composition, in UTF-16 units: the
+    /// caret at its end unless the input method selected one.
+    pub(crate) fn selected(&self) -> Range<usize> {
+        let end = self.marked.encode_utf16().count();
+        self.selected.map_or(end..end, |[start, end]| start..end)
+    }
+
     /// The input method committed `text` in place of any composition.
     pub(crate) fn commit(&mut self, text: &str) -> Option<DriveInput> {
+        self.selected = None;
         let composed = !std::mem::take(&mut self.marked).is_empty();
         if !text.is_empty() {
             Some(DriveInput::Text { text: text.into() })
         } else {
             composed.then(|| DriveInput::Compose {
                 text: String::new(),
+                selection: None,
             })
         }
     }
 
-    /// The input method shows `text` as the composition.
-    pub(crate) fn mark(&mut self, text: &str) -> Option<DriveInput> {
+    /// The input method shows `text` as the composition, with `selected`
+    /// (UTF-16 units within `text`) as its active segment or caret.
+    pub(crate) fn mark(
+        &mut self,
+        text: &str,
+        selected: Option<Range<usize>>,
+    ) -> Option<DriveInput> {
         if self.marked.is_empty() && text.is_empty() {
             return None;
         }
         self.marked = text.into();
-        Some(DriveInput::Compose { text: text.into() })
+        // Kept within the text; a caret at the end is the default.
+        let len = text.encode_utf16().count();
+        self.selected = selected
+            .map(|range| {
+                let end = range.end.min(len);
+                [range.start.min(end), end]
+            })
+            .filter(|&range| range != [len, len]);
+        let selection = self.selected.map(|range| range.map(|i| i as u32));
+        Some(DriveInput::Compose {
+            text: text.into(),
+            selection,
+        })
     }
 
     /// The input method keeps the composition as typed text.
     pub(crate) fn unmark(&mut self) -> Option<DriveInput> {
+        self.selected = None;
         let marked = std::mem::take(&mut self.marked);
         (!marked.is_empty()).then_some(DriveInput::Text { text: marked })
     }
 
     /// The keys left the page mid-composition: it goes, uncommitted.
     pub(crate) fn cancel(&mut self) -> Option<DriveInput> {
+        self.selected = None;
         let marked = std::mem::take(&mut self.marked);
         (!marked.is_empty()).then(|| DriveInput::Compose {
             text: String::new(),
+            selection: None,
         })
     }
 }
@@ -602,7 +636,7 @@ mod tests {
         for typed in ["G", "r", "ü", "ß", "e", " "] {
             sent.push(composer.commit(typed));
         }
-        sent.push(composer.mark("^"));
+        sent.push(composer.mark("^", None));
         assert_eq!(composer.marked(), "^");
         sent.push(composer.commit("^ä"));
         assert_eq!(composer.marked(), "");
@@ -615,7 +649,10 @@ mod tests {
                 text("ß"),
                 text("e"),
                 text(" "),
-                Some(DriveInput::Compose { text: "^".into() }),
+                Some(DriveInput::Compose {
+                    text: "^".into(),
+                    selection: None,
+                }),
                 text("^ä"),
             ]
         );
@@ -626,19 +663,47 @@ mod tests {
         let mut composer = Composer::default();
         let cancel = Some(DriveInput::Compose {
             text: String::new(),
+            selection: None,
         });
-        assert_eq!(composer.mark(""), None, "nothing to clear");
-        composer.mark("にほん");
+        assert_eq!(composer.mark("", None), None, "nothing to clear");
+        composer.mark("にほん", None);
         assert_eq!(composer.commit(""), cancel, "an empty commit clears it");
-        composer.mark("´");
+        composer.mark("´", None);
         assert_eq!(
             composer.unmark(),
             Some(DriveInput::Text { text: "´".into() })
         );
         assert_eq!(composer.unmark(), None);
-        composer.mark("^");
+        composer.mark("^", None);
         assert_eq!(composer.cancel(), cancel);
         assert_eq!(composer.cancel(), None);
+    }
+
+    /// A multi-segment conversion: the input method's active segment goes
+    /// to the page, kept within the text; a caret at the end is the default.
+    #[test]
+    fn the_input_method_selected_segment_reaches_the_page() {
+        let mut composer = Composer::default();
+        let compose = |text: &str, selection| {
+            Some(DriveInput::Compose {
+                text: text.into(),
+                selection,
+            })
+        };
+        assert_eq!(
+            composer.mark("日本語", Some(1..3)),
+            compose("日本語", Some([1, 3]))
+        );
+        assert_eq!(composer.selected(), 1..3);
+        assert_eq!(
+            composer.mark("日本", Some(0..9)),
+            compose("日本", Some([0, 2])),
+            "kept within the text"
+        );
+        assert_eq!(composer.mark("にほ", Some(2..2)), compose("にほ", None));
+        assert_eq!(composer.selected(), 2..2, "the caret at the end");
+        composer.commit("日本");
+        assert_eq!(composer.selected(), 0..0);
     }
 
     #[test]
