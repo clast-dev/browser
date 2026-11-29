@@ -1232,6 +1232,18 @@ impl Shell {
                 frame
             }
             Update::OpenedByAgent { frame, .. } => {
+                // The person may have come to the window while the selection
+                // went round the session task: keep their tab and leave them
+                // the notification.
+                let native = chrome_view(window).and_then(|view| view.window());
+                let in_use = native.as_deref().is_none_or(|native| {
+                    window_visibility(native) == WindowVisibility::Unavailable
+                });
+                if in_use && let Some(previous) = self.frame.active.clone() {
+                    self.wake_on_selection = false;
+                    self.send(Action::Select(previous), cx);
+                    return;
+                }
                 self.settings = None;
                 self.stop_watching(cx);
                 frame
