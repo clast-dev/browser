@@ -1994,8 +1994,13 @@ impl Shared {
                     .await?;
             }
             None => {
-                self.call(tab, "Emulation.clearDeviceMetricsOverride", json!({}))
-                    .await?;
+                // Under a dialog it is sent once the dialog closes, so a
+                // hand back leaves the tab at its own density regardless.
+                let method = "Emulation.clearDeviceMetricsOverride";
+                match self.call(tab, method, json!({})).await {
+                    Err(EngineError::DialogOpen(_)) => self.after_dialog(tab, method, json!({})),
+                    cleared => drop(cleared?),
+                }
             }
         }
         *tab.density.lock().unwrap_or_else(|e| e.into_inner()) = scale;
@@ -3654,6 +3659,9 @@ impl Context for ChromiumContext {
             }
             DriveInput::Down { at: [x, y], count } => {
                 tab.pressed.store(true, Ordering::Relaxed);
+                // Input is never held up by a capture for long, and ends
+                // the stream's idle wait.
+                tab.restyled.notify_one();
                 drop(tab.capture.lock().await);
                 // Over the point first, so :hover and enter events precede
                 // the press as a pointer's travel does.
@@ -3685,7 +3693,9 @@ impl Context for ChromiumContext {
                     "type": "mouseReleased", "x": x, "y": y,
                     "button": "left", "buttons": 0, "clickCount": count,
                 });
-                self.call(&tab, mouse, release).await?;
+                // Under a dialog the release is sent once it closes, never
+                // dropped: the button would stay down in the page.
+                self.release_input(&tab, mouse, release).await?;
                 tab.pressed.store(false, Ordering::Relaxed);
                 tab.restyled.notify_one();
             }
@@ -3872,36 +3882,38 @@ async fn stream_frames(
     // The screencast stays at CSS size whatever the tab's density, so at a
     // density other than 1 each frame is taken as a screenshot instead,
     // which has it. That screenshot makes Chromium paint, so the stream
-    // would capture itself forever on a page that does not change:
-    // captures that match the last wait longer each time, and the paints
-    // they cause are skipped; one that differs ends the wait. While the
-    // person's button is down the screencast's frames stay: a screenshot
-    // taken during an HTML5 drag left the page's pointer events dead
-    // after the drop.
+    // would capture itself forever on a page that does not change: after a
+    // capture that matches the last, the next waits longer each time (up to
+    // a second), the paint the capture causes is skipped, and input or a
+    // later frame ends the wait. While the person's button is down the
+    // screencast's frames stay: a screenshot taken during an HTML5 drag
+    // left the page's pointer events dead after the drop.
     let (mut last, mut unchanged, mut known) = (Vec::new(), 0u32, None);
+    let mut settled = tokio::time::Instant::now();
     loop {
-        // A frame, or a change of density or button that may bring none.
-        let frame = tokio::select! {
+        let recheck = settled + Duration::from_millis(40 * u64::from(unchanged.min(25)));
+        // A frame, a change of density or button that may bring none, or
+        // the wait after a capture that showed nothing new running out.
+        let mut frame = tokio::select! {
             frame = routed.rx.recv() => match frame {
                 Some(frame) => frame,
                 None => break,
             },
             () = restyled.notified() => Value::Null,
+            () = tokio::time::sleep_until(recheck), if unchanged > 0 => Value::Null,
             () = sender.closed() => break,
         };
         let Some(live) = tab.upgrade() else { break };
         let revision = live.revision.get();
         let density = *live.density.lock().unwrap_or_else(|e| e.into_inner());
         ack(&frame);
-        if unchanged > 0 {
-            let wait = Duration::from_millis(40 * u64::from(unchanged.min(5)));
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = sender.closed() => break,
-            }
-            while let Ok(skipped) = routed.rx.try_recv() {
-                ack(&skipped);
-            }
+        // The newest frame is the one to use, not an older one behind it.
+        while let Ok(newer) = routed.rx.try_recv() {
+            ack(&newer);
+            frame = newer;
+        }
+        if unchanged > 0 && !frame.is_null() && settled.elapsed() < SELF_PAINT {
+            continue;
         }
         let size = |key| frame.pointer(&format!("/metadata/{key}"))?.as_f64();
         if let (Some(width), Some(height)) = (size("deviceWidth"), size("deviceHeight")) {
@@ -3914,14 +3926,21 @@ async fn stream_frames(
                 let _capturing = live.capture.lock().await;
                 match live.pressed.load(Ordering::Relaxed) {
                     true => None,
-                    false => scaled_shot(&cdp, &session, [width, height], density).await,
+                    // Bounded, so a slow capture never holds up a press.
+                    false => {
+                        let shot = scaled_shot(&cdp, &session, [width, height], density);
+                        tokio::time::timeout(SHOT_BUDGET, shot).await.ok().flatten()
+                    }
                 }
             }
             _ => None,
         };
         drop(live);
         match &shot {
-            Some(shot) if *shot == last => unchanged += 1,
+            Some(shot) if *shot == last => {
+                unchanged += 1;
+                settled = tokio::time::Instant::now();
+            }
             Some(shot) => {
                 last.clone_from(shot);
                 unchanged = 0;
@@ -3956,6 +3975,14 @@ async fn stream_frames(
     }
 }
 
+/// How soon after a capture that showed nothing new a screencast frame is
+/// taken for the paint the capture itself caused.
+const SELF_PAINT: Duration = Duration::from_millis(150);
+
+/// Longest a scaled stream's screenshot may hold the tab's capture lock: a
+/// slow one is skipped and its frame falls back to the screencast's.
+const SHOT_BUDGET: Duration = Duration::from_millis(300);
+
 /// The viewport of `css` size as a JPEG at the tab's device scale `scale`,
 /// shrunk to fit [`RECORDING_MAX_SIDE`]; `None` when the page cannot be
 /// captured now (a dialog, a page between documents): the frame is skipped.
@@ -3963,8 +3990,18 @@ async fn scaled_shot(cdp: &Cdp, session: &str, css: [f64; 2], scale: f64) -> Opt
     let longest = css[0].max(css[1]) * scale;
     let mut params = json!({ "format": "jpeg", "quality": RECORDING_QUALITY });
     if longest > f64::from(RECORDING_MAX_SIDE) {
+        // A clip is in document coordinates: it starts at the viewport's
+        // own corner, which a scrolled page has moved.
+        let metrics = cdp
+            .call(Some(session), "Page.getLayoutMetrics", json!({}))
+            .await
+            .ok()?;
+        let at = |axis: &str| {
+            let pointer = format!("/cssVisualViewport/{axis}");
+            metrics.pointer(&pointer).and_then(Value::as_f64)
+        };
         let clip = json!({
-            "x": 0, "y": 0, "width": css[0], "height": css[1],
+            "x": at("pageX")?, "y": at("pageY")?, "width": css[0], "height": css[1],
             "scale": f64::from(RECORDING_MAX_SIDE) / longest,
         });
         params["clip"] = clip;

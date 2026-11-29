@@ -555,8 +555,15 @@ async fn handing_back_or_disconnecting_releases_a_button_the_person_left_down() 
         .await
         .unwrap();
     driver.drive_end(&env.session, &env.tab).await.unwrap();
-    // Released where the pointer last was.
-    assert_eq!(env.lines("drive_up"), ["drive_up t1 30,40 1"]);
+    // Moved out of the viewport, then released: the page sees neither a
+    // click on what was pressed nor a drop where the pointer last was.
+    assert_eq!(env.lines("drive_up"), ["drive_up t1 -1,-1 0"]);
+    assert_eq!(
+        env.lines("drive_move")[1],
+        "drive_move t1 -1,-1 true",
+        "{:?}",
+        env.log()
+    );
     // A release the person sent leaves nothing to undo.
     let up = DriveInput::Up {
         x: 1.0,
@@ -577,20 +584,27 @@ async fn handing_back_or_disconnecting_releases_a_button_the_person_left_down() 
         .await
         .unwrap();
     drop(driver);
-    until(&env, |log| log.iter().any(|l| l == "drive_up t1 7,8 1")).await;
+    until(&env, |log| {
+        log.iter().filter(|l| *l == "drive_up t1 -1,-1 0").count() == 2
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_display_scale_reaches_the_engine_and_hand_back_restores_the_tabs_own() {
     let env = start().await;
     let mut driver = env.owner().await;
-    // The scale takes the tab like any drive input, before the first press.
+    // A density continues a drive: it never takes the tab, so it is the
+    // press that comes first, and the density after it.
     let scale = DriveInput::Scale { scale: 2.0 };
-    driver.drive(&env.session, &env.tab, scale).await.unwrap();
+    let early = driver.drive(&env.session, &env.tab, scale.clone()).await;
+    assert_eq!(code(early), Some(ErrorCode::BadRequest));
+    assert!(env.lines("drive_").is_empty(), "{:?}", env.log());
     driver
         .drive(&env.session, &env.tab, down(1.0, 2.0))
         .await
         .unwrap();
+    driver.drive(&env.session, &env.tab, scale).await.unwrap();
     for bad in [0.5, 5.0] {
         let refused = driver
             .drive(&env.session, &env.tab, DriveInput::Scale { scale: bad })
@@ -601,19 +615,28 @@ async fn a_display_scale_reaches_the_engine_and_hand_back_restores_the_tabs_own(
     assert_eq!(
         env.lines("drive_"),
         [
-            "drive_scale t1 2",
             "drive_down t1 1,2 1",
-            "drive_up t1 1,2 1",
+            "drive_scale t1 2",
+            "drive_move t1 -1,-1 true",
+            "drive_up t1 -1,-1 0",
             "drive_scale t1 1",
         ]
     );
     // At 1 there is nothing to restore.
+    driver
+        .drive(&env.session, &env.tab, click(1.0, 2.0))
+        .await
+        .unwrap();
     let one = DriveInput::Scale { scale: 1.0 };
     driver.drive(&env.session, &env.tab, one).await.unwrap();
     driver.drive_end(&env.session, &env.tab).await.unwrap();
     assert_eq!(env.lines("drive_scale").len(), 3, "{:?}", env.log());
 
     // The connection closing restores it too.
+    driver
+        .drive(&env.session, &env.tab, click(1.0, 2.0))
+        .await
+        .unwrap();
     let scale = DriveInput::Scale { scale: 2.0 };
     driver.drive(&env.session, &env.tab, scale).await.unwrap();
     drop(driver);
@@ -621,4 +644,147 @@ async fn a_display_scale_reaches_the_engine_and_hand_back_restores_the_tabs_own(
         log.iter().filter(|l| *l == "drive_scale t1 1").count() == 3
     })
     .await;
+}
+
+/// A second tab of the session, for tests with two drivers.
+async fn second_tab(env: &Env) -> Tab {
+    env.agent()
+        .await
+        .open_tab(Some("http://fixture.test/b"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_driver_that_lost_the_tab_cannot_take_it_back_with_a_late_input() {
+    let env = start().await;
+    let other = second_tab(&env).await;
+    let (mut first, mut second) = (env.owner().await, env.owner().await);
+    first
+        .drive(&env.session, &env.tab, down(1.0, 2.0))
+        .await
+        .unwrap();
+    // The second driver takes the machine's drive: the first is handed back.
+    second
+        .drive(&env.session, &other, click(3.0, 4.0))
+        .await
+        .unwrap();
+    let before = env.lines("drive_").len();
+
+    // The first driver's queued continuations arrive late.
+    let late = [
+        pressed_move(5.0, 6.0),
+        DriveInput::Move {
+            x: 5.0,
+            y: 6.0,
+            pressed: false,
+        },
+        DriveInput::Up {
+            x: 5.0,
+            y: 6.0,
+            count: 1,
+        },
+        DriveInput::Wheel {
+            x: 5.0,
+            y: 6.0,
+            delta_x: 0.0,
+            delta_y: 9.0,
+        },
+        DriveInput::Scale { scale: 2.0 },
+    ];
+    for input in late {
+        let refused = first.drive(&env.session, &env.tab, input).await;
+        assert!(refused.is_err(), "a late input was accepted");
+    }
+    assert_eq!(env.lines("drive_").len(), before, "{:?}", env.log());
+    // The second driver still has its tab and the first's is nobody's.
+    let mut agent = env.agent().await;
+    let refused = agent.navigate(&other, "http://fixture.test/c").await;
+    assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+    agent
+        .navigate(&env.tab, "http://fixture.test/c")
+        .await
+        .unwrap();
+    second
+        .drive(&env.session, &other, click(3.0, 4.0))
+        .await
+        .unwrap();
+}
+
+/// A tab that refuses the first release it is sent, as a page behind a
+/// dialog does.
+async fn refusing_tab(env: &Env) -> Tab {
+    env.agent()
+        .await
+        .open_tab(Some("http://fixture.test/refuse-once"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_cleanup_the_page_refuses_is_done_before_the_agent_gets_its_next_input() {
+    let env = start().await;
+    let tab = refusing_tab(&env).await;
+    let mut driver = env.owner().await;
+    driver
+        .drive(&env.session, &tab, down(1.0, 2.0))
+        .await
+        .unwrap();
+    driver
+        .drive(&env.session, &tab, DriveInput::Scale { scale: 2.0 })
+        .await
+        .unwrap();
+    // The hand back ends the lease, but the button and the density are
+    // still the person's: nothing reached the engine yet.
+    driver.drive_end(&env.session, &tab).await.unwrap();
+    let id = &tab.0;
+    assert_eq!(env.lines("drive_up"), Vec::<String>::new());
+    assert_eq!(env.lines("drive_scale"), [format!("drive_scale {id} 2")]);
+
+    // The agent's next input finds the page closed first.
+    let mut agent = env.agent().await;
+    agent
+        .navigate(&tab, "http://fixture.test/refuse-once/next")
+        .await
+        .unwrap();
+    let log = env.log();
+    let at = |line: &str| log.iter().position(|l| l == line).expect(line);
+    let (up, restore) = (
+        format!("drive_up {id} -1,-1 0"),
+        format!("drive_scale {id} 1"),
+    );
+    assert!(at(&up) < at(&restore), "{log:?}");
+}
+
+#[tokio::test]
+async fn a_disconnect_does_not_drop_a_cleanup_the_page_refused() {
+    let env = start().await;
+    let tab = refusing_tab(&env).await;
+    let mut driver = env.owner().await;
+    driver
+        .drive(&env.session, &tab, down(1.0, 2.0))
+        .await
+        .unwrap();
+    drop(driver);
+    // The release was refused once; it is still owed.
+    let mut agent = env.agent().await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match agent
+            .navigate(&tab, "http://fixture.test/refuse-once/next")
+            .await
+        {
+            Ok(()) => break,
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("never handed back: {e}"),
+        }
+    }
+    assert_eq!(
+        env.lines("drive_up"),
+        [format!("drive_up {} -1,-1 0", tab.0)],
+        "{:?}",
+        env.log()
+    );
 }

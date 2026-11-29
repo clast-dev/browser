@@ -6327,12 +6327,13 @@ async fn a_person_drags_in_a_watched_tab_and_the_frames_are_sharp() {
     let mut driver = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    // The display's density first, as the shell sends it before a press.
-    let retina = DriveInput::Scale { scale: 2.0 };
-    driver.drive(&session, &tab, retina).await.unwrap();
     // The card spans 20..100 x 20..60, its zone 200..320 x 20..100; the
     // knob 20..60 x 120..160 moves by (+60, +10).
     drag(&mut driver, &session, &tab, [60.0, 40.0], [260.0, 60.0]).await;
+    // The display's density follows the first gesture, as the shell sends
+    // it, so that gesture lands on the layout it was aimed at.
+    let retina = DriveInput::Scale { scale: 2.0 };
+    driver.drive(&session, &tab, retina).await.unwrap();
     drag(&mut driver, &session, &tab, [40.0, 140.0], [100.0, 150.0]).await;
     let log = pointer_log(&mut agent, &tab).await;
     assert_eq!(log, "dragstart | dropped card | knob 80px,130px");

@@ -2572,8 +2572,10 @@ pub enum DriveInput {
     },
     /// Moves the pointer there. With `pressed`, the left button is held
     /// (a drag segment); without, it is a hover, and the reply is
-    /// [`Reply::Cursor`]. Never takes the tab: it drives one the person
-    /// already drives.
+    /// [`Reply::Cursor`]. Never takes the tab: it continues a drive, and
+    /// from a connection that does not drive the tab it is
+    /// [`ErrorCode::BadRequest`] ([`ErrorCode::UnderHumanControl`] when
+    /// another holds it).
     Move {
         x: f64,
         y: f64,
@@ -2593,9 +2595,10 @@ pub enum DriveInput {
     /// 2 on a Retina Mac), between 1 and 4. From then until the hand back
     /// the watch's frames are rendered at that density: the page's
     /// `devicePixelRatio` follows, its CSS viewport does not. The shell
-    /// sends it before its first press, so no gesture is under way when
-    /// the page's density changes. Takes the tab like any drive input; 1
-    /// restores the tab's own density, as the hand back does.
+    /// sends it after its first gesture, so that gesture lands on the layout
+    /// of the frame it was aimed at, and never under a held button. Like
+    /// `move`, `up` and `wheel` it only continues a drive and never takes
+    /// the tab; 1 restores the tab's own density, as the hand back does.
     Scale { scale: f64 },
     /// Inserts plain text where the page's focus is, and ends a
     /// [`DriveInput::Compose`] in progress with it.

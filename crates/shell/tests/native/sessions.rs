@@ -484,6 +484,40 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         let origin = retina.frame().origin;
         native.setFrameOrigin(NSPoint::new(origin.x + 40.0, origin.y + 40.0));
     }
+    // The first gesture lands on the layout of the frame it was aimed at:
+    // this page moves its target away at 2x, so a density applied before the
+    // press would miss it.
+    let aim = "data:text/html,<body style='margin:0'><div id=hit style='position:fixed;left:0;\
+               top:0;width:60vw;height:100vh'></div><style>@media (min-resolution:2dppx){div\
+               {left:100vw !important}}</style><p id=log style='position:fixed;bottom:0;\
+               margin:0'>dpr 0</p><script>hit.onpointerdown=()=>log.textContent=\
+               'dpr '+devicePixelRatio+' hit'</script>";
+    let (agent, navigated) = navigate(&env, agent.unwrap(), &tab, aim).await;
+    navigated.unwrap();
+    let view = wait_for(cx, "the watch view", |_| watch_view(&native)).await;
+    let (agent, line) = pad_log(&env, agent, &tab, |_| true).await;
+    line.unwrap();
+    send_mouse_down(&view);
+    send_mouse(&view, NSEventType::LeftMouseUp, 0.0);
+    let (agent, line) = pad_log(&env, agent, &tab, |line| line.contains(" hit")).await;
+    let line = line.unwrap_or_else(|last| panic!("the first press missed its target: {last}"));
+    assert!(line.contains("dpr 1 hit"), "the press landed at 1x: {line}");
+    println!("ok the_first_press_lands_on_the_layout_it_was_aimed_at");
+    env.act(cx, |shell, cx| shell.hand_back_watched(cx));
+    let mut agent = Some(agent);
+    for attempt in 0.. {
+        let (back, navigated) = navigate(&env, agent.take().unwrap(), &tab, &page("agent")).await;
+        agent = Some(back);
+        match navigated {
+            Ok(()) => break,
+            Err(_) if attempt < 80 => {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+            Err(error) => panic!("the tab was not handed back: {error}"),
+        }
+    }
     let (agent, navigated) = navigate(&env, agent.unwrap(), &tab, pad).await;
     navigated.unwrap();
     let view = wait_for(cx, "the watch view", |_| watch_view(&native)).await;

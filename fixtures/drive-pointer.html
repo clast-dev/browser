@@ -61,6 +61,7 @@
 <input id="field" style="top: 240px" aria-label="Field" />
 <div id="plain" style="top: 280px" aria-label="Plain"></div>
 <div id="custom" style="top: 320px; cursor: crosshair" aria-label="Custom"></div>
+<button id="btn" style="position: absolute; left: 200px; top: 200px; width: 80px; height: 24px" aria-label="Press"></button>
 <script>
 	const log = document.getElementById('log');
 	const lines = [];
@@ -94,6 +95,7 @@
 		grab = null;
 		say(`knob ${knob.style.left},${knob.style.top}`);
 	});
+	document.getElementById('btn').addEventListener('click', () => say('button clicked'));
 	document.getElementById('plain').addEventListener('mouseenter', () => say('hover'));
 	document.getElementById('field').addEventListener('click', () => say('field clicked'));
 	document.body.addEventListener('dblclick', (e) => say(`dblclick ${e.detail}`));

@@ -111,6 +111,8 @@ pub(crate) fn merge(last: &mut DriveInput, next: DriveInput) -> Option<DriveInpu
             *last = next;
             None
         }
+        // Only wheels over the same point that scroll the same way: the
+        // sum is then one scroll of the same element, in the same direction.
         (
             DriveInput::Wheel {
                 x,
@@ -124,13 +126,60 @@ pub(crate) fn merge(last: &mut DriveInput, next: DriveInput) -> Option<DriveInpu
                 delta_x: next_delta_x,
                 delta_y: next_delta_y,
             },
-        ) => {
-            (*x, *y) = (next_x, next_y);
+        ) if (*x, *y) == (next_x, next_y)
+            && *delta_x * next_delta_x >= 0.0
+            && *delta_y * next_delta_y >= 0.0 =>
+        {
             *delta_x += next_delta_x;
             *delta_y += next_delta_y;
             None
         }
         (_, next) => Some(next),
+    }
+}
+
+/// When the display's density reaches a driven tab (#15): only once the
+/// person's first gesture is over, so that gesture lands on the layout of
+/// the frame it was aimed at (a `min-resolution` layout may move its
+/// target at 2x). Later gestures aim at frames at the density.
+#[derive(Debug, Default)]
+pub(crate) struct DensityPlan {
+    wanted: Option<f64>,
+    applied: bool,
+    pressed: bool,
+}
+
+impl DensityPlan {
+    /// The display's pixels per point, as the view reports it.
+    pub(crate) fn display(&mut self, scale: f64) {
+        self.wanted = Some(scale);
+        self.applied = false;
+    }
+
+    /// A new connection drives: the tab has its own density again.
+    pub(crate) fn new_driver(&mut self) {
+        self.applied = false;
+        self.pressed = false;
+    }
+
+    /// `input` reached the tab.
+    pub(crate) fn sent(&mut self, input: &DriveInput) {
+        match input {
+            DriveInput::Down { .. } => self.pressed = true,
+            DriveInput::Up { .. } | DriveInput::Click { .. } => self.pressed = false,
+            _ => {}
+        }
+    }
+
+    /// The scale to send now, once: the display's, when it is denser than
+    /// the tab's own and no button is down.
+    pub(crate) fn due(&mut self) -> Option<f64> {
+        let scale = self.wanted.filter(|scale| *scale != 1.0)?;
+        if self.applied || self.pressed {
+            return None;
+        }
+        self.applied = true;
+        Some(scale)
     }
 }
 
@@ -804,13 +853,13 @@ mod tests {
         assert_eq!(merge(&mut last, moved(5.0, true)), Some(moved(5.0, true)));
 
         let mut last = wheel(10.0, 4.0);
-        assert_eq!(merge(&mut last, wheel(12.0, 6.0)), None);
-        assert_eq!(merge(&mut last, wheel(14.0, -1.0)), None);
-        assert_eq!(
-            last,
-            wheel(14.0, 9.0),
-            "the deltas add, at the newest point"
-        );
+        assert_eq!(merge(&mut last, wheel(10.0, 6.0)), None);
+        assert_eq!(merge(&mut last, wheel(10.0, 1.0)), None);
+        assert_eq!(last, wheel(10.0, 11.0), "the deltas add at one point");
+        // Another scroll region, or the other way, is its own scroll.
+        assert_eq!(merge(&mut last, wheel(300.0, 2.0)), Some(wheel(300.0, 2.0)));
+        assert_eq!(merge(&mut last, wheel(10.0, -2.0)), Some(wheel(10.0, -2.0)));
+        assert_eq!(last, wheel(10.0, 11.0), "refused ones leave it alone");
         let key = DriveInput::Key { key: "Tab".into() };
         assert_eq!(merge(&mut last, key.clone()), Some(key));
     }
@@ -863,5 +912,47 @@ mod tests {
         ] {
             assert_eq!(PageCursor::from_css(css), cursor, "{css}");
         }
+    }
+
+    #[test]
+    fn the_density_reaches_the_tab_only_after_the_first_gesture() {
+        let down = DriveInput::Down {
+            x: 1.0,
+            y: 1.0,
+            count: 1,
+        };
+        let up = DriveInput::Up {
+            x: 1.0,
+            y: 1.0,
+            count: 1,
+        };
+        let mut plan = DensityPlan::default();
+        assert_eq!(plan.due(), None, "the display's density is not known");
+        plan.display(2.0);
+        plan.new_driver();
+        // The first press lands on the layout of the 1x frame it aimed at.
+        plan.sent(&down);
+        assert_eq!(plan.due(), None, "a button is down");
+        plan.sent(&DriveInput::Move {
+            x: 2.0,
+            y: 2.0,
+            pressed: true,
+        });
+        assert_eq!(plan.due(), None);
+        plan.sent(&up);
+        assert_eq!(plan.due(), Some(2.0));
+        assert_eq!(plan.due(), None, "once");
+        // A click is a whole gesture; a new driver starts over.
+        plan.new_driver();
+        plan.sent(&DriveInput::Click {
+            x: 1.0,
+            y: 1.0,
+            count: 1,
+        });
+        assert_eq!(plan.due(), Some(2.0));
+        // A display of 1 never needs one.
+        let mut plain = DensityPlan::default();
+        plain.display(1.0);
+        assert_eq!(plain.due(), None);
     }
 }

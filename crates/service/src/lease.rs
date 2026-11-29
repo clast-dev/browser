@@ -85,6 +85,27 @@ impl Leases {
         released();
     }
 
+    /// [`Leases::release`] for the lease `conn` took when the tab had been
+    /// taken `held` times: a later holder's lease stays. False when it did.
+    pub(crate) fn release_held(
+        &self,
+        tab: &str,
+        conn: u64,
+        held: Mark,
+        released: impl FnOnce(),
+    ) -> bool {
+        let mut map = self.map();
+        let Some(t) = map.get_mut(tab) else {
+            return false;
+        };
+        if t.holder != Some(conn) || t.takeovers != held.0 {
+            return false;
+        }
+        t.holder = None;
+        released();
+        true
+    }
+
     /// Forgets the tab: it is closed or its browser is gone.
     pub(crate) fn remove(&self, tab: &str) {
         self.map().remove(tab);
@@ -179,6 +200,27 @@ pub(crate) fn mutates(op: &Op) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_ends_only_the_lease_it_was_started_for() {
+        let leases = Leases::default();
+        leases.take(1, "t1", || ()).unwrap();
+        let started = leases.mark("t1");
+        // The holder lost the tab and another took it meanwhile.
+        leases.release("t1", || ());
+        leases.take(2, "t1", || ()).unwrap();
+        let mut ended = false;
+        assert!(!leases.release_held("t1", 1, started, || ended = true));
+        assert!(!ended);
+        assert_eq!(leases.holder("t1"), Some(2), "the newer lease stays");
+        // The same connection taking it again is a newer lease too.
+        leases.release("t1", || ());
+        leases.take(1, "t1", || ()).unwrap();
+        assert!(!leases.release_held("t1", 1, started, || ()));
+        let now = leases.mark("t1");
+        assert!(leases.release_held("t1", 1, now, || ()));
+        assert_eq!(leases.holder("t1"), None);
+    }
 
     #[test]
     fn a_lease_has_one_holder_until_released() {

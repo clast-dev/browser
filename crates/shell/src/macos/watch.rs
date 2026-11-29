@@ -36,8 +36,8 @@ use tokio::sync::{mpsc, oneshot};
 use super::page_slot::{self, FILL};
 use super::{Command, Shell, Update};
 use crate::drive::{
-    Composer, Modifiers, PageCursor, ViewEvent, ViewFocus, ViewInput, merge, page_point,
-    page_point_clamped,
+    Composer, DensityPlan, Modifiers, PageCursor, ViewEvent, ViewFocus, ViewInput, merge,
+    page_point, page_point_clamped,
 };
 
 /// A frame to draw: the encoded image (PNG or JPEG) and the viewport it
@@ -234,7 +234,7 @@ impl Stream {
             // Its own owner connection: closing it hands the tab back.
             let driving = async {
                 let mut driver: Option<Client> = None;
-                let mut density: Option<f64> = None;
+                let mut density = DensityPlan::default();
                 while let Some(first) = drive.recv().await {
                     for command in coalesce(first, &mut drive) {
                         // The clipboard is read and written here, in command
@@ -296,11 +296,12 @@ impl Stream {
                                 }
                             }
                             (DriveCommand::Density(scale), current) => {
-                                let scale = scale.clamp(1.0, clast_browser_sdk::MAX_DRIVE_SCALE);
-                                density = Some(scale);
-                                // A display change mid-drive; a failure here
-                                // surfaces on the next input.
-                                if let Some(client) = current {
+                                density
+                                    .display(scale.clamp(1.0, clast_browser_sdk::MAX_DRIVE_SCALE));
+                                // A display change mid-drive, once no button
+                                // is down; a failure here surfaces on the
+                                // next input.
+                                if let (Some(client), Some(scale)) = (current, density.due()) {
                                     let scale = DriveInput::Scale { scale };
                                     let _ = client.drive(&session, &tab, scale).await;
                                 }
@@ -334,17 +335,21 @@ impl Stream {
                                 );
                                 let sent = async {
                                     if driver.is_none() {
-                                        let mut fresh = endpoint.driver().await?;
-                                        // Before the press, so the page's density
-                                        // never changes under a gesture.
-                                        if let Some(scale) = density.filter(|scale| *scale != 1.0) {
-                                            let scale = DriveInput::Scale { scale };
-                                            fresh.drive(&session, &tab, scale).await?;
-                                        }
-                                        driver = Some(fresh);
+                                        driver = Some(endpoint.driver().await?);
+                                        density.new_driver();
                                     }
                                     let driver = driver.as_mut().expect("connected above");
-                                    driver.drive(&session, &tab, input).await
+                                    let sent = driver.drive(&session, &tab, input.clone()).await;
+                                    if sent.is_ok() {
+                                        density.sent(&input);
+                                        // After the first gesture, so it lands
+                                        // on the layout it was aimed at.
+                                        if let Some(scale) = density.due() {
+                                            let scale = DriveInput::Scale { scale };
+                                            let _ = driver.drive(&session, &tab, scale).await;
+                                        }
+                                    }
+                                    sent
                                 };
                                 match sent.await {
                                     Ok(()) if first => Some(WatchUpdate::Driving),

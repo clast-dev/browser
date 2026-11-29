@@ -1268,11 +1268,21 @@ pointer (SDK: `Client::drive_hover`): `pointer` over a link, `text` over a field
 or text, `default`, or the page's own keyword. `scale` (1 to 4) is the pixels
 per CSS pixel of the person's display: until the hand-back the page's
 `devicePixelRatio` and the frames follow it while its CSS viewport does not;
-the shell sends it before its first press. Chromium's screencast stays at CSS
-size, so at a scale above 1 each frame is a screenshot, at most about 15 to 25
-a second at 2×; while the button is down the stream sends the screencast's
-frames, because a screenshot taken during an HTML5 drag left the page's
-pointer events dead after the drop. A `key` is `Enter`,
+the shell sends it after its first gesture, so that gesture lands on the
+layout of the frame it was aimed at. `move`, `up`, `wheel` and `scale` only
+continue a drive: from a connection that does not drive the tab (evicted by
+another driver, handed back) they are refused and never take it; a `down`, a
+`click` or a key takes it. Chromium's screencast stays at CSS size, so at a
+scale above 1 each frame is a screenshot, at most about 15 to 25 a second at
+2×, and a viewport over 960 CSS px at 2× is scaled down to fit 1920 px. While
+the button is down the stream sends the screencast's 1× frames instead,
+because a screenshot taken during an HTML5 drag left the page's pointer events
+dead after the drop; the view is blurrier during a drag and sharp again after
+the release. When the tab is handed back, or the driving connection closes,
+the service moves a button still down out of the viewport and releases it (so
+the page sees neither a click nor a drop) and restores the tab's density. What
+the page refuses meanwhile (behind a dialog) stays owed and is done before any
+other input reaches that tab. A `key` is `Enter`,
 `Backspace`, `Delete`, `Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`,
 `ArrowRight`, `Home`, `End`, `PageUp` or `PageDown`, optionally after `Mod+`, `Alt+` and `Shift+`, or `Mod+` with a
 capital letter for a page shortcut (`Mod+A`, `Mod+Shift+Z`); `Mod` is ⌘ on

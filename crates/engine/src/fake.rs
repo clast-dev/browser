@@ -159,6 +159,8 @@ pub struct FakeContext {
     log: Option<KeyLog>,
     /// A [`DrivingEngine`]'s: it takes screenshots and streams frames.
     shows: bool,
+    /// Whether the one refusal of a release ([`FakeContext::drive`]) is used.
+    refused: std::sync::atomic::AtomicBool,
 }
 
 impl Default for FakeContext {
@@ -169,6 +171,7 @@ impl Default for FakeContext {
             lifecycle: TabLifecycle::default(),
             log: None,
             shows: false,
+            refused: Default::default(),
         }
     }
 }
@@ -766,12 +769,28 @@ impl Context for FakeContext {
     /// <text>` or `drive_copy t1 <cut>`; `drive_scale t1 <scale>`,
     /// `drive_down t1 x,y count`,
     /// `drive_move t1 x,y <pressed>` and `drive_up t1 x,y count`. A copy
-    /// copies `fake selection`; a hover's cursor is `pointer`.
+    /// copies `fake selection`; a hover's cursor is `pointer`. A tab whose
+    /// URL contains `refuse-once` refuses the first cleanup `up` (count 0) or
+    /// `scale` 1 it gets.
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Option<String>> {
         if !self.shows {
             return Err(EngineError::Unsupported(Capability::Drive));
         }
-        self.with_page(tab, |_| ())?;
+        let refuses = self.with_page(tab, |page| {
+            page.history[page.index].0.contains("refuse-once")
+        })?;
+        // A tab whose URL contains `refuse-once` refuses the first cleanup
+        // release or density restore it is sent, as a page behind a dialog
+        // does.
+        if refuses
+            && (matches!(input, DriveInput::Up { count: 0, .. })
+                || matches!(input, DriveInput::Scale(scale) if *scale == 1.0))
+            && !self
+                .refused
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(EngineError::Engine("refused once".into()));
+        }
         let mut copied = None;
         let line = match input {
             DriveInput::Click { at, count } => {
