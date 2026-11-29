@@ -11,7 +11,8 @@
 # macOS: scripts/mac-app.sh builds the app, ad-hoc signed unless
 # CLAST_BROWSER_SIGN_IDENTITY names a Developer ID identity. With an identity,
 # CLAST_BROWSER_NOTARY_PROFILE must name a `notarytool store-credentials`
-# keychain profile: the zip is notarized, the ticket stapled to the app, and the
+# keychain profile (in CLAST_BROWSER_NOTARY_KEYCHAIN when set, else the default
+# keychain): the zip is notarized, the ticket stapled to the app, and the
 # stapled app zipped again.
 #
 # Linux: the one `clast-browser` binary with LICENSE, NOTICE and the
@@ -47,7 +48,7 @@ trap 'rm -rf "$scratch"' EXIT
 check_version() {
   local got
   got=$("$1" --version)
-  [[ $got == *"$build"* ]] || {
+  [ "$got" = "$build" ] || {
     echo "release-package.sh: $1 --version printed '$got', expected build $build" >&2
     exit 1
   }
@@ -76,7 +77,10 @@ case "$platform" in
     zip_app() { ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"; }
     zip_app
     if [ "$identity" != - ]; then
-      xcrun notarytool submit "$zip" --keychain-profile "$CLAST_BROWSER_NOTARY_PROFILE" --wait
+      notary=(--keychain-profile "$CLAST_BROWSER_NOTARY_PROFILE")
+      # A profile stored in a keychain other than the default one.
+      [ -z "${CLAST_BROWSER_NOTARY_KEYCHAIN:-}" ] || notary+=(--keychain "$CLAST_BROWSER_NOTARY_KEYCHAIN")
+      xcrun notarytool submit "$zip" "${notary[@]}" --wait
       xcrun stapler staple "$app"
       rm -f "$zip"
       zip_app

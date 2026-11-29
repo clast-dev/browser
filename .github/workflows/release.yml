@@ -24,10 +24,16 @@ permissions:
   contents: read
 
 jobs:
+  # Release jobs run on fresh GitHub-hosted runners, never on the self-hosted
+  # runners that also run pull requests' code.
   prepare:
     name: prepare
-    runs-on: forge-ubuntu
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # Reading CI's workflow runs on a private repository.
+      actions: read
     outputs:
       version: ${{ steps.plan.outputs.version }}
       label: ${{ steps.plan.outputs.label }}
@@ -60,19 +66,23 @@ jobs:
             release) label="$version" ;;
           esac
           tag="v$label"
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
-            echo "::error::Tag $tag already exists. Bump the version in Cargo.toml by PR for a new release."
+          # An early answer, to save the builds; publish creates the tag
+          # atomically. Any lookup error other than 404 stops the run.
+          if out=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1); then
+            echo "::error::Tag $tag already exists. Bump the version in Cargo.toml by PR, or, if a failed run left it behind, delete the tag and its draft release."
+            exit 1
+          elif [[ $out != *"HTTP 404"* ]]; then
+            echo "::error::Could not look up tag $tag: $out"
             exit 1
           fi
-          # Release only a commit whose CI passed; this does not rerun it.
-          for check in test licenses; do
-            conclusion=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=$check" \
-              --jq '[.check_runs[] | select(.app.slug == "github-actions")] | sort_by(.completed_at) | last | .conclusion // "missing"')
-            if [ "$conclusion" != success ]; then
-              echo "::error::CI job '$check' on $sha is '$conclusion'. Release a commit whose CI passed."
-              exit 1
-            fi
-          done
+          # Release only a commit whose CI push run on main passed (its test
+          # and licenses jobs); this does not rerun it.
+          conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main&per_page=20" \
+            --jq '[.workflow_runs[]] | sort_by(.created_at) | last | .conclusion // "missing"')
+          if [ "$conclusion" != success ]; then
+            echo "::error::CI's push run on $sha is '$conclusion'. Release a commit whose CI passed."
+            exit 1
+          fi
           {
             echo "version=$version"
             echo "label=$label"
@@ -86,8 +96,6 @@ jobs:
     needs: prepare
     runs-on: macos-15
     timeout-minutes: 90
-    env:
-      CLAST_BROWSER_CACHE: ${{ github.workspace }}/.browser-cache
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -111,7 +119,6 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-            .browser-cache
           key: browser-release-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
       - name: Developer ID identity and notary credentials
@@ -149,6 +156,7 @@ jobs:
           {
             echo "CLAST_BROWSER_SIGN_IDENTITY=$identity"
             echo "CLAST_BROWSER_NOTARY_PROFILE=clast-browser-release"
+            echo "CLAST_BROWSER_NOTARY_KEYCHAIN=$keychain"
           } >> "$GITHUB_ENV"
 
       - name: Build, package and check the app
@@ -173,8 +181,8 @@ jobs:
             echo "::error::The packaged app did not start within 30 s"
             exit 1
           }
-          osascript -e 'quit app "Clast Browser"' || true
-          # Quitting leaves the service it started running.
+          # The shell and the service it started. Not an Apple Event quit: that
+          # can wait on an Automation consent prompt on a runner.
           pkill -f "$app/Contents/MacOS/clast-browser" || true
 
       - name: Remove the signing keychain
@@ -191,7 +199,7 @@ jobs:
   linux:
     name: linux
     needs: prepare
-    runs-on: forge-ubuntu
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -227,7 +235,7 @@ jobs:
   publish:
     name: publish
     needs: [prepare, macos, linux]
-    runs-on: forge-ubuntu
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     # The only job that can write: it creates the tag and the GitHub Release.
     permissions:
@@ -279,15 +287,23 @@ jobs:
           KEEP_DRAFT: ${{ inputs.draft }}
         run: |
           # Drafts are visible only to a token that can write, so check here.
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          # Any error other than "not found" stops the run.
+          if out=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" 2>&1); then
             echo "::error::A release named $TAG already exists (perhaps a draft). Delete it or bump the version."
             exit 1
+          elif [[ $out != *"release not found"* ]]; then
+            echo "::error::Could not look up release $TAG: $out"
+            exit 1
           fi
+          # Create the tag at the checked commit first: this fails if anyone
+          # created it meanwhile, where `gh release create --target` would
+          # silently use their tag and commit instead.
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
           flags=()
           [ "$CHANNEL" = preview ] && flags+=(--prerelease)
           # Upload to a draft first, so a failed upload never leaves a public
           # release with missing assets.
-          gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" --draft --target "$SHA" \
+          gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" --draft --verify-tag \
             --title "Clast Browser $TAG" --notes-file notes.md "${flags[@]}"
           uploaded=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
           [ "$uploaded" -eq 3 ] || { echo "::error::Release $TAG has $uploaded assets, expected 3; it stays a draft."; exit 1; }

@@ -18,8 +18,8 @@ extended attributes, and with them the signature of the shell script
 `codesign --verify`. A Mach-O login launcher would remove that limit.
 
 Both download their pinned browser engine on first start; no engine ships in
-an asset. The Linux binary links the glibc of the `forge-ubuntu` runner, which
-the run's summary names. Linux arm64 and a standalone macOS CLI are not built
+an asset. The Linux binary links the glibc of the `ubuntu-24.04` runner (2.39),
+which the run's summary names. Linux arm64 and a standalone macOS CLI are not built
 yet: neither has a native test run behind it.
 
 ## Channels
@@ -38,14 +38,19 @@ run; the release notes include the section whose heading starts with
 `## <version>`.
 
 Tick **draft** to keep the GitHub Release as a draft for review; publish it
-from the Releases page. The tag is created when the release is published.
+from the Releases page. The run creates the tag at the checked commit either
+way. To retry after a failed run, delete the tag and draft it left behind.
 
 ## What a run checks
 
-1. It runs from `main` only, one release at a time.
-2. The tag and any release (draft included) with that name must not exist.
-3. CI's `test` and `licenses` jobs passed on the commit. The run does not
-   repeat them.
+1. It runs from `main` only, one release at a time, and only on fresh
+   GitHub-hosted runners: never on the self-hosted runners that run pull
+   requests.
+2. The tag and any release (draft included) with that name must not exist;
+   the tag is created through the API, so one created meanwhile fails the run
+   instead of moving the release to another commit.
+3. CI's latest push run on `main` for the commit (its `test` and `licenses`
+   jobs) passed. The run does not repeat it.
 4. The native macOS tests are not rerun: they gate macOS PRs before merge
    (`AGENTS.md`), and some depend on the desktop session's window occlusion.
 5. `scripts/release-package.sh` builds each asset from a clean tree, unpacks
@@ -78,7 +83,8 @@ They need an Apple Developer Program membership.
 The macOS job imports them into a temporary keychain and deletes it at the end.
 Locally, set `CLAST_BROWSER_SIGN_IDENTITY` to the identity's name and
 `CLAST_BROWSER_NOTARY_PROFILE` to a `xcrun notarytool store-credentials`
-profile before running `scripts/release-package.sh macos`.
+profile (and `CLAST_BROWSER_NOTARY_KEYCHAIN` when it is not in the default
+keychain) before running `scripts/release-package.sh macos`.
 
 Before the first release-channel run, check on a Mac that a hardened-runtime
 build's service still starts its downloaded Chromium: the hardened runtime
