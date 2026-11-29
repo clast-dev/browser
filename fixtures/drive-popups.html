@@ -53,6 +53,15 @@
 <p id="prevented" style="top: 560px; width: 480px">prevented:</p>
 <!-- Alone on the right, with room below for its picker. -->
 <input id="d" type="date" aria-label="Day" style="left: 540px; top: 20px" />
+<select id="hide" aria-label="Hiding" style="left: 540px; top: 300px">
+	<option value="keep">Keep</option>
+	<option value="gone">Gone</option>
+	<optgroup label="Later">
+		<option value="late">Late</option>
+	</optgroup>
+</select>
+<!-- Its first key opens an alert. -->
+<input id="alarm" type="date" aria-label="Alarm" style="left: 540px; top: 400px" />
 <script>
 	const line = document.getElementById('log');
 	const log = (entry) => (line.textContent += ' ' + entry);
@@ -66,6 +75,20 @@
 	// A select that gains an option once the press is over.
 	const grow = document.getElementById('grow');
 	grow.addEventListener('mouseup', () => grow.add(new Option('New', 'new'), 0));
+	// A select whose page hides an option once the first press is over,
+	// and the option's group once the second is.
+	const hide = document.getElementById('hide');
+	hide.addEventListener('mouseup', () => {
+		if (hide.options[1].hidden) hide.querySelector('optgroup').hidden = true;
+		hide.options[1].hidden = true;
+	});
+	const alarm = document.getElementById('alarm');
+	alarm.addEventListener('keydown', () => {
+		if (alarm.dataset.alerted) return;
+		alarm.dataset.alerted = 'yes';
+		alert('typed');
+	});
+	alarm.addEventListener('keyup', (e) => log(`alarm:keyup=${e.key}`));
 	for (const id of ['s', 'custom', 'multi', 'delegated', 'grow', 'd', 'c', 't']) {
 		const el = document.getElementById(id);
 		for (const type of ['mousedown', 'click', 'focus', 'keydown', 'input', 'change']) {

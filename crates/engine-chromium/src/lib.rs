@@ -2116,11 +2116,16 @@ impl Shared {
         if self.in_world(tab, popup::TEMPORAL_FOCUS).await.ok() != Some(Value::Bool(true)) {
             return Ok(false);
         }
+        let method = "Input.dispatchKeyEvent";
         for key in text.chars().map(String::from) {
             let down = json!({ "type": "keyDown", "key": key, "text": key, "unmodifiedText": key });
+            let up = json!({ "type": "keyUp", "key": key });
+            // A key down is always released: should the press open a
+            // dialog or be dropped, once the dialog closes.
+            let release = Undo::new(&self.cdp, tab, method, up.clone());
             self.dispatch_key(tab, down).await?;
-            self.dispatch_key(tab, json!({ "type": "keyUp", "key": key }))
-                .await?;
+            release.disarm();
+            self.dispatch_key(tab, up).await?;
         }
         Ok(true)
     }

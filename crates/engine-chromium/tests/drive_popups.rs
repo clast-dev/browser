@@ -217,6 +217,24 @@ async fn an_option_added_while_the_menu_shows_refuses_the_pick() {
     assert!(!events.contains("grow:change"), "{events}");
 }
 
+/// The page hides an option, then its group, while the menu shows: a pick
+/// of either is refused, as one the menu never showed.
+#[tokio::test]
+async fn an_option_hidden_while_the_menu_shows_refuses_the_pick() {
+    let (_chromium, context, tab) = open().await;
+    for (hidden, shown) in [(1, 3), (2, 2)] {
+        let (down, up) = click(&context, &tab, [640.0, 315.0]).await;
+        let Driven::Popup(Popup::Select { id, options, .. }) = down else {
+            panic!("a menu, not {down:?}");
+        };
+        assert_eq!(up, Driven::Done);
+        assert_eq!(options.len(), shown, "{options:?}");
+        not_interactable(choose(&context, &tab, id, hidden).await);
+    }
+    let events = log(&context, &tab).await;
+    assert!(!events.contains("hide:change"), "{events}");
+}
+
 #[tokio::test]
 async fn a_select_the_page_handles_itself_or_by_delegation_and_a_listbox_open_no_popup() {
     let (_chromium, context, tab) = open().await;
@@ -346,6 +364,31 @@ async fn digits_typed_into_a_date_field_set_its_value_with_its_picker_closed() {
         pixels(&context, &tab, below).await != empty,
         "the picker shows in a screenshot"
     );
+}
+
+/// A digit typed into a date field opens an alert: the key is still
+/// released, once the alert is answered, so the page holds no key down.
+#[tokio::test]
+async fn a_digit_that_opens_an_alert_is_released_once_it_closes() {
+    let (_chromium, context, tab) = open().await;
+    click(&context, &tab, [550.0, 415.0]).await;
+    let typed = context
+        .drive_popups(&tab, &DriveInput::Text("1".into()))
+        .await;
+    assert!(
+        matches!(typed, Err(EngineError::DialogOpened(_))),
+        "{typed:?}"
+    );
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    let mut events = String::new();
+    for _ in 0..40 {
+        events = log(&context, &tab).await;
+        if events.contains("alarm:keyup") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(events.ends_with("alarm:keyup=1"), "{events}");
 }
 
 /// Text outside a date field is inserted whole: one `input`, no keys.

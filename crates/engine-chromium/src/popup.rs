@@ -120,8 +120,9 @@ pub(crate) const TAKE: &str = "(() => {
 /// does, sending `input` and `change` when it changes the value. Only the
 /// popup open under that id takes it, while its element is still that kind
 /// of control, and a menu only an option it showed, still with the same
-/// label and value, and enabled. A menu chooses once; a color picker takes
-/// colors until the next press. Answers `''`, or why nothing was set.
+/// label and value, visible and enabled. A menu chooses once; a color
+/// picker takes colors until the next press. Answers `''`, or why nothing
+/// was set.
 pub(crate) const PICK: &str = "((kind, id, wanted) => {
     const state = globalThis.clastPopup;
     const popup = state?.open;
@@ -138,9 +139,13 @@ pub(crate) const PICK: &str = "((kind, id, wanted) => {
         if (!option || option.label !== shown.label || option.value !== shown.value) {
             return 'option ' + wanted + ' changed';
         }
-        const group = option.parentElement;
-        if (shown.disabled || option.disabled
-            || (group instanceof HTMLOptGroupElement && group.disabled)) {
+        const group = option.parentElement instanceof HTMLOptGroupElement
+            ? option.parentElement : null;
+        const hidden = (e) => e.hidden || getComputedStyle(e).display === 'none';
+        if (hidden(option) || (group && hidden(group))) {
+            return 'option ' + wanted + ' is hidden';
+        }
+        if (shown.disabled || option.disabled || group?.disabled) {
             return 'option ' + wanted + ' is disabled';
         }
         if (el.selectedIndex === wanted) return '';
