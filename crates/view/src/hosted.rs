@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -88,8 +89,9 @@ pub(super) struct HostedViews {
     /// reported once whether its event or the open that found it comes first.
     dialogs: Mutex<HashSet<String>>,
     /// Tabs on which the app started a navigation ([`ViewNavigation`]) that
-    /// has not committed yet: their next commit is the person's.
-    person_navigations: Mutex<HashSet<String>>,
+    /// has not committed yet, with the native revision before it: the first
+    /// commit past it is the person's.
+    person_navigations: Mutex<HashMap<String, Option<u64>>>,
     /// Woken whenever the app mounts a view, for `select_tab`.
     pub(super) mounted: Notify,
     /// Where the agents' pointer is, for the app's overlay.
@@ -429,23 +431,41 @@ impl HostedViews {
             mut reply,
         }: NavigateRequest,
     ) {
-        self.person_navigations.lock().unwrap().insert(tab.clone());
+        // Unarmed until its baseline is known: no commit takes it yet.
+        self.person_navigations
+            .lock()
+            .unwrap()
+            .insert(tab.clone(), None);
         let navigate = async {
             let page = self.page(&tab)?;
+            let navigation = async {
+                match action {
+                    ViewNavigation::Address(url) => self.context.navigate(&page, &url).await,
+                    ViewNavigation::Back => self.context.back(&page).await,
+                    ViewNavigation::Forward => self.context.forward(&page).await,
+                    ViewNavigation::Reload => self.context.reload(&page).await,
+                }
+                .map_err(engine_error)
+            };
+            let mut navigation = std::pin::pin!(navigation);
+            // The first poll queues the load on AppKit, ahead of any Stop
+            // `finish_load` accepts and of the read below, which therefore
+            // sees every commit that came before this navigation.
+            let polled = std::future::poll_fn(|cx| Poll::Ready(navigation.as_mut().poll(cx))).await;
             let metadata = self.context.tab_metadata(&page).await;
-            let before = metadata.map_err(engine_error)?.info.revision;
-            match action {
-                ViewNavigation::Address(url) => self.context.navigate(&page, &url).await,
-                ViewNavigation::Back => self.context.back(&page).await,
-                ViewNavigation::Forward => self.context.forward(&page).await,
-                ViewNavigation::Reload => self.context.reload(&page).await,
+            let baseline = metadata.map_err(engine_error)?.info.revision;
+            if let Some(mark) = self.person_navigations.lock().unwrap().get_mut(&tab) {
+                *mark = Some(baseline);
             }
-            .map_err(engine_error)?;
+            match polled {
+                Poll::Ready(result) => result?,
+                Poll::Pending => navigation.await?,
+            }
             // WebKit answers once the load settles, so an unchanged revision
             // means no document committed: a same-document traversal, even
             // between entries with the same URL.
             let metadata = self.context.tab_metadata(&page).await;
-            Ok(metadata.map_err(engine_error)?.info.revision != before)
+            Ok(metadata.map_err(engine_error)?.info.revision != baseline)
         };
         let result = tokio::select! {
             biased;
@@ -1131,6 +1151,7 @@ impl HostedViews {
         previous: Option<&HostedTab>,
     ) -> clast_browser_sdk::Result<()> {
         let info = tab.info.clone();
+        let native_revision = info.revision.saturating_sub(tab.base);
         let (started, ended) = load_events(&tab, previous);
         // The agent cursor belongs to the document it acted in: another
         // one committed, or the page went to sleep.
@@ -1142,15 +1163,18 @@ impl HostedViews {
             sender.event(id, event).await?;
         }
         let previous_info = previous.map(|tab| &tab.info);
-        // The app's navigation ends with a new document, a new URL for a
-        // same-document entry, or a load that failed before committing.
-        let navigated =
-            previous_info.is_none_or(|p| p.revision != info.revision || p.url != info.url);
-        let failed = matches!(ended, Some(HostEvent::NavigationFailed { .. }));
-        let initiator = ((navigated || failed)
-            && self.person_navigations.lock().unwrap().remove(id)
-            && navigated)
-            .then_some(Initiator::Person);
+        // Only a commit past the app navigation's baseline is its own; an
+        // earlier commit still queued here is not.
+        let initiator = {
+            let mut marks = self.person_navigations.lock().unwrap();
+            let committed = previous_info.is_none_or(|p| p.revision != info.revision);
+            let baseline = marks.get(id).copied().flatten();
+            let ours = committed && baseline.is_some_and(|b| native_revision > b);
+            if ours {
+                marks.remove(id);
+            }
+            ours.then_some(Initiator::Person)
+        };
         publish(sender, id, &info, previous_info, initiator).await?;
         if let Some(event) = ended {
             sender.event(id, event).await?;
