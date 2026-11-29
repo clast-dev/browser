@@ -375,6 +375,9 @@ struct State {
     waiting: HashMap<String, Vec<Held>>,
     /// Waiting tabs whose latest commit is held, so its title is too.
     waiting_last: HashSet<String>,
+    /// Waiting tabs that closed: their held commits still wait for the
+    /// call that names the tab, and go unstored if none does.
+    closed: HashSet<String>,
 }
 
 /// A commit of a tab whose caller is not known yet.
@@ -397,6 +400,9 @@ struct Call {
     /// That navigation settled while it ran: once it answers, it claims
     /// nothing more.
     settled: bool,
+    /// An open bound to `tab` by the stream's announcement, before its
+    /// reply named the tab it made.
+    provisional: bool,
 }
 
 impl Call {
@@ -421,19 +427,47 @@ impl Running {
             return;
         };
         let mut state = lock(&self.tabs.state);
-        let Some(call) = state.calls.iter_mut().find(|c| c.id == self.id) else {
+        let Some(this) = state.calls.iter().position(|c| c.id == self.id) else {
             return;
         };
         // From now on it is a call on that tab, claiming its commits until
-        // they settle. One an announcement already bound to a tab keeps it:
-        // that tab's caller is the same.
-        let by = call.by.clone();
-        call.tab.get_or_insert_with(|| tab.to_owned());
+        // they settle. An announcement may have bound it, and an
+        // overlapping open of the same caller, to each other's tabs: the
+        // reply wins, and the two trade tabs with what each tab's
+        // navigation did meanwhile.
+        let by = state.calls[this].by.clone();
+        if state.calls[this].tab.as_deref() != Some(tab) {
+            let other = state
+                .calls
+                .iter()
+                .position(|c| c.provisional && c.id != self.id && c.tab.as_deref() == Some(tab));
+            let call = &state.calls[this];
+            let mine = (call.tab.clone(), call.committed, call.settled);
+            let theirs = match other {
+                Some(other) => {
+                    let other = &mut state.calls[other];
+                    let theirs = (other.committed, other.settled);
+                    (other.tab, other.committed, other.settled) = mine;
+                    theirs
+                }
+                None => (false, false),
+            };
+            let call = &mut state.calls[this];
+            call.tab = Some(tab.to_owned());
+            (call.committed, call.settled) = theirs;
+        }
+        state.calls[this].provisional = false;
         if let Some(commits) = state.waiting.remove(tab) {
             state.flush(history, tab, by, commits);
         } else if !state.by.contains_key(tab) {
             state.opened.insert(tab.to_owned(), by);
         }
+    }
+
+    /// The call never reached the engine, so it caused no commit: it ends
+    /// without lingering.
+    pub(crate) fn cancel(self) {
+        lock(&self.tabs.state).calls.retain(|c| c.id != self.id);
     }
 }
 
@@ -466,6 +500,7 @@ impl Tabs {
             ended: None,
             committed: false,
             settled: false,
+            provisional: false,
         });
         Running {
             tabs: self.clone(),
@@ -482,6 +517,7 @@ impl Tabs {
         state.opened.clear();
         state.waiting.clear();
         state.waiting_last.clear();
+        state.closed.clear();
     }
 
     /// Takes in one event of the workspace's stream. `person`: the host
@@ -559,14 +595,12 @@ impl Tabs {
                 state.held.remove(tab);
             }
             Event::TabClosed { tab } => {
-                if let Some(commits) = state.waiting.remove(tab) {
-                    let by = state.fallback(now, session);
-                    state.flush(history, tab, by, commits);
+                // Held commits keep waiting for the call that names the
+                // tab: any other caller could be the wrong one.
+                if state.waiting.contains_key(tab) {
+                    state.closed.insert(tab.clone());
                 }
-                state.by.remove(tab);
-                state.held.remove(tab);
-                state.entry.remove(tab);
-                state.opened.remove(tab);
+                state.forget(tab);
             }
             _ => {}
         }
@@ -615,6 +649,7 @@ impl State {
         }
         let call = &mut self.calls[first];
         call.tab = Some(tab.to_owned());
+        call.provisional = true;
         Some(call.by.clone())
     }
 
@@ -636,7 +671,9 @@ impl State {
     /// Stores a waiting tab's commits as `by`'s, at the times they came.
     fn flush(&mut self, history: &History, tab: &str, by: By, commits: Vec<Held>) {
         // A commit the person made since stays the tab's latest.
-        let later = !self.waiting_last.remove(tab) && self.by.contains_key(tab);
+        // A closed tab forgot its attribution, but not that commit.
+        let later = !self.waiting_last.remove(tab)
+            && (self.by.contains_key(tab) || self.closed.contains(tab));
         let kept = later.then(|| {
             let entry = self.entry.get(tab).cloned();
             (self.by.get(tab).cloned(), entry, self.last.clone())
@@ -658,10 +695,15 @@ impl State {
             };
             self.last = last;
         }
+        if self.closed.remove(tab) {
+            self.forget(tab);
+        }
     }
 
     /// Waiting tabs whose open calls all ended without naming them (a
     /// failed open) are no longer ambiguous: they get [`State::fallback`].
+    /// Closed ones lose their held commits, since the fallback could be
+    /// another caller's.
     fn release_waiting(&mut self, history: &History, now: Instant, session: &str) {
         let opening = self.calls.iter().any(|c| c.tab.is_none() && c.live(now));
         if opening || self.waiting.is_empty() {
@@ -669,8 +711,20 @@ impl State {
         }
         let by = self.fallback(now, session);
         for (tab, commits) in std::mem::take(&mut self.waiting) {
+            if self.closed.remove(&tab) {
+                self.waiting_last.remove(&tab);
+                continue;
+            }
             self.flush(history, &tab, by.clone(), commits);
         }
+    }
+
+    /// Drops what is known of a tab that closed, except its held commits.
+    fn forget(&mut self, tab: &str) {
+        self.by.remove(tab);
+        self.held.remove(tab);
+        self.entry.remove(tab);
+        self.opened.remove(tab);
     }
 
     /// A call running in the workspace, else its last commit's, else its
@@ -941,6 +995,155 @@ mod tests {
                 person("http://agent-opened/"),
                 agent("http://person-opened/")
             ]
+        );
+    }
+
+    #[test]
+    fn an_open_claims_the_tab_its_reply_names_not_the_one_announced_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        // Two opens by the person; the stream announces t1 for the first.
+        let first = tabs.call(None, By::Person);
+        let second = tabs.call(None, By::Person);
+        for tab in ["t1", "t2"] {
+            let opened = Event::TabOpened {
+                tab: tab.into(),
+                identity: None,
+            };
+            tabs.event(&opened, false);
+        }
+        // The first made t2, and its navigation settles.
+        first.opened("t2");
+        drop(first);
+        commit(&tabs, "t2", "http://first-opened/", false);
+        settle(&tabs, "t2");
+        // The second open, still running, made t1: it claims nothing on t2.
+        let agent_call = tabs.call(Some("t2"), By::Agent("w1".into()));
+        commit(&tabs, "t2", "http://agent/", false);
+        drop(agent_call);
+        second.opened("t1");
+        drop(second);
+        assert_eq!(
+            visits(&history),
+            [person("http://first-opened/"), agent("http://agent/")]
+        );
+    }
+
+    #[test]
+    fn a_waiting_tab_that_closes_keeps_its_visits_for_its_open_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        let agent_open = tabs.call(None, By::Agent("w1".into()));
+        let person_open = tabs.call(None, By::Person);
+        let opened = Event::TabOpened {
+            tab: "t1".into(),
+            identity: None,
+        };
+        tabs.event(&opened, false);
+        commit(&tabs, "t1", "http://agent-opened/", false);
+        tabs.event(&Event::TabClosed { tab: "t1".into() }, false);
+        assert!(visits(&history).is_empty(), "nothing before the answer");
+        agent_open.opened("t1");
+        drop((agent_open, person_open));
+        assert_eq!(visits(&history), [agent("http://agent-opened/")]);
+
+        // When no open names a closed tab, its visits go unstored.
+        let agent_open = tabs.call(None, By::Agent("w1".into()));
+        let person_open = tabs.call(None, By::Person);
+        let opened = Event::TabOpened {
+            tab: "t2".into(),
+            identity: None,
+        };
+        tabs.event(&opened, false);
+        commit(&tabs, "t2", "http://unnamed/", false);
+        tabs.event(&Event::TabClosed { tab: "t2".into() }, false);
+        drop((agent_open, person_open));
+        std::thread::sleep(LINGER);
+        settle(&tabs, "t3");
+        assert_eq!(visits(&history), [agent("http://agent-opened/")]);
+    }
+
+    #[test]
+    fn opens_that_trade_tabs_keep_what_each_tab_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        let first = tabs.call(None, By::Person);
+        let second = tabs.call(None, By::Person);
+        for tab in ["t1", "t2"] {
+            let opened = Event::TabOpened {
+                tab: tab.into(),
+                identity: None,
+            };
+            tabs.event(&opened, false);
+            commit(&tabs, tab, &format!("http://{tab}-opened/"), false);
+            settle(&tabs, tab);
+        }
+        // The replies name the tabs the other way round.
+        first.opened("t2");
+        second.opened("t1");
+        drop((first, second));
+        // Both navigations settled: neither call claims an agent's commit.
+        let agent_call = tabs.call(Some("t1"), By::Agent("w1".into()));
+        commit(&tabs, "t1", "http://agent/", false);
+        drop(agent_call);
+        assert_eq!(
+            visits(&history),
+            [
+                person("http://t1-opened/"),
+                person("http://t2-opened/"),
+                agent("http://agent/"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_closed_tab_flushed_late_leaves_the_latest_attribution() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        let agent_open = tabs.call(None, By::Agent("w1".into()));
+        let person_open = tabs.call(None, By::Person);
+        let opened = Event::TabOpened {
+            tab: "t1".into(),
+            identity: None,
+        };
+        tabs.event(&opened, false);
+        commit(&tabs, "t1", "http://agent-opened/", false);
+        std::thread::sleep(Duration::from_millis(2));
+        commit(&tabs, "t1", "http://person-typed/", true);
+        tabs.event(&Event::TabClosed { tab: "t1".into() }, false);
+        agent_open.opened("t1");
+        drop((agent_open, person_open));
+        std::thread::sleep(LINGER);
+        // A tab a page opened takes the workspace's latest: the person's.
+        let popup = Event::TabOpened {
+            tab: "t2".into(),
+            identity: None,
+        };
+        tabs.event(&popup, false);
+        commit(&tabs, "t2", "http://popup/", false);
+        assert_eq!(
+            visits(&history),
+            [
+                agent("http://agent-opened/"),
+                person("http://person-typed/"),
+                person("http://popup/"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cancelled_call_claims_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        drop(tabs.call(Some("t1"), By::Person));
+        commit(&tabs, "t1", "http://person/", false);
+        settle(&tabs, "t1");
+        // Refused before it reached the engine: the next commit inherits.
+        tabs.call(Some("t1"), By::Agent("w1".into())).cancel();
+        commit(&tabs, "t1", "http://redirect/", false);
+        assert_eq!(
+            visits(&history),
+            [person("http://person/"), person("http://redirect/")]
         );
     }
 

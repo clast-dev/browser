@@ -2294,7 +2294,11 @@ impl<E: Engine> Service<E> {
             if let (Some(running), Some(tab)) = (&running, made) {
                 running.opened(tab);
             }
-            drop(running);
+            // A call refused before it reached the engine caused no commit.
+            match running {
+                Some(running) if !dispatched.reached.load(Ordering::Relaxed) => running.cancel(),
+                running => drop(running),
+            }
             let retained = match (grant, &audit, tab.as_deref()) {
                 (Grant::Workspace(w, _), Some(_), Some(tab)) => w.events.tab_secrets.typed(tab),
                 _ => None,
