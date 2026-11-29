@@ -1293,7 +1293,10 @@ in UTF-16 units of `text`, is the input method's active segment, else the
 caret is at the end. `paste` pastes `text` from the person's
 clipboard with a `paste` event the page may cancel. `copy` sends the focused
 element a cancelable `copy` (with `cut`, `cut`) event; a page that cancels it
-answers with the `text/plain` it set and nothing is deleted. Otherwise `copy`
+answers with the `text/plain` it set and nothing is deleted. One limit: a
+handler that opens a dialog blocks the page before its text can be read, so
+that copy fails with `dialog_open` and copies nothing, even if the handler
+already deleted its selection. Otherwise `copy`
 answers `copied` with the page's selected text (the focused field's
 selection, else the document's; a password field copies nothing), and with
 `cut` deletes a selection in an editable field. Clipboard shortcuts are never a `key`: the

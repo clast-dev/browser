@@ -313,7 +313,9 @@ const CURSOR_AT: &str = "((x, y) => {
 /// delete. Focus is followed into open shadow roots and same-origin
 /// frames; a focused cross-origin frame, which this world cannot reach,
 /// gets no event and copies nothing rather than the parent's selection. A
-/// password field gets no event and copies nothing, as in a browser.
+/// password field gets no event and copies nothing, as in a browser. A
+/// handler that opens a dialog blocks this call: the copy ends with
+/// [`EngineError::DialogOpened`] and its text is not recovered.
 const COPY_SELECTION: &str = "(cut) => {
     let doc = document;
     let focus = doc.activeElement;
