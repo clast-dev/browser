@@ -490,8 +490,18 @@ between untrusted-page-content markers.
 
 - Claude Code: `claude mcp add browser -- clast-browser mcp`
 - Codex: `codex mcp add browser -- clast-browser mcp`
+- Visible on macOS: add `--mode visible` or set `CLAST_BROWSER_MODE=visible`.
 - Firefox (Linux): add `--engine firefox` (or set `CLAST_BROWSER_ENGINE=firefox`),
   as in `claude mcp add browser -- clast-browser mcp --engine firefox`.
+
+Visible mode asks Clast Browser to open a window without taking focus when
+no host is connected. It waits up to 60 seconds in total for the window and
+the [join flow](#joining-by-approval). If the app cannot open, the person
+denies the request, or the wait times out, MCP reports the reason in the
+first tool reply and uses its own headless Chromium workspace. The mode flag
+wins over `CLAST_BROWSER_MODE` and cannot be combined with `--engine`.
+`CLAST_BROWSER_ENGINE` applies when visible mode is off. A configured token
+or a resumed harness session still takes precedence.
 
 `--engine` takes `auto`, `chromium`, `webkit`, or `firefox`. The flag wins over
 `CLAST_BROWSER_ENGINE`. For a new workspace, `auto` uses WebKit on macOS and
@@ -1582,12 +1592,16 @@ its grant for later runs (see [Use it from an agent](#use-it-from-an-agent)).
 Copy Workspace Token** provides a token for manual configuration.
 
 It connects with `pair` instead of `hello` (SDK: `Client::pair`), which allows
-two calls only:
+these calls:
 
 - `list_joinable`: the workspaces open to join requests (id, window title,
   last focus time), most recently focused first, and whether any host app is
   connected. A connected host that lists nothing means the person has not
   allowed joining.
+- `open_browser`: asks the Mac app to open a window without taking focus.
+  The reply acknowledges the request. The window advertises itself through
+  `list_joinable` once ready. Without the Mac app, the service replies
+  `unsupported`.
 - `request_join{workspace, name}`: with auto-allow, returns a grant token at
   once; otherwise waits for the person's answer. A grant token comes on that
   connection only; otherwise `join_denied`, `join_timeout` (60 s, prompt

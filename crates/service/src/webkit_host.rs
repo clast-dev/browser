@@ -9,6 +9,8 @@
 //! When no app answers, the service starts `clast-browser-shell
 //! --engine-host` from beside its own binary, which runs windowless, and
 //! sends the line again once it listens.
+//! Visible pairing uses the same socket to send `open`, starting the app
+//! with `--background` when needed.
 //!
 //! The app is not the service's child to keep: it may also be the person's
 //! own shell, and it outlives the service. If it goes away, the
@@ -33,7 +35,7 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 pub(crate) struct Launcher {
     /// The app's one-instance socket.
     pub instance: PathBuf,
-    /// The app's binary, started with `--engine-host` when nothing answers.
+    /// The app's binary, started windowless when nothing answers.
     pub app: PathBuf,
     /// The service socket and state directory the started app uses.
     pub socket: PathBuf,
@@ -67,21 +69,31 @@ impl Launcher {
             Some(store) => format!("host {token} {store}"),
             None => format!("host {token}"),
         };
-        if send(&self.instance, &line).await.is_ok() {
+        self.deliver(&line, "--engine-host").await
+    }
+
+    /// Shows a window without making the app active. The app attaches
+    /// and advertises the workspace after it acknowledges the request.
+    pub(crate) async fn open(&self) -> Result<(), String> {
+        self.deliver("open", "--background").await
+    }
+
+    async fn deliver(&self, line: &str, launch_arg: &str) -> Result<(), String> {
+        if send(&self.instance, line).await.is_ok() {
             return Ok(());
         }
         #[cfg(target_os = "macos")]
         if self.app.is_file() {
             check_gui_login().await?;
         }
-        self.start()
+        self.start(launch_arg)
             .map_err(|e| format!("could not start {}: {e}", self.app.display()))?;
         let deadline = Instant::now() + self.listen_within;
         loop {
-            match send(&self.instance, &line).await {
+            match send(&self.instance, line).await {
                 Ok(()) => return Ok(()),
                 Err(e) if Instant::now() >= deadline => {
-                    return Err(format!("the app did not take the workspace: {e}"));
+                    return Err(format!("the app did not take the request: {e}"));
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             }
@@ -90,11 +102,11 @@ impl Launcher {
 
     /// Starts the app windowless, in its own process group so it outlives
     /// this service. Not waited for: it runs until it quits.
-    fn start(&self) -> std::io::Result<()> {
+    fn start(&self, launch_arg: &str) -> std::io::Result<()> {
         use std::os::unix::process::CommandExt as _;
         let mut command = std::process::Command::new(&self.app);
         command
-            .arg("--engine-host")
+            .arg(launch_arg)
             .env("CLAST_BROWSER_SOCKET", &self.socket)
             .env_remove("CLAST_BROWSER_TOKEN")
             .env_remove("CLAST_BROWSER_HOST_TOKEN")
@@ -139,8 +151,7 @@ async fn check_gui_login() -> Result<(), String> {
     Ok(())
 }
 
-/// One request line (`host <token> [<store>]` or `forget <store>`) on the
-/// app's instance socket; `ok` is taken.
+/// One request line on the app's instance socket; `ok` is accepted.
 async fn send(instance: &Path, line: &str) -> Result<(), &'static str> {
     // SAFETY: geteuid(2) cannot fail.
     send_to(instance, line, unsafe { libc::geteuid() }).await
@@ -170,7 +181,7 @@ async fn send_to(instance: &Path, line: &str, uid: u32) -> Result<(), &'static s
             .map_err(|_| "the app hung up")?;
         match reply.trim_end() {
             "ok" => Ok(()),
-            _ => Err("the app refused the workspace"),
+            _ => Err("the app refused the request"),
         }
     };
     tokio::time::timeout(ANSWER_WITHIN, exchange)
@@ -194,14 +205,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_running_app_takes_the_token_and_store_on_one_line() {
+    async fn a_running_app_takes_each_request_on_one_line() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("browser.sock");
         let launcher = Launcher::new(dir.path().join("missing-app"), socket, None);
         let listener = UnixListener::bind(&launcher.instance).unwrap();
         let app = tokio::spawn(async move {
             let mut lines = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
@@ -214,10 +225,50 @@ mod tests {
         launcher.hand("abc", None).await.unwrap();
         launcher.hand("abc", Some("0f")).await.unwrap();
         launcher.forget("0f").await;
+        launcher.open().await.unwrap();
         assert_eq!(
             app.await.unwrap(),
-            ["host abc\n", "host abc 0f\n", "forget 0f\n"]
+            ["host abc\n", "host abc 0f\n", "forget 0f\n", "open\n"]
         );
+    }
+
+    #[tokio::test]
+    async fn opening_starts_a_background_app_then_sends_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("browser.sock");
+        let app = dir.path().join("app");
+        let args = dir.path().join("args");
+        std::fs::write(
+            &app,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CLAST_BROWSER_STATE_DIR/args\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&app, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let launcher = Launcher::new(app, socket, Some(dir.path().to_owned()));
+        let instance = launcher.instance.clone();
+        let app = async {
+            let mut contents = String::new();
+            while contents.is_empty() {
+                contents = std::fs::read_to_string(&args).unwrap_or_default();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(contents, "--background\n");
+            let listener = UnixListener::bind(instance).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+            assert_eq!(line, "open\n");
+            write.write_all(b"ok\n").await.unwrap();
+            Ok::<(), String>(())
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(launcher.open(), app)
+        })
+        .await
+        .expect("the background app accepts the open request")
+        .unwrap();
     }
 
     #[tokio::test]
@@ -248,7 +299,7 @@ mod tests {
         // Fixed text: nothing the listener wrote reaches the service log.
         assert_eq!(
             send(&instance, "abc").await,
-            Err("the app refused the workspace")
+            Err("the app refused the request")
         );
     }
 

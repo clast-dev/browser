@@ -104,6 +104,10 @@ impl Mcp {
 
     /// An MCP process a harness started in session `key`, as T3 Code does.
     async fn start_keyed(state_dir: &Path, key: Option<&str>) -> Self {
+        Self::start_configured(state_dir, key, None).await
+    }
+
+    async fn start_configured(state_dir: &Path, key: Option<&str>, mode: Option<&str>) -> Self {
         Self::start_with(|cmd| {
             cmd.env_remove("CLAST_BROWSER_TOKEN")
                 .env_remove("CLAST_BROWSER_SOCKET")
@@ -114,12 +118,16 @@ impl Mcp {
             if let Some(key) = key {
                 cmd.env("T3CODE_THREAD_ID", key);
             }
+            if let Some(mode) = mode {
+                cmd.env("CLAST_BROWSER_MODE", mode);
+            }
         })
         .await
     }
 
     async fn start_with(configure: impl FnOnce(&mut Command)) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_clast-browser-mcp"));
+        cmd.env_remove("CLAST_BROWSER_MODE");
         configure(&mut cmd);
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -476,6 +484,94 @@ async fn mcp_falls_back_to_its_headless_workspace_on_denial() {
     assert!(shown.requests.list_grants().await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn mcp_default_mints_headless_quietly_and_visible_explains_unsupported() {
+    let fixture = PairingFixture::start().await;
+    let mut default = Mcp::start(fixture.state.path()).await;
+    assert_eq!(default.ok("tabs", json!({})).await, "no open tabs");
+
+    let mut visible = Mcp::start_configured(fixture.state.path(), None, Some("visible")).await;
+    assert_eq!(
+        visible.ok("tabs", json!({})).await,
+        "No Clast Browser window could open here; working in a headless workspace.\nno open tabs"
+    );
+    assert_eq!(visible.ok("tabs", json!({})).await, "no open tabs");
+}
+
+#[tokio::test]
+async fn mcp_visible_reports_denial_and_prompt_timeout_once() {
+    let mut fixture = PairingFixture::start().await;
+    let mut shown = fixture.hosted(Some("Shell")).await;
+    let mut denied = Mcp::start_configured(fixture.state.path(), None, Some("visible")).await;
+    let tabs = start_tool(&mut denied, "tabs").await;
+    let request = shown.request().await;
+    shown.requests.answer_join(request, false).await.unwrap();
+    let reply = denied.recv("headless tabs after denial").await;
+    assert_eq!(reply["id"], tabs);
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(
+        reply["result"]["content"][0]["text"],
+        "The person denied the request to join Clast Browser; working in a headless workspace."
+    );
+    assert_eq!(denied.ok("tabs", json!({})).await, "no open tabs");
+
+    fixture.service.set_join_timeout(Duration::from_millis(50));
+    let mut timed_out = Mcp::start_configured(fixture.state.path(), None, Some("visible")).await;
+    assert_eq!(
+        timed_out.ok("tabs", json!({})).await,
+        "The request for a visible Clast Browser session timed out; working in a headless workspace.\nno open tabs"
+    );
+    assert_eq!(timed_out.ok("tabs", json!({})).await, "no open tabs");
+    assert!(shown.requests.list_grants().await.unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn mcp_visible_opens_the_shell_and_waits_for_its_join_prompt() {
+    let mut fixture = PairingFixture::start().await;
+    let instance =
+        tokio::net::UnixListener::bind(fixture.socket.with_extension("shell.sock")).unwrap();
+    let app = fixture.state.path().join("app");
+    std::fs::write(&app, "").unwrap();
+    fixture
+        .service
+        .set_webkit_host(app, fixture.socket.clone(), None);
+
+    let mut default = Mcp::start(fixture.state.path()).await;
+    assert_eq!(default.ok("tabs", json!({})).await, "no open tabs");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), instance.accept())
+            .await
+            .is_err()
+    );
+
+    let mut visible = Mcp::start_configured(fixture.state.path(), None, Some("visible")).await;
+    let tabs = start_tool(&mut visible, "tabs").await;
+    let (stream, _) = tokio::time::timeout(PAIRING_WAIT, instance.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut line = String::new();
+    tokio::time::timeout(PAIRING_WAIT, BufReader::new(read).read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(line, "open\n");
+    write.write_all(b"ok\n").await.unwrap();
+
+    // The engine can be connected before the window advertises itself.
+    let mut shown = fixture.hosted(None).await;
+    shown.requests.set_joinable(Some("Shell")).await.unwrap();
+    let request = shown.request().await;
+    shown.requests.answer_join(request, true).await.unwrap();
+    let reply = visible.recv("tabs in the newly opened shell").await;
+    assert_eq!(reply["id"], tabs);
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(reply["result"]["content"][0]["text"], "no open tabs");
+    assert_eq!(shown.requests.list_grants().await.unwrap().len(), 1);
+}
+
 /// #926: an MCP server restarted in the same harness session gets its tabs
 /// back; another session's server gets its own and cannot act in them; once
 /// the session ends, the same harness session starts a new one.
@@ -541,26 +637,29 @@ async fn mcp_reports_a_join_timeout_without_falling_back() {
 async fn mcp_cancels_a_pending_join_and_respects_manual_tokens() {
     let mut fixture = PairingFixture::start().await;
     let mut shown = fixture.hosted(Some("Shell")).await;
-    let mut mcp = Mcp::start(fixture.state.path()).await;
-    let cancelled = start_tool(&mut mcp, "tabs").await;
-    let request = shown.request().await;
-    mcp.send(json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/cancelled",
-        "params": { "requestId": cancelled },
-    }))
-    .await;
-    assert_eq!(
-        shown.next_event().await,
-        Event::JoinEnded {
-            request,
-            reason: JoinEnd::RequesterGone
-        },
-    );
+    for mode in [None, Some("visible")] {
+        let mut mcp = Mcp::start_configured(fixture.state.path(), None, mode).await;
+        let cancelled = start_tool(&mut mcp, "tabs").await;
+        let request = shown.request().await;
+        mcp.send(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": cancelled },
+        }))
+        .await;
+        assert_eq!(
+            shown.next_event().await,
+            Event::JoinEnded {
+                request,
+                reason: JoinEnd::RequesterGone
+            },
+        );
+    }
 
     let mut manual = Mcp::start_with(|cmd| {
         cmd.env_clear()
             .env("CLAST_BROWSER_SOCKET", &fixture.socket)
+            .env("CLAST_BROWSER_MODE", "visible")
             .env("CLAST_BROWSER_TOKEN", &shown.grant.token);
     })
     .await;

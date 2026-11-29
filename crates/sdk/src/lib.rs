@@ -426,8 +426,8 @@ impl Client {
     }
 
     /// A connection with no token that may only list joinable workspaces
-    /// ([`Client::list_joinable`]) and ask to join one
-    /// ([`Client::request_join`]).
+    /// ([`Client::list_joinable`]), open a window ([`Client::open_browser`])
+    /// or ask to join ([`Client::request_join`]).
     pub async fn pair(socket: impl AsRef<Path>) -> Result<Self> {
         let hello = ClientMessage::Pair {
             protocol: PROTOCOL_VERSION,
@@ -750,6 +750,13 @@ impl Client {
             }),
             other => Err(unexpected(other)),
         }
+    }
+
+    /// Pairing only: asks the Mac app to show a window without activating
+    /// it. Check [`Self::list_joinable`] for when the window is ready.
+    /// Without a Mac app the service answers [`ErrorCode::Unsupported`].
+    pub async fn open_browser(&mut self) -> Result<()> {
+        self.done(Op::OpenBrowser).await
     }
 
     /// Pairing only: asks the person to let `name` join `workspace`, and

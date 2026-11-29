@@ -5,6 +5,7 @@
 //! workspace: `CLAST_BROWSER_TOKEN` names it, otherwise the server asks to
 //! join the visible shell or creates its own headless workspace. An
 //! explicit engine makes it create its own workspace on that engine.
+//! Visible mode can open the Mac app before asking to join.
 //! Settings are read as described in `clast_browser_sdk::Endpoint`.
 //!
 //! Messages are JSON-RPC 2.0, one per line (the MCP stdio transport).
@@ -15,15 +16,16 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use base64::Engine as _;
 use clast_browser_sdk::{
     Area, Client, CloseReason, ConsoleLog, Dialog, ElementShot, Endpoint, Error, ErrorBody,
-    ErrorCode, Event, Evidence, EvidenceKind, Gesture, Level, MAX_SLEEP_MS, NetworkFilter,
-    NetworkLog, Note, NoteClaims, NoteImage, Notice, Origin, ReplyIdentity, ResponseBody, Role,
-    SnapshotScope, Tab, Target, TraceSummary, Unit, WORKFLOW_DEADLINE_MS, WorkflowReport,
-    WorkflowStep, WorkspaceEngine, describe_notice, describe_receipt, parse_workspace_engine,
-    session_key,
+    ErrorCode, Event, Evidence, EvidenceKind, Gesture, JoinableList, Level, MAX_SLEEP_MS,
+    NetworkFilter, NetworkLog, Note, NoteClaims, NoteImage, Notice, Origin, ReplyIdentity,
+    ResponseBody, Role, SnapshotScope, Tab, Target, TraceSummary, Unit, WORKFLOW_DEADLINE_MS,
+    WorkflowReport, WorkflowStep, WorkspaceEngine, describe_notice, describe_receipt,
+    parse_workspace_engine, session_key,
 };
 use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
@@ -42,6 +44,8 @@ const KEY_NOTE: &str = "A chord is modifiers joined by +, then the key: modifier
 const MAX_LINE: u64 = 1 << 20;
 /// Tool calls waiting behind the running one; more are refused, not buffered.
 const MAX_QUEUED: usize = 32;
+const VISIBLE_JOIN_TIMEOUT: Duration = Duration::from_secs(60);
+const WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A running tool call. It owns the session and hands it back when done, so
 /// dropping it (a cancellation) drops the connection with it.
@@ -50,7 +54,34 @@ type Running = Pin<Box<dyn Future<Output = (Session, Value)> + Send>>;
 /// The workspace token, shared by every session. Minting holds the lock until
 /// the token is stored, so a later call waits for a mint in progress (even
 /// one whose call was cancelled) instead of minting a second workspace.
-type Token = Arc<tokio::sync::Mutex<Option<String>>>;
+type Token = Arc<tokio::sync::Mutex<Option<WorkspaceToken>>>;
+
+struct WorkspaceToken {
+    value: String,
+    /// Kept with the token so a cancelled first call cannot lose the notice
+    /// while a headless mint finishes in the background.
+    fallback: Option<&'static str>,
+}
+
+impl From<String> for WorkspaceToken {
+    fn from(value: String) -> Self {
+        Self {
+            value,
+            fallback: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceChoice {
+    Default(Option<WorkspaceEngine>),
+    Visible,
+}
+
+enum VisibleJoin {
+    Joined(String),
+    Headless(&'static str),
+}
 
 /// Whether the shared token is one this process minted or resumed with the
 /// owner token. Only then may `run_saved` act with the owner token: a
@@ -91,13 +122,35 @@ pub fn serve() -> std::process::ExitCode {
 /// [`serve`] with the engine the server's own workspace runs on: `engine`
 /// (`--engine`), else `CLAST_BROWSER_ENGINE`, else the platform default.
 pub fn serve_on(engine: Option<&str>) -> std::process::ExitCode {
-    let env = std::env::var("CLAST_BROWSER_ENGINE").ok();
-    match selected_engine(engine, env.as_deref()) {
-        Ok(engine) => serve_workspace(engine),
+    serve_with_options(engine, None)
+}
+
+/// [`serve_on`] with an optional visible mode flag, ahead of
+/// `CLAST_BROWSER_MODE`.
+pub fn serve_with_options(engine: Option<&str>, mode: Option<&str>) -> std::process::ExitCode {
+    let engine_env = std::env::var("CLAST_BROWSER_ENGINE").ok();
+    let mode_env = std::env::var_os("CLAST_BROWSER_MODE");
+    let mode_env = mode_env.as_deref().map(|value| value.to_string_lossy());
+    match selected_workspace(engine, engine_env.as_deref(), mode, mode_env.as_deref()) {
+        Ok(choice) => serve_workspace(choice),
         Err(e) => {
             eprintln!("clast-browser-mcp: {e}");
             std::process::ExitCode::from(2)
         }
+    }
+}
+
+fn selected_workspace(
+    engine: Option<&str>,
+    engine_env: Option<&str>,
+    mode: Option<&str>,
+    mode_env: Option<&str>,
+) -> Result<WorkspaceChoice, String> {
+    match mode.or(mode_env.filter(|v| !v.is_empty())) {
+        None => selected_engine(engine, engine_env).map(WorkspaceChoice::Default),
+        Some("visible") if engine.is_none() => Ok(WorkspaceChoice::Visible),
+        Some("visible") => Err("visible mode cannot be combined with --engine".into()),
+        Some(value) => Err(format!("unknown MCP mode {value:?}; expected visible")),
     }
 }
 
@@ -109,7 +162,7 @@ fn selected_engine(
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn serve_workspace(engine: Option<WorkspaceEngine>) -> std::process::ExitCode {
+async fn serve_workspace(choice: WorkspaceChoice) -> std::process::ExitCode {
     let endpoint = match Endpoint::from_env() {
         Ok(e) => e,
         Err(e) => {
@@ -117,7 +170,7 @@ async fn serve_workspace(engine: Option<WorkspaceEngine>) -> std::process::ExitC
             return std::process::ExitCode::from(2);
         }
     };
-    if engine.is_some() && endpoint.token.is_some() {
+    if matches!(choice, WorkspaceChoice::Default(Some(_))) && endpoint.token.is_some() {
         eprintln!(
             "clast-browser-mcp: CLAST_BROWSER_TOKEN names the workspace; the engine choice is ignored"
         );
@@ -125,7 +178,9 @@ async fn serve_workspace(engine: Option<WorkspaceEngine>) -> std::process::ExitC
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Line>(64);
     tokio::spawn(read_lines(tx));
     let mut stdout = tokio::io::stdout();
-    let token: Token = Arc::new(tokio::sync::Mutex::new(endpoint.token.clone()));
+    let token: Token = Arc::new(tokio::sync::Mutex::new(
+        endpoint.token.clone().map(Into::into),
+    ));
     let minted = Minted::default();
     let (notify, mut notifications) = tokio::sync::mpsc::channel(MAX_NOTIFICATIONS);
     let claimed = Arc::new(Claimed {
@@ -135,7 +190,7 @@ async fn serve_workspace(engine: Option<WorkspaceEngine>) -> std::process::ExitC
         }),
         task: tokio::sync::Mutex::default(),
     });
-    let mut idle = Some(Session::new(&endpoint, &token, &minted, &claimed, engine));
+    let mut idle = Some(Session::new(&endpoint, &token, &minted, &claimed, choice));
     let mut requester = "MCP agent".to_owned();
     let mut running: Option<(Value, Running)> = None;
     let mut queued: VecDeque<(Value, String, Value)> = VecDeque::new();
@@ -188,7 +243,7 @@ async fn serve_workspace(engine: Option<WorkspaceEngine>) -> std::process::ExitC
                     Incoming::Cancel(id) => {
                         if running.as_ref().is_some_and(|(r, _)| *r == id) {
                             running = None;
-                            idle = Some(Session::new(&endpoint, &token, &minted, &claimed, engine));
+                            idle = Some(Session::new(&endpoint, &token, &minted, &claimed, choice));
                         }
                         queued.retain(|(q, _, _)| *q != id);
                         None
@@ -923,8 +978,7 @@ struct Session {
     /// The harness session this process serves, hashed ([`session_key`]).
     session_key: Option<Arc<str>>,
     minted: Minted,
-    /// An explicit engine mints its own workspace and joins no visible shell.
-    engine: Option<WorkspaceEngine>,
+    workspace_choice: WorkspaceChoice,
 }
 
 impl Session {
@@ -933,7 +987,7 @@ impl Session {
         token: &Token,
         minted: &Minted,
         claimed: &Arc<Claimed>,
-        engine: Option<WorkspaceEngine>,
+        workspace_choice: WorkspaceChoice,
     ) -> Self {
         Self {
             endpoint: endpoint.clone(),
@@ -943,19 +997,24 @@ impl Session {
             client: None,
             session_key: session_key(|name| std::env::var(name).ok()).map(Arc::from),
             minted: Arc::clone(minted),
-            engine,
+            workspace_choice,
         }
     }
 
     async fn call(&mut self, name: &str, args: &Value) -> Value {
         let mut main = MainReply::default();
         let result = self.run(name, args, &mut main).await;
-        // A reload notice comes first: the agent's page state is gone, which
-        // matters as much as the result itself.
-        let mut content: Vec<Value> = main
-            .notice
-            .iter()
-            .map(|n| text_item(describe_notice(n)))
+        // Workspace and reload notices lead the tool result.
+        let fallback = self
+            .token
+            .lock()
+            .await
+            .as_mut()
+            .and_then(|w| w.fallback.take());
+        let mut content: Vec<Value> = fallback
+            .into_iter()
+            .map(|reason| text_item(reason.to_owned()))
+            .chain(main.notice.iter().map(|n| text_item(describe_notice(n))))
             .collect();
         let mut reply = match result {
             Ok(items) => {
@@ -1024,7 +1083,7 @@ impl Session {
     async fn workspace_token(&self) -> Result<String, Error> {
         let mut slot = self.token.clone().lock_owned().await;
         if let Some(token) = slot.as_ref() {
-            return Ok(token.clone());
+            return Ok(token.value.clone());
         }
 
         // A restarted MCP server of the same harness session gets its
@@ -1034,49 +1093,118 @@ impl Session {
         if let Some(key) = &self.session_key
             && let Ok(Some(token)) = self.endpoint.resume_session_token(key).await
         {
-            *slot = Some(token.clone());
+            *slot = Some(token.clone().into());
             self.minted.store(true, Ordering::Relaxed);
             return Ok(token);
         }
 
-        // Keep the pairing socket in this call so cancellation withdraws the request.
-        let mut pairing = Client::pair(&self.endpoint.socket).await?;
-        let discovery = pairing.list_joinable().await?;
-        if discovery.host_connected && self.engine.is_none() {
-            let workspace = discovery.workspaces.first().ok_or_else(|| {
-                Error::Service(ErrorBody {
-                    code: ErrorCode::NotJoinable,
-                    message: "The Clast Browser window is open but not accepting agents".into(),
-                })
-            })?;
-            match pairing
-                .request_join(&workspace.workspace, &self.requester)
-                .await
-            {
-                Ok(grant) => {
-                    *slot = Some(grant.token.clone());
-                    return Ok(grant.token);
+        let (engine, fallback) = match self.workspace_choice {
+            WorkspaceChoice::Visible => match self.join_visible().await? {
+                VisibleJoin::Joined(token) => {
+                    *slot = Some(token.clone().into());
+                    return Ok(token);
                 }
-                Err(error) if error.code() == Some(ErrorCode::JoinDenied) => {}
-                Err(error) => return Err(error),
+                // The macOS default headless engine needs the same app that
+                // might be unavailable here.
+                VisibleJoin::Headless(reason) => (Some(WorkspaceEngine::Chromium), Some(reason)),
+            },
+            WorkspaceChoice::Default(engine) => {
+                // Keep the pairing socket in the call so cancellation withdraws the request.
+                let mut pairing = Client::pair(&self.endpoint.socket).await?;
+                let discovery = pairing.list_joinable().await?;
+                if discovery.host_connected && engine.is_none() {
+                    match self.join_first(&mut pairing, &discovery).await {
+                        Ok(token) => {
+                            *slot = Some(token.clone().into());
+                            return Ok(token);
+                        }
+                        Err(error) if error.code() == Some(ErrorCode::JoinDenied) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                (engine, None)
             }
-        }
+        };
 
         // Let a headless mint finish even if the caller is cancelled after dispatch.
         let endpoint = self.endpoint.clone();
         let key = self.session_key.clone();
         let flag = Arc::clone(&self.minted);
-        let engine = self.engine;
         tokio::spawn(async move {
             let minted = endpoint
                 .auto_workspace_token_on(key.as_deref(), engine)
                 .await?;
-            *slot = Some(minted.clone());
+            *slot = Some(WorkspaceToken {
+                value: minted.clone(),
+                fallback,
+            });
             flag.store(true, Ordering::Relaxed);
             Ok(minted)
         })
         .await
         .map_err(|e| Error::Protocol(format!("workspace creation stopped: {e}")))?
+    }
+
+    async fn join_first(
+        &self,
+        pairing: &mut Client,
+        discovery: &JoinableList,
+    ) -> Result<String, Error> {
+        let workspace = discovery.workspaces.first().ok_or_else(|| {
+            Error::Service(ErrorBody {
+                code: ErrorCode::NotJoinable,
+                message: "The Clast Browser window is open but not accepting agents".into(),
+            })
+        })?;
+        Ok(pairing
+            .request_join(&workspace.workspace, &self.requester)
+            .await?
+            .token)
+    }
+
+    async fn join_visible(&self) -> Result<VisibleJoin, Error> {
+        // This future owns the pairing socket. Timeout and MCP cancellation
+        // both drop it, withdrawing any pending prompt.
+        let join = async {
+            let mut pairing = Client::pair(&self.endpoint.socket).await?;
+            let mut discovery = pairing.list_joinable().await?;
+            if !discovery.host_connected {
+                match pairing.open_browser().await {
+                    Ok(()) => {}
+                    Err(error)
+                        if matches!(
+                            error.code(),
+                            Some(ErrorCode::Unsupported | ErrorCode::Engine)
+                        ) =>
+                    {
+                        return Ok(VisibleJoin::Headless(
+                            "No Clast Browser window could open here; working in a headless workspace.",
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
+                while discovery.workspaces.is_empty() {
+                    tokio::time::sleep(WINDOW_POLL_INTERVAL).await;
+                    discovery = pairing.list_joinable().await?;
+                }
+            }
+            self.join_first(&mut pairing, &discovery)
+                .await
+                .map(VisibleJoin::Joined)
+        };
+        let timed_out = VisibleJoin::Headless(
+            "The request for a visible Clast Browser session timed out; working in a headless workspace.",
+        );
+        match tokio::time::timeout(VISIBLE_JOIN_TIMEOUT, join).await {
+            Ok(Err(error)) if error.code() == Some(ErrorCode::JoinDenied) => {
+                Ok(VisibleJoin::Headless(
+                    "The person denied the request to join Clast Browser; working in a headless workspace.",
+                ))
+            }
+            Ok(Err(error)) if error.code() == Some(ErrorCode::JoinTimeout) => Ok(timed_out),
+            Err(_) => Ok(timed_out),
+            Ok(result) => result,
+        }
     }
 
     /// Runs a tool whose name and arguments [`parse_call`] already checked.
@@ -1505,7 +1633,13 @@ impl Session {
                 })]
             }
             "claim" => {
-                let token = token.lock().await.clone().expect("connected with a token");
+                let token = token
+                    .lock()
+                    .await
+                    .as_ref()
+                    .expect("connected with a token")
+                    .value
+                    .clone();
                 let (done, reply) = claimed.claim(&endpoint, &token, tab.0).await;
                 *main = reply;
                 let tab = done?;
@@ -1514,7 +1648,13 @@ impl Session {
                 ))]
             }
             "release" => {
-                let token = token.lock().await.clone().expect("connected with a token");
+                let token = token
+                    .lock()
+                    .await
+                    .as_ref()
+                    .expect("connected with a token")
+                    .value
+                    .clone();
                 let (done, reply) = claimed.release(&endpoint, &token, tab.0).await;
                 *main = reply;
                 let tab = done?;
@@ -2137,4 +2277,30 @@ fn the_engine_flag_wins_over_the_variable_and_unknown_engines_fail() {
         Ok(Some(WorkspaceEngine::Webkit))
     );
     assert!(selected_engine(None, Some("Firefox")).is_err());
+}
+
+#[test]
+fn mcp_mode_flag_wins_and_visible_is_the_only_mode_value() {
+    use WorkspaceChoice::{Default, Visible};
+
+    assert_eq!(
+        selected_workspace(None, None, None, None),
+        Ok(Default(None))
+    );
+    assert_eq!(
+        selected_workspace(None, None, None, Some("")),
+        Ok(Default(None))
+    );
+    assert_eq!(
+        selected_workspace(None, None, None, Some("visible")),
+        Ok(Visible)
+    );
+    assert_eq!(
+        selected_workspace(None, Some("chromium"), Some("visible"), Some("bad")),
+        Ok(Visible)
+    );
+    assert!(selected_workspace(None, None, Some("bad"), Some("visible")).is_err());
+    assert!(selected_workspace(None, None, None, Some("bad")).is_err());
+    assert!(selected_workspace(Some("auto"), None, Some("visible"), None).is_err());
+    assert!(selected_workspace(Some("auto"), None, None, Some("visible")).is_err());
 }

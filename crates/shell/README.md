@@ -14,6 +14,11 @@ When an agent joins, a short notice above the page names it. With
 Manage Approved Agents** lists the grants for this window and lets you revoke
 them. **File → Copy Workspace Token** is available for manual setup.
 
+When an agent starts MCP with `--mode visible` and no host is connected, the
+service asks the shell to open a window without taking focus. It starts the
+shell with `--background` if needed. Once the window is ready, the existing
+join flow applies.
+
 If the token is not a hosted workspace's host token, or the workspace has a
 live host, the shell explains the refusal. Choose **Open Fresh Hosted Workspace**
 to start over in the same window when the service's state directory is
