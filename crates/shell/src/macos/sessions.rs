@@ -14,7 +14,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use super::menu_bar::Banners;
-use super::{Action, Command, Shell, theme};
+use super::{Action, Command, Shell, engine_host, theme};
 use crate::alerts::{self, Reveal, Target};
 use crate::sessions::{self, Ended, Row, UNDO_FOR};
 
@@ -66,6 +66,14 @@ impl Shell {
 
     pub(super) fn set_sessions(&mut self, list: Option<Vec<SessionInfo>>, cx: &mut Context<Self>) {
         self.sessions.list = list;
+        // A shown backstage tab the session no longer has is closed.
+        if let (Some(showing), Some(list)) = (&self.showing, &self.sessions.list)
+            && !list
+                .iter()
+                .any(|s| s.id == showing.session && s.open_tabs.contains(&showing.tab.0))
+        {
+            self.stop_showing();
+        }
         self.expire_ended();
         self.try_reveal(cx);
         cx.notify();
@@ -235,6 +243,18 @@ impl Shell {
         groups
     }
 
+    /// [`Shell::session_groups`], with the tabs this app hosts out of
+    /// sight offered to watch (#23).
+    pub(super) fn offered_groups(&self, cx: &gpui::App) -> sessions::Groups {
+        let mut groups = self.session_groups();
+        sessions::add_backstage(
+            &mut groups,
+            self.sessions.list.as_deref().unwrap_or_default(),
+            |id| engine_host::backstaged(cx, id).is_some(),
+        );
+        groups
+    }
+
     /// The footer's line, once a stats read arrived.
     pub fn stats_totals(&self) -> Option<String> {
         self.sessions.stats.as_ref().map(|s| sessions::totals(s).0)
@@ -269,7 +289,7 @@ impl Shell {
 
     /// The section above the sidebar's footer. The rail has no room for it.
     pub(super) fn sessions_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let groups = self.session_groups();
+        let groups = self.offered_groups(cx);
         let open = self.sessions.open;
         let summary: SharedString = match &self.sessions.list {
             Some(_) => sessions::summary(&groups).into(),

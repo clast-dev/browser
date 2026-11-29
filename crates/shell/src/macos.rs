@@ -10,6 +10,7 @@ mod page_slot;
 mod pairing;
 mod sessions;
 mod settings;
+mod show;
 mod sidebar;
 mod theme;
 mod watch;
@@ -38,6 +39,7 @@ use objc2_app_kit::{NSApplication, NSPasteboard, NSPasteboardItem, NSPasteboardT
 use objc2_foundation::{NSArray, NSData, NSString};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
+pub use self::engine_host::host as host_workspace;
 pub use self::menu_bar::{EndpointSource, open_browser, open_settings, run_app};
 use self::{
     activity::ActivityUi,
@@ -46,6 +48,7 @@ use self::{
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
     pairing::{JOINED_NOTICE_FOR, PairingCommand, PairingUi, PairingUpdate},
     sessions::{SessionCommand, SessionsUi},
+    show::{GuestSlot, Showing},
     watch::{FrameSlot, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching},
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
@@ -595,6 +598,9 @@ pub struct Shell {
     sessions: SessionsUi,
     /// The headless tab shown live in the page area, if any (#9).
     watching: Option<Watching>,
+    /// The backstage tab shown live in the page area, if any (#23).
+    showing: Option<Showing>,
+    guest: GuestSlot,
     watch_view: WatchView,
     /// The watched page's text input (#14).
     page_keys: Entity<PageKeys>,
@@ -672,11 +678,11 @@ impl Shell {
             }
         })
         .detach();
-        let page = PageSlot::new(
-            preferences
-                .as_deref()
-                .map(|dir| dir.join(AGENT_CURSOR_FILE)),
-        );
+        let cursor_settings = preferences
+            .as_deref()
+            .map(|dir| dir.join(AGENT_CURSOR_FILE));
+        let guest = GuestSlot::new(cursor_settings.clone());
+        let page = PageSlot::new(cursor_settings);
         let watch_view = WatchView::default();
         let page_keys = cx.new(|cx| PageKeys::new(watch_view.keys(), window, cx));
         Self {
@@ -718,6 +724,8 @@ impl Shell {
                 ..SessionsUi::default()
             },
             watching: None,
+            showing: None,
+            guest,
             watch_view,
             page_keys,
             reveal: None,
@@ -812,8 +820,10 @@ impl Shell {
         self.pairing = PairingUi::default();
         self.sessions.list = None;
         self.sessions.stats = None;
-        // The connection's end took the stream with it.
+        // The connection's end took the stream with it, and the sessions
+        // list that offered a backstage tab.
         self.watching = None;
+        self.stop_showing();
         self.watch_view.clear();
         for tab in &mut self.frame.tabs {
             tab.held_by_you = false;
@@ -1167,8 +1177,17 @@ impl Shell {
         bounds: Bounds<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
+        let guest = self.showing.as_ref().and_then(|showing| {
+            let host = engine_host::backstaged(cx, &showing.session)?;
+            Some((host, showing.tab.clone()))
+        });
+        // The app no longer hosts it: the session ended or its host left.
+        if guest.is_none() && self.showing.take().is_some() {
+            cx.notify();
+        }
+        self.guest.layout(window, bounds, guest);
         let active = self.frame.active().map(|tab| &tab.tab);
-        let watching = self.watching.is_some();
+        let watching = self.watching.is_some() || self.showing.is_some();
         let covered = self.frame.shows_new_tab() || self.settings_open() || watching;
         let frame = self.shown_frame().cloned();
         let drive = self.watch_drive().cloned();
@@ -1720,7 +1739,10 @@ impl Render for Shell {
                         )
                     })
                     .when_some(
-                        self.watching.as_ref().map(|w| w.banner.clone()),
+                        self.watching
+                            .as_ref()
+                            .map(|w| w.banner.clone())
+                            .or_else(|| self.showing.as_ref().map(|s| s.banner.clone())),
                         |frame, banner| {
                             frame.child(
                                 div()

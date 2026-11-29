@@ -50,6 +50,7 @@ pub struct AppKitHost {
     requests: mpsc::Sender<ViewWork>,
     events: Option<broadcast::Receiver<ViewEvent>>,
     task: tokio::task::JoinHandle<clast_browser_sdk::Result<()>>,
+    workspace: Option<String>,
 }
 
 /// What the views send themselves rather than through the engine: pointer
@@ -116,6 +117,7 @@ impl AppKitHost {
             context.require_window_for_input();
             let (calls, sender) =
                 Host::connect(socket, &token, "webkit", &declared_capabilities()).await?;
+            let workspace = calls.workspace().map(str::to_owned);
             let (events, receiver) = broadcast::channel(64);
             let _ = events.send(ViewEvent::Attached);
             let views = Arc::new(HostedViews::new(context, events, state_dir));
@@ -126,6 +128,7 @@ impl AppKitHost {
                 requests,
                 events: Some(receiver),
                 task,
+                workspace,
             })
         }
     }
@@ -138,6 +141,11 @@ impl AppKitHost {
     ) -> impl Future<Output = Result<()>> + Send + 'static {
         let engine = WebKitEngine::new(mtm);
         async move { engine.remove_store(store).await.map_err(engine_error) }
+    }
+
+    /// The id of the workspace this hosts, which is its session's id.
+    pub fn workspace(&self) -> Option<&str> {
+        self.workspace.as_deref()
     }
 
     /// Take the lifecycle receiver once. It buffers up to 64 events from

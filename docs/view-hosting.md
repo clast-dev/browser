@@ -635,7 +635,19 @@ the app does not attach within 60 s.
 A service whose binary has no `clast-browser-shell` beside it, and every
 service off macOS, answers `unsupported` for engine `webkit`. The app is
 not the service's child: it may be the person's own shell and outlives the
-service. Showing a parked tab comes next.
+service.
+
+**Showing a parked tab.** The service lists a WebKit workspace as hosted,
+so it offers no stream of its tabs. The app knows which workspaces it hosts
+out of sight (the host's welcome names the workspace) and offers their open
+tabs in the sidebar's Browser sessions section, like a headless session's.
+Watching one mounts the same live view in the page area, over the window's
+own tab; Stop watching or choosing a window tab parks it again, and so
+does dropping the window's shell. Nothing reloads and the page keeps running in both places. The
+person uses the shown page directly, as a window tab; taking it from the
+agents first, as a watched Chromium tab does, is not built yet. An agent's
+`select_tab` does not show a parked tab yet either. The native sessions
+test (`crates/shell/tests/native/sessions.rs`) checks show and park.
 
 **Site data and a quitting app.** Each WebKit workspace keeps its cookies
 and site storage in a persistent WebKit data store of its own (macOS 14+),
