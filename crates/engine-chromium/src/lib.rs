@@ -293,11 +293,15 @@ const CURSOR_AT: &str = "((x, y) => {
         const frame = el.contentDocument;
         if (!frame?.documentElement) break;
         // The frame's own viewport starts inside its border and padding;
-        // over those the cursor is the frame element's.
+        // over those the cursor is the frame element's. A scale on the
+        // frame or its ancestors shows as its box against its layout size
+        // (a rotation is not followed).
         const box = el.getBoundingClientRect();
         const pad = style(el);
-        const inX = x - (box.left + el.clientLeft + parseFloat(pad.paddingLeft));
-        const inY = y - (box.top + el.clientTop + parseFloat(pad.paddingTop));
+        const sx = el.offsetWidth ? box.width / el.offsetWidth : 1;
+        const sy = el.offsetHeight ? box.height / el.offsetHeight : 1;
+        const inX = (x - box.left) / sx - el.clientLeft - parseFloat(pad.paddingLeft);
+        const inY = (y - box.top) / sy - el.clientTop - parseFloat(pad.paddingTop);
         const view = frame.defaultView;
         if (inX < 0 || inY < 0 || inX >= view.innerWidth || inY >= view.innerHeight) break;
         [x, y] = [inX, inY];

@@ -99,6 +99,13 @@ async fn a_hover_reports_the_cursor_over_a_link_a_field_text_and_the_pages_own()
         "crosshair",
         "a frame's padding"
     );
+    // In a frame shown at 2x, the point maps through the scale.
+    assert_eq!(
+        hover([550.0, 260.0]).await,
+        "pointer",
+        "a scaled frame's link"
+    );
+    assert_eq!(hover([550.0, 300.0]).await, "crosshair", "below it");
     assert_eq!(
         hover([400.0, 315.0]).await,
         "pointer",
