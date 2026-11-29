@@ -5,24 +5,278 @@
 //! Stopping, or the window closing, parks it in the backstage again, where
 //! it keeps running.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use clast_browser_sdk::Tab;
+use clast_browser_sdk::{Client, Tab};
 use clast_browser_view::{AppKitHost, Bounds, ViewHost};
-use gpui::{Pixels, Window};
-use objc2::MainThreadMarker;
+use gpui::{Context, Pixels, Task, Window};
 use objc2::rc::Retained;
-use objc2_app_kit::{NSView, NSWindowOrderingMode};
+use objc2::{MainThreadMarker, Message as _};
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSView, NSWindow, NSWindowOrderingMode};
+use objc2_foundation::NSPointInRect;
+use tokio::{sync::mpsc, task::JoinSet};
 
+use super::engine_host::{self, Backstage};
 use super::page_slot::{self, FILL};
-use super::theme;
+use super::watch::{InputMonitor, drive_failed};
+use super::{Shell, theme};
 
 /// What the person watches live in the window from the backstage.
 pub(super) struct Showing {
     pub(super) session: String,
     pub(super) tab: Tab,
     pub(super) banner: String,
+    backstage: Rc<Backstage>,
+    input: Rc<RefCell<Input>>,
+    commands: mpsc::UnboundedSender<Control>,
+    monitor: Option<InputMonitor>,
+    _control: Task<()>,
+}
+
+#[derive(Clone, Copy)]
+enum Control {
+    Take,
+    HandBack,
+}
+
+enum Input {
+    Watching,
+    Taking(Pending),
+    Held,
+}
+
+struct Pending {
+    page: Retained<NSView>,
+    events: Vec<Retained<NSEvent>>,
+    left: bool,
+    right: bool,
+    clicked: bool,
+}
+
+impl Showing {
+    pub(super) fn new(
+        session: String,
+        tab: Tab,
+        banner: String,
+        backstage: Rc<Backstage>,
+        cx: &mut Context<Shell>,
+    ) -> Self {
+        let input = Rc::new(RefCell::new(Input::Watching));
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let (state, host, target) = (input.clone(), backstage.clone(), tab.clone());
+        let control = cx.spawn(async move |shell, cx| {
+            let mut lease: Option<Client> = None;
+            // Dropping the show aborts a pending RPC and closes its connection.
+            let mut rpc = JoinSet::new();
+            while let Some(command) = received.recv().await {
+                let tab = target.clone();
+                let connection = lease.take();
+                let (socket, token) = (host.socket.clone(), host.token.clone());
+                rpc.spawn_on(
+                    async move {
+                        match command {
+                            Control::Take => {
+                                let mut client = Client::connect(socket, &token).await?;
+                                client.take_over(&tab).await?;
+                                Ok(Some(client))
+                            }
+                            Control::HandBack => {
+                                if let Some(mut client) = connection {
+                                    client.hand_back(&tab).await?;
+                                }
+                                Ok(None)
+                            }
+                        }
+                    },
+                    &host.runtime,
+                );
+                let result = rpc
+                    .join_next()
+                    .await
+                    .expect("a control RPC was spawned")
+                    .unwrap_or_else(|error| Err(std::io::Error::other(error).into()));
+                match result {
+                    Ok(Some(client)) => {
+                        lease = Some(client);
+                        host.host.clear_agent_cursor(&target);
+                        let taken = state.replace(Input::Held);
+                        // Native dispatch may reenter GPUI. Release its app
+                        // borrow and the input state borrow before replaying.
+                        if shell.update(cx, |_, cx| cx.notify()).is_ok()
+                            && let Input::Taking(pending) = taken
+                        {
+                            pending.replay();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let message = match command {
+                            Control::Take => {
+                                state.replace(Input::Watching);
+                                drive_failed(&error)
+                            }
+                            Control::HandBack => format!("Could not hand back the tab: {error}"),
+                        };
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.error = Some(message);
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            session,
+            tab,
+            banner,
+            backstage,
+            input,
+            commands,
+            monitor: None,
+            _control: control,
+        }
+    }
+
+    pub(super) fn live(&self, cx: &gpui::App) -> bool {
+        engine_host::backstaged(cx, &self.session)
+            .is_some_and(|host| Rc::ptr_eq(&host, &self.backstage))
+    }
+
+    pub(super) fn host(&self) -> Rc<AppKitHost> {
+        self.backstage.host.clone()
+    }
+
+    pub(super) fn driving(&self) -> bool {
+        matches!(*self.input.borrow(), Input::Held)
+    }
+
+    pub(super) fn hand_back(&self) {
+        if self.driving() {
+            self.input.replace(Input::Watching);
+            let _ = self.commands.send(Control::HandBack);
+        }
+    }
+
+    fn monitor(&mut self, parent: &Retained<NSView>) -> bool {
+        if self.monitor.is_some() {
+            return true;
+        }
+        let (parent, input, commands) = (parent.clone(), self.input.clone(), self.commands.clone());
+        let mask = NSEventMask::LeftMouseDown
+            | NSEventMask::LeftMouseUp
+            | NSEventMask::LeftMouseDragged
+            | NSEventMask::RightMouseDown
+            | NSEventMask::RightMouseUp
+            | NSEventMask::RightMouseDragged
+            | NSEventMask::ScrollWheel
+            | NSEventMask::KeyDown
+            | NSEventMask::KeyUp
+            | NSEventMask::FlagsChanged;
+        self.monitor = InputMonitor::new(mask, move |event| {
+            let mut input = input.borrow_mut();
+            if matches!(*input, Input::Held) || parent.isHiddenOrHasHiddenAncestor() {
+                return false;
+            }
+            let Some(window) = parent
+                .window()
+                .filter(|w| w.windowNumber() == event.windowNumber())
+            else {
+                return false;
+            };
+            let Some(page) = parent.subviews().firstObject() else {
+                return false;
+            };
+            let kind = event.r#type();
+            let inside = || {
+                let point = page.convertPoint_fromView(event.locationInWindow(), None);
+                NSPointInRect(point, page.bounds())
+            };
+            if kind == NSEventType::ScrollWheel {
+                return inside();
+            }
+            match &mut *input {
+                Input::Watching => {
+                    let takes = match kind {
+                        NSEventType::LeftMouseDown | NSEventType::RightMouseDown => inside(),
+                        NSEventType::KeyDown | NSEventType::FlagsChanged => focused(&window, &page),
+                        _ => false,
+                    };
+                    if !takes || commands.send(Control::Take).is_err() {
+                        return false;
+                    }
+                    let pending = Pending {
+                        page,
+                        events: vec![event.retain()],
+                        left: kind == NSEventType::LeftMouseDown,
+                        right: kind == NSEventType::RightMouseDown,
+                        clicked: matches!(
+                            kind,
+                            NSEventType::LeftMouseDown | NSEventType::RightMouseDown
+                        ),
+                    };
+                    *input = Input::Taking(pending);
+                    true
+                }
+                Input::Taking(pending) => {
+                    let belongs = match kind {
+                        NSEventType::LeftMouseDown | NSEventType::RightMouseDown => {
+                            let inside = inside();
+                            pending.clicked = inside;
+                            if kind == NSEventType::LeftMouseDown {
+                                pending.left = inside;
+                            } else {
+                                pending.right = inside;
+                            }
+                            inside
+                        }
+                        NSEventType::LeftMouseDragged => pending.left,
+                        NSEventType::RightMouseDragged => pending.right,
+                        NSEventType::LeftMouseUp => std::mem::take(&mut pending.left),
+                        NSEventType::RightMouseUp => std::mem::take(&mut pending.right),
+                        _ => pending.clicked || focused(&window, &page),
+                    };
+                    if belongs {
+                        pending.events.push(event.retain());
+                    }
+                    belongs
+                }
+                Input::Held => false,
+            }
+        });
+        self.monitor.is_some()
+    }
+}
+
+fn focused(window: &NSWindow, page: &NSView) -> bool {
+    window
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<NSView>().ok())
+        .is_some_and(|view| view.isDescendantOf(page))
+}
+
+impl Pending {
+    fn replay(self) {
+        for event in self.events {
+            let Some(window) = self
+                .page
+                .window()
+                .filter(|w| w.windowNumber() == event.windowNumber())
+            else {
+                break;
+            };
+            if matches!(
+                event.r#type(),
+                NSEventType::KeyDown | NSEventType::KeyUp | NSEventType::FlagsChanged
+            ) && !focused(&window, &self.page)
+            {
+                continue;
+            }
+            // Window dispatch bypasses the app's local event monitors.
+            window.sendEvent(&event);
+        }
+    }
 }
 
 /// The page area's place for a shown backstage tab, over the window's
@@ -46,16 +300,18 @@ impl GuestSlot {
     /// Mounts `tab` of `host` in the page area `slot`, with the agents'
     /// cursor over it; with no guest, parks the tab it showed. A sleeping
     /// tab has no view: it mounts once the service wakes it.
+    /// Returns false if AppKit cannot install the input monitor.
     pub(super) fn layout(
         &mut self,
         window: &Window,
         slot: gpui::Bounds<Pixels>,
-        guest: Option<(Rc<AppKitHost>, Tab)>,
-    ) {
-        let Some((host, tab)) = guest else {
+        guest: Option<&mut Showing>,
+    ) -> bool {
+        let Some(showing) = guest else {
             self.park();
-            return;
+            return true;
         };
+        let (host, tab) = (showing.host(), showing.tab.clone());
         if self
             .mounted
             .as_ref()
@@ -64,7 +320,7 @@ impl GuestSlot {
             self.park();
         }
         let Some(chrome) = page_slot::chrome_view(window) else {
-            return;
+            return true;
         };
         let frame = page_slot::slot_frame(slot, chrome.bounds(), chrome.isFlipped());
         let parent = self
@@ -78,6 +334,9 @@ impl GuestSlot {
                 parent
             })
             .clone();
+        if !showing.monitor(&parent) {
+            return false;
+        }
         if parent.frame() != frame {
             parent.setFrame(frame);
         }
@@ -110,6 +369,7 @@ impl GuestSlot {
             page.setAutoresizingMask(FILL);
         }
         self.mounted = Some((host, tab));
+        true
     }
 
     /// Returns the shown tab to the backstage, where it keeps running.

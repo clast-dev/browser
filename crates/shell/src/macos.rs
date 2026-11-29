@@ -618,6 +618,8 @@ pub struct Shell {
     _address_events: Subscription,
     _focus_monitor: Option<FocusMonitor>,
     _window_activation: Subscription,
+    _window_closed: Subscription,
+    _backstage_hosts: Subscription,
 }
 
 impl Shell {
@@ -651,6 +653,23 @@ impl Shell {
         });
         let window_activation = cx.observe_window_activation(window, |shell, window, cx| {
             shell.report_focus(window, cx);
+        });
+        let window_id = window.window_handle().window_id();
+        let shell = cx.weak_entity();
+        let window_closed = cx.on_window_closed(move |cx, closed| {
+            if closed == window_id {
+                let _ = shell.update(cx, |shell, _| shell.stop_showing());
+            }
+        });
+        let backstage_hosts = cx.observe_global::<engine_host::Backstaged>(|shell, cx| {
+            if shell
+                .showing
+                .as_ref()
+                .is_some_and(|showing| !showing.live(cx))
+            {
+                shell.stop_showing();
+                cx.notify();
+            }
         });
         cx.spawn_in(window, async move |shell, cx| {
             while let Some(update) = updates.recv().await {
@@ -736,6 +755,8 @@ impl Shell {
             _address_events: address_events,
             _focus_monitor: focus_monitor,
             _window_activation: window_activation,
+            _window_closed: window_closed,
+            _backstage_hosts: backstage_hosts,
         }
     }
 
@@ -1178,15 +1199,12 @@ impl Shell {
         bounds: Bounds<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let guest = self.showing.as_ref().and_then(|showing| {
-            let host = engine_host::backstaged(cx, &showing.session)?;
-            Some((host, showing.tab.clone()))
-        });
-        // The app no longer hosts it: the session ended or its host left.
-        if guest.is_none() && self.showing.take().is_some() {
+        if !self.guest.layout(window, bounds, self.showing.as_mut()) {
+            self.stop_showing();
+            self.error =
+                Some("Could not watch the tab: AppKit input monitoring is unavailable.".into());
             cx.notify();
         }
-        self.guest.layout(window, bounds, guest);
         let active = self.frame.active().map(|tab| &tab.tab);
         let watching = self.watching.is_some() || self.showing.is_some();
         let covered = self.frame.shows_new_tab() || self.settings_open() || watching;
