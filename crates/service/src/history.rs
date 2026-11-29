@@ -71,7 +71,12 @@ struct Entries {
     /// Lines in the file no entry needs since it was last rewritten: old
     /// titles and expired visits.
     obsolete: usize,
+    /// Recent clears in this run, `(since, when)` in Unix milliseconds.
+    clears: Vec<(u64, u64)>,
 }
+
+/// Clears remembered for visits that were held through them.
+const MAX_CLEARS: usize = 16;
 
 /// Obsolete lines the file may hold, at least, before a rewrite drops them.
 const MAX_OBSOLETE_LINES: usize = 1000;
@@ -145,6 +150,14 @@ impl History {
             return None;
         }
         let mut entries = lock(&self.entries);
+        // A visit held for its open call through a clear that covers it.
+        if entries
+            .clears
+            .iter()
+            .any(|&(since, when)| since <= at && at < when)
+        {
+            return None;
+        }
         let entry = HistoryEntry {
             // Random, so no id names another entry after a delete.
             id: format!("h{}", &crate::random_hex()[..16]),
@@ -219,7 +232,14 @@ impl History {
 
     /// Removes every entry, or those visited at or after `since`.
     pub(crate) fn clear(&self, since: Option<u64>) -> io::Result<()> {
-        self.remove(|e| since.is_none_or(|since| e.at >= since))
+        self.remove(|e| since.is_none_or(|since| e.at >= since))?;
+        // Visits still held for their open calls arrive later; remember
+        // the clear so they are not stored (the latest few clears suffice).
+        let mut entries = lock(&self.entries);
+        entries.clears.push((since.unwrap_or(0), unix_ms()));
+        let extra = entries.clears.len().saturating_sub(MAX_CLEARS);
+        entries.clears.drain(..extra);
+        Ok(())
     }
 
     /// Removes the entries from the file first, then from memory: a failed
@@ -227,7 +247,8 @@ impl History {
     fn remove(&self, gone: impl Fn(&HistoryEntry) -> bool) -> io::Result<()> {
         let mut entries = lock(&self.entries);
         let kept: Vec<_> = entries.list.iter().filter(|e| !gone(e)).cloned().collect();
-        if kept.len() != entries.list.len() {
+        // Expired visits still in the file go too, even when none is live.
+        if kept.len() != entries.list.len() || entries.obsolete > 0 {
             self.rewrite(&kept)?;
             entries.list = kept;
             entries.obsolete = 0;
@@ -767,6 +788,37 @@ mod tests {
             text.contains("http://old/"),
             "one expired line costs no rewrite"
         );
+    }
+
+    #[test]
+    fn a_clear_removes_expired_lines_from_the_file_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = history(dir.path(), &[("history.retention", "1d")]);
+        let old = unix_ms() - 2 * 24 * 3600 * 1000;
+        assert!(history.record_at("http://old/", &By::Person, old).is_some());
+        assert!(history.list(None, None).is_empty());
+        history.clear(None).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(!text.contains("http://old/"), "{text}");
+    }
+
+    #[test]
+    fn a_visit_held_through_a_clear_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        let agent_open = tabs.call(None, By::Agent("w1".into()));
+        let person_open = tabs.call(None, By::Person);
+        let opened = Event::TabOpened {
+            tab: "t1".into(),
+            identity: None,
+        };
+        tabs.event(&opened, false);
+        commit(&tabs, "t1", "http://before-clear/", false);
+        std::thread::sleep(Duration::from_millis(2));
+        history.clear(None).unwrap();
+        person_open.opened("t1");
+        drop((agent_open, person_open));
+        assert!(visits(&history).is_empty());
     }
 
     #[test]
