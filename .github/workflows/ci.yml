@@ -1,7 +1,7 @@
 name: CI
 
-# GitHub-hosted runners only: this repository is public, and pull requests
-# from forks must never reach a self-hosted runner.
+# Jobs run on the self-hosted forge runners, except pull requests from forks:
+# fork code must never reach a self-hosted runner, so those go to GitHub-hosted.
 on:
   pull_request:
     branches: [main]
@@ -23,7 +23,7 @@ jobs:
   test:
     name: test
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'forge-ubuntu' }}
     timeout-minutes: 30
     env:
       CLAST_BROWSER_CACHE: ${{ github.workspace }}/.browser-cache
@@ -36,6 +36,11 @@ jobs:
       # rust-toolchain.toml pins the toolchain and components.
       - name: Setup Rust
         run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
           rustup toolchain install
           cargo --version
 
@@ -65,6 +70,15 @@ jobs:
             sudo apt-get install -y -qq --no-install-recommends $deps
           fi
           ldd "$exe" | { ! grep 'not found'; }
+          # The tests download Firefox later; it needs GTK 3 and ALSA, which
+          # minimal runner images lack.
+          if ! ldconfig -p | grep -q 'libgtk-3\.so\.0' || ! ldconfig -p | grep -q 'libasound\.so\.2'; then
+            sudo apt-get update -qq
+            # Ubuntu 24.04 renamed ALSA's package for the 64-bit time_t transition.
+            alsa=libasound2t64
+            apt-cache show "$alsa" >/dev/null 2>&1 || alsa=libasound2
+            sudo apt-get install -y -qq --no-install-recommends libgtk-3-0 "$alsa" libx11-xcb1 libdbus-glib-1-2
+          fi
           # Ubuntu 24.04 blocks the unprivileged user namespaces Chromium's
           # sandbox needs; run without it only where the kernel says so.
           if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
@@ -76,11 +90,19 @@ jobs:
       - name: Build and test
         run: cargo test --locked
 
+      - name: Libraries the downloaded Firefox lacks
+        if: failure()
+        # Firefox loads its bundled libraries from its own directory.
+        run: |
+          for lib in .browser-cache/firefox-*/firefox/libxul.so; do
+            [ -e "$lib" ] && LD_LIBRARY_PATH="$(dirname "$lib")" ldd "$lib" | grep 'not found' || true
+          done
+
   # Licences and RustSec advisories over the Linux and macOS graphs; policy in
   # deny.toml and about.toml.
   licenses:
     name: licenses
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'forge-ubuntu' }}
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -90,6 +112,11 @@ jobs:
 
       - name: Setup Rust
         run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
           rustup toolchain install
           cargo --version
 
