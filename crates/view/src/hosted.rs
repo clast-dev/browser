@@ -432,24 +432,31 @@ impl HostedViews {
         self.person_navigations.lock().unwrap().insert(tab.clone());
         let navigate = async {
             let page = self.page(&tab)?;
+            let metadata = self.context.tab_metadata(&page).await;
+            let before = metadata.map_err(engine_error)?.info.revision;
             match action {
                 ViewNavigation::Address(url) => self.context.navigate(&page, &url).await,
                 ViewNavigation::Back => self.context.back(&page).await,
                 ViewNavigation::Forward => self.context.forward(&page).await,
                 ViewNavigation::Reload => self.context.reload(&page).await,
             }
-            .map_err(engine_error)
+            .map_err(engine_error)?;
+            // WebKit answers once the load settles, so an unchanged revision
+            // means no document committed: a same-document traversal, even
+            // between entries with the same URL.
+            let metadata = self.context.tab_metadata(&page).await;
+            Ok(metadata.map_err(engine_error)?.info.revision != before)
         };
         let result = tokio::select! {
             biased;
             _ = reply.closed() => Err(Error::Disconnected),
             result = navigate => result,
         };
-        if result.is_err() {
-            // No document follows a navigation that did not start.
+        if !matches!(result, Ok(true)) {
+            // Nothing the app started commits now; a later commit is not it.
             self.person_navigations.lock().unwrap().remove(&tab);
         }
-        let _ = reply.send(result);
+        let _ = reply.send(result.map(|_| ()));
     }
 
     async fn answer_stop(
