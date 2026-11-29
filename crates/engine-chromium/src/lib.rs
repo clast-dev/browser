@@ -2070,7 +2070,7 @@ impl Shared {
             "({})({}, {fresh}, {})",
             popup::ARM,
             popup::next_id(),
-            popup::MENU_KEYS
+            json!(popup::MENU_KEYS)
         );
         self.in_world(tab, &armed).await.ok()?;
         let disarm = json!({ "expression": popup::DISARM, "contextId": context });
@@ -2524,8 +2524,7 @@ impl ChromiumContext {
                 tab.composing.store(false, Ordering::Relaxed);
             }
             DriveInput::Key(chord) => {
-                // The arrows open a focused select's menu on a Mac.
-                let opens = ["ArrowDown", "ArrowUp"].contains(&chord.key.code.as_str());
+                let opens = popup::MENU_KEYS.contains(&chord.key.code.as_str());
                 let armed = self.arm(&tab, popups && opens, false).await;
                 let pressed = self.press_keys(&tab, chord, busy).await;
                 return self.taken(&tab, armed, pressed).await;

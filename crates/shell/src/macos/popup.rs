@@ -222,6 +222,12 @@ fn show_colors(id: u64, value: &str, drive: mpsc::UnboundedSender<DriveCommand>)
     panel.orderFront(None);
 }
 
+/// How many [`dismiss`]es there have been: a popup answering an input sent
+/// at an older count is stale.
+pub(super) fn dismissed() -> u64 {
+    DISMISSED.get()
+}
+
 /// Closes what shows a popup for a page, as its input is gone, handed
 /// back or failed, or the person pressed elsewhere: a menu not yet shown
 /// never shows, one tracking now closes and picks nothing, and the color

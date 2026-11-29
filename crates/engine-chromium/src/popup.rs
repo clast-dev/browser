@@ -71,15 +71,16 @@ pub(crate) const ARM: &str = "((id, fresh, keys) => {
     if (fresh) state.open = null;
 })";
 
-/// The keys that open a focused select's menu, as a JavaScript array for
-/// [`ARM`]. Chromium on a Mac opens it on the arrows; elsewhere it opens it
-/// on Return (`LayoutTheme::PopsMenuByReturnKey`), and the arrows step the
-/// value. The arrows show the menu everywhere, as the person sees it on the
-/// Mac; Return stays with the page on a Mac, where it can submit a form.
-pub(crate) const MENU_KEYS: &str = if cfg!(target_os = "macos") {
-    "['ArrowDown', 'ArrowUp']"
+/// The keys that open a focused select's menu: the engine arms [`ARM`] for
+/// them, and the page listener keeps the menu closed on them. Chromium on a
+/// Mac opens it on the arrows; elsewhere it opens it on Return
+/// (`LayoutTheme::PopsMenuByReturnKey`), and the arrows step the value. The
+/// arrows show the menu everywhere, as the person sees it on the Mac;
+/// Return stays with the page on a Mac, where it can submit a form.
+pub(crate) const MENU_KEYS: &[&str] = if cfg!(target_os = "macos") {
+    &["ArrowDown", "ArrowUp"]
 } else {
-    "['ArrowDown', 'ArrowUp', 'Enter']"
+    &["ArrowDown", "ArrowUp", "Enter"]
 };
 
 /// Evaluated in the isolated world when an input [`ARM`] armed for is
