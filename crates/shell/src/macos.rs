@@ -54,10 +54,11 @@ use self::{
     watch::{FrameSlot, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching},
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
+use crate::search::{search_engine, submission_url};
 use crate::sleep::IdleTabs;
 use crate::{
     AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, Navigation, PickerState,
-    Session, SessionEvent, navigation_url, sidebar_collapsed, sidebar_width,
+    Session, SessionEvent, sidebar_collapsed, sidebar_width,
 };
 
 actions!(
@@ -908,7 +909,8 @@ impl Shell {
         let Some(value) = value else {
             return;
         };
-        let url = match navigation_url(&value) {
+        let engine = search_engine(self.preferences.as_deref());
+        let url = match submission_url(&value, &engine) {
             Ok(url) => url,
             Err(error) => {
                 self.error = Some(error.to_string());
@@ -2700,6 +2702,69 @@ mod tests {
         cx.executor().advance_clock(JOINED_NOTICE_FOR);
         cx.run_until_parked();
         assert!(cx.debug_bounds("joined-notice").is_none());
+    }
+
+    /// #96: a query opens the results page of the engine `settings.toml`
+    /// names at the time, an address opens itself, and an invalid address
+    /// stays local.
+    #[gpui::test]
+    fn the_address_bar_searches_with_the_chosen_engine(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_owned();
+        let preferences = Some(state.clone());
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        let submit = |text: &'static str, cx: &mut gpui::TestAppContext| {
+            window
+                .update(cx, |shell, window, cx| {
+                    shell
+                        .address
+                        .update(cx, |state, cx| state.set_value(text, window, cx));
+                    shell.submit_address(window, cx);
+                    shell.error.take()
+                })
+                .unwrap()
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                let mut frame = Frame::default();
+                frame.apply(&Event::TabOpened {
+                    tab: "t1".into(),
+                    identity: None,
+                });
+                shell.update(Update::Changed(frame), window, cx);
+            })
+            .unwrap();
+
+        assert_eq!(submit("rust borrow checker", cx), None);
+        clast_browser_sdk::settings::set(&state, "search.engine", "duckduckgo").unwrap();
+        assert_eq!(submit("rust borrow checker", cx), None);
+        assert_eq!(submit("localhost:3000", cx), None);
+        assert_eq!(
+            submit("file:///x", cx).as_deref(),
+            Some("Enter an HTTP or HTTPS address.")
+        );
+
+        let mut opened = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let Command::Browser(Action::Submit(tab, url)) = command {
+                assert_eq!(tab.0, "t1");
+                opened.push(url);
+            }
+        }
+        assert_eq!(
+            opened,
+            [
+                "https://www.google.com/search?q=rust+borrow+checker",
+                "https://duckduckgo.com/?q=rust+borrow+checker",
+                "http://localhost:3000/",
+            ]
+        );
     }
 
     #[gpui::test]

@@ -160,6 +160,7 @@ fn section_icon(section: Section) -> IconName {
         Section::Agents => IconName::Bot,
         Section::Journal => IconName::ScrollText,
         Section::NewTab => IconName::Network,
+        Section::Search => IconName::Search,
         Section::Service => IconName::Server,
         Section::AgentCursor => IconName::MousePointer2,
         Section::Profile => IconName::User,

@@ -18,18 +18,20 @@ pub enum Section {
     Agents,
     Journal,
     NewTab,
+    Search,
     Service,
     AgentCursor,
     Profile,
 }
 
 impl Section {
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 9] = [
         Section::Tabs,
         Section::Sessions,
         Section::Agents,
         Section::Journal,
         Section::NewTab,
+        Section::Search,
         Section::Service,
         Section::AgentCursor,
         Section::Profile,
@@ -42,6 +44,7 @@ impl Section {
             Section::Agents => "Agents",
             Section::Journal => "Journal",
             Section::NewTab => "New tab",
+            Section::Search => "Search",
             Section::Service => "Service",
             Section::AgentCursor => "Agent cursor",
             Section::Profile => "Profile",
@@ -57,6 +60,7 @@ impl Section {
             Section::Agents => "How agents join this window and how their actions show.",
             Section::Journal => "What the browser records of agent actions, and for how long.",
             Section::NewTab => "The local dev servers a new tab lists.",
+            Section::Search => "Where the address bar sends text that is not an address.",
             Section::Service => {
                 "Whether the browser starts when you log in, and when its service stops on its own."
             }
@@ -90,6 +94,7 @@ impl Section {
                 Key::JournalFullUrls,
             ],
             Section::NewTab => &[Key::ScanPorts, Key::PortRange],
+            Section::Search => &[Key::SearchEngine],
             Section::Service => &[Key::ServiceExitIdleAfter],
             Section::AgentCursor | Section::Profile => &[],
         }
@@ -174,10 +179,14 @@ pub fn switch_values(key: Key) -> Option<(&'static str, &'static str)> {
 
 /// Whether the running service picks a file change up without a restart.
 /// The service reads `settings.toml` at start; the hosted view reads
-/// `view.cursor_ref_actions` for each ref action, and the service
-/// `view.watch_fps` and `view.drive_fps` for each watch.
+/// `view.cursor_ref_actions` for each ref action, the service
+/// `view.watch_fps` and `view.drive_fps` for each watch, and the shell
+/// `search.engine` for each search.
 pub fn applies_live(key: Key) -> bool {
-    matches!(key, Key::CursorRefActions | Key::WatchFps | Key::DriveFps)
+    matches!(
+        key,
+        Key::CursorRefActions | Key::WatchFps | Key::DriveFps | Key::SearchEngine
+    )
 }
 
 /// A `settings.toml` key as the view shows it.
@@ -328,9 +337,8 @@ mod tests {
     #[test]
     fn every_service_key_has_one_section() {
         let mut shown: Vec<_> = Section::ALL.iter().flat_map(|s| s.keys()).collect();
-        // Their sections come with the address bar and history view.
+        // Their rows come with address-bar suggestions and the history view.
         shown.extend(&[
-            Key::SearchEngine,
             Key::SearchSuggest,
             Key::HistoryRecordAgents,
             Key::HistoryRetention,
@@ -353,7 +361,15 @@ mod tests {
             }
         }
         let live: Vec<_> = Key::ALL.into_iter().filter(|&k| applies_live(k)).collect();
-        assert_eq!(live, [Key::CursorRefActions, Key::WatchFps, Key::DriveFps]);
+        assert_eq!(
+            live,
+            [
+                Key::CursorRefActions,
+                Key::WatchFps,
+                Key::DriveFps,
+                Key::SearchEngine
+            ]
+        );
     }
 
     #[test]

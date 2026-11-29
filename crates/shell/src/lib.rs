@@ -10,6 +10,7 @@ pub mod launch;
 pub mod login;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod search;
 pub mod sessions;
 pub mod settings;
 #[cfg(target_os = "macos")]
@@ -863,14 +864,7 @@ pub fn save_sidebar_width(state_dir: &Path, width: f32) -> std::io::Result<()> {
 
 pub fn navigation_url(address: &str) -> std::result::Result<String, ActionError> {
     let address = address.trim();
-    // A scheme only counts at the start, so a bare host may carry a URL in its query.
-    let has_scheme = address.split_once("://").is_some_and(|(scheme, _)| {
-        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    });
-    let full = if has_scheme || address == "about:blank" {
+    let full = if has_scheme(address) || address == "about:blank" {
         address.to_owned()
     } else {
         format!("https://{address}")
@@ -881,6 +875,16 @@ pub fn navigation_url(address: &str) -> std::result::Result<String, ActionError>
         "about" if address == "about:blank" => Ok(full),
         _ => Err(ActionError::InvalidAddress),
     }
+}
+
+/// A scheme only counts at the start, so a bare host may carry a URL in its query.
+fn has_scheme(address: &str) -> bool {
+    address.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
 }
 
 #[cfg(test)]
