@@ -3936,6 +3936,9 @@ async fn stream_frames(
     // left the page's pointer events dead after the drop.
     let (mut last, mut unchanged, mut known) = (Vec::new(), 0u32, None);
     let mut settled = tokio::time::Instant::now();
+    // After an override ends: its CSS size, until a frame shows it again
+    // or the wait runs out (the viewport may have changed meanwhile).
+    let (mut was_scaled, mut unscaling) = (None::<Scaled>, None);
     loop {
         let recheck = settled + Duration::from_millis(40 * u64::from(unchanged.min(25)));
         // A frame, a change of density or button that may bring none, or
@@ -3964,11 +3967,27 @@ async fn stream_frames(
         // Under an override the screencast's size is in device pixels, and
         // a screenshot can change it for a frame or two: the CSS size is
         // the one the override was set for.
+        // A frame the override painted can still arrive after it ended,
+        // with its device size: it is dropped while that size differs.
+        if let (Some(was), None) = (was_scaled, scaled) {
+            unscaling = Some((was.css, tokio::time::Instant::now() + UNSCALE_WAIT));
+        }
+        was_scaled = scaled;
         let size = |key| frame.pointer(&format!("/metadata/{key}"))?.as_f64();
         if let (None, Some(width), Some(height)) =
             (scaled, size("deviceWidth"), size("deviceHeight"))
         {
-            known = Some([width, height]);
+            match unscaling {
+                Some((css, until))
+                    if css != [width, height] && tokio::time::Instant::now() < until =>
+                {
+                    continue;
+                }
+                _ => {
+                    unscaling = None;
+                    known = Some([width, height]);
+                }
+            }
         }
         let css = scaled.map(|scaled| scaled.css).or(known);
         let shot = match scaled {
@@ -4048,6 +4067,10 @@ const SELF_PAINT: Duration = Duration::from_millis(150);
 /// and its frame falls back to the screencast's. The capture itself still
 /// holds the tab's capture lock until the browser answers.
 const SHOT_BUDGET: Duration = Duration::from_millis(300);
+
+/// Longest the stream drops frames of another size after an override
+/// ended ([`stream_frames`]).
+const UNSCALE_WAIT: Duration = Duration::from_secs(1);
 
 /// The viewport of `css` size as a JPEG at the tab's device scale `scale`,
 /// shrunk to fit [`RECORDING_MAX_SIDE`]; `None` when the page cannot be
