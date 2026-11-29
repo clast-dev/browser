@@ -161,6 +161,44 @@ async fn a_scaled_frame_stream_is_2x_in_pixels_and_restores_the_density_after() 
     assert_eq!(context.viewport(&tab).await.unwrap(), viewport);
 }
 
+/// #91, #92: density round trips with the stream running. Every frame names
+/// the viewport's CSS size (the screencast's own size is in device pixels
+/// under the override, and a stale 2x size sent the next press elsewhere),
+/// and each scale of 1 brings the page back to 1x (a change sent while a
+/// screenshot was being taken was undone once it finished).
+#[tokio::test]
+async fn density_round_trips_keep_the_css_size_and_end_at_1x() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let page = "data:text/html,<p id=d></p><script>setInterval(() => \
+                d.textContent = 'dpr ' + devicePixelRatio, 20)</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let viewport = context.viewport(&tab).await.unwrap();
+    let mut stream = context.frames(&tab).await.unwrap();
+    // Every frame until `until` names the viewport; the pixel size of the last.
+    let watch = async |stream: &mut clast_browser_engine::FrameStream, until: Instant| {
+        let mut pixels = None;
+        while let Ok(Ok(())) = tokio::time::timeout_at(until.into(), stream.changed()).await {
+            let frame = stream.borrow_and_update().clone().expect("a frame");
+            assert_eq!(frame.css_size, viewport, "the CSS size does not change");
+            pixels = Some(jpeg_size(&frame.jpeg));
+        }
+        pixels
+    };
+    for round in 0..10u64 {
+        context.drive(&tab, &DriveInput::Scale(2.0)).await.unwrap();
+        let at_2x = Instant::now() + Duration::from_millis(200 + round * 7 % 60);
+        watch(&mut stream, at_2x).await;
+        context.drive(&tab, &DriveInput::Scale(1.0)).await.unwrap();
+        until_density(&context, &tab, "1").await;
+        let pixels = watch(&mut stream, Instant::now() + Duration::from_millis(300)).await;
+        assert!(
+            pixels.is_none_or(|p| p == viewport),
+            "round {round}: {pixels:?} at 1x"
+        );
+    }
+}
+
 /// The size in bytes of the stream's next frame that is scaled down to the
 /// 1920 cap and shows stripes (`busy`, over 60 kB; the flat top is 14 kB,
 /// and a scroll still under way shows some) or not.

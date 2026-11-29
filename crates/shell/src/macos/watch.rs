@@ -319,18 +319,12 @@ impl Stream {
                                     }
                                 }
                             }
-                            (DriveCommand::Density(scale), current) => {
+                            // Sent after the next gesture, below, so the
+                            // press that follows lands on the layout it
+                            // was aimed at.
+                            (DriveCommand::Density(scale), _) => {
                                 density
                                     .display(scale.clamp(1.0, clast_browser_sdk::MAX_DRIVE_SCALE));
-                                // A display change mid-drive, once no button
-                                // is down; a failure here surfaces on the
-                                // next input.
-                                if let (Some(client), Some(scale)) = (current, density.due()) {
-                                    let sent = DriveInput::Scale { scale };
-                                    if client.drive(&session, &tab, sent).await.is_ok() {
-                                        density.applied(scale);
-                                    }
-                                }
                                 None
                             }
                             (DriveCommand::Input(input), None) if !takes_the_tab(&input) => None,
@@ -691,8 +685,8 @@ impl Target {
                     self.dismissed = Some(dismissed);
                     let _ = drive.send(DriveCommand::Dismissed(dismissed));
                 }
-                // The display's density goes ahead of a press, so the
-                // stream renders for it before the gesture starts.
+                // The display's density goes ahead of a press; the tab
+                // takes it once that gesture is over ([`DensityPlan`]).
                 let backing = self.backing();
                 if matches!(input, DriveInput::Down { .. }) && backing != self.density {
                     self.density = backing;

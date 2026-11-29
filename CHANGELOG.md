@@ -55,7 +55,10 @@ this repository existed; its full history is in `git log`.
   (HTML5 drag and drop and pointer-captured handles included), the cursor
   follows the page (hand over a link, text cursor over a field), trackpad
   scrolling with momentum is forwarded, and frames are sharp on a Retina
-  display.
+  display. The cursor also follows links inside same-origin frames and open
+  shadow roots, a move to a display of another density applies after the
+  next gesture, and a hand back returns the tab to its own density with no
+  stale 2x frame.
 - In a driven Chromium tab a `<select>` opens a native menu in the Mac shell
   and the pick reaches the page, a color input opens the system color panel,
   and date and time fields take typed digits. Chromium's own popups for them

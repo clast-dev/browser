@@ -716,10 +716,11 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     let pad = "data:text/html,<body style='margin:0'><div id=pad style='position:fixed;left:0;\
                top:0;width:100vw;height:100vh;cursor:pointer;touch-action:none'></div>\
                <p id=log style='position:fixed;left:0;bottom:0;margin:0'></p><script>\
-               let moves=0,down='',up='';\
+               let moves=0,downs=0,down='',up='';\
                const out=()=>log.textContent='dpr '+devicePixelRatio+' inner '+innerWidth+'x'+\
-               innerHeight+' moves '+moves+' down '+down+' up '+up+' end';\
-               pad.onpointerdown=e=>{pad.setPointerCapture(e.pointerId);down=e.clientX+','+e.clientY;out()};\
+               innerHeight+' moves '+moves+' downs '+downs+' down '+down+' up '+up+' end';\
+               pad.onpointerdown=e=>{pad.setPointerCapture(e.pointerId);downs++;\
+               down=e.clientX+','+e.clientY;out()};\
                pad.onpointermove=e=>{if(e.buttons===1){moves++;out()}};\
                pad.onpointerup=e=>{up=e.clientX+','+e.clientY;out()};\
                setInterval(out,50)</script>";
@@ -731,12 +732,14 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     }
     // The first gesture lands on the layout of the frame it was aimed at:
     // this page moves its target away at 2x, so a density applied before the
-    // press would miss it.
+    // press would miss it. At 2x another target, `two`, takes its place.
     let aim = "data:text/html,<body style='margin:0'><div id=hit style='position:fixed;left:0;\
-               top:0;width:60vw;height:100vh'></div><style>@media (min-resolution:2dppx){div\
-               {left:100vw !important}}</style><p id=log style='position:fixed;bottom:0;\
-               margin:0'>dpr 0</p><script>hit.onpointerdown=()=>log.textContent=\
-               'dpr '+devicePixelRatio+' hit'</script>";
+               top:0;width:60vw;height:100vh'></div><div id=two style='position:fixed;left:0;\
+               top:0;width:60vw;height:100vh;display:none'></div><style>@media \
+               (min-resolution:2dppx){[id=hit]{left:100vw !important}[id=two]{display:block \
+               !important}}</style><p id=log style='position:fixed;bottom:0;margin:0'>dpr 0\
+               </p><script>let n=0;onpointerdown=e=>log.textContent='dpr '+devicePixelRatio+\
+               ' '+e.target.id+' '+(++n)</script>";
     let (agent, navigated) = navigate(&env, agent.unwrap(), &tab, aim).await;
     navigated.unwrap();
     let view = wait_for(cx, "the watch view", |_| watch_view(&native)).await;
@@ -744,10 +747,47 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     line.unwrap();
     send_mouse_down(&view);
     send_mouse(&view, NSEventType::LeftMouseUp, 0.0);
-    let (agent, line) = pad_log(&env, agent, &tab, |line| line.contains(" hit")).await;
-    let line = line.unwrap_or_else(|last| panic!("the first press missed its target: {last}"));
-    assert!(line.contains("dpr 1 hit"), "the press landed at 1x: {line}");
+    let (agent, line) = pad_log(&env, agent, &tab, |line| line.ends_with(" 1\"")).await;
+    let line = line.unwrap_or_else(|last| panic!("the first press never landed: {last}"));
+    assert!(
+        line.contains("dpr 1 hit 1"),
+        "the press landed at 1x: {line}"
+    );
     println!("ok the_first_press_lands_on_the_layout_it_was_aimed_at");
+    // #91: so does the press after the window moved to a display of another
+    // density mid-drive: the new density follows that gesture.
+    let here = native.backingScaleFactor();
+    let home = native.frame().origin;
+    let agent = match screens.iter().find(|s| s.backingScaleFactor() != here) {
+        Some(other) => {
+            let origin = other.frame().origin;
+            native.setFrameOrigin(NSPoint::new(origin.x + 40.0, origin.y + 40.0));
+            wait_for(cx, "the window on the other display", |_| {
+                (native.backingScaleFactor() != here).then_some(())
+            })
+            .await;
+            // The tab took the first display's density after the first
+            // press, ahead of this one in the drive's order.
+            send_mouse_down(&view);
+            send_mouse(&view, NSEventType::LeftMouseUp, 0.0);
+            let (agent, line) = pad_log(&env, agent, &tab, |line| line.ends_with(" 2\"")).await;
+            let line = line.unwrap_or_else(|last| panic!("the second press never landed: {last}"));
+            let target = if here >= 2.0 { "two" } else { "hit" };
+            let want = format!("dpr {here} {target} 2");
+            assert!(line.contains(&want), "at the old density, {want}: {line}");
+            native.setFrameOrigin(home);
+            wait_for(cx, "the window back on its display", |_| {
+                (native.backingScaleFactor() == here).then_some(())
+            })
+            .await;
+            println!("ok a_density_change_mid_drive_follows_the_next_press");
+            agent
+        }
+        None => {
+            println!("skip a_density_change_mid_drive_follows_the_next_press: one density");
+            agent
+        }
+    };
     env.act(cx, |shell, cx| shell.hand_back_watched(cx));
     let mut agent = Some(agent);
     for attempt in 0.. {
@@ -844,6 +884,23 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         "the arrow is the window's once the tab is handed back"
     );
     println!("ok drag_cursor_and_retina_frames_in_a_driven_tab");
+    // #91: a press right after the hand back, with no wait for a frame,
+    // takes the tab again and lands where the first one did: no frame with
+    // a stale 2x size maps it elsewhere.
+    send_mouse_down(&view);
+    send_mouse(&view, NSEventType::LeftMouseUp, 0.0);
+    let (agent, again) = pad_log(&env, agent, &tab, |line| line.contains(" downs 2 ")).await;
+    let again = again.unwrap_or_else(|last| panic!("the retake never pressed: {last}"));
+    let down = |line: &str| {
+        line.split(" down ")
+            .nth(1)?
+            .split(' ')
+            .next()
+            .map(str::to_owned)
+    };
+    assert_eq!(down(&again), down(&line), "the retake press: {again}");
+    env.act(cx, |shell, cx| shell.hand_back_watched(cx));
+    println!("ok a_press_right_after_the_hand_back_lands_on_its_point");
     let mut agent = Some(agent);
     for attempt in 0.. {
         let (back, navigated) = navigate(&env, agent.take().unwrap(), &tab, &page("agent")).await;

@@ -62,7 +62,24 @@
 <div id="plain" style="top: 280px" aria-label="Plain"></div>
 <div id="custom" style="top: 320px; cursor: crosshair" aria-label="Custom"></div>
 <button id="btn" style="position: absolute; left: 200px; top: 200px; width: 80px; height: 24px" aria-label="Press"></button>
+<!-- A link inside a same-origin frame (inside its border and padding) and inside an open shadow root. -->
+<iframe
+	id="frame"
+	style="position: absolute; left: 300px; top: 240px; width: 160px; height: 30px; border: 5px solid #999; padding: 3px; cursor: crosshair"
+	srcdoc="<body style='margin:0'><a href='#in' style='display:block;height:30px'>framed</a></body>"
+	title="Frame"
+></iframe>
+<!-- A frame shown at twice its size: a link above a crosshair box. -->
+<iframe
+	id="scaled"
+	style="position: absolute; left: 500px; top: 240px; width: 100px; height: 40px; border: 0; transform: scale(2); transform-origin: 0 0"
+	srcdoc="<body style='margin:0'><a href='#up' style='display:block;height:20px'>up</a><div style='height:20px;cursor:crosshair'></div></body>"
+	title="Scaled frame"
+></iframe>
+<div id="host"style="position: absolute; left: 300px; top: 300px; width: 160px; height: 30px"></div>
 <script>
+	document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML =
+		"<a href='#shadow' style='display:block;height:30px'>shadow</a>";
 	const log = document.getElementById('log');
 	const lines = [];
 	const say = (line) => {

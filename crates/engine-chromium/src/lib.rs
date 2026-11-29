@@ -275,25 +275,57 @@ const PASTE_EVENT: &str = "(text) => {
 /// the point: the page's own keyword (the last of a `cursor` list, which
 /// ends in one), and for `auto` what the browser picks, a text cursor
 /// over an editable field or text, the arrow otherwise. A link's computed
-/// cursor is already `pointer`, from the user agent style. Runs in the
-/// isolated world: the page's scripts cannot see or answer it.
+/// cursor is already `pointer`, from the user agent style. The point is
+/// followed into open shadow roots and same-origin frames, to the element
+/// under it rather than their host. Runs in the isolated world: the page's
+/// scripts cannot see or answer it.
 const CURSOR_AT: &str = "((x, y) => {
-    const el = document.elementFromPoint(x, y);
+    let doc = document;
+    let el = doc.elementFromPoint(x, y);
+    const roots = [];
+    const style = (of) => of.ownerDocument.defaultView.getComputedStyle(of);
+    for (let depth = 0; el && depth < 32; depth++) {
+        const inner = el.shadowRoot?.elementFromPoint(x, y);
+        if (inner && inner !== el) {
+            roots.push(el.shadowRoot);
+            el = inner;
+            continue;
+        }
+        const frame = el.contentDocument;
+        if (!frame?.documentElement) break;
+        // The frame's own viewport starts inside its border and padding;
+        // over those the cursor is the frame element's. A scale on the
+        // frame or its ancestors shows as its box against its layout size
+        // (a rotation is not followed).
+        const box = el.getBoundingClientRect();
+        const pad = style(el);
+        const sx = el.offsetWidth ? box.width / el.offsetWidth : 1;
+        const sy = el.offsetHeight ? box.height / el.offsetHeight : 1;
+        const inX = (x - box.left) / sx - el.clientLeft - parseFloat(pad.paddingLeft);
+        const inY = (y - box.top) / sy - el.clientTop - parseFloat(pad.paddingTop);
+        const view = frame.defaultView;
+        if (inX < 0 || inY < 0 || inX >= view.innerWidth || inY >= view.innerHeight) break;
+        [x, y] = [inX, inY];
+        doc = frame;
+        roots.length = 0;
+        el = doc.elementFromPoint(x, y);
+    }
     if (!el) return 'default';
-    const list = getComputedStyle(el).cursor.split(',');
+    const list = style(el).cursor.split(',');
     const set = list[list.length - 1].trim();
     if (set !== 'auto') return set;
     if (el.isContentEditable) return 'text';
-    if (el instanceof HTMLTextAreaElement) return 'text';
-    if (el instanceof HTMLInputElement) {
+    // By name: an element of another frame is not this window's instance.
+    if (el.localName === 'textarea') return 'text';
+    if (el.localName === 'input') {
         const textual = ['', 'text', 'search', 'url', 'tel', 'email', 'password', 'number'];
         return textual.includes(el.type) ? 'text' : 'default';
     }
-    if (getComputedStyle(el).userSelect === 'none') return 'default';
-    const at = document.caretPositionFromPoint?.(x, y);
+    if (style(el).userSelect === 'none') return 'default';
+    const at = doc.caretPositionFromPoint?.(x, y, { shadowRoots: roots });
     const node = at?.offsetNode;
     if (node?.nodeType !== Node.TEXT_NODE || !node.length) return 'default';
-    const range = document.createRange();
+    const range = doc.createRange();
     for (const [from, to] of [[at.offset, Math.min(at.offset + 1, node.length)], [Math.max(at.offset - 1, 0), at.offset]]) {
         range.setStart(node, from);
         range.setEnd(node, to);
@@ -789,19 +821,27 @@ struct Tab {
     held: std::sync::Mutex<Vec<HeldKey>>,
     /// The pointer button left down by `Pointer::Down`.
     button: std::sync::Mutex<pointer::Button>,
-    /// The pixels per CSS pixel a person's display asked for
-    /// ([`DriveInput::Scale`]); 1 is the tab's own. While it is not 1, the
-    /// frame stream takes screenshots.
-    density: std::sync::Mutex<f64>,
+    /// The density a person's display asked for ([`DriveInput::Scale`]);
+    /// `None` is the tab's own. While there is one, the frame stream takes
+    /// screenshots.
+    scaled: std::sync::Mutex<Option<Scaled>>,
     /// A person's button is down ([`DriveInput::Down`]): a scaled stream
     /// takes no screenshot meanwhile.
     pressed: AtomicBool,
     /// Held until the browser has answered a scaled stream's screenshot, so
-    /// no press starts while one is still being taken.
+    /// no press or density change starts while one is still being taken.
     capture: Arc<Mutex<()>>,
     /// Wakes the frame stream once the density or the button changed, so
     /// a page that does not paint still gets a frame at the new density.
     restyled: Arc<tokio::sync::Notify>,
+}
+
+/// A density override: `scale` pixels per CSS pixel for a viewport of
+/// `css` CSS pixels, its size when the override was set.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Scaled {
+    scale: f64,
+    css: [f64; 2],
 }
 
 /// Fails with [`EngineError::DialogOpen`] while the page has a dialog open.
@@ -1628,7 +1668,7 @@ impl Shared {
             pick_gate: Mutex::default(),
             held: Default::default(),
             button: Default::default(),
-            density: std::sync::Mutex::new(1.0),
+            scaled: std::sync::Mutex::new(None),
             pressed: AtomicBool::default(),
             capture: Arc::default(),
             restyled: Arc::default(),
@@ -1993,13 +2033,22 @@ impl Shared {
         *tab.world.lock().await = None;
     }
 
-    /// Renders the tab at `scale` pixels per CSS pixel, or at its own for 1
+    /// Renders the tab at `scaled`'s density, or at its own for `None`
     /// ([`DriveInput::Scale`]). The override names the viewport's own CSS
     /// size, so only the density changes (a size of 0, which also keeps
     /// it, left the page's pointer events dead after an HTML5 drag).
-    async fn set_density(&self, tab: &Tab, viewport: Option<[f64; 2]>, scale: f64) -> Result<()> {
-        match viewport {
-            Some([width, height]) => {
+    ///
+    /// It waits for a screenshot still being taken: Chromium puts back the
+    /// override it had when that screenshot started once it is done, so a
+    /// change sent meanwhile was undone (the page stayed at 2x after a
+    /// hand back).
+    async fn set_density(&self, tab: &Tab, scaled: Option<Scaled>) -> Result<()> {
+        let _capture = tab.capture.lock().await;
+        match scaled {
+            Some(Scaled {
+                scale,
+                css: [width, height],
+            }) => {
                 let metrics = json!({
                     "width": width, "height": height,
                     "deviceScaleFactor": scale, "mobile": false,
@@ -2017,7 +2066,7 @@ impl Shared {
                 }
             }
         }
-        *tab.density.lock().unwrap_or_else(|e| e.into_inner()) = scale;
+        *tab.scaled.lock().unwrap_or_else(|e| e.into_inner()) = scaled;
         tab.restyled.notify_one();
         Ok(())
     }
@@ -2437,15 +2486,15 @@ impl ChromiumContext {
             return self.paste(tab, None, text).await.map(|()| Driven::Done);
         }
         if let DriveInput::Scale(scale) = input {
-            let viewport = match scale {
+            let scaled = match scale {
                 1.0 => None,
-                _ => Some(self.viewport(tab).await?),
+                _ => Some(Scaled {
+                    scale: *scale,
+                    css: self.viewport(tab).await?,
+                }),
             };
             let tab = self.tab(tab).await?;
-            return self
-                .set_density(&tab, viewport, *scale)
-                .await
-                .map(|()| Driven::Done);
+            return self.set_density(&tab, scaled).await.map(|()| Driven::Done);
         }
         let tab = self.tab(tab).await?;
         let busy = Arc::clone(&tab.busy).lock_owned().await;
@@ -4047,6 +4096,19 @@ async fn stream_frames(
     // left the page's pointer events dead after the drop.
     let (mut last, mut unchanged, mut known) = (Vec::new(), 0u32, None);
     let mut settled = tokio::time::Instant::now();
+    // After an override ends: its CSS size, until a frame shows it again
+    // or the wait runs out (the viewport may have changed meanwhile).
+    let (mut was_scaled, mut unscaling) = (None::<Scaled>, None);
+    // When the newest frame used was painted. Chromium encodes up to three
+    // frames at once and sends each when it is done, so an older frame can
+    // arrive after a newer one: it never replaces it. A frame without the
+    // time is not ordered.
+    let painted_at = |frame: &Value| {
+        let at = frame.pointer("/metadata/monotonicTimestamp");
+        at.and_then(Value::as_f64)
+    };
+    let older = |frame: &Value, than: Option<f64>| matches!((painted_at(frame), than), (Some(at), Some(than)) if at < than);
+    let mut painted = None;
     loop {
         let recheck = settled + Duration::from_millis(40 * u64::from(unchanged.min(25)));
         // A frame, a change of density or button that may bring none, or
@@ -4062,26 +4124,59 @@ async fn stream_frames(
         };
         let Some(live) = tab.upgrade() else { break };
         let revision = live.revision.get();
-        let density = *live.density.lock().unwrap_or_else(|e| e.into_inner());
+        let scaled = *live.scaled.lock().unwrap_or_else(|e| e.into_inner());
         ack(&frame);
         // The newest frame is the one to use, not an older one behind it.
-        while let Ok(newer) = routed.rx.try_recv() {
-            ack(&newer);
-            frame = newer;
+        while let Ok(next) = routed.rx.try_recv() {
+            ack(&next);
+            if frame.is_null() || !older(&next, painted_at(&frame)) {
+                frame = next;
+            }
+        }
+        // An older frame is no frame: a wakeup it came with (a release, a
+        // density change) still gets its capture.
+        if older(&frame, painted) {
+            frame = Value::Null;
         }
         if unchanged > 0 && !frame.is_null() && settled.elapsed() < SELF_PAINT {
             continue;
         }
-        let size = |key| frame.pointer(&format!("/metadata/{key}"))?.as_f64();
-        if let (Some(width), Some(height)) = (size("deviceWidth"), size("deviceHeight")) {
-            known = Some([width, height]);
+        // Under an override the screencast's size is in device pixels, and
+        // a screenshot can change it for a frame or two: the CSS size is
+        // the one the override was set for.
+        // A frame the override painted can still arrive after it ended,
+        // with its device size: it is dropped while that size differs.
+        if let (Some(was), None) = (was_scaled, scaled) {
+            unscaling = Some((was.css, tokio::time::Instant::now() + UNSCALE_WAIT));
         }
-        let (width, height) = (known.map(|[w, _]| w), known.map(|[_, h]| h));
-        let shot = match (density != 1.0, width, height) {
-            (true, Some(width), Some(height)) => {
+        was_scaled = scaled;
+        let size = |key| frame.pointer(&format!("/metadata/{key}"))?.as_f64();
+        if let (None, Some(width), Some(height)) =
+            (scaled, size("deviceWidth"), size("deviceHeight"))
+        {
+            match unscaling {
+                Some((css, until))
+                    if css != [width, height] && tokio::time::Instant::now() < until =>
+                {
+                    continue;
+                }
+                _ => {
+                    unscaling = None;
+                    known = Some([width, height]);
+                }
+            }
+        }
+        if let Some(at) = painted_at(&frame) {
+            painted = Some(painted.map_or(at, |was: f64| was.max(at)));
+        }
+        let css = scaled.map(|scaled| scaled.css).or(known);
+        let shot = match scaled {
+            Some(Scaled { scale, css }) => {
                 // Held, so a press waits for a capture already running.
                 let capturing = Arc::clone(&live.capture).lock_owned().await;
-                match live.pressed.load(Ordering::Relaxed) {
+                // A density change that went first decides again.
+                let current = *live.scaled.lock().unwrap_or_else(|e| e.into_inner());
+                match live.pressed.load(Ordering::Relaxed) || current != scaled {
                     true => None,
                     // The capture runs on, holding the lock, until the
                     // browser answers, even when the stream stops waiting
@@ -4090,7 +4185,7 @@ async fn stream_frames(
                         let (cdp, session) = (cdp.clone(), session.clone());
                         let (done, shot) = tokio::sync::oneshot::channel();
                         tokio::spawn(async move {
-                            let shot = scaled_shot(&cdp, &session, [width, height], density).await;
+                            let shot = scaled_shot(&cdp, &session, css, scale).await;
                             drop(capturing);
                             let _ = done.send(shot);
                         });
@@ -4127,10 +4222,10 @@ async fn stream_frames(
             let data = frame.get("data")?.as_str()?;
             base64::engine::general_purpose::STANDARD.decode(data).ok()
         });
-        if let (Some(jpeg), Some(width), Some(height)) = (jpeg, width, height) {
+        if let (Some(jpeg), Some(css_size)) = (jpeg, css) {
             sender.send_replace(Some(StreamFrame {
                 jpeg,
-                css_size: [width, height],
+                css_size,
                 revision,
             }));
         }
@@ -4152,6 +4247,10 @@ const SELF_PAINT: Duration = Duration::from_millis(150);
 /// and its frame falls back to the screencast's. The capture itself still
 /// holds the tab's capture lock until the browser answers.
 const SHOT_BUDGET: Duration = Duration::from_millis(300);
+
+/// Longest the stream drops frames of another size after an override
+/// ended ([`stream_frames`]).
+const UNSCALE_WAIT: Duration = Duration::from_secs(1);
 
 /// The viewport of `css` size as a JPEG at the tab's device scale `scale`,
 /// shrunk to fit [`RECORDING_MAX_SIDE`]; `None` when the page cannot be
