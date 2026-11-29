@@ -235,6 +235,14 @@ The shell's New Tab lists portless routes from `~/.portless/routes.json`
 (`PORTLESS_ROUTES` overrides the path) and adds listening loopback ports
 when scanning is on. Open a new tab to refresh the list.
 
+The shell's address bar opens an address or searches for anything else. In
+order, `localhost`, an IP or a dotted host (each with an optional port and
+path), then `about:blank`, then anything with a scheme is an address;
+`localhost` and IPs open over `http`, other hosts over `https`. An address
+that is not a valid http(s) URL or `about:blank` shows an error and goes
+nowhere. Any other text is a query for `search.engine`, which the shell reads
+at each search, so a change in Settings → Search applies at once.
+
 ```sh
 clast-browser config list                 # key, value, source (flag, env, file, default)
 clast-browser config get tabs.max_loaded
