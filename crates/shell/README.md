@@ -172,7 +172,10 @@ Settings, or the tab closing ends it. Frames come at `view.watch_fps` (default
 For a WebKit workspace the app hosts out of sight, watching mounts the live
 tab in the page area and keeps its page state. A click in the page or a
 keypress while it has focus takes the tab from the agents before your input
-reaches it. While you hold the tab, you can scroll and the service refuses
+reaches it; ⌘ shortcuts and modifier keys alone do not. An agent's call
+running in the tab finishes first; if it takes over 5 seconds, your input is
+dropped and the banner says to try again. While you hold the tab, you can
+scroll and the service refuses
 agent changes. **Hand back** gives the agents control again. Switching tabs,
 stopping the watch, or closing the window also hands back the tab.
 

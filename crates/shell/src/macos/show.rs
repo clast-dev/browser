@@ -14,7 +14,9 @@ use clast_browser_view::{AppKitHost, Bounds, ViewHost};
 use gpui::{Context, Pixels, Task, Window};
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
-use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSView, NSWindow, NSWindowOrderingMode};
+use objc2_app_kit::{
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowOrderingMode,
+};
 use objc2_foundation::NSPointInRect;
 use tokio::{sync::mpsc, task::JoinSet};
 
@@ -41,9 +43,18 @@ enum Control {
     HandBack,
 }
 
+/// How long the person's first input waits for the tab.
+const TAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 enum Input {
     Watching,
     Taking(Pending),
+    /// A take failed while a button was down: its drags and release are
+    /// swallowed too.
+    Draining {
+        left: bool,
+        right: bool,
+    },
     Held,
 }
 
@@ -77,11 +88,21 @@ impl Showing {
                 rpc.spawn_on(
                     async move {
                         match command {
-                            Control::Take => {
+                            // An agent's call running in the tab finishes
+                            // first; the person's input waits at most this long.
+                            Control::Take => tokio::time::timeout(TAKE_TIMEOUT, async {
                                 let mut client = Client::connect(socket, &token).await?;
                                 client.take_over(&tab).await?;
                                 Ok(Some(client))
-                            }
+                            })
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "an agent's call is still running in the tab; try again",
+                                )
+                                .into())
+                            }),
                             Control::HandBack => {
                                 if let Some(mut client) = connection {
                                     client.hand_back(&tab).await?;
@@ -114,7 +135,15 @@ impl Showing {
                     Err(error) => {
                         let message = match command {
                             Control::Take => {
-                                state.replace(Input::Watching);
+                                // The rest of a swallowed press stays away
+                                // from the page, which never saw it go down.
+                                let next = match state.replace(Input::Watching) {
+                                    Input::Taking(Pending { left, right, .. }) if left || right => {
+                                        Input::Draining { left, right }
+                                    }
+                                    _ => Input::Watching,
+                                };
+                                state.replace(next);
                                 drive_failed(&error)
                             }
                             Control::HandBack => format!("Could not hand back the tab: {error}"),
@@ -193,14 +222,43 @@ impl Showing {
                 let point = page.convertPoint_fromView(event.locationInWindow(), None);
                 NSPointInRect(point, page.bounds())
             };
+            // ⌘ shortcuts go to the app's menu and never take the tab: a
+            // replay through the window would skip key equivalents.
+            let shortcut = kind == NSEventType::KeyDown
+                && event
+                    .modifierFlags()
+                    .contains(NSEventModifierFlags::Command);
+            if shortcut {
+                return false;
+            }
+            if let Input::Draining { left, right } = &mut *input {
+                let swallowed = match kind {
+                    NSEventType::LeftMouseDragged => *left,
+                    NSEventType::RightMouseDragged => *right,
+                    NSEventType::LeftMouseUp => std::mem::take(left),
+                    NSEventType::RightMouseUp => std::mem::take(right),
+                    _ => false,
+                };
+                if !*left && !*right {
+                    *input = Input::Watching;
+                }
+                if swallowed {
+                    return true;
+                }
+            }
             if kind == NSEventType::ScrollWheel {
-                return inside();
+                // Scrolling waits with the rest of the input for the tab.
+                let inside = inside();
+                if let (true, Input::Taking(pending)) = (inside, &mut *input) {
+                    pending.events.push(event.retain());
+                }
+                return inside;
             }
             match &mut *input {
-                Input::Watching => {
+                Input::Watching | Input::Draining { .. } => {
                     let takes = match kind {
                         NSEventType::LeftMouseDown | NSEventType::RightMouseDown => inside(),
-                        NSEventType::KeyDown | NSEventType::FlagsChanged => focused(&window, &page),
+                        NSEventType::KeyDown => focused(&window, &page),
                         _ => false,
                     };
                     if !takes || commands.send(Control::Take).is_err() {
