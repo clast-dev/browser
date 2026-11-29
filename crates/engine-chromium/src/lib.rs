@@ -303,14 +303,20 @@ const CURSOR_AT: &str = "((x, y) => {
     return 'default';
 })";
 
-/// Evaluated in an isolated world for a person's copy (#14): `[text,
-/// editable]`, the selected part of the focused field's value or else its
-/// document's selection, and whether that selection is in an editable
-/// place a cut may delete. Focus is followed into open shadow roots and
-/// same-origin frames; a focused cross-origin frame, which this world
-/// cannot read, copies nothing rather than the parent's selection. A
-/// password field copies nothing, as in a browser.
-const COPY_SELECTION: &str = "(() => {
+/// Called in an isolated world for a person's copy or cut (#14), with
+/// whether it cuts: `[text, deletable]`. The focused element first gets a
+/// cancelable `copy` or `cut` event, as in a browser; a page that cancels
+/// it (an editor keeping its own selection) copies the `text/plain` it set
+/// and deletes nothing. Otherwise the text is the selected part of the
+/// focused field's value or else its document's selection, and
+/// `deletable` whether that selection is in an editable place a cut may
+/// delete. Focus is followed into open shadow roots and same-origin
+/// frames; a focused cross-origin frame, which this world cannot reach,
+/// gets no event and copies nothing rather than the parent's selection. A
+/// password field gets no event and copies nothing, as in a browser. A
+/// handler that opens a dialog blocks this call: the copy ends with
+/// [`EngineError::DialogOpened`] and its text is not recovered.
+const COPY_SELECTION: &str = "(cut) => {
     let doc = document;
     let focus = doc.activeElement;
     for (;;) {
@@ -326,8 +332,14 @@ const COPY_SELECTION: &str = "(() => {
     }
     const view = doc.defaultView;
     const field = focus instanceof view.HTMLTextAreaElement || focus instanceof view.HTMLInputElement;
+    if (field && focus.type === 'password') return ['', false];
+    const target = focus ?? doc.body ?? doc.documentElement;
+    const clipboardData = new view.DataTransfer();
+    const event = new view.ClipboardEvent(cut ? 'cut' : 'copy', {
+        clipboardData, bubbles: true, cancelable: true, composed: true,
+    });
+    if (!target.dispatchEvent(event)) return [clipboardData.getData('text/plain'), false];
     if (field) {
-        if (focus.type === 'password') return ['', false];
         const editable = !focus.readOnly && !focus.disabled;
         // Email and number fields have no selection API; Chromium's
         // selection string still holds what is selected in them.
@@ -337,7 +349,7 @@ const COPY_SELECTION: &str = "(() => {
         return [text, editable];
     }
     return [String(doc.getSelection()), !!focus?.isContentEditable];
-})()";
+}";
 
 /// Run on a field in an isolated world: the text it holds. An emptied
 /// editable element keeps a placeholder line break, which is no text.
@@ -3708,20 +3720,28 @@ impl Context for ChromiumContext {
             DriveInput::Key(chord) => {
                 return self.press_keys(&tab, chord, busy).await.map(|()| None);
             }
-            DriveInput::Compose(text) => {
+            DriveInput::Compose { text, selection } => {
                 // Cancelling with none open would delete the selection.
                 if text.is_empty() && !tab.composing.load(Ordering::Relaxed) {
                     return Ok(None);
                 }
-                // The caret stays at the composition's end, in UTF-16 units.
+                // The input method's segment, in UTF-16 units; else the
+                // caret at the composition's end.
                 let end = text.encode_utf16().count();
-                let compose = json!({ "text": text, "selectionStart": end, "selectionEnd": end });
+                let [start, end] = selection.unwrap_or([end, end]);
+                let compose = json!({ "text": text, "selectionStart": start, "selectionEnd": end });
                 let method = "Input.imeSetComposition";
                 match self.call(&tab, method, compose.clone()).await {
                     // A cancel is teardown (a hand back): under a dialog it
                     // is sent once the dialog closes, never dropped.
                     Err(EngineError::DialogOpen(_)) if text.is_empty() => {
                         self.after_dialog(&tab, method, compose);
+                    }
+                    // The page's dialog opened once the composition was
+                    // in: it is open, and a hand back must cancel it.
+                    Err(EngineError::DialogOpened(dialog)) => {
+                        tab.composing.store(!text.is_empty(), Ordering::Relaxed);
+                        return Err(EngineError::DialogOpened(dialog));
                     }
                     reply => {
                         reply?;
@@ -3737,7 +3757,7 @@ impl Context for ChromiumContext {
                         &tab,
                         "Runtime.evaluate",
                         json!({
-                            "expression": COPY_SELECTION,
+                            "expression": format!("({COPY_SELECTION})({cut})"),
                             "contextId": context,
                             "returnByValue": true,
                         }),
