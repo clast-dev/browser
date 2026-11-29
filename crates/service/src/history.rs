@@ -21,7 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -68,7 +68,13 @@ pub(crate) struct History {
 struct Entries {
     /// Oldest first.
     list: Vec<HistoryEntry>,
+    /// Title lines in the file since it was last rewritten.
+    titles: usize,
 }
+
+/// Title lines the file may hold beyond its entry count before a rewrite
+/// drops the obsolete ones.
+const MAX_TITLE_LINES: usize = 1000;
 
 impl History {
     /// Reads what an earlier run kept in `state`.
@@ -88,17 +94,37 @@ impl History {
             retention,
             entries: Mutex::default(),
         };
-        match load(&history.path) {
-            Ok(entries) => *lock(&history.entries) = entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("clast-browserd: cannot read the history: {e}"),
-        }
+        // A file with obsolete titles or a line a crash cut short is
+        // rewritten whole, so the next append starts on a line of its own.
+        let mut untidy = match load(&history.path) {
+            Ok((entries, untidy)) => {
+                *lock(&history.entries) = entries;
+                untidy
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => {
+                eprintln!("clast-browserd: cannot read the history: {e}");
+                false
+            }
+        };
         let mut entries = lock(&history.entries);
-        if history.prune(&mut entries) {
-            history.rewrite(&entries);
+        untidy |= history.prune(&mut entries);
+        if untidy {
+            history.compact(&mut entries);
         }
         drop(entries);
         history
+    }
+
+    /// The highest `wN` session number an agent entry names, so new
+    /// sessions do not take an id its entries already carry.
+    pub(crate) fn last_workspace(&self) -> u64 {
+        lock(&self.entries)
+            .list
+            .iter()
+            .filter_map(|e| e.agent.as_deref()?.strip_prefix('w')?.parse().ok())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Stores a visit of `url`, unless it is an agent's and agents are not
@@ -125,7 +151,7 @@ impl History {
         self.append(&Line::Visit(entry.clone()));
         entries.list.push(entry);
         if self.prune(&mut entries) {
-            self.rewrite(&entries);
+            self.compact(&mut entries);
         }
         Some(id)
     }
@@ -144,13 +170,18 @@ impl History {
             title_of: id.to_owned(),
             title: title.to_owned(),
         });
+        entries.titles += 1;
+        // A page that keeps changing its title would grow the file forever.
+        if entries.titles > entries.list.len().max(MAX_TITLE_LINES) {
+            self.compact(&mut entries);
+        }
     }
 
     /// Newest first; with `text`, the entries whose URL or title holds it.
     pub(crate) fn list(&self, text: Option<&str>, limit: Option<usize>) -> Vec<HistoryEntry> {
         let mut entries = lock(&self.entries);
         if self.prune(&mut entries) {
-            self.rewrite(&entries);
+            self.compact(&mut entries);
         }
         let text = text.map(str::to_lowercase).filter(|t| !t.is_empty());
         let matches = |e: &&HistoryEntry| {
@@ -169,22 +200,26 @@ impl History {
             .collect()
     }
 
-    pub(crate) fn delete(&self, ids: &[String]) {
-        self.remove(|e| ids.contains(&e.id));
+    pub(crate) fn delete(&self, ids: &[String]) -> io::Result<()> {
+        self.remove(|e| ids.contains(&e.id))
     }
 
     /// Removes every entry, or those visited at or after `since`.
-    pub(crate) fn clear(&self, since: Option<u64>) {
-        self.remove(|e| since.is_none_or(|since| e.at >= since));
+    pub(crate) fn clear(&self, since: Option<u64>) -> io::Result<()> {
+        self.remove(|e| since.is_none_or(|since| e.at >= since))
     }
 
-    fn remove(&self, gone: impl Fn(&HistoryEntry) -> bool) {
+    /// Removes the entries from the file first, then from memory: a failed
+    /// write keeps them, so the caller hears of it and can try again.
+    fn remove(&self, gone: impl Fn(&HistoryEntry) -> bool) -> io::Result<()> {
         let mut entries = lock(&self.entries);
-        let before = entries.list.len();
-        entries.list.retain(|e| !gone(e));
-        if entries.list.len() != before {
-            self.rewrite(&entries);
+        let kept: Vec<_> = entries.list.iter().filter(|e| !gone(e)).cloned().collect();
+        if kept.len() != entries.list.len() {
+            self.rewrite(&kept)?;
+            entries.list = kept;
+            entries.titles = 0;
         }
+        Ok(())
     }
 
     /// Drops entries older than the retention; whether any went.
@@ -209,22 +244,26 @@ impl History {
         }
     }
 
-    /// Replaces the file with `entries` alone, through a temporary file so
-    /// a crash keeps the old or the new one whole.
-    fn rewrite(&self, entries: &Entries) {
-        let temporary = self.path.with_extension("jsonl.tmp");
-        let written = open(&temporary, false).and_then(|mut file| {
-            for entry in &entries.list {
-                let mut text = serde_json::to_vec(&Line::Visit(entry.clone()))?;
-                text.push(b'\n');
-                file.write_all(&text)?;
-            }
-            file.sync_all()?;
-            std::fs::rename(&temporary, &self.path)
-        });
-        if let Err(e) = written {
-            eprintln!("clast-browserd: cannot write the history: {e}");
+    /// Rewrites the file from memory, dropping obsolete lines.
+    fn compact(&self, entries: &mut Entries) {
+        match self.rewrite(&entries.list) {
+            Ok(()) => entries.titles = 0,
+            Err(e) => eprintln!("clast-browserd: cannot write the history: {e}"),
         }
+    }
+
+    /// Replaces the file with `list` alone, through a temporary file so a
+    /// crash keeps the old or the new one whole.
+    fn rewrite(&self, list: &[HistoryEntry]) -> io::Result<()> {
+        let temporary = self.path.with_extension("jsonl.tmp");
+        let mut file = open(&temporary, false)?;
+        for entry in list {
+            let mut text = serde_json::to_vec(&Line::Visit(entry.clone()))?;
+            text.push(b'\n');
+            file.write_all(&text)?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&temporary, &self.path)
     }
 }
 
@@ -241,21 +280,26 @@ fn open(path: &Path, append: bool) -> io::Result<File> {
         .open(path)
 }
 
-fn load(path: &Path) -> io::Result<Entries> {
+/// The file's entries, and whether it needs a rewrite: it holds title
+/// lines, a line that does not parse (cut short by a crash), or does not
+/// end on a newline.
+fn load(path: &Path) -> io::Result<(Entries, bool)> {
+    let text = std::fs::read_to_string(path)?;
     let mut entries = Entries::default();
-    for line in BufReader::new(File::open(path)?).lines() {
-        // A line cut short by a crash is skipped, not fatal.
-        match serde_json::from_str(&line?) {
+    let mut untidy = !text.is_empty() && !text.ends_with('\n');
+    for line in text.lines() {
+        match serde_json::from_str(line) {
             Ok(Line::Visit(entry)) => entries.list.push(entry),
             Ok(Line::Title { title_of, title }) => {
+                untidy = true;
                 if let Some(e) = entries.list.iter_mut().rev().find(|e| e.id == title_of) {
                     e.title = title;
                 }
             }
-            Err(_) => {}
+            Err(_) => untidy = true,
         }
     }
-    Ok(entries)
+    Ok((entries, untidy))
 }
 
 fn unix_ms() -> u64 {
@@ -284,6 +328,11 @@ struct State {
     entry: HashMap<String, String>,
     calls: Vec<Call>,
     next_call: u64,
+    /// Tabs whose open call answered before the stream announced them.
+    opened: HashMap<String, By>,
+    /// New tabs that opening calls of different callers could have made:
+    /// their commits (URL, title) wait for the call that names the tab.
+    waiting: HashMap<String, Vec<(String, String)>>,
 }
 
 struct Call {
@@ -305,6 +354,26 @@ impl Call {
 pub(crate) struct Running {
     tabs: Arc<Tabs>,
     id: u64,
+}
+
+impl Running {
+    /// This open call made `tab`: the tab is its caller's.
+    pub(crate) fn opened(&self, tab: &str) {
+        let Some((history, _)) = self.tabs.recorder.get() else {
+            return;
+        };
+        let mut state = lock(&self.tabs.state);
+        // Already used up by an announcement that could only be its caller's.
+        let Some(i) = state.calls.iter().position(|c| c.id == self.id) else {
+            return;
+        };
+        let by = state.calls.remove(i).by;
+        if let Some(commits) = state.waiting.remove(tab) {
+            state.flush(history, tab, by, commits);
+        } else if !state.by.contains_key(tab) {
+            state.opened.insert(tab.to_owned(), by);
+        }
+    }
 }
 
 impl Drop for Running {
@@ -347,6 +416,8 @@ impl Tabs {
         state.by.clear();
         state.held.clear();
         state.entry.clear();
+        state.opened.clear();
+        state.waiting.clear();
     }
 
     /// Takes in one event of the workspace's stream. `person`: the host
@@ -357,19 +428,40 @@ impl Tabs {
         };
         let mut state = lock(&self.state);
         let now = Instant::now();
+        state.release_waiting(history, now, session);
         match event {
-            Event::TabOpened { tab, .. } => {
-                let by = state.opened_by(now, session);
-                state.by.insert(tab.clone(), by);
+            Event::TabOpened { tab, .. } => match state.opened.remove(tab) {
+                Some(by) => {
+                    state.by.insert(tab.clone(), by);
+                }
+                None => match state.opened_by(now, session) {
+                    Some(by) => {
+                        state.by.insert(tab.clone(), by);
+                    }
+                    None => {
+                        state.waiting.insert(tab.clone(), Vec::new());
+                    }
+                },
+            },
+            Event::NavigationCommitted { tab, url }
+                if !person && !state.held.contains(tab) && state.waiting.contains_key(tab) =>
+            {
+                let commits = state.waiting.get_mut(tab).expect("checked");
+                commits.push((url.clone(), String::new()));
+            }
+            Event::TitleChanged { tab, title, url } if state.waiting.contains_key(tab) => {
+                let commits = state.waiting.get_mut(tab).expect("checked");
+                if let Some(last) = commits.last_mut().filter(|(u, _)| u == url) {
+                    last.1 = title.text.clone();
+                }
             }
             Event::NavigationCommitted { tab, url } => {
+                if let Some(commits) = state.waiting.remove(tab) {
+                    let by = state.fallback(now, session);
+                    state.flush(history, tab, by, commits);
+                }
                 let by = state.commit_by(tab, person, now, session);
-                match history.record(url, &by) {
-                    Some(id) => state.entry.insert(tab.clone(), id),
-                    None => state.entry.remove(tab),
-                };
-                state.by.insert(tab.clone(), by.clone());
-                state.last = Some(by);
+                state.commit(history, tab, url, by);
             }
             Event::TitleChanged { tab, title, url } => {
                 if let Some(id) = state.entry.get(tab) {
@@ -393,9 +485,14 @@ impl Tabs {
                 state.held.remove(tab);
             }
             Event::TabClosed { tab } => {
+                if let Some(commits) = state.waiting.remove(tab) {
+                    let by = state.fallback(now, session);
+                    state.flush(history, tab, by, commits);
+                }
                 state.by.remove(tab);
                 state.held.remove(tab);
                 state.entry.remove(tab);
+                state.opened.remove(tab);
             }
             _ => {}
         }
@@ -425,16 +522,56 @@ impl State {
             .unwrap_or_else(|| self.fallback(now, session))
     }
 
-    /// A new tab: the call that opened it, which it uses up, else
-    /// [`State::fallback`].
-    fn opened_by(&mut self, now: Instant, session: &str) -> By {
-        let opener = self
+    /// A new tab the stream announces before its open call answered: the
+    /// caller of the running open calls, using one up, when they all have
+    /// the same caller; `None` when callers differ, so only the call's
+    /// answer can tell; [`State::fallback`] when no open call runs.
+    fn opened_by(&mut self, now: Instant, session: &str) -> Option<By> {
+        let mut openers = self
             .calls
             .iter()
-            .rposition(|c| c.tab.is_none() && c.live(now));
-        match opener {
-            Some(i) => self.calls.remove(i).by,
-            None => self.fallback(now, session),
+            .enumerate()
+            .filter(|(_, c)| c.tab.is_none() && c.live(now));
+        let Some((first, call)) = openers.next() else {
+            return Some(self.fallback(now, session));
+        };
+        if openers.any(|(_, c)| c.by != call.by) {
+            return None;
+        }
+        Some(self.calls.remove(first).by)
+    }
+
+    /// Stores a commit on `tab` as `by`'s.
+    fn commit(&mut self, history: &History, tab: &str, url: &str, by: By) {
+        match history.record(url, &by) {
+            Some(id) => self.entry.insert(tab.to_owned(), id),
+            None => self.entry.remove(tab),
+        };
+        self.by.insert(tab.to_owned(), by.clone());
+        self.last = Some(by);
+    }
+
+    /// Stores a waiting tab's commits as `by`'s.
+    fn flush(&mut self, history: &History, tab: &str, by: By, commits: Vec<(String, String)>) {
+        self.by.insert(tab.to_owned(), by.clone());
+        for (url, title) in commits {
+            self.commit(history, tab, &url, by.clone());
+            if let (Some(id), false) = (self.entry.get(tab), title.is_empty()) {
+                history.title(id, &url, &title);
+            }
+        }
+    }
+
+    /// Waiting tabs whose open calls all ended without naming them (a
+    /// failed open) are no longer ambiguous: they get [`State::fallback`].
+    fn release_waiting(&mut self, history: &History, now: Instant, session: &str) {
+        let opening = self.calls.iter().any(|c| c.tab.is_none() && c.live(now));
+        if opening || self.waiting.is_empty() {
+            return;
+        }
+        let by = self.fallback(now, session);
+        for (tab, commits) in std::mem::take(&mut self.waiting) {
+            self.flush(history, &tab, by.clone(), commits);
         }
     }
 
@@ -473,7 +610,7 @@ mod tests {
         first.title(&a, "http://a/", "A");
         first.title(&a, "http://other/", "not a's");
         let b = first.record("http://b/", &By::Person).unwrap();
-        first.delete(&[b]);
+        first.delete(&[b]).unwrap();
         assert!(first.record("about:blank", &By::Person).is_none());
 
         let again = history(dir.path(), &[]);
@@ -482,6 +619,94 @@ mod tests {
         assert_eq!(
             (listed[0].url.as_str(), listed[0].title.as_str()),
             ("http://a/", "A")
+        );
+    }
+
+    #[test]
+    fn a_delete_that_cannot_write_keeps_the_entries_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = history(dir.path(), &[]);
+        let a = history.record("http://a/", &By::Person).unwrap();
+        // The temporary file's place is taken: the rewrite fails.
+        std::fs::create_dir(dir.path().join("history.jsonl.tmp")).unwrap();
+        assert!(history.delete(std::slice::from_ref(&a)).is_err());
+        assert!(history.clear(None).is_err());
+        assert_eq!(history.list(None, None).len(), 1);
+        std::fs::remove_dir(dir.path().join("history.jsonl.tmp")).unwrap();
+        history.delete(&[a]).unwrap();
+        assert!(history.list(None, None).is_empty());
+    }
+
+    #[test]
+    fn a_line_cut_short_is_dropped_before_the_next_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE_NAME);
+        let kept = format!(r#"{{"id":"ha","url":"http://a/","at":{}}}"#, unix_ms());
+        std::fs::write(&file, format!("{kept}\n{{\"id\":\"hb\",\"url\":\"ht")).unwrap();
+        history(dir.path(), &[])
+            .record("http://c/", &By::Person)
+            .unwrap();
+        let urls: Vec<_> = history(dir.path(), &[])
+            .list(None, None)
+            .into_iter()
+            .map(|e| e.url)
+            .collect();
+        assert_eq!(urls, ["http://c/", "http://a/"]);
+    }
+
+    #[test]
+    fn title_changes_do_not_grow_the_file_without_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = history(dir.path(), &[]);
+        let a = history.record("http://a/", &By::Person).unwrap();
+        for n in 0..=2 * MAX_TITLE_LINES {
+            history.title(&a, "http://a/", &format!("tick {n}"));
+        }
+        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(
+            text.lines().count() <= MAX_TITLE_LINES + 1,
+            "{}",
+            text.lines().count()
+        );
+        let title = format!("tick {}", 2 * MAX_TITLE_LINES);
+        assert_eq!(history.list(None, None)[0].title, title);
+    }
+
+    #[test]
+    fn agent_entries_reserve_their_session_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = history(dir.path(), &[("history.record_agents", "on")]);
+        assert_eq!(history.last_workspace(), 0);
+        history.record("http://a/", &By::Agent("w7".into()));
+        history.record("http://b/", &By::Agent("w3".into()));
+        assert_eq!(history.last_workspace(), 7);
+    }
+
+    #[test]
+    fn concurrent_opens_by_different_callers_wait_for_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        let agent_open = tabs.call(None, By::Agent("w1".into()));
+        let person_open = tabs.call(None, By::Person);
+        for tab in ["t1", "t2"] {
+            let opened = Event::TabOpened {
+                tab: tab.into(),
+                identity: None,
+            };
+            tabs.event(&opened, false);
+        }
+        commit(&tabs, "t1", "http://agent-opened/", false);
+        commit(&tabs, "t2", "http://person-opened/", false);
+        assert!(visits(&history).is_empty(), "nothing before the answers");
+        person_open.opened("t1");
+        agent_open.opened("t2");
+        drop((agent_open, person_open));
+        assert_eq!(
+            visits(&history),
+            [
+                person("http://agent-opened/"),
+                agent("http://person-opened/")
+            ]
         );
     }
 

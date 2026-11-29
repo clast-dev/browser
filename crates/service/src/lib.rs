@@ -864,7 +864,11 @@ impl<E: Engine> Service<E> {
             })),
             grants: RwLock::new(HashMap::from([(digest(&owner), Grant::Owner)])),
             nonce: random_hex()[..16].to_owned(),
-            next_workspace: journal.next_workspace().into(),
+            // Past the ids retained journal and history entries still name.
+            next_workspace: journal
+                .next_workspace()
+                .max(history.last_workspace() + 1)
+                .into(),
             recent_colors: std::sync::Mutex::default(),
             peers: std::sync::Mutex::default(),
             next_connection: 1.into(),
@@ -2281,6 +2285,9 @@ impl<E: Engine> Service<E> {
                     (result, notice, pending)
                 }
             };
+            if let (Some(running), Ok(Reply::Tab { tab })) = (&running, &result) {
+                running.opened(tab);
+            }
             drop(running);
             let retained = match (grant, &audit, tab.as_deref()) {
                 (Grant::Workspace(w, _), Some(_), Some(tab)) => w.events.tab_secrets.typed(tab),
@@ -2453,12 +2460,12 @@ impl<E: Engine> Service<E> {
                 return (Ok(Reply::History { entries }), None);
             }
             (Grant::Owner, Op::HistoryDelete { ids }) => {
-                self.history.delete(&ids);
-                return (Ok(Reply::Done), None);
+                let deleted = self.history.delete(&ids);
+                return (history_written(deleted), None);
             }
             (Grant::Owner, Op::HistoryClear { since }) => {
-                self.history.clear(since);
-                return (Ok(Reply::Done), None);
+                let cleared = self.history.clear(since);
+                return (history_written(cleared), None);
             }
             (Grant::Owner, Op::JournalShow { session, cursor }) => {
                 return (
@@ -6288,6 +6295,13 @@ fn split_tab(tab: &str) -> Option<(&str, u32)> {
         Some((id, n)) => Some((id, n.parse().ok()?)),
         None => Some((tab, 0)),
     }
+}
+
+/// A history delete or clear's answer: a failed write keeps the entries.
+fn history_written(written: std::io::Result<()>) -> Result<Reply, ErrorBody> {
+    written
+        .map(|()| Reply::Done)
+        .map_err(|e| err(ErrorCode::Engine, &format!("cannot write the history: {e}")))
 }
 
 fn incarnation(workspace: &str, tab: &str) -> String {
