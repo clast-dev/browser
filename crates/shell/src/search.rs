@@ -52,7 +52,11 @@ pub fn search_url(engine: &str, query: &str) -> String {
         custom if custom.contains("%s") => custom,
         _ => "https://www.google.com/search?q=%s",
     };
-    let query: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    // `%20`, not `+`, so a template with `%s` in its path gets a space too;
+    // a literal `+` is already `%2B`.
+    let query = url::form_urlencoded::byte_serialize(query.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
     template.replace("%s", &query)
 }
 
@@ -91,7 +95,8 @@ fn local_host(text: &str) -> bool {
 }
 
 /// A host of dot-separated labels whose last label has a letter, so
-/// `3.14` stays a query.
+/// `3.14` stays a query. Labels may be Unicode (`bücher.de`); the URL
+/// parser turns them into punycode.
 fn dotted_host(text: &str) -> bool {
     let Some(host) = host(text) else {
         return false;
@@ -99,11 +104,11 @@ fn dotted_host(text: &str) -> bool {
     let labels: Vec<_> = host.split('.').collect();
     labels.len() > 1
         && labels.iter().all(|label| {
-            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            !label.is_empty() && label.chars().all(|c| c.is_alphanumeric() || c == '-')
         })
         && labels
             .last()
-            .is_some_and(|tld| tld.contains(|c: char| c.is_ascii_alphabetic()))
+            .is_some_and(|tld| tld.contains(char::is_alphabetic))
 }
 
 fn numeric(port: &str) -> bool {
@@ -129,6 +134,7 @@ mod tests {
         assert_eq!(opens("[::1]:5173"), "http://[::1]:5173/");
         assert_eq!(opens("example.com:8080"), "https://example.com:8080/");
         assert_eq!(opens(" example.com "), "https://example.com/");
+        assert_eq!(opens("bücher.de"), "https://xn--bcher-kva.de/");
         assert_eq!(
             opens("example.com/login?next=https://example.com/home"),
             "https://example.com/login?next=https://example.com/home"
@@ -167,7 +173,7 @@ mod tests {
     fn everything_else_is_a_query() {
         assert_eq!(
             opens("rust borrow checker"),
-            "https://www.google.com/search?q=rust+borrow+checker"
+            "https://www.google.com/search?q=rust%20borrow%20checker"
         );
         for query in [
             "intranet",
@@ -186,7 +192,7 @@ mod tests {
         }
         assert_eq!(
             opens("c++ & rust?"),
-            "https://www.google.com/search?q=c%2B%2B+%26+rust%3F"
+            "https://www.google.com/search?q=c%2B%2B%20%26%20rust%3F"
         );
     }
 
@@ -203,7 +209,12 @@ mod tests {
         }
         assert_eq!(
             submission_url("a b", "http://localhost:8888/search?q=%s&src=clast").unwrap(),
-            "http://localhost:8888/search?q=a+b&src=clast"
+            "http://localhost:8888/search?q=a%20b&src=clast"
+        );
+        // In a path, `+` would stay a literal plus.
+        assert_eq!(
+            submission_url("a b+c", "https://search.example/q/%s").unwrap(),
+            "https://search.example/q/a%20b%2Bc"
         );
     }
 

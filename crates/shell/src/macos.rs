@@ -2760,8 +2760,8 @@ mod tests {
         assert_eq!(
             opened,
             [
-                "https://www.google.com/search?q=rust+borrow+checker",
-                "https://duckduckgo.com/?q=rust+borrow+checker",
+                "https://www.google.com/search?q=rust%20borrow%20checker",
+                "https://duckduckgo.com/?q=rust%20borrow%20checker",
                 "http://localhost:3000/",
             ]
         );
