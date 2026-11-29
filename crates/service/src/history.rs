@@ -400,6 +400,9 @@ struct Call {
     /// That navigation settled while it ran: once it answers, it claims
     /// nothing more.
     settled: bool,
+    /// An open bound to `tab` by the stream's announcement, before its
+    /// reply named the tab it made.
+    provisional: bool,
 }
 
 impl Call {
@@ -424,18 +427,36 @@ impl Running {
             return;
         };
         let mut state = lock(&self.tabs.state);
-        let Some(call) = state.calls.iter_mut().find(|c| c.id == self.id) else {
+        let Some(this) = state.calls.iter().position(|c| c.id == self.id) else {
             return;
         };
         // From now on it is a call on that tab, claiming its commits until
-        // they settle. An announcement may have bound it to another tab
-        // that an overlapping open of the same caller made: the reply wins.
-        let by = call.by.clone();
-        if call.tab.as_deref() != Some(tab) {
+        // they settle. An announcement may have bound it, and an
+        // overlapping open of the same caller, to each other's tabs: the
+        // reply wins, and the two trade tabs with what each tab's
+        // navigation did meanwhile.
+        let by = state.calls[this].by.clone();
+        if state.calls[this].tab.as_deref() != Some(tab) {
+            let other = state
+                .calls
+                .iter()
+                .position(|c| c.provisional && c.id != self.id && c.tab.as_deref() == Some(tab));
+            let call = &state.calls[this];
+            let mine = (call.tab.clone(), call.committed, call.settled);
+            let theirs = match other {
+                Some(other) => {
+                    let other = &mut state.calls[other];
+                    let theirs = (other.committed, other.settled);
+                    (other.tab, other.committed, other.settled) = mine;
+                    theirs
+                }
+                None => (false, false),
+            };
+            let call = &mut state.calls[this];
             call.tab = Some(tab.to_owned());
-            call.committed = false;
-            call.settled = false;
+            (call.committed, call.settled) = theirs;
         }
+        state.calls[this].provisional = false;
         if let Some(commits) = state.waiting.remove(tab) {
             state.flush(history, tab, by, commits);
         } else if !state.by.contains_key(tab) {
@@ -479,6 +500,7 @@ impl Tabs {
             ended: None,
             committed: false,
             settled: false,
+            provisional: false,
         });
         Running {
             tabs: self.clone(),
@@ -627,6 +649,7 @@ impl State {
         }
         let call = &mut self.calls[first];
         call.tab = Some(tab.to_owned());
+        call.provisional = true;
         Some(call.by.clone())
     }
 
@@ -648,7 +671,9 @@ impl State {
     /// Stores a waiting tab's commits as `by`'s, at the times they came.
     fn flush(&mut self, history: &History, tab: &str, by: By, commits: Vec<Held>) {
         // A commit the person made since stays the tab's latest.
-        let later = !self.waiting_last.remove(tab) && self.by.contains_key(tab);
+        // A closed tab forgot its attribution, but not that commit.
+        let later = !self.waiting_last.remove(tab)
+            && (self.by.contains_key(tab) || self.closed.contains(tab));
         let kept = later.then(|| {
             let entry = self.entry.get(tab).cloned();
             (self.by.get(tab).cloned(), entry, self.last.clone())
@@ -992,9 +1017,9 @@ mod tests {
         drop(first);
         commit(&tabs, "t2", "http://first-opened/", false);
         settle(&tabs, "t2");
-        // No call of the person's runs on t1 when an agent navigates it.
-        let agent_call = tabs.call(Some("t1"), By::Agent("w1".into()));
-        commit(&tabs, "t1", "http://agent/", false);
+        // The second open, still running, made t1: it claims nothing on t2.
+        let agent_call = tabs.call(Some("t2"), By::Agent("w1".into()));
+        commit(&tabs, "t2", "http://agent/", false);
         drop(agent_call);
         second.opened("t1");
         drop(second);
@@ -1036,6 +1061,74 @@ mod tests {
         std::thread::sleep(LINGER);
         settle(&tabs, "t3");
         assert_eq!(visits(&history), [agent("http://agent-opened/")]);
+    }
+
+    #[test]
+    fn opens_that_trade_tabs_keep_what_each_tab_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        let first = tabs.call(None, By::Person);
+        let second = tabs.call(None, By::Person);
+        for tab in ["t1", "t2"] {
+            let opened = Event::TabOpened {
+                tab: tab.into(),
+                identity: None,
+            };
+            tabs.event(&opened, false);
+            commit(&tabs, tab, &format!("http://{tab}-opened/"), false);
+            settle(&tabs, tab);
+        }
+        // The replies name the tabs the other way round.
+        first.opened("t2");
+        second.opened("t1");
+        drop((first, second));
+        // Both navigations settled: neither call claims an agent's commit.
+        let agent_call = tabs.call(Some("t1"), By::Agent("w1".into()));
+        commit(&tabs, "t1", "http://agent/", false);
+        drop(agent_call);
+        assert_eq!(
+            visits(&history),
+            [
+                person("http://t1-opened/"),
+                person("http://t2-opened/"),
+                agent("http://agent/"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_closed_tab_flushed_late_leaves_the_latest_attribution() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        let agent_open = tabs.call(None, By::Agent("w1".into()));
+        let person_open = tabs.call(None, By::Person);
+        let opened = Event::TabOpened {
+            tab: "t1".into(),
+            identity: None,
+        };
+        tabs.event(&opened, false);
+        commit(&tabs, "t1", "http://agent-opened/", false);
+        std::thread::sleep(Duration::from_millis(2));
+        commit(&tabs, "t1", "http://person-typed/", true);
+        tabs.event(&Event::TabClosed { tab: "t1".into() }, false);
+        agent_open.opened("t1");
+        drop((agent_open, person_open));
+        std::thread::sleep(LINGER);
+        // A tab a page opened takes the workspace's latest: the person's.
+        let popup = Event::TabOpened {
+            tab: "t2".into(),
+            identity: None,
+        };
+        tabs.event(&popup, false);
+        commit(&tabs, "t2", "http://popup/", false);
+        assert_eq!(
+            visits(&history),
+            [
+                agent("http://agent-opened/"),
+                person("http://person-typed/"),
+                person("http://popup/"),
+            ]
+        );
     }
 
     #[test]
