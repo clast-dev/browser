@@ -4,10 +4,14 @@
 //! (#23). Set `CLAST_SHELL_CAPTURE_DIR` to save
 //! `sessions-section.png`.
 
+use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::rc::Rc;
 use std::time::Duration;
 
+use block2::RcBlock;
 use clast_browser_sdk::{Client, Endpoint, HumanReason, SessionInfo, SessionState, Tab};
 use clast_browser_shell::alerts::{Alerts, Permission, Step, Target};
 use clast_browser_shell::instance::{Claim, Request, claim};
@@ -16,10 +20,10 @@ use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
 use objc2::{ClassType as _, MainThreadMarker, rc::Retained, runtime::NSObjectProtocol as _};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImageView, NSScreen, NSView,
-    NSWindow,
+    NSApplication, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSImageView,
+    NSMenu, NSMenuDidBeginTrackingNotification, NSScreen, NSView, NSWindow,
 };
-use objc2_foundation::{NSPoint, NSString};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSPoint, NSString};
 use objc2_web_kit::WKWebView;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -398,6 +402,95 @@ async fn show_a_backstage_tab(
     println!("ok show_a_backstage_tab_and_park_it_again");
 }
 
+/// Waits until the page's text, as the agent reads it, contains `want`;
+/// `Err` with the last snapshot when it does not within 5 s.
+async fn page_text(
+    env: &Env<'_>,
+    mut agent: Client,
+    tab: &Tab,
+    want: &str,
+) -> (Client, Result<(), String>) {
+    let (tab, want) = (tab.clone(), want.to_owned());
+    env.runtime
+        .spawn(async move {
+            let mut text = String::new();
+            for _ in 0..200 {
+                text = agent.snapshot(&tab).await.unwrap().content.text;
+                if text.contains(&want) {
+                    return (agent, Ok(()));
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            (agent, Err(text))
+        })
+        .await
+        .unwrap()
+}
+
+/// Once, when the next menu starts tracking: records its items (checked,
+/// disabled and indented ones marked) and queues `keys` on the app's event
+/// queue, where the menu reads them as typed.
+fn type_into_next_menu(
+    window: &NSWindow,
+    keys: &'static [(&'static str, u16)],
+) -> Rc<RefCell<Vec<String>>> {
+    let (items, seen) = (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(false)));
+    let (shown, number) = (items.clone(), window.windowNumber());
+    let block = RcBlock::new(move |note: NonNull<NSNotification>| {
+        // SAFETY: AppKit lends the notification for the call.
+        let menu = unsafe { note.as_ref() }.object();
+        let Some(menu) = menu.and_then(|m| m.downcast::<NSMenu>().ok()) else {
+            return;
+        };
+        if seen.replace(true) {
+            return;
+        }
+        for item in menu.itemArray() {
+            let checked = if item.state() == NSControlStateValueOn {
+                "✓ "
+            } else {
+                ""
+            };
+            let indent = "  ".repeat(usize::try_from(item.indentationLevel()).unwrap_or(0));
+            let disabled = if item.isEnabled() { "" } else { " (disabled)" };
+            let title = item.title();
+            shown
+                .borrow_mut()
+                .push(format!("{checked}{indent}{title}{disabled}"));
+        }
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        for (text, code) in keys {
+            let chars = NSString::from_str(text);
+            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown,
+                NSPoint::ZERO,
+                NSEventModifierFlags::empty(),
+                0.,
+                number,
+                None,
+                &chars,
+                &chars,
+                false,
+                *code,
+            )
+            .unwrap();
+            app.postEvent_atStart(&event, false);
+        }
+    });
+    // SAFETY: AppKit posts the notification on the main thread, where the
+    // block's state lives; the observer stays for the test process.
+    let observer = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSMenuDidBeginTrackingNotification),
+            None,
+            None,
+            &block,
+        )
+    };
+    std::mem::forget(observer);
+    items
+}
+
 fn capture(window: &NSWindow, name: &str) {
     let Some(dir) = std::env::var_os("CLAST_SHELL_CAPTURE_DIR") else {
         return;
@@ -680,10 +773,14 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         send_mouse(&view, NSEventType::LeftMouseDragged, dx);
     }
     send_mouse(&view, NSEventType::LeftMouseUp, 40.0);
-    let (agent, line) = pad_log(&env, agent, &tab, |line| {
+    // The density follows the release's answer: the page may log the
+    // release before it.
+    let density = format!("dpr {} ", native.backingScaleFactor());
+    let (agent, line) = pad_log(&env, agent, &tab, move |line| {
         let released = line.split(" up ").nth(1);
         released.is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
             && !line.contains("moves 0 ")
+            && line.contains(&density)
     })
     .await;
     let line = line.unwrap_or_else(|last| panic!("the drag did not reach the page: {last}"));
@@ -735,6 +832,64 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     );
     println!("ok drag_cursor_and_retina_frames_in_a_driven_tab");
     let mut agent = Some(agent);
+    for attempt in 0.. {
+        let (back, navigated) = navigate(&env, agent.take().unwrap(), &tab, &page("agent")).await;
+        agent = Some(back);
+        match navigated {
+            Ok(()) => break,
+            Err(_) if attempt < 80 => {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+            Err(error) => panic!("the tab was not handed back: {error}"),
+        }
+    }
+
+    // #15: a press on a select shows its menu natively over the frame, as
+    // no frame shows Chromium's; the item picked from it reaches the page.
+    // A hidden option is left out.
+    let menu = "data:text/html,<body style='margin:0'><select id=s style='position:fixed;\
+                left:0;top:0;width:100vw;height:100vh;font-size:40px'><option>Apple</option>\
+                <option hidden>Lychee</option><optgroup label=Citrus><option>Lemon</option><option disabled>Lime</option>\
+                </optgroup></select><p id=log style='position:fixed;bottom:0;margin:0'>\
+                picked none</p><script>s.onchange=()=>log.textContent='picked '+s.value\
+                </script>";
+    let (back, navigated) = navigate(&env, agent.take().unwrap(), &tab, menu).await;
+    navigated.unwrap();
+    let (back, shown) = page_text(&env, back, &tab, "picked none").await;
+    shown.unwrap();
+    let view = wait_for(cx, "the watch view", |_| watch_view(&native)).await;
+    // A watch frame of the undriven tab, which carries the page's own
+    // viewport size, so the press is placed by it.
+    wait_for(cx, "a watch frame", |cx| {
+        let frame = cx.read_entity(&env.shell, |shell, _| shell.watched_frame().cloned());
+        frame.filter(|f| f.starts_with(b"\x89PNG")).map(drop)
+    })
+    .await;
+    // The menu tracks the mouse in a loop of its own, so this test's tasks
+    // wait until it closes: the person's keys come from AppKit's
+    // notification that it opened, through the app's queue as from a
+    // keyboard. Typing selects the item by its title, Return picks it.
+    let items = type_into_next_menu(&native, &[("l", 37), ("\r", 36)]);
+    send_mouse_down(&view);
+    send_mouse(&view, NSEventType::LeftMouseUp, 0.0);
+    let (back, picked) = page_text(&env, back, &tab, "picked Lemon").await;
+    let shown = items.take();
+    assert_eq!(
+        shown,
+        [
+            "✓ Apple",
+            "Citrus (disabled)",
+            "  Lemon",
+            "  Lime (disabled)"
+        ],
+        "the menu shows the select's options"
+    );
+    picked.unwrap_or_else(|last| panic!("the pick did not reach the page: {last}"));
+    println!("ok a_select_in_a_driven_tab_opens_a_native_menu_and_the_pick_lands");
+    env.act(cx, |shell, cx| shell.hand_back_watched(cx));
+    agent = Some(back);
     for attempt in 0.. {
         let (back, navigated) = navigate(&env, agent.take().unwrap(), &tab, &page("agent")).await;
         agent = Some(back);

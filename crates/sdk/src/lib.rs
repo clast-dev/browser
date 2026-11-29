@@ -41,7 +41,9 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
-pub use clast_browser_protocol::{DRIVE_KEYS, DriveInput, FrameFormat, MAX_DRIVE_SCALE};
+pub use clast_browser_protocol::{
+    DRIVE_KEYS, DriveInput, FrameFormat, MAX_DRIVE_SCALE, Popup, PopupOption,
+};
 pub use clast_browser_protocol::{DevServer, DevServerProject};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 pub use clast_browser_protocol::{
@@ -953,14 +955,42 @@ impl Client {
     /// connection closes, and a [`Watch`] of it streams at
     /// `view.drive_fps`. Points are viewport CSS pixels.
     /// A [`DriveInput::Copy`] answers with its text: use
-    /// [`Client::drive_copy`] for it.
+    /// [`Client::drive_copy`] for it. Popups open in the page; a client
+    /// that shows them itself uses [`Client::drive_popups`].
     pub async fn drive(&mut self, session: &str, tab: &Tab, input: DriveInput) -> Result<()> {
         let op = Op::Drive {
             session: session.to_owned(),
             tab: tab.0.clone(),
             input,
+            popups: false,
         };
         self.done(op).await
+    }
+
+    /// Owner only: [`Client::drive`] for a client that shows the page's
+    /// popups itself (#15). A press or release on a `<select>` or a color
+    /// input answers with the [`Popup`] the page would have opened, which
+    /// stays closed: show it, then send [`DriveInput::Choose`] or
+    /// [`DriveInput::Color`] naming it. A date or time field keeps its
+    /// picker closed and takes typed digits. A service older than this
+    /// answers as [`Client::drive`] does.
+    pub async fn drive_popups(
+        &mut self,
+        session: &str,
+        tab: &Tab,
+        input: DriveInput,
+    ) -> Result<Option<Popup>> {
+        let op = Op::Drive {
+            session: session.to_owned(),
+            tab: tab.0.clone(),
+            input,
+            popups: true,
+        };
+        match self.request(op).await? {
+            Reply::Done => Ok(None),
+            Reply::Popup { popup } => Ok(Some(popup)),
+            other => Err(unexpected(other)),
+        }
     }
 
     /// Owner only: [`Client::drive`] with [`DriveInput::Copy`] (#14): the
@@ -972,6 +1002,7 @@ impl Client {
             session: session.to_owned(),
             tab: tab.0.clone(),
             input: DriveInput::Copy { cut },
+            popups: false,
         };
         match self.request(op).await? {
             Reply::Copied { text } => Ok(text),
@@ -990,6 +1021,7 @@ impl Client {
                 y: at[1],
                 pressed: false,
             },
+            popups: false,
         };
         match self.request(op).await? {
             Reply::Cursor { cursor } => Ok(cursor),

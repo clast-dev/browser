@@ -1,0 +1,102 @@
+<!doctype html>
+<title>Drive popups</title>
+<style>
+	body {
+		margin: 0;
+	}
+	select,
+	input,
+	p {
+		position: absolute;
+		left: 20px;
+		width: 200px;
+		height: 30px;
+		margin: 0;
+	}
+</style>
+<select id="s" aria-label="Fruit" style="top: 20px">
+	<option value="">Pick one</option>
+	<option value="secret" hidden>Secret</option>
+	<option value="apple" selected>Apple</option>
+	<optgroup label="Citrus">
+		<option value="lemon">Lemon</option>
+		<option value="lime" disabled>Lime</option>
+		<option value="yuzu" style="display: none">Yuzu</option>
+	</optgroup>
+	<optgroup label="Gone" disabled>
+		<option value="quince">Quince</option>
+	</optgroup>
+	<optgroup label="Away" hidden>
+		<option value="fig">Fig</option>
+	</optgroup>
+</select>
+<select id="custom" aria-label="Custom" style="top: 70px">
+	<option>Own</option>
+	<option>Menu</option>
+</select>
+<select id="multi" aria-label="Many" multiple size="3" style="top: 120px; height: 60px">
+	<option>A</option>
+	<option>B</option>
+	<option>C</option>
+</select>
+<select id="delegated" aria-label="Delegated" style="top: 200px">
+	<option>Theirs</option>
+	<option>Too</option>
+</select>
+<select id="grow" aria-label="Growing" style="top: 250px">
+	<option value="a">A</option>
+	<option value="b">B</option>
+</select>
+<input id="c" type="color" aria-label="Tint" value="#000000" style="top: 300px; width: 60px" />
+<input id="t" aria-label="Note" style="top: 350px" />
+<p id="log" style="top: 400px; width: 480px">log:</p>
+<p id="prevented" style="top: 560px; width: 480px">prevented:</p>
+<!-- Alone on the right, with room below for its picker. -->
+<input id="d" type="date" aria-label="Day" style="left: 540px; top: 20px" />
+<select id="hide" aria-label="Hiding" style="left: 540px; top: 300px">
+	<option value="keep">Keep</option>
+	<option value="gone">Gone</option>
+	<optgroup label="Later">
+		<option value="late">Late</option>
+	</optgroup>
+</select>
+<!-- Its first key opens an alert. -->
+<input id="alarm" type="date" aria-label="Alarm" style="left: 540px; top: 400px" />
+<script>
+	const line = document.getElementById('log');
+	const log = (entry) => (line.textContent += ' ' + entry);
+	const prevented = document.getElementById('prevented');
+	// The page's own dropdown: it keeps the native menu closed itself.
+	document.getElementById('custom').addEventListener('mousedown', (e) => e.preventDefault());
+	// A dropdown whose handler is delegated to the document.
+	document.addEventListener('mousedown', (e) => {
+		if (e.target.id === 'delegated') e.preventDefault();
+	});
+	// A select that gains an option once the press is over.
+	const grow = document.getElementById('grow');
+	grow.addEventListener('mouseup', () => grow.add(new Option('New', 'new'), 0));
+	// A select whose page hides an option once the first press is over,
+	// and the option's group once the second is.
+	const hide = document.getElementById('hide');
+	hide.addEventListener('mouseup', () => {
+		if (hide.options[1].hidden) hide.querySelector('optgroup').hidden = true;
+		hide.options[1].hidden = true;
+	});
+	const alarm = document.getElementById('alarm');
+	alarm.addEventListener('keydown', () => {
+		if (alarm.dataset.alerted) return;
+		alarm.dataset.alerted = 'yes';
+		alert('typed');
+	});
+	alarm.addEventListener('keyup', (e) => log(`alarm:keyup=${e.key}`));
+	for (const id of ['s', 'custom', 'multi', 'delegated', 'grow', 'd', 'c', 't']) {
+		const el = document.getElementById(id);
+		for (const type of ['mousedown', 'click', 'focus', 'keydown', 'input', 'change']) {
+			el.addEventListener(type, (e) => {
+				log(`${id}:${type}=${el.value}`);
+				// Whether anything kept the default, once dispatch is over.
+				setTimeout(() => e.defaultPrevented && (prevented.textContent += ` ${id}:${type}`));
+			});
+		}
+	}
+</script>

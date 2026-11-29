@@ -2,7 +2,7 @@
 //! reach the page as one gesture, HTML5 drag and drop included, and a
 //! hover reports the cursor the page shows there.
 
-use clast_browser_engine::{Context, DriveInput, Engine, TabId};
+use clast_browser_engine::{Context, DriveInput, Driven, Engine, TabId};
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
@@ -55,7 +55,7 @@ async fn drag(context: &ChromiumContext, tab: &TabId, from: [f64; 2], to: [f64; 
             from[1] + (to[1] - from[1]) * t,
         ];
         let moved = DriveInput::Move { at, pressed: true };
-        assert_eq!(context.drive(tab, &moved).await.unwrap(), None);
+        assert_eq!(context.drive(tab, &moved).await.unwrap(), Driven::Done);
     }
     let up = DriveInput::Up { at: to, count: 1 };
     context.drive(tab, &up).await.unwrap();
@@ -82,7 +82,10 @@ async fn a_hover_reports_the_cursor_over_a_link_a_field_text_and_the_pages_own()
         let (context, tab) = (&context, &tab);
         async move {
             let moved = DriveInput::Move { at, pressed: false };
-            context.drive(tab, &moved).await.unwrap().expect("a cursor")
+            match context.drive(tab, &moved).await.unwrap() {
+                Driven::Text(cursor) => cursor,
+                other => panic!("a cursor, not {other:?}"),
+            }
         }
     };
     assert_eq!(hover([30.0, 212.0]).await, "pointer", "a link");

@@ -481,6 +481,74 @@ pub enum DriveInput {
     Copy {
         cut: bool,
     },
+    /// Chooses the option at `index` of the `<select>` whose menu
+    /// [`Popup::Select`] `popup` named, with `input` and `change` events.
+    /// Refused unless that menu is the one open and the option is still
+    /// the one it showed there.
+    Choose {
+        popup: u64,
+        index: u32,
+    },
+    /// Sets the color input whose picker [`Popup::Color`] `popup` named to
+    /// a `#rrggbb` value, with `input` and `change` events.
+    Color {
+        popup: u64,
+        value: String,
+    },
+}
+
+/// What [`Context::drive`] answers besides landing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Driven {
+    Done,
+    /// The copied text for [`DriveInput::Copy`]; the CSS cursor keyword
+    /// under the pointer for a hover ([`DriveInput::Move`] without
+    /// `pressed`).
+    Text(String),
+    /// The press would have opened a popup the frames do not show.
+    Popup(Popup),
+}
+
+/// A popup a person's press would have opened (#15), which the engine
+/// kept closed: its frames would not show it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Popup {
+    /// A `<select>`'s menu: the options a person can see, in order, and
+    /// the index of the one shown. `id` names it for [`DriveInput::Choose`].
+    Select {
+        id: u64,
+        bounds: Bounds,
+        options: Vec<PopupOption>,
+        selected: Option<u32>,
+    },
+    /// A color input's picker at its `#rrggbb` value. `id` names it for
+    /// [`DriveInput::Color`].
+    Color {
+        id: u64,
+        bounds: Bounds,
+        value: String,
+    },
+}
+
+impl Popup {
+    pub fn id(&self) -> u64 {
+        match self {
+            Popup::Select { id, .. } | Popup::Color { id, .. } => *id,
+        }
+    }
+}
+
+/// One option of a [`Popup::Select`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PopupOption {
+    /// Its index among the select's options, hidden ones included.
+    pub index: u32,
+    pub label: String,
+    pub value: String,
+    /// Disabled itself or by its `<optgroup>`.
+    pub disabled: bool,
+    /// The label of its `<optgroup>`.
+    pub group: Option<String>,
 }
 
 /// One frame of a tab's frame stream ([`Context::frames`]).
@@ -1110,17 +1178,30 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::Pointer)) }
     }
 
-    /// Sends a person's `input` to the tab's viewport once. Returns the
-    /// copied text for [`DriveInput::Copy`], the CSS cursor keyword under
-    /// the pointer for a hover ([`DriveInput::Move`] without `pressed`),
-    /// `None` for any other input.
+    /// Sends a person's `input` to the tab's viewport once ([`Driven`]).
+    /// Popups open as the page has them; text sent to a focused date or
+    /// time field goes in key by key, as such a field ignores inserted text.
     fn drive(
         &self,
         tab: &TabId,
         input: &DriveInput,
-    ) -> impl Future<Output = Result<Option<String>>> + Send {
+    ) -> impl Future<Output = Result<Driven>> + Send {
         let _ = (tab, input);
         async { Err(EngineError::Unsupported(Capability::Drive)) }
+    }
+
+    /// [`Context::drive`] for a client that shows popups itself (#15): a
+    /// press, release or arrow key that would open a `<select>`'s menu or a
+    /// color picker keeps it closed and answers [`Driven::Popup`]; one that
+    /// would open a date or time picker keeps it closed too. Only during
+    /// that input: other input, an agent's included, opens them as before.
+    /// An engine whose frames show its popups drives as [`Context::drive`].
+    fn drive_popups(
+        &self,
+        tab: &TabId,
+        input: &DriveInput,
+    ) -> impl Future<Output = Result<Driven>> + Send {
+        self.drive(tab, input)
     }
 
     /// Starts the tab's frame stream: a frame each time the page paints.

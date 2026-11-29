@@ -6364,6 +6364,109 @@ async fn a_person_drags_in_a_watched_tab_and_the_frames_are_sharp() {
     driver.drive_end(&session, &tab).await.unwrap();
 }
 
+/// The popup fixture's event log, without its `log:` prefix.
+async fn popup_log(agent: &mut Client, tab: &Tab) -> String {
+    let text = agent.snapshot(tab).await.unwrap().content.text;
+    let line = text.lines().find(|l| l.contains("\"log:")).unwrap();
+    let log = line.split_once("log:").unwrap().1;
+    log.trim_end_matches('"').trim().to_owned()
+}
+
+/// #15: a `<select>`, a date input and a color input in a driven tab can
+/// be changed. Chromium draws their popups in no frame: the select's press
+/// answers its menu and the person's choice is set through the page, the
+/// date field takes typed digits, and the color input's click answers its
+/// picker.
+#[tokio::test]
+async fn a_person_changes_a_select_a_date_and_a_color_in_a_watched_tab() {
+    use clast_browser_sdk::{DriveInput, Popup};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let tab = agent
+        .open_tab(Some(&format!("{base}/drive-popups.html")))
+        .await
+        .unwrap();
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    frame_as(&mut watch, clast_browser_sdk::FrameFormat::Png).await;
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let press = |x, y| DriveInput::Down { x, y, count: 1 };
+    let release = |x, y| DriveInput::Up { x, y, count: 1 };
+
+    // The select: its menu, then the person's pick.
+    let menu = driver
+        .drive_popups(&session, &tab, press(100.0, 35.0))
+        .await;
+    let Some(Popup::Select {
+        id,
+        options,
+        selected,
+        ..
+    }) = menu.unwrap()
+    else {
+        panic!("a press on the select answers its menu");
+    };
+    // Its hidden options are left out.
+    assert_eq!((options.len(), selected), (5, Some(2)));
+    assert_eq!((options[2].index, options[2].label.as_str()), (3, "Lemon"));
+    let up = driver
+        .drive_popups(&session, &tab, release(100.0, 35.0))
+        .await;
+    assert_eq!(up.unwrap(), None);
+    let pick = DriveInput::Choose {
+        popup: id,
+        index: 3,
+    };
+    driver.drive(&session, &tab, pick).await.unwrap();
+    let log = popup_log(&mut agent, &tab).await;
+    assert!(log.ends_with("s:input=lemon s:change=lemon"), "{log}");
+
+    // The date: its first part, then typed digits (day and month are 01).
+    for input in [press(550.0, 35.0), release(550.0, 35.0)] {
+        let answered = driver.drive_popups(&session, &tab, input).await;
+        assert_eq!(answered.unwrap(), None);
+    }
+    for digit in "01012026".chars() {
+        let text = DriveInput::Text {
+            text: digit.to_string(),
+        };
+        driver.drive_popups(&session, &tab, text).await.unwrap();
+    }
+    let log = popup_log(&mut agent, &tab).await;
+    assert!(
+        log.ends_with("d:input=2026-01-01 d:change=2026-01-01"),
+        "{log}"
+    );
+
+    // The color: the click answers the picker, a color sets the input.
+    driver
+        .drive_popups(&session, &tab, press(50.0, 315.0))
+        .await
+        .unwrap();
+    let picker = driver
+        .drive_popups(&session, &tab, release(50.0, 315.0))
+        .await;
+    let Some(Popup::Color { id, value, .. }) = picker.unwrap() else {
+        panic!("a click on the color input answers its picker");
+    };
+    assert_eq!(value, "#000000");
+    let color = DriveInput::Color {
+        popup: id,
+        value: "#336699".into(),
+    };
+    driver.drive(&session, &tab, color).await.unwrap();
+    let log = popup_log(&mut agent, &tab).await;
+    assert!(log.ends_with("c:input=#336699 c:change=#336699"), "{log}");
+    driver.drive_end(&session, &tab).await.unwrap();
+}
+
 /// Waits until `tab` shows `url`, the form's submission.
 async fn until_url(agent: &mut Client, tab: &Tab, url: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
