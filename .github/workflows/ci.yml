@@ -1,7 +1,7 @@
 name: CI
 
-# GitHub-hosted runners only: this repository is public, and pull requests
-# from forks must never reach a self-hosted runner.
+# Jobs run on the self-hosted forge runners, except pull requests from forks:
+# fork code must never reach a self-hosted runner, so those go to GitHub-hosted.
 on:
   pull_request:
     branches: [main]
@@ -23,7 +23,7 @@ jobs:
   test:
     name: test
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'forge-ubuntu' }}
     timeout-minutes: 30
     env:
       CLAST_BROWSER_CACHE: ${{ github.workspace }}/.browser-cache
@@ -36,6 +36,11 @@ jobs:
       # rust-toolchain.toml pins the toolchain and components.
       - name: Setup Rust
         run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
           rustup toolchain install
           cargo --version
 
@@ -80,7 +85,7 @@ jobs:
   # deny.toml and about.toml.
   licenses:
     name: licenses
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'forge-ubuntu' }}
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -90,6 +95,11 @@ jobs:
 
       - name: Setup Rust
         run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
           rustup toolchain install
           cargo --version
 
