@@ -491,7 +491,7 @@ fn dialog_notice(kind: clast_browser_sdk::DialogKind) -> String {
     format!("The page opened {kind}. Hand the tab back so an agent can answer it.")
 }
 
-fn drive_failed(error: &clast_browser_sdk::Error) -> String {
+pub(super) fn drive_failed(error: &clast_browser_sdk::Error) -> String {
     match error.code() {
         Some(ErrorCode::UnderHumanControl) => "Someone else controls this tab.".into(),
         Some(ErrorCode::Unsupported) => "This tab's browser cannot be driven from here.".into(),
@@ -871,27 +871,23 @@ impl EntityInputHandler for PageKeys {
     }
 }
 
-/// An AppKit local monitor: it sees only this app's events, and of those
-/// only the ones `target`'s window gets; it never posts any.
-struct InputMonitor(Retained<AnyObject>);
+/// An AppKit local monitor for this app's events.
+pub(super) struct InputMonitor(Retained<AnyObject>);
 
 impl InputMonitor {
-    fn new(target: Rc<RefCell<Target>>) -> Option<Self> {
+    pub(super) fn new(
+        mask: NSEventMask,
+        swallow: impl Fn(&NSEvent) -> bool + 'static,
+    ) -> Option<Self> {
         let handler = RcBlock::new(move |event: NonNull<NSEvent>| {
             // SAFETY: AppKit lends the event for the duration of this callback.
             let event_ref = unsafe { event.as_ref() };
-            if target.borrow_mut().handle(event_ref) {
+            if swallow(event_ref) {
                 std::ptr::null_mut()
             } else {
                 event.as_ptr()
             }
         });
-        let mask = NSEventMask::LeftMouseDown
-            | NSEventMask::LeftMouseDragged
-            | NSEventMask::LeftMouseUp
-            | NSEventMask::MouseMoved
-            | NSEventMask::ScrollWheel
-            | NSEventMask::KeyDown;
         // SAFETY: The block returns the live event it was passed, or null
         // to swallow it.
         unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &handler) }.map(Self)
@@ -965,7 +961,16 @@ impl WatchView {
                     density: 1.0,
                     dismissed: None,
                 }));
-                let Some(monitor) = InputMonitor::new(target.clone()) else {
+                let mask = NSEventMask::LeftMouseDown
+                    | NSEventMask::LeftMouseDragged
+                    | NSEventMask::LeftMouseUp
+                    | NSEventMask::MouseMoved
+                    | NSEventMask::ScrollWheel
+                    | NSEventMask::KeyDown;
+                let input = target.clone();
+                let Some(monitor) =
+                    InputMonitor::new(mask, move |event| input.borrow_mut().handle(event))
+                else {
                     target.borrow().view.removeFromSuperview();
                     return;
                 };
@@ -1050,17 +1055,13 @@ impl Shell {
         if self.watched() == Some((&session, &tab)) {
             return;
         }
-        if super::engine_host::backstaged(cx, &session).is_some() {
+        self.stop_showing();
+        if let Some(host) = super::engine_host::backstaged(cx, &session) {
             self.watching = None;
-            self.showing = Some(Showing {
-                session,
-                tab,
-                banner,
-            });
+            self.showing = Some(Showing::new(session, tab, banner, host, cx));
             cx.notify();
             return;
         }
-        self.stop_showing();
         let slot = Arc::new(FrameSlot::default());
         let (stop, stopped) = oneshot::channel();
         let (drive, inputs) = mpsc::unbounded_channel();
@@ -1103,6 +1104,11 @@ impl Shell {
     /// Gives the driven tab back to the agents; the watch goes on at the
     /// watch rate.
     pub fn hand_back_watched(&mut self, cx: &mut Context<Self>) {
+        if let Some(showing) = &self.showing {
+            showing.hand_back();
+            cx.notify();
+            return;
+        }
         let Some(watching) = self.watching.as_mut().filter(|w| w.driving) else {
             return;
         };
@@ -1136,6 +1142,7 @@ impl Shell {
     /// Whether the person drives the watched tab.
     pub fn driving(&self) -> bool {
         self.watching.as_ref().is_some_and(|w| w.driving)
+            || self.showing.as_ref().is_some_and(Showing::driving)
     }
 
     /// Applies a stream's update; false when nothing on screen changed.

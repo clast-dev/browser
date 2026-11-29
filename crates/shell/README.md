@@ -178,6 +178,16 @@ follows the tab's navigations. **Stop watching**, choosing a window tab, opening
 Settings, or the tab closing ends it. Frames come at `view.watch_fps` (default
 5). A hosted session's tabs are already in its window and have no buttons.
 
+For a WebKit workspace the app hosts out of sight, watching mounts the live
+tab in the page area and keeps its page state. A click in the page or a
+keypress while it has focus takes the tab from the agents before your input
+reaches it; ⌘ shortcuts and modifier keys alone do not. An agent's call
+running in the tab finishes first; if it takes over 5 seconds, your input is
+dropped and the banner says to try again. While you hold the tab, you can
+scroll and the service refuses
+agent changes. **Hand back** gives the agents control again. Switching tabs,
+stopping the watch, or closing the window also hands back the tab.
+
 Click in the watched frame to take the tab from the agent: its call in
 flight finishes, then your click reaches the page where you clicked, mapped
 from the scaled frame to the page. While you drive it, the agent's changes
@@ -302,9 +312,14 @@ service: the groups' counts, End with and without Undo, Revive, watching
 a headless Chromium tab through a navigation, and driving it: a click and
 keys sent through the app's own event dispatch type into the page, the
 agent is refused meanwhile, and Hand back frees the tab. It also checks the
-stats footer and hover card. It saves `sessions-section.png`,
+stats footer and hover card, and mounts and parks a live backstage WebKit
+tab. With `CLAST_NATIVE_FOCUS_TESTS=1`, it verifies that the WebKit tab's
+first click and buffered keys reach the page, that takeover blocks agent
+changes, and that Hand back and Stop watching release control. It saves
+`show-backstage-tab.png`, `sessions-section.png`,
 `watch-headless-tab.png`, `watch-after-navigation.png`, `watch-driving.png`
-and `sessions-stats.png` to `CLAST_SHELL_CAPTURE_DIR`.
+and `sessions-stats.png` to `CLAST_SHELL_CAPTURE_DIR`. With focus tests
+enabled, it also saves `show-backstage-tab-held.png`.
 
 ```sh
 BROWSER_GATE_WAIT_SECONDS=2400 browser-gate run -- \

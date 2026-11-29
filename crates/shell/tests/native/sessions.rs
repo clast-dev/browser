@@ -254,15 +254,15 @@ async fn field_value(
     tab: &Tab,
     want: &str,
 ) -> (Client, Result<(), String>) {
-    let (tab, line) = (
-        tab.clone(),
-        format!(r#"textbox "Field" [ref=e1]: "{want}""#),
-    );
+    let (tab, value) = (tab.clone(), format!(r#"]: "{want}""#));
     env.runtime
         .spawn(async move {
             for _ in 0..200 {
                 let text = agent.snapshot(&tab).await.unwrap().content.text;
-                if text.contains(&line) {
+                if text
+                    .lines()
+                    .any(|line| line.contains(r#"textbox "Field" [ref="#) && line.ends_with(&value))
+                {
                     return (agent, Ok(()));
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -402,12 +402,131 @@ async fn show_a_backstage_tab(
     let (id, parked) = backstage_page(env, &agent, &tab).await;
     assert_eq!(id, loaded, "parking the tab reloaded it");
     assert!(parked > shown_ticks, "the parked page runs");
+    println!("ok show_a_backstage_tab_and_park_it_again");
+
+    if crate::native_focus::focus_tests_enabled() {
+        let agent =
+            Agent::try_unwrap(agent).unwrap_or_else(|_| panic!("the fixture owns the agent"));
+        take_a_shown_backstage_tab(cx, env, native, &grant.workspace, &tab, agent.into_inner())
+            .await;
+    } else {
+        println!(
+            "skip take_a_shown_backstage_tab_and_hand_it_back (set CLAST_NATIVE_FOCUS_TESTS=1)"
+        );
+    }
     let workspace = grant.workspace.clone();
     env.runtime
         .spawn(async move { owner.end_session(&workspace).await.unwrap() })
         .await
         .unwrap();
-    println!("ok show_a_backstage_tab_and_park_it_again");
+}
+
+async fn take_a_shown_backstage_tab(
+    cx: &mut AsyncApp,
+    env: &Env<'_>,
+    native: &NSWindow,
+    workspace: &str,
+    tab: &Tab,
+    agent: Client,
+) {
+    fn guest_view(view: Retained<NSView>, own: usize) -> Option<Retained<WKWebView>> {
+        if view.isKindOfClass(WKWebView::class()) {
+            return (Retained::as_ptr(&view) as usize != own)
+                .then(|| view.downcast::<WKWebView>().unwrap());
+        }
+        view.subviews()
+            .iter()
+            .find_map(|view| guest_view(view, own))
+    }
+
+    const FIELD: &str = "data:text/html,<input aria-label=Field value=B style='position:fixed;left:0;top:0;\
+        width:100vw;height:100vh;font-size:60px' onmousedown=\"this.value+='D'\" \
+        onmouseup=\"this.value+='U';this.setSelectionRange(3,3)\">";
+    let own = guest_view(native.contentView().unwrap(), 0)
+        .map_or(0, |view| Retained::as_ptr(&view) as usize);
+    let banner = cx
+        .read_entity(&env.shell, |shell, cx| {
+            shell.watch_offer(workspace, tab, cx)
+        })
+        .expect("the backstage tab is offered");
+    env.act(cx, |shell, cx| {
+        shell.watch_tab(workspace.into(), tab.clone(), banner, cx)
+    });
+    let view = wait_for(cx, "the shown guest", |_| {
+        guest_view(native.contentView()?, own)
+    })
+    .await;
+    let (agent, result) = navigate(env, agent, tab, FIELD).await;
+    result.expect("the agent navigates the watched tab");
+    let (agent, value) = field_value(env, agent, tab, "B").await;
+    value.unwrap_or_else(|text| panic!("the watched field did not load:\n{text}"));
+
+    // Exercise real window event dispatch. WebKit can consume the first
+    // click in a non-key window for activation instead of page input.
+    cx.update(|cx| cx.activate(true));
+    native.makeKeyAndOrderFront(None);
+    wait_for(cx, "a key window for WebKit input", |_| {
+        native.isKeyWindow().then_some(())
+    })
+    .await;
+    send_mouse_down(&view);
+    send_mouse(&view, NSEventType::LeftMouseUp, 0.0);
+    assert!(!cx.read_entity(&env.shell, |shell, _| shell.driving()));
+    wait_for(cx, "the person to take the WebKit tab", |cx| {
+        cx.read_entity(&env.shell, |shell, _| shell.driving().then_some(()))
+    })
+    .await;
+    let (agent, refused) = navigate(env, agent, tab, "about:blank").await;
+    assert_eq!(
+        refused.expect_err("the agent navigated a held tab").code(),
+        Some(clast_browser_sdk::ErrorCode::UnderHumanControl)
+    );
+    let (agent, value) = field_value(env, agent, tab, "BDU").await;
+    value.unwrap_or_else(|text| panic!("the replayed click did not reach the field:\n{text}"));
+    send_key(native, "x", 7);
+    let (agent, value) = field_value(env, agent, tab, "BDUx").await;
+    value.unwrap_or_else(|text| panic!("the key did not reach the focused field:\n{text}"));
+    capture(native, "show-backstage-tab-held");
+
+    // Keep the shown page focused. The next key itself should take the
+    // tab, and stopping this watch should release that second lease.
+    env.act(cx, |shell, cx| shell.hand_back_watched(cx));
+    assert!(!cx.read_entity(&env.shell, |shell, _| shell.driving()));
+    let check_agent = |mut agent: Client, shown| {
+        let tab = tab.clone();
+        env.runtime.spawn(async move {
+            for _ in 0..80 {
+                let mutation = if shown {
+                    agent.press(&tab, None, "ArrowRight").await
+                } else {
+                    agent.navigate(&tab, "about:blank").await
+                };
+                match mutation {
+                    Ok(_) => return agent,
+                    Err(error)
+                        if error.code()
+                            == Some(clast_browser_sdk::ErrorCode::UnderHumanControl) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(error) => panic!("the agent could not act after hand-back: {error}"),
+                }
+            }
+            panic!("the tab was still held");
+        })
+    };
+    let agent = check_agent(agent, true).await.unwrap();
+    send_key(native, "y", 16);
+    send_key(native, "z", 6);
+    wait_for(cx, "the key to retake the WebKit tab", |cx| {
+        cx.read_entity(&env.shell, |shell, _| shell.driving().then_some(()))
+    })
+    .await;
+    let (agent, value) = field_value(env, agent, tab, "BDUxyz").await;
+    value.unwrap_or_else(|text| panic!("the buffered keys did not reach the field:\n{text}"));
+    env.act(cx, |shell, cx| shell.stop_watching(cx));
+    check_agent(agent, false).await.unwrap();
+    println!("ok take_a_shown_backstage_tab_and_hand_it_back");
 }
 
 /// Waits until the page's text, as the agent reads it, contains `want`;

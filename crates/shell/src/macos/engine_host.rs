@@ -15,6 +15,7 @@
 //! deadline, whose workspace it hands to an app again.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use clast_browser_sdk::{Endpoint, Error};
@@ -50,6 +51,7 @@ pub fn host(
         endpoint.state_dir.as_deref(),
         store,
     ));
+    let (socket, token, runtime) = (endpoint.socket, token.to_owned(), runtime.clone());
     cx.spawn(async move |cx| {
         let mut host = match connect.await {
             Ok(Ok(host)) => host,
@@ -62,13 +64,18 @@ pub fn host(
         let Some(mut events) = host.take_view_events() else {
             return;
         };
-        let host = Rc::new(host);
         let workspace = host.workspace().map(str::to_owned);
+        let backstage = Rc::new(Backstage {
+            host: Rc::new(host),
+            socket,
+            token,
+            runtime,
+        });
         if let Some(id) = &workspace {
             cx.update(|cx| {
                 cx.default_global::<Backstaged>()
                     .0
-                    .insert(id.clone(), host.clone());
+                    .insert(id.clone(), backstage.clone());
                 cx.refresh_windows();
             });
         }
@@ -76,14 +83,14 @@ pub fn host(
             match events.recv().await {
                 // A window showing the tab mounts the new view on refresh.
                 Ok(ViewEvent::Ready(tab)) => {
-                    if let Err(error) = host.park(&tab) {
+                    if let Err(error) = backstage.host.park(&tab) {
                         eprintln!("clast-browser-shell: cannot park tab {}: {error}", tab.0);
                     }
                     cx.update(|cx| cx.refresh_windows());
                 }
                 // Missed `Ready` events: park whatever view they named.
                 Err(RecvError::Lagged(_)) => {
-                    if let Err(error) = host.park_unmounted() {
+                    if let Err(error) = backstage.host.park_unmounted() {
                         eprintln!("clast-browser-shell: cannot park missed tabs: {error}");
                     }
                 }
@@ -96,7 +103,10 @@ pub fn host(
         if let Some(id) = workspace {
             cx.update(|cx| {
                 let hosts = &mut cx.default_global::<Backstaged>().0;
-                if hosts.get(&id).is_some_and(|known| Rc::ptr_eq(known, &host)) {
+                if hosts
+                    .get(&id)
+                    .is_some_and(|known| Rc::ptr_eq(known, &backstage))
+                {
                     hosts.remove(&id);
                 }
                 cx.refresh_windows();
@@ -110,12 +120,19 @@ pub fn host(
 /// session's: the sessions section offers their tabs, and watching one
 /// mounts its live view in the window (`show`).
 #[derive(Default)]
-pub(super) struct Backstaged(HashMap<String, Rc<AppKitHost>>);
+pub(super) struct Backstaged(HashMap<String, Rc<Backstage>>);
 
 impl gpui::Global for Backstaged {}
 
+pub(super) struct Backstage {
+    pub(super) host: Rc<AppKitHost>,
+    pub(super) socket: PathBuf,
+    pub(super) token: String,
+    pub(super) runtime: Handle,
+}
+
 /// The host of workspace `id`, when this app hosts it out of sight.
-pub(super) fn backstaged(cx: &App, id: &str) -> Option<Rc<AppKitHost>> {
+pub(super) fn backstaged(cx: &App, id: &str) -> Option<Rc<Backstage>> {
     cx.try_global::<Backstaged>()?.0.get(id).cloned()
 }
 
