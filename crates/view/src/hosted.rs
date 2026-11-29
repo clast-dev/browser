@@ -15,7 +15,7 @@ use clast_browser_sdk::host::{
     HostSender, MarkerTarget, MouseEvent, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
-use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, LoadState, Tab};
+use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, Initiator, LoadState, Tab};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
@@ -87,6 +87,9 @@ pub(super) struct HostedViews {
     /// Tabs whose open dialog the service has heard of, so each dialog is
     /// reported once whether its event or the open that found it comes first.
     dialogs: Mutex<HashSet<String>>,
+    /// Tabs on which the app started a navigation ([`ViewNavigation`]) that
+    /// has not committed yet: their next commit is the person's.
+    person_navigations: Mutex<HashSet<String>>,
     /// Woken whenever the app mounts a view, for `select_tab`.
     pub(super) mounted: Notify,
     /// Where the agents' pointer is, for the app's overlay.
@@ -237,6 +240,7 @@ impl HostedViews {
             events,
             delivery,
             dialogs: Mutex::default(),
+            person_navigations: Mutex::default(),
             mounted: Notify::new(),
             cursor: AgentCursor::new(),
             actions: ActionLog::default(),
@@ -425,6 +429,7 @@ impl HostedViews {
             mut reply,
         }: NavigateRequest,
     ) {
+        self.person_navigations.lock().unwrap().insert(tab.clone());
         let navigate = async {
             let page = self.page(&tab)?;
             match action {
@@ -437,9 +442,13 @@ impl HostedViews {
         };
         let result = tokio::select! {
             biased;
-            _ = reply.closed() => return,
+            _ = reply.closed() => Err(Error::Disconnected),
             result = navigate => result,
         };
+        if result.is_err() {
+            // No document follows a navigation that did not start.
+            self.person_navigations.lock().unwrap().remove(&tab);
+        }
         let _ = reply.send(result);
     }
 
@@ -458,6 +467,9 @@ impl HostedViews {
             if let Some(page) = tab.page {
                 self.context.stop(&page).await?;
             }
+            // A stopped navigation commits nothing; the next commit is not
+            // the one the app started.
+            self.person_navigations.lock().unwrap().remove(&call.tab);
             Ok(HostResult::Done)
         }
         .await;
@@ -1122,7 +1134,17 @@ impl HostedViews {
         if let Some(event) = started {
             sender.event(id, event).await?;
         }
-        publish(sender, id, &info, previous.map(|tab| &tab.info)).await?;
+        let previous_info = previous.map(|tab| &tab.info);
+        // The app's navigation ends with a new document, a new URL for a
+        // same-document entry, or a load that failed before committing.
+        let navigated =
+            previous_info.is_none_or(|p| p.revision != info.revision || p.url != info.url);
+        let failed = matches!(ended, Some(HostEvent::NavigationFailed { .. }));
+        let initiator = ((navigated || failed)
+            && self.person_navigations.lock().unwrap().remove(id)
+            && navigated)
+            .then_some(Initiator::Person);
+        publish(sender, id, &info, previous_info, initiator).await?;
         if let Some(event) = ended {
             sender.event(id, event).await?;
         }
@@ -1213,6 +1235,7 @@ async fn publish(
     tab: &str,
     info: &TabInfo,
     previous: Option<&TabInfo>,
+    initiator: Option<Initiator>,
 ) -> clast_browser_sdk::Result<()> {
     if previous.is_none_or(|p| p.revision != info.revision) {
         sender
@@ -1223,7 +1246,7 @@ async fn publish(
                     revision_hint: info.revision,
                     can_go_back: info.can_go_back,
                     can_go_forward: info.can_go_forward,
-                    initiator: None,
+                    initiator,
                 },
             )
             .await?;

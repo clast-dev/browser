@@ -371,6 +371,7 @@ pub(super) fn run() {
     );
     sdk_pick_settles_when_hosted_view_sleeps(&runtime, &daemon, &token, &host, &input_window);
     sleep_captures_the_page_after_a_held_tab_navigates(&runtime, &host, &parent, &mut clients);
+    app_navigations_are_the_persons_in_history(&runtime, &daemon, &host, &parent, &mut clients);
     input_window.close();
     window.close();
 }
@@ -415,6 +416,50 @@ fn sleep_captures_the_page_after_a_held_tab_navigates(
         clients.app.close_tab(&tab).await.unwrap();
     });
     println!("sleep_captures_the_page_after_a_held_tab_navigates passed");
+}
+
+/// #118: a navigation the app starts in a hosted view is the person's in
+/// history even on a tab an agent opened and nobody holds; an agent's own
+/// navigation stays the agent's, so it is not recorded by default.
+fn app_navigations_are_the_persons_in_history(
+    runtime: &tokio::runtime::Runtime,
+    daemon: &Daemon,
+    host: &AppKitHost,
+    parent: &NSView,
+    clients: &mut Clients,
+) {
+    let tab = drive(runtime, clients.agent.open_tab(Some(KEYS_PAGE))).unwrap();
+    host.mount(&tab, parent, FRAME).unwrap();
+    drive(runtime, async {
+        let mut owner = daemon.owner().await;
+        let agents_page = format!("{PICK_PAGE}%3C!--agent--%3E");
+        let persons_page = format!("{PICK_PAGE}%3C!--person--%3E");
+        host.navigate_view(&tab, ViewNavigation::Address(persons_page.clone()))
+            .await
+            .unwrap();
+        clients.agent.navigate(&tab, &agents_page).await.unwrap();
+        clients.agent.navigate(&tab, KEYS_PAGE).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let entries = loop {
+            let entries = owner.history(None, None).await.unwrap();
+            if entries.iter().any(|e| e.url == persons_page) {
+                break entries;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no person entry in {entries:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let person = entries.iter().find(|e| e.url == persons_page).unwrap();
+        assert_eq!(person.agent, None);
+        assert!(
+            entries.iter().all(|e| e.url != agents_page),
+            "the agent's navigation was recorded: {entries:?}"
+        );
+        clients.app.close_tab(&tab).await.unwrap();
+    });
+    println!("app_navigations_are_the_persons_in_history passed");
 }
 
 async fn sdk_pick_settles_across_reattach(clients: &mut Clients, events: &mut Subscription) {
@@ -1794,6 +1839,11 @@ impl Daemon {
 
     fn socket(&self) -> &std::path::Path {
         &self.socket
+    }
+
+    async fn owner(&self) -> Client {
+        let owner = std::fs::read_to_string(self.state.path().join("owner-token")).unwrap();
+        Client::connect(self.socket(), &owner).await.unwrap()
     }
 
     async fn workspace(&self) -> WorkspaceGrant {
