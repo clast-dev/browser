@@ -28,10 +28,18 @@
 //! cursor_ref_actions = "on"  # or "off": show the cursor only for pointer input
 //! watch_fps = 5              # frames a second a watched tab sends at most; 1 to 30
 //! drive_fps = 60             # the same while the person drives it; 1 to 60
+//!
+//! [search]
+//! engine = "google"           # duckduckgo, bing, brave, kagi, ecosia, or a URL with %s
+//! suggest = "on"              # or "off"
+//!
+//! [history]
+//! record_agents = "off"       # or "on": also record agent browsing
+//! retention = "90d"           # or "off": keep everything
 //! ```
 //!
-//! The sections are `sessions`, `tabs`, `journal`, `view`, `newtab` and
-//! `service`. An unknown section or key,
+//! The sections are `sessions`, `tabs`, `journal`, `view`, `newtab`,
+//! `service`, `search` and `history`. An unknown section or key,
 //! or a bad value, is [`Invalid`], naming the key, and the service refuses to start. Each
 //! setting comes from its flag, else its environment variable, else the
 //! file, else its default ([`resolve`]).
@@ -44,7 +52,9 @@ use serde::{Deserialize, Serialize};
 /// The file's name inside the state directory.
 pub const FILE_NAME: &str = "settings.toml";
 
-const SECTIONS: [&str; 6] = ["sessions", "tabs", "journal", "view", "newtab", "service"];
+const SECTIONS: [&str; 8] = [
+    "sessions", "tabs", "journal", "view", "newtab", "service", "search", "history",
+];
 
 /// Keys an older release wrote that no longer mean anything: a file that
 /// has one still loads, without it. `tabs.exit_idle_after` became
@@ -71,10 +81,14 @@ pub enum Key {
     JournalMaxSize,
     JournalFullUrls,
     AutoAllowJoin,
+    SearchEngine,
+    SearchSuggest,
+    HistoryRecordAgents,
+    HistoryRetention,
 }
 
 impl Key {
-    pub const ALL: [Key; 17] = [
+    pub const ALL: [Key; 21] = [
         Key::FreezeAfter,
         Key::UnloadIdleAfter,
         Key::EngineSleepAfter,
@@ -92,6 +106,10 @@ impl Key {
         Key::JournalMaxSize,
         Key::JournalFullUrls,
         Key::AutoAllowJoin,
+        Key::SearchEngine,
+        Key::SearchSuggest,
+        Key::HistoryRecordAgents,
+        Key::HistoryRetention,
     ];
 
     /// `section.key`, as the file and `clast-browser config` name it.
@@ -114,6 +132,10 @@ impl Key {
             Key::JournalMaxSize => "journal.max_size",
             Key::JournalFullUrls => "journal.full_urls",
             Key::AutoAllowJoin => "sessions.auto_allow_join",
+            Key::SearchEngine => "search.engine",
+            Key::SearchSuggest => "search.suggest",
+            Key::HistoryRecordAgents => "history.record_agents",
+            Key::HistoryRetention => "history.retention",
         }
     }
 
@@ -129,7 +151,13 @@ impl Key {
             Key::ScanPorts => "--scan-ports",
             Key::PortRange => "--port-range",
             Key::ServiceExitIdleAfter => "--service-exit-idle-after",
-            Key::CursorRefActions | Key::WatchFps | Key::DriveFps => return None,
+            Key::CursorRefActions
+            | Key::WatchFps
+            | Key::DriveFps
+            | Key::SearchEngine
+            | Key::SearchSuggest
+            | Key::HistoryRecordAgents
+            | Key::HistoryRetention => return None,
             Key::JournalRecord => "--journal-record",
             Key::JournalRetention => "--journal-retention",
             Key::JournalMaxSize => "--journal-max-size",
@@ -150,7 +178,13 @@ impl Key {
             Key::ScanPorts => "CLAST_BROWSER_SCAN_PORTS",
             Key::PortRange => "CLAST_BROWSER_PORT_RANGE",
             Key::ServiceExitIdleAfter => "CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER",
-            Key::CursorRefActions | Key::WatchFps | Key::DriveFps => return None,
+            Key::CursorRefActions
+            | Key::WatchFps
+            | Key::DriveFps
+            | Key::SearchEngine
+            | Key::SearchSuggest
+            | Key::HistoryRecordAgents
+            | Key::HistoryRetention => return None,
             Key::JournalRecord => "CLAST_BROWSER_JOURNAL_RECORD",
             Key::JournalRetention => "CLAST_BROWSER_JOURNAL_RETENTION",
             Key::JournalMaxSize => "CLAST_BROWSER_JOURNAL_MAX_SIZE",
@@ -167,7 +201,9 @@ impl Key {
             Key::MaxLoaded => "off",
             Key::SettleAfter => "60m",
             Key::KeepSettled => "24h",
-            Key::ScanPorts | Key::CursorRefActions | Key::AutoAllowJoin => "on",
+            Key::ScanPorts | Key::CursorRefActions | Key::AutoAllowJoin | Key::SearchSuggest => {
+                "on"
+            }
             Key::PortRange => "3000-9999",
             Key::ServiceExitIdleAfter => "30m",
             Key::WatchFps => "5",
@@ -175,7 +211,9 @@ impl Key {
             Key::JournalRecord => "all",
             Key::JournalRetention => "7d",
             Key::JournalMaxSize => "512MiB",
-            Key::JournalFullUrls => "off",
+            Key::JournalFullUrls | Key::HistoryRecordAgents => "off",
+            Key::SearchEngine => "google",
+            Key::HistoryRetention => "90d",
         }
     }
 
@@ -190,7 +228,8 @@ impl Key {
             | Key::UnloadIdleAfter
             | Key::EngineSleepAfter
             | Key::SettleAfter
-            | Key::ServiceExitIdleAfter => parse_time(text).map(Parsed::Time),
+            | Key::ServiceExitIdleAfter
+            | Key::HistoryRetention => parse_time(text).map(Parsed::Time),
             Key::KeepSettled => match parse_time(text) {
                 Ok(Some(d)) if (KEEP_SETTLED_MIN..=KEEP_SETTLED_MAX).contains(&d) => {
                     Ok(Parsed::Time(Some(d)))
@@ -200,13 +239,16 @@ impl Key {
             Key::MaxLoaded => parse_count(text).map(Parsed::Count),
             Key::WatchFps => parse_fps(text, WATCH_FPS_MAX),
             Key::DriveFps => parse_fps(text, DRIVE_FPS_MAX),
-            Key::ScanPorts | Key::CursorRefActions | Key::JournalFullUrls | Key::AutoAllowJoin => {
-                match text {
-                    "on" => Ok(Parsed::Switch(true)),
-                    "off" => Ok(Parsed::Switch(false)),
-                    _ => Err(format!("wants on or off; got {text:?}")),
-                }
-            }
+            Key::ScanPorts
+            | Key::CursorRefActions
+            | Key::JournalFullUrls
+            | Key::AutoAllowJoin
+            | Key::SearchSuggest
+            | Key::HistoryRecordAgents => match text {
+                "on" => Ok(Parsed::Switch(true)),
+                "off" => Ok(Parsed::Switch(false)),
+                _ => Err(format!("wants on or off; got {text:?}")),
+            },
             Key::PortRange => {
                 parse_port_range(text).map(|(start, end)| Parsed::PortRange(start, end))
             }
@@ -220,8 +262,25 @@ impl Key {
                 _ => Err(format!("wants a time of at least 1m; got {text:?}")),
             },
             Key::JournalMaxSize => parse_bytes(text).map(Parsed::Bytes),
+            Key::SearchEngine => parse_search_engine(text).map(|()| Parsed::Text),
         }
     }
+}
+
+/// The search engines `search.engine` names; any other value is a URL
+/// template.
+pub const SEARCH_ENGINES: [&str; 6] = ["google", "duckduckgo", "bing", "brave", "kagi", "ecosia"];
+
+/// A preset, or an http(s) URL with `%s` where the query goes.
+fn parse_search_engine(text: &str) -> Result<(), String> {
+    let url = text.starts_with("https://") || text.starts_with("http://");
+    if SEARCH_ENGINES.contains(&text) || (url && text.contains("%s")) {
+        return Ok(());
+    }
+    Err(format!(
+        "wants {} or an http(s) URL with %s for the query; got {text:?}",
+        SEARCH_ENGINES.join(", ")
+    ))
 }
 
 /// The most frames a second `view.watch_fps` allows.
@@ -253,6 +312,8 @@ pub enum Parsed {
     Bytes(u64),
     /// Inclusive endpoints.
     PortRange(u16, u16),
+    /// Checked; the setting's own text is the value.
+    Text,
 }
 
 fn parse_bytes(text: &str) -> Result<u64, String> {
@@ -711,6 +772,39 @@ mod tests {
     }
 
     #[test]
+    fn search_and_history_settings_validate_and_default() {
+        let empty = File::default();
+        let value = |key| resolve(key, None, None, &empty).unwrap();
+        assert_eq!(value(Key::SearchEngine).1, Parsed::Text);
+        assert_eq!(value(Key::SearchEngine).0.value, "google");
+        assert_eq!(value(Key::SearchSuggest).1, Parsed::Switch(true));
+        assert_eq!(value(Key::HistoryRecordAgents).1, Parsed::Switch(false));
+        let days = |n: u64| Parsed::Time(Some(Duration::from_secs(n * 86400)));
+        assert_eq!(value(Key::HistoryRetention).1, days(90));
+        assert_eq!(Key::HistoryRetention.parse("off"), Ok(Parsed::Time(None)));
+
+        for good in SEARCH_ENGINES.into_iter().chain([
+            "https://search.example/?q=%s",
+            "http://localhost:8888/search?q=%s",
+        ]) {
+            assert_eq!(Key::SearchEngine.parse(good), Ok(Parsed::Text), "{good}");
+        }
+        for bad in [
+            "",
+            "Google",
+            "yahoo",
+            "https://search.example/?q=",
+            "search.example/?q=%s",
+            "javascript:%s",
+        ] {
+            assert!(Key::SearchEngine.parse(bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(Key::SearchSuggest.parse("yes").is_err());
+        assert!(Key::HistoryRecordAgents.parse("all").is_err());
+        assert!(Key::HistoryRetention.parse("forever").is_err());
+    }
+
+    #[test]
     fn a_file_names_the_key_it_cannot_take() {
         for (text, key) in [
             (
@@ -727,6 +821,8 @@ mod tests {
                 "tabs.engine_sleep_after",
             ),
             ("[sessions]\nanything = 1\n", "sessions.anything"),
+            ("[search]\nengine = \"yahoo\"\n", "search.engine"),
+            ("[history]\nretention = \"forever\"\n", "history.retention"),
             ("[colors]\n", "colors"),
             ("tabs = 1\n", "tabs"),
             ("[tabs\n", FILE_NAME),

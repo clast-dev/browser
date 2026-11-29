@@ -37,6 +37,16 @@ fn a_bad_file_or_variable_refuses_the_start_naming_the_key() {
     for (text, key) in [
         ("[tabs]\nmax_loaded = 0\n", "tabs.max_loaded"),
         ("[tabs]\nunload_idle = \"1m\"\n", "tabs.unload_idle"),
+        (
+            "[search]\nengine = \"https://x.example/\"\n",
+            "search.engine",
+        ),
+        ("[search]\nsuggest = \"yes\"\n", "search.suggest"),
+        (
+            "[history]\nrecord_agents = \"all\"\n",
+            "history.record_agents",
+        ),
+        ("[history]\nretention = \"forever\"\n", "history.retention"),
     ] {
         std::fs::write(&file, text).unwrap();
         let (code, stderr) = start(dir.path(), &[]);

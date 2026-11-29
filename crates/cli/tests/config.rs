@@ -48,9 +48,36 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
          journal.retention\t7d\tdefault\n\
          journal.max_size\t512MiB\tdefault\n\
          journal.full_urls\toff\tdefault\n\
-         sessions.auto_allow_join\ton\tdefault\n"
+         sessions.auto_allow_join\ton\tdefault\n\
+         search.engine\tgoogle\tdefault\n\
+         search.suggest\ton\tdefault\n\
+         history.record_agents\toff\tdefault\n\
+         history.retention\t90d\tdefault\n"
     );
     assert!(err.contains("no service"), "{err}");
+
+    for engine in [
+        "google",
+        "duckduckgo",
+        "bing",
+        "brave",
+        "kagi",
+        "ecosia",
+        "https://search.example/?q=%s",
+    ] {
+        let (code, _, err) = run(state, &["config", "set", "search.engine", engine]).await;
+        assert_eq!(code, 0, "{engine}: {err}");
+        let (_, out, _) = run(state, &["config", "get", "search.engine"]).await;
+        assert_eq!(out, format!("{engine}\tfile\n"));
+    }
+    for (key, value) in [
+        ("search.suggest", "off"),
+        ("history.record_agents", "on"),
+        ("history.retention", "off"),
+    ] {
+        let (code, _, err) = run(state, &["config", "set", key, value]).await;
+        assert_eq!(code, 0, "{key}: {err}");
+    }
 
     let key = "sessions.auto_allow_join";
     let (code, out, _) = run(state, &["config", "get", key]).await;
@@ -73,6 +100,15 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
             "tabs.max_loaded",
         ),
         (&["config", "set", "tabs.colour", "red"], "tabs.colour"),
+        (
+            &[
+                "config",
+                "set",
+                "search.engine",
+                "https://search.example/?q=",
+            ],
+            "search.engine",
+        ),
         (&["config", "get", "tabs.colour"], "tabs.colour"),
     ] {
         let (code, _, err) = run(state, args).await;
@@ -125,7 +161,11 @@ async fn list_asks_a_running_service_for_its_effective_values() {
          sessions.keep_settled\t24h\tdefault\n\
          view.cursor_ref_actions\ton\tdefault\n\
          view.watch_fps\t5\tdefault\n\
-         view.drive_fps\t60\tdefault\n"
+         view.drive_fps\t60\tdefault\n\
+         search.engine\tgoogle\tdefault\n\
+         search.suggest\ton\tdefault\n\
+         history.record_agents\toff\tdefault\n\
+         history.retention\t90d\tdefault\n"
     );
     assert!(err.is_empty(), "{err}");
     let (code, out, _) = run(state, &["config", "get", "tabs.max_loaded"]).await;
