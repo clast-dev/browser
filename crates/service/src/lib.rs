@@ -233,10 +233,37 @@ pub struct Service<E: Engine> {
     /// Held through each drive call and hand-back on a disconnect, so two
     /// never both take a tab, and none ends another before its input lands.
     driving: tokio::sync::Mutex<()>,
-    /// The driven tab may show a composition the person has not committed
-    /// (#14); handing the tab back cancels it, so no agent inherits it.
-    composing: std::sync::atomic::AtomicBool,
+    /// What the person has left open in the driven tab's page (#14, #15);
+    /// the hand back undoes it, so no agent inherits it.
+    open: std::sync::Mutex<Open>,
+    /// What an undo could not close, per tab, until it can: drained before
+    /// any other input reaches that tab.
+    /// A tab's entry stays, and its lock is held, while its recovery runs:
+    /// input to the tab waits for all of it.
+    stranded: std::sync::Mutex<HashMap<(String, String), Stranded>>,
 }
+
+/// What a person left open in a driven page. A hand back closes each part
+/// before the agents get the tab back, and clears a part only once it is
+/// closed or its tab is gone.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Open {
+    /// A composition the person has not committed: an empty one, sent
+    /// with none open, would delete the selection instead.
+    composing: bool,
+    /// Where the left button is down.
+    pressed: Option<[f64; 2]>,
+    /// The tab renders at the density the person's display asked for.
+    scaled: bool,
+}
+
+/// What one tab's recovery still owes, locked while it runs.
+type Stranded = Arc<tokio::sync::Mutex<Open>>;
+
+/// Where a cleanup moves a held button before releasing it: outside the
+/// viewport, so the page sees neither a click on the pressed element nor a
+/// drop on a zone (a release at the pointer's own place dropped a drag).
+const RELEASE_AT: [f64; 2] = [-1.0, -1.0];
 
 /// The tab an owner connection drives: its session, the tab's canonical
 /// client id and the connection.
@@ -827,7 +854,8 @@ impl<E: Engine> Service<E> {
             build: std::sync::Mutex::new(BUILD_ID.to_owned()),
             drive: tokio::sync::watch::Sender::new(None),
             driving: tokio::sync::Mutex::default(),
-            composing: Default::default(),
+            open: Default::default(),
+            stranded: Default::default(),
         });
         (service, owner)
     }
@@ -2644,6 +2672,7 @@ impl<E: Engine> Service<E> {
         let closes = matches!(op, Op::CloseTab { .. });
         let mut person_closes = None;
         let input = holds::is_input(&op);
+        let runs_steps = matches!(op, Op::Workflow { .. } | Op::RunSaved { .. });
         if let Some(tab) = tab_of(&mut op) {
             match engine_tab(tab, epoch) {
                 Some(id) => {
@@ -2679,6 +2708,14 @@ impl<E: Engine> Service<E> {
                         && let Some(dialog) = open_dialog(context.as_ref(), &id).await
                     {
                         return (Err(self.dialog_refusal(dialog)), restarted);
+                    }
+                    // What a hand back could not close in this page is
+                    // closed before this input reaches it, a workflow's
+                    // steps included.
+                    if mutates || input || runs_steps {
+                        let raw = TabId(id.clone());
+                        self.drain_stranded(&ws.id, &client, context.as_ref(), &raw)
+                            .await;
                     }
                     if closes && *access == Access::Host {
                         person_closes = Some(client);
@@ -3500,6 +3537,9 @@ impl<E: Engine> Service<E> {
                 Ok(Reply::Done)
             }
             Op::HandBack { tab } | Op::DriveEnd { tab, .. } => {
+                // With the drives: another driver's takeover cannot end
+                // this one's cleanup, nor this release a newer holder.
+                let _driving = self.driving.lock().await;
                 let client = client_tab(tab.clone(), epoch);
                 match entry.leases.holder(&client) {
                     None => return Ok(Reply::Done),
@@ -3508,18 +3548,19 @@ impl<E: Engine> Service<E> {
                     }
                     Some(_) => {}
                 }
+                let held = entry.leases.mark(&client);
                 let driven = Driven {
                     session: entry.id.clone(),
                     tab: client.clone(),
                     conn,
                 };
-                // The person's uncommitted composition goes with them.
                 let ours = self.drive.borrow().as_ref() == Some(&driven);
-                if ours && self.composing.swap(false, Ordering::Relaxed) {
-                    let cancel = clast_browser_engine::DriveInput::Compose(String::new());
-                    let _ = ws.drive(&TabId(tab.clone()), &cancel).await;
+                if ours {
+                    self.settle_driven(&entry.id, &client, ws, &TabId(tab.clone()))
+                        .await;
                 }
-                hand_back(entry, Some((ws, TabId(tab))), client, false).await?;
+                let owner = Some((conn, held));
+                hand_back(entry, Some((ws, TabId(tab))), client, false, owner).await?;
                 self.forget_drive(&driven);
                 Ok(Reply::Done)
             }
@@ -3701,7 +3742,21 @@ impl<E: Engine> Service<E> {
         // the check that it holds the tab and the dispatch.
         let _driving = self.driving.lock().await;
         let held = entry.leases.holder(&client) == Some(conn);
-        if !held || self.drive.borrow().as_ref() != Some(&driven) {
+        let driving = held && self.drive.borrow().as_ref() == Some(&driven);
+        // The rest of a gesture, a scroll or a density belongs to whoever
+        // drives the tab now: a driver that lost it (evicted, handed back)
+        // must not take it again with a late move.
+        if !driving && continues(&input) {
+            entry.leases.check(conn, &client)?;
+            return Err(err(
+                ErrorCode::BadRequest,
+                "this connection does not drive the tab; a press or a key takes it",
+            )
+            .into());
+        }
+        self.drain_stranded(&entry.id, &client, ws, &TabId(tab.clone()))
+            .await;
+        if !driving {
             // Another connection's hold on this tab refuses the drive before
             // anything is handed back.
             entry.leases.check(conn, &client)?;
@@ -3728,20 +3783,41 @@ impl<E: Engine> Service<E> {
             D::Text(_) => Some(false),
             _ => None,
         };
-        let copied = ws.drive(&TabId(tab), &input).await.map_err(fail)?;
-        if let Some(composing) = composing {
-            self.composing.store(composing, Ordering::Relaxed);
+        // Recorded before it is sent: a press or a density that fails
+        // midway may still have landed, and undoing it is harmless.
+        match &input {
+            D::Down { at, .. } | D::Move { at, pressed: true } => {
+                lock(&self.open).pressed = Some(*at);
+            }
+            D::Scale(scale) => lock(&self.open).scaled = *scale != 1.0,
+            _ => {}
         }
-        Ok(copied.map_or(Reply::Done, |text| Reply::Copied { text }))
+        let hover = matches!(input, D::Move { pressed: false, .. });
+        let reply = ws.drive(&TabId(tab), &input).await.map_err(fail)?;
+        // Only a release that landed leaves nothing to release.
+        if matches!(input, D::Up { .. }) {
+            lock(&self.open).pressed = None;
+        }
+        if let Some(composing) = composing {
+            lock(&self.open).composing = composing;
+        }
+        Ok(match reply {
+            Some(cursor) if hover => Reply::Cursor { cursor },
+            _ if hover => Reply::Cursor {
+                cursor: "default".into(),
+            },
+            Some(text) => Reply::Copied { text },
+            None => Reply::Done,
+        })
     }
 
     /// Hands back the tab `driven` names, when its connection still holds
     /// it, and forgets the drive.
     async fn end_drive(&self, driven: &Driven, disconnected: bool) -> Result<(), ErrorBody> {
-        let composing = self.composing.swap(false, Ordering::Relaxed);
         if let Ok(entry) = self.find_session(&driven.session).await
             && entry.leases.holder(&driven.tab) == Some(driven.conn)
         {
+            let held = entry.leases.mark(&driven.tab);
             let (context, epoch) = {
                 let binding = entry.binding.lock().await;
                 (binding.context.clone(), binding.epoch)
@@ -3750,16 +3826,48 @@ impl<E: Engine> Service<E> {
                 .as_ref()
                 .zip(engine_tab(&driven.tab, epoch))
                 .map(|((_, ws), id)| (ws, TabId(id)));
-            // The person's uncommitted composition goes with them; a failed
-            // cancel (the tab or page gone) leaves nothing to inherit.
-            if let (true, Some((ws, id))) = (composing, &live) {
-                let cancel = clast_browser_engine::DriveInput::Compose(String::new());
-                let _ = ws.drive(id, &cancel).await;
+            if let Some((ws, id)) = &live {
+                self.settle_driven(&driven.session, &driven.tab, ws, id)
+                    .await;
             }
-            hand_back(&entry, live, driven.tab.clone(), disconnected).await?;
+            let owner = Some((driven.conn, held));
+            hand_back(&entry, live, driven.tab.clone(), disconnected, owner).await?;
         }
         self.forget_drive(driven);
         Ok(())
+    }
+
+    /// Closes what the person left open in the driven tab `id` (`client`
+    /// to clients). What cannot be closed now (not because the tab is gone)
+    /// is kept for the tab, and closed before any other input reaches it.
+    async fn settle_driven(&self, session: &str, client: &str, ws: &Ctx<E::Context>, id: &TabId) {
+        if !settle(ws, id, &self.open).await {
+            let left = std::mem::take(&mut *lock(&self.open));
+            let key = (session.to_owned(), client.to_owned());
+            lock(&self.stranded).insert(key, Arc::new(tokio::sync::Mutex::new(left)));
+        }
+    }
+
+    /// Closes what an earlier hand back of `client` could not.
+    async fn drain_stranded(&self, session: &str, client: &str, ws: &Ctx<E::Context>, id: &TabId) {
+        let key = (session.to_owned(), client.to_owned());
+        let Some(cell) = lock(&self.stranded).get(&key).cloned() else {
+            return;
+        };
+        // Whoever comes while it runs waits here, and then finds it done.
+        let mut left = cell.lock().await;
+        let record = std::sync::Mutex::new(left.clone());
+        let done = settle(ws, id, &record).await;
+        *left = record.into_inner().unwrap_or_else(|e| e.into_inner());
+        if done {
+            let mut stranded = lock(&self.stranded);
+            if stranded
+                .get(&key)
+                .is_some_and(|now| Arc::ptr_eq(now, &cell))
+            {
+                stranded.remove(&key);
+            }
+        }
     }
 
     /// Forgets the drive `driven` once it is handed back: its watches go
@@ -3805,7 +3913,7 @@ impl<E: Engine> Service<E> {
                     .zip(engine_tab(&client, epoch))
                     .map(|((_, ws), id)| (ws, TabId(id)));
                 // Never fails for a disconnected holder.
-                let _ = hand_back(&entry, live, client, true).await;
+                let _ = hand_back(&entry, live, client, true, None).await;
             })
         });
         for done in handed.collect::<Vec<_>>() {
@@ -5321,6 +5429,9 @@ async fn hand_back<C: Context>(
     live: Option<(&Arc<C>, TabId)>,
     client: String,
     disconnected: bool,
+    // The holder and lease generation the caller cleaned up for: a later
+    // holder's lease is not this call's to end.
+    owner: Option<(u64, lease::Mark)>,
 ) -> Result<(), ErrorBody> {
     if let Some((ws, tab)) = live {
         match ws.forget_refs(&tab).await {
@@ -5334,8 +5445,72 @@ async fn hand_back<C: Context>(
         tab: client.clone(),
         disconnected,
     };
-    entry.leases.release(&client, || entry.events.send(back));
+    match owner {
+        Some((conn, held)) => {
+            entry
+                .leases
+                .release_held(&client, conn, held, || entry.events.send(back));
+        }
+        None => entry.leases.release(&client, || entry.events.send(back)),
+    }
     Ok(())
+}
+
+/// Whether a drive input only continues what a driver has going: it never
+/// takes a tab.
+fn continues(input: &clast_browser_engine::DriveInput) -> bool {
+    use clast_browser_engine::DriveInput as D;
+    matches!(
+        input,
+        D::Move { .. } | D::Up { .. } | D::Wheel(..) | D::Scale(_)
+    )
+}
+
+/// Closes, in the tab `id`, what `open` records, clearing each part once it
+/// is closed. False when one could not be, other than because the tab is
+/// gone (then nothing is left to close).
+async fn settle<C: Context>(ws: &C, id: &TabId, open: &std::sync::Mutex<Open>) -> bool {
+    use clast_browser_engine::DriveInput as D;
+    let gone = |e: &EngineError| matches!(e, EngineError::UnknownTab(_) | EngineError::Crashed(_));
+    let record = lock(open).clone();
+    if record.composing {
+        match ws.drive(id, &D::Compose(String::new())).await {
+            Ok(_) => lock(open).composing = false,
+            Err(e) if gone(&e) => return clear(open),
+            Err(_) => return false,
+        }
+    }
+    if record.pressed.is_some() {
+        let away = D::Move {
+            at: RELEASE_AT,
+            pressed: true,
+        };
+        let up = D::Up {
+            at: RELEASE_AT,
+            count: 0,
+        };
+        for input in [away, up] {
+            match ws.drive(id, &input).await {
+                Ok(_) => {}
+                Err(e) if gone(&e) => return clear(open),
+                Err(_) => return false,
+            }
+        }
+        lock(open).pressed = None;
+    }
+    if record.scaled {
+        match ws.drive(id, &D::Scale(1.0)).await {
+            Ok(_) => lock(open).scaled = false,
+            Err(e) if gone(&e) => return clear(open),
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn clear(open: &std::sync::Mutex<Open>) -> bool {
+    *lock(open) = Open::default();
+    true
 }
 
 /// Releases the keys held in `client`'s tab and drops its hold, when `only`
@@ -5480,6 +5655,19 @@ fn drive_input(input: &DriveInput) -> Result<clast_browser_engine::DriveInput, E
             delta_x,
             delta_y,
         } => D::Wheel([*x, *y], [*delta_x, *delta_y]),
+        DriveInput::Down { x, y, count } => D::Down {
+            at: [*x, *y],
+            count: *count,
+        },
+        DriveInput::Move { x, y, pressed } => D::Move {
+            at: [*x, *y],
+            pressed: *pressed,
+        },
+        DriveInput::Up { x, y, count } => D::Up {
+            at: [*x, *y],
+            count: *count,
+        },
+        DriveInput::Scale { scale } => D::Scale(*scale),
         DriveInput::Text { text } => D::Text(text.clone()),
         DriveInput::Key { key } => D::Key(chord(key)?),
         DriveInput::Compose { text } => D::Compose(text.clone()),

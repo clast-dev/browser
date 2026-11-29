@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use clast_browser_engine::{Context, Engine, EngineError};
+use clast_browser_engine::{Context, DriveInput, Engine, EngineError};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 
 async fn launch() -> Chromium {
@@ -61,4 +61,161 @@ async fn a_frame_stream_start_dropped_midway_leaves_the_tab_free() {
             }
         }
     }
+}
+
+/// The pixel size of a JPEG, read from its start-of-frame marker.
+fn jpeg_size(jpeg: &[u8]) -> [f64; 2] {
+    let mut at = 2;
+    while at + 9 < jpeg.len() {
+        assert_eq!(jpeg[at], 0xff, "a marker at {at}");
+        let marker = jpeg[at + 1];
+        if (0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker) {
+            let word = |i: usize| f64::from(u16::from_be_bytes([jpeg[at + i], jpeg[at + i + 1]]));
+            return [word(7), word(5)];
+        }
+        at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+    }
+    panic!("no frame header in the JPEG");
+}
+
+/// The page's `devicePixelRatio`, as its own script last wrote it.
+async fn density(context: &impl Context, tab: &clast_browser_engine::TabId) -> String {
+    let text = context.snapshot(tab).await.unwrap().text;
+    let at = text.find("dpr ").expect("the page writes its density");
+    text[at + 4..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect()
+}
+
+/// The stream's next change, or a failure at `deadline`.
+async fn changed(stream: &mut clast_browser_engine::FrameStream, deadline: Instant) {
+    let left = deadline.saturating_duration_since(Instant::now());
+    tokio::time::timeout(left, stream.changed())
+        .await
+        .expect("a frame in time")
+        .expect("the stream is open");
+}
+
+async fn until_density(context: &impl Context, tab: &clast_browser_engine::TabId, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while density(context, tab).await != want {
+        assert!(Instant::now() < deadline, "the page never saw {want}x");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// #15: after a display scale of 2, frames are twice the viewport's CSS
+/// size in pixels, the viewport and the frame's CSS size do not change, the
+/// page sees the density, and the tab's own density returns on a scale of 1.
+#[tokio::test]
+async fn a_scaled_frame_stream_is_2x_in_pixels_and_restores_the_density_after() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let page = "data:text/html,<p id=d></p><script>setInterval(() => \
+                d.textContent = 'dpr ' + devicePixelRatio, 20)</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let viewport = context.viewport(&tab).await.unwrap();
+    assert!(viewport[0] < 960.0, "{viewport:?} fits the frame cap at 2x");
+
+    let mut stream = context.frames(&tab).await.unwrap();
+    let newest = |stream: &mut clast_browser_engine::FrameStream| {
+        let frame = stream.borrow_and_update().clone();
+        frame.expect("a frame")
+    };
+    let shown = tokio::time::timeout(Duration::from_secs(5), stream.wait_for(Option::is_some))
+        .await
+        .expect("a frame in time")
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert_eq!(
+        jpeg_size(&shown.jpeg),
+        viewport,
+        "1x: a pixel per CSS pixel"
+    );
+
+    context.drive(&tab, &DriveInput::Scale(2.0)).await.unwrap();
+    assert_eq!(context.viewport(&tab).await.unwrap(), viewport);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // The stream is the same one, now at the new density.
+        changed(&mut stream, deadline).await;
+        let frame = newest(&mut stream);
+        assert_eq!(frame.css_size, viewport, "the CSS size does not change");
+        if jpeg_size(&frame.jpeg) == [viewport[0] * 2.0, viewport[1] * 2.0] {
+            break;
+        }
+    }
+    until_density(&context, &tab, "2").await;
+
+    context.drive(&tab, &DriveInput::Scale(1.0)).await.unwrap();
+    until_density(&context, &tab, "1").await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        changed(&mut stream, deadline).await;
+        if jpeg_size(&newest(&mut stream).jpeg) == viewport {
+            break;
+        }
+    }
+    assert_eq!(context.viewport(&tab).await.unwrap(), viewport);
+}
+
+/// The size in bytes of the stream's next frame that is scaled down to the
+/// 1920 cap and shows stripes (`busy`, over 60 kB; the flat top is 14 kB,
+/// and a scroll still under way shows some) or not.
+async fn capped_frame(
+    stream: &mut clast_browser_engine::FrameStream,
+    viewport: [f64; 2],
+    busy: bool,
+    deadline: Instant,
+) -> usize {
+    loop {
+        changed(stream, deadline).await;
+        let frame = stream.borrow_and_update().clone().expect("a frame");
+        let [width, height] = jpeg_size(&frame.jpeg);
+        // Scaled down to fit 1920, not cropped.
+        let capped = width.max(height) == 1920.0 && width > viewport[0] * 1.2;
+        if capped && (frame.jpeg.len() > 60_000) == busy {
+            return frame.jpeg.len();
+        }
+    }
+}
+
+/// #15: a frame over the 1920 cap is still the viewport the person sees: the
+/// clip follows a scrolled page. The page is flat for 2000 px and then
+/// striped, so a frame of the striped part is far larger than one of the
+/// flat top.
+#[tokio::test]
+async fn a_capped_frame_of_a_scrolled_page_shows_the_viewport_not_the_top() {
+    let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+        .await
+        .unwrap()
+        .unwrap();
+    let opts = LaunchOptions {
+        no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+        window_size: Some((1300, 800)),
+        ..LaunchOptions::default()
+    };
+    let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+    let context = chromium.create_context().await.unwrap();
+    let page = "data:text/html,<body style='margin:0;height:6000px;background:\
+                linear-gradient(white 2000px,transparent 2000px),\
+                repeating-linear-gradient(90deg,red 0 3px,blue 3px 6px)'>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let viewport = context.viewport(&tab).await.unwrap();
+    assert!(viewport[0] > 960.0, "{viewport:?} is over the cap at 2x");
+    let mut stream = context.frames(&tab).await.unwrap();
+    context.drive(&tab, &DriveInput::Scale(2.0)).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let flat = capped_frame(&mut stream, viewport, false, deadline).await;
+    // Scrolled 3000 px: the viewport shows stripes only.
+    let wheel = DriveInput::Wheel([100.0, 100.0], [0.0, 3000.0]);
+    context.drive(&tab, &wheel).await.unwrap();
+    let busy = capped_frame(&mut stream, viewport, true, deadline).await;
+    assert!(
+        busy > flat * 5,
+        "{busy} bytes of stripes, {flat} of the top"
+    );
 }

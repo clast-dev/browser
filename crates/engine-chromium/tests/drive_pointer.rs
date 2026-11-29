@@ -1,0 +1,185 @@
+//! A person's pointer in a driven tab (#15): a press, moves and a release
+//! reach the page as one gesture, HTML5 drag and drop included, and a
+//! hover reports the cursor the page shows there.
+
+use clast_browser_engine::{Context, DriveInput, Engine, TabId};
+use clast_browser_engine_chromium::{
+    Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
+};
+
+async fn open() -> (Chromium, ChromiumContext, TabId) {
+    let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+        .await
+        .unwrap()
+        .unwrap();
+    let opts = LaunchOptions {
+        no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+        ..LaunchOptions::default()
+    };
+    let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+    let context = chromium.create_context().await.unwrap();
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/drive-pointer.html"
+    );
+    let url = format!(
+        "file://{}",
+        std::fs::canonicalize(fixture).unwrap().display()
+    );
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    (chromium, context, tab)
+}
+
+/// The fixture's log line.
+async fn log(context: &ChromiumContext, tab: &TabId) -> String {
+    let text = context.snapshot(tab).await.unwrap().text;
+    text.lines()
+        .find(|l| l.trim_start().starts_with("- text "))
+        .map(|l| {
+            l.trim_start()
+                .trim_start_matches("- text ")
+                .trim_matches('"')
+        })
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Presses at `from`, moves in steps to `to` and releases there.
+async fn drag(context: &ChromiumContext, tab: &TabId, from: [f64; 2], to: [f64; 2]) {
+    let down = DriveInput::Down { at: from, count: 1 };
+    context.drive(tab, &down).await.unwrap();
+    for step in 1..=10 {
+        let t = f64::from(step) / 10.0;
+        let at = [
+            from[0] + (to[0] - from[0]) * t,
+            from[1] + (to[1] - from[1]) * t,
+        ];
+        let moved = DriveInput::Move { at, pressed: true };
+        assert_eq!(context.drive(tab, &moved).await.unwrap(), None);
+    }
+    let up = DriveInput::Up { at: to, count: 1 };
+    context.drive(tab, &up).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_press_moves_and_release_drag_a_pointer_captured_knob() {
+    let (_chromium, context, tab) = open().await;
+    drag(&context, &tab, [40.0, 140.0], [100.0, 150.0]).await;
+    assert_eq!(log(&context, &tab).await, "knob 80px,130px");
+}
+
+#[tokio::test]
+async fn a_press_moves_and_release_drop_an_html5_draggable_on_its_zone() {
+    let (_chromium, context, tab) = open().await;
+    drag(&context, &tab, [60.0, 40.0], [260.0, 60.0]).await;
+    assert_eq!(log(&context, &tab).await, "dragstart | dropped card");
+}
+
+#[tokio::test]
+async fn a_hover_reports_the_cursor_over_a_link_a_field_text_and_the_pages_own() {
+    let (_chromium, context, tab) = open().await;
+    let hover = |at: [f64; 2]| {
+        let (context, tab) = (&context, &tab);
+        async move {
+            let moved = DriveInput::Move { at, pressed: false };
+            context.drive(tab, &moved).await.unwrap().expect("a cursor")
+        }
+    };
+    assert_eq!(hover([30.0, 212.0]).await, "pointer", "a link");
+    assert_eq!(hover([100.0, 252.0]).await, "text", "a field");
+    assert_eq!(hover([100.0, 292.0]).await, "default", "an empty box");
+    assert_eq!(hover([100.0, 332.0]).await, "crosshair", "the page's own");
+    assert_eq!(hover([500.0, 500.0]).await, "default", "the page's blank");
+    // The hover reached the page too, not only the cursor lookup.
+    assert_eq!(log(&context, &tab).await, "hover");
+}
+
+/// The stream's next frame at 2x pixels, or a failure after 5 s.
+async fn frame_at_2x(stream: &mut clast_browser_engine::FrameStream, css: [f64; 2]) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            stream.changed().await.expect("the stream is open");
+            let frame = stream.borrow_and_update().clone().expect("a frame");
+            if jpeg_size(&frame.jpeg) == [css[0] * 2.0, css[1] * 2.0] {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("a frame at 2x in time");
+}
+
+/// The pixel size of a JPEG, read from its start-of-frame marker.
+fn jpeg_size(jpeg: &[u8]) -> [f64; 2] {
+    let mut at = 2;
+    while at + 9 < jpeg.len() {
+        let marker = jpeg[at + 1];
+        if (0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker) {
+            let word = |i: usize| f64::from(u16::from_be_bytes([jpeg[at + i], jpeg[at + i + 1]]));
+            return [word(7), word(5)];
+        }
+        at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+    }
+    panic!("no frame header in the JPEG");
+}
+
+/// A scaled stream's screenshots, taken right from the start, do not
+/// disturb an HTML5 drag: the knob still follows the pointer after it, and
+/// the frames are at 2x before the drag and again after the release.
+#[tokio::test]
+async fn a_drop_then_a_knob_drag_work_at_density_2() {
+    let (_chromium, context, tab) = open().await;
+    let css = context.viewport(&tab).await.unwrap();
+    context.drive(&tab, &DriveInput::Scale(2.0)).await.unwrap();
+    let mut stream = context.frames(&tab).await.unwrap();
+    frame_at_2x(&mut stream, css).await;
+    drag(&context, &tab, [60.0, 40.0], [260.0, 60.0]).await;
+    drag(&context, &tab, [40.0, 140.0], [100.0, 150.0]).await;
+    assert_eq!(
+        log(&context, &tab).await,
+        "dragstart | dropped card | knob 80px,130px"
+    );
+    frame_at_2x(&mut stream, css).await;
+}
+
+/// What a hand back releases the button with: at a point outside the
+/// viewport, count 0. The page sees neither a click on the button that was
+/// pressed nor a drop on the zone a drag was over.
+#[tokio::test]
+async fn a_cleanup_release_outside_the_viewport_neither_clicks_nor_drops() {
+    let (_chromium, context, tab) = open().await;
+    let release = DriveInput::Up {
+        at: [-1.0, -1.0],
+        count: 0,
+    };
+    // A press on the button, released as a cleanup does.
+    let down = DriveInput::Down {
+        at: [240.0, 212.0],
+        count: 1,
+    };
+    context.drive(&tab, &down).await.unwrap();
+    context.drive(&tab, &release).await.unwrap();
+    // A drag of the card into its zone, released the same way.
+    let down = DriveInput::Down {
+        at: [60.0, 40.0],
+        count: 1,
+    };
+    context.drive(&tab, &down).await.unwrap();
+    for step in 1..=10 {
+        let t = f64::from(step) / 10.0;
+        let at = [60.0 + 200.0 * t, 40.0 + 20.0 * t];
+        context
+            .drive(&tab, &DriveInput::Move { at, pressed: true })
+            .await
+            .unwrap();
+    }
+    let leave = DriveInput::Move {
+        at: [-1.0, -1.0],
+        pressed: true,
+    };
+    context.drive(&tab, &leave).await.unwrap();
+    context.drive(&tab, &release).await.unwrap();
+    // A later press and release work: nothing is left held.
+    drag(&context, &tab, [40.0, 140.0], [100.0, 150.0]).await;
+    assert_eq!(log(&context, &tab).await, "dragstart | knob 80px,130px");
+}

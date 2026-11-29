@@ -441,6 +441,28 @@ pub enum DriveInput {
     },
     /// The point, then the wheel's `[x, y]` deltas in CSS pixels.
     Wheel([f64; 2], [f64; 2]),
+    /// Presses the left button and leaves it down until [`DriveInput::Up`]
+    /// (#15); `count` 2 is the second press of a double-click.
+    Down {
+        at: [f64; 2],
+        count: u8,
+    },
+    /// Moves the pointer; with `pressed`, the button held down. Without,
+    /// [`Context::drive`] returns the CSS cursor under it.
+    Move {
+        at: [f64; 2],
+        pressed: bool,
+    },
+    /// Moves and releases the button [`DriveInput::Down`] left down. A
+    /// drag in progress drops there.
+    Up {
+        at: [f64; 2],
+        count: u8,
+    },
+    /// The pixels per CSS pixel the tab renders at from now on (#15): the
+    /// page's `devicePixelRatio` and the frames of [`Context::frames`]
+    /// follow, its CSS viewport does not. 1 is the tab's own density.
+    Scale(f64),
     /// Inserted where the page's focus is; commits a composition.
     Text(String),
     Key(Chord),
@@ -1084,7 +1106,9 @@ pub trait Context: Send + Sync + 'static {
     }
 
     /// Sends a person's `input` to the tab's viewport once. Returns the
-    /// copied text for [`DriveInput::Copy`], `None` for any other input.
+    /// copied text for [`DriveInput::Copy`], the CSS cursor keyword under
+    /// the pointer for a hover ([`DriveInput::Move`] without `pressed`),
+    /// `None` for any other input.
     fn drive(
         &self,
         tab: &TabId,
@@ -1096,7 +1120,8 @@ pub trait Context: Send + Sync + 'static {
 
     /// Starts the tab's frame stream: a frame each time the page paints.
     /// One stream per tab at a time; it may refuse with
-    /// [`EngineError::Busy`] while something else streams the tab.
+    /// [`EngineError::Busy`] while something else streams the tab. Frames
+    /// follow the tab's density ([`DriveInput::Scale`]).
     fn frames(&self, tab: &TabId) -> impl Future<Output = Result<FrameStream>> + Send {
         let _ = tab;
         async { Err(EngineError::Unsupported(Capability::Drive)) }

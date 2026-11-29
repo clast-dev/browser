@@ -16,7 +16,8 @@ use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
 use objc2::{ClassType as _, MainThreadMarker, rc::Retained, runtime::NSObjectProtocol as _};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImageView, NSView, NSWindow,
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImageView, NSScreen, NSView,
+    NSWindow,
 };
 use objc2_foundation::{NSPoint, NSString};
 use objc2_web_kit::WKWebView;
@@ -142,18 +143,71 @@ fn watch_view(window: &NSWindow) -> Option<Retained<NSImageView>> {
 /// A left mouse down at the middle of `view`, through the app's event
 /// dispatch: never the window server, so nothing else sees it.
 fn send_mouse_down(view: &NSView) {
+    send_mouse(view, NSEventType::LeftMouseDown, 0.0);
+}
+
+/// A mouse event of `kind` `dx` points right of the middle of `view`, as
+/// [`send_mouse_down`]; a button event holds the button as AppKit does.
+fn send_mouse(view: &NSView, kind: NSEventType, dx: f64) {
     let window = view.window().unwrap();
     let bounds = view.bounds();
     let middle = NSPoint::new(
-        bounds.origin.x + bounds.size.width / 2.0,
+        bounds.origin.x + bounds.size.width / 2.0 + dx,
         bounds.origin.y + bounds.size.height / 2.0,
     );
     let point = view.convertPoint_toView(middle, None);
+    let pressure = if kind == NSEventType::MouseMoved {
+        0.
+    } else {
+        1.
+    };
     let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-        NSEventType::LeftMouseDown, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 1, 1, 1.,
+        kind, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 1, 1, pressure,
     )
     .unwrap();
     NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
+}
+
+/// The pixel size of a JPEG, read from its start-of-frame marker.
+fn jpeg_size(jpeg: &[u8]) -> Option<[f64; 2]> {
+    let mut at = 2;
+    while at + 9 < jpeg.len() {
+        let marker = jpeg[at + 1];
+        if (0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker) {
+            let word = |i: usize| f64::from(u16::from_be_bytes([jpeg[at + i], jpeg[at + i + 1]]));
+            return Some([word(7), word(5)]);
+        }
+        at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+    }
+    None
+}
+
+/// The pointer pad page's log line, once it satisfies `ready`; `Err` with
+/// the last one when it does not within 5 s.
+async fn pad_log(
+    env: &Env<'_>,
+    mut agent: Client,
+    tab: &Tab,
+    ready: impl Fn(&str) -> bool + Send + 'static,
+) -> (Client, Result<String, String>) {
+    let tab = tab.clone();
+    env.runtime
+        .spawn(async move {
+            let mut line = String::new();
+            for _ in 0..200 {
+                let text = agent.snapshot(&tab).await.unwrap().content.text;
+                if let Some(found) = text.lines().find(|l| l.contains("dpr ")) {
+                    line = found.trim().to_owned();
+                    if ready(&line) {
+                        return (agent, Ok(line));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            (agent, Err(line))
+        })
+        .await
+        .unwrap()
 }
 
 /// A key press through the app's event dispatch, as [`send_mouse_down`].
@@ -549,6 +603,151 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         }
     }
     println!("ok drive_a_watched_tab_and_hand_it_back");
+
+    // #15: a press, a drag and a release in the frame reach the page as one
+    // gesture, the page sees the display's density and the frames have it,
+    // and the cursor follows the page. A hover does not take the tab.
+    let pad = "data:text/html,<body style='margin:0'><div id=pad style='position:fixed;left:0;\
+               top:0;width:100vw;height:100vh;cursor:pointer;touch-action:none'></div>\
+               <p id=log style='position:fixed;left:0;bottom:0;margin:0'></p><script>\
+               let moves=0,down='',up='';\
+               const out=()=>log.textContent='dpr '+devicePixelRatio+' inner '+innerWidth+'x'+\
+               innerHeight+' moves '+moves+' down '+down+' up '+up+' end';\
+               pad.onpointerdown=e=>{pad.setPointerCapture(e.pointerId);down=e.clientX+','+e.clientY;out()};\
+               pad.onpointermove=e=>{if(e.buttons===1){moves++;out()}};\
+               pad.onpointerup=e=>{up=e.clientX+','+e.clientY;out()};\
+               setInterval(out,50)</script>";
+    // On a Retina display when the Mac has one, so the density is exercised.
+    let screens = NSScreen::screens(MainThreadMarker::new().unwrap());
+    if let Some(retina) = screens.iter().find(|s| s.backingScaleFactor() >= 2.0) {
+        let origin = retina.frame().origin;
+        native.setFrameOrigin(NSPoint::new(origin.x + 40.0, origin.y + 40.0));
+    }
+    // The first gesture lands on the layout of the frame it was aimed at:
+    // this page moves its target away at 2x, so a density applied before the
+    // press would miss it.
+    let aim = "data:text/html,<body style='margin:0'><div id=hit style='position:fixed;left:0;\
+               top:0;width:60vw;height:100vh'></div><style>@media (min-resolution:2dppx){div\
+               {left:100vw !important}}</style><p id=log style='position:fixed;bottom:0;\
+               margin:0'>dpr 0</p><script>hit.onpointerdown=()=>log.textContent=\
+               'dpr '+devicePixelRatio+' hit'</script>";
+    let (agent, navigated) = navigate(&env, agent.unwrap(), &tab, aim).await;
+    navigated.unwrap();
+    let view = wait_for(cx, "the watch view", |_| watch_view(&native)).await;
+    let (agent, line) = pad_log(&env, agent, &tab, |_| true).await;
+    line.unwrap();
+    send_mouse_down(&view);
+    send_mouse(&view, NSEventType::LeftMouseUp, 0.0);
+    let (agent, line) = pad_log(&env, agent, &tab, |line| line.contains(" hit")).await;
+    let line = line.unwrap_or_else(|last| panic!("the first press missed its target: {last}"));
+    assert!(line.contains("dpr 1 hit"), "the press landed at 1x: {line}");
+    println!("ok the_first_press_lands_on_the_layout_it_was_aimed_at");
+    env.act(cx, |shell, cx| shell.hand_back_watched(cx));
+    let mut agent = Some(agent);
+    for attempt in 0.. {
+        let (back, navigated) = navigate(&env, agent.take().unwrap(), &tab, &page("agent")).await;
+        agent = Some(back);
+        match navigated {
+            Ok(()) => break,
+            Err(_) if attempt < 80 => {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+            Err(error) => panic!("the tab was not handed back: {error}"),
+        }
+    }
+    let (agent, navigated) = navigate(&env, agent.unwrap(), &tab, pad).await;
+    navigated.unwrap();
+    let view = wait_for(cx, "the watch view", |_| watch_view(&native)).await;
+    // Let the agent's page show before the person moves over it.
+    let (agent, line) = pad_log(&env, agent, &tab, |_| true).await;
+    line.unwrap();
+    send_mouse(&view, NSEventType::MouseMoved, 0.0);
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    assert!(
+        !cx.read_entity(&env.shell, |shell, _| shell.driving()),
+        "a hover never takes the tab"
+    );
+    send_mouse_down(&view);
+    wait_for(cx, "the press to take the tab", |cx| {
+        cx.read_entity(&env.shell, |shell, _| shell.driving().then_some(()))
+    })
+    .await;
+    for dx in [10.0, 25.0, 40.0] {
+        send_mouse(&view, NSEventType::LeftMouseDragged, dx);
+    }
+    send_mouse(&view, NSEventType::LeftMouseUp, 40.0);
+    let (agent, line) = pad_log(&env, agent, &tab, |line| {
+        let released = line.split(" up ").nth(1);
+        released.is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            && !line.contains("moves 0 ")
+    })
+    .await;
+    let line = line.unwrap_or_else(|last| panic!("the drag did not reach the page: {last}"));
+    let point = |after: &str| -> f64 {
+        let at = line.split(after).nth(1).expect(after);
+        let number = at.split([',', ' ']).next().unwrap();
+        number
+            .parse()
+            .unwrap_or_else(|_| panic!("{after:?} in {line}"))
+    };
+    assert!(
+        point(" up ") > point(" down "),
+        "released right of the press: {line}"
+    );
+    // The page sees the density of the display the shell is on, and the
+    // streamed frames are at it.
+    // The density follows the first gesture, so it may still be on its way.
+    let backing = native.backingScaleFactor();
+    let want = format!("dpr {backing} ");
+    let (agent, line) = pad_log(&env, agent, &tab, move |line| line.contains(&want)).await;
+    let line = line.unwrap_or_else(|last| panic!("the page never saw {backing}x: {last}"));
+    let inner: Vec<f64> = line
+        .split(" inner ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap()
+        .split('x')
+        .map(|n| n.parse().unwrap())
+        .collect();
+    wait_for(cx, "a streamed frame at the display's density", |cx| {
+        let shown = frame(cx)?;
+        let size = jpeg_size(&shown)?;
+        (size == [inner[0] * backing, inner[1] * backing]).then_some(())
+    })
+    .await;
+    println!("ok frames at {backing}x, {inner:?} css");
+    wait_for(cx, "the page's hand cursor", |cx| {
+        send_mouse(&view, NSEventType::MouseMoved, 0.0);
+        cx.read_entity(&env.shell, |shell, _| {
+            (shell.page_cursor() == Some(gpui::CursorStyle::PointingHand)).then_some(())
+        })
+    })
+    .await;
+    env.act(cx, |shell, cx| shell.hand_back_watched(cx));
+    assert_eq!(
+        cx.read_entity(&env.shell, |shell, _| shell.page_cursor()),
+        None,
+        "the arrow is the window's once the tab is handed back"
+    );
+    println!("ok drag_cursor_and_retina_frames_in_a_driven_tab");
+    let mut agent = Some(agent);
+    for attempt in 0.. {
+        let (back, navigated) = navigate(&env, agent.take().unwrap(), &tab, &page("agent")).await;
+        agent = Some(back);
+        match navigated {
+            Ok(()) => break,
+            Err(_) if attempt < 80 => {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+            Err(error) => panic!("the tab was not handed back: {error}"),
+        }
+    }
     env.act(cx, |shell, cx| shell.stop_watching(cx));
     assert!(cx.read_entity(&env.shell, |shell, _| shell.watched().is_none()));
     println!("ok watch_a_headless_tab_follows_navigation_and_stops");

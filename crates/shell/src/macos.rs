@@ -1096,8 +1096,9 @@ impl Shell {
                     focus.focus(window, cx);
                     self.watch_view.keys_given();
                 }
-                self.watch_update(&slot, update);
-                cx.notify();
+                if self.watch_update(&slot, update) {
+                    cx.notify();
+                }
                 return;
             }
         };
@@ -1815,6 +1816,9 @@ impl Render for Shell {
                             .child(
                                 div()
                                     .id("page-area")
+                                    .when_some(self.page_cursor(), |area, cursor| {
+                                        area.cursor(cursor)
+                                    })
                                     .track_focus(&page_keys_focus)
                                     .flex_1()
                                     .min_h_0()

@@ -6261,6 +6261,109 @@ async fn a_person_types_into_a_watched_tab_and_submits_its_form() {
     agent.navigate(&tab, &page).await.unwrap();
 }
 
+/// The pixel size of a JPEG, read from its start-of-frame marker.
+fn jpeg_size(jpeg: &[u8]) -> [f64; 2] {
+    let mut at = 2;
+    while at + 9 < jpeg.len() {
+        let marker = jpeg[at + 1];
+        if (0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker) {
+            let word = |i: usize| f64::from(u16::from_be_bytes([jpeg[at + i], jpeg[at + i + 1]]));
+            return [word(7), word(5)];
+        }
+        at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+    }
+    panic!("no frame header in the JPEG");
+}
+
+/// A person's press at `from`, moves in steps, as a mouse reports them,
+/// and release at `to`.
+async fn drag(driver: &mut Client, session: &str, tab: &Tab, from: [f64; 2], to: [f64; 2]) {
+    use clast_browser_sdk::DriveInput;
+    let mut inputs = vec![DriveInput::Down {
+        x: from[0],
+        y: from[1],
+        count: 1,
+    }];
+    for step in 1..=8 {
+        let t = f64::from(step) / 8.0;
+        inputs.push(DriveInput::Move {
+            x: from[0] + (to[0] - from[0]) * t,
+            y: from[1] + (to[1] - from[1]) * t,
+            pressed: true,
+        });
+    }
+    inputs.push(DriveInput::Up {
+        x: to[0],
+        y: to[1],
+        count: 1,
+    });
+    for input in inputs {
+        driver.drive(session, tab, input).await.unwrap();
+    }
+}
+
+// #15: a person drags in a watched tab: an HTML5 draggable is dropped on its
+// zone and a pointer-captured knob follows the pointer, each as one press,
+// moves and a release; a hover reports the cursor; the frames are at 2x.
+#[tokio::test]
+async fn a_person_drags_in_a_watched_tab_and_the_frames_are_sharp() {
+    use clast_browser_sdk::{DriveInput, FrameFormat};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let tab = agent
+        .open_tab(Some(&format!("{base}/drive-pointer.html")))
+        .await
+        .unwrap();
+    let watcher = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let still = frame_as(&mut watch, FrameFormat::Png).await;
+    let css = still.css_size.expect("the viewport size");
+
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    // The card spans 20..100 x 20..60, its zone 200..320 x 20..100; the
+    // knob 20..60 x 120..160 moves by (+60, +10).
+    drag(&mut driver, &session, &tab, [60.0, 40.0], [260.0, 60.0]).await;
+    // The display's density follows the first gesture, as the shell sends
+    // it, so that gesture lands on the layout it was aimed at.
+    let retina = DriveInput::Scale { scale: 2.0 };
+    driver.drive(&session, &tab, retina).await.unwrap();
+    drag(&mut driver, &session, &tab, [40.0, 140.0], [100.0, 150.0]).await;
+    let log = pointer_log(&mut agent, &tab).await;
+    assert_eq!(log, "dragstart | dropped card | knob 80px,130px");
+
+    // Streamed frames come at 2x pixels once the button is up, and the
+    // viewport's CSS size is what it was.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let streamed = frame_as(&mut watch, FrameFormat::Jpeg).await;
+        assert_eq!(streamed.css_size, Some(css));
+        if jpeg_size(&streamed.image) == [css[0] * 2.0, css[1] * 2.0] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no frame at 2x");
+    }
+
+    // The cursor over a link, a field, a plain box and the page's own.
+    let mut cursors = Vec::new();
+    for at in [
+        [30.0, 212.0],
+        [100.0, 252.0],
+        [100.0, 292.0],
+        [100.0, 332.0],
+    ] {
+        cursors.push(driver.drive_hover(&session, &tab, at).await.unwrap());
+    }
+    assert_eq!(cursors, ["pointer", "text", "default", "crosshair"]);
+    driver.drive_end(&session, &tab).await.unwrap();
+}
+
 /// Waits until `tab` shows `url`, the form's submission.
 async fn until_url(agent: &mut Client, tab: &Tab, url: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);

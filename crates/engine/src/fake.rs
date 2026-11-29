@@ -159,6 +159,8 @@ pub struct FakeContext {
     log: Option<KeyLog>,
     /// A [`DrivingEngine`]'s: it takes screenshots and streams frames.
     shows: bool,
+    /// Whether the one refusal of a release ([`FakeContext::drive`]) is used.
+    refused: std::sync::atomic::AtomicBool,
 }
 
 impl Default for FakeContext {
@@ -169,6 +171,7 @@ impl Default for FakeContext {
             lifecycle: TabLifecycle::default(),
             log: None,
             shows: false,
+            refused: Default::default(),
         }
     }
 }
@@ -763,12 +766,36 @@ impl Context for FakeContext {
     /// Only a driving context: logs `drive_click t1 x,y count`,
     /// `drive_wheel t1 x,y dx,dy`, `drive_text t1 <text>` or
     /// `drive_key t1 <code>`, `drive_compose t1 <text>`, `drive_paste t1
-    /// <text>` or `drive_copy t1 <cut>`. A copy copies `fake selection`.
+    /// <text>` or `drive_copy t1 <cut>`; `drive_scale t1 <scale>`,
+    /// `drive_down t1 x,y count`,
+    /// `drive_move t1 x,y <pressed>` and `drive_up t1 x,y count`. A copy
+    /// copies `fake selection`; a hover's cursor is `pointer`. A tab whose
+    /// URL contains `refuse-once` refuses the first cleanup `up` (count 0) or
+    /// `scale` 1 it gets.
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Option<String>> {
         if !self.shows {
             return Err(EngineError::Unsupported(Capability::Drive));
         }
-        self.with_page(tab, |_| ())?;
+        let refuses = self.with_page(tab, |page| {
+            page.history[page.index].0.contains("refuse-once")
+        })?;
+        // A tab whose URL contains `refuse-once` refuses the first cleanup
+        // release or density restore it is sent, as a page behind a dialog
+        // does.
+        if refuses
+            && (matches!(input, DriveInput::Up { count: 0, .. })
+                || matches!(input, DriveInput::Scale(scale) if *scale == 1.0))
+            && !self
+                .refused
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(EngineError::Engine("refused once".into()));
+        }
+        // That tab's cleanup release takes its time, so a test can tell
+        // whether other input waits for it.
+        if refuses && matches!(input, DriveInput::Up { count: 0, .. }) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         let mut copied = None;
         let line = match input {
             DriveInput::Click { at, count } => {
@@ -778,6 +805,19 @@ impl Context for FakeContext {
                 "drive_wheel {} {},{} {},{}",
                 tab.0, at[0], at[1], delta[0], delta[1]
             ),
+            DriveInput::Down { at, count } => {
+                format!("drive_down {} {},{} {count}", tab.0, at[0], at[1])
+            }
+            DriveInput::Move { at, pressed } => {
+                if !pressed {
+                    copied = Some("pointer".to_owned());
+                }
+                format!("drive_move {} {},{} {pressed}", tab.0, at[0], at[1])
+            }
+            DriveInput::Up { at, count } => {
+                format!("drive_up {} {},{} {count}", tab.0, at[0], at[1])
+            }
+            DriveInput::Scale(scale) => format!("drive_scale {} {scale}", tab.0),
             DriveInput::Text(text) => format!("drive_text {} {text}", tab.0),
             DriveInput::Key(chord) => format!("drive_key {} {}", tab.0, chord.key.code),
             DriveInput::Compose(text) => format!("drive_compose {} {text}", tab.0),
