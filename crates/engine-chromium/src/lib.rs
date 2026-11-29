@@ -395,7 +395,8 @@ const FIELD_VALUE: &str = "function () {
 pub struct LaunchOptions {
     /// Run without Chromium's sandbox, for kernels that block it.
     pub no_sandbox: bool,
-    /// Deadline for each CDP reply.
+    /// Deadline for each CDP reply. The launch probe waits at least
+    /// [`CALL_TIMEOUT`], since a cold start can be slow.
     pub call_timeout: Duration,
     /// Viewport of new tabs in CSS pixels; Chromium's default (800×600)
     /// when unset.
@@ -450,10 +451,17 @@ impl Chromium {
     pub async fn launch(executable: &Path, opts: &LaunchOptions) -> Result<Self> {
         let browser = Browser::launch(executable, opts)
             .map_err(|e| EngineError::Engine(format!("launch {}: {e}", executable.display())))?;
-        // First round trip proves the pipe works before anyone connects.
+        // First round trip proves the pipe works before anyone connects. A
+        // cold start on a loaded machine can take seconds, so a short call
+        // timeout (meant for page calls) does not apply to it.
         browser
             .cdp
-            .call(None, "Browser.getVersion", json!({}))
+            .call_within(
+                None,
+                "Browser.getVersion",
+                json!({}),
+                opts.call_timeout.max(CALL_TIMEOUT),
+            )
             .await
             .map_err(engine)?;
         Ok(Self { browser })
@@ -5011,6 +5019,22 @@ mod tests {
             assert!(Instant::now() < deadline, "the partial copy stayed");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// A call timeout shorter than a cold start does not fail the launch:
+    /// it is for page calls, not the launch probe.
+    #[tokio::test]
+    async fn a_short_call_timeout_does_not_fail_the_launch() {
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            call_timeout: Duration::from_millis(1),
+            ..LaunchOptions::default()
+        };
+        Chromium::launch(&exe, &opts).await.unwrap();
     }
 
     /// A chord whose key opens a dialog releases its keys once the dialog
