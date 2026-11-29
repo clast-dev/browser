@@ -51,22 +51,78 @@ enum Input {
     Taking(Pending),
     /// A take failed while a button or key was down: its drags and
     /// release are swallowed too.
-    Draining {
-        left: bool,
-        right: bool,
-        keys: Vec<u16>,
-    },
+    Draining(Held),
     Held,
+}
+
+/// Buttons (one bit per AppKit button number) and key codes swallowed
+/// down and not yet released.
+#[derive(Default)]
+struct Held {
+    buttons: u32,
+    keys: Vec<u16>,
+}
+
+impl Held {
+    fn is_empty(&self) -> bool {
+        self.buttons == 0 && self.keys.is_empty()
+    }
+
+    fn merge(&mut self, other: Held) {
+        self.buttons |= other.buttons;
+        for key in other.keys {
+            if !self.keys.contains(&key) {
+                self.keys.push(key);
+            }
+        }
+    }
+
+    /// Records a swallowed press of `event`, or forgets a released one;
+    /// true when `event` continues or releases one held here.
+    fn track(&mut self, event: &NSEvent) -> bool {
+        match press(event) {
+            Some((bit, Phase::Down)) => {
+                self.buttons |= bit;
+                false
+            }
+            Some((bit, Phase::Drag)) => self.buttons & bit != 0,
+            Some((bit, Phase::Up)) => {
+                let held = self.buttons & bit != 0;
+                self.buttons &= !bit;
+                held
+            }
+            None => track_key(&mut self.keys, event),
+        }
+    }
+}
+
+enum Phase {
+    Down,
+    Drag,
+    Up,
+}
+
+/// The button bit and phase of a mouse button event.
+fn press(event: &NSEvent) -> Option<(u32, Phase)> {
+    use NSEventType as T;
+    let phase = match event.r#type() {
+        T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown => Phase::Down,
+        T::LeftMouseDragged | T::RightMouseDragged | T::OtherMouseDragged => Phase::Drag,
+        T::LeftMouseUp | T::RightMouseUp | T::OtherMouseUp => Phase::Up,
+        _ => return None,
+    };
+    let number = u32::try_from(event.buttonNumber()).unwrap_or(0).min(31);
+    Some((1 << number, phase))
 }
 
 struct Pending {
     page: Retained<NSView>,
     events: Vec<Retained<NSEvent>>,
-    left: bool,
-    right: bool,
+    /// The presses whose events wait in `events`.
+    held: Held,
+    /// Presses of an earlier failed take, swallowed and never replayed.
+    drain: Held,
     clicked: bool,
-    /// Key codes swallowed down and not yet released.
-    keys: Vec<u16>,
 }
 
 /// Records a swallowed key-down in `keys`, or forgets a released key;
@@ -167,9 +223,14 @@ impl Showing {
                                 // from the page, which never saw it go down.
                                 let next = match state.replace(Input::Watching) {
                                     Input::Taking(Pending {
-                                        left, right, keys, ..
-                                    }) if left || right || !keys.is_empty() => {
-                                        Input::Draining { left, right, keys }
+                                        held, mut drain, ..
+                                    }) => {
+                                        drain.merge(held);
+                                        if drain.is_empty() {
+                                            Input::Watching
+                                        } else {
+                                            Input::Draining(drain)
+                                        }
                                     }
                                     _ => Input::Watching,
                                 };
@@ -229,6 +290,9 @@ impl Showing {
             | NSEventMask::RightMouseDown
             | NSEventMask::RightMouseUp
             | NSEventMask::RightMouseDragged
+            | NSEventMask::OtherMouseDown
+            | NSEventMask::OtherMouseUp
+            | NSEventMask::OtherMouseDragged
             | NSEventMask::ScrollWheel
             | NSEventMask::KeyDown
             | NSEventMask::KeyUp
@@ -259,21 +323,29 @@ impl Showing {
                     .modifierFlags()
                     .contains(NSEventModifierFlags::Command);
             if shortcut {
+                // A shortcut such as ⌘L may move the focus off the page:
+                // only keys the page still has focus for wait for it.
+                if let Input::Taking(pending) = &mut *input {
+                    pending.clicked = false;
+                }
                 return false;
             }
-            if let Input::Draining { left, right, keys } = &mut *input {
-                let swallowed = match kind {
-                    NSEventType::LeftMouseDragged => *left,
-                    NSEventType::RightMouseDragged => *right,
-                    NSEventType::LeftMouseUp => std::mem::take(left),
-                    NSEventType::RightMouseUp => std::mem::take(right),
-                    NSEventType::KeyUp => track_key(keys, event),
-                    _ => false,
+            // The rest of a failed take's presses never reach the page,
+            // also while another take waits.
+            let releases = matches!(press(event), Some((_, Phase::Drag | Phase::Up)))
+                || kind == NSEventType::KeyUp;
+            if releases {
+                let drain = match &mut *input {
+                    Input::Draining(drain) => Some(drain),
+                    Input::Taking(pending) => Some(&mut pending.drain),
+                    _ => None,
                 };
-                if !*left && !*right && keys.is_empty() {
-                    *input = Input::Watching;
-                }
-                if swallowed {
+                if let Some(drain) = drain
+                    && drain.track(event)
+                {
+                    if matches!(&*input, Input::Draining(drain) if drain.is_empty()) {
+                        *input = Input::Watching;
+                    }
                     return true;
                 }
             }
@@ -286,51 +358,46 @@ impl Showing {
                 return inside;
             }
             match &mut *input {
-                Input::Watching | Input::Draining { .. } => {
-                    let takes = match kind {
-                        NSEventType::LeftMouseDown | NSEventType::RightMouseDown => inside(),
-                        NSEventType::KeyDown => focused(&window, &page),
-                        _ => false,
+                Input::Watching | Input::Draining(_) => {
+                    let pressed = matches!(press(event), Some((_, Phase::Down)));
+                    let takes = if pressed {
+                        inside()
+                    } else {
+                        kind == NSEventType::KeyDown && focused(&window, &page)
                     };
                     if !takes || commands.send(Control::Take).is_err() {
                         return false;
                     }
-                    let mut keys = Vec::new();
-                    track_key(&mut keys, event);
-                    let pending = Pending {
-                        keys,
+                    let drain = match std::mem::replace(&mut *input, Input::Watching) {
+                        Input::Draining(drain) => drain,
+                        _ => Held::default(),
+                    };
+                    let mut held = Held::default();
+                    held.track(event);
+                    *input = Input::Taking(Pending {
                         page,
                         events: vec![event.retain()],
-                        left: kind == NSEventType::LeftMouseDown,
-                        right: kind == NSEventType::RightMouseDown,
-                        clicked: matches!(
-                            kind,
-                            NSEventType::LeftMouseDown | NSEventType::RightMouseDown
-                        ),
-                    };
-                    *input = Input::Taking(pending);
+                        held,
+                        drain,
+                        clicked: pressed,
+                    });
                     true
                 }
                 Input::Taking(pending) => {
-                    let belongs = match kind {
-                        NSEventType::LeftMouseDown | NSEventType::RightMouseDown => {
+                    let belongs = match press(event) {
+                        Some((bit, Phase::Down)) => {
                             let inside = inside();
                             pending.clicked = inside;
-                            if kind == NSEventType::LeftMouseDown {
-                                pending.left = inside;
-                            } else {
-                                pending.right = inside;
+                            if !inside {
+                                pending.held.buttons &= !bit;
                             }
                             inside
                         }
-                        NSEventType::LeftMouseDragged => pending.left,
-                        NSEventType::RightMouseDragged => pending.right,
-                        NSEventType::LeftMouseUp => std::mem::take(&mut pending.left),
-                        NSEventType::RightMouseUp => std::mem::take(&mut pending.right),
-                        _ => pending.clicked || focused(&window, &page),
+                        Some((bit, _)) => pending.held.buttons & bit != 0,
+                        None => pending.clicked || focused(&window, &page),
                     };
                     if belongs {
-                        track_key(&mut pending.keys, event);
+                        pending.held.track(event);
                         pending.events.push(event.retain());
                     }
                     belongs
