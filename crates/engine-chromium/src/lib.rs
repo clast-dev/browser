@@ -292,11 +292,15 @@ const CURSOR_AT: &str = "((x, y) => {
         }
         const frame = el.contentDocument;
         if (!frame?.documentElement) break;
-        // The frame's own viewport starts inside its border and padding.
+        // The frame's own viewport starts inside its border and padding;
+        // over those the cursor is the frame element's.
         const box = el.getBoundingClientRect();
         const pad = style(el);
-        x -= box.left + el.clientLeft + parseFloat(pad.paddingLeft);
-        y -= box.top + el.clientTop + parseFloat(pad.paddingTop);
+        const inX = x - (box.left + el.clientLeft + parseFloat(pad.paddingLeft));
+        const inY = y - (box.top + el.clientTop + parseFloat(pad.paddingTop));
+        const view = frame.defaultView;
+        if (inX < 0 || inY < 0 || inX >= view.innerWidth || inY >= view.innerHeight) break;
+        [x, y] = [inX, inY];
         doc = frame;
         roots.length = 0;
         el = doc.elementFromPoint(x, y);

@@ -92,6 +92,13 @@ async fn a_hover_reports_the_cursor_over_a_link_a_field_text_and_the_pages_own()
     assert_eq!(hover([500.0, 500.0]).await, "default", "the page's blank");
     // #91: the element under the point, not its frame or shadow host.
     assert_eq!(hover([400.0, 263.0]).await, "pointer", "a link in a frame");
+    // Over the frame's border and padding, the frame element's own.
+    assert_eq!(hover([400.0, 242.0]).await, "crosshair", "a frame's border");
+    assert_eq!(
+        hover([400.0, 246.5]).await,
+        "crosshair",
+        "a frame's padding"
+    );
     assert_eq!(
         hover([400.0, 315.0]).await,
         "pointer",
