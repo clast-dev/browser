@@ -49,11 +49,12 @@ const TAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 enum Input {
     Watching,
     Taking(Pending),
-    /// A take failed while a button was down: its drags and release are
-    /// swallowed too.
+    /// A take failed while a button or key was down: its drags and
+    /// release are swallowed too.
     Draining {
         left: bool,
         right: bool,
+        keys: Vec<u16>,
     },
     Held,
 }
@@ -64,6 +65,33 @@ struct Pending {
     left: bool,
     right: bool,
     clicked: bool,
+    /// Key codes swallowed down and not yet released.
+    keys: Vec<u16>,
+}
+
+/// Records a swallowed key-down in `keys`, or forgets a released key;
+/// true when `event` releases one of them.
+fn track_key(keys: &mut Vec<u16>, event: &NSEvent) -> bool {
+    let kind = event.r#type();
+    // AppKit raises on `keyCode` for any event but a key's.
+    if !matches!(kind, NSEventType::KeyDown | NSEventType::KeyUp) {
+        return false;
+    }
+    let code = event.keyCode();
+    match kind {
+        NSEventType::KeyDown => {
+            if !keys.contains(&code) {
+                keys.push(code);
+            }
+            false
+        }
+        NSEventType::KeyUp => {
+            let held = keys.contains(&code);
+            keys.retain(|&k| k != code);
+            held
+        }
+        _ => false,
+    }
 }
 
 impl Showing {
@@ -138,8 +166,10 @@ impl Showing {
                                 // The rest of a swallowed press stays away
                                 // from the page, which never saw it go down.
                                 let next = match state.replace(Input::Watching) {
-                                    Input::Taking(Pending { left, right, .. }) if left || right => {
-                                        Input::Draining { left, right }
+                                    Input::Taking(Pending {
+                                        left, right, keys, ..
+                                    }) if left || right || !keys.is_empty() => {
+                                        Input::Draining { left, right, keys }
                                     }
                                     _ => Input::Watching,
                                 };
@@ -231,15 +261,16 @@ impl Showing {
             if shortcut {
                 return false;
             }
-            if let Input::Draining { left, right } = &mut *input {
+            if let Input::Draining { left, right, keys } = &mut *input {
                 let swallowed = match kind {
                     NSEventType::LeftMouseDragged => *left,
                     NSEventType::RightMouseDragged => *right,
                     NSEventType::LeftMouseUp => std::mem::take(left),
                     NSEventType::RightMouseUp => std::mem::take(right),
+                    NSEventType::KeyUp => track_key(keys, event),
                     _ => false,
                 };
-                if !*left && !*right {
+                if !*left && !*right && keys.is_empty() {
                     *input = Input::Watching;
                 }
                 if swallowed {
@@ -264,7 +295,10 @@ impl Showing {
                     if !takes || commands.send(Control::Take).is_err() {
                         return false;
                     }
+                    let mut keys = Vec::new();
+                    track_key(&mut keys, event);
                     let pending = Pending {
+                        keys,
                         page,
                         events: vec![event.retain()],
                         left: kind == NSEventType::LeftMouseDown,
@@ -296,6 +330,7 @@ impl Showing {
                         _ => pending.clicked || focused(&window, &page),
                     };
                     if belongs {
+                        track_key(&mut pending.keys, event);
                         pending.events.push(event.retain());
                     }
                     belongs
