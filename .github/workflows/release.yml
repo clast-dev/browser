@@ -1,0 +1,281 @@
+name: Release
+
+# Manual only: Actions → Release → Run workflow, on main. Nothing publishes on
+# push, tag or schedule. docs/releases.md explains the channels and secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'preview: ad-hoc signed prerelease v<version>-preview.<sha>. release: Developer ID signed and notarized v<version> (needs the Apple secrets).'
+        type: choice
+        options: [preview, release]
+        default: preview
+      draft:
+        description: 'Leave the GitHub Release as a draft instead of publishing it'
+        type: boolean
+        default: false
+
+# One release at a time; never cancel one halfway through publishing.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: prepare
+    runs-on: forge-ubuntu
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      label: ${{ steps.plan.outputs.label }}
+      tag: ${{ steps.plan.outputs.tag }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run the Release workflow from main, not ${GITHUB_REF}"
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Version, tag and checks
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          # Cargo.toml's [workspace.package] version is the one version source.
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          [ -n "$version" ] || { echo "::error::No [workspace.package] version in Cargo.toml"; exit 1; }
+          case "$CHANNEL" in
+            preview) label="$version-preview.$(git rev-parse --short HEAD)" ;;
+            release) label="$version" ;;
+          esac
+          tag="v$label"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Tag $tag already exists. Bump the version in Cargo.toml by PR for a new release."
+            exit 1
+          fi
+          # Release only a commit whose CI passed; this does not rerun it.
+          for check in test licenses; do
+            conclusion=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=$check" \
+              --jq '[.check_runs[] | select(.app.slug == "github-actions")] | sort_by(.completed_at) | last | .conclusion // "missing"')
+            if [ "$conclusion" != success ]; then
+              echo "::error::CI job '$check' on $sha is '$conclusion'. Release a commit whose CI passed."
+              exit 1
+            fi
+          done
+          {
+            echo "version=$version"
+            echo "label=$label"
+            echo "tag=$tag"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag from $sha" >> "$GITHUB_STEP_SUMMARY"
+
+  macos:
+    name: macos
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CLAST_BROWSER_CACHE: ${{ github.workspace }}/.browser-cache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup Rust
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
+          cargo --version
+
+      - name: Restore Cargo registry and build outputs
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+            .browser-cache
+          key: browser-release-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      # Linux CI never compiles the macOS-gated crates, so test them here.
+      - name: Native macOS tests
+        run: cargo test --locked -p clast-browser-shell -p clast-browser-engine-webkit -p clast-browser-view
+
+      - name: Developer ID identity and notary credentials
+        if: inputs.channel == 'release'
+        env:
+          P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          for name in P12_BASE64 P12_PASSWORD NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER; do
+            if [ -z "${!name}" ]; then
+              echo "::error::The release channel needs the Apple signing secrets (docs/releases.md); $name is empty. Use the preview channel until they exist."
+              exit 1
+            fi
+          done
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          keychain_password=$(openssl rand -hex 24)
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n1)
+          [ -n "$identity" ] || { echo "::error::No Developer ID Application identity in the imported certificate"; exit 1; }
+          key="$RUNNER_TEMP/notary-key.p8"
+          printf '%s' "$NOTARY_KEY" > "$key"
+          xcrun notarytool store-credentials clast-browser-release \
+            --key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --keychain "$keychain"
+          rm -f "$key"
+          {
+            echo "CLAST_BROWSER_SIGN_IDENTITY=$identity"
+            echo "CLAST_BROWSER_NOTARY_PROFILE=clast-browser-release"
+          } >> "$GITHUB_ENV"
+
+      - name: Build, package and check the app
+        env:
+          LABEL: ${{ needs.prepare.outputs.label }}
+        run: scripts/release-package.sh macos "$LABEL" dist
+
+      - name: Remove the signing keychain
+        if: always() && inputs.channel == 'release'
+        run: security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-macos
+          path: dist/
+          if-no-files-found: error
+
+  linux:
+    name: linux
+    needs: prepare
+    runs-on: forge-ubuntu
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup Rust
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
+          cargo --version
+
+      - name: Build, package and check the CLI
+        env:
+          LABEL: ${{ needs.prepare.outputs.label }}
+        run: |
+          scripts/release-package.sh linux "$LABEL" dist
+          echo "Linux build glibc: $(ldd --version | head -n1)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-linux
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: [prepare, macos, linux]
+    runs-on: forge-ubuntu
+    timeout-minutes: 10
+    # The only job that can write: it creates the tag and the GitHub Release.
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums and notes
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          cd dist
+          [ "$(ls | wc -l)" -eq 2 ] || { echo "::error::Expected 2 assets, got: $(ls)"; exit 1; }
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          cd ..
+          {
+            if [ "$CHANNEL" = preview ]; then
+              echo "**Preview build of $SHA.** The macOS app is ad-hoc signed, not notarized: Gatekeeper blocks it on first open. To run it anyway, unzip it, move it to /Applications and run \`xattr -dr com.apple.quarantine \"/Applications/Clast Browser.app\"\`."
+              echo
+            fi
+            echo "- \`Clast-Browser-*-macos-arm64.zip\`: the Mac app (Apple silicon, macOS 13 or later), with \`clast-browser\` inside \`Contents/MacOS\`."
+            echo "- \`clast-browser-*-linux-x86_64.tar.gz\`: the \`clast-browser\` command for x86_64 Linux (service, MCP server and CLI)."
+            echo "- Both download their pinned browser engine on first start. Verify downloads with \`SHA256SUMS\`."
+            echo
+            # The CHANGELOG section for this version, without its heading.
+            awk -v v="$VERSION" '$0 ~ "^## " v "( |$)" {on=1; next} /^## / {on=0} on' CHANGELOG.md
+          } > notes.md
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          CHANNEL: ${{ inputs.channel }}
+          KEEP_DRAFT: ${{ inputs.draft }}
+        run: |
+          # Drafts are visible only to a token that can write, so check here.
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::A release named $TAG already exists (perhaps a draft). Delete it or bump the version."
+            exit 1
+          fi
+          flags=()
+          [ "$CHANNEL" = preview ] && flags+=(--prerelease)
+          # Upload to a draft first, so a failed upload never leaves a public
+          # release with missing assets.
+          gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" --draft --target "$SHA" \
+            --title "Clast Browser $TAG" --notes-file notes.md "${flags[@]}"
+          uploaded=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
+          [ "$uploaded" -eq 3 ] || { echo "::error::Release $TAG has $uploaded assets, expected 3; it stays a draft."; exit 1; }
+          if [ "$KEEP_DRAFT" != true ]; then
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
+          fi
+          url=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json url --jq .url)
+          echo "Release: $url" >> "$GITHUB_STEP_SUMMARY"

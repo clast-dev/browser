@@ -11,7 +11,10 @@
 # clast-browser beside itself in Contents/MacOS and starts `clast-browser
 # serve` for auto-start. The
 # third-party notices go to Contents/Resources. The app is ad-hoc signed for
-# local use only; see the shell README for what distribution would need.
+# local use only, unless CLAST_BROWSER_SIGN_IDENTITY names a Developer ID
+# Application identity in the keychain: then every executable is signed with
+# it, the hardened runtime and a secure timestamp, ready for notarization
+# (scripts/release-package.sh).
 # Installing also links ~/.local/bin/clast-browser to the installed
 # `clast-browser`, the path Settings > Agents registers with Claude Code and
 # Codex, so updating the app updates what agents run.
@@ -145,12 +148,17 @@ cat >"$app/Contents/Info.plist" <<EOF
 EOF
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
+identity=${CLAST_BROWSER_SIGN_IDENTITY:--}
+sign=(codesign --force --sign "$identity")
+# Notarization requires the hardened runtime and a timestamp on every
+# executable; ad-hoc signatures can carry neither.
+[ "$identity" = - ] || sign+=(--options runtime --timestamp)
 # Sign the nested executables before the bundle that seals them.
-codesign --force --sign - "$app/Contents/MacOS/clast-browser"
-codesign --force --sign - "$app/Contents/MacOS/clast-browserd"
-codesign --force --sign - "$app/Contents/MacOS/login-clast-browser"
+"${sign[@]}" "$app/Contents/MacOS/clast-browser"
+"${sign[@]}" "$app/Contents/MacOS/clast-browserd"
+"${sign[@]}" "$app/Contents/MacOS/login-clast-browser"
 # The main executable, clast-browser-shell, is signed with the bundle.
-codesign --force --sign - "$app"
+"${sign[@]}" "$app"
 codesign --verify --strict "$app"
 echo "wrote $PWD/$app"
 

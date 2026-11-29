@@ -1,0 +1,85 @@
+# Releases
+
+Releases are manual. Nothing publishes on a push, a tag or a schedule: a
+maintainer runs **Actions → Release → Run workflow** on `main`
+(`.github/workflows/release.yml`).
+
+## What a release contains
+
+| Asset                                    | Contents                                                                                       |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `Clast-Browser-<label>-macos-arm64.zip`  | `Clast Browser.app` for Apple silicon, macOS 13 or later, built by `scripts/mac-app.sh`.        |
+| `clast-browser-<label>-linux-x86_64.tar.gz` | The `clast-browser` command (service, MCP server, CLI), `LICENSE`, `NOTICE`, third-party notices. |
+| `SHA256SUMS`                             | SHA-256 of both.                                                                               |
+
+Both download their pinned browser engine on first start; no engine ships in
+an asset. The Linux binary links the glibc of the `forge-ubuntu` runner, which
+the run's summary names. Linux arm64 and a standalone macOS CLI are not built
+yet: neither has a native test run behind it.
+
+## Channels
+
+- **preview** (default): tag `v<version>-preview.<short sha>`, a GitHub
+  prerelease. The app is ad-hoc signed, so Gatekeeper blocks it on first
+  open; the release notes give the `xattr` step to run it anyway. Use it for
+  people who know they are running a test build.
+- **release**: tag `v<version>`. The app is signed with a Developer ID
+  Application certificate and the hardened runtime, notarized and stapled.
+  The run fails before building when any Apple secret below is missing.
+
+`<version>` is `[workspace.package] version` in `Cargo.toml`, the only version
+source. Bump it, and add its `CHANGELOG.md` section, by PR before a release
+run; the release notes include the section whose heading starts with
+`## <version>`.
+
+Tick **draft** to keep the GitHub Release as a draft for review; publish it
+from the Releases page. The tag is created when the release is published.
+
+## What a run checks
+
+1. It runs from `main` only, one release at a time.
+2. The tag and any release (draft included) with that name must not exist.
+3. CI's `test` and `licenses` jobs passed on the commit. The run does not
+   repeat them.
+4. The macOS job runs the native tests of `crates/shell`,
+   `crates/engine-webkit` and `crates/view`, which Linux CI never compiles.
+5. `scripts/release-package.sh` builds each asset from a clean tree, unpacks
+   it again and checks that the packaged `clast-browser --version` names the
+   commit. It verifies the app's signature, and for the release channel the
+   stapled ticket and a Gatekeeper assessment.
+6. Assets go to a draft first; it is published only when all three are there.
+
+Run the packaging locally the same way:
+
+```sh
+scripts/release-package.sh macos 0.1.0-local dist   # on an Apple silicon Mac
+scripts/release-package.sh linux 0.1.0-local dist   # on x86_64 Linux
+```
+
+## Signing secrets (release channel)
+
+Repository secrets, under **Settings → Secrets and variables → Actions**.
+They need an Apple Developer Program membership.
+
+| Secret                            | Value                                                                                   |
+| --------------------------------- | --------------------------------------------------------------------------------------- |
+| `APPLE_DEVELOPER_ID_P12_BASE64`   | The Developer ID Application certificate and its private key, exported as `.p12`, base64. |
+| `APPLE_DEVELOPER_ID_P12_PASSWORD` | The `.p12` export password.                                                              |
+| `APPLE_NOTARY_KEY_P8`             | An App Store Connect API key (`.p8` contents) with the Developer role.                  |
+| `APPLE_NOTARY_KEY_ID`             | That key's ID.                                                                          |
+| `APPLE_NOTARY_ISSUER_ID`          | The team's issuer ID from App Store Connect → Users and Access → Integrations.         |
+
+The macOS job imports them into a temporary keychain and deletes it at the end.
+Locally, set `CLAST_BROWSER_SIGN_IDENTITY` to the identity's name and
+`CLAST_BROWSER_NOTARY_PROFILE` to a `xcrun notarytool store-credentials`
+profile before running `scripts/release-package.sh macos`.
+
+Before the first release-channel run, check on a Mac that a hardened-runtime
+build's service still starts its downloaded Chromium: the hardened runtime
+has never been exercised here.
+
+## Cost
+
+The macOS job runs on a GitHub-hosted `macos-15` runner. While the repository
+is private, its minutes count against the account's Actions allowance at the
+macOS rate; public repositories run it free.
