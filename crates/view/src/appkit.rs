@@ -51,6 +51,7 @@ pub struct AppKitHost {
     events: Option<broadcast::Receiver<ViewEvent>>,
     task: tokio::task::JoinHandle<clast_browser_sdk::Result<()>>,
     workspace: Option<String>,
+    store: Option<StoreId>,
 }
 
 /// What the views send themselves rather than through the engine: pointer
@@ -129,6 +130,7 @@ impl AppKitHost {
                 events: Some(receiver),
                 task,
                 workspace,
+                store,
             })
         }
     }
@@ -146,6 +148,11 @@ impl AppKitHost {
     /// The id of the workspace this hosts, which is its session's id.
     pub fn workspace(&self) -> Option<&str> {
         self.workspace.as_deref()
+    }
+
+    /// The persistent store explicitly selected when this host connected.
+    pub fn store_id(&self) -> Option<StoreId> {
+        self.store
     }
 
     /// Take the lifecycle receiver once. It buffers up to 64 events from

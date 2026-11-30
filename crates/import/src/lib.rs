@@ -440,12 +440,23 @@ fn chrome_time(micros: i64) -> Option<SystemTime> {
     }
 }
 
-/// `domain` is `site` or one of its subdomains.
+/// `domain` is `site` or one of its subdomains. Loopback names and IP
+/// addresses are matched by host only.
 fn in_site(domain: &str, site: &str) -> bool {
-    domain.eq_ignore_ascii_case(site)
-        || domain.len() > site.len()
-            && domain.as_bytes()[domain.len() - site.len() - 1] == b'.'
-            && domain[domain.len() - site.len()..].eq_ignore_ascii_case(site)
+    if domain.eq_ignore_ascii_case(site) {
+        return true;
+    }
+    if site.eq_ignore_ascii_case("localhost")
+        || site
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+    {
+        return false;
+    }
+    domain.len() > site.len()
+        && domain.as_bytes()[domain.len() - site.len() - 1] == b'.'
+        && domain[domain.len() - site.len()..].eq_ignore_ascii_case(site)
 }
 
 /// `https://a.example.com:8443/` → `a.example.com`.
@@ -469,6 +480,10 @@ mod tests {
         assert!(!in_site("badexample.com", "example.com"));
         assert!(!in_site("example.com.evil", "example.com"));
         assert!(!in_site("com", "example.com"));
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            assert!(in_site(host, host));
+            assert!(!in_site(&format!("child.{host}"), host));
+        }
     }
 
     #[test]
