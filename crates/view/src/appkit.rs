@@ -371,8 +371,10 @@ impl Drop for AppKitHost {
     }
 }
 
-/// How long a new tab's login form waits for its service tab.
-const EARLY_FORM_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a new tab's login form waits for its service tab: longer than
+/// opening a WebKit tab may take (its navigation times out at 30 s), since
+/// the page reports a form that stays shown only once.
+const EARLY_FORM_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Hand the person's sign-ins and login forms to the app as
 /// [`ViewEvent::SignedIn`] and [`ViewEvent::LoginForm`], under the service

@@ -219,6 +219,25 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     eval(run_loop, &view, "login.hidden = false; 'ok'");
     let (_, back) = next_form(run_loop, &mut logins).expect("the form was reported again");
     assert!(back.shown);
+
+    // A new address while the form shows is reported with the form.
+    eval(run_loop, &view, "location.hash = 'step-2'; 'ok'");
+    let (_, moved) = next_form(run_loop, &mut logins).expect("the new address was reported");
+    assert!(moved.shown);
+    assert_eq!(
+        moved.page,
+        format!("{}#step-2", fixture_url("sign-in.html"))
+    );
+
+    // A page that changes its DOM every 100 ms does not postpone the check.
+    eval(
+        run_loop,
+        &view,
+        "setInterval(() => done.textContent = Date.now(), 100); \
+         login.hidden = true; 'ok'",
+    );
+    let (_, busy) = next_form(run_loop, &mut logins).expect("the busy page reported its form");
+    assert!(!busy.shown);
     println!("a_saved_login_fills_the_form passed");
     window.close();
 }

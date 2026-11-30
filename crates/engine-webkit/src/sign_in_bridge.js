@@ -111,21 +111,30 @@
     field.getClientRects().length > 0);
 
   // Tell the app when a login form shows and when it goes away, as when a
-  // single-page app swaps its sign-in view in and out.
+  // single-page app swaps its sign-in view in and out, and again when the
+  // page's address changes while it shows: the app offers it on that page.
   let shown = false;
+  let page = '';
   const look = () => {
     const now = Boolean(fillable());
-    if (now !== shown) {
+    if (now !== shown || (now && location.href !== page)) {
       handler.postMessage(JSON.stringify({ kind: 'form', page: location.href, shown: now }));
     }
     shown = now;
+    page = location.href;
   };
+  // At most one check per 250 ms: a page that changes its DOM all the time
+  // must not postpone it forever.
   let pending = 0;
   const later = () => {
-    clearTimeout(pending);
-    pending = setTimeout(look, 250);
+    pending ||= setTimeout(() => {
+      pending = 0;
+      look();
+    }, 250);
   };
   addEventListener('DOMContentLoaded', look);
+  addEventListener('popstate', later);
+  addEventListener('hashchange', later);
   new MutationObserver(later).observe(document, {
     subtree: true,
     childList: true,
