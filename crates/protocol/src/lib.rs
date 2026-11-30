@@ -906,7 +906,7 @@ pub enum Event {
     Joined {
         grant: String,
         name: String,
-        /// The project an "always for this project" approval matched.
+        /// The project the agent reported; client-chosen, so untrusted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
     },

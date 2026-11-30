@@ -5159,14 +5159,16 @@ impl<E: Engine> Service<E> {
         tokio::spawn(async move {
             // Gone (revoked, or the workspace ended) when `None`.
             while let Some((end, mut changed)) = ws.pairing.this_time(&grant, idle, max) {
-                if end <= std::time::Instant::now() {
+                // Wall-clock: rechecked at least every 30 s, since timers
+                // stop while the Mac sleeps.
+                let Ok(left) = end.duration_since(std::time::SystemTime::now()) else {
                     if let Ok(ended) = ws.pairing.revoke(&grant) {
                         service.forget_grants(&ended).await;
                     }
                     return;
-                }
+                };
                 tokio::select! {
-                    () = tokio::time::sleep_until(end.into()) => {}
+                    () = tokio::time::sleep(left.min(Duration::from_secs(30))) => {}
                     // A holder came or went: the end moved.
                     _ = changed.changed() => {}
                 }
@@ -5261,11 +5263,13 @@ impl<E: Engine> Service<E> {
                     approval,
                     &announce,
                 )?;
-                if admitted {
+                if let Some(replaced) = admitted {
                     grants.insert(
                         d,
                         Grant::Workspace(w.clone(), Access::Paired(grant.clone())),
                     );
+                    drop(grants);
+                    self.forget_grants(&replaced).await;
                     return Ok(Reply::Joined {
                         workspace,
                         grant,

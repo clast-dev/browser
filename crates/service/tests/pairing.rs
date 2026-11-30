@@ -728,6 +728,8 @@ async fn always_for_this_project_admits_the_same_project_without_asking() {
         next(&mut profile.requests).await,
         Event::JoinEnded { .. }
     ));
+    // Connected, so a later join of the project leaves it alone.
+    let _first_agent = env.client(&first.token).await;
 
     // The same project joins at once, and the window hears who joined.
     let second = env
@@ -753,6 +755,32 @@ async fn always_for_this_project_admits_the_same_project_without_asking() {
             .iter()
             .all(|g| g.project.as_deref() == Some("/work/app"))
     );
+    // Joining again replaces the project's grants nobody holds: the
+    // unconnected second goes, the connected first stays.
+    let third = env
+        .pair()
+        .await
+        .request_join_from(&workspace, "third", Some("/work/app"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut profile.requests).await,
+        Event::Joined { .. }
+    ));
+    assert!(refused(&env, &second.token).await);
+    let mut kept: Vec<String> = profile
+        .host
+        .list_grants()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|g| g.scope == Some(JoinScope::Project))
+        .map(|g| g.grant)
+        .collect();
+    kept.sort();
+    let mut expected = vec![first.grant.clone(), third.grant.clone()];
+    expected.sort();
+    assert_eq!(kept, expected);
 
     // Another project still asks.
     let other = ask_from(&env, &workspace, "other", Some("/work/other"));
@@ -768,8 +796,8 @@ async fn always_for_this_project_admits_the_same_project_without_asking() {
     // the project asks again.
     profile.host.revoke_grant(&first.grant).await.unwrap();
     assert!(refused(&env, &first.token).await);
-    assert!(refused(&env, &second.token).await);
-    let again = ask_from(&env, &workspace, "third", Some("/work/app"));
+    assert!(refused(&env, &third.token).await);
+    let again = ask_from(&env, &workspace, "fourth", Some("/work/app"));
     let request = requested_from(&mut profile.requests, Some("/work/app")).await;
     profile.host.answer_join(request, false).await.unwrap();
     assert_eq!(code(again.await.unwrap()), ErrorCode::JoinDenied);

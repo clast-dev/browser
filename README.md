@@ -1674,9 +1674,11 @@ token and survives reconnects until revoked, unless its scope ends it first:
 - `this_time`: ends when no connection has held the grant for 2 minutes
   (long enough for an MCP reconnect), after 24 hours, or on revoke.
 - `project`: lasts until revoked, and a later `request_join` reporting the
-  same project joins with no prompt and a `joined` event. Only for a request
-  that reported a project. Revoking any of the project's grants ends them
-  all.
+  same project joins with no prompt and a `joined` event, replacing the
+  project's grants no connection holds. Only for a request that reported a
+  project. Revoking any of the project's grants ends them all.
+
+"This time" counts wall-clock time, including while the Mac sleeps.
 
 A window on the person's profile advertises with
 `set_joinable{title, profile: true}` (SDK: `Client::set_profile_joinable`).
