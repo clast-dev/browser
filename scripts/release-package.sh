@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Build one release asset into an output directory, then check it.
+#
+#   scripts/release-package.sh macos LABEL OUT   Clast-Browser-LABEL-macos-arm64.zip
+#   scripts/release-package.sh linux LABEL OUT   clast-browser-LABEL-linux-x86_64.tar.gz
+#
+# LABEL is the release's version without the leading v, such as 0.1.0 or
+# 0.1.0-preview.1a4e7b2. The Release workflow (.github/workflows/release.yml)
+# runs this; it runs the same on a Mac or Linux machine for a local check.
+#
+# macOS: scripts/mac-app.sh builds the app, ad-hoc signed unless
+# CLAST_BROWSER_SIGN_IDENTITY names a Developer ID identity. With an identity,
+# CLAST_BROWSER_NOTARY_PROFILE must name a `notarytool store-credentials`
+# keychain profile (in CLAST_BROWSER_NOTARY_KEYCHAIN when set, else the default
+# keychain): the zip is notarized, the ticket stapled to the app, and the
+# stapled app zipped again.
+#
+# Linux: the one `clast-browser` binary with LICENSE, NOTICE and the
+# third-party notices. It downloads its pinned Chromium on first start.
+#
+# Both builds stamp `clast-browser --version` with the commit, and the check
+# runs the packaged binary to confirm it.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+usage() {
+  echo "usage: scripts/release-package.sh macos|linux LABEL OUT" >&2
+  exit 2
+}
+[ $# -eq 3 ] || usage
+platform=$1 label=$2 out=$3
+[[ $label =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+  echo "release-package.sh: LABEL must be a version such as 0.1.0 or 0.1.0-preview.abc1234" >&2
+  exit 2
+}
+# A release names a commit: a dirty tree would stamp `-dirty` into the build.
+[ -z "$(git status --porcelain)" ] || {
+  echo "release-package.sh: the tree has changes; release builds come from a clean commit" >&2
+  exit 1
+}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+build=$(git rev-parse --short HEAD)
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+# The packaged binary must report this commit.
+check_version() {
+  local got
+  got=$("$1" --version)
+  [ "$got" = "$build" ] || {
+    echo "release-package.sh: $1 --version printed '$got', expected build $build" >&2
+    exit 1
+  }
+}
+
+case "$platform" in
+  macos)
+    [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || {
+      echo "release-package.sh: the macOS asset builds on Apple silicon Macs only" >&2
+      exit 2
+    }
+    identity=${CLAST_BROWSER_SIGN_IDENTITY:--}
+    if [ "$identity" != - ] && [ -z "${CLAST_BROWSER_NOTARY_PROFILE:-}" ]; then
+      echo "release-package.sh: a Developer ID build needs CLAST_BROWSER_NOTARY_PROFILE" >&2
+      exit 2
+    fi
+    scripts/mac-app.sh --no-install
+    app="target/release/Clast Browser.app"
+    zip="$out/Clast-Browser-$label-macos-arm64.zip"
+    rm -f "$zip"
+    # ditto keeps the bundle's symlinks, modes and signature; notarytool takes
+    # it. --sequesterRsrc stores extended attributes (the shell script's
+    # signature among them) under __MACOSX/, which Archive Utility merges
+    # back, instead of as ._ files beside each file, which `unzip` would
+    # leave inside the sealed bundle.
+    zip_app() { ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"; }
+    zip_app
+    if [ "$identity" != - ]; then
+      notary=(--keychain-profile "$CLAST_BROWSER_NOTARY_PROFILE")
+      # A profile stored in a keychain other than the default one.
+      [ -z "${CLAST_BROWSER_NOTARY_KEYCHAIN:-}" ] || notary+=(--keychain "$CLAST_BROWSER_NOTARY_KEYCHAIN")
+      xcrun notarytool submit "$zip" "${notary[@]}" --wait
+      xcrun stapler staple "$app"
+      rm -f "$zip"
+      zip_app
+    fi
+    # Check the copy a download would give, not the build tree.
+    ditto -x -k "$zip" "$scratch"
+    unpacked="$scratch/Clast Browser.app"
+    codesign --verify --strict --deep "$unpacked"
+    check_version "$unpacked/Contents/MacOS/clast-browser"
+    if [ "$identity" != - ]; then
+      xcrun stapler validate "$unpacked"
+      spctl --assess --type execute "$unpacked"
+    fi
+    echo "wrote $zip"
+    ;;
+  linux)
+    [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || {
+      echo "release-package.sh: the Linux asset builds on x86_64 Linux only" >&2
+      exit 2
+    }
+    export CARGO_TARGET_DIR="$PWD/target"
+    CLAST_BROWSER_BUILD=$build cargo build --locked --release -p clast-browser-cli --bin clast-browser
+    scripts/licenses.sh notices
+    name="clast-browser-$label-linux-x86_64"
+    mkdir "$scratch/$name"
+    cp target/release/clast-browser LICENSE NOTICE target/THIRD-PARTY-NOTICES.md "$scratch/$name/"
+    tarball="$out/$name.tar.gz"
+    tar -C "$scratch" -czf "$tarball" "$name"
+    mkdir "$scratch/check"
+    tar -C "$scratch/check" -xzf "$tarball"
+    check_version "$scratch/check/$name/clast-browser"
+    echo "wrote $tarball"
+    ;;
+  *) usage ;;
+esac

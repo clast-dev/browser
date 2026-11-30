@@ -265,13 +265,11 @@ script when a Chromium update raises it. It always builds `aarch64-apple-darwin`
 (`NSAllowsArbitraryLoadsInWebContent`). It has no icon yet. Its launch agent for Start at login is
 `Contents/Library/LaunchAgents/dev.clast.browser.login.plist`.
 
-Ad-hoc signing is for local use: Gatekeeper blocks the app on other Macs. To
-distribute it, sign both executables with a Developer ID Application
-certificate and the hardened runtime (`codesign --options runtime
---timestamp`), then check that the hardened daemon still launches its
-downloaded Chromium. Then notarize the zipped app with `xcrun notarytool submit
---wait` and staple the ticket with `xcrun stapler staple`. That needs an Apple
-Developer Program membership and its signing identity. Building a universal
+Ad-hoc signing is for local use: Gatekeeper blocks the app on other Macs. With
+`CLAST_BROWSER_SIGN_IDENTITY` set to a Developer ID Application identity, the
+script signs every executable with it, the hardened runtime and a timestamp
+instead. The manual Release workflow builds, notarizes and publishes the app
+that way ([docs/releases.md](../../docs/releases.md)). Building a universal
 binary would also need the `x86_64-apple-darwin` target.
 
 ## Pick an element and send a note
