@@ -271,6 +271,29 @@ async fn settings_flow(
     shell.update(cx, |shell, cx| shell.delete_login(&second, cx));
     assert_eq!(view(cx, shell).logins, vec![renamed.clone()]);
     assert!(store.password(&second).is_err());
+
+    // A username with spaces around it stays exact when only the password
+    // changes.
+    let padded = login("https://shop.clast.test/", " pad ");
+    store.save(&padded, "padded-secret").unwrap();
+    open_passwords(
+        cx,
+        window,
+        shell,
+        store,
+        Arc::new(|_: &str| oneshot::channel().1),
+    );
+    window
+        .update(cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.edit_login(&padded, window, cx);
+                shell.fill_login_edit(" pad ", "padded-edited", window, cx);
+                shell.save_login_edit(cx);
+            })
+        })
+        .unwrap();
+    assert_eq!(view(cx, shell).error, None);
+    assert_eq!(store.password(&padded).unwrap(), "padded-edited");
 }
 
 fn clear(store: &LoginStore) {

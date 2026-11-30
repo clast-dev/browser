@@ -287,13 +287,14 @@ impl Shell {
         let Some(editing) = self.passwords().and_then(|p| p.editing.as_ref()) else {
             return;
         };
-        let username = editing.username.read(cx).value().trim().to_owned();
+        // Kept as typed: a site may count spaces around a username.
+        let username = editing.username.read(cx).value().to_string();
         let password = editing.password.read(cx).value().to_string();
         let login = editing.login.clone();
         let Some(passwords) = self.passwords() else {
             return;
         };
-        if username.is_empty() {
+        if username.trim().is_empty() {
             passwords.error = Some("Enter a username.".into());
             cx.notify();
             return;
