@@ -8,7 +8,8 @@ use tokio::time::{sleep, timeout};
 mod build;
 pub use build::build_daemon;
 
-pub struct Daemon(pub Child, tempfile::TempDir);
+/// The daemon and its state directory, which holds `browser.sock`.
+pub struct Daemon(pub Child, pub tempfile::TempDir);
 
 impl Drop for Daemon {
     fn drop(&mut self) {

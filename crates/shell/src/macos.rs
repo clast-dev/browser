@@ -1251,6 +1251,9 @@ impl Shell {
         }
         let note_focus = self.notes.sync(&self.frame, &frame, window, cx);
         self.frame = frame;
+        if !selected {
+            self.refresh_address_suggestions(window, cx);
+        }
         let tabs = self.frame.tabs();
         self.page
             .retain_inspectable(|tab| tabs.iter().any(|live| live.tab == *tab));

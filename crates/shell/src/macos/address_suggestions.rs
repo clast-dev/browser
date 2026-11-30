@@ -198,6 +198,14 @@ impl Shell {
         cx.notify();
     }
 
+    /// Merges the open list again with the current tabs, so a tab closed
+    /// or navigated elsewhere is not offered.
+    pub(super) fn refresh_address_suggestions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.address_suggestions.is_visible() {
+            self.update_suggestions(window, cx, |_| {});
+        }
+    }
+
     fn update_suggestions(
         &mut self,
         window: &Window,

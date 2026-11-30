@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use clast_browser_sdk::Endpoint;
+use clast_browser_sdk::{Client, Endpoint};
 use clast_browser_shell::{Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
@@ -148,6 +148,21 @@ fn visible_rows(chrome: &NSView) -> Vec<Retained<NSView>> {
         .collect()
 }
 
+/// The kind label of the only visible row, if there is exactly one.
+fn only_row_kind(chrome: &NSView) -> Option<String> {
+    let rows = visible_rows(chrome);
+    let [row] = rows.as_slice() else {
+        return None;
+    };
+    let label = row
+        .subviews()
+        .iter()
+        .next()?
+        .downcast::<NSTextField>()
+        .ok()?;
+    Some(label.stringValue().to_string())
+}
+
 async fn expect_row(cx: &mut AsyncApp, chrome: &NSView, kind: &str, url: &str) -> Retained<NSView> {
     let rows = wait_for(cx, "native suggestion rows", |_| {
         let rows = visible_rows(chrome);
@@ -281,6 +296,7 @@ async fn check(
     env: Env,
     runtime: &tokio::runtime::Runtime,
     endpoint: Endpoint,
+    socket: PathBuf,
     base: &str,
 ) {
     use NSEventModifierFlags as Mods;
@@ -438,8 +454,36 @@ async fn check(
     .await;
     env.wait_for_address(cx).await;
     env.type_address(cx, "atlas");
-    let row = expect_row(cx, &env.chrome, "Tab", &atlas).await;
+    expect_row(cx, &env.chrome, "Tab", &atlas).await;
     capture(cx, window, "suggestions-new-tab").await;
+    // Another client moves the background tab while the list is open: its
+    // Tab row gives way to the History row, and comes back with the page.
+    let token = cx.read_entity(&env.shell, |shell, _| {
+        shell.workspace_token().unwrap().to_owned()
+    });
+    let mut agent = {
+        let socket = socket.clone();
+        runtime
+            .spawn(async move { Client::connect(&socket, &token).await.unwrap() })
+            .await
+            .unwrap()
+    };
+    for (to, kind) in [(&home, "History"), (&atlas, "Tab")] {
+        let (tab, url) = (before.clone(), to.clone());
+        agent = runtime
+            .spawn(async move {
+                agent.navigate(&tab, &url).await.unwrap();
+                agent
+            })
+            .await
+            .unwrap();
+        wait_for(cx, "the row to follow the background tab", |_| {
+            (only_row_kind(&env.chrome).as_deref() == Some(kind)).then_some(())
+        })
+        .await;
+    }
+    drop(agent);
+    let row = expect_row(cx, &env.chrome, "Tab", &atlas).await;
     click(&row);
     wait_for(cx, "the suggested tab to become active", |cx| {
         cx.read_entity(&env.shell, |shell, _| {
@@ -474,6 +518,7 @@ pub(crate) fn run() {
         "[search]\nsuggest = \"off\"\nengine = \"{base}/search?q=%s\"\n[newtab]\nscan_ports = \"off\"\n"
     );
     let (daemon, endpoint) = runtime.block_on(crate::daemon::start_with_settings(Some(&settings)));
+    let socket = daemon.1.path().join("browser.sock");
     gpui_platform::application()
         .with_assets(clast_browser_shell::ShellAssets)
         .run(move |cx| {
@@ -499,7 +544,8 @@ pub(crate) fn run() {
             };
             cx.spawn(async move |cx| {
                 let result = {
-                    let mut test = std::pin::pin!(check(cx, env, &runtime, endpoint, &base));
+                    let mut test =
+                        std::pin::pin!(check(cx, env, &runtime, endpoint, socket, &base));
                     std::future::poll_fn(|cx| {
                         catch_unwind(AssertUnwindSafe(|| test.as_mut().poll(cx))).map_or_else(
                             |panic| std::task::Poll::Ready(Err(panic)),
