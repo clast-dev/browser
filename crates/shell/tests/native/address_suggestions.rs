@@ -1,7 +1,9 @@
 //! The address suggestion list over a real WebKit page and on a new tab.
 
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use clast_browser_sdk::Endpoint;
@@ -12,9 +14,10 @@ use objc2::{
     MainThreadMarker, Message as _, msg_send, rc::Retained, runtime::NSObjectProtocol as _, sel,
 };
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSScrollView, NSTextField, NSView,
-    NSWindow,
+    NSAccessibility as _, NSAccessibilityButtonRole, NSAccessibilityListRole, NSAppearance,
+    NSAppearanceCustomization as _, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSScrollView, NSTextField,
+    NSTrackingAreaOptions, NSView, NSWindow,
 };
 use objc2_foundation::{NSNotFound, NSPoint, NSRange, NSString};
 use objc2_web_kit::WKWebView;
@@ -103,6 +106,37 @@ fn click(view: &NSView) {
     }
 }
 
+fn hover(row: &NSView, entered: bool) {
+    let kind = if entered {
+        NSEventType::MouseEntered
+    } else {
+        NSEventType::MouseExited
+    };
+    let window = row.window().unwrap();
+    let point = row.convertPoint_toView(NSPoint::new(20., 20.), None);
+    // SAFETY: This synthetic tracking event carries no user data.
+    let event = unsafe {
+        NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
+            kind, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 0, 0,
+            std::ptr::null_mut(),
+        )
+    }.unwrap();
+    if entered {
+        row.mouseEntered(&event);
+    } else {
+        row.mouseExited(&event);
+    }
+}
+
+fn row_fill(row: &NSView) -> Retained<NSColor> {
+    // SAFETY: All suggestion rows have a backing CALayer with a CGColor fill.
+    unsafe {
+        let layer: &objc2::runtime::AnyObject = msg_send![row, layer];
+        let color = std::ptr::NonNull::new(msg_send![layer, backgroundColor]).unwrap();
+        NSColor::colorWithCGColor(color.as_ref()).unwrap()
+    }
+}
+
 fn visible_rows(chrome: &NSView) -> Vec<Retained<NSView>> {
     chrome
         .subviews()
@@ -121,10 +155,12 @@ async fn expect_row(cx: &mut AsyncApp, chrome: &NSView, kind: &str, url: &str) -
     })
     .await;
     assert_eq!(rows.len(), 1);
-    let labels: Vec<_> = rows[0]
+    let row = &rows[0];
+    let labels: Vec<_> = row
         .subviews()
         .iter()
         .map(|view| {
+            assert!(!view.isAccessibilityElement());
             view.downcast::<NSTextField>()
                 .unwrap()
                 .stringValue()
@@ -132,6 +168,33 @@ async fn expect_row(cx: &mut AsyncApp, chrome: &NSView, kind: &str, url: &str) -
         })
         .collect();
     assert_eq!(labels, [kind, "Atlas field notes", url]);
+    // SAFETY: The row has a live AppKit parent on the main thread and the roles are static.
+    let (list, list_role, button_role) = unsafe {
+        (
+            row.superview().unwrap(),
+            NSAccessibilityListRole,
+            NSAccessibilityButtonRole,
+        )
+    };
+    assert!(list.isAccessibilityElement());
+    assert_eq!(list.accessibilityRole().as_deref(), Some(list_role));
+    assert_eq!(
+        list.accessibilityLabel().unwrap().to_string(),
+        "Suggestions"
+    );
+    let children = list.accessibilityChildren().unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(
+        children.objectAtIndex(0).downcast::<NSView>().unwrap(),
+        *row
+    );
+    assert!(row.isAccessibilityElement());
+    assert_eq!(row.accessibilityRole().as_deref(), Some(button_role));
+    assert_eq!(
+        row.accessibilityLabel().unwrap().to_string(),
+        format!("{kind}, Atlas field notes, {url}")
+    );
+    assert!(!row.isAccessibilitySelected());
     rows.into_iter().next().unwrap()
 }
 
@@ -230,10 +293,11 @@ async fn check(
     enter(window);
     env.wait_for_page(cx, &atlas, "Atlas field notes").await;
     // Wait for the person's visit to commit before replacing the page.
+    let mut committed = false;
     for _ in 0..400 {
         let endpoint = endpoint.clone();
         let url = atlas.clone();
-        if runtime
+        committed = runtime
             .spawn(async move {
                 let mut owner = endpoint.journal().await.unwrap();
                 owner
@@ -244,18 +308,40 @@ async fn check(
                     .any(|visit| visit.url == url && visit.agent.is_none())
             })
             .await
-            .unwrap()
-        {
+            .unwrap();
+        if committed {
             break;
         }
         cx.background_executor()
             .timer(Duration::from_millis(25))
             .await;
     }
+    assert!(
+        committed,
+        "timed out waiting for the person's Atlas visit to commit"
+    );
     env.focus_address(cx).await;
     env.type_address(cx, &home);
     enter(window);
     env.wait_for_page(cx, &home, "Local travel guide").await;
+    env.focus_address(cx).await;
+    env.type_address(cx, "no-matching-suggestion-4921");
+    assert!(visible_rows(&env.chrome).is_empty());
+    let escaped = Rc::new(Cell::new(false));
+    let observer = cx.update(|cx| {
+        let escaped = escaped.clone();
+        cx.observe_keystrokes(move |event, _, _| {
+            if event.keystroke.key == "escape" {
+                escaped.set(true);
+            }
+        })
+    });
+    key(window, "\u{1b}", 53, Mods::empty());
+    assert!(
+        escaped.get(),
+        "Escape should propagate with no suggestion rows"
+    );
+    drop(observer);
     env.focus_address(cx).await;
     // SAFETY: These are AppKit's process-lifetime appearance names.
     let (light, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
@@ -299,8 +385,42 @@ async fn check(
     .await;
     env.focus_address(cx).await;
     env.type_address(cx, "atlas");
-    expect_row(cx, &env.chrome, "History", &atlas).await;
+    let row = expect_row(cx, &env.chrome, "History", &atlas).await;
+    assert!(
+        row.trackingAreas()
+            .iter()
+            .any(|area| area.options().contains(
+                NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::InVisibleRect
+            ))
+    );
+    let resting = row_fill(&row);
+    hover(&row, true);
+    let hovered = row_fill(&row);
+    assert!(hovered.redComponent() > resting.redComponent());
+    assert!(!row.isAccessibilitySelected());
+    capture(cx, window, "suggestions-hovered").await;
+    hover(&row, false);
+    assert_eq!(row_fill(&row), resting);
+    hover(&row, true);
     key(window, "\u{f701}", 125, Mods::empty());
+    wait_for(cx, "the keyboard-selected accessibility row", |_| {
+        row.isAccessibilitySelected().then_some(())
+    })
+    .await;
+    // SAFETY: AppKit owns the row's live list on the main thread.
+    let list = unsafe { row.superview().unwrap() };
+    let selection = list.accessibilitySelectedChildren().unwrap();
+    assert_eq!(selection.len(), 1);
+    assert_eq!(
+        selection.objectAtIndex(0).downcast::<NSView>().unwrap(),
+        row
+    );
+    let selected = row_fill(&row);
+    assert!(selected.redComponent() > hovered.redComponent());
+    hover(&row, false);
+    assert_eq!(row_fill(&row), selected);
+    hover(&row, true);
+    assert_eq!(row_fill(&row), selected);
     capture(cx, window, "suggestions-selected").await;
     enter(window);
     env.wait_for_page(cx, &atlas, "Atlas field notes").await;
@@ -331,6 +451,17 @@ async fn check(
         })
     })
     .await;
+    assert!(visible_rows(&env.chrome).is_empty());
+    assert!(!env.address_has_focus(cx));
+    env.focus_address(cx).await;
+    env.type_address(cx, &home);
+    enter(window);
+    env.wait_for_page(cx, &home, "Local travel guide").await;
+    env.focus_address(cx).await;
+    env.type_address(cx, "atlas");
+    let row = expect_row(cx, &env.chrome, "History", &atlas).await;
+    assert!(row.accessibilityPerformPress());
+    env.wait_for_page(cx, &atlas, "Atlas field notes").await;
     assert!(visible_rows(&env.chrome).is_empty());
     assert!(!env.address_has_focus(cx));
     println!("ok native_address_suggestions_support_keyboard_and_mouse");

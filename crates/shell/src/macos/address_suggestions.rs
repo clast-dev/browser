@@ -1,16 +1,19 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use clast_browser_sdk::HistoryEntry;
 use gpui::{Bounds, Context, IntoElement, Pixels, Styled as _, Subscription, Task, Window, canvas};
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class, msg_send,
-    rc::Retained,
+    AnyThread as _, DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class,
+    msg_send, rc::Retained, runtime::AnyObject,
 };
 use objc2_app_kit::{
-    NSColor, NSEvent, NSFont, NSLineBreakMode, NSScrollView, NSTextField, NSView,
-    NSWindowOrderingMode,
+    NSAccessibility, NSAccessibilityButtonRole, NSAccessibilityLayoutChangedNotification,
+    NSAccessibilityListRole, NSAccessibilityPostNotification,
+    NSAccessibilitySelectedChildrenChangedNotification, NSColor, NSEvent, NSFont, NSLineBreakMode,
+    NSScrollView, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowOrderingMode,
 };
-use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use tokio::sync::oneshot;
 
 use super::history::{HistoryCommand, HistoryReply};
@@ -226,13 +229,13 @@ impl Shell {
         let Some(edit) = &mut self.address_suggestions.edit else {
             return false;
         };
+        let Some(last) = edit.rows.len().checked_sub(1) else {
+            return false;
+        };
         if key == "escape" {
             self.dismiss_address_suggestions(cx);
             return true;
         }
-        let Some(last) = edit.rows.len().checked_sub(1) else {
-            return false;
-        };
         edit.selected = Some(if key == "down" {
             edit.selected.map_or(0, |index| (index + 1).min(last))
         } else {
@@ -331,6 +334,7 @@ type Pick = Rc<dyn Fn(&Suggestion)>;
 struct RowIvars {
     suggestion: Suggestion,
     pick: Pick,
+    hovered: Cell<bool>,
 }
 
 define_class!(
@@ -353,16 +357,68 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _: &NSEvent) {
-            let ivars = self.ivars();
-            (ivars.pick)(&ivars.suggestion);
+            self.pick();
         }
 
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _: Option<&NSEvent>) -> bool {
             true
         }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _: &NSEvent) {
+            self.ivars().hovered.set(true);
+            self.update_fill();
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _: &NSEvent) {
+            self.ivars().hovered.set(false);
+            self.update_fill();
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            self.pick();
+            true
+        }
     }
 );
+
+impl Row {
+    fn pick(&self) {
+        let ivars = self.ivars();
+        (ivars.pick)(&ivars.suggestion);
+    }
+
+    fn update_fill(&self) {
+        let fill = if self.isAccessibilitySelected() {
+            theme::SURFACE_3
+        } else if self.ivars().hovered.get() {
+            theme::SURFACE_2
+        } else {
+            theme::SURFACE
+        };
+        set_layer_color(self, fill, false);
+    }
+
+    fn track_hover(&self) {
+        let options = NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveInActiveApp
+            | NSTrackingAreaOptions::InVisibleRect;
+        // SAFETY: The row implements the owner callbacks and owns the tracking area as a view.
+        let tracking = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                options,
+                Some(self),
+                None,
+            )
+        };
+        self.addTrackingArea(&tracking);
+    }
+}
 
 struct Overlay {
     view: Retained<NSView>,
@@ -384,6 +440,10 @@ impl Overlay {
         scroll.setHasVerticalScroller(true);
         view.addSubview(&scroll);
         let document = NSView::initWithFrame(mtm.alloc(), NSRect::ZERO);
+        document.setAccessibilityElement(true);
+        // SAFETY: AppKit's accessibility roles have process lifetime.
+        document.setAccessibilityRole(Some(unsafe { NSAccessibilityListRole }));
+        document.setAccessibilityLabel(Some(&NSString::from_str("Suggestions")));
         scroll.setDocumentView(Some(&document));
         chrome.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Above, None);
         Self {
@@ -405,18 +465,24 @@ impl Overlay {
         let width = self.scroll.contentSize().width;
         let rebuild = self.document.frame().size != NSSize::new(width, height)
             || !self.rows.iter().map(|row| &row.ivars().suggestion).eq(rows);
+        let selection_changed = self.selected != selected;
         if rebuild {
             self.rebuild(rows, width, height);
         }
-        if rebuild || self.selected != selected {
+        if rebuild || selection_changed {
             for (index, row) in self.rows.iter().enumerate() {
-                let fill = if selected == Some(index) {
-                    theme::SURFACE_3
-                } else {
-                    theme::SURFACE
-                };
-                set_layer_color(row, fill, false);
+                row.setAccessibilitySelected(selected == Some(index));
+                row.update_fill();
             }
+            let children = selected.map(|index| {
+                let row: &AnyObject = &self.rows[index];
+                NSArray::from_slice(&[row])
+            });
+            // SAFETY: The array, when present, contains an accessible row of this list.
+            unsafe {
+                self.document
+                    .setAccessibilitySelectedChildren(children.as_deref())
+            };
             if let Some(index) = selected {
                 self.document.scrollRectToVisible(self.rows[index].frame());
             } else if rebuild {
@@ -427,7 +493,23 @@ impl Overlay {
             }
             self.selected = selected;
         }
+        let was_hidden = self.view.isHidden();
         self.view.setHidden(false);
+        // SAFETY: The document is the live AppKit accessibility list, on the main thread.
+        unsafe {
+            if rebuild || was_hidden {
+                NSAccessibilityPostNotification(
+                    &self.document,
+                    NSAccessibilityLayoutChangedNotification,
+                );
+            }
+            if selection_changed {
+                NSAccessibilityPostNotification(
+                    &self.document,
+                    NSAccessibilitySelectedChildrenChangedNotification,
+                );
+            }
+        }
     }
 
     /// The shell's chrome is dark in every system appearance, and so is
@@ -449,6 +531,7 @@ impl Overlay {
             let row = Row::alloc(mtm).set_ivars(RowIvars {
                 suggestion: suggestion.clone(),
                 pick: self.pick.clone(),
+                hovered: Cell::new(false),
             });
             // SAFETY: NSView's designated initializer with a valid frame.
             let row: Retained<Row> = unsafe { msg_send![super(row), initWithFrame: frame] };
@@ -459,6 +542,13 @@ impl Overlay {
                 Suggestion::Search { query, url } => ("Search", query, url),
             };
             let title = if title.is_empty() { detail } else { title };
+            row.setAccessibilityElement(true);
+            // SAFETY: AppKit's accessibility roles have process lifetime.
+            row.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
+            row.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+                "{kind}, {title}, {detail}"
+            ))));
+            row.track_hover();
             label(&row, kind, [9., 12., 49.], 11., theme::FG_2, mtm);
             let body = frame.size.width - 70.;
             label(&row, title, [60., 20., body], 13., theme::FG, mtm);
@@ -484,6 +574,7 @@ fn label(
     mtm: MainThreadMarker,
 ) {
     let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    label.setAccessibilityElement(false);
     label.setFont(Some(&NSFont::systemFontOfSize(size)));
     label.setTextColor(Some(&native_color(color)));
     label.setMaximumNumberOfLines(1);
