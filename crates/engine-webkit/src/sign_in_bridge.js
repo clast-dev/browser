@@ -146,6 +146,13 @@
   addEventListener('DOMContentLoaded', look);
   addEventListener('popstate', later);
   addEventListener('hashchange', later);
+  // A page restored from the back/forward cache reports again: the page
+  // shown meanwhile withdrew its offer.
+  addEventListener('pageshow', event => {
+    if (!event.isTrusted || !event.persisted) return;
+    shown = null;
+    look();
+  }, true);
   new MutationObserver(later).observe(document, {
     subtree: true,
     childList: true,

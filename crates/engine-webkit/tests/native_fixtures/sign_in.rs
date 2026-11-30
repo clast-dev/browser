@@ -260,6 +260,9 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     eval(run_loop, &view, "login.style.visibility = 'hidden'; 'ok'");
     let (_, invisible) = next_form(run_loop, &mut logins).expect("the invisible form was reported");
     assert!(!invisible.shown);
+    eval(run_loop, &view, "login.style.visibility = ''; 'ok'");
+    let (_, visible) = next_form(run_loop, &mut logins).expect("the visible form was reported");
+    assert!(visible.shown);
 
     // A new document without a form says so once it loads, which withdraws
     // the previous document's offer.
@@ -274,6 +277,16 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     let (_, absent) = next_form(run_loop, &mut logins).expect("the new document reported no form");
     assert!(!absent.shown);
     assert_eq!(absent.page, fixture_url("counter.html"));
+
+    // Going back shows the login form again, also when WebKit restores the
+    // page from its back/forward cache.
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        shared.back(&tab_id).await.unwrap();
+    });
+    let (_, restored) = next_form(run_loop, &mut logins).expect("the restored form was reported");
+    assert!(restored.shown);
     println!("a_saved_login_fills_the_form passed");
     window.close();
 }
