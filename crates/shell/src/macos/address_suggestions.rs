@@ -1,0 +1,612 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use clast_browser_sdk::HistoryEntry;
+use gpui::{Bounds, Context, IntoElement, Pixels, Styled as _, Subscription, Task, Window, canvas};
+use objc2::{
+    AnyThread as _, DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class,
+    msg_send, rc::Retained, runtime::AnyObject,
+};
+use objc2_app_kit::{
+    NSAccessibility, NSAccessibilityButtonRole, NSAccessibilityLayoutChangedNotification,
+    NSAccessibilityListRole, NSAccessibilityPostNotification,
+    NSAccessibilitySelectedChildrenChangedNotification, NSColor, NSEvent, NSFont, NSLineBreakMode,
+    NSScrollView, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowOrderingMode,
+};
+use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use tokio::sync::oneshot;
+
+use super::history::{HistoryCommand, HistoryReply};
+use super::page_slot::{chrome_has_focus, chrome_view, round_corners, slot_frame};
+use super::{Command, Installed, Shell, sessions::unix_ms, submitted_address, theme};
+use crate::search::search_engine;
+use crate::suggest::{self, Remote, Suggestion};
+use crate::{Action, Frame};
+
+#[derive(Default)]
+pub(super) struct AddressSuggestions {
+    edit: Option<Edit>,
+    overlay: Option<Overlay>,
+}
+
+struct Edit {
+    text: String,
+    engine: String,
+    history: Vec<HistoryEntry>,
+    queries: Vec<String>,
+    rows: Vec<Suggestion>,
+    selected: Option<usize>,
+    // Dropping the edit cancels both receivers, even when the next edit
+    // ends up with the same text. Remote also aborts the engine task.
+    _history_task: Task<()>,
+    _remote_task: Option<Task<()>>,
+    _remote: Option<Remote>,
+}
+
+impl Edit {
+    fn merge(&mut self, frame: &Frame) {
+        let selected = self.selected.map(|index| &self.rows[index]);
+        let rows = suggest::merge(
+            &self.text,
+            frame.tabs(),
+            frame.active().map(|tab| &tab.tab),
+            &self.history,
+            &self.queries,
+            &self.engine,
+            unix_ms(),
+        );
+        self.selected = selected.and_then(|selected| rows.iter().position(|row| row == selected));
+        self.rows = rows;
+    }
+}
+
+impl AddressSuggestions {
+    pub(super) fn has_different_text(&self, value: &str) -> bool {
+        self.edit.as_ref().is_some_and(|edit| edit.text != value)
+    }
+
+    pub(super) fn clear(&mut self) -> bool {
+        if let Some(overlay) = &self.overlay {
+            overlay.view.setHidden(true);
+        }
+        self.edit.take().is_some()
+    }
+
+    pub(super) fn is_visible(&self) -> bool {
+        self.edit.as_ref().is_some_and(|edit| !edit.rows.is_empty())
+    }
+
+    pub(super) fn selected(&self, text: &str) -> Option<&Suggestion> {
+        let edit = self.edit.as_ref().filter(|edit| edit.text == text)?;
+        edit.rows.get(edit.selected?)
+    }
+
+    pub(super) fn intercept_keys(window: &Window, cx: &mut Context<Shell>) -> Subscription {
+        let window_id = window.window_handle().window_id();
+        let shell = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() != window_id
+                || event.keystroke.modifiers.modified()
+            {
+                return;
+            }
+            let key = event.keystroke.key.as_str();
+            if matches!(key, "up" | "down" | "escape") {
+                let handled = shell.update(cx, |shell, cx| shell.suggestion_key(key, window, cx));
+                if matches!(handled, Ok(true)) {
+                    cx.stop_propagation();
+                }
+            }
+        })
+    }
+
+    pub(super) fn anchor(cx: &Context<Shell>) -> impl IntoElement + use<> {
+        let shell = cx.weak_entity();
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                window.defer(cx, move |window, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.layout_suggestions(bounds, window, cx);
+                    });
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+}
+
+impl Shell {
+    pub(super) fn dismiss_address_suggestions(&mut self, cx: &mut Context<Self>) {
+        if self.address_suggestions.clear() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn suggest_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_address_suggestions(cx);
+        if !self.can_act() || !self.address_has_focus(window, cx) || !chrome_has_focus(window) {
+            return;
+        }
+        let Some(text) = self
+            .address
+            .update(cx, |state, cx| submitted_address(state, window, cx))
+            .filter(|text| !text.trim().is_empty())
+        else {
+            return;
+        };
+
+        let preferences = self.preferences.as_deref();
+        let engine = search_engine(preferences);
+        let endpoint = suggest::endpoint(&engine, suggest::suggestions_on(preferences));
+        let mut remote = endpoint
+            .zip(cx.try_global::<Installed>())
+            .map(|(url, runtime)| Remote::new(Some(url.into()), runtime.0.clone()));
+        let remote_task = remote
+            .as_mut()
+            .and_then(|remote| remote.request(&text))
+            .map(|task| {
+                cx.spawn_in(window, async move |shell, cx| {
+                    if let Ok(queries) = task.await {
+                        let _ = cx.update(|window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.update_suggestions(window, cx, |edit| edit.queries = queries);
+                            });
+                        });
+                    }
+                })
+            });
+
+        let actions = self.actions.clone();
+        let query = text.trim().to_owned();
+        let history_task = cx.spawn_in(window, async move |shell, cx| {
+            cx.background_executor().timer(suggest::DEBOUNCE).await;
+            let (reply, entries) = oneshot::channel();
+            if actions
+                .send(Command::History {
+                    op: HistoryCommand::List,
+                    text: Some(query),
+                    reply: HistoryReply::Suggestions(reply),
+                })
+                .await
+                .is_ok()
+                && let Ok(entries) = entries.await
+            {
+                let _ = cx.update(|window, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.update_suggestions(window, cx, |edit| edit.history = entries);
+                    });
+                });
+            }
+        });
+        let mut edit = Edit {
+            text: text.to_string(),
+            engine,
+            history: Vec::new(),
+            queries: Vec::new(),
+            rows: Vec::new(),
+            selected: None,
+            _history_task: history_task,
+            _remote_task: remote_task,
+            _remote: remote,
+        };
+        edit.merge(&self.frame);
+        self.address_suggestions.edit = Some(edit);
+        cx.notify();
+    }
+
+    /// Merges the open edit again with the current tabs, even with no rows,
+    /// so a tab closed or navigated elsewhere goes and a newly matching one
+    /// appears.
+    pub(super) fn refresh_address_suggestions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.address_suggestions.edit.is_some() {
+            self.update_suggestions(window, cx, |_| {});
+        }
+    }
+
+    fn update_suggestions(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut Edit),
+    ) {
+        if !self.address_has_focus(window, cx) || !chrome_has_focus(window) {
+            self.dismiss_address_suggestions(cx);
+            return;
+        }
+        if let Some(edit) = &mut self.address_suggestions.edit
+            && self.address.read(cx).value().as_ref() == edit.text
+        {
+            update(edit);
+            edit.merge(&self.frame);
+            if edit.rows.is_empty()
+                && let Some(overlay) = &self.address_suggestions.overlay
+            {
+                overlay.view.setHidden(true);
+            }
+            cx.notify();
+        }
+    }
+
+    fn suggestion_key(&mut self, key: &str, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !self.address_has_focus(window, cx) || !chrome_has_focus(window) {
+            return false;
+        }
+        let Some(edit) = &mut self.address_suggestions.edit else {
+            return false;
+        };
+        let Some(last) = edit.rows.len().checked_sub(1) else {
+            return false;
+        };
+        if key == "escape" {
+            self.dismiss_address_suggestions(cx);
+            return true;
+        }
+        edit.selected = Some(if key == "down" {
+            edit.selected.map_or(0, |index| (index + 1).min(last))
+        } else {
+            edit.selected.map_or(last, |index| index.saturating_sub(1))
+        });
+        cx.notify();
+        true
+    }
+
+    pub(super) fn pick_address_suggestion(
+        &mut self,
+        suggestion: &Suggestion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = self.address.read(cx).value();
+        if !self.address_has_focus(window, cx)
+            || !chrome_has_focus(window)
+            || !self
+                .address_suggestions
+                .edit
+                .as_ref()
+                .is_some_and(|edit| value.as_ref() == edit.text && edit.rows.contains(suggestion))
+        {
+            return;
+        }
+        self.dismiss_address_suggestions(cx);
+        match suggestion {
+            Suggestion::Tab { tab, .. } => {
+                if self.send(Action::Select(tab.clone()), cx) {
+                    self.focus_page(window, cx);
+                }
+            }
+            Suggestion::History { url, .. } | Suggestion::Search { url, .. } => {
+                if let Some(tab) = self.frame.active() {
+                    self.submit_address_url(tab.tab.clone(), url.clone(), &value, window, cx);
+                }
+            }
+        }
+    }
+
+    fn layout_suggestions(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.address_has_focus(window, cx) || !chrome_has_focus(window) {
+            self.dismiss_address_suggestions(cx);
+            return;
+        }
+        let Some(edit) = &self.address_suggestions.edit else {
+            return;
+        };
+        let Some(chrome) = chrome_view(window) else {
+            return;
+        };
+        if edit.rows.is_empty() {
+            return;
+        }
+        let height = ROW_HEIGHT * edit.rows.len() as f64 + 2. * INSET;
+        let available = chrome.bounds().size.height - f64::from(f32::from(bounds.bottom())) - 12.;
+        let height = height.min(available);
+        if height < ROW_HEIGHT || f32::from(bounds.size.width) < 100. {
+            self.dismiss_address_suggestions(cx);
+            return;
+        }
+        let mut slot = bounds;
+        slot.origin.y = bounds.bottom() + gpui::px(4.);
+        slot.size.height = gpui::px(height as f32);
+        let frame = slot_frame(slot, chrome.bounds(), chrome.isFlipped());
+        let overlay = self.address_suggestions.overlay.get_or_insert_with(|| {
+            let shell = cx.weak_entity();
+            let handle = window.window_handle();
+            let async_cx = cx.to_async();
+            Overlay::new(
+                chrome,
+                Rc::new(move |suggestion| {
+                    let _ = handle.update(&mut async_cx.clone(), |_, window, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.pick_address_suggestion(suggestion, window, cx);
+                        });
+                    });
+                }),
+            )
+        });
+        overlay.layout(frame, &edit.rows, edit.selected);
+    }
+}
+
+const ROW_HEIGHT: f64 = 40.;
+const INSET: f64 = 4.;
+
+type Pick = Rc<dyn Fn(&Suggestion)>;
+
+struct RowIvars {
+    suggestion: Suggestion,
+    pick: Pick,
+    hovered: Cell<bool>,
+}
+
+define_class!(
+    // SAFETY: NSView is subclassable. Rows are created and clicked on AppKit's main thread.
+    #[unsafe(super(NSView))]
+    #[name = "ClastBrowserSuggestionRow"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = RowIvars]
+    struct Row;
+
+    unsafe impl NSObjectProtocol for Row {}
+
+    impl Row {
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            // SAFETY: Forwarding AppKit's point to the superclass method.
+            let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
+            hit.map(|_| self.retain().into_super())
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _: &NSEvent) {
+            self.pick();
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _: &NSEvent) {
+            self.ivars().hovered.set(true);
+            self.update_fill();
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _: &NSEvent) {
+            self.ivars().hovered.set(false);
+            self.update_fill();
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            self.pick();
+            true
+        }
+    }
+);
+
+impl Row {
+    fn pick(&self) {
+        let ivars = self.ivars();
+        (ivars.pick)(&ivars.suggestion);
+    }
+
+    fn update_fill(&self) {
+        let fill = if self.isAccessibilitySelected() {
+            theme::SURFACE_3
+        } else if self.ivars().hovered.get() {
+            theme::SURFACE_2
+        } else {
+            theme::SURFACE
+        };
+        set_layer_color(self, fill, false);
+    }
+
+    fn track_hover(&self) {
+        let options = NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveInActiveApp
+            | NSTrackingAreaOptions::InVisibleRect;
+        // SAFETY: The row implements the owner callbacks and owns the tracking area as a view.
+        let tracking = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                options,
+                Some(self),
+                None,
+            )
+        };
+        self.addTrackingArea(&tracking);
+    }
+}
+
+struct Overlay {
+    view: Retained<NSView>,
+    scroll: Retained<NSScrollView>,
+    document: Retained<NSView>,
+    pick: Pick,
+    rows: Vec<Retained<Row>>,
+    selected: Option<usize>,
+}
+
+impl Overlay {
+    fn new(chrome: &NSView, pick: Pick) -> Self {
+        let mtm = MainThreadMarker::new().expect("AppKit layout runs on the main thread");
+        let view = NSView::initWithFrame(mtm.alloc(), NSRect::ZERO);
+        round_corners(&view, f64::from(f32::from(theme::RADIUS_SM)));
+        let scroll = NSScrollView::initWithFrame(mtm.alloc(), NSRect::ZERO);
+        scroll.setDrawsBackground(false);
+        scroll.setAutohidesScrollers(true);
+        scroll.setHasVerticalScroller(true);
+        view.addSubview(&scroll);
+        let document = NSView::initWithFrame(mtm.alloc(), NSRect::ZERO);
+        document.setAccessibilityElement(true);
+        // SAFETY: AppKit's accessibility roles have process lifetime.
+        document.setAccessibilityRole(Some(unsafe { NSAccessibilityListRole }));
+        document.setAccessibilityLabel(Some(&NSString::from_str("Suggestions")));
+        scroll.setDocumentView(Some(&document));
+        chrome.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Above, None);
+        Self {
+            view,
+            scroll,
+            document,
+            pick,
+            rows: Vec::new(),
+            selected: None,
+        }
+    }
+
+    fn layout(&mut self, frame: NSRect, rows: &[Suggestion], selected: Option<usize>) {
+        if self.view.frame() != frame {
+            self.view.setFrame(frame);
+            self.scroll.setFrame(self.view.bounds());
+        }
+        let height = (ROW_HEIGHT * rows.len() as f64 + 2. * INSET).max(frame.size.height);
+        let width = self.scroll.contentSize().width;
+        let rebuild = self.document.frame().size != NSSize::new(width, height)
+            || !self.rows.iter().map(|row| &row.ivars().suggestion).eq(rows);
+        let selection_changed = self.selected != selected;
+        if rebuild {
+            self.rebuild(rows, width, height);
+        }
+        if rebuild || selection_changed {
+            for (index, row) in self.rows.iter().enumerate() {
+                row.setAccessibilitySelected(selected == Some(index));
+                row.update_fill();
+            }
+            let children = selected.map(|index| {
+                let row: &AnyObject = &self.rows[index];
+                NSArray::from_slice(&[row])
+            });
+            // SAFETY: The array, when present, contains an accessible row of this list.
+            unsafe {
+                self.document
+                    .setAccessibilitySelectedChildren(children.as_deref())
+            };
+            if let Some(index) = selected {
+                self.document.scrollRectToVisible(self.rows[index].frame());
+            } else if rebuild {
+                self.document.scrollRectToVisible(NSRect::new(
+                    NSPoint::new(0., height - 1.),
+                    NSSize::new(1., 1.),
+                ));
+            }
+            self.selected = selected;
+        }
+        let was_hidden = self.view.isHidden();
+        self.view.setHidden(false);
+        // SAFETY: The document is the live AppKit accessibility list, on the main thread.
+        unsafe {
+            if rebuild || was_hidden {
+                NSAccessibilityPostNotification(
+                    &self.document,
+                    NSAccessibilityLayoutChangedNotification,
+                );
+            }
+            if selection_changed {
+                NSAccessibilityPostNotification(
+                    &self.document,
+                    NSAccessibilitySelectedChildrenChangedNotification,
+                );
+            }
+        }
+    }
+
+    /// The shell's chrome is dark in every system appearance, and so is
+    /// the list.
+    fn rebuild(&mut self, rows: &[Suggestion], width: f64, height: f64) {
+        set_layer_color(&self.view, theme::SURFACE, false);
+        set_layer_color(&self.view, theme::LINE_STRONG, true);
+        self.document.setFrameSize(NSSize::new(width, height));
+        for row in self.rows.drain(..) {
+            row.removeFromSuperview();
+        }
+        let mtm = MainThreadMarker::new().expect("AppKit layout runs on the main thread");
+        for (index, suggestion) in rows.iter().enumerate() {
+            let y = height - INSET - ROW_HEIGHT * (index + 1) as f64;
+            let frame = NSRect::new(
+                NSPoint::new(INSET, y),
+                NSSize::new(width - 2. * INSET, ROW_HEIGHT),
+            );
+            let row = Row::alloc(mtm).set_ivars(RowIvars {
+                suggestion: suggestion.clone(),
+                pick: self.pick.clone(),
+                hovered: Cell::new(false),
+            });
+            // SAFETY: NSView's designated initializer with a valid frame.
+            let row: Retained<Row> = unsafe { msg_send![super(row), initWithFrame: frame] };
+            round_corners(&row, f64::from(f32::from(theme::RADIUS_XS)));
+            let (kind, title, detail) = match suggestion {
+                Suggestion::Tab { title, url, .. } => ("Tab", title, url),
+                Suggestion::History { title, url } => ("History", title, url),
+                Suggestion::Search { query, url } => ("Search", query, url),
+            };
+            let title = if title.is_empty() { detail } else { title };
+            row.setAccessibilityElement(true);
+            // SAFETY: AppKit's accessibility roles have process lifetime.
+            row.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
+            row.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+                "{kind}, {title}, {detail}"
+            ))));
+            row.track_hover();
+            label(&row, kind, [9., 12., 49.], 11., theme::FG_2, mtm);
+            let body = frame.size.width - 70.;
+            label(&row, title, [60., 20., body], 13., theme::FG, mtm);
+            label(&row, detail, [60., 4., body], 11., theme::FG_2, mtm);
+            self.document.addSubview(&row);
+            self.rows.push(row);
+        }
+    }
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        self.view.removeFromSuperview();
+    }
+}
+
+fn label(
+    view: &NSView,
+    text: &str,
+    [x, y, width]: [f64; 3],
+    size: f64,
+    color: theme::Oklch,
+    mtm: MainThreadMarker,
+) {
+    let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    label.setAccessibilityElement(false);
+    label.setFont(Some(&NSFont::systemFontOfSize(size)));
+    label.setTextColor(Some(&native_color(color)));
+    label.setMaximumNumberOfLines(1);
+    label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    label.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(width, 16.)));
+    view.addSubview(&label);
+}
+
+fn native_color(color: theme::Oklch) -> Retained<NSColor> {
+    let gpui::Rgba { r, g, b, a } = color.into();
+    NSColor::colorWithSRGBRed_green_blue_alpha(r.into(), g.into(), b.into(), a.into())
+}
+
+fn set_layer_color(view: &NSView, color: theme::Oklch, border: bool) {
+    let color = native_color(color).CGColor();
+    // SAFETY: These are CALayer setters on a layer-backed view's main thread.
+    unsafe {
+        let layer: *mut objc2::runtime::AnyObject = msg_send![view, layer];
+        if border {
+            let _: () = msg_send![layer, setBorderColor: &*color];
+            let _: () = msg_send![layer, setBorderWidth: 1_f64];
+        } else {
+            let _: () = msg_send![layer, setBackgroundColor: &*color];
+        }
+    }
+}

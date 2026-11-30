@@ -1,4 +1,5 @@
 mod activity;
+mod address_suggestions;
 mod engine_host;
 mod history;
 mod idle;
@@ -48,7 +49,8 @@ pub use self::engine_host::host as host_workspace;
 pub use self::menu_bar::{EndpointSource, open_browser, open_settings, run_app};
 use self::{
     activity::ActivityUi,
-    history::{HistoryCommand, HistoryUi},
+    address_suggestions::AddressSuggestions,
+    history::{HistoryCommand, HistoryReply, HistoryUi},
     idle::{MemoryPressure, Sweep},
     notes::NotesUi,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
@@ -182,6 +184,7 @@ enum Command {
     History {
         op: HistoryCommand,
         text: Option<String>,
+        reply: HistoryReply,
     },
     /// Start or stop watching a headless tab (#9).
     Watch(WatchStart),
@@ -347,7 +350,10 @@ async fn drive(
                             }
                             continue;
                         }
-                        Some(Command::History { op, text }) => {
+                        Some(Command::History { op, text, reply }) => {
+                            if matches!(&reply, HistoryReply::Suggestions(reply) if reply.is_closed()) {
+                                continue;
+                            }
                             let read = async {
                                 let mut owner = endpoint.journal().await?;
                                 match op {
@@ -358,8 +364,15 @@ async fn drive(
                                 owner.history(text.as_deref(), Some(crate::history::LIMIT)).await
                             };
                             let entries = read.await.map_err(|error| error.to_string());
-                            if updates.send(Update::History(entries)).await.is_err() {
-                                return Ok(None);
+                            match reply {
+                                HistoryReply::View => {
+                                    if updates.send(Update::History(entries)).await.is_err() {
+                                        return Ok(None);
+                                    }
+                                }
+                                HistoryReply::Suggestions(reply) => {
+                                    let _ = reply.send(entries.unwrap_or_default());
+                                }
                             }
                             continue;
                         }
@@ -602,6 +615,7 @@ pub struct Shell {
     frame: Frame,
     address: Entity<InputState>,
     synced_address: String,
+    address_suggestions: AddressSuggestions,
     focus: FocusHandle,
     tab_scroll: ScrollHandle,
     /// The settings view, while it is open.
@@ -652,6 +666,9 @@ pub struct Shell {
     sidebar_resize: Option<(gpui::Pixels, f32)>,
     drag_window: bool,
     _address_events: Subscription,
+    _address_blur: Subscription,
+    _address_value: Subscription,
+    _address_keys: Subscription,
     _focus_monitor: Option<FocusMonitor>,
     _window_activation: Subscription,
     _window_closed: Subscription,
@@ -667,27 +684,49 @@ impl Shell {
         preferences: Option<PathBuf>,
     ) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Enter a URL"));
-        let address_events = cx.subscribe_in(&address, window, |shell, _, event, window, cx| {
-            if matches!(
-                event,
-                InputEvent::PressEnter {
-                    shift: false,
-                    secondary: false
-                }
-            ) {
-                shell.submit_address(window, cx);
+        let address_events =
+            cx.subscribe_in(
+                &address,
+                window,
+                |shell, _, event, window, cx| match event {
+                    InputEvent::Change => shell.suggest_address(window, cx),
+                    InputEvent::PressEnter {
+                        shift: false,
+                        secondary: false,
+                    } => shell.submit_address(window, cx),
+                    _ => {}
+                },
+            );
+        let address_blur = cx.on_focus_out(
+            &address.read(cx).focus_handle(cx),
+            window,
+            |shell, _, _, cx| shell.dismiss_address_suggestions(cx),
+        );
+        // The input does not emit Change for IME preedit. Cancel the old
+        // request as soon as that preedit changes what the person sees.
+        let address_value = cx.observe_in(&address, window, |shell, address, _, cx| {
+            if shell
+                .address_suggestions
+                .has_different_text(&address.read(cx).value())
+            {
+                shell.dismiss_address_suggestions(cx);
             }
         });
+        let address_keys = AddressSuggestions::intercept_keys(window, cx);
         let entity = cx.entity().downgrade();
         let focus_monitor = FocusMonitor::new(window, cx.to_async(), move |window, cx| {
             let _ = entity.update(cx, |shell, cx| {
                 if shell.page.has_focus(window) {
+                    shell.dismiss_address_suggestions(cx);
                     shell.page_should_have_focus = true;
                     shell.focus.focus(window, cx);
                 }
             });
         });
         let window_activation = cx.observe_window_activation(window, |shell, window, cx| {
+            if !window.is_window_active() {
+                shell.dismiss_address_suggestions(cx);
+            }
             shell.report_focus(window, cx);
         });
         let window_id = window.window_handle().window_id();
@@ -745,6 +784,7 @@ impl Shell {
             frame: Frame::default(),
             address,
             synced_address: String::new(),
+            address_suggestions: AddressSuggestions::default(),
             focus: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
             settings: None,
@@ -792,6 +832,9 @@ impl Shell {
             preferences,
             drag_window: false,
             _address_events: address_events,
+            _address_blur: address_blur,
+            _address_value: address_value,
+            _address_keys: address_keys,
             _focus_monitor: focus_monitor,
             _window_activation: window_activation,
             _window_closed: window_closed,
@@ -871,6 +914,7 @@ impl Shell {
             }
         }
         self.connected = false;
+        self.address_suggestions.clear();
         self.workspace_token = None;
         self.page.unmount();
         self.page.host = None;
@@ -937,7 +981,7 @@ impl Shell {
     }
 
     fn submit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.frame.active() else {
+        let Some(tab) = self.frame.active().map(|tab| tab.tab.clone()) else {
             return;
         };
         let value = self
@@ -946,6 +990,11 @@ impl Shell {
         let Some(value) = value else {
             return;
         };
+        if let Some(suggestion) = self.address_suggestions.selected(&value).cloned() {
+            self.pick_address_suggestion(&suggestion, window, cx);
+            return;
+        }
+        self.dismiss_address_suggestions(cx);
         let engine = search_engine(self.preferences.as_deref());
         let url = match submission_url(&value, &engine) {
             Ok(url) => url,
@@ -956,7 +1005,18 @@ impl Shell {
                 return;
             }
         };
-        if self.send(Action::Submit(tab.tab.clone(), url), cx) {
+        self.submit_address_url(tab, url, &value, window, cx);
+    }
+
+    fn submit_address_url(
+        &mut self,
+        tab: Tab,
+        url: String,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.send(Action::Submit(tab, url), cx) {
             // Once submitted, a navigation event may replace this value
             // with the committed URL unless the user has started a new edit.
             self.synced_address = value.to_string();
@@ -1175,6 +1235,7 @@ impl Shell {
             self.frame.active().map(|tab| &tab.tab) != frame.active().map(|tab| &tab.tab);
         // Another tab shown in the window replaces the watched one.
         if selected {
+            self.dismiss_address_suggestions(cx);
             self.stop_watching(cx);
         }
         let url_changed =
@@ -1190,6 +1251,9 @@ impl Shell {
         }
         let note_focus = self.notes.sync(&self.frame, &frame, window, cx);
         self.frame = frame;
+        if !selected {
+            self.refresh_address_suggestions(window, cx);
+        }
         let tabs = self.frame.tabs();
         self.page
             .retain_inspectable(|tab| tabs.iter().any(|live| live.tab == *tab));
@@ -1302,6 +1366,7 @@ impl Shell {
             }
         });
         if updated {
+            self.dismiss_address_suggestions(cx);
             self.synced_address = address.to_owned();
         }
     }
@@ -1760,11 +1825,15 @@ impl Render for Shell {
                                         .flex_1()
                                         .min_w_0()
                                         .mx_1()
+                                        .relative()
                                         // Selecting text in the field must not move the window.
                                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .child(self.address_field()),
+                                        .child(self.address_field())
+                                        .when(self.address_suggestions.is_visible(), |field| {
+                                            field.child(AddressSuggestions::anchor(cx))
+                                        }),
                                 )
                                 // Left of the others, which stay at their place from the right.
                                 .child(self.activity_button(cx))
@@ -2828,6 +2897,69 @@ mod tests {
                 "http://localhost:3000/",
             ]
         );
+    }
+
+    #[gpui::test]
+    fn edits_cancel_earlier_address_history_reads(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                let mut frame = Frame::default();
+                frame.apply(&Event::TabOpened {
+                    tab: "t1".into(),
+                    identity: None,
+                });
+                shell.update(Update::Changed(frame), window, cx);
+                shell.focus_address(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let edit = |text: &str, cx: &mut gpui::TestAppContext| {
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.address.update(cx, |state, cx| {
+                        state.select_all(window, cx);
+                        state.replace_text_in_range(None, text, window, cx);
+                    });
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let next_read = |commands: &mut mpsc::Receiver<Command>| {
+            std::iter::from_fn(|| commands.try_recv().ok()).find_map(|command| match command {
+                Command::History {
+                    text,
+                    reply: HistoryReply::Suggestions(reply),
+                    ..
+                } => Some((text, reply)),
+                _ => None,
+            })
+        };
+        edit("atlas", cx);
+        cx.executor().advance_clock(crate::suggest::DEBOUNCE);
+        cx.run_until_parked();
+        let (text, old) = next_read(&mut commands).expect("an address edit should read history");
+        assert_eq!(text.as_deref(), Some("atlas"));
+        edit("at", cx);
+        edit("atlas", cx);
+        assert!(old.is_closed(), "the same text starts a new read");
+        cx.executor().advance_clock(crate::suggest::DEBOUNCE);
+        cx.run_until_parked();
+        let (text, current) = next_read(&mut commands).expect("the last edit should read history");
+        assert_eq!(text.as_deref(), Some("atlas"));
+        assert!(
+            next_read(&mut commands).is_none(),
+            "intermediate edits are debounced"
+        );
+        edit("", cx);
+        assert!(current.is_closed(), "blank text cancels the read");
     }
 
     #[gpui::test]
