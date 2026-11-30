@@ -27,6 +27,7 @@ use crate::agents::{self, Action, Agent, Report, Status};
 use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
 
 mod import;
+mod passwords;
 pub(super) use import::CookieImport;
 
 /// How often an open view looks for hand edits to the files.
@@ -59,6 +60,7 @@ pub(super) struct SettingsUi {
     login: LoginItem,
     agents: AgentApps,
     import: Option<import::ImportUi>,
+    passwords: Option<passwords::PasswordsUi>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -168,6 +170,7 @@ fn section_icon(section: Section) -> IconName {
         Section::Service => IconName::Server,
         Section::AgentCursor => IconName::MousePointer2,
         Section::Profile => IconName::User,
+        Section::Passwords => IconName::KeyRound,
         Section::Import => IconName::Download,
     }
 }
@@ -411,6 +414,7 @@ impl Shell {
             login: login::status(),
             agents: AgentApps::default(),
             import: None,
+            passwords: None,
             _subscriptions: subscriptions,
             _poll: poll,
         };
@@ -526,6 +530,10 @@ impl Shell {
     fn select_settings_section(&mut self, section: Section, cx: &mut Context<Self>) {
         if let Some(ui) = &mut self.settings {
             ui.section = section;
+            if section != Section::Passwords {
+                // Shown passwords stay only while their section is open.
+                ui.passwords = None;
+            }
             self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
             if section == Section::Agents {
                 self.agent_apps(None, cx);
@@ -579,6 +587,8 @@ impl Shell {
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         if section == Section::Import {
                             shell.prepare_cookie_import(window, cx);
+                        } else if section == Section::Passwords {
+                            shell.prepare_passwords();
                         }
                         shell.select_settings_section(section, cx);
                     }))
@@ -686,6 +696,8 @@ impl Shell {
                             page
                         } else if section == Section::Import {
                             page.child(self.cookie_import_controls(ui, cx))
+                        } else if section == Section::Passwords {
+                            page.child(self.passwords_controls(ui, cx))
                         } else if section == Section::AgentCursor {
                             page.child(self.cursor_controls(ui, cx))
                         } else if section == Section::Agents {

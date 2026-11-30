@@ -11,6 +11,7 @@ mod notes;
 mod notify;
 mod page_slot;
 mod pairing;
+mod passwords;
 mod popup;
 mod profile;
 mod sessions;
@@ -47,6 +48,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 pub use self::engine_host::host as host_workspace;
 pub use self::menu_bar::{EndpointSource, open_browser, open_settings, run_app};
+pub use self::passwords::{Authenticate, LoginStore};
 use self::{
     activity::ActivityUi,
     address_suggestions::AddressSuggestions,
@@ -94,6 +96,7 @@ gpui_kit_assets::icon_assets!(
         Bot,
         Download,
         Hand,
+        KeyRound,
         Lock,
         MousePointer2,
         PanelsTopLeft,
@@ -2505,6 +2508,7 @@ mod tests {
             IconName::Close,
             IconName::Globe,
             IconName::Hand,
+            IconName::KeyRound,
             IconName::Lock,
             IconName::Moon,
             IconName::PanelLeftClose,
