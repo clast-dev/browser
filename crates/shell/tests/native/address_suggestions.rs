@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use clast_browser_sdk::{Client, Endpoint};
+use clast_browser_sdk::{Client, Endpoint, Tab};
 use clast_browser_shell::{Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
@@ -146,6 +146,22 @@ fn visible_rows(chrome: &NSView) -> Vec<Retained<NSView>> {
         .filter(|view| !view.isHiddenOrHasHiddenAncestor())
         .flat_map(|view| view.documentView().unwrap().subviews().to_vec())
         .collect()
+}
+
+async fn navigate(
+    runtime: &tokio::runtime::Runtime,
+    mut agent: Client,
+    tab: &Tab,
+    url: &str,
+) -> Client {
+    let (tab, url) = (tab.clone(), url.to_owned());
+    runtime
+        .spawn(async move {
+            agent.navigate(&tab, &url).await.unwrap();
+            agent
+        })
+        .await
+        .unwrap()
 }
 
 /// The kind label of the only visible row, if there is exactly one.
@@ -453,11 +469,6 @@ async fn check(
     })
     .await;
     env.wait_for_address(cx).await;
-    env.type_address(cx, "atlas");
-    expect_row(cx, &env.chrome, "Tab", &atlas).await;
-    capture(cx, window, "suggestions-new-tab").await;
-    // Another client moves the background tab while the list is open: its
-    // Tab row gives way to the History row, and comes back with the page.
     let token = cx.read_entity(&env.shell, |shell, _| {
         shell.workspace_token().unwrap().to_owned()
     });
@@ -468,15 +479,32 @@ async fn check(
             .await
             .unwrap()
     };
+    // An edit with no rows still follows the tabs: a background tab that
+    // starts to match appears, and goes again when it stops matching.
+    let harbor = format!("{base}/harbor");
+    env.type_address(cx, "harbor");
+    cx.background_executor()
+        .timer(Duration::from_millis(500))
+        .await;
+    assert!(visible_rows(&env.chrome).is_empty());
+    agent = navigate(runtime, agent, &before, &harbor).await;
+    wait_for(cx, "a Tab row for the newly matching tab", |_| {
+        (only_row_kind(&env.chrome).as_deref() == Some("Tab")).then_some(())
+    })
+    .await;
+    agent = navigate(runtime, agent, &before, &atlas).await;
+    wait_for(cx, "the row to go with the tab", |_| {
+        visible_rows(&env.chrome).is_empty().then_some(())
+    })
+    .await;
+    key(window, "a", 0, Mods::Command);
+    env.type_address(cx, "atlas");
+    expect_row(cx, &env.chrome, "Tab", &atlas).await;
+    capture(cx, window, "suggestions-new-tab").await;
+    // Another client moves the background tab while the list is open: its
+    // Tab row gives way to the History row, and comes back with the page.
     for (to, kind) in [(&home, "History"), (&atlas, "Tab")] {
-        let (tab, url) = (before.clone(), to.clone());
-        agent = runtime
-            .spawn(async move {
-                agent.navigate(&tab, &url).await.unwrap();
-                agent
-            })
-            .await
-            .unwrap();
+        agent = navigate(runtime, agent, &before, to).await;
         wait_for(cx, "the row to follow the background tab", |_| {
             (only_row_kind(&env.chrome).as_deref() == Some(kind)).then_some(())
         })
