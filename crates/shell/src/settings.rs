@@ -22,11 +22,12 @@ pub enum Section {
     Service,
     AgentCursor,
     Profile,
+    Passwords,
     Import,
 }
 
 impl Section {
-    pub const ALL: [Section; 10] = [
+    pub const ALL: [Section; 11] = [
         Section::Tabs,
         Section::Sessions,
         Section::Agents,
@@ -36,6 +37,7 @@ impl Section {
         Section::Service,
         Section::AgentCursor,
         Section::Profile,
+        Section::Passwords,
         Section::Import,
     ];
 
@@ -50,6 +52,7 @@ impl Section {
             Section::Service => "Service",
             Section::AgentCursor => "Agent cursor",
             Section::Profile => "Profile",
+            Section::Passwords => "Passwords",
             Section::Import => "Import",
         }
     }
@@ -71,6 +74,9 @@ impl Section {
                 "The glass cursor shown while an agent points. Changes apply to the next cursor."
             }
             Section::Profile => profile_description(true),
+            Section::Passwords => {
+                "Logins the browser saved for sites, kept in your macOS Keychain. Showing a password asks macOS to confirm it's you."
+            }
             Section::Import => "Bring cookies from another browser into your profile.",
         }
     }
@@ -100,7 +106,7 @@ impl Section {
             Section::NewTab => &[Key::ScanPorts, Key::PortRange],
             Section::Search => &[Key::SearchEngine],
             Section::Service => &[Key::ServiceExitIdleAfter],
-            Section::AgentCursor | Section::Profile | Section::Import => &[],
+            Section::AgentCursor | Section::Profile | Section::Passwords | Section::Import => &[],
         }
     }
 }

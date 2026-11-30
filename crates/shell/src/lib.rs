@@ -9,6 +9,7 @@ pub mod history;
 pub mod instance;
 pub mod launch;
 pub mod login;
+pub mod logins;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod search;
@@ -16,8 +17,8 @@ pub mod sessions;
 pub mod settings;
 #[cfg(target_os = "macos")]
 pub use macos::{
-    EndpointSource, Shell, ShellAssets, host_workspace, open_browser, open_settings, open_shell,
-    open_shell_with_idle_timeout, run_app,
+    Authenticate, EndpointSource, LoginStore, Shell, ShellAssets, host_workspace, open_browser,
+    open_settings, open_shell, open_shell_with_idle_timeout, run_app,
 };
 #[cfg(any(target_os = "macos", test))]
 mod sleep;
