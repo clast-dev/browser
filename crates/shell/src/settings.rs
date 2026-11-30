@@ -109,6 +109,7 @@ impl Section {
 pub(crate) fn cookie_import_summary(
     imported: usize,
     skipped: &[clast_browser_import::Skipped],
+    expired: usize,
     refused: usize,
 ) -> String {
     use clast_browser_import::SkipReason;
@@ -126,10 +127,13 @@ pub(crate) fn cookie_import_summary(
             (count > 0).then(|| format!("{count} {label}"))
         })
         .collect();
-    if refused > 0 {
-        counts.push(format!("{refused} WebKit could not keep"));
+    for (count, label) in [(expired, "expired"), (refused, "WebKit could not keep")] {
+        if count > 0 {
+            counts.push(format!("{count} {label}"));
+        }
     }
-    let mut summary = format!("Imported {imported}. Skipped {}", skipped.len() + refused);
+    let total = skipped.len() + expired + refused;
+    let mut summary = format!("Imported {imported}. Skipped {total}");
     if !counts.is_empty() {
         summary.push_str(&format!(" ({})", counts.join(", ")));
     }
@@ -153,10 +157,13 @@ fn cookie_import_counts_each_skip_reason_without_showing_cookie_names() {
         reason,
     });
     assert_eq!(
-        cookie_import_summary(4, &skipped, 1),
-        "Imported 4. Skipped 5 (2 partitioned, 1 unsupported encryption, 1 could not decrypt, 1 WebKit could not keep)."
+        cookie_import_summary(4, &skipped, 2, 1),
+        "Imported 4. Skipped 7 (2 partitioned, 1 unsupported encryption, 1 could not decrypt, 2 expired, 1 WebKit could not keep)."
     );
-    assert_eq!(cookie_import_summary(0, &[], 0), "Imported 0. Skipped 0.");
+    assert_eq!(
+        cookie_import_summary(0, &[], 0, 0),
+        "Imported 0. Skipped 0."
+    );
 }
 
 /// What the Profile section says: your windows share one profile on macOS 14

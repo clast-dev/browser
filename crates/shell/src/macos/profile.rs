@@ -60,13 +60,20 @@ pub(super) async fn import_cookies(
     if import_store()? != store {
         return Err("The profile changed during import. Try again.".into());
     }
-    let count = read.items.len();
-    let imported = write_cookies(store, read.items.into_iter().map(store_cookie).collect())
+    // Chrome keeps expired rows until it purges them; WebKit would drop them.
+    let now = std::time::SystemTime::now();
+    let (live, expired): (Vec<_>, Vec<_>) = read
+        .items
+        .into_iter()
+        .partition(|cookie| cookie.expires.is_none_or(|expires| expires > now));
+    let count = live.len();
+    let imported = write_cookies(store, live.into_iter().map(store_cookie).collect())
         .await
         .map_err(|error| error.to_string())?;
     Ok(crate::settings::cookie_import_summary(
         imported,
         &read.skipped,
+        expired.len(),
         count - imported,
     ))
 }
