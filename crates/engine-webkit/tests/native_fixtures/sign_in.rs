@@ -304,6 +304,41 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     });
     let (_, restored) = next_form(run_loop, &mut logins).expect("the restored form was reported");
     assert!(restored.shown);
+
+    // A sandboxed document has its site's address but an opaque origin:
+    // nothing fills it.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let body = "<form><input type=email><input type=password></form>";
+        for mut stream in server.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                 Content-Security-Policy: sandbox allow-scripts\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    let sandboxed = format!("{site}/sandboxed");
+    run_on_worker(runtime, run_loop, async move {
+        shared.navigate(&tab_id, &sandboxed).await.unwrap();
+    });
+    assert_eq!(eval(run_loop, &view, "String(self.origin)"), "null");
+    assert_eq!(fill(run_loop, &view, &site), Filled::OtherSite);
+    assert_eq!(
+        eval(
+            run_loop,
+            &view,
+            "document.querySelector('[type=password]').value"
+        ),
+        ""
+    );
     println!("a_saved_login_fills_the_form passed");
     window.close();
 }

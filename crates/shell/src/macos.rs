@@ -967,7 +967,9 @@ impl Shell {
     /// Answers the fill offer with a username, or Not now, for native checks.
     #[doc(hidden)]
     pub fn answer_fill(&mut self, username: Option<&str>, cx: &mut Context<Self>) {
-        self.answer_fill_offer(username, cx);
+        if let Some(tab) = self.shown_fill_tab() {
+            self.answer_fill_offer(&tab, username, cx);
+        }
     }
 
     /// Reads and writes logins in `store` instead of the person's, for
@@ -1464,9 +1466,15 @@ impl Shell {
             self.tab_scroll.scroll_to_item(index);
         }
         let note_focus = self.notes.sync(&self.frame, &frame, window, cx);
+        let before: Vec<Tab> = self
+            .frame
+            .tabs()
+            .iter()
+            .map(|tab| tab.tab.clone())
+            .collect();
         self.frame = frame;
         self.drop_save_offer_of_closed_tab();
-        self.drop_fill_offers_of_closed_tabs();
+        self.drop_fill_offers_of_closed_tabs(&before);
         if !selected {
             self.refresh_address_suggestions(window, cx);
         }

@@ -173,7 +173,9 @@
   };
   globalThis.clastFillLogin = (origin, user, secretValue) => {
     // The page may have moved to another site since the app offered it.
-    if (`${location.protocol}//${location.host}` !== origin) return 'other-site';
+    // A sandboxed document has the address of its site but an opaque origin.
+    const opaque = globalThis.origin === 'null' && location.protocol !== 'file:';
+    if (opaque || `${location.protocol}//${location.host}` !== origin) return 'other-site';
     const field = fillable();
     if (!field) return 'no-form';
     const name = nameField(inputs(scopeOf(field)), field);
