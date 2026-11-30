@@ -23,6 +23,11 @@ pub(super) enum HistoryCommand {
     Clear(Option<u64>),
 }
 
+pub(super) enum HistoryReply {
+    View,
+    Suggestions(tokio::sync::oneshot::Sender<Vec<HistoryEntry>>),
+}
+
 pub(super) struct HistoryUi {
     search: Entity<InputState>,
     /// The last list the service gave; `None` until one arrives.
@@ -48,6 +53,7 @@ impl Shell {
             cx.notify();
             return;
         }
+        self.dismiss_address_suggestions(cx);
         self.stop_watching(cx);
         self.settings = None;
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search history"));
@@ -94,7 +100,14 @@ impl Shell {
             return;
         };
         let text = history::query(ui.search.read(cx).value().as_ref());
-        self.send(Command::History { op, text }, cx);
+        self.send(
+            Command::History {
+                op,
+                text,
+                reply: HistoryReply::View,
+            },
+            cx,
+        );
     }
 
     /// Shows the list, or on a failed change or read keeps the rows shown

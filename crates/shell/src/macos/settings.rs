@@ -202,6 +202,7 @@ impl Shell {
             cx.notify();
             return;
         };
+        self.dismiss_address_suggestions(cx);
         self.settings = Some(self.settings_ui(state_dir, window, cx));
         // The service's own values show which file values wait for a restart.
         self.send(Command::Settings, cx);
