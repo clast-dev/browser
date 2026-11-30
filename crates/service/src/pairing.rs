@@ -507,6 +507,20 @@ impl Pairing {
         grants
     }
 
+    /// Ends "this time" grant `id` if its end has passed, checked under the
+    /// same lock as [`Pairing::hold`], so a connection that took it just
+    /// before keeps it. Its digest when it ended.
+    pub(crate) fn end_if_due(&self, id: &str, idle: Duration, max: Duration) -> Option<[u8; 32]> {
+        let mut st = self.state();
+        let end = this_time_end(st.grants.get(id)?, idle, max)?;
+        if end > SystemTime::now() {
+            return None;
+        }
+        let issued = st.grants.remove(id)?;
+        issued.revoked.send_replace(true);
+        Some(issued.digest)
+    }
+
     /// Ends grant `id`, and with an "always for this project" grant every
     /// other one of that project: returns their tokens' digests for the
     /// caller to forget, and closes their connections.
@@ -731,7 +745,25 @@ mod tests {
         assert!(answered.unwrap());
         assert!(pairing.hold("g1", Duration::ZERO, THIS_TIME_MAX).is_none());
         assert!(pairing.hold("g1", Duration::ZERO, Duration::ZERO).is_none());
-        assert!(pairing.hold("g1", THIS_TIME_IDLE, THIS_TIME_MAX).is_some());
+        let held = pairing.hold("g1", THIS_TIME_IDLE, THIS_TIME_MAX).unwrap();
+        // Held now, so the idle end no longer applies; only the cap does.
+        assert!(
+            pairing
+                .end_if_due("g1", Duration::ZERO, THIS_TIME_MAX)
+                .is_none()
+        );
+        drop(held);
+        assert!(
+            pairing
+                .end_if_due("g1", THIS_TIME_IDLE, THIS_TIME_MAX)
+                .is_none()
+        );
+        assert!(
+            pairing
+                .end_if_due("g1", Duration::ZERO, THIS_TIME_MAX)
+                .is_some()
+        );
+        assert!(pairing.grants().is_empty());
     }
 
     /// A project join refused at the grant cap keeps the project's

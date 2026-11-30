@@ -5164,10 +5164,13 @@ impl<E: Engine> Service<E> {
                 // Wall-clock: rechecked at least every 30 s, since timers
                 // stop while the Mac sleeps.
                 let Ok(left) = end.duration_since(std::time::SystemTime::now()) else {
-                    if let Ok(ended) = ws.pairing.revoke(&grant) {
-                        service.forget_grants(&ended).await;
+                    // Rechecked under the pairing lock: a reconnect since
+                    // the read above moved the end.
+                    if let Some(ended) = ws.pairing.end_if_due(&grant, idle, max) {
+                        service.forget_grants(&[ended]).await;
+                        return;
                     }
-                    return;
+                    continue;
                 };
                 tokio::select! {
                     () = tokio::time::sleep(left.min(Duration::from_secs(30))) => {}
