@@ -10,33 +10,41 @@
   const NAMED_SUBMIT = /log\s*in|sign\s*in|continue|next|submit|anmelden|weiter/i;
 
   // A page's script can submit a form with a trusted event of its own
-  // (`requestSubmit`), so only a password the person typed counts.
-  const typed = new WeakSet();
+  // (`requestSubmit`) and set a field's value, so a password counts only
+  // while it still holds what the person's own input left in it.
+  const typed = new WeakMap();
+  // Password fields stay ones while a Show password control makes them text.
+  const secrets = new WeakSet();
   addEventListener('input', event => {
-    if (event.isTrusted && event.target instanceof HTMLInputElement) typed.add(event.target);
+    const field = event.target;
+    if (!event.isTrusted || !(field instanceof HTMLInputElement)) return;
+    typed.set(field, field.value);
+    if (field.type === 'password') secrets.add(field);
   }, true);
 
   const filled = field => field.value !== '' && !field.disabled;
+  const secret = field => field.type === 'password' || secrets.has(field);
 
   const password = scope => {
-    const fields = [...scope.querySelectorAll('input[type=password]')]
-      .filter(field => filled(field) && typed.has(field));
+    const fields = [...scope.querySelectorAll('input')]
+      .filter(field => secret(field) && filled(field) && typed.get(field) === field.value);
     // A sign-up or change form saves the new password, not the current one.
     return fields.find(field => /new-password/.test(field.autocomplete)) ?? fields[0];
   };
 
-  const username = (scope, secret) => {
-    const fields = [...scope.querySelectorAll('input')];
+  const username = (scope, chosen) => {
+    const fields = [...scope.querySelectorAll('input')].filter(field => !secret(field));
     const named = fields.find(field => /\busername\b/.test(field.autocomplete) && filled(field));
     if (named) return named.value;
-    const before = fields.slice(0, fields.indexOf(secret));
+    const before = fields.filter(field =>
+      chosen.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_PRECEDING);
     return before.filter(field => TEXT.has(field.type) && filled(field)).at(-1)?.value ?? '';
   };
 
   const report = scope => {
-    const secret = scope && password(scope);
-    if (!secret) return;
-    const message = JSON.stringify({ username: username(scope, secret), password: secret.value });
+    const chosen = scope && password(scope);
+    if (!chosen) return;
+    const message = JSON.stringify({ username: username(scope, chosen), password: chosen.value });
     if (message === last) return;
     last = message;
     handler.postMessage(message);

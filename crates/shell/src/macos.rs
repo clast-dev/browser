@@ -939,6 +939,8 @@ impl Shell {
             }
         }
         self.connected = false;
+        // The next workspace reuses tab ids; an offer must not follow one.
+        self.save_offer = None;
         self.address_suggestions.clear();
         self.workspace_token = None;
         self.page.unmount();
@@ -1281,6 +1283,7 @@ impl Shell {
         }
         let note_focus = self.notes.sync(&self.frame, &frame, window, cx);
         self.frame = frame;
+        self.drop_save_offer_of_closed_tab();
         if !selected {
             self.refresh_address_suggestions(window, cx);
         }

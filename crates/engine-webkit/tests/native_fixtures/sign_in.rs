@@ -78,6 +78,44 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     );
     // Enter submits the form too; the same sign-in is reported once.
     assert_eq!(next(run_loop, &mut sign_ins), None);
+
+    // The page swaps the typed password for its own and submits: the field
+    // no longer holds what the person typed, so nothing is reported.
+    eval(
+        run_loop,
+        &view,
+        "document.querySelector('[type=password]').value = 'planted'; \
+         login.requestSubmit(); 'ok'",
+    );
+    assert_eq!(next(run_loop, &mut sign_ins), None);
+
+    // Show password turns the field into text; typing there still counts as
+    // the password, not the username.
+    eval(
+        run_loop,
+        &view,
+        "document.querySelector('[type=password]').type = 'text'; 'ok'",
+    );
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        let text = shared.snapshot(&tab_id).await.unwrap().text;
+        let password = ref_of(
+            text.lines()
+                .find(|line| line.contains("\"Password\""))
+                .unwrap(),
+        )
+        .to_owned();
+        shared.fill(&tab_id, &password, "hunter3").await.unwrap();
+        shared
+            .press(&tab_id, Some(&password), &"Enter".parse::<Chord>().unwrap())
+            .await
+            .unwrap();
+    });
+    let (_, revealed) = next(run_loop, &mut sign_ins).expect("the revealed sign-in was reported");
+    assert_eq!(revealed.username, "ada@example.com");
+    assert_eq!(revealed.password, Password("hunter3".into()));
+    println!("a_persons_sign_in_reaches_the_app passed");
     window.close();
 }
 

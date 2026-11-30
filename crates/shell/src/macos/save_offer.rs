@@ -15,7 +15,9 @@ use crate::logins::SaveOffer;
 
 impl Shell {
     /// Offer to save a sign-in on the window's own tab. A sign-in in a tab
-    /// the window does not show, or one already saved, offers nothing.
+    /// the window does not show offers nothing. The latest sign-in replaces
+    /// any earlier offer, and one already saved withdraws it: a mistyped
+    /// password followed by the right one must not leave Update pending.
     pub(super) fn offer_to_save(&mut self, tab: Tab, sign_in: &SignIn) {
         if self.watching.is_some()
             || self.showing.is_some()
@@ -24,26 +26,35 @@ impl Shell {
             return;
         }
         let store = LoginStore::shell();
-        let offer = SaveOffer::new(
+        self.save_offer = SaveOffer::new(
             &sign_in.origin,
             &sign_in.username,
             &sign_in.password.0,
             // A login Keychain cannot read is offered as new; saving it
             // reports the Keychain's error.
             |login| store.saved(login).ok().flatten(),
-        );
-        if let Some(offer) = offer {
-            self.save_offer = Some((tab, offer));
+        )
+        .map(|offer| (tab, offer));
+    }
+
+    /// Forget the offer once its tab closed, with the password it held.
+    pub(super) fn drop_save_offer_of_closed_tab(&mut self) {
+        if let Some((tab, _)) = &self.save_offer
+            && !self.frame.tabs().iter().any(|open| open.tab == *tab)
+        {
+            self.save_offer = None;
         }
     }
 
-    /// Save the offered login, or with `save` false, drop the offer.
+    /// Save the offered login, or with `save` false, drop the offer. A
+    /// failed save keeps the offer, so the person can try again.
     pub(super) fn answer_save_offer(&mut self, save: bool, cx: &mut Context<Self>) {
-        let Some((_, offer)) = self.save_offer.take() else {
+        let Some((tab, offer)) = self.save_offer.take() else {
             return;
         };
         if save && let Err(error) = LoginStore::shell().save(&offer.login, &offer.password) {
             self.error = Some(error);
+            self.save_offer = Some((tab, offer));
         }
         cx.notify();
     }
@@ -70,10 +81,11 @@ impl Shell {
                 .text_sm()
                 .text_color(theme.foreground)
                 .bg(theme.muted)
-                .child(div().truncate().child(offer.question()))
+                .child(div().flex_1().min_w_0().truncate().child(offer.question()))
                 .child(
                     div()
                         .flex()
+                        .flex_shrink_0()
                         .gap_1()
                         .child(
                             Button::new("save-login-not-now")
