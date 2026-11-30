@@ -16,6 +16,7 @@ mod sessions;
 mod settings;
 mod show;
 mod sidebar;
+mod site_import;
 mod theme;
 mod watch;
 
@@ -71,6 +72,7 @@ actions!(
         FocusPage,
         NewTab,
         CloseTab,
+        ImportSiteSignIn,
         CopyWorkspaceToken,
         ManageApprovedAgents,
         InspectPage,
@@ -606,6 +608,7 @@ pub struct Shell {
     settings: Option<settings::SettingsUi>,
     cookie_import: settings::CookieImport,
     history: Option<HistoryUi>,
+    site_import_fixture: Option<site_import::Source>,
     settings_scroll: ScrollHandle,
     page: PageSlot,
     notes: NotesUi,
@@ -623,7 +626,7 @@ pub struct Shell {
     /// workspace, whose ids the new one reuses.
     restarting: bool,
     error: Option<String>,
-    notice: Option<&'static str>,
+    notice: Option<String>,
     menus_show_inspectable: bool,
     retry_workspace: Option<oneshot::Sender<()>>,
     /// Where the sidebar setting is saved; `None` keeps it for this launch.
@@ -747,6 +750,7 @@ impl Shell {
             settings: None,
             cookie_import: settings::CookieImport::default(),
             history: None,
+            site_import_fixture: None,
             settings_scroll: ScrollHandle::new(),
             page,
             notes: NotesUi::default(),
@@ -1007,7 +1011,7 @@ impl Shell {
             return;
         };
         match self.page.set_inspectable(&tab, enabled) {
-            Ok(()) => self.notice = enabled.then_some(INSPECT_HINT),
+            Ok(()) => self.notice = enabled.then(|| INSPECT_HINT.into()),
             Err(error) => self.inspection_failed(&error),
         }
         self.sync_menus(cx);
@@ -1559,6 +1563,7 @@ fn install_menus(cx: &App, inspectable: bool) {
         Menu::new("File").items([
             MenuItem::action("New Tab", NewTab),
             MenuItem::action("Close Tab", CloseTab),
+            MenuItem::action("Import This Site's Sign-in from Chrome", ImportSiteSignIn),
             MenuItem::separator(),
             MenuItem::action("Manage Approved Agents", ManageApprovedAgents),
             MenuItem::action("Copy Workspace Token", CopyWorkspaceToken),
@@ -1671,6 +1676,9 @@ impl Render for Shell {
                 if let Some(tab) = shell.frame.active() {
                     shell.send(Action::Close(tab.tab.clone()), cx);
                 }
+            }))
+            .on_action(cx.listener(|shell, _: &ImportSiteSignIn, _, cx| {
+                shell.import_site_sign_in(cx);
             }))
             // Without a handler, AppKit shows the inspection menu items disabled.
             .when(self.connected && active.is_some(), |frame| {
@@ -1794,7 +1802,7 @@ impl Render for Shell {
                                 }),
                         )
                     })
-                    .when_some(self.notice, |frame, notice| {
+                    .when_some(self.notice.clone(), |frame, notice| {
                         frame.child(
                             div()
                                 .px_4()

@@ -225,9 +225,12 @@ impl Shell {
     /// Starts the selected import. Also used by the native shell check.
     #[doc(hidden)]
     pub fn start_cookie_import(&mut self, cx: &mut Context<Self>) {
-        if self.cookie_import.busy || profile::import_store().is_err() {
+        if self.cookie_import.busy {
             return;
         }
+        let Ok(store) = profile::import_store() else {
+            return;
+        };
         let Some(import) = self.settings.as_ref().and_then(|ui| ui.import.as_ref()) else {
             return;
         };
@@ -244,9 +247,11 @@ impl Shell {
         let source = format!("{} · {name}", browser.label());
         let runtime = &cx.global::<Installed>().0;
         let task = runtime.spawn(profile::import_cookies(
+            store,
             browser,
             directory,
             import.keys.clone(),
+            None,
         ));
         self.cookie_import = CookieImport {
             busy: true,

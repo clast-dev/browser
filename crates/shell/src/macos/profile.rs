@@ -44,19 +44,24 @@ pub(super) fn import_store() -> Result<StoreId, &'static str> {
 }
 
 pub(super) async fn import_cookies(
+    store: StoreId,
     browser: Browser,
     directory: impl AsRef<Path> + Send + 'static,
     keys: Arc<dyn KeySource + Send + Sync>,
+    site: Option<String>,
 ) -> Result<String, String> {
     let _importing = IMPORTING
         .try_lock()
         .map_err(|_| "A cookie import is already running.")?;
-    let store = import_store()?;
-    let read =
-        tokio::task::spawn_blocking(move || cookies(browser, directory.as_ref(), &*keys, None))
-            .await
-            .map_err(|_| "Could not read the browser profile.")?
-            .map_err(|error| error.to_string())?;
+    if import_store()? != store {
+        return Err("The profile changed during import. Try again.".into());
+    }
+    let read = tokio::task::spawn_blocking(move || {
+        cookies(browser, directory.as_ref(), &*keys, site.as_deref())
+    })
+    .await
+    .map_err(|_| "Could not read the browser profile.")?
+    .map_err(|error| error.to_string())?;
     if import_store()? != store {
         return Err("The profile changed during import. Try again.".into());
     }

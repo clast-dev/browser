@@ -11,6 +11,7 @@ publish.workspace = true
 aes.workspace = true
 cbc.workspace = true
 pbkdf2.workspace = true
+psl = "=2.1.267"
 rusqlite.workspace = true
 serde_json.workspace = true
 sha1.workspace = true

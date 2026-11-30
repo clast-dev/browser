@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clast_browser_import::{Browser, KeySource};
 use clast_browser_sdk::{Client, Endpoint, Tab};
 use clast_browser_shell::{Shell, open_shell};
-use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
+use gpui::{AppContext as _, AsyncApp, Entity, OwnedMenuItem, WindowHandle};
 use gpui_component::Root;
 use objc2_app_kit::NSView;
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
@@ -43,7 +43,7 @@ async fn cookie_server() -> String {
                 .unwrap_or_default();
             let body = format!("<title>Cookie</title><p>cookie {cookie}</p>");
             let reply = format!(
-                "HTTP/1.1 200 OK\r\n{set}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\n{set}Content-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = stream.write_all(reply.as_bytes()).await;
@@ -162,7 +162,7 @@ fn chrome_profile(support: &Path) -> Connection {
     db
 }
 
-async fn capture_import(cx: &mut AsyncApp, window: ShellWindow) {
+async fn capture_import(cx: &mut AsyncApp, window: ShellWindow, filename: &str) {
     let Some(dir) = std::env::var_os("CLAST_SHELL_CAPTURE_DIR") else {
         return;
     };
@@ -181,16 +181,13 @@ async fn capture_import(cx: &mut AsyncApp, window: ShellWindow) {
     cx.background_executor()
         .timer(Duration::from_millis(500))
         .await;
-    let path = PathBuf::from(dir).join("settings-import.png");
+    let path = PathBuf::from(dir).join(filename);
     let status = std::process::Command::new("screencapture")
         .args(["-x", "-o", "-l", &number.to_string()])
         .arg(path)
         .status()
         .unwrap();
-    assert!(
-        status.success(),
-        "screencapture Settings → Import: {status}"
-    );
+    assert!(status.success(), "screencapture {filename}: {status}");
 }
 
 async fn import_from_settings(cx: &mut AsyncApp, shell: &Entity<Shell>) {
@@ -231,7 +228,7 @@ async fn imports_cookies_into_the_profile(
         })
         .unwrap();
     import_from_settings(cx, &shell).await;
-    capture_import(cx, window.handle).await;
+    capture_import(cx, window.handle, "settings-import.png").await;
 
     let read = format!("{base}/read?import=1");
     let (win, text) = on_runtime(runtime, async move {
@@ -279,6 +276,115 @@ async fn imports_cookies_into_the_profile(
     window
 }
 
+async fn imports_only_the_current_site_and_reloads(
+    cx: &mut AsyncApp,
+    runtime: &tokio::runtime::Handle,
+    mut window: Window,
+    base: &str,
+) -> Window {
+    let support = tempfile::tempdir().unwrap();
+    let db = chrome_profile(support.path());
+    db.execute(
+        "INSERT INTO cookies VALUES
+           ('localhost', 'unrelated', 'fixture', x'', '/', 0, 0, 0, 1, 0, '')",
+        [],
+    )
+    .unwrap();
+    let read = format!("{base}/read?site-import");
+    let (mut window, text) = on_runtime(runtime, {
+        let read = read.clone();
+        async move {
+            let text = window.show(&read).await;
+            (window, text)
+        }
+    })
+    .await;
+    assert!(text.contains("cookie none"), "initially signed out: {text}");
+
+    for attempt in 0..800 {
+        let dispatched = window
+            .handle
+            .update(cx, |root, window, cx| {
+                let shell: Entity<Shell> = root.view().clone().downcast().ok().unwrap();
+                if !shell
+                    .read(cx)
+                    .frame()
+                    .active()
+                    .is_some_and(|tab| tab.url == read)
+                {
+                    return false;
+                }
+                let file = cx
+                    .get_menus()
+                    .unwrap()
+                    .into_iter()
+                    .find(|menu| menu.name == "File")
+                    .unwrap();
+                let Some(OwnedMenuItem::Action { name, action, .. }) =
+                    file.items.into_iter().nth(2)
+                else {
+                    panic!("expected the import action after Close Tab");
+                };
+                assert_eq!(name, "Import This Site's Sign-in from Chrome");
+                if !window.is_action_available(action.as_ref(), cx) {
+                    return false;
+                }
+                shell.update(cx, |shell, _| {
+                    shell.set_site_import_fixture(support.path().to_owned(), Arc::new(FixtureKey));
+                });
+                window.dispatch_action(action, cx);
+                true
+            })
+            .unwrap();
+        if dispatched {
+            break;
+        }
+        assert!(
+            attempt < 799,
+            "the File menu import action never became available"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+
+    // Observe the existing document without navigating. Only the action's
+    // reload can make its HTTP response include the imported cookie.
+    let port = base.rsplit_once(':').unwrap().1;
+    let unrelated = format!("http://localhost:{port}/read");
+    let mut window = on_runtime(runtime, async move {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let text = window
+                    .agent
+                    .snapshot(&window.tab)
+                    .await
+                    .unwrap()
+                    .content
+                    .text;
+                if text.contains("imported=first") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the File menu action did not reload the page signed in");
+        window
+    })
+    .await;
+    capture_import(cx, window.handle, "site-sign-in-import.png").await;
+
+    let (window, text) = on_runtime(runtime, async move {
+        let text = window.show(&unrelated).await;
+        (window, text)
+    })
+    .await;
+    assert!(text.contains("cookie none"), "unrelated host: {text}");
+    println!("ok imports_only_the_current_site_and_reloads");
+    window
+}
+
 async fn two_windows_share_a_profile_that_outlives_other_workspaces(
     cx: &mut AsyncApp,
     runtime: &tokio::runtime::Handle,
@@ -286,6 +392,7 @@ async fn two_windows_share_a_profile_that_outlives_other_workspaces(
     base: String,
 ) {
     let first = open_window(cx, runtime, &endpoint).await;
+    let first = imports_only_the_current_site_and_reloads(cx, runtime, first, &base).await;
     let mut first = imports_cookies_into_the_profile(cx, runtime, first, &base).await;
     let mut second = open_window(cx, runtime, &endpoint).await;
     let (read, set_a, set_b) = (
