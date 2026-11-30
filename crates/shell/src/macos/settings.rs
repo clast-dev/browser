@@ -26,6 +26,9 @@ use super::{Command, Shell, sidebar, theme};
 use crate::agents::{self, Action, Agent, Report, Status};
 use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
 
+mod import;
+pub(super) use import::CookieImport;
+
 /// How often an open view looks for hand edits to the files.
 const POLL: Duration = Duration::from_secs(1);
 const ROW_HEIGHT: f32 = 30.;
@@ -55,6 +58,7 @@ pub(super) struct SettingsUi {
     /// Start at login, as the system last reported it.
     login: LoginItem,
     agents: AgentApps,
+    import: Option<import::ImportUi>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -164,6 +168,7 @@ fn section_icon(section: Section) -> IconName {
         Section::Service => IconName::Server,
         Section::AgentCursor => IconName::MousePointer2,
         Section::Profile => IconName::User,
+        Section::Import => IconName::Download,
     }
 }
 
@@ -403,6 +408,7 @@ impl Shell {
             restart: Restart::Idle,
             login: login::status(),
             agents: AgentApps::default(),
+            import: None,
             _subscriptions: subscriptions,
             _poll: poll,
         };
@@ -568,7 +574,10 @@ impl Shell {
                             .text_color(if active { theme::FG } else { theme::FG_3 }),
                     )
                     .when(!collapsed, |row| row.child(label))
-                    .on_click(cx.listener(move |shell, _, _, cx| {
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        if section == Section::Import {
+                            shell.prepare_cookie_import(window, cx);
+                        }
                         shell.select_settings_section(section, cx);
                     }))
             }))
@@ -673,6 +682,8 @@ impl Shell {
                     .map(|page| {
                         if section == Section::Profile {
                             page
+                        } else if section == Section::Import {
+                            page.child(self.cookie_import_controls(ui, cx))
                         } else if section == Section::AgentCursor {
                             page.child(self.cursor_controls(ui, cx))
                         } else if section == Section::Agents {

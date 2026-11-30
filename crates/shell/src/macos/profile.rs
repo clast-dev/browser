@@ -9,10 +9,12 @@
 //! The store needs macOS 14. Before it the role is not taken and the Settings
 //! view says why ([`crate::settings::profile_description`]).
 
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
+use clast_browser_import::{Browser, Cookie, KeySource, SameSite as SourceSameSite, cookies};
 use clast_browser_sdk::Endpoint;
-use clast_browser_view::StoreId;
+use clast_browser_view::{SameSite, StoreCookie, StoreId, write_cookies};
 use tokio::runtime::Handle;
 
 /// The profile store while this app is the registered host.
@@ -20,6 +22,7 @@ static STORE: Mutex<Option<String>> = Mutex::new(None);
 
 /// One attach at a time, so two callers never race for the role.
 static ATTACHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static IMPORTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Whether this macOS has persistent stores by identifier, which the
 /// profile needs.
@@ -29,6 +32,65 @@ pub(super) fn available() -> bool {
 
 fn registered() -> Option<String> {
     STORE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(super) fn import_store() -> Result<StoreId, &'static str> {
+    if !available() {
+        return Err("Import needs macOS 14 or later.");
+    }
+    registered()
+        .and_then(|store| StoreId::parse(&store))
+        .ok_or("Import is available in the browser app that hosts your profile.")
+}
+
+pub(super) async fn import_cookies(
+    browser: Browser,
+    directory: impl AsRef<Path> + Send + 'static,
+    keys: Arc<dyn KeySource + Send + Sync>,
+) -> Result<String, String> {
+    let _importing = IMPORTING
+        .try_lock()
+        .map_err(|_| "A cookie import is already running.")?;
+    let store = import_store()?;
+    let read =
+        tokio::task::spawn_blocking(move || cookies(browser, directory.as_ref(), &*keys, None))
+            .await
+            .map_err(|_| "Could not read the browser profile.")?
+            .map_err(|error| error.to_string())?;
+    if import_store()? != store {
+        return Err("The profile changed during import. Try again.".into());
+    }
+    let count = read.items.len();
+    let imported = write_cookies(store, read.items.into_iter().map(store_cookie).collect())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(crate::settings::cookie_import_summary(
+        imported,
+        &read.skipped,
+        count - imported,
+    ))
+}
+
+fn store_cookie(cookie: Cookie) -> StoreCookie {
+    StoreCookie {
+        name: cookie.name,
+        value: cookie.value,
+        domain: if cookie.host_only {
+            cookie.domain
+        } else {
+            format!(".{}", cookie.domain)
+        },
+        path: cookie.path,
+        expires: cookie.expires,
+        secure: cookie.secure,
+        http_only: cookie.http_only,
+        same_site: match cookie.same_site {
+            SourceSameSite::Unspecified => None,
+            SourceSameSite::None => Some(SameSite::None),
+            SourceSameSite::Lax => Some(SameSite::Lax),
+            SourceSameSite::Strict => Some(SameSite::Strict),
+        },
+    }
 }
 
 /// The profile store the next window uses: registers this app as the

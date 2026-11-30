@@ -22,10 +22,11 @@ pub enum Section {
     Service,
     AgentCursor,
     Profile,
+    Import,
 }
 
 impl Section {
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 10] = [
         Section::Tabs,
         Section::Sessions,
         Section::Agents,
@@ -35,6 +36,7 @@ impl Section {
         Section::Service,
         Section::AgentCursor,
         Section::Profile,
+        Section::Import,
     ];
 
     pub fn label(self) -> &'static str {
@@ -48,6 +50,7 @@ impl Section {
             Section::Service => "Service",
             Section::AgentCursor => "Agent cursor",
             Section::Profile => "Profile",
+            Section::Import => "Import",
         }
     }
 
@@ -68,6 +71,7 @@ impl Section {
                 "The glass cursor shown while an agent points. Changes apply to the next cursor."
             }
             Section::Profile => profile_description(true),
+            Section::Import => "Bring cookies from another browser into your profile.",
         }
     }
 
@@ -96,9 +100,63 @@ impl Section {
             Section::NewTab => &[Key::ScanPorts, Key::PortRange],
             Section::Search => &[Key::SearchEngine],
             Section::Service => &[Key::ServiceExitIdleAfter],
-            Section::AgentCursor | Section::Profile => &[],
+            Section::AgentCursor | Section::Profile | Section::Import => &[],
         }
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn cookie_import_summary(
+    imported: usize,
+    skipped: &[clast_browser_import::Skipped],
+    refused: usize,
+) -> String {
+    use clast_browser_import::SkipReason;
+
+    let reasons = [
+        (SkipReason::Partitioned, "partitioned"),
+        (SkipReason::UnsupportedEncryption, "unsupported encryption"),
+        (SkipReason::Undecryptable, "could not decrypt"),
+        (SkipReason::NeverSaved, "never saved"),
+    ];
+    let mut counts: Vec<_> = reasons
+        .into_iter()
+        .filter_map(|(reason, label)| {
+            let count = skipped.iter().filter(|item| item.reason == reason).count();
+            (count > 0).then(|| format!("{count} {label}"))
+        })
+        .collect();
+    if refused > 0 {
+        counts.push(format!("{refused} WebKit could not keep"));
+    }
+    let mut summary = format!("Imported {imported}. Skipped {}", skipped.len() + refused);
+    if !counts.is_empty() {
+        summary.push_str(&format!(" ({})", counts.join(", ")));
+    }
+    summary.push('.');
+    summary
+}
+
+#[cfg(test)]
+#[test]
+fn cookie_import_counts_each_skip_reason_without_showing_cookie_names() {
+    use clast_browser_import::{SkipReason, Skipped};
+
+    let skipped = [
+        SkipReason::Partitioned,
+        SkipReason::UnsupportedEncryption,
+        SkipReason::Partitioned,
+        SkipReason::Undecryptable,
+    ]
+    .map(|reason| Skipped {
+        item: "fixture cookie".into(),
+        reason,
+    });
+    assert_eq!(
+        cookie_import_summary(4, &skipped, 1),
+        "Imported 4. Skipped 5 (2 partitioned, 1 unsupported encryption, 1 could not decrypt, 1 WebKit could not keep)."
+    );
+    assert_eq!(cookie_import_summary(0, &[], 0), "Imported 0. Skipped 0.");
 }
 
 /// What the Profile section says: your windows share one profile on macOS 14

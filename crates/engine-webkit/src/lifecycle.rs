@@ -178,7 +178,7 @@ fn dispatch(work: impl FnOnce(MainThreadMarker) + Send + 'static) {
     });
 }
 
-async fn request<T: Send + 'static>(
+pub(super) async fn request<T: Send + 'static>(
     operation: &'static str,
     work: impl FnOnce(MainThreadMarker, oneshot::Sender<Result<T>>) + Send + 'static,
 ) -> Result<T> {
@@ -310,7 +310,7 @@ pub(super) async fn answer_dialog(
 }
 
 /// Persistent stores by identifier, which WebKit has from macOS 14.
-fn persistent_stores() -> bool {
+pub(super) fn persistent_stores() -> bool {
     objc2::available!(macos = 14.0)
 }
 

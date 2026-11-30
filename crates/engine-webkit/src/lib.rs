@@ -4,6 +4,7 @@
 #![cfg(target_os = "macos")]
 
 mod backstage;
+mod cookies;
 mod dialog;
 pub mod inspector;
 mod keys;
@@ -32,6 +33,7 @@ use navigation::Navigation;
 use page::Action;
 
 pub use backstage::Backstage;
+pub use cookies::{SameSite, StoreCookie, write_cookies};
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 pub use page::{CapturedElement, CapturedShot};
 pub use pointer::{Mouse, Placement};

@@ -15,6 +15,9 @@ use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use rusqlite::{Connection, OpenFlags, backup};
 use sha2::{Digest, Sha256};
 
+mod discovery;
+pub use discovery::{BrowserProfiles, Profile, discover};
+
 /// A Chrome-family browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Browser {
@@ -158,7 +161,7 @@ pub fn cookies(
     site: Option<&str>,
 ) -> Result<Read<Cookie>, Error> {
     const FILE: &str = "Cookies";
-    let db = snapshot(&profile.join(FILE))?;
+    let db = snapshot(&discovery::cookie_file(profile))?;
     let key = Key::fetch(browser, keys)?;
     let sqlite = |source| Error::Sqlite {
         file: FILE.into(),

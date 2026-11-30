@@ -1,0 +1,214 @@
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ptr::NonNull;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use block2::RcBlock;
+use clast_browser_engine::{EngineError, Result};
+use objc2::{rc::Retained, runtime::AnyObject};
+use objc2_foundation::{
+    NSArray, NSDate, NSDictionary, NSHTTPCookie, NSHTTPCookieDiscard, NSHTTPCookieDomain,
+    NSHTTPCookieExpires, NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookieSameSitePolicy,
+    NSHTTPCookieSecure, NSHTTPCookieValue, NSString, ns_string,
+};
+use objc2_web_kit::{WKHTTPCookieStore, WKWebsiteDataStore};
+use tokio::sync::oneshot;
+
+use crate::{StoreId, lifecycle};
+
+pub enum SameSite {
+    None,
+    Lax,
+    Strict,
+}
+
+pub struct StoreCookie {
+    pub name: String,
+    pub value: String,
+    /// A leading dot includes subdomains.
+    pub domain: String,
+    pub path: String,
+    /// An absent expiration makes this a session cookie.
+    pub expires: Option<SystemTime>,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: Option<SameSite>,
+}
+
+/// Writes to the named persistent store, returning how many cookies WebKit kept.
+/// Wait for this inside a Tokio runtime, with AppKit running on the main thread.
+pub async fn write_cookies(store: StoreId, cookies: Vec<StoreCookie>) -> Result<usize> {
+    if !lifecycle::persistent_stores() {
+        return Err(EngineError::Engine(
+            "Persistent WebKit stores need macOS 14 or later.".into(),
+        ));
+    }
+    lifecycle::request("import cookies", move |mtm, reply| {
+        let mut expected = HashMap::new();
+        for cookie in &cookies {
+            if let Some(native) = native_cookie(cookie) {
+                expected.insert(key(&native), native);
+            }
+        }
+        if expected.is_empty() {
+            let _ = reply.send(Ok(0));
+            return;
+        }
+        // SAFETY: called on AppKit, from macOS 14, using a non-zero identifier.
+        let data = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&store.uuid(), mtm) };
+        // SAFETY: the store is accessed on AppKit.
+        let store = unsafe { data.httpCookieStore() };
+        let cookies = expected.values().cloned().collect::<Vec<_>>();
+        let done = {
+            let store = store.clone();
+            let result = Cell::new(Some((expected, reply)));
+            RcBlock::new(move || {
+                if let Some((expected, reply)) = result.take() {
+                    confirm(&store, expected, reply);
+                }
+            })
+        };
+        // SAFETY: all calls and completions run on AppKit. The block owns
+        // the store and cookies until the final completion reads them back.
+        unsafe {
+            if objc2::available!(macos = 26.0) {
+                let batch = NSArray::from_retained_slice(&cookies);
+                store.setCookies_completionHandler(&batch, Some(&done));
+            } else {
+                let remaining = Cell::new(cookies.len());
+                let each = RcBlock::new(move || {
+                    let left = remaining.get() - 1;
+                    remaining.set(left);
+                    if left == 0 {
+                        done.call(());
+                    }
+                });
+                for cookie in cookies {
+                    store.setCookie_completionHandler(&cookie, Some(&each));
+                }
+            }
+        }
+    })
+    .await
+}
+
+fn native_cookie(cookie: &StoreCookie) -> Option<Retained<NSHTTPCookie>> {
+    let name = NSString::from_str(&cookie.name);
+    let value = NSString::from_str(&cookie.value);
+    let domain = NSString::from_str(&cookie.domain);
+    let path = NSString::from_str(&cookie.path);
+    let yes = NSString::from_str("TRUE");
+    let http_only = NSString::from_str("HttpOnly");
+    let same_site = match cookie.same_site {
+        None => None,
+        Some(SameSite::None) => Some(ns_string!("none")),
+        Some(SameSite::Lax) => Some(ns_string!("lax")),
+        Some(SameSite::Strict) => Some(ns_string!("strict")),
+    };
+    let expires = match cookie.expires {
+        Some(expires) if expires <= SystemTime::now() => return None,
+        Some(expires) => {
+            let seconds = expires.duration_since(UNIX_EPOCH).ok()?.as_secs_f64();
+            Some(NSDate::dateWithTimeIntervalSince1970(seconds))
+        }
+        None => None,
+    };
+    // SAFETY: Foundation exports these immutable strings.
+    let (mut keys, mut values): (Vec<&NSString>, Vec<&AnyObject>) = unsafe {
+        (
+            vec![
+                NSHTTPCookieName,
+                NSHTTPCookieValue,
+                NSHTTPCookieDomain,
+                NSHTTPCookiePath,
+            ],
+            vec![&*name, &*value, &*domain, &*path],
+        )
+    };
+    if let Some(expires) = &expires {
+        keys.push(unsafe { NSHTTPCookieExpires });
+        values.push(&**expires);
+    } else {
+        keys.push(unsafe { NSHTTPCookieDiscard });
+        values.push(&*yes);
+    }
+    if cookie.secure {
+        keys.push(unsafe { NSHTTPCookieSecure });
+        values.push(&*yes);
+    }
+    if cookie.http_only {
+        keys.push(&http_only);
+        values.push(&*yes);
+    }
+    if let Some(same_site) = same_site {
+        keys.push(unsafe { NSHTTPCookieSameSitePolicy });
+        values.push(same_site);
+    }
+    let properties = NSDictionary::from_slices(&keys, &values);
+    // SAFETY: properties have the documented string keys and value types.
+    let native = unsafe { NSHTTPCookie::cookieWithProperties(&properties) }?;
+    (native.name() == name
+        && native.value() == value
+        && native.domain() == domain
+        && native.path() == path
+        && native.isSecure() == cookie.secure
+        && native.isHTTPOnly() == cookie.http_only
+        && native.isSessionOnly() == expires.is_none()
+        && native.sameSitePolicy().as_deref() == same_site)
+        .then_some(native)
+}
+
+fn key(cookie: &NSHTTPCookie) -> (String, String, String) {
+    (
+        cookie.name().to_string(),
+        cookie.domain().to_string(),
+        cookie.path().to_string(),
+    )
+}
+
+fn confirm(
+    store: &WKHTTPCookieStore,
+    expected: HashMap<(String, String, String), Retained<NSHTTPCookie>>,
+    reply: oneshot::Sender<Result<usize>>,
+) {
+    let result = Cell::new(Some((expected, reply)));
+    let done = RcBlock::new(move |actual: NonNull<NSArray<NSHTTPCookie>>| {
+        let Some((mut expected, reply)) = result.take() else {
+            return;
+        };
+        // SAFETY: the array is live for this WebKit callback.
+        let actual = unsafe { actual.as_ref() };
+        let mut imported = 0;
+        for cookie in actual.to_vec() {
+            let key = key(&cookie);
+            if let Some(wanted) = expected.get(&key)
+                && cookie.value() == wanted.value()
+                && cookie.isSecure() == wanted.isSecure()
+                && cookie.isHTTPOnly() == wanted.isHTTPOnly()
+                && cookie.isSessionOnly() == wanted.isSessionOnly()
+                && same_site_policy(&cookie) == same_site_policy(wanted)
+                && expiry_seconds(&cookie) == expiry_seconds(wanted)
+            {
+                imported += 1;
+                expected.remove(&key);
+            }
+        }
+        let _ = reply.send(Ok(imported));
+    });
+    // SAFETY: called on AppKit after the write completions.
+    unsafe { store.getAllCookies(&done) };
+}
+
+fn same_site_policy(cookie: &NSHTTPCookie) -> Option<Retained<NSString>> {
+    // WebKit returns the default policy as "none" even when Foundation
+    // constructed the cookie with an absent policy.
+    cookie
+        .sameSitePolicy()
+        .filter(|policy| &**policy != ns_string!("none"))
+}
+
+fn expiry_seconds(cookie: &NSHTTPCookie) -> Option<i64> {
+    cookie
+        .expiresDate()
+        .map(|date| date.timeIntervalSince1970().floor() as i64)
+}
