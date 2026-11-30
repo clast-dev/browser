@@ -233,11 +233,47 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     eval(
         run_loop,
         &view,
-        "setInterval(() => done.textContent = Date.now(), 100); \
+        "window.busy = setInterval(() => done.textContent = Date.now(), 100); \
          login.hidden = true; 'ok'",
     );
     let (_, busy) = next_form(run_loop, &mut logins).expect("the busy page reported its form");
     assert!(!busy.shown);
+
+    // A read-only password field is not a form to fill until the page makes
+    // it editable.
+    let password = "document.querySelector('[type=password]')";
+    eval(
+        run_loop,
+        &view,
+        &format!("clearInterval(busy); {password}.readOnly = true; login.hidden = false; 'ok'"),
+    );
+    assert_eq!(next_form(run_loop, &mut logins), None);
+    eval(
+        run_loop,
+        &view,
+        &format!("{password}.readOnly = false; 'ok'"),
+    );
+    let (_, editable) = next_form(run_loop, &mut logins).expect("the editable form was reported");
+    assert!(editable.shown);
+
+    // A form hidden with `visibility` is gone.
+    eval(run_loop, &view, "login.style.visibility = 'hidden'; 'ok'");
+    let (_, invisible) = next_form(run_loop, &mut logins).expect("the invisible form was reported");
+    assert!(!invisible.shown);
+
+    // A new document without a form says so once it loads, which withdraws
+    // the previous document's offer.
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        shared
+            .navigate(&tab_id, &fixture_url("counter.html"))
+            .await
+            .unwrap();
+    });
+    let (_, absent) = next_form(run_loop, &mut logins).expect("the new document reported no form");
+    assert!(!absent.shown);
+    assert_eq!(absent.page, fixture_url("counter.html"));
     println!("a_saved_login_fills_the_form passed");
     window.close();
 }

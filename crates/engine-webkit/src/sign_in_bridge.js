@@ -106,14 +106,25 @@
 
   // A login form the app can fill with a saved login: a shown password
   // field for the current password, in the document (not a shadow root).
+  // macOS 13 WebKit lacks checkVisibility, as in page_dom.js.
+  const visible = field => {
+    if (field.getClientRects().length === 0) return false;
+    if (field.checkVisibility) {
+      return field.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    }
+    const style = getComputedStyle(field);
+    return style.visibility === 'visible' && style.opacity !== '0';
+  };
   const fillable = () => [...document.querySelectorAll('input[type=password]')].find(field =>
     !field.disabled && !field.readOnly && !/new-password/.test(field.autocomplete) &&
-    field.getClientRects().length > 0);
+    visible(field));
 
-  // Tell the app when a login form shows and when it goes away, as when a
-  // single-page app swaps its sign-in view in and out, and again when the
-  // page's address changes while it shows: the app offers it on that page.
-  let shown = false;
+  // Tell the app whether a login form shows when the document loads, then
+  // when one shows or goes away, as when a single-page app swaps its sign-in
+  // view in and out, and again when the page's address changes while it
+  // shows: the app offers it on that page. The first report also withdraws
+  // an offer the previous document at the same address left.
+  let shown = null;
   let page = '';
   const look = () => {
     const now = Boolean(fillable());
@@ -139,7 +150,7 @@
     subtree: true,
     childList: true,
     attributes: true,
-    attributeFilter: ['type', 'hidden', 'style', 'class', 'disabled'],
+    attributeFilter: ['type', 'hidden', 'style', 'class', 'disabled', 'readonly', 'autocomplete'],
   });
 
   // Fill a saved login into the form, which the person chose in the app.
