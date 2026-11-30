@@ -22,6 +22,7 @@ pub use macos::{
 #[cfg(any(target_os = "macos", test))]
 mod sleep;
 pub mod status;
+pub mod suggest;
 
 use std::collections::HashMap;
 use std::path::Path;

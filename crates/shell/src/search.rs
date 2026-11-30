@@ -8,24 +8,44 @@ use clast_browser_sdk::settings::{self, Key};
 
 use crate::{ActionError, has_scheme, navigation_url};
 
-/// The URL that `text` from the address bar opens. In order: a host form
-/// (`localhost`, an IP or a dotted host, each with an optional port), then
-/// `about:blank`, then anything with a scheme is an address. An address
-/// that is not a parsable http(s) URL or `about:blank` is invalid and goes
-/// nowhere. Everything else is a query for `engine`.
-pub fn submission_url(text: &str, engine: &str) -> Result<String, ActionError> {
+/// What address-bar text is, decided by its syntax before any parsing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Class {
+    /// An address that opens this URL.
+    Address(String),
+    /// Address syntax that does not parse as an http(s) URL or
+    /// `about:blank`: it goes nowhere.
+    InvalidAddress,
+    /// Anything else, for the search engine.
+    Query,
+}
+
+/// In order: a host form (`localhost`, an IP or a dotted host, each with
+/// an optional port), then `about:blank`, then anything with a scheme is
+/// address syntax. Everything else, except blank text, is a query.
+pub fn classify(text: &str) -> Class {
     let text = text.trim();
-    if text.is_empty() {
-        return Err(ActionError::InvalidAddress);
-    }
-    if local_host(text) {
+    let url = if text.is_empty() {
+        Err(ActionError::InvalidAddress)
+    } else if local_host(text) {
         // A dev server or a LAN device rarely serves https.
-        return navigation_url(&format!("http://{text}"));
+        navigation_url(&format!("http://{text}"))
+    } else if dotted_host(text) || text == "about:blank" || has_scheme(text) {
+        navigation_url(text)
+    } else {
+        return Class::Query;
+    };
+    url.map_or(Class::InvalidAddress, Class::Address)
+}
+
+/// The URL that `text` from the address bar opens: its address, or a
+/// query for `engine`. An invalid address goes nowhere.
+pub fn submission_url(text: &str, engine: &str) -> Result<String, ActionError> {
+    match classify(text) {
+        Class::Address(url) => Ok(url),
+        Class::InvalidAddress => Err(ActionError::InvalidAddress),
+        Class::Query => Ok(search_url(engine, text.trim())),
     }
-    if dotted_host(text) || text == "about:blank" || has_scheme(text) {
-        return navigation_url(text);
-    }
-    Ok(search_url(engine, text))
 }
 
 /// `search.engine` as `settings.toml` sets it, read at each search so a
@@ -216,6 +236,21 @@ mod tests {
             submission_url("a b+c", "https://search.example/q/%s").unwrap(),
             "https://search.example/q/a%20b%2Bc"
         );
+    }
+
+    #[test]
+    fn text_classifies_as_address_invalid_address_or_query() {
+        assert_eq!(
+            classify("localhost:3000"),
+            Class::Address("http://localhost:3000/".into())
+        );
+        assert_eq!(
+            classify("example.com:8080"),
+            Class::Address("https://example.com:8080/".into())
+        );
+        assert_eq!(classify("file:///x"), Class::InvalidAddress);
+        assert_eq!(classify("https://exa mple.com"), Class::InvalidAddress);
+        assert_eq!(classify("rust borrow checker"), Class::Query);
     }
 
     #[test]
