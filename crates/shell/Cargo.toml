@@ -56,6 +56,10 @@ name = "menu_bar"
 harness = false
 
 [[test]]
+name = "history"
+harness = false
+
+[[test]]
 name = "sessions"
 harness = false
 

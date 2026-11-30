@@ -106,6 +106,7 @@ impl Shell {
             .map(|id| (id, &own_tab as &dyn Fn(&str) -> bool));
         let target = alerts::reveal(listed, &session, &tab, own);
         self.settings = None;
+        self.history = None;
         match target {
             Reveal::Watch(banner) => self.watch_tab(session, Tab(tab), banner, cx),
             Reveal::Select => {

@@ -1,5 +1,6 @@
 mod activity;
 mod engine_host;
+mod history;
 mod idle;
 mod import_keychain;
 mod last_look;
@@ -46,6 +47,7 @@ pub use self::engine_host::host as host_workspace;
 pub use self::menu_bar::{EndpointSource, open_browser, open_settings, run_app};
 use self::{
     activity::ActivityUi,
+    history::{HistoryCommand, HistoryUi},
     idle::{MemoryPressure, Sweep},
     notes::NotesUi,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, focus_chrome},
@@ -75,6 +77,7 @@ actions!(
         ToggleInspection,
         ToggleSidebar,
         OpenSettings,
+        ToggleHistory,
         Quit
     ]
 );
@@ -144,6 +147,9 @@ enum Update {
     Settings(Option<Vec<clast_browser_sdk::settings::Setting>>),
     /// Every workspace as the service lists it; `None` when it did not answer.
     Sessions(Option<Vec<clast_browser_sdk::SessionInfo>>),
+    /// The history for the History view's search, or why the change or the
+    /// read failed.
+    History(Result<Vec<clast_browser_sdk::HistoryEntry>, String>),
     /// What the browser and each session cost; `None` when it did not answer.
     Stats(Option<clast_browser_sdk::Stats>),
     /// The service stopped for a restart; the window connects again.
@@ -170,6 +176,11 @@ enum Command {
     /// Read the service's effective settings for the settings view.
     Settings,
     Sessions(SessionCommand),
+    /// Change the history if asked, then read it for the search `text`.
+    History {
+        op: HistoryCommand,
+        text: Option<String>,
+    },
     /// Start or stop watching a headless tab (#9).
     Watch(WatchStart),
     /// Restart the service so startup settings apply, then reconnect.
@@ -330,6 +341,22 @@ async fn drive(
                         Some(Command::Settings) => {
                             let running = endpoint.settings().await.ok();
                             if updates.send(Update::Settings(running)).await.is_err() {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                        Some(Command::History { op, text }) => {
+                            let read = async {
+                                let mut owner = endpoint.journal().await?;
+                                match op {
+                                    HistoryCommand::List => {}
+                                    HistoryCommand::Delete(id) => owner.history_delete(&[id]).await?,
+                                    HistoryCommand::Clear(since) => owner.history_clear(since).await?,
+                                }
+                                owner.history(text.as_deref(), Some(crate::history::LIMIT)).await
+                            };
+                            let entries = read.await.map_err(|error| error.to_string());
+                            if updates.send(Update::History(entries)).await.is_err() {
                                 return Ok(None);
                             }
                             continue;
@@ -578,6 +605,7 @@ pub struct Shell {
     /// The settings view, while it is open.
     settings: Option<settings::SettingsUi>,
     cookie_import: settings::CookieImport,
+    history: Option<HistoryUi>,
     settings_scroll: ScrollHandle,
     page: PageSlot,
     notes: NotesUi,
@@ -718,6 +746,7 @@ impl Shell {
             tab_scroll: ScrollHandle::new(),
             settings: None,
             cookie_import: settings::CookieImport::default(),
+            history: None,
             settings_scroll: ScrollHandle::new(),
             page,
             notes: NotesUi::default(),
@@ -1021,6 +1050,9 @@ impl Shell {
                 self.workspace = workspace;
                 self.refresh_sessions();
                 self.reconnected(cx);
+                // A History view opened while connecting or restarting could
+                // not read yet; `reconnected` ends the restart first.
+                self.refresh_history(cx);
                 frame
             }
             Update::Changed(frame) | Update::Selected(frame) | Update::SelectedByAgent(frame) => {
@@ -1082,6 +1114,10 @@ impl Shell {
                 }
                 self.sessions.stats = stats;
                 cx.notify();
+                return;
+            }
+            Update::History(entries) => {
+                self.set_history(entries, cx);
                 return;
             }
             Update::Settings(running) => {
@@ -1214,7 +1250,8 @@ impl Shell {
         }
         let active = self.frame.active().map(|tab| &tab.tab);
         let watching = self.watching.is_some() || self.showing.is_some();
-        let covered = self.frame.shows_new_tab() || self.settings_open() || watching;
+        let covered =
+            self.frame.shows_new_tab() || self.settings_open() || self.history_open() || watching;
         let frame = self.shown_frame().cloned();
         let drive = self.watch_drive().cloned();
         let driving = self.driving();
@@ -1526,6 +1563,7 @@ fn install_menus(cx: &App, inspectable: bool) {
             MenuItem::action("Manage Approved Agents", ManageApprovedAgents),
             MenuItem::action("Copy Workspace Token", CopyWorkspaceToken),
         ]),
+        Menu::new("History").items([MenuItem::action("Show History", ToggleHistory)]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", Undo, OsAction::Undo),
             MenuItem::os_action("Redo", Redo, OsAction::Redo),
@@ -1648,6 +1686,9 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &OpenSettings, window, cx| {
                 shell.show_settings(window, cx);
             }))
+            .on_action(cx.listener(|shell, _: &ToggleHistory, window, cx| {
+                shell.toggle_history(window, cx);
+            }))
             // A resize keeps the pointer's events while it crosses the page.
             .on_mouse_move(cx.listener(|shell, event: &gpui::MouseMoveEvent, _, cx| {
                 shell.resize_sidebar(event, cx);
@@ -1667,6 +1708,9 @@ impl Render for Shell {
                     .map(|column| {
                         if self.settings_open() {
                             return column.child(self.settings_header(cx));
+                        }
+                        if self.history_open() {
+                            return column.child(self.history_header(cx));
                         }
                         column.child(
                             self.window_drag_area("toolbar", cx)
@@ -1884,9 +1928,14 @@ impl Render for Shell {
                                         .size_full(),
                                     )
                                     .when(
-                                        self.frame.shows_new_tab() && !self.settings_open(),
+                                        self.frame.shows_new_tab()
+                                            && !self.settings_open()
+                                            && !self.history_open(),
                                         |page| page.child(self.new_tab_page(cx)),
                                     )
+                                    .when(self.history_open(), |page| {
+                                        page.child(self.history_page(cx))
+                                    })
                                     .when(self.settings_open(), |page| {
                                         page.child(self.settings_page(cx))
                                     }),
@@ -2008,6 +2057,7 @@ fn install(cx: &mut gpui::App) {
         KeyBinding::new("cmd-shift-l", FocusPage, Some("BrowserShell")),
         KeyBinding::new("cmd-t", NewTab, Some("BrowserShell")),
         KeyBinding::new("cmd-,", OpenSettings, Some("BrowserShell")),
+        KeyBinding::new("cmd-y", ToggleHistory, Some("BrowserShell")),
         KeyBinding::new("cmd-w", CloseTab, Some("BrowserShell")),
         // macOS's standard Show Sidebar shortcut; ⌘S stays free for saving.
         KeyBinding::new("ctrl-cmd-s", ToggleSidebar, Some("BrowserShell")),
