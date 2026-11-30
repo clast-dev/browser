@@ -224,41 +224,35 @@ pub fn claim(service_socket: &Path, request: Request) -> Result<Claim, InstanceE
         .write(true)
         .open(&lock_path)
         .map_err(io(&lock_path))?;
-    match lock.try_lock() {
-        Ok(()) => {
-            match std::fs::remove_file(&socket) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(io(&socket)(error));
-                }
-                _ => {}
-            }
-            let listener = UnixListener::bind(&socket).map_err(io(&socket))?;
-            Ok(Claim::First(Instance {
-                listener,
-                _lock: lock,
-            }))
-        }
-        Err(TryLockError::WouldBlock) => {
-            hand_off(&socket, request)?;
-            Ok(Claim::Handed)
-        }
-        Err(TryLockError::Error(error)) => Err(io(&lock_path)(error)),
-    }
-}
-
-/// Sends `request` to the shell listening on `socket`, retrying while it is
-/// still starting to listen.
-fn hand_off(socket: &Path, request: Request) -> Result<(), InstanceError> {
+    // Retry both ways while the holder is starting to listen or exiting:
+    // a lock released mid-wait (the shell quit, or a child forked elsewhere
+    // briefly shared its descriptor) makes this launch the shell.
     let deadline = Instant::now() + HANDOFF_TIMEOUT;
     loop {
-        if send(socket, &request).is_ok_and(|reply| reply == "ok") {
-            return Ok(());
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Err(io(&lock_path)(error)),
+        }
+        if send(&socket, &request).is_ok_and(|reply| reply == "ok") {
+            return Ok(Claim::Handed);
         }
         if Instant::now() >= deadline {
-            return Err(InstanceError::NoAnswer(socket.to_path_buf()));
+            return Err(InstanceError::NoAnswer(socket));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    match std::fs::remove_file(&socket) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(io(&socket)(error));
+        }
+        _ => {}
+    }
+    let listener = UnixListener::bind(&socket).map_err(io(&socket))?;
+    Ok(Claim::First(Instance {
+        listener,
+        _lock: lock,
+    }))
 }
 
 fn send(socket: &Path, request: &Request) -> std::io::Result<String> {
@@ -402,6 +396,24 @@ mod tests {
             claim(&service, Request::Background).unwrap(),
             Claim::First(_)
         ));
+    }
+
+    #[test]
+    fn a_launch_that_finds_the_lock_held_takes_over_once_it_frees() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = dir.path().join("browser.sock");
+        // Another holder of the lock that never listens, then lets go.
+        let held = File::create(dir.path().join("browser.shell.lock")).unwrap();
+        held.lock().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert!(matches!(
+            claim(&service, Request::Background).unwrap(),
+            Claim::First(_)
+        ));
+        release.join().unwrap();
     }
 
     #[test]
