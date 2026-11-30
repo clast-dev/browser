@@ -527,7 +527,9 @@ impl Shell {
         self.agent_apps(Some((agent, action)), cx);
     }
 
-    fn select_settings_section(&mut self, section: Section, cx: &mut Context<Self>) {
+    /// Shows `section`. Also used by the native checks.
+    #[doc(hidden)]
+    pub fn select_settings_section(&mut self, section: Section, cx: &mut Context<Self>) {
         if let Some(ui) = &mut self.settings {
             ui.section = section;
             if section != Section::Passwords {

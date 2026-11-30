@@ -6,11 +6,12 @@
 //! change the person's saved logins, and delete them all at the end.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clast_browser_shell::logins::{Login, PasswordsView, Site};
+use clast_browser_shell::settings::Section;
 use clast_browser_shell::{Authenticate, LoginStore, Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
@@ -98,8 +99,15 @@ fn store_round_trip(store: &LoginStore) {
     assert_eq!(store.list().unwrap(), vec![first.clone(), second.clone()]);
     assert!(store.password(&local).is_err());
 
-    // Another description lists none of these items.
+    // Another store lists none of these items, and the same site and
+    // username in it is a separate item.
     let other = LoginStore::marked(&format!("{} other", unique()));
+    assert_eq!(other.list().unwrap(), Vec::new());
+    other.save(&first, "other-secret").unwrap();
+    store.change(&first, "ada", Some("newer-secret")).unwrap();
+    assert_eq!(other.password(&first).unwrap(), "other-secret");
+    other.delete(&first).unwrap();
+    assert_eq!(store.password(&first).unwrap(), "newer-secret");
     assert_eq!(other.list().unwrap(), Vec::new());
 }
 
@@ -114,6 +122,23 @@ fn unique() -> String {
 fn view(cx: &mut AsyncApp, shell: &Entity<Shell>) -> PasswordsView {
     cx.read_entity(shell, |shell, _| shell.passwords_view())
         .expect("the Passwords section is open")
+}
+
+fn open_passwords(
+    cx: &mut AsyncApp,
+    window: WindowHandle<Root>,
+    shell: &Entity<Shell>,
+    store: &LoginStore,
+    authenticate: Authenticate,
+) {
+    let store = store.clone();
+    window
+        .update(cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.show_passwords_fixture(store, authenticate, window, cx)
+            })
+        })
+        .unwrap();
 }
 
 async fn settings_flow(
@@ -133,14 +158,7 @@ async fn settings_flow(
             rx
         })
     };
-    let fixture = store.clone();
-    window
-        .update(cx, |_, window, cx| {
-            shell.update(cx, |shell, cx| {
-                shell.show_passwords_fixture(fixture, authenticate, window, cx)
-            })
-        })
-        .unwrap();
+    open_passwords(cx, window, shell, store, authenticate);
     let first = login("https://shop.clast.test/", "ada");
     let second = login("https://shop.clast.test/", "grace");
     assert_eq!(view(cx, shell).logins, vec![first.clone(), second.clone()]);
@@ -164,6 +182,58 @@ async fn settings_flow(
     capture(cx, window, "passwords-shown").await;
     shell.update(cx, |shell, cx| shell.show_password(&first, cx));
     assert!(view(cx, shell).shown.is_empty());
+
+    // Leaving the section forgets a shown password.
+    shell.update(cx, |shell, cx| shell.show_password(&first, cx));
+    wait_for(cx, "the shown password", |cx| {
+        view(cx, shell).shown.contains_key(&first).then_some(())
+    })
+    .await;
+    shell.update(cx, |shell, cx| {
+        shell.select_settings_section(Section::Search, cx)
+    });
+    assert!(
+        cx.read_entity(shell, |shell, _| shell.passwords_view())
+            .is_none()
+    );
+
+    // A reply to a request from before leaving shows nothing; only the
+    // current request's reply does.
+    let pending: Arc<Mutex<Vec<oneshot::Sender<bool>>>> = Arc::default();
+    let held: Authenticate = {
+        let pending = pending.clone();
+        Arc::new(move |_reason: &str| {
+            let (tx, rx) = oneshot::channel();
+            pending.lock().unwrap().push(tx);
+            rx
+        })
+    };
+    open_passwords(cx, window, shell, store, held.clone());
+    shell.update(cx, |shell, cx| shell.show_password(&first, cx));
+    open_passwords(cx, window, shell, store, held);
+    assert!(view(cx, shell).shown.is_empty(), "returning forgets it");
+    shell.update(cx, |shell, cx| shell.show_password(&first, cx));
+    let (stale, current) = {
+        let mut pending = pending.lock().unwrap();
+        assert_eq!(pending.len(), 2);
+        let current = pending.pop().unwrap();
+        (pending.pop().unwrap(), current)
+    };
+    stale.send(true).unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(200))
+        .await;
+    assert!(
+        view(cx, shell).shown.is_empty(),
+        "a stale reply shows nothing"
+    );
+    current.send(true).unwrap();
+    let shown = wait_for(cx, "the current reply", |cx| {
+        view(cx, shell).shown.get(&first).cloned()
+    })
+    .await;
+    assert_eq!(shown, "newer-secret");
+    shell.update(cx, |shell, cx| shell.show_password(&first, cx));
 
     // Edit: a new username keeps the password when the field stays blank.
     let renamed = login("https://shop.clast.test/", "lovelace");

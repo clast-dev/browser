@@ -2,6 +2,7 @@
 //! after macOS confirms the person, edited or deleted in place.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{AnyElement, Context, Entity, Window, div, prelude::*, px};
 use gpui_component::{
@@ -22,8 +23,10 @@ pub(super) struct PasswordsUi {
     /// Passwords macOS let the person see. Leaving the section or closing
     /// Settings forgets them.
     shown: HashMap<Login, String>,
-    /// The login waiting for macOS to confirm the person.
-    asking: Option<Login>,
+    /// The request waiting for macOS to confirm the person, and its login.
+    /// A reply counts only for the request it answers, so a late one from a
+    /// section that was left never shows a password.
+    asking: Option<(u64, Login)>,
     editing: Option<Editing>,
     /// The login whose Delete was clicked once and waits for the second.
     deleting: Option<Login>,
@@ -200,19 +203,21 @@ impl Shell {
         if passwords.asking.is_some() {
             return;
         }
-        passwords.asking = Some(login.clone());
+        static REQUESTS: AtomicU64 = AtomicU64::new(0);
+        let request = REQUESTS.fetch_add(1, Ordering::Relaxed);
+        passwords.asking = Some((request, login.clone()));
         passwords.error = None;
         let answer = (passwords.authenticate)("show a saved password");
-        let login = login.clone();
         cx.spawn(async move |shell, cx| {
             let confirmed = answer.await.unwrap_or(false);
             let _ = shell.update(cx, |shell, cx| {
                 let Some(passwords) = shell.passwords() else {
                     return;
                 };
-                if passwords.asking.take().as_ref() != Some(&login) {
+                let Some((_, login)) = passwords.asking.take_if(|(asked, _)| *asked == request)
+                else {
                     return;
-                }
+                };
                 if !confirmed {
                     passwords.error = Some("macOS did not confirm it's you.".into());
                 } else {

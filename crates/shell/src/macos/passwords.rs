@@ -1,6 +1,7 @@
 //! Saved logins in the login Keychain (#102): internet-password items the
-//! shell creates, marked by their description so the store lists only its
-//! own items, never Safari's or another app's.
+//! shell creates. Their security domain names the store; it is part of an
+//! internet password's unique key, so the store lists and changes only its
+//! own items and never collides with Safari's or another app's.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -26,6 +27,7 @@ unsafe extern "C" {
     static kSecAttrPort: &'static NSString;
     static kSecAttrAccount: &'static NSString;
     static kSecAttrDescription: &'static NSString;
+    static kSecAttrSecurityDomain: &'static NSString;
     static kSecAttrLabel: &'static NSString;
     static kSecValueData: &'static NSString;
     static kSecReturnAttributes: &'static NSString;
@@ -74,24 +76,28 @@ fn checked(status: i32) -> Result<(), String> {
     }
 }
 
-/// The login store: the Keychain's internet passwords with one description.
+/// The login store: the Keychain's internet passwords in one security
+/// domain.
 #[derive(Clone)]
 pub struct LoginStore {
-    description: Retained<NSString>,
+    domain: Retained<NSString>,
 }
+
+/// What Keychain Access shows as each item's kind.
+const DESCRIPTION: &str = "Clast Browser saved login";
 
 impl LoginStore {
     /// The shell's own logins.
     pub fn shell() -> LoginStore {
-        LoginStore::marked("Clast Browser saved login")
+        LoginStore::marked("clast-browser")
     }
 
-    /// A store of items with another description, so native checks never
-    /// touch the person's logins.
+    /// A store in another security domain, so native checks never touch the
+    /// person's logins.
     #[doc(hidden)]
-    pub fn marked(description: &str) -> LoginStore {
+    pub fn marked(domain: &str) -> LoginStore {
         LoginStore {
-            description: NSString::from_str(description),
+            domain: NSString::from_str(domain),
         }
     }
 
@@ -104,7 +110,7 @@ impl LoginStore {
         let mut pairs: Vec<(&NSString, &AnyObject)> = unsafe {
             vec![
                 (kSecClass, kSecClassInternetPassword.as_ref()),
-                (kSecAttrDescription, self.description.as_ref()),
+                (kSecAttrSecurityDomain, self.domain.as_ref()),
                 (kSecAttrServer, server.as_ref()),
                 (
                     kSecAttrProtocol,
@@ -130,7 +136,7 @@ impl LoginStore {
         let query = unsafe {
             query(&[
                 (kSecClass, kSecClassInternetPassword.as_ref()),
-                (kSecAttrDescription, self.description.as_ref()),
+                (kSecAttrSecurityDomain, self.domain.as_ref()),
                 (kSecMatchLimit, kSecMatchLimitAll.as_ref()),
                 (kSecReturnAttributes, kCFBooleanTrue),
             ])
@@ -157,11 +163,13 @@ impl LoginStore {
     pub fn save(&self, login: &Login, password: &str) -> Result<(), String> {
         let data = NSData::with_bytes(password.as_bytes());
         let label = NSString::from_str(&login.site.to_string());
+        let description = NSString::from_str(DESCRIPTION);
         // SAFETY: Security exports these keys.
         let extra = unsafe {
             [
                 (kSecValueData, data.as_ref()),
                 (kSecAttrLabel, label.as_ref()),
+                (kSecAttrDescription, description.as_ref()),
             ]
         };
         let attributes = self.item(login, &extra);
