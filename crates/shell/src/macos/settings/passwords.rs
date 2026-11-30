@@ -12,7 +12,7 @@ use gpui_component::{
 };
 
 use super::{CONTROL_WIDTH, SettingsUi, Shell, card, problem, theme};
-use crate::logins::{Login, PasswordsView};
+use crate::logins::{Login, PasswordsView, Site};
 use crate::macos::passwords::{Authenticate, LoginStore, system_authenticate};
 use crate::settings::Section;
 
@@ -20,6 +20,8 @@ pub(super) struct PasswordsUi {
     store: LoginStore,
     authenticate: Authenticate,
     logins: Result<Vec<Login>, String>,
+    /// The sites the app never offers to save a password for (#149).
+    never: Result<Vec<Site>, String>,
     /// Passwords macOS let the person see. Leaving the section or closing
     /// Settings forgets them.
     shown: HashMap<Login, String>,
@@ -43,6 +45,7 @@ impl PasswordsUi {
     fn new(store: LoginStore, authenticate: Authenticate) -> PasswordsUi {
         PasswordsUi {
             logins: store.list(),
+            never: store.never_sites(),
             store,
             authenticate,
             shown: HashMap::new(),
@@ -59,6 +62,7 @@ impl PasswordsUi {
             Ok(()) => {
                 self.error = None;
                 self.logins = self.store.list();
+                self.never = self.store.never_sites();
             }
             Err(error) => self.error = Some(error),
         }
@@ -81,7 +85,7 @@ impl Shell {
         if let Some(ui) = &mut self.settings
             && ui.passwords.is_none()
         {
-            ui.passwords = Some(PasswordsUi::new(LoginStore::shell(), system_authenticate()));
+            ui.passwords = Some(PasswordsUi::new(self.logins.clone(), system_authenticate()));
         }
     }
 
@@ -112,7 +116,72 @@ impl Shell {
             .gap_2()
             .children(passwords.error.clone().map(problem))
             .child(list)
+            .children(self.never_saved(passwords, cx))
             .into_any_element()
+    }
+
+    /// The sites the app never offers to save on, each with Remove; nothing
+    /// while there are none.
+    fn never_saved(&self, passwords: &PasswordsUi, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sites = match &passwords.never {
+            Ok(sites) if sites.is_empty() => return None,
+            Ok(sites) => sites,
+            Err(error) => return Some(problem(error.clone())),
+        };
+        let rows = sites.iter().enumerate().map(|(index, site)| {
+            let remove = {
+                let site = site.clone();
+                Button::new(("allow-saving", index))
+                    .small()
+                    .ghost()
+                    .label("Remove")
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.allow_saving(&site, cx)))
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_4()
+                .px(px(14.))
+                .py(px(10.))
+                .border_b_1()
+                .border_color(theme::LINE)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(theme::FG)
+                        .child(site.to_string()),
+                )
+                .child(remove)
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .pt_4()
+                .child(div().text_color(theme::FG).child("Never saved"))
+                .child(
+                    div()
+                        .text_size(theme::TEXT_XS)
+                        .text_color(theme::FG_2)
+                        .child("The browser does not offer to save passwords on these sites."),
+                )
+                .child(card().children(rows))
+                .into_any_element(),
+        )
+    }
+
+    /// Lets the browser offer to save passwords on `site` again. Also used
+    /// by the native checks.
+    #[doc(hidden)]
+    pub fn allow_saving(&mut self, site: &Site, cx: &mut Context<Self>) {
+        let Some(passwords) = self.passwords() else {
+            return;
+        };
+        let result = passwords.store.allow_saving(site);
+        passwords.changed(result);
+        cx.notify();
     }
 
     fn saved_login_row(
@@ -369,6 +438,7 @@ impl Shell {
         Some(PasswordsView {
             logins: passwords.logins.clone().unwrap_or_default(),
             shown: passwords.shown.clone(),
+            never: passwords.never.clone().unwrap_or_default(),
             error: passwords.error.clone(),
         })
     }
