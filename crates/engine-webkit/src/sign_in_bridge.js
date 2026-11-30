@@ -1,7 +1,8 @@
 // Runs in the "clastSignIn" content world, which the page cannot reach.
 // Reports a person's sign-in (#102): a submitted password and the username
 // typed before it. Only trusted input counts, so a page's own script cannot
-// fake one.
+// fake one. It also reports a shown login form and fills a saved login the
+// person picked in the app.
 (() => {
   const handler = globalThis.webkit?.messageHandlers?.clastSignIn;
   if (!handler) return;
@@ -44,22 +45,28 @@
     return fields.find(field => /new-password/.test(field.autocomplete)) ?? fields[0];
   };
 
-  // Never a password field, and never the password itself.
-  const username = (scope, chosen) => {
-    const fields = inputs(scope)
-      .filter(field => !secret(field) && filled(field) && field.value !== chosen.value);
-    const named = fields.find(field => /\busername\b/.test(field.autocomplete));
-    if (named) return named.value;
-    const before = fields.filter(field =>
-      chosen.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_PRECEDING);
-    return before.filter(field => TEXT.has(field.type)).at(-1)?.value ?? '';
+  // The username field among `fields` for the password field `chosen`:
+  // never a password field.
+  const nameField = (fields, chosen) => {
+    const others = fields.filter(field => !secret(field) && field !== chosen);
+    const named = others.find(field => /\busername\b/.test(field.autocomplete));
+    if (named) return named;
+    return others.filter(field => TEXT.has(field.type) &&
+      chosen.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_PRECEDING).at(-1);
   };
+
+  // Never a password field, and never the password itself.
+  const username = (scope, chosen) => nameField(
+    inputs(scope).filter(field => filled(field) && field.value !== chosen.value),
+    chosen,
+  )?.value ?? '';
 
   const report = scope => {
     const chosen = scope && password(scope);
     if (!chosen) return;
     // `page` lets the app wait for the page to move on, its sign of success.
     const message = JSON.stringify({
+      kind: 'sign-in',
       username: username(scope, chosen),
       password: chosen.value,
       page: location.href,
@@ -96,4 +103,53 @@
       report(scopeOf(target));
     }
   }, true);
+
+  // A login form the app can fill with a saved login: a shown password
+  // field for the current password, in the document (not a shadow root).
+  const fillable = () => [...document.querySelectorAll('input[type=password]')].find(field =>
+    !field.disabled && !field.readOnly && !/new-password/.test(field.autocomplete) &&
+    field.getClientRects().length > 0);
+
+  // Tell the app once a login form shows, and again after it went away and
+  // came back, as when a single-page app swaps its sign-in view in.
+  let shown = false;
+  const look = () => {
+    const now = Boolean(fillable());
+    if (now && !shown) handler.postMessage(JSON.stringify({ kind: 'form', page: location.href }));
+    shown = now;
+  };
+  let pending = 0;
+  const later = () => {
+    clearTimeout(pending);
+    pending = setTimeout(look, 250);
+  };
+  addEventListener('DOMContentLoaded', look);
+  new MutationObserver(later).observe(document, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ['type', 'hidden', 'style', 'class', 'disabled'],
+  });
+
+  // Fill a saved login into the form, which the person chose in the app.
+  // The value counts as their own input, so submitting it offers nothing
+  // new to save. Only this world can call it.
+  const put = (field, value) => {
+    field.value = value;
+    typed.set(field, value);
+    if (field.type === 'password') secrets.add(field);
+    for (const type of ['input', 'change']) {
+      field.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
+    }
+  };
+  globalThis.clastFillLogin = (origin, user, secretValue) => {
+    // The page may have moved to another site since the app offered it.
+    if (`${location.protocol}//${location.host}` !== origin) return 'other-site';
+    const field = fillable();
+    if (!field) return 'no-form';
+    const name = nameField(inputs(scopeOf(field)), field);
+    if (name) put(name, user);
+    put(field, secretValue);
+    return 'filled';
+  };
 })();

@@ -38,7 +38,7 @@ pub use cookies::{SameSite, StoreCookie, write_cookies};
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 pub use page::{CapturedElement, CapturedShot};
 pub use pointer::{Mouse, Placement};
-pub use sign_in::{Password, SignIn};
+pub use sign_in::{Filled, LoginEvent, LoginForm, Password, SignIn, fill_login};
 pub use unthrottle::{HiddenThrottling, hidden_throttling};
 
 /// An async handle to native WebKit contexts on the process's main thread.
@@ -165,7 +165,7 @@ pub struct WebKitContext {
     events: broadcast::Sender<TabEvent>,
     metadata: broadcast::Sender<(TabId, TabMetadata)>,
     dialogs: lifecycle::Dialogs,
-    sign_ins: broadcast::Sender<(TabId, SignIn)>,
+    logins: broadcast::Sender<(TabId, LoginEvent)>,
     /// Input to a view outside any window fails with `ViewNotMounted`.
     input_needs_window: AtomicBool,
 }
@@ -405,10 +405,11 @@ impl WebKitContext {
         self.metadata.subscribe()
     }
 
-    /// The person's sign-ins on native tabs, with their passwords. They stay
-    /// in this process: nothing relays them to the service.
-    pub fn sign_ins(&self) -> broadcast::Receiver<(TabId, SignIn)> {
-        self.sign_ins.subscribe()
+    /// The person's sign-ins on native tabs, with their passwords, and the
+    /// login forms they show. They stay in this process: nothing relays them
+    /// to the service.
+    pub fn logins(&self) -> broadcast::Receiver<(TabId, LoginEvent)> {
+        self.logins.subscribe()
     }
 
     /// Disposes of a native view whose hosted tab still exists. Any active

@@ -535,7 +535,7 @@ pub(super) fn evaluate_async_script(
     }
 }
 
-fn script_callback(
+pub(super) fn script_callback(
     finish: impl FnOnce(Result<String>) + 'static,
 ) -> RcBlock<dyn Fn(*mut AnyObject, *mut NSError)> {
     let finish = Cell::new(Some(finish));

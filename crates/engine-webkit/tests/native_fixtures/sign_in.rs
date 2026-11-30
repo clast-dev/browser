@@ -1,15 +1,19 @@
-//! A person's sign-in reaches the app on `sign_ins` with its password
-//! (#102); a page's own script cannot fake one.
+//! A person's sign-in reaches the app on `logins` with its password
+//! (#102); a page's own script cannot fake one. A saved login fills a
+//! shown login form on its own site only.
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use clast_browser_engine::{Chord, Context, Engine, TabId};
-use clast_browser_engine_webkit::{Password, SignIn, WebKitEngine};
+use clast_browser_engine_webkit::{
+    Filled, LoginEvent, LoginForm, Password, SignIn, WebKitEngine, fill_login,
+};
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
 use objc2_app_kit::NSView;
 use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize};
+use objc2_web_kit::WKWebView;
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
@@ -27,7 +31,7 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
             .unwrap();
         (Arc::new(context), tab)
     });
-    let mut sign_ins = context.sign_ins();
+    let mut sign_ins = context.logins();
     let view = context.view(mtm, &tab).unwrap();
     let frame = NSRect::new(NSPoint::ZERO, NSSize::new(480.0, 320.0));
     let window = test_window(mtm, frame);
@@ -151,18 +155,135 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         assert_eq!(sign_in.password, Password(password.into()));
     }
     println!("a_persons_sign_in_reaches_the_app passed");
+
+    // A shown login form is reported once. The app fills a saved login into
+    // it only on the form's own site, and submitting it reports the filled
+    // login like a typed one.
+    let mut logins = context.logins();
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        shared
+            .navigate(&tab_id, &fixture_url("sign-in.html"))
+            .await
+            .unwrap();
+    });
+    let (from, form) = next_form(run_loop, &mut logins).expect("the login form was reported");
+    assert_eq!(from, tab);
+    assert_eq!(
+        form,
+        LoginForm {
+            origin: "file://".into(),
+            page: fixture_url("sign-in.html"),
+        }
+    );
+    assert_eq!(next_form(run_loop, &mut logins), None);
+    eval(
+        run_loop,
+        &view,
+        "window.inputs = 0; addEventListener('input', () => inputs++); 'ok'",
+    );
+    let values = "[document.querySelector('[type=email]').value, \
+                  document.querySelector('[type=password]').value, inputs].join(' ')";
+    assert_eq!(
+        fill(run_loop, &view, "https://example.com"),
+        Filled::OtherSite
+    );
+    assert_eq!(eval(run_loop, &view, values), "  0");
+    assert_eq!(fill(run_loop, &view, "file://"), Filled::Filled);
+    assert_eq!(eval(run_loop, &view, values), "ada@example.com saved1 2");
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        let text = shared.snapshot(&tab_id).await.unwrap().text;
+        let password = ref_of(
+            text.lines()
+                .find(|line| line.contains("\"Password\""))
+                .unwrap(),
+        )
+        .to_owned();
+        shared
+            .press(&tab_id, Some(&password), &"Enter".parse::<Chord>().unwrap())
+            .await
+            .unwrap();
+    });
+    let (_, filled) = next(run_loop, &mut logins).expect("the filled sign-in was reported");
+    assert_eq!(filled.username, "ada@example.com");
+    assert_eq!(filled.password, Password("saved1".into()));
+
+    // A form that goes away and shows again is reported again.
+    eval(run_loop, &view, "login.hidden = true; 'ok'");
+    pump_for(run_loop, Duration::from_millis(600));
+    eval(run_loop, &view, "login.hidden = false; 'ok'");
+    assert!(next_form(run_loop, &mut logins).is_some());
+    println!("a_saved_login_fills_the_form passed");
     window.close();
 }
 
-/// The next sign-in, pumping AppKit for up to a second while none arrives.
-fn next(run_loop: &NSRunLoop, sign_ins: &mut Receiver<(TabId, SignIn)>) -> Option<(TabId, SignIn)> {
+/// The next event `pick` takes, pumping AppKit for up to a second while
+/// none arrives. Events it does not take are skipped.
+fn next_event<T>(
+    run_loop: &NSRunLoop,
+    logins: &mut Receiver<(TabId, LoginEvent)>,
+    pick: impl Fn(LoginEvent) -> Option<T>,
+) -> Option<(TabId, T)> {
     let deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < deadline {
-        match sign_ins.try_recv() {
-            Ok(sign_in) => return Some(sign_in),
+        match logins.try_recv() {
+            Ok((tab, event)) => {
+                if let Some(picked) = pick(event) {
+                    return Some((tab, picked));
+                }
+            }
             Err(TryRecvError::Empty) => pump(run_loop),
-            Err(error) => panic!("sign-in stream: {error}"),
+            Err(error) => panic!("login stream: {error}"),
         }
     }
     None
+}
+
+/// The next sign-in.
+fn next(
+    run_loop: &NSRunLoop,
+    logins: &mut Receiver<(TabId, LoginEvent)>,
+) -> Option<(TabId, SignIn)> {
+    next_event(run_loop, logins, |event| match event {
+        LoginEvent::SignedIn(sign_in) => Some(sign_in),
+        LoginEvent::Form(_) => None,
+    })
+}
+
+/// The next shown login form.
+fn next_form(
+    run_loop: &NSRunLoop,
+    logins: &mut Receiver<(TabId, LoginEvent)>,
+) -> Option<(TabId, LoginForm)> {
+    next_event(run_loop, logins, |event| match event {
+        LoginEvent::Form(form) => Some(form),
+        LoginEvent::SignedIn(_) => None,
+    })
+}
+
+/// Fills the login `ada@example.com` / `saved1` for `origin` into `view`.
+fn fill(run_loop: &NSRunLoop, view: &WKWebView, origin: &str) -> Filled {
+    let (send, receive) = mpsc::channel();
+    fill_login(view, origin, "ada@example.com", "saved1", move |result| {
+        send.send(result).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(result) = receive.try_recv() {
+            return result.unwrap();
+        }
+        pump(run_loop);
+    }
+    panic!("the fill did not finish");
+}
+
+/// Pumps AppKit for `duration`.
+fn pump_for(run_loop: &NSRunLoop, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        pump(run_loop);
+    }
 }

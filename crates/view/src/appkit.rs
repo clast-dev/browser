@@ -3,7 +3,9 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use clast_browser_engine::{Engine, TabId};
-use clast_browser_engine_webkit::{Backstage, SignIn, StoreId, WebKitEngine, inspector};
+use clast_browser_engine_webkit::{
+    Backstage, LoginEvent, LoginForm, SignIn, StoreId, WebKitEngine, fill_login, inspector,
+};
 use clast_browser_sdk::{Tab, host::Host};
 use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
@@ -36,6 +38,9 @@ pub enum ViewEvent {
     /// The person signed in on the tab's page (#102), for the app to offer
     /// saving the login. It never reaches the service.
     SignedIn(Tab, SignIn),
+    /// The tab's page shows a login form, for the app to offer a saved
+    /// login (#102).
+    LoginForm(Tab, LoginForm),
 }
 
 /// Navigation initiated by the person using a live native view.
@@ -53,7 +58,7 @@ pub struct AppKitHost {
     requests: mpsc::Sender<ViewWork>,
     events: Option<broadcast::Receiver<ViewEvent>>,
     task: tokio::task::JoinHandle<clast_browser_sdk::Result<()>>,
-    sign_ins: tokio::task::JoinHandle<()>,
+    logins: tokio::task::JoinHandle<()>,
     workspace: Option<String>,
     store: Option<StoreId>,
 }
@@ -125,17 +130,17 @@ impl AppKitHost {
             let workspace = calls.workspace().map(str::to_owned);
             let (events, receiver) = broadcast::channel(64);
             let _ = events.send(ViewEvent::Attached);
-            let sign_ins = context.sign_ins();
+            let logins = context.logins();
             let views = Arc::new(HostedViews::new(context, events.clone(), state_dir));
             let (requests, local) = mpsc::channel(8);
             let task = tokio::spawn(views.clone().serve(calls, sender, local));
-            let sign_ins = tokio::spawn(relay_sign_ins(sign_ins, Arc::downgrade(&views), events));
+            let logins = tokio::spawn(relay_logins(logins, Arc::downgrade(&views), events));
             Ok(Self {
                 views: Arc::downgrade(&views),
                 requests,
                 events: Some(receiver),
                 task,
-                sign_ins,
+                logins,
                 workspace,
                 store,
             })
@@ -232,6 +237,26 @@ impl AppKitHost {
                 self.park(&tab)?;
             }
         }
+        Ok(())
+    }
+
+    /// Fills the saved login the person chose into `tab`'s login form, if
+    /// its page is still on `origin`. The password goes to the page only:
+    /// nothing reaches the service. A page that moved on or no longer shows
+    /// a form gets nothing.
+    pub fn fill_login(
+        &self,
+        tab: &Tab,
+        origin: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<()> {
+        let view = self.view(tab)?;
+        fill_login(&view, origin, username, password, |result| {
+            if let Err(error) = result {
+                eprintln!("clast-browser: filling a saved login failed: {error}");
+            }
+        });
         Ok(())
     }
 
@@ -342,28 +367,58 @@ impl AppKitHost {
 impl Drop for AppKitHost {
     fn drop(&mut self) {
         self.task.abort();
-        self.sign_ins.abort();
+        self.logins.abort();
     }
 }
 
-/// Hand the person's sign-ins to the app as [`ViewEvent::SignedIn`], under
-/// the service tab whose view they happened in.
-async fn relay_sign_ins(
-    mut sign_ins: broadcast::Receiver<(TabId, SignIn)>,
+/// Relay a login form once its page's service tab is recorded, for up to
+/// five seconds.
+async fn relay_early_form(
+    page: TabId,
+    form: LoginForm,
+    views: Weak<HostedViews>,
+    events: broadcast::Sender<ViewEvent>,
+) {
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let Some(views) = views.upgrade() else { return };
+        if let Some(tab) = views.service_tab(&page) {
+            let _ = events.send(ViewEvent::LoginForm(Tab(tab), form));
+            return;
+        }
+    }
+}
+
+/// Hand the person's sign-ins and shown login forms to the app as
+/// [`ViewEvent::SignedIn`] and [`ViewEvent::LoginForm`], under the service
+/// tab whose view they happened in.
+async fn relay_logins(
+    mut logins: broadcast::Receiver<(TabId, LoginEvent)>,
     views: Weak<HostedViews>,
     events: broadcast::Sender<ViewEvent>,
 ) {
     loop {
-        let (page, sign_in) = match sign_ins.recv().await {
-            Ok(sign_in) => sign_in,
-            // A missed sign-in only misses its offer.
+        let (page, event) = match logins.recv().await {
+            Ok(event) => event,
+            // A missed event only misses its offer.
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
             Err(broadcast::error::RecvError::Closed) => return,
         };
-        let Some(views) = views.upgrade() else { return };
-        if let Some(tab) = views.service_tab(&page) {
-            let _ = events.send(ViewEvent::SignedIn(Tab(tab), sign_in));
-        }
+        let Some(hosted) = views.upgrade() else {
+            return;
+        };
+        let Some(tab) = hosted.service_tab(&page).map(Tab) else {
+            // A new tab's page shows its form before the service tab is
+            // recorded, which happens once it has loaded.
+            if let LoginEvent::Form(form) = event {
+                tokio::spawn(relay_early_form(page, form, views.clone(), events.clone()));
+            }
+            continue;
+        };
+        let _ = events.send(match event {
+            LoginEvent::SignedIn(sign_in) => ViewEvent::SignedIn(tab, sign_in),
+            LoginEvent::Form(form) => ViewEvent::LoginForm(tab, form),
+        });
     }
 }
 

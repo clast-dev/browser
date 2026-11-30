@@ -25,7 +25,7 @@ use crate::{
     metadata::{Metadata, TabMetadata},
     navigation::{Navigation, NavigationDelegate},
     picker::Picker,
-    sign_in::{SignIn, SignInHandler},
+    sign_in::{LoginEvent, SignInHandler},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,7 +44,7 @@ struct NativeContext {
     tabs: RefCell<Vec<Rc<Tab>>>,
     events: broadcast::Sender<TabEvent>,
     metadata: broadcast::Sender<(TabId, TabMetadata)>,
-    sign_ins: broadcast::Sender<(TabId, SignIn)>,
+    logins: broadcast::Sender<(TabId, LoginEvent)>,
     /// Each tab's open dialog, shared with the context's async handle.
     dialogs: Dialogs,
 }
@@ -96,7 +96,7 @@ impl Tab {
             crate::pointer::install(&config);
             let missing = crate::unthrottle::configure(&config);
             let picker = Picker::install(&config, id.clone(), context.events.downgrade());
-            SignInHandler::install(&config, id.clone(), context.sign_ins.downgrade());
+            SignInHandler::install(&config, id.clone(), context.logins.downgrade());
             let metadata = Metadata::new(id.clone(), context.metadata.downgrade());
             let delegate = NavigationDelegate::new(mtm, picker, metadata);
             let view: Retained<PageView> =
@@ -339,7 +339,7 @@ pub(super) async fn create_context(store: Option<StoreId>) -> Result<WebKitConte
         };
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let (metadata, _) = broadcast::channel(EVENT_BUFFER);
-        let (sign_ins, _) = broadcast::channel(EVENT_BUFFER);
+        let (logins, _) = broadcast::channel(EVENT_BUFFER);
         let dialogs = Dialogs::default();
         let context = NativeContext {
             store,
@@ -347,7 +347,7 @@ pub(super) async fn create_context(store: Option<StoreId>) -> Result<WebKitConte
             tabs: RefCell::default(),
             events: events.clone(),
             metadata: metadata.clone(),
-            sign_ins: sign_ins.clone(),
+            logins: logins.clone(),
             dialogs: dialogs.clone(),
         };
         CONTEXTS.with(|contexts| contexts.borrow_mut().insert(id, Rc::new(context)));
@@ -357,7 +357,7 @@ pub(super) async fn create_context(store: Option<StoreId>) -> Result<WebKitConte
             events,
             metadata,
             dialogs,
-            sign_ins,
+            logins,
             input_needs_window: Default::default(),
         }));
     })
