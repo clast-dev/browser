@@ -128,7 +128,15 @@ impl Shell {
     /// One line per request for the person while notifications are
     /// unavailable, each with Show; nothing when there is none.
     pub(super) fn request_banners(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let alerts = cx.try_global::<Banners>()?.0.clone();
+        let alerts: Vec<_> = cx
+            .try_global::<Banners>()?
+            .0
+            .iter()
+            .filter(|alert| {
+                alert.request.is_some() || self.workspace.as_ref() == Some(&alert.session)
+            })
+            .cloned()
+            .collect();
         if alerts.is_empty() {
             return None;
         }
@@ -140,6 +148,8 @@ impl Shell {
                 .flex_shrink_0()
                 .children(alerts.into_iter().map(|alert| {
                     let (session, tab) = (alert.session.clone(), alert.tab.clone());
+                    let id = alert.id();
+                    let one_off = alert.request.is_none();
                     div()
                         .flex()
                         .items_center()
@@ -157,11 +167,17 @@ impl Shell {
                                 .child(alert.text.clone()),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("show-{}", alert.id())))
+                            Button::new(SharedString::from(format!("show-{id}")))
                                 .small()
                                 .label("Show")
                                 .flex_shrink_0()
                                 .on_click(cx.listener(move |shell, _, _, cx| {
+                                    if one_off {
+                                        cx.global_mut::<Banners>()
+                                            .0
+                                            .retain(|alert| alert.id() != id);
+                                        cx.notify();
+                                    }
                                     shell.reveal_request(
                                         session.clone(),
                                         Target::Tab(tab.clone()),

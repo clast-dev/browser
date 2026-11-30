@@ -181,6 +181,65 @@ async fn an_approved_agent_joins_with_its_own_grant() {
 }
 
 #[tokio::test]
+async fn only_host_subscribers_see_which_approved_grant_opened_a_tab() {
+    let env = start().await;
+    let mut shown = env.shown("Clast Browser").await;
+    let mut agent_events = env
+        .client(&shown.grant.token)
+        .await
+        .subscribe()
+        .await
+        .unwrap();
+    let asking = ask(&env, &shown.grant.workspace, "agent");
+    let request = requested(&mut shown.requests, "agent").await;
+    shown.host.answer_join(request, true).await.unwrap();
+    let joined = asking.await.unwrap().unwrap();
+    let mut agent = env.client(&joined.token).await;
+    assert!(matches!(
+        next(&mut shown.requests).await,
+        Event::JoinEnded { .. }
+    ));
+
+    let host_tab = shown.host.open_tab(None).await.unwrap();
+    assert!(matches!(
+        next(&mut shown.requests).await,
+        Event::TabOpened { tab, .. } if tab == host_tab.0
+    ));
+    let agent_tab = agent.open_tab(None).await.unwrap();
+    let (mut saw_open, mut saw_grant) = (false, false);
+    for _ in 0..2 {
+        match next(&mut shown.requests).await {
+            Event::TabOpened { tab, .. } => {
+                assert_eq!(tab, agent_tab.0);
+                saw_open = true;
+            }
+            Event::PairedTabOpened { tab, grant, name } => {
+                assert_eq!(tab, agent_tab.0);
+                assert_eq!(grant, joined.grant);
+                assert_eq!(name, "agent");
+                saw_grant = true;
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    assert!(saw_open && saw_grant);
+
+    // A later ordinary event confirms the subscription skipped the
+    // grant event, regardless of its order relative to TabOpened.
+    agent.close_tab(&agent_tab).await.unwrap();
+    for expected in [host_tab, agent_tab.clone()] {
+        assert!(matches!(
+            next(&mut agent_events).await,
+            Event::TabOpened { tab, .. } if tab == expected.0
+        ));
+    }
+    assert!(matches!(
+        next(&mut agent_events).await,
+        Event::TabClosed { tab } if tab == agent_tab.0
+    ));
+}
+
+#[tokio::test]
 async fn agent_tokens_and_grants_never_act_for_the_person() {
     let env = start().await;
     let mut shown = env.shown("Clast Browser").await;

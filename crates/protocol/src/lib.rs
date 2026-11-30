@@ -902,6 +902,13 @@ pub enum Event {
         grant: String,
         name: String,
     },
+    /// Host subscribers only: a tab opened through an approved join grant.
+    /// The regular tab lifecycle still comes through `TabOpened` and `TabClosed`.
+    PairedTabOpened {
+        tab: String,
+        grant: String,
+        name: String,
+    },
     /// An agent claimed the tab's notes ([`Op::NoteClaim`]), under the
     /// `holder` name its claims connection gave (client-chosen text), or
     /// the claim ended without the tab (`holder` absent): a release, or its

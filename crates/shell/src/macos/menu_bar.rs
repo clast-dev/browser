@@ -22,7 +22,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use super::notify::{Notifier, NotifyEvent};
-use super::{Shell, open_shell};
+use super::{Shell, open_shell, page_slot::chrome_view};
 use crate::alerts::{self, Alert, Alerts, Permission, Step};
 use crate::instance::Request;
 use crate::sessions::POLL_EVERY;
@@ -40,6 +40,7 @@ enum Event {
     /// person: read the sessions again.
     Poll,
     Sessions(Option<Vec<SessionInfo>>),
+    Alert(Alert),
     Notify(NotifyEvent),
 }
 
@@ -200,12 +201,16 @@ pub fn run_app(
     cx.on_window_closed(|cx, _| {
         if cx.windows().is_empty() {
             cx.set_activation_policy(ActivationPolicy::Accessory);
+            cx.global_mut::<Banners>()
+                .0
+                .retain(|alert| alert.request.is_some());
         }
     })
     .detach();
     cx.set_global(Shared {
         runtime: runtime.clone(),
         endpoint: endpoint.clone(),
+        events: events.clone(),
     });
     cx.set_global(Banners::default());
     let (notify_events, mut notified) = mpsc::unbounded_channel();
@@ -293,14 +298,13 @@ pub fn run_app(
                     let steps = alerts.set_permission(permission);
                     cx.update(|cx| apply(cx, steps, notifier.as_ref().ok()));
                 }
+                Event::Alert(alert) => {
+                    let steps = alerts.deliver(alert);
+                    cx.update(|cx| apply(cx, steps, notifier.as_ref().ok()));
+                }
                 Event::Notify(NotifyEvent::Clicked(id)) => {
-                    // The id is "<session>/<request>"; the window finds the
-                    // request's tab in a fresh session list, so this works
-                    // for a notification posted before the app restarted.
-                    if let Some((session, request)) = id.rsplit_once('/') {
-                        let target = alerts::Target::Request(request.to_owned());
-                        let session = session.to_owned();
-                        cx.update(|cx| open_request(cx, session, target));
+                    if let Some((session, target)) = alerts::notification_target(&id) {
+                        cx.update(|cx| open_request(cx, session.to_owned(), target));
                     }
                 }
             }
@@ -309,8 +313,7 @@ pub fn run_app(
     .detach();
 }
 
-/// Requests for the person shown in the window, because notifications are
-/// unavailable.
+/// Alerts shown in the window when notifications are unavailable.
 #[derive(Default)]
 pub(super) struct Banners(pub(super) Vec<Alert>);
 
@@ -331,7 +334,16 @@ fn apply(cx: &mut App, steps: Vec<Step>, notifier: Option<&Notifier>) {
                 }
             }
             Step::Banner(alert) => {
-                cx.global_mut::<Banners>().0.push(alert);
+                if alert.request.is_none() && cx.windows().is_empty() {
+                    continue;
+                }
+                let banners = &mut cx.global_mut::<Banners>().0;
+                if alert.request.is_none() {
+                    // A one-off tab alert stays until Show or the next one
+                    // in this workspace.
+                    banners.retain(|old| old.request.is_some() || old.session != alert.session);
+                }
+                banners.push(alert);
                 banners_changed = true;
             }
             Step::Withdraw(id) => {
@@ -374,9 +386,16 @@ fn open_request(cx: &mut App, session: String, target: alerts::Target) {
 struct Shared {
     runtime: Handle,
     endpoint: EndpointSource,
+    events: mpsc::UnboundedSender<Event>,
 }
 
 impl gpui::Global for Shared {}
+
+pub(super) fn post_alert(cx: &App, alert: Alert) {
+    if let Some(shared) = cx.try_global::<Shared>() {
+        let _ = shared.events.send(Event::Alert(alert));
+    }
+}
 
 /// Shows a browser window and brings the app forward, as Open Browser does.
 /// For the app's reopen event: opening the running app again.
@@ -408,7 +427,10 @@ pub fn open_settings(cx: &mut App, activate: bool) -> bool {
 }
 
 fn handle(cx: &mut App, request: Request) {
-    let Some(Shared { runtime, endpoint }) = cx.try_global::<Shared>() else {
+    let Some(Shared {
+        runtime, endpoint, ..
+    }) = cx.try_global::<Shared>()
+    else {
         return;
     };
     let (runtime, endpoint) = (runtime.clone(), endpoint.clone());
@@ -423,7 +445,14 @@ fn handle(cx: &mut App, request: Request) {
     cx.set_activation_policy(ActivationPolicy::Regular);
     match cx.windows().into_iter().next() {
         Some(window) if activate => {
-            let _ = window.update(cx, |_, window, _| window.activate_window());
+            let _ = window.update(cx, |_, window, _| {
+                if let Some(native) = chrome_view(window).and_then(|view| view.window())
+                    && native.isMiniaturized()
+                {
+                    native.deminiaturize(None);
+                }
+                window.activate_window();
+            });
         }
         Some(_) => {}
         None => {
