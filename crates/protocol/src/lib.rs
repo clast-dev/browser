@@ -1215,7 +1215,8 @@ pub enum Op {
         key: String,
     },
     /// Focuses the text field, selects all of it and replaces it with
-    /// `text`. Answers [`Reply::Filled`] with the value the field then holds.
+    /// `text`. Answers [`Reply::Filled`] with the value the field then holds,
+    /// empty for a password field.
     Fill {
         tab: String,
         r#ref: String,

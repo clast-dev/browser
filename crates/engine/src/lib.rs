@@ -1102,8 +1102,9 @@ pub trait Context: Send + Sync + 'static {
     }
 
     /// Focuses the text field behind `r`, selects all of it and replaces it
-    /// with `text`; returns the value the field then holds. An element
-    /// that takes no text fails with [`EngineError::NotInteractable`].
+    /// with `text`; returns the value the field then holds, or an empty
+    /// string for a password field, whose value never leaves the page. An
+    /// element that takes no text fails with [`EngineError::NotInteractable`].
     fn fill(
         &self,
         tab: &TabId,

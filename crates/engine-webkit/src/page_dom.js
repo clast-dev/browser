@@ -38,6 +38,8 @@
 	// is where the element ends up, not a frame of the animation.
 	const instantScroll = { block: 'nearest', inline: 'nearest', behavior: 'instant' };
 
+	const isPassword = (node) => node instanceof HTMLInputElement && node.type === 'password';
+
 	function pruneRefs() {
 		for (const [ref, node] of state.nodes) {
 			if (!node.isConnected) {
@@ -324,6 +326,12 @@
 		// text; a newline held as text, or several line breaks, are.
 		const node = state.nodes.get(argument);
 		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
+		// A password field's value never leaves the page, also when the page
+		// cancelled the edit and the field still holds the person's password,
+		// or made the field a text field since fill selected it.
+		if (isPassword(node) || state.passwords?.has(node)) {
+			return JSON.stringify({ status: 'ok', value: '' });
+		}
 		if (!node.isContentEditable) return JSON.stringify({ status: 'ok', value: String(node.value) });
 		const placeholder = node.textContent === '' && node.querySelectorAll('br').length <= 1;
 		const text = placeholder ? '' : node.innerText;
@@ -446,6 +454,7 @@
 		}
 		if (operation === 'focus') return JSON.stringify({ status: 'ok' });
 		if (operation === 'fill') {
+			if (isPassword(node)) (state.passwords ??= new WeakSet()).add(node);
 			const textual = ['text', 'search', 'url', 'tel', 'email', 'password', 'number'];
 			if (
 				node instanceof HTMLTextAreaElement ||
