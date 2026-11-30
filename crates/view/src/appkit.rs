@@ -387,6 +387,8 @@ async fn relay_logins(
     // A new tab's page shows its form before the service tab is recorded,
     // which happens once it has loaded. Such forms wait here, oldest first.
     let mut early: Vec<(TabId, LoginForm, std::time::Instant)> = Vec::new();
+    // The native pages whose last report showed a login form.
+    let mut showing: std::collections::HashSet<TabId> = std::collections::HashSet::new();
     loop {
         let Some(hosted) = views.upgrade() else {
             return;
@@ -416,7 +418,14 @@ async fn relay_logins(
         let Some(hosted) = views.upgrade() else {
             return;
         };
-        if let LoginEvent::Form(_) = event {
+        if let LoginEvent::Form(form) = &event {
+            // Each document reports on load that it shows no form; that
+            // matters only to withdraw a form an earlier one showed.
+            if form.shown {
+                showing.insert(page.clone());
+            } else if !showing.remove(&page) {
+                continue;
+            }
             // A newer form report for the page replaces a waiting one.
             early.retain(|(waiting, ..)| *waiting != page);
         }
