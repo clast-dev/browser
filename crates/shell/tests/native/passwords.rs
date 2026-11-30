@@ -70,7 +70,7 @@ fn login(address: &str, username: &str) -> Login {
 }
 
 /// Save, list, read, change and delete against the real Keychain.
-fn store_round_trip(store: &LoginStore) {
+fn store_round_trip(store: &LoginStore, other: &LoginStore) {
     let first = login("https://shop.clast.test/login", "ada");
     let second = login("https://shop.clast.test/", "grace");
     let local = login("http://localhost:5173/", "dev");
@@ -101,7 +101,6 @@ fn store_round_trip(store: &LoginStore) {
 
     // Another store lists none of these items, and the same site and
     // username in it is a separate item.
-    let other = LoginStore::marked(&format!("{} other", unique()));
     assert_eq!(other.list().unwrap(), Vec::new());
     other.save(&first, "other-secret").unwrap();
     store.change(&first, "ada", Some("newer-secret")).unwrap();
@@ -283,7 +282,9 @@ fn clear(store: &LoginStore) {
 pub(crate) fn run() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
-    let store = LoginStore::marked(&unique());
+    let name = unique();
+    let store = LoginStore::marked(&name);
+    let other = LoginStore::marked(&format!("{name} other"));
     gpui_platform::application()
         .with_assets(clast_browser_shell::ShellAssets)
         .run(move |cx| {
@@ -326,7 +327,7 @@ pub(crate) fn run() {
                                 .filter(|&open| open)
                         })
                         .await;
-                        store_round_trip(&store);
+                        store_round_trip(&store, &other);
                         settings_flow(cx, window, &shell, &store).await;
                     });
                     std::future::poll_fn(|cx| {
@@ -338,6 +339,7 @@ pub(crate) fn run() {
                     .await
                 };
                 clear(&store);
+                clear(&other);
                 assert_eq!(
                     store.list().unwrap(),
                     Vec::new(),
