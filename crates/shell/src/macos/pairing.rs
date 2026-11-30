@@ -307,6 +307,8 @@ mod tests {
         ui.update(PairingUpdate::Grants(vec![GrantEntry {
             grant: "g1".into(),
             name: "old".into(),
+            scope: None,
+            project: None,
         }]));
         ui.show_grants();
         assert!(ui.grants.is_none());

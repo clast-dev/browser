@@ -8,7 +8,7 @@ use std::time::Duration;
 use clast_browser_engine::fake::FakeEngine;
 use clast_browser_sdk::host::Host;
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, JoinEnd, Role, Subscription, Tab, WorkspaceGrant,
+    Client, ErrorCode, Event, JoinEnd, JoinScope, Role, Subscription, Tab, WorkspaceGrant,
 };
 use clast_browser_service::Service;
 
@@ -109,7 +109,9 @@ fn ask(
 /// The request id of the next join request, checking its name.
 async fn requested(events: &mut Subscription, name: &str) -> u64 {
     match next(events).await {
-        Event::JoinRequested { request, name: n } => {
+        Event::JoinRequested {
+            request, name: n, ..
+        } => {
             assert_eq!(n, name);
             request
         }
@@ -472,6 +474,7 @@ async fn by_default_a_join_is_granted_at_once_and_the_host_hears_who_joined() {
     let notice = Event::Joined {
         grant: joined.grant.clone(),
         name: "Claude Code".into(),
+        project: None,
     };
     assert_eq!(next(&mut shown.requests).await, notice);
     let grants = shown.host.list_grants().await.unwrap();
@@ -517,5 +520,270 @@ async fn a_join_name_is_bounded_plain_text() {
     for name in ["", "line\nbreak", &"x".repeat(101)] {
         let refused = pairing.request_join(&shown.grant.workspace, name).await;
         assert_eq!(code(refused), ErrorCode::BadRequest, "{name:?}");
+    }
+}
+
+// #105: a window on the person's profile always asks, and its approvals last
+// "this time" or "always for this project".
+
+impl Env {
+    /// A window on the person's profile.
+    async fn profile(&self) -> Shown {
+        let shown = self.shown("Clast Browser").await;
+        let mut host = shown.host;
+        host.set_profile_joinable("Clast Browser").await.unwrap();
+        Shown { host, ..shown }
+    }
+}
+
+/// Starts a join request reporting `project`, on its own connection.
+fn ask_from(
+    env: &Env,
+    workspace: &str,
+    name: &str,
+    project: Option<&str>,
+) -> tokio::task::JoinHandle<clast_browser_sdk::Result<clast_browser_sdk::JoinGrant>> {
+    let socket = env.socket.clone();
+    let (workspace, name) = (workspace.to_owned(), name.to_owned());
+    let project = project.map(str::to_owned);
+    tokio::spawn(async move {
+        let mut pairing = Client::pair(&socket).await?;
+        pairing
+            .request_join_from(&workspace, &name, project.as_deref())
+            .await
+    })
+}
+
+/// The next join request's id, checking the project it reports.
+async fn requested_from(events: &mut Subscription, project: Option<&str>) -> u64 {
+    match next(events).await {
+        Event::JoinRequested {
+            request,
+            project: p,
+            ..
+        } => {
+            assert_eq!(p.as_deref(), project);
+            request
+        }
+        other => panic!("expected a join request, got {other:?}"),
+    }
+}
+
+/// Approves the next request "this time" in profile window `shown`.
+async fn approved(env: &Env, shown: &mut Shown) -> clast_browser_sdk::JoinGrant {
+    let asking = ask(env, &shown.grant.workspace, "agent");
+    let request = requested(&mut shown.requests, "agent").await;
+    shown.host.answer_join(request, true).await.unwrap();
+    asking.await.unwrap().unwrap()
+}
+
+async fn refused(env: &Env, token: &str) -> bool {
+    Client::connect(&env.socket, token)
+        .await
+        .err()
+        .and_then(|e| e.code())
+        == Some(ErrorCode::Unauthorized)
+}
+
+#[tokio::test]
+async fn a_profile_window_asks_even_with_auto_allow_on() {
+    let env = start_default().await;
+    let mut profile = env.profile().await;
+    let joined = approved(&env, &mut profile).await;
+    let grants = profile.host.list_grants().await.unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].grant, joined.grant);
+    // Approved with no scope, a profile window's join lasts this time.
+    assert_eq!(grants[0].scope, Some(JoinScope::ThisTime));
+    env.client(&joined.token).await.list_tabs().await.unwrap();
+
+    // Other workspaces keep `sessions.auto_allow_join`.
+    let mut other = env.shown("Other").await;
+    let joined = env
+        .pair()
+        .await
+        .request_join(&other.grant.workspace, "agent")
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut other.requests).await,
+        Event::Joined { .. }
+    ));
+    let grants = other.host.list_grants().await.unwrap();
+    assert_eq!(grants[0].grant, joined.grant);
+    assert_eq!(grants[0].scope, None);
+}
+
+#[tokio::test]
+async fn grants_from_before_a_window_turns_profile_end() {
+    let env = start_default().await;
+    let mut shown = env.shown("Clast Browser").await;
+    let joined = env
+        .pair()
+        .await
+        .request_join(&shown.grant.workspace, "agent")
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut shown.requests).await,
+        Event::Joined { .. }
+    ));
+    let mut agent = env.client(&joined.token).await;
+    agent.list_tabs().await.unwrap();
+
+    let mut host = shown.host;
+    host.set_profile_joinable("Clast Browser").await.unwrap();
+    assert!(agent.list_tabs().await.is_err(), "its connection closed");
+    assert!(refused(&env, &joined.token).await);
+    assert!(host.list_grants().await.unwrap().is_empty());
+    // A workspace token handed out by the person keeps working.
+    env.client(&shown.grant.token)
+        .await
+        .list_tabs()
+        .await
+        .unwrap();
+    // Grants approved under the profile rule survive a re-advert.
+    let mut profile = Shown { host, ..shown };
+    let kept = approved(&env, &mut profile).await;
+    profile
+        .host
+        .set_profile_joinable("Clast Browser")
+        .await
+        .unwrap();
+    env.client(&kept.token).await.list_tabs().await.unwrap();
+}
+
+#[tokio::test]
+async fn this_time_ends_once_no_connection_held_it_for_the_idle_limit() {
+    let env = start_default().await;
+    let idle = Duration::from_millis(400);
+    env.service
+        .set_this_time_limits(idle, Duration::from_secs(60));
+    let mut profile = env.profile().await;
+    let joined = approved(&env, &mut profile).await;
+
+    // Held past the idle limit, and reconnecting within it, keeps it.
+    let mut agent = env.client(&joined.token).await;
+    tokio::time::sleep(idle * 2).await;
+    agent.list_tabs().await.unwrap();
+    drop(agent);
+    tokio::time::sleep(idle / 4).await;
+    let agent = env.client(&joined.token).await;
+    drop(agent);
+
+    tokio::time::sleep(idle * 3).await;
+    assert!(refused(&env, &joined.token).await);
+    assert!(profile.host.list_grants().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn this_time_ends_at_its_cap_even_while_held() {
+    let env = start_default().await;
+    let max = Duration::from_millis(500);
+    env.service
+        .set_this_time_limits(Duration::from_secs(60), max);
+    let mut profile = env.profile().await;
+    let joined = approved(&env, &mut profile).await;
+    let mut agent = env.client(&joined.token).await;
+    agent.list_tabs().await.unwrap();
+
+    tokio::time::sleep(max * 3).await;
+    assert!(agent.list_tabs().await.is_err(), "its connection closed");
+    assert!(refused(&env, &joined.token).await);
+    assert!(profile.host.list_grants().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn always_for_this_project_admits_the_same_project_without_asking() {
+    let env = start_default().await;
+    let mut profile = env.profile().await;
+    let workspace = profile.grant.workspace.clone();
+
+    // A request with no project can't be approved for one, and stays
+    // answerable.
+    let asking = ask_from(&env, &workspace, "agent", None);
+    let request = requested_from(&mut profile.requests, None).await;
+    let refused_scope = profile.host.allow_join(request, JoinScope::Project).await;
+    assert_eq!(code(refused_scope), ErrorCode::BadRequest);
+    profile
+        .host
+        .allow_join(request, JoinScope::ThisTime)
+        .await
+        .unwrap();
+    asking.await.unwrap().unwrap();
+    assert!(matches!(
+        next(&mut profile.requests).await,
+        Event::JoinEnded { .. }
+    ));
+
+    let asking = ask_from(&env, &workspace, "first", Some("/work/app"));
+    let request = requested_from(&mut profile.requests, Some("/work/app")).await;
+    profile
+        .host
+        .allow_join(request, JoinScope::Project)
+        .await
+        .unwrap();
+    let first = asking.await.unwrap().unwrap();
+    assert!(matches!(
+        next(&mut profile.requests).await,
+        Event::JoinEnded { .. }
+    ));
+
+    // The same project joins at once, and the window hears who joined.
+    let second = env
+        .pair()
+        .await
+        .request_join_from(&workspace, "second", Some("/work/app"))
+        .await
+        .unwrap();
+    let notice = Event::Joined {
+        grant: second.grant.clone(),
+        name: "second".into(),
+        project: Some("/work/app".into()),
+    };
+    assert_eq!(next(&mut profile.requests).await, notice);
+    let listed = profile.host.list_grants().await.unwrap();
+    let project_grants: Vec<_> = listed
+        .iter()
+        .filter(|g| g.scope == Some(JoinScope::Project))
+        .collect();
+    assert_eq!(project_grants.len(), 2);
+    assert!(
+        project_grants
+            .iter()
+            .all(|g| g.project.as_deref() == Some("/work/app"))
+    );
+
+    // Another project still asks.
+    let other = ask_from(&env, &workspace, "other", Some("/work/other"));
+    let request = requested_from(&mut profile.requests, Some("/work/other")).await;
+    profile.host.answer_join(request, false).await.unwrap();
+    assert_eq!(code(other.await.unwrap()), ErrorCode::JoinDenied);
+    assert!(matches!(
+        next(&mut profile.requests).await,
+        Event::JoinEnded { .. }
+    ));
+
+    // Revoking one of the project's grants ends its approval: both go, and
+    // the project asks again.
+    profile.host.revoke_grant(&first.grant).await.unwrap();
+    assert!(refused(&env, &first.token).await);
+    assert!(refused(&env, &second.token).await);
+    let again = ask_from(&env, &workspace, "third", Some("/work/app"));
+    let request = requested_from(&mut profile.requests, Some("/work/app")).await;
+    profile.host.answer_join(request, false).await.unwrap();
+    assert_eq!(code(again.await.unwrap()), ErrorCode::JoinDenied);
+}
+
+#[tokio::test]
+async fn a_project_is_bounded_plain_text() {
+    let env = start().await;
+    let shown = env.shown("Clast Browser").await;
+    let mut pairing = env.pair().await;
+    for project in ["", "line\nbreak", &"x".repeat(1025)] {
+        let refused = pairing
+            .request_join_from(&shown.grant.workspace, "agent", Some(project))
+            .await;
+        assert_eq!(code(refused), ErrorCode::BadRequest, "{project:?}");
     }
 }

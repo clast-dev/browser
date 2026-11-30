@@ -890,17 +890,25 @@ pub enum Event {
     JoinRequested {
         request: u64,
         name: String,
+        /// The project path the agent reported ([`Op::RequestJoin`]);
+        /// client-chosen, so untrusted. Absent when it reported none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// Host subscribers only: a join request ended.
     JoinEnded {
         request: u64,
         reason: JoinEnd,
     },
-    /// Host subscribers only: an agent joined under `name` with no prompt
-    /// (`sessions.auto_allow_join`). Revoke `grant` to end it.
+    /// Host subscribers only: an agent joined under `name` with no prompt:
+    /// `sessions.auto_allow_join`, or a project the person approved
+    /// "always" ([`JoinScope::Project`]). Revoke `grant` to end it.
     Joined {
         grant: String,
         name: String,
+        /// The project an "always for this project" approval matched.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// Host subscribers only: a tab opened through an approved join grant.
     /// The regular tab lifecycle still comes through `TabOpened` and `TabClosed`.
@@ -1688,13 +1696,22 @@ pub enum Op {
     RequestJoin {
         workspace: String,
         name: String,
+        /// The agent's project path, a display label and the key of an
+        /// "always for this project" approval; client-chosen, so untrusted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// Host only: lets agents ask to join this workspace under `title` (the
     /// shell window's), or stops that when absent. It lasts as long as this
     /// connection; while it is closed, pending requests end `host_gone`.
+    /// `profile` marks a window on the person's profile: every join there
+    /// asks the person, whatever `sessions.auto_allow_join` says, and grants
+    /// the person did not approve under that rule end.
     SetJoinable {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        profile: bool,
     },
     /// Host only: the person focused this workspace's window now.
     Focused,
@@ -1702,6 +1719,10 @@ pub enum Op {
     AnswerJoin {
         request: u64,
         allow: bool,
+        /// How long an approval lasts. Absent: until revoked, except in a
+        /// profile window, where it means [`JoinScope::ThisTime`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<JoinScope>,
     },
     /// Host only: the grants the person approved that are still valid.
     ListGrants,
@@ -2027,6 +2048,27 @@ pub struct GrantEntry {
     pub grant: String,
     /// The name the agent asked under; client-chosen, so untrusted.
     pub name: String,
+    /// How long it lasts; absent: until revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<JoinScope>,
+    /// The project the agent reported, if any; client-chosen, so untrusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// How long an approved join lasts ([`Op::AnswerJoin`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinScope {
+    /// Ends when no connection has held the grant for 2 minutes, after 24
+    /// hours, or on revoke, whichever comes first.
+    ThisTime,
+    /// Lasts until revoked, and a later request reporting the same project
+    /// joins the same workspace with no prompt. Only for a request that
+    /// reported a project. Revoking any grant of the project ends them all.
+    Project,
+    #[serde(other)]
+    Unknown,
 }
 
 /// Why a join request ended ([`Event::JoinEnded`]).
@@ -4499,12 +4541,36 @@ mod tests {
         let join = Op::RequestJoin {
             workspace: "w1".into(),
             name: "agent".into(),
+            project: None,
         };
         let line = serde_json::to_string(&join).unwrap();
         assert_eq!(
             line,
             r#"{"op":"request_join","workspace":"w1","name":"agent"}"#
         );
+        // #105: scopes, projects and profile windows are optional on the
+        // wire, so older peers keep decoding each other.
+        let answer = Op::AnswerJoin {
+            request: 2,
+            allow: true,
+            scope: Some(JoinScope::ThisTime),
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"answer_join","request":2,"allow":true,"scope":"this_time"}"#
+        );
+        let older: Op = serde_json::from_str(r#"{"op":"set_joinable","title":"w"}"#).unwrap();
+        let plain = Op::SetJoinable {
+            title: Some("w".into()),
+            profile: false,
+        };
+        assert_eq!(older, plain);
+        let entry: GrantEntry = serde_json::from_str(r#"{"grant":"g1","name":"a"}"#).unwrap();
+        assert_eq!((entry.scope, entry.project), (None, None));
+        let newer = r#"{"grant":"g1","name":"a","scope":"later","project":"/p"}"#;
+        let entry: GrantEntry = serde_json::from_str(newer).unwrap();
+        assert_eq!(entry.scope, Some(JoinScope::Unknown));
         let ended = Event::JoinEnded {
             request: 2,
             reason: JoinEnd::RequesterGone,

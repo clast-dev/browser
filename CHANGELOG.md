@@ -80,6 +80,10 @@ this repository existed; its full history is in `git log`.
   `agent-cursor.json` without a restart.
 - Agents join the visible shell by approval; the default now needs no click.
   A host token controls who may join.
+- Join approvals can last "this time" (until no connection has held the grant
+  for 2 minutes, or 24 hours) or "always for this project", and MCP and the
+  CLI report their working directory as the project. A window on the
+  person's profile always asks, whatever `sessions.auto_allow_join` says.
 - An embedded view API lets other macOS apps host the same tabs.
 - `--background` runs the shell from a menu-bar item with no window or Dock
   icon. Closing the last window returns it there, and a second launch hands
