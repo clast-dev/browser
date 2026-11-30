@@ -116,6 +116,40 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     let (_, revealed) = next(run_loop, &mut sign_ins).expect("the revealed sign-in was reported");
     assert_eq!(revealed.username, "ada@example.com");
     assert_eq!(revealed.password, Password("hunter3".into()));
+
+    // Inputs tied to their form by its `form` attribute, and a form inside
+    // a shadow root, report too.
+    for (prefix, password) in [("Outside", "outside1"), ("Shadow", "shadow1")] {
+        let shared = context.clone();
+        let tab_id = tab.clone();
+        run_on_worker(runtime, run_loop, async move {
+            if prefix == "Outside" {
+                shared
+                    .navigate(&tab_id, &fixture_url("sign-in-variants.html"))
+                    .await
+                    .unwrap();
+            }
+            let text = shared.snapshot(&tab_id).await.unwrap().text;
+            let field = |name: String| {
+                ref_of(text.lines().find(|line| line.contains(&name)).unwrap()).to_owned()
+            };
+            let email = field(format!("\"{prefix} email\""));
+            let secret = field(format!("\"{prefix} password\""));
+            shared
+                .fill(&tab_id, &email, &format!("{prefix}@example.com"))
+                .await
+                .unwrap();
+            shared.fill(&tab_id, &secret, password).await.unwrap();
+            shared
+                .press(&tab_id, Some(&secret), &"Enter".parse::<Chord>().unwrap())
+                .await
+                .unwrap();
+        });
+        let (_, sign_in) = next(run_loop, &mut sign_ins)
+            .unwrap_or_else(|| panic!("the {prefix} sign-in was reported"));
+        assert_eq!(sign_in.username, format!("{prefix}@example.com"));
+        assert_eq!(sign_in.password, Password(password.into()));
+    }
     println!("a_persons_sign_in_reaches_the_app passed");
     window.close();
 }

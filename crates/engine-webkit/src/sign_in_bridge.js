@@ -18,8 +18,12 @@
   const typed = new WeakMap();
   // Password fields stay ones while a Show password control makes them text.
   const secrets = new WeakSet();
+  // The element a person acted on, inside a shadow root too: there the
+  // window only sees events retargeted to the shadow host.
+  const actual = event => event.composedPath()[0];
+
   addEventListener('input', event => {
-    const field = event.target;
+    const field = actual(event);
     if (!event.isTrusted || !(field instanceof HTMLInputElement)) return;
     typed.set(field, field.value);
     if (field.type === 'password') secrets.add(field);
@@ -28,8 +32,13 @@
   const filled = field => field.value !== '' && !field.disabled;
   const secret = field => field.type === 'password' || secrets.has(field);
 
+  // A form's controls include inputs tied to it by their `form` attribute.
+  const inputs = scope => scope instanceof HTMLFormElement
+    ? [...scope.elements].filter(field => field instanceof HTMLInputElement)
+    : [...scope.querySelectorAll('input')];
+
   const password = scope => {
-    const fields = [...scope.querySelectorAll('input')]
+    const fields = inputs(scope)
       .filter(field => secret(field) && filled(field) && typed.get(field) === field.value);
     // A sign-up or change form saves the new password, not the current one.
     return fields.find(field => /new-password/.test(field.autocomplete)) ?? fields[0];
@@ -37,7 +46,7 @@
 
   // Never a password field, and never the password itself.
   const username = (scope, chosen) => {
-    const fields = [...scope.querySelectorAll('input')]
+    const fields = inputs(scope)
       .filter(field => !secret(field) && filled(field) && field.value !== chosen.value);
     const named = fields.find(field => /\busername\b/.test(field.autocomplete));
     if (named) return named.value;
@@ -61,7 +70,7 @@
     handler.postMessage(message);
   };
 
-  const scopeOf = element => element.form ?? element.closest('form') ?? document;
+  const scopeOf = element => element.form ?? element.closest('form') ?? element.getRootNode();
 
   const submits = element => {
     const button = element.closest('button, input[type=submit], input[type=image], [role=button]');
@@ -76,12 +85,13 @@
     if (event.isTrusted) report(event.target);
   }, true);
   addEventListener('click', event => {
-    if (event.isTrusted && event.target instanceof Element && submits(event.target)) {
-      report(scopeOf(event.target));
+    const target = actual(event);
+    if (event.isTrusted && target instanceof Element && submits(target)) {
+      report(scopeOf(target));
     }
   }, true);
   addEventListener('keydown', event => {
-    const target = event.target;
+    const target = actual(event);
     if (event.isTrusted && event.key === 'Enter' && target instanceof HTMLInputElement) {
       report(scopeOf(target));
     }
