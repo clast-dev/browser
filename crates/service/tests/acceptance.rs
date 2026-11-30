@@ -5455,7 +5455,7 @@ async fn a_takeover_mid_drag_releases_the_button_and_interrupts_the_drag() {
         .await
         .unwrap();
     let tab = agent
-        .open_tab(Some(&format!("{base}/pointer.html")))
+        .open_tab(Some(&format!("{base}/pointer.html#title-on-press")))
         .await
         .unwrap();
     let snap = agent.snapshot(&tab).await.unwrap().content.text;
@@ -5477,7 +5477,20 @@ async fn a_takeover_mid_drag_releases_the_button_and_interrupts_the_drag() {
             .pointer(&drag_tab, &drag_board, drag, Origin::Content, Unit::Frac)
             .await
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The takeover lands once the page has seen the pressed button move. A
+    // fixed wait could end before the press under load, and the takeover
+    // then stopped the drag at its first hover, with no rectangle (#137).
+    // The fixture marks the press in its title: a snapshot would wait for
+    // the drag to end, tab info does not.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let title = person.tab_info(&tab).await.unwrap().title.text;
+        if title == "Pointer pressed" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the drag never pressed: {title}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     person.take_over(&tab).await.unwrap();
 
     let err = dragging
