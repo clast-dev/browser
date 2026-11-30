@@ -157,12 +157,17 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, base: String) {
         format!("{base}/beta"),
         format!("{base}/gamma"),
     );
+    // `run` opened History before the shell connected, so its first read
+    // could not be sent; the view reads once the connection is ready.
+    env.rows_where(cx, "the read after connecting", |rows| rows.is_empty())
+        .await;
+
     env.browse(cx, &[alpha.clone(), beta.clone()], &gamma).await;
 
     let (window, shell) = (env.window, env.shell.clone());
     window
         .update(cx, |_, window, cx| {
-            shell.update(cx, |shell, cx| shell.toggle_history(window, cx));
+            shell.update(cx, |shell, cx| shell.search_history("", window, cx));
         })
         .unwrap();
     let rows = env
@@ -259,6 +264,12 @@ pub(crate) fn run() {
             let shell = window
                 .update(cx, |root, _, _| {
                     root.view().clone().downcast().ok().unwrap()
+                })
+                .unwrap();
+            // Before the connection is ready: Ready arrives on a later turn.
+            window
+                .update(cx, |_, window, cx| {
+                    shell.update(cx, |shell: &mut Shell, cx| shell.toggle_history(window, cx));
                 })
                 .unwrap();
             cx.spawn(async move |cx| {

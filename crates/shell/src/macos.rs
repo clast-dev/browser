@@ -147,8 +147,9 @@ enum Update {
     Settings(Option<Vec<clast_browser_sdk::settings::Setting>>),
     /// Every workspace as the service lists it; `None` when it did not answer.
     Sessions(Option<Vec<clast_browser_sdk::SessionInfo>>),
-    /// The history for the History view's search; `None` when the service did not answer.
-    History(Option<Vec<clast_browser_sdk::HistoryEntry>>),
+    /// The history for the History view's search, or why the change or the
+    /// read failed.
+    History(Result<Vec<clast_browser_sdk::HistoryEntry>, String>),
     /// What the browser and each session cost; `None` when it did not answer.
     Stats(Option<clast_browser_sdk::Stats>),
     /// The service stopped for a restart; the window connects again.
@@ -354,7 +355,7 @@ async fn drive(
                                 }
                                 owner.history(text.as_deref(), Some(crate::history::LIMIT)).await
                             };
-                            let entries = read.await.ok();
+                            let entries = read.await.map_err(|error| error.to_string());
                             if updates.send(Update::History(entries)).await.is_err() {
                                 return Ok(None);
                             }
@@ -1048,6 +1049,8 @@ impl Shell {
                 self.workspace_token = token;
                 self.workspace = workspace;
                 self.refresh_sessions();
+                // A History view opened while connecting could not read yet.
+                self.refresh_history(cx);
                 self.reconnected(cx);
                 frame
             }

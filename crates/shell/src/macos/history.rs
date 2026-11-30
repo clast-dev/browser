@@ -25,9 +25,10 @@ pub(super) enum HistoryCommand {
 
 pub(super) struct HistoryUi {
     search: Entity<InputState>,
-    /// The last list the service gave; `None` until one arrives or when it
-    /// did not answer.
+    /// The last list the service gave; `None` until one arrives.
     rows: Option<Vec<Row>>,
+    /// The last change or read failed; the shell's error says why.
+    failed: bool,
     _subscription: Subscription,
 }
 
@@ -58,6 +59,7 @@ impl Shell {
         self.history = Some(HistoryUi {
             search,
             rows: None,
+            failed: false,
             _subscription: subscription,
         });
         self.refresh_history(cx);
@@ -82,7 +84,8 @@ impl Shell {
         self.history_command(HistoryCommand::Clear(range.since(unix_ms())), cx);
     }
 
-    fn refresh_history(&mut self, cx: &mut Context<Self>) {
+    /// Reads the list again for the current search; nothing while closed.
+    pub(super) fn refresh_history(&mut self, cx: &mut Context<Self>) {
         self.history_command(HistoryCommand::List, cx);
     }
 
@@ -94,16 +97,27 @@ impl Shell {
         self.send(Command::History { op, text }, cx);
     }
 
+    /// Shows the list, or on a failed change or read keeps the rows shown
+    /// so the person can retry, and says what failed.
     pub(super) fn set_history(
         &mut self,
-        entries: Option<Vec<HistoryEntry>>,
+        entries: Result<Vec<HistoryEntry>, String>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ui) = &mut self.history {
-            let now = unix_ms();
-            ui.rows = entries.map(|entries| history::rows(&entries, now));
-            cx.notify();
+        let Some(ui) = &mut self.history else {
+            return;
+        };
+        match entries {
+            Ok(entries) => {
+                ui.rows = Some(history::rows(&entries, unix_ms()));
+                ui.failed = false;
+            }
+            Err(error) => {
+                ui.failed = true;
+                self.error = Some(format!("History: {error}"));
+            }
         }
+        cx.notify();
     }
 
     /// The header strip in place of the address bar: the search field and
@@ -169,6 +183,7 @@ impl Shell {
                 .child(text.to_owned())
         };
         let body = match &ui.rows {
+            None if ui.failed => note("Could not read history.").into_any_element(),
             None => note("Reading history…").into_any_element(),
             Some(rows) if rows.is_empty() => note("No history to show.").into_any_element(),
             Some(rows) => div()
