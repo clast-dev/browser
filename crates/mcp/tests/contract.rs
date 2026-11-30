@@ -325,8 +325,16 @@ impl ShownWorkspace {
 
     async fn request(&mut self) -> u64 {
         match self.next_event().await {
-            Event::JoinRequested { request, name } => {
+            Event::JoinRequested {
+                request,
+                name,
+                project,
+            } => {
                 assert_eq!(name, "test", "MCP clientInfo names the requester");
+                assert!(
+                    project.is_some(),
+                    "the server reports its working directory"
+                );
                 request
             }
             other => panic!("expected a join request, got {other:?}"),
@@ -404,7 +412,7 @@ async fn with_auto_allow_join_mcp_joins_the_shell_with_no_click() {
     let mut mcp = Mcp::start_keyed(fixture.state.path(), Some("thread-a")).await;
 
     let open = start_tool(&mut mcp, "open").await;
-    let Event::Joined { grant, name } = shown.next_event().await else {
+    let Event::Joined { grant, name, .. } = shown.next_event().await else {
         panic!("expected a join notice, not a prompt");
     };
     assert_eq!(name, "test", "the notice names the agent");

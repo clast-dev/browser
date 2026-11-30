@@ -1652,21 +1652,40 @@ these calls:
   The reply acknowledges the request. The window advertises itself through
   `list_joinable` once ready. Without the Mac app, the service replies
   `unsupported`.
-- `request_join{workspace, name}`: with auto-allow, returns a grant token at
-  once; otherwise waits for the person's answer. A grant token comes on that
-  connection only; otherwise `join_denied`, `join_timeout` (60 s, prompt
-  only), `host_gone` or `not_joinable`.
+- `request_join{workspace, name, project?}`: with auto-allow, returns a grant
+  token at once; otherwise waits for the person's answer. A grant token comes
+  on that connection only; otherwise `join_denied`, `join_timeout` (60 s,
+  prompt only), `host_gone` or `not_joinable`. `project` is the agent's
+  project path (SDK: `Client::request_join_from`); MCP and the CLI send
+  their working directory. Like the name, it is client-chosen: a label for
+  the person and the key of an "always for this project" approval.
 
 The person's app holds the host token. It makes the workspace joinable with
 `set_joinable{title}` for as long as that connection lasts, reports focus with
-`focused`, sees `join_requested`, `join_ended` and (auto-allowed) `joined`
+`focused`, sees `join_requested`, `join_ended` and (unprompted) `joined`
 events on its subscription (agents' subscriptions never do), and answers
-with `answer_join`. A request
+with `answer_join{request, allow, scope?}`. A request
 ends `host_gone` when no host subscription is left or the advertising
 connection closes, and ends when its asker hangs up. `list_grants` and
 `revoke_grant` manage approved agents; revoking closes the grant's connections
 and its token stops working. A grant reaches the workspace like the workspace
-token and survives reconnects until revoked.
+token and survives reconnects until revoked, unless its scope ends it first:
+
+- `this_time`: ends when no connection has held the grant for 2 minutes
+  (long enough for an MCP reconnect), after 24 hours, or on revoke.
+- `project`: lasts until revoked, and a later `request_join` reporting the
+  same project joins with no prompt and a `joined` event, replacing the
+  project's grants no connection holds. Only for a request that reported a
+  project. Revoking any of the project's grants ends them all.
+
+"This time" counts wall-clock time, including while the Mac sleeps.
+
+A window on the person's profile advertises with
+`set_joinable{title, profile: true}` (SDK: `Client::set_profile_joinable`).
+Every join there asks, whatever `sessions.auto_allow_join` says, an approval
+with no scope lasts `this_time`, and grants not approved under that rule end
+when the window advertises. A workspace token the person copies by hand keeps
+full access: handing it out is the approval.
 
 - No host, or a call that never reached it: `host_unavailable` (retry later).
 - A change (navigate, back, forward, reload, click, type, open or close a

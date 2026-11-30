@@ -1156,8 +1156,10 @@ impl Session {
                 message: "The Clast Browser window is open but not accepting agents".into(),
             })
         })?;
+        // The project is where the harness started this server.
+        let project = Client::working_project();
         Ok(pairing
-            .request_join(&workspace.workspace, &self.requester)
+            .request_join_from(&workspace.workspace, &self.requester, project.as_deref())
             .await?
             .token)
     }
