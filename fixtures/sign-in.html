@@ -1,0 +1,11 @@
+<!doctype html>
+<title>Sign in</title>
+<form
+	id="login"
+	onsubmit="event.preventDefault(); done.textContent = 'submitted'; if (location.protocol !== 'file:') history.pushState(null, '', '?signed-in')"
+>
+	<input aria-label="Email" type="email" autocomplete="username" />
+	<input aria-label="Password" type="password" autocomplete="current-password" />
+	<button>Sign in</button>
+</form>
+<p id="done"></p>

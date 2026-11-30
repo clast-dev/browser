@@ -16,7 +16,9 @@ pub use actions::AgentAction;
 #[cfg(target_os = "macos")]
 pub use appkit::{AppKitHost, ViewEvent, ViewNavigation};
 #[cfg(target_os = "macos")]
-pub use clast_browser_engine_webkit::{SameSite, StoreCookie, StoreId, write_cookies};
+pub use clast_browser_engine_webkit::{
+    Password, SameSite, SignIn, StoreCookie, StoreId, write_cookies,
+};
 use clast_browser_sdk::Tab;
 #[cfg(target_os = "macos")]
 pub use cursor::AgentCursorState;

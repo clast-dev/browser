@@ -1,0 +1,22 @@
+<!doctype html>
+<title>Sign in variants</title>
+<!-- Inputs outside their form, tied to it by the form attribute. -->
+<form id="outside" onsubmit="event.preventDefault()"></form>
+<input aria-label="Outside email" type="email" form="outside" />
+<input aria-label="Outside password" type="password" form="outside" />
+<!-- A login form inside an open shadow root. -->
+<shadow-login></shadow-login>
+<script>
+	customElements.define(
+		'shadow-login',
+		class extends HTMLElement {
+			connectedCallback() {
+				this.attachShadow({ mode: 'open' }).innerHTML =
+					'<form onsubmit="event.preventDefault()">' +
+					'<input aria-label="Shadow email" type="email">' +
+					'<input aria-label="Shadow password" type="password">' +
+					'<button>Sign in</button></form>';
+			}
+		},
+	);
+</script>

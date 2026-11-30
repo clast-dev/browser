@@ -14,6 +14,7 @@ mod pairing;
 mod passwords;
 mod popup;
 mod profile;
+mod save_offer;
 mod sessions;
 mod settings;
 mod show;
@@ -28,7 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{Endpoint, Error, ErrorCode, Event, Role, Tab};
-use clast_browser_view::{AgentCursorState, AppKitHost, Error as ViewError, ViewEvent};
+use clast_browser_view::{AgentCursorState, AppKitHost, Error as ViewError, SignIn, ViewEvent};
 use gpui::{
     App, AppContext as _, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Focusable as _, KeyBinding, Menu, MenuItem, OsAction, Render, ScrollHandle,
@@ -148,6 +149,8 @@ enum Update {
     SelectedByAgent(Frame),
     Finished(Frame, Option<String>),
     ViewChanged(Option<Tab>),
+    /// The person signed in on the tab's page (#102).
+    SignedIn(Tab, SignIn),
     WorkspaceRejected(&'static str, Option<oneshot::Sender<()>>),
     Disconnected(String),
     /// The service's effective settings; `None` when it did not answer.
@@ -508,7 +511,9 @@ async fn drive(
                         let (tab, asleep) = match view {
                             ViewEvent::Ready(tab) => (tab, false),
                             ViewEvent::Slept(tab) => (tab, true),
-                            ViewEvent::Attached | ViewEvent::Select(..) => unreachable!("matched above"),
+                            ViewEvent::Attached | ViewEvent::Select(..) | ViewEvent::SignedIn(..) => {
+                                unreachable!("matched above")
+                            }
                         };
                         session.set_tab_asleep(&tab, asleep);
                         // A woken tab restarts its idle clock; a sleeping one is
@@ -552,6 +557,7 @@ async fn drive(
                         sweep = None;
                         Update::SelectedByAgent(session.frame().clone())
                     }
+                    Ok(ViewEvent::SignedIn(tab, sign_in)) => Update::SignedIn(tab, sign_in),
                     Ok(ViewEvent::Attached) | Err(broadcast::error::RecvError::Lagged(_)) => Update::ViewChanged(None),
                     Err(broadcast::error::RecvError::Closed) => {
                         let _ = updates.send(Update::Disconnected("The workspace host disconnected.".into())).await;
@@ -654,6 +660,8 @@ pub struct Shell {
     watching: Option<Watching>,
     /// The backstage tab shown live in the page area, if any (#23).
     showing: Option<Showing>,
+    /// The offer to save the login the person just used on a tab (#102).
+    save_offer: Option<save_offer::PendingOffer>,
     guest: GuestSlot,
     watch_view: WatchView,
     /// The watched page's text input (#14).
@@ -827,6 +835,7 @@ impl Shell {
             },
             watching: None,
             showing: None,
+            save_offer: None,
             guest,
             watch_view,
             page_keys,
@@ -848,6 +857,19 @@ impl Shell {
     /// The service tab summaries and current selection.
     pub fn frame(&self) -> &Frame {
         &self.frame
+    }
+
+    /// The question the save offer asks, for native checks.
+    #[doc(hidden)]
+    pub fn save_offer(&self) -> Option<String> {
+        self.shown_save_offer()
+            .map(crate::logins::SaveOffer::question)
+    }
+
+    /// Answers the save offer with Not now, for native checks.
+    #[doc(hidden)]
+    pub fn decline_save_offer(&mut self, cx: &mut Context<Self>) {
+        self.answer_save_offer(false, cx);
     }
 
     /// The credential an SDK client can use to join this window's workspace.
@@ -917,6 +939,8 @@ impl Shell {
             }
         }
         self.connected = false;
+        // The next workspace reuses tab ids; an offer must not follow one.
+        self.save_offer = None;
         self.address_suggestions.clear();
         self.workspace_token = None;
         self.page.unmount();
@@ -1169,6 +1193,11 @@ impl Shell {
                 cx.notify();
                 return;
             }
+            Update::SignedIn(tab, sign_in) => {
+                self.offer_to_save(tab, &sign_in);
+                cx.notify();
+                return;
+            }
             Update::Sessions(list) => {
                 self.set_sessions(list, cx);
                 return;
@@ -1254,6 +1283,7 @@ impl Shell {
         }
         let note_focus = self.notes.sync(&self.frame, &frame, window, cx);
         self.frame = frame;
+        self.drop_save_offer_of_closed_tab();
         if !selected {
             self.refresh_address_suggestions(window, cx);
         }
@@ -1943,6 +1973,7 @@ impl Render for Shell {
                             )
                         },
                     )
+                    .children(self.save_offer_bar(cx))
                     .when(self.frame.active_reloaded(), |frame| {
                         frame.child(
                             div()

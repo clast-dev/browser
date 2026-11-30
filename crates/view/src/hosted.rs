@@ -293,6 +293,15 @@ impl HostedViews {
             .ok_or_else(|| Error::NoView(tab.to_owned()))
     }
 
+    /// The service tab whose live native view is `page`.
+    pub(super) fn service_tab(&self, page: &TabId) -> Option<String> {
+        self.tabs
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(id, tab)| (tab.page.as_ref() == Some(page)).then(|| id.clone()))
+    }
+
     pub(super) fn last_look(&self, tab: &str) -> Option<Arc<[u8]>> {
         self.tabs.lock().unwrap().get(tab)?.still.clone()
     }
