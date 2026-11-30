@@ -23,7 +23,11 @@ fn site_for_page(page: &str) -> Option<String> {
         Host::Domain("localhost") | Host::Ipv4(_) | Host::Ipv6(_) => {
             url.host_str().map(str::to_owned)
         }
-        Host::Domain(domain) => psl::domain_str(domain).map(str::to_owned),
+        // Chrome keys `example.com.` apart from `example.com`; keep the dot.
+        Host::Domain(domain) => {
+            let dot = if domain.ends_with('.') { "." } else { "" };
+            psl::domain_str(domain.trim_end_matches('.')).map(|site| format!("{site}{dot}"))
+        }
     }
 }
 
@@ -113,7 +117,10 @@ impl Shell {
                     && shell
                         .frame
                         .active()
-                        .is_some_and(|active| active.tab == tab && active.url == url)
+                        // A load in flight still shows the old URL; a reload would stop it.
+                        .is_some_and(|active| {
+                            active.tab == tab && active.url == url && !active.loading
+                        })
                     && shell
                         .page
                         .host
@@ -148,6 +155,7 @@ mod tests {
     fn scopes_http_pages_to_their_registrable_domain() {
         for (page, site) in [
             ("https://login.shop.example.co.uk:8443/", "example.co.uk"),
+            ("https://login.example.com./", "example.com."),
             ("https://login.account.github.io/", "account.github.io"),
             ("https://WWW.BÜCHER.DE/", "xn--bcher-kva.de"),
             ("http://127.0.0.1:3000/", "127.0.0.1"),
