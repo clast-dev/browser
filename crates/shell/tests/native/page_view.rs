@@ -1436,7 +1436,7 @@ async fn a_login_form_offers_saved_logins(
     assert_eq!(
         offer,
         (
-            format!("Fill a saved login on {}:", fixtures.base),
+            format!("{} · Fill a saved login:", fixtures.base),
             vec!["ada@example.com".to_owned(), "grace@example.com".to_owned()],
         )
     );

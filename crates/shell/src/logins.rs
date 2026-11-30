@@ -140,12 +140,18 @@ impl FillOffer {
         (!usernames.is_empty()).then_some(FillOffer { site, usernames })
     }
 
-    /// The question the offer asks.
-    pub fn question(&self) -> String {
+    /// What the offer asks after naming its site, which the bar shows
+    /// first and never cuts off.
+    pub fn prompt(&self) -> String {
         match self.usernames.as_slice() {
-            [username] => format!("Fill the saved password on {} for {username}?", self.site),
-            _ => format!("Fill a saved login on {}:", self.site),
+            [username] => format!("Fill the saved password for {username}?"),
+            _ => "Fill a saved login:".to_owned(),
         }
+    }
+
+    /// The site and the question the offer asks.
+    pub fn question(&self) -> String {
+        format!("{} · {}", self.site, self.prompt())
     }
 
     /// `username`'s login, if the offer holds it.
@@ -255,7 +261,7 @@ mod tests {
         assert_eq!(offer.usernames, ["ada", "grace"]);
         assert_eq!(
             offer.question(),
-            "Fill a saved login on https://example.com:"
+            "https://example.com · Fill a saved login:"
         );
         assert_eq!(offer.login("ada"), Some(saved[1].clone()));
         assert_eq!(offer.login("eve"), None);
@@ -263,7 +269,7 @@ mod tests {
         let one = FillOffer::new("https://other.example", &saved).unwrap();
         assert_eq!(
             one.question(),
-            "Fill the saved password on https://other.example for eve?"
+            "https://other.example · Fill the saved password for eve?"
         );
     }
 

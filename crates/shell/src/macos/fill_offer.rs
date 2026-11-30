@@ -4,7 +4,7 @@
 
 use clast_browser_sdk::Tab;
 use clast_browser_view::LoginForm;
-use gpui::{AnyElement, Context, SharedString, div, prelude::*};
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*};
 use gpui_component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -125,7 +125,22 @@ impl Shell {
                 .text_sm()
                 .text_color(theme.foreground)
                 .bg(theme.muted)
-                .child(div().flex_1().min_w_0().truncate().child(offer.question()))
+                // The site comes first and never shrinks: it is what the
+                // person checks before letting a password into the page.
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(offer.site.to_string()),
+                        )
+                        .child(div().min_w_0().truncate().child(offer.prompt())),
+                )
                 .child(
                     div()
                         .flex()
