@@ -110,12 +110,14 @@
     !field.disabled && !field.readOnly && !/new-password/.test(field.autocomplete) &&
     field.getClientRects().length > 0);
 
-  // Tell the app once a login form shows, and again after it went away and
-  // came back, as when a single-page app swaps its sign-in view in.
+  // Tell the app when a login form shows and when it goes away, as when a
+  // single-page app swaps its sign-in view in and out.
   let shown = false;
   const look = () => {
     const now = Boolean(fillable());
-    if (now && !shown) handler.postMessage(JSON.stringify({ kind: 'form', page: location.href }));
+    if (now !== shown) {
+      handler.postMessage(JSON.stringify({ kind: 'form', page: location.href, shown: now }));
+    }
     shown = now;
   };
   let pending = 0;

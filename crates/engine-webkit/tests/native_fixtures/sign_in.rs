@@ -175,6 +175,7 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         LoginForm {
             origin: "file://".into(),
             page: fixture_url("sign-in.html"),
+            shown: true,
         }
     );
     assert_eq!(next_form(run_loop, &mut logins), None);
@@ -211,11 +212,13 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     assert_eq!(filled.username, "ada@example.com");
     assert_eq!(filled.password, Password("saved1".into()));
 
-    // A form that goes away and shows again is reported again.
+    // A form that goes away is reported gone, and again when it shows.
     eval(run_loop, &view, "login.hidden = true; 'ok'");
-    pump_for(run_loop, Duration::from_millis(600));
+    let (_, gone) = next_form(run_loop, &mut logins).expect("the form was reported gone");
+    assert!(!gone.shown);
     eval(run_loop, &view, "login.hidden = false; 'ok'");
-    assert!(next_form(run_loop, &mut logins).is_some());
+    let (_, back) = next_form(run_loop, &mut logins).expect("the form was reported again");
+    assert!(back.shown);
     println!("a_saved_login_fills_the_form passed");
     window.close();
 }
@@ -278,12 +281,4 @@ fn fill(run_loop: &NSRunLoop, view: &WKWebView, origin: &str) -> Filled {
         pump(run_loop);
     }
     panic!("the fill did not finish");
-}
-
-/// Pumps AppKit for `duration`.
-fn pump_for(run_loop: &NSRunLoop, duration: Duration) {
-    let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
-        pump(run_loop);
-    }
 }

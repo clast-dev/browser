@@ -371,25 +371,10 @@ impl Drop for AppKitHost {
     }
 }
 
-/// Relay a login form once its page's service tab is recorded, for up to
-/// five seconds.
-async fn relay_early_form(
-    page: TabId,
-    form: LoginForm,
-    views: Weak<HostedViews>,
-    events: broadcast::Sender<ViewEvent>,
-) {
-    for _ in 0..100 {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let Some(views) = views.upgrade() else { return };
-        if let Some(tab) = views.service_tab(&page) {
-            let _ = events.send(ViewEvent::LoginForm(Tab(tab), form));
-            return;
-        }
-    }
-}
+/// How long a new tab's login form waits for its service tab.
+const EARLY_FORM_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Hand the person's sign-ins and shown login forms to the app as
+/// Hand the person's sign-ins and login forms to the app as
 /// [`ViewEvent::SignedIn`] and [`ViewEvent::LoginForm`], under the service
 /// tab whose view they happened in.
 async fn relay_logins(
@@ -397,8 +382,30 @@ async fn relay_logins(
     views: Weak<HostedViews>,
     events: broadcast::Sender<ViewEvent>,
 ) {
+    // A new tab's page shows its form before the service tab is recorded,
+    // which happens once it has loaded. Such forms wait here, oldest first.
+    let mut early: Vec<(TabId, LoginForm, std::time::Instant)> = Vec::new();
     loop {
-        let (page, event) = match logins.recv().await {
+        let Some(hosted) = views.upgrade() else {
+            return;
+        };
+        early.retain(|(page, form, since)| match hosted.service_tab(page) {
+            Some(tab) => {
+                let _ = events.send(ViewEvent::LoginForm(Tab(tab), form.clone()));
+                false
+            }
+            None => since.elapsed() < EARLY_FORM_WAIT,
+        });
+        drop(hosted);
+        let received = if early.is_empty() {
+            logins.recv().await
+        } else {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), logins.recv()).await {
+                Ok(received) => received,
+                Err(_) => continue,
+            }
+        };
+        let (page, event) = match received {
             Ok(event) => event,
             // A missed event only misses its offer.
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -407,11 +414,13 @@ async fn relay_logins(
         let Some(hosted) = views.upgrade() else {
             return;
         };
+        if let LoginEvent::Form(_) = event {
+            // A newer form report for the page replaces a waiting one.
+            early.retain(|(waiting, ..)| *waiting != page);
+        }
         let Some(tab) = hosted.service_tab(&page).map(Tab) else {
-            // A new tab's page shows its form before the service tab is
-            // recorded, which happens once it has loaded.
             if let LoginEvent::Form(form) = event {
-                tokio::spawn(relay_early_form(page, form, views.clone(), events.clone()));
+                early.push((page, form, std::time::Instant::now()));
             }
             continue;
         };

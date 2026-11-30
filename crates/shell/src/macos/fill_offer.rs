@@ -23,10 +23,13 @@ pub(super) struct PendingFill {
 
 impl Shell {
     /// Keep the saved logins for a login form on `tab`, replacing its
-    /// earlier offer. The form may show before the tab becomes the
-    /// window's, so each tab keeps its own.
+    /// earlier offer; a form that went away drops it. The form may show
+    /// before the tab becomes the window's, so each tab keeps its own.
     pub(super) fn offer_to_fill(&mut self, tab: Tab, form: &LoginForm) {
         self.fill_offers.retain(|pending| pending.tab != tab);
+        if !form.shown {
+            return;
+        }
         // An unreadable Keychain offers nothing; the form still works.
         let saved = self.logins.list().unwrap_or_default();
         if let Some(offer) = FillOffer::new(&form.origin, &saved) {

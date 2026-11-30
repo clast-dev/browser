@@ -52,15 +52,17 @@ pub struct SignIn {
 pub struct LoginForm {
     /// The frame's origin, as in [`SignIn::origin`].
     pub origin: String,
-    /// The page's address when the form showed.
+    /// The page's address when the form showed or went away.
     pub page: String,
+    /// False once the form went away, as after a single-page app signed in.
+    pub shown: bool,
 }
 
 /// What a tab's sign-in script reports to the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginEvent {
     SignedIn(SignIn),
-    /// A login form showed, once per form until it goes away again.
+    /// A login form showed or went away.
     Form(LoginForm),
 }
 
@@ -84,6 +86,7 @@ enum Report {
     },
     Form {
         page: String,
+        shown: bool,
     },
 }
 
@@ -138,7 +141,11 @@ define_class!(
                     password: Password(password),
                     page,
                 }),
-                Report::Form { page } => LoginEvent::Form(LoginForm { origin, page }),
+                Report::Form { page, shown } => LoginEvent::Form(LoginForm {
+                    origin,
+                    page,
+                    shown,
+                }),
             };
             if let Some(logins) = self.ivars().logins.upgrade() {
                 let _ = logins.send((self.ivars().tab.clone(), event));

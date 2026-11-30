@@ -1476,21 +1476,34 @@ async fn a_login_form_offers_saved_logins(
         .await;
     capture(&native, "fill-login-filled");
 
-    // Showing the form again offers again; Not now drops the offer and
-    // fills nothing.
-    javascript(&page, "login.hidden = true; 'ok'").await;
-    cx.background_executor()
-        .timer(Duration::from_millis(600))
-        .await;
-    javascript(
-        &page,
-        "document.querySelector('[type=password]').value = ''; login.hidden = false; 'ok'",
-    )
-    .await;
+    // Showing the form again offers again, and a form that goes away takes
+    // its offer along. The page reports changes 250 ms after they settle.
+    let toggle = |hidden: bool| {
+        format!(
+            "document.querySelector('[type=password]').value = ''; \
+             login.hidden = {hidden}; 'ok'"
+        )
+    };
+    let settle = Duration::from_millis(600);
+    javascript(&page, &toggle(true)).await;
+    cx.background_executor().timer(settle).await;
+    javascript(&page, &toggle(false)).await;
     wait_for(cx, "the offer to show again", |cx| {
         cx.read_entity(shell, |shell, _| shell.fill_offer())
     })
     .await;
+    javascript(&page, &toggle(true)).await;
+    wait_for(cx, "the offer to go with its form", |cx| {
+        cx.read_entity(shell, |shell, _| shell.fill_offer().is_none().then_some(()))
+    })
+    .await;
+    cx.background_executor().timer(settle).await;
+    javascript(&page, &toggle(false)).await;
+    wait_for(cx, "the offer to come back", |cx| {
+        cx.read_entity(shell, |shell, _| shell.fill_offer())
+    })
+    .await;
+    // Not now drops the offer and fills nothing.
     shell.update(cx, |shell, cx| shell.answer_fill(None, cx));
     assert_eq!(cx.read_entity(shell, |shell, _| shell.fill_offer()), None);
     assert_eq!(
