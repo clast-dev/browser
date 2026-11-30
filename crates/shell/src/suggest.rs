@@ -22,6 +22,8 @@ pub const DEBOUNCE: Duration = Duration::from_millis(150);
 /// A suggestion that has not arrived by then is dropped.
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REMOTE_BODY: u64 = 64 * 1024;
+/// Longer text, such as a pasted document, stays local.
+pub const MAX_QUERY_CHARS: usize = 100;
 const MAX_TABS: usize = 3;
 const MAX_HISTORY: usize = 5;
 const MAX_SEARCHES: usize = 4;
@@ -72,11 +74,24 @@ pub fn merge(
             url: tab.url.clone(),
         })
         .collect();
+    // A page offered as a tab, or shown in the active one, is not repeated.
+    let shown: Vec<&str> = tabs
+        .iter()
+        .filter(|tab| Some(&tab.tab) == active)
+        .map(|tab| tab.url.as_str())
+        .chain(out.iter().filter_map(|suggestion| match suggestion {
+            Suggestion::Tab { url, .. } => Some(url.as_str()),
+            _ => None,
+        }))
+        .collect();
+    let history: Vec<_> = rank_history(history, now_ms)
+        .into_iter()
+        .filter(|(url, title)| matches(url, title))
+        .filter(|(url, _)| !shown.contains(&url.as_str()))
+        .collect();
     out.extend(
-        rank_history(history, now_ms)
+        history
             .into_iter()
-            .filter(|(url, title)| matches(url, title))
-            .filter(|(url, _)| !tabs.iter().any(|tab| &tab.url == url))
             .take(MAX_HISTORY)
             .map(|(url, title)| Suggestion::History { title, url }),
     );
@@ -103,11 +118,12 @@ pub fn merge(
 
 /// The person's pages, best first: each visit adds a weight that halves
 /// every two weeks, so frequent and recent pages lead. Agent entries are
-/// left out. Each page keeps its newest title.
+/// left out. Each page keeps its newest non-empty title.
 fn rank_history(entries: &[HistoryEntry], now_ms: u64) -> Vec<(String, String)> {
     struct Page<'a> {
         score: f64,
         last: u64,
+        titled: u64,
         title: &'a str,
     }
     let mut pages: HashMap<&str, Page> = HashMap::new();
@@ -117,11 +133,13 @@ fn rank_history(entries: &[HistoryEntry], now_ms: u64) -> Vec<(String, String)> 
         let page = pages.entry(&entry.url).or_insert(Page {
             score: 0.0,
             last: 0,
+            titled: 0,
             title: "",
         });
         page.score += weight;
-        if entry.at >= page.last {
-            page.last = entry.at;
+        page.last = page.last.max(entry.at);
+        if !entry.title.is_empty() && entry.at >= page.titled {
+            page.titled = entry.at;
             page.title = &entry.title;
         }
     }
@@ -191,34 +209,51 @@ pub fn parse_opensearch(body: &str) -> Vec<String> {
 pub struct Remote {
     template: Option<String>,
     runtime: Handle,
+    agent: ureq::Agent,
     pending: Option<AbortHandle>,
 }
 
 impl Remote {
     /// `template` is an [`endpoint`], or `None` to stay local; tests pass
-    /// a local server's.
+    /// a local server's. Requests run on `runtime`, which must outlive
+    /// this, so a caller without a tokio context (the GPUI thread) passes
+    /// the handle of a runtime it keeps.
     pub fn new(template: Option<String>, runtime: Handle) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(REMOTE_TIMEOUT))
+            // The query stays with the preset's own host.
+            .max_redirects(0)
+            .build()
+            .into();
         Self {
             template,
             runtime,
+            agent,
             pending: None,
         }
     }
 
-    /// Cancels the previous request. For a query, asks the engine after
-    /// [`DEBOUNCE`] and resolves to its suggestions, empty on any failure;
-    /// `None` when nothing is asked. A request already sent when it is
-    /// cancelled may still finish, but its reply is dropped.
+    /// Cancels the previous request. For a query of at most
+    /// [`MAX_QUERY_CHARS`] on one line, asks the engine after [`DEBOUNCE`]
+    /// and resolves to its suggestions, empty on any failure; `None` when
+    /// nothing is asked. A request cancelled by a newer one or by
+    /// [`Remote::cancel`] resolves to a cancelled `JoinError`: during the
+    /// debounce nothing is sent, and once sent its reply is dropped.
     pub fn request(&mut self, text: &str) -> Option<JoinHandle<Vec<String>>> {
         self.cancel();
         let template = self.template.as_deref()?;
-        if classify(text) != Class::Query {
+        let text = text.trim();
+        if classify(text) != Class::Query
+            || text.contains(['\n', '\r'])
+            || text.chars().count() > MAX_QUERY_CHARS
+        {
             return None;
         }
-        let url = search_url(template, text.trim());
+        let url = search_url(template, text);
+        let agent = self.agent.clone();
         let task = self.runtime.spawn(async move {
             tokio::time::sleep(DEBOUNCE).await;
-            tokio::task::spawn_blocking(move || fetch(&url))
+            tokio::task::spawn_blocking(move || fetch(&agent, &url))
                 .await
                 .unwrap_or_default()
         });
@@ -239,11 +274,7 @@ impl Drop for Remote {
     }
 }
 
-fn fetch(url: &str) -> Vec<String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(REMOTE_TIMEOUT))
-        .build()
-        .into();
+fn fetch(agent: &ureq::Agent, url: &str) -> Vec<String> {
     agent
         .get(url)
         .call()
@@ -398,6 +429,48 @@ mod tests {
     }
 
     #[test]
+    fn history_repeats_only_tabs_left_out_by_the_cap() {
+        let tabs: Vec<_> = (0..=MAX_TABS)
+            .map(|n| tab(&format!("t{n}"), &format!("https://t{n}.example/"), "rust"))
+            .collect();
+        let history: Vec<_> = (0..=MAX_TABS)
+            .map(|n| visit(&format!("https://t{n}.example/"), "rust", NOW))
+            .collect();
+        // t0 is active and t1..t3 are offered as tabs, so only t4's page
+        // is left for history.
+        let active = Tab("t0".into());
+        let tabs = [tabs, vec![tab("t4", "https://t4.example/", "rust")]].concat();
+        let history = [history, vec![visit("https://t4.example/", "rust", NOW)]].concat();
+        let got = merge("rust", &tabs, Some(&active), &history, &[], "google", NOW);
+        assert_eq!(
+            urls(&got),
+            [
+                "https://t1.example/",
+                "https://t2.example/",
+                "https://t3.example/",
+                "https://t4.example/"
+            ]
+        );
+        assert!(matches!(got[MAX_TABS], Suggestion::History { .. }));
+    }
+
+    #[test]
+    fn a_later_visit_without_a_title_keeps_the_earlier_title() {
+        let history = [
+            visit("https://docs.rs/", "", NOW),
+            visit("https://docs.rs/", "Docs", NOW - DAY),
+        ];
+        let got = merge("docs", &[], None, &history, &[], "google", NOW);
+        assert_eq!(
+            got,
+            [Suggestion::History {
+                title: "Docs".into(),
+                url: "https://docs.rs/".into()
+            }]
+        );
+    }
+
+    #[test]
     fn each_source_is_capped_and_blank_text_suggests_nothing() {
         let history: Vec<_> = (0..20)
             .map(|n| visit(&format!("https://p{n}.example/"), "page", NOW))
@@ -499,6 +572,8 @@ mod tests {
             "file:///etc/passwd",
             "https://exa mple.com",
             "",
+            "two\nlines",
+            &"long ".repeat(MAX_QUERY_CHARS),
         ] {
             assert!(remote.request(text).is_none(), "{text:?} was sent");
         }
