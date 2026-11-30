@@ -1,6 +1,7 @@
 mod activity;
 mod engine_host;
 mod idle;
+mod import_keychain;
 mod last_look;
 mod login;
 mod menu_bar;
@@ -84,6 +85,7 @@ gpui_kit_assets::icon_assets!(
     [
         Activity,
         Bot,
+        Download,
         Hand,
         Lock,
         MousePointer2,
@@ -575,6 +577,7 @@ pub struct Shell {
     tab_scroll: ScrollHandle,
     /// The settings view, while it is open.
     settings: Option<settings::SettingsUi>,
+    cookie_import: settings::CookieImport,
     settings_scroll: ScrollHandle,
     page: PageSlot,
     notes: NotesUi,
@@ -714,6 +717,7 @@ impl Shell {
             focus: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
             settings: None,
+            cookie_import: settings::CookieImport::default(),
             settings_scroll: ScrollHandle::new(),
             page,
             notes: NotesUi::default(),
@@ -1918,6 +1922,7 @@ pub fn open_shell_with_idle_timeout(
 ) -> gpui::WindowHandle<Root> {
     let (actions, commands) = mpsc::channel(32);
     let (updates, changes) = mpsc::channel(32);
+    let app_runtime = runtime.clone();
     let runtime = runtime.clone();
     let preferences = endpoint
         .as_ref()
@@ -1961,7 +1966,7 @@ pub fn open_shell_with_idle_timeout(
 
     if !cx.has_global::<Installed>() {
         install(cx);
-        cx.set_global(Installed);
+        cx.set_global(Installed(app_runtime));
     }
     cx.open_window(
         WindowOptions {
@@ -1991,7 +1996,7 @@ pub fn open_shell_with_idle_timeout(
 }
 
 /// Marks the app-wide setup done, so a later window does not repeat it.
-struct Installed;
+struct Installed(tokio::runtime::Handle);
 
 impl gpui::Global for Installed {}
 

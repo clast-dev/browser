@@ -1,0 +1,293 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use clast_browser_import::{Browser, BrowserProfiles, KeySource, discover};
+use gpui::{AnyElement, Context, Entity, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui_component::{
+    Disableable as _, IndexPath, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    select::{Select, SelectEvent, SelectItem, SelectState},
+};
+
+use super::{CONTROL_WIDTH, SettingsUi, Shell, card, setting_row, theme};
+use crate::macos::{Installed, import_keychain::Keychain, profile};
+use crate::settings::Section;
+
+#[derive(Default)]
+pub(in crate::macos) struct CookieImport {
+    busy: bool,
+    result: Option<Result<String, String>>,
+}
+
+#[derive(Clone)]
+struct Choice {
+    label: SharedString,
+    index: usize,
+}
+
+impl SelectItem for Choice {
+    type Value = usize;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &usize {
+        &self.index
+    }
+}
+
+type Picker = Entity<SelectState<Vec<Choice>>>;
+
+pub(super) struct ImportUi {
+    sources: Vec<BrowserProfiles>,
+    browser: Picker,
+    profile: Picker,
+    keys: Arc<dyn KeySource + Send + Sync>,
+    _browser_change: Subscription,
+    _profile_change: Subscription,
+}
+
+fn profile_choices(source: &BrowserProfiles) -> Vec<Choice> {
+    source
+        .profiles
+        .iter()
+        .enumerate()
+        .map(|(index, profile)| {
+            let same_name = source
+                .profiles
+                .iter()
+                .any(|other| other.directory != profile.directory && other.name == profile.name);
+            let label = if same_name {
+                let directory = profile.directory.file_name().unwrap_or_default();
+                format!("{} ({})", profile.name, directory.to_string_lossy()).into()
+            } else {
+                profile.name.clone().into()
+            };
+            Choice { label, index }
+        })
+        .collect()
+}
+
+impl ImportUi {
+    fn selected(&self, cx: &Context<Shell>) -> Option<(Browser, PathBuf)> {
+        let source = self.sources.get(*self.browser.read(cx).selected_value()?)?;
+        let profile = source
+            .profiles
+            .get(*self.profile.read(cx).selected_value()?)?;
+        Some((source.browser, profile.directory.clone()))
+    }
+}
+
+impl Shell {
+    pub(super) fn prepare_cookie_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.as_ref().is_some_and(|ui| ui.import.is_none()) {
+            let sources = std::env::home_dir()
+                .map(|home| discover(&home.join("Library/Application Support")))
+                .unwrap_or_default();
+            self.set_cookie_import_sources(sources, Arc::new(Keychain), window, cx);
+        }
+    }
+
+    fn set_cookie_import_sources(
+        &mut self,
+        sources: Vec<BrowserProfiles>,
+        keys: Arc<dyn KeySource + Send + Sync>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ui) = &mut self.settings else { return };
+        let profiles = sources.first().map(profile_choices).unwrap_or_default();
+        let browsers: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| Choice {
+                label: source.browser.label().into(),
+                index,
+            })
+            .collect();
+        let browser = cx.new(|cx| {
+            let selected = (!browsers.is_empty()).then_some(IndexPath::default());
+            SelectState::new(browsers, selected, window, cx)
+        });
+        let profile = cx.new(|cx| {
+            let selected = (!profiles.is_empty()).then_some(IndexPath::default());
+            SelectState::new(profiles, selected, window, cx)
+        });
+        let browser_change = cx.subscribe_in(
+            &browser,
+            window,
+            |shell, _, event: &SelectEvent<Vec<Choice>>, window, cx| {
+                let SelectEvent::Confirm(index) = event;
+                let Some(import) = shell.settings.as_ref().and_then(|ui| ui.import.as_ref()) else {
+                    return;
+                };
+                let choices = index
+                    .and_then(|index| import.sources.get(index))
+                    .map(profile_choices)
+                    .unwrap_or_default();
+                let selected = (!choices.is_empty()).then_some(IndexPath::default());
+                import.profile.update(cx, |select, cx| {
+                    select.set_items(choices, window, cx);
+                    select.set_selected_index(selected, window, cx);
+                });
+                shell.cookie_import.result = None;
+                cx.notify();
+            },
+        );
+        let profile_change =
+            cx.subscribe(&profile, |shell, _, _: &SelectEvent<Vec<Choice>>, cx| {
+                shell.cookie_import.result = None;
+                cx.notify();
+            });
+        ui.import = Some(ImportUi {
+            sources,
+            browser,
+            profile,
+            keys,
+            _browser_change: browser_change,
+            _profile_change: profile_change,
+        });
+    }
+
+    pub(super) fn cookie_import_controls(
+        &self,
+        ui: &SettingsUi,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let message = profile::import_store().err().or_else(|| {
+            ui.import
+                .as_ref()
+                .filter(|import| import.sources.is_empty())
+                .map(|_| "No Chrome, Arc, Brave or Edge profiles with cookies were found.")
+        });
+        if let Some(message) = message {
+            return card()
+                .p(px(14.))
+                .text_color(theme::FG_2)
+                .child(message)
+                .into_any_element();
+        }
+        let Some(import) = &ui.import else {
+            return div().into_any_element();
+        };
+        let busy = self.cookie_import.busy;
+        let (hint, error) = match &self.cookie_import.result {
+            Some(Ok(summary)) => (Some(summary.clone()), None),
+            Some(Err(error)) => (None, Some(error.clone())),
+            None => (None, None),
+        };
+        card()
+            .child(setting_row(
+                "Browser",
+                None,
+                None,
+                None,
+                Select::new(&import.browser)
+                    .small()
+                    .w(px(CONTROL_WIDTH))
+                    .accessibility_label("Browser")
+                    .disabled(busy)
+                    .into_any_element(),
+            ))
+            .child(setting_row(
+                "Profile",
+                None,
+                None,
+                None,
+                Select::new(&import.profile)
+                    .small()
+                    .w(px(CONTROL_WIDTH))
+                    .accessibility_label("Profile")
+                    .disabled(busy)
+                    .into_any_element(),
+            ))
+            .child(setting_row(
+                "Cookies",
+                hint,
+                None,
+                error,
+                Button::new("import-cookies")
+                    .small()
+                    .primary()
+                    .label(if busy {
+                        "Importing…"
+                    } else {
+                        "Import cookies"
+                    })
+                    .disabled(busy || import.selected(cx).is_none())
+                    .on_click(cx.listener(|shell, _, _, cx| shell.start_cookie_import(cx)))
+                    .into_any_element(),
+            ))
+            .into_any_element()
+    }
+
+    /// Starts the selected import. Also used by the native shell check.
+    #[doc(hidden)]
+    pub fn start_cookie_import(&mut self, cx: &mut Context<Self>) {
+        if self.cookie_import.busy || profile::import_store().is_err() {
+            return;
+        }
+        let Some(import) = self.settings.as_ref().and_then(|ui| ui.import.as_ref()) else {
+            return;
+        };
+        let Some((browser, directory)) = import.selected(cx) else {
+            return;
+        };
+        // Named in the result, which outlives the pickers when Settings reopens.
+        let name = import
+            .sources
+            .iter()
+            .flat_map(|source| &source.profiles)
+            .find(|profile| profile.directory == directory)
+            .map_or_else(String::new, |profile| profile.name.clone());
+        let source = format!("{} · {name}", browser.label());
+        let runtime = &cx.global::<Installed>().0;
+        let task = runtime.spawn(profile::import_cookies(
+            browser,
+            directory,
+            import.keys.clone(),
+        ));
+        self.cookie_import = CookieImport {
+            busy: true,
+            result: None,
+        };
+        cx.spawn(async move |shell, cx| {
+            let result = task
+                .await
+                .unwrap_or_else(|_| Err("Cookie import stopped.".into()));
+            let result = result
+                .map(|summary| format!("{source}: {summary}"))
+                .map_err(|error| format!("{source}: {error}"));
+            let _ = shell.update(cx, |shell, cx| {
+                shell.cookie_import = CookieImport {
+                    busy: false,
+                    result: Some(result),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Opens Import with a synthetic profile and key source in native checks.
+    #[doc(hidden)]
+    pub fn show_cookie_import_fixture(
+        &mut self,
+        support: &Path,
+        keys: Arc<dyn KeySource + Send + Sync>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_settings(window, cx);
+        self.set_cookie_import_sources(discover(support), keys, window, cx);
+        self.select_settings_section(Section::Import, cx);
+    }
+
+    /// Reports the result displayed by Settings, for native checks.
+    #[doc(hidden)]
+    pub fn cookie_import_result(&self) -> Option<&Result<String, String>> {
+        self.cookie_import.result.as_ref()
+    }
+}

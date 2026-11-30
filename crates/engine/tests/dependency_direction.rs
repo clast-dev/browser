@@ -72,6 +72,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "clast-browser-view",
             "clast-browser-cursor",
             "clast-browser-avatar",
+            // The shell reads a Chrome profile when the person requests import.
+            "clast-browser-import",
         ],
     ),
     // The memory bench (#613) drives running daemons as a client.

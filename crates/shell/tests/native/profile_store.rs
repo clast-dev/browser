@@ -4,12 +4,18 @@
 //! place; and a window opened afterwards still has them.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use clast_browser_import::{Browser, KeySource};
 use clast_browser_sdk::{Client, Endpoint, Tab};
 use clast_browser_shell::{Shell, open_shell};
-use gpui::{AsyncApp, Entity, WindowHandle};
+use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
+use objc2_app_kit::NSView;
+use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+use rusqlite::Connection;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 type ShellWindow = WindowHandle<Root>;
@@ -108,13 +114,179 @@ async fn on_runtime<T: Send + 'static>(
     runtime.spawn(step).await.unwrap()
 }
 
+struct FixtureKey;
+
+impl KeySource for FixtureKey {
+    fn password(&self, browser: Browser) -> Result<Vec<u8>, String> {
+        assert_eq!(browser, Browser::Chrome);
+        Ok(b"fixture-safe-storage-password".to_vec())
+    }
+}
+
+fn chrome_profile(support: &Path) -> Connection {
+    let chrome = support.join("Google/Chrome");
+    let network = chrome.join("Default/Network");
+    std::fs::create_dir_all(&network).unwrap();
+    std::fs::write(
+        chrome.join("Local State"),
+        r#"{"profile":{"info_cache":{"Default":{"name":"Personal"}}}}"#,
+    )
+    .unwrap();
+    let db = Connection::open(network.join("Cookies")).unwrap();
+    // v10 fixture values under FixtureKey. The partitioned row cannot be
+    // represented by the destination cookie store.
+    db.execute_batch(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+         INSERT INTO meta VALUES ('version', '23');
+         CREATE TABLE cookies(host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB,
+           path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER,
+           samesite INTEGER, is_persistent INTEGER, top_frame_site_key TEXT);
+         INSERT INTO cookies VALUES
+           ('127.0.0.1', 'imported', '', x'76313020cc5123b53bf0e1ef3e5a670885c979',
+            '/', 0, 0, 1, 1, 0, ''),
+           ('127.0.0.1', 'unspecified', 'fixture', x'', '/', 0, 0, 0, -1, 0, ''),
+           ('127.0.0.1', 'partitioned', '', x'', '/', 0, 0, 0, 0, 0, 'https://example.test');",
+    )
+    .unwrap();
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    db.execute(
+        "INSERT INTO cookies VALUES
+           ('.example.test', 'persistent', 'fixture', x'', '/account', ?1, 1, 1, 0, 1, '')",
+        [((expires + 11_644_473_600) * 1_000_000) as i64],
+    )
+    .unwrap();
+    db
+}
+
+async fn capture_import(cx: &mut AsyncApp, window: ShellWindow) {
+    let Some(dir) = std::env::var_os("CLAST_SHELL_CAPTURE_DIR") else {
+        return;
+    };
+    let number = window
+        .update(cx, |_, window, _| {
+            let RawWindowHandle::AppKit(handle) = window.window_handle().unwrap().as_raw() else {
+                panic!("the native harness needs an AppKit window");
+            };
+            // SAFETY: GPUI owns the live AppKit view for this window borrow.
+            let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+            let native = view.window().unwrap();
+            native.orderFrontRegardless();
+            native.windowNumber()
+        })
+        .unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(500))
+        .await;
+    let path = PathBuf::from(dir).join("settings-import.png");
+    let status = std::process::Command::new("screencapture")
+        .args(["-x", "-o", "-l", &number.to_string()])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "screencapture Settings → Import: {status}"
+    );
+}
+
+async fn import_from_settings(cx: &mut AsyncApp, shell: &Entity<Shell>) {
+    shell.update(cx, |shell, cx| shell.start_cookie_import(cx));
+    for _ in 0..800 {
+        if let Some(result) =
+            cx.read_entity(shell, |shell, _| shell.cookie_import_result().cloned())
+        {
+            assert_eq!(
+                result.unwrap(),
+                "Google Chrome · Personal: Imported 3. Skipped 1 (1 partitioned)."
+            );
+            return;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    panic!("timed out waiting for the cookie import result");
+}
+
+async fn imports_cookies_into_the_profile(
+    cx: &mut AsyncApp,
+    runtime: &tokio::runtime::Handle,
+    mut window: Window,
+    base: &str,
+) -> Window {
+    let support = tempfile::tempdir().unwrap();
+    let db = chrome_profile(support.path());
+    let shell: Entity<Shell> = window
+        .handle
+        .update(cx, |root, window, cx| {
+            let shell: Entity<Shell> = root.view().clone().downcast().ok().unwrap();
+            shell.update(cx, |shell, cx| {
+                shell.show_cookie_import_fixture(support.path(), Arc::new(FixtureKey), window, cx);
+            });
+            shell
+        })
+        .unwrap();
+    import_from_settings(cx, &shell).await;
+    capture_import(cx, window.handle).await;
+
+    let read = format!("{base}/read?import=1");
+    let (win, text) = on_runtime(runtime, async move {
+        let text = window.show(&read).await;
+        (window, text)
+    })
+    .await;
+    window = win;
+    assert!(
+        text.contains("imported=first"),
+        "the page sees the imported cookie: {text}"
+    );
+    assert!(
+        text.contains("unspecified=fixture"),
+        "the page sees the default SameSite cookie: {text}"
+    );
+    assert!(
+        !text.contains("partitioned="),
+        "the page does not see the skipped cookie: {text}"
+    );
+
+    db.execute(
+        "UPDATE cookies SET encrypted_value = x'763130f8d48c068dda56e45d4563efd01a232a'
+         WHERE name = 'imported'",
+        [],
+    )
+    .unwrap();
+    import_from_settings(cx, &shell).await;
+    let read = format!("{base}/read?import=2");
+    let (window, text) = on_runtime(runtime, async move {
+        let text = window.show(&read).await;
+        (window, text)
+    })
+    .await;
+    assert!(
+        text.contains("imported=updated"),
+        "re-import replaces the value: {text}"
+    );
+    assert_eq!(
+        text.matches("imported=").count(),
+        1,
+        "the page sees one cookie: {text}"
+    );
+    println!("ok imports_cookies_into_the_profile");
+    window
+}
+
 async fn two_windows_share_a_profile_that_outlives_other_workspaces(
     cx: &mut AsyncApp,
     runtime: &tokio::runtime::Handle,
     endpoint: Endpoint,
     base: String,
 ) {
-    let mut first = open_window(cx, runtime, &endpoint).await;
+    let first = open_window(cx, runtime, &endpoint).await;
+    let mut first = imports_cookies_into_the_profile(cx, runtime, first, &base).await;
     let mut second = open_window(cx, runtime, &endpoint).await;
     let (read, set_a, set_b) = (
         format!("{base}/read"),
