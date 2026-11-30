@@ -178,7 +178,10 @@
     if (!field) return 'no-form';
     const name = nameField(inputs(scopeOf(field)), field);
     if (name) put(name, user);
-    put(field, secretValue);
+    // The page may render its password field anew on the username's input.
+    const now = fillable();
+    if (!now) return 'no-form';
+    put(now, secretValue);
     return 'filled';
   };
 })();

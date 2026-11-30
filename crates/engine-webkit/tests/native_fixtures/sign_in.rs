@@ -264,6 +264,23 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     let (_, visible) = next_form(run_loop, &mut logins).expect("the visible form was reported");
     assert!(visible.shown);
 
+    // A page that renders its password field anew on the username's input
+    // gets the password in the new field.
+    eval(
+        run_loop,
+        &view,
+        &format!(
+            "document.querySelector('[type=email]').addEventListener('input', () => {{ \
+               const fresh = document.createElement('input'); fresh.type = 'password'; \
+               {password}.replaceWith(fresh); }}, {{ once: true }}); 'ok'"
+        ),
+    );
+    assert_eq!(fill(run_loop, &view, "file://"), Filled::Filled);
+    assert_eq!(
+        eval(run_loop, &view, &format!("{password}.value")),
+        "saved1"
+    );
+
     // A new document without a form says so once it loads, which withdraws
     // the previous document's offer.
     let shared = context.clone();
