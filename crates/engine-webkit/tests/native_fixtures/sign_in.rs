@@ -74,6 +74,7 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
             origin: "file://".into(),
             username: "ada@example.com".into(),
             password: Password("hunter2".into()),
+            page: fixture_url("sign-in.html"),
         }
     );
     // Enter submits the form too; the same sign-in is reported once.

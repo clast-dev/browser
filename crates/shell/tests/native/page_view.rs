@@ -1356,7 +1356,7 @@ async fn a_sign_in_offers_to_save_the_login(
     assert_eq!(
         question,
         format!(
-            "Save the password for ada@example.com on {}?",
+            "Save the password on {} for ada@example.com?",
             fixtures.base
         )
     );

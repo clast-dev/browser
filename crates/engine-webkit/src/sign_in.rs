@@ -39,12 +39,16 @@ pub struct SignIn {
     /// Empty when the form had no username before the password.
     pub username: String,
     pub password: Password,
+    /// The page's address when the person submitted. A failed sign-in
+    /// usually leaves the tab there; a successful one moves on.
+    pub page: String,
 }
 
 #[derive(Deserialize)]
 struct Report {
     username: String,
     password: String,
+    page: String,
 }
 
 pub(super) struct SignInState {
@@ -91,6 +95,7 @@ define_class!(
                 origin,
                 username: report.username,
                 password: Password(report.password),
+                page: report.page,
             };
             if let Some(sign_ins) = self.ivars().sign_ins.upgrade() {
                 let _ = sign_ins.send((self.ivars().tab.clone(), sign_in));
@@ -163,6 +168,7 @@ mod tests {
             origin: "https://example.com".into(),
             username: "ada".into(),
             password: Password("hunter2".into()),
+            page: "https://example.com/login".into(),
         };
         assert!(!format!("{sign_in:?}").contains("hunter2"));
     }

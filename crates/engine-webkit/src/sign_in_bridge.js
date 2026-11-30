@@ -5,9 +5,12 @@
 (() => {
   const handler = globalThis.webkit?.messageHandlers?.clastSignIn;
   if (!handler) return;
-  let last = '';
+  // A click, Enter and the submit they cause are one attempt: report it
+  // once, but report a later attempt with the same login again.
+  const ATTEMPT_MS = 2000;
+  let last = { message: '', at: 0 };
   const TEXT = new Set(['text', 'email', 'tel', '']);
-  const NAMED_SUBMIT = /log\s*in|sign\s*in|continue|next|submit|anmelden|weiter/i;
+  const NAMED_SUBMIT = /log\s*[io]n|sign\s*[io]n|connect|continue|next|submit|anmelden|weiter/i;
 
   // A page's script can submit a form with a trusted event of its own
   // (`requestSubmit`) and set a field's value, so a password counts only
@@ -32,21 +35,29 @@
     return fields.find(field => /new-password/.test(field.autocomplete)) ?? fields[0];
   };
 
+  // Never a password field, and never the password itself.
   const username = (scope, chosen) => {
-    const fields = [...scope.querySelectorAll('input')].filter(field => !secret(field));
-    const named = fields.find(field => /\busername\b/.test(field.autocomplete) && filled(field));
+    const fields = [...scope.querySelectorAll('input')]
+      .filter(field => !secret(field) && filled(field) && field.value !== chosen.value);
+    const named = fields.find(field => /\busername\b/.test(field.autocomplete));
     if (named) return named.value;
     const before = fields.filter(field =>
       chosen.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_PRECEDING);
-    return before.filter(field => TEXT.has(field.type) && filled(field)).at(-1)?.value ?? '';
+    return before.filter(field => TEXT.has(field.type)).at(-1)?.value ?? '';
   };
 
   const report = scope => {
     const chosen = scope && password(scope);
     if (!chosen) return;
-    const message = JSON.stringify({ username: username(scope, chosen), password: chosen.value });
-    if (message === last) return;
-    last = message;
+    // `page` lets the app wait for the page to move on, its sign of success.
+    const message = JSON.stringify({
+      username: username(scope, chosen),
+      password: chosen.value,
+      page: location.href,
+    });
+    const now = Date.now();
+    if (message === last.message && now - last.at < ATTEMPT_MS) return;
+    last = { message, at: now };
     handler.postMessage(message);
   };
 

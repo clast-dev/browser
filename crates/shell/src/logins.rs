@@ -98,9 +98,9 @@ impl SaveOffer {
     pub fn question(&self) -> String {
         let Login { site, username } = &self.login;
         if self.update {
-            format!("Update the saved password for {username} on {site}?")
+            format!("Update the saved password on {site} for {username}?")
         } else {
-            format!("Save the password for {username} on {site}?")
+            format!("Save the password on {site} for {username}?")
         }
     }
 }
@@ -165,7 +165,7 @@ mod tests {
         assert_eq!(offer.password, "hunter2");
         assert_eq!(
             offer.question(),
-            "Save the password for ada on https://example.com?"
+            "Save the password on https://example.com for ada?"
         );
         assert!(!format!("{offer:?}").contains("hunter2"));
     }
@@ -176,7 +176,7 @@ mod tests {
         assert!(offer.update);
         assert_eq!(
             offer.question(),
-            "Update the saved password for ada on https://example.com?"
+            "Update the saved password on https://example.com for ada?"
         );
     }
 

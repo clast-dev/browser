@@ -13,6 +13,15 @@ use gpui_component::{
 use super::{LoginStore, Shell};
 use crate::logins::SaveOffer;
 
+/// An offer, held until its tab leaves the page the person signed in on.
+pub(super) struct PendingOffer {
+    tab: Tab,
+    /// The page's address at the sign-in. A rejected password usually
+    /// leaves the tab there, so the bar waits for the tab to move on.
+    page: String,
+    offer: SaveOffer,
+}
+
 impl Shell {
     /// Offer to save a sign-in on the window's own tab. A sign-in in a tab
     /// the window does not show offers nothing. The latest sign-in replaces
@@ -26,21 +35,42 @@ impl Shell {
             return;
         }
         let store = LoginStore::shell();
-        self.save_offer = SaveOffer::new(
+        let mut unreadable = false;
+        let offer = SaveOffer::new(
             &sign_in.origin,
             &sign_in.username,
             &sign_in.password.0,
-            // A login Keychain cannot read is offered as new; saving it
-            // reports the Keychain's error.
-            |login| store.saved(login).ok().flatten(),
-        )
-        .map(|offer| (tab, offer));
+            |login| {
+                store.saved(login).unwrap_or_else(|_| {
+                    unreadable = true;
+                    None
+                })
+            },
+        );
+        // A login Keychain cannot read may exist; Save would overwrite it.
+        self.save_offer = offer.filter(|_| !unreadable).map(|offer| PendingOffer {
+            tab,
+            page: sign_in.page.clone(),
+            offer,
+        });
+    }
+
+    /// The offer the window shows: on its tab, once the tab left the page
+    /// the person signed in on.
+    pub(super) fn shown_save_offer(&self) -> Option<&SaveOffer> {
+        let pending = self.save_offer.as_ref()?;
+        let active = self.frame.active()?;
+        (self.watching.is_none()
+            && self.showing.is_none()
+            && active.tab == pending.tab
+            && active.url != pending.page)
+            .then_some(&pending.offer)
     }
 
     /// Forget the offer once its tab closed, with the password it held.
     pub(super) fn drop_save_offer_of_closed_tab(&mut self) {
-        if let Some((tab, _)) = &self.save_offer
-            && !self.frame.tabs().iter().any(|open| open.tab == *tab)
+        if let Some(pending) = &self.save_offer
+            && !self.frame.tabs().iter().any(|open| open.tab == pending.tab)
         {
             self.save_offer = None;
         }
@@ -49,25 +79,22 @@ impl Shell {
     /// Save the offered login, or with `save` false, drop the offer. A
     /// failed save keeps the offer, so the person can try again.
     pub(super) fn answer_save_offer(&mut self, save: bool, cx: &mut Context<Self>) {
-        let Some((tab, offer)) = self.save_offer.take() else {
+        let Some(pending) = self.save_offer.take() else {
             return;
         };
-        if save && let Err(error) = LoginStore::shell().save(&offer.login, &offer.password) {
+        if save
+            && let Err(error) =
+                LoginStore::shell().save(&pending.offer.login, &pending.offer.password)
+        {
             self.error = Some(error);
-            self.save_offer = Some((tab, offer));
+            self.save_offer = Some(pending);
         }
         cx.notify();
     }
 
-    /// The bar asking to save, while the window shows the offer's tab.
+    /// The bar asking to save.
     pub(super) fn save_offer_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (tab, offer) = self.save_offer.as_ref()?;
-        if self.watching.is_some()
-            || self.showing.is_some()
-            || self.frame.active().is_none_or(|active| active.tab != *tab)
-        {
-            return None;
-        }
+        let offer = self.shown_save_offer()?;
         let theme = cx.theme();
         Some(
             div()

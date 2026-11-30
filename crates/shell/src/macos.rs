@@ -63,7 +63,6 @@ use self::{
     watch::{FrameSlot, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching},
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
-use crate::logins::SaveOffer;
 use crate::search::{search_engine, submission_url};
 use crate::sleep::IdleTabs;
 use crate::{
@@ -662,7 +661,7 @@ pub struct Shell {
     /// The backstage tab shown live in the page area, if any (#23).
     showing: Option<Showing>,
     /// The offer to save the login the person just used on a tab (#102).
-    save_offer: Option<(Tab, SaveOffer)>,
+    save_offer: Option<save_offer::PendingOffer>,
     guest: GuestSlot,
     watch_view: WatchView,
     /// The watched page's text input (#14).
@@ -863,7 +862,8 @@ impl Shell {
     /// The question the save offer asks, for native checks.
     #[doc(hidden)]
     pub fn save_offer(&self) -> Option<String> {
-        self.save_offer.as_ref().map(|(_, offer)| offer.question())
+        self.shown_save_offer()
+            .map(crate::logins::SaveOffer::question)
     }
 
     /// Answers the save offer with Not now, for native checks.
