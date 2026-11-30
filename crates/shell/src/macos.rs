@@ -1049,9 +1049,10 @@ impl Shell {
                 self.workspace_token = token;
                 self.workspace = workspace;
                 self.refresh_sessions();
-                // A History view opened while connecting could not read yet.
-                self.refresh_history(cx);
                 self.reconnected(cx);
+                // A History view opened while connecting or restarting could
+                // not read yet; `reconnected` ends the restart first.
+                self.refresh_history(cx);
                 frame
             }
             Update::Changed(frame) | Update::Selected(frame) | Update::SelectedByAgent(frame) => {
