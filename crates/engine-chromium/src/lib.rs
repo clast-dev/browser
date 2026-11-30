@@ -130,8 +130,20 @@ const CONNECTED_CHECK: &str = "function () {
     return this.isConnected ? 'connected' : 'detached';
 }";
 
+/// Run on a field in an isolated world before fill focuses it: marks a
+/// password field, so that a focus handler that shows the password as text
+/// does not make fill read it back. The mark lives as long as the tab's
+/// isolated world.
+const MARK_PASSWORD: &str = "function () {
+    if (this instanceof HTMLInputElement && this.type === 'password') {
+        (globalThis.__clastPasswords ??= new WeakSet()).add(this);
+    }
+}";
+
 /// Run on a focused element in an isolated world: selects all of its text
-/// so that the next insert replaces it. `ok`, or why it takes no text.
+/// so that the next insert replaces it. `ok`, `password` for a field that
+/// is or was a password field (see [`MARK_PASSWORD`]), or why it takes no
+/// text.
 const FILL_SELECT: &str = "function () {
     if (!this.isConnected) return 'detached';
     const textual = ['text', 'search', 'url', 'tel', 'email', 'password', 'number'];
@@ -139,7 +151,9 @@ const FILL_SELECT: &str = "function () {
         || (this instanceof HTMLInputElement && textual.includes(this.type))) {
         if (this.disabled || this.readOnly) return 'read-only';
         this.select();
-        return 'ok';
+        if (this.type !== 'password' && !globalThis.__clastPasswords?.has(this)) return 'ok';
+        (globalThis.__clastPasswords ??= new WeakSet()).add(this);
+        return 'password';
     }
     if (this.isContentEditable) {
         const range = document.createRange();
@@ -387,6 +401,7 @@ const COPY_SELECTION: &str = "(cut) => {
 /// Run on a field in an isolated world: the text it holds. An emptied
 /// editable element keeps a placeholder line break, which is no text.
 const FIELD_VALUE: &str = "function () {
+    if (this instanceof HTMLInputElement && this.type === 'password') return '';
     if (!this.isContentEditable) return String(this.value);
     return this.innerText === '\\n' ? '' : this.innerText;
 }";
@@ -3467,17 +3482,18 @@ impl Context for ChromiumContext {
         let revision = tab.revision.get();
         let node = self.element(&tab, r).await?;
         tab.mark_input();
-        self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
-            .await?;
         let group = "clast-fill";
         let value = async {
             let object = self.isolated_element(&tab, r, node, group).await?;
-            match self
+            self.on_isolated(&tab, &object, MARK_PASSWORD, json!([]))
+                .await?;
+            self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
+                .await?;
+            let selected = self
                 .on_isolated(&tab, &object, FILL_SELECT, json!([]))
-                .await?
-                .as_str()
-            {
-                "ok" => {}
+                .await?;
+            match selected.as_str() {
+                "ok" | "password" => {}
                 "detached" => return Err(EngineError::StaleRef(r.to_owned())),
                 "" => return Err(EngineError::Engine("could not select the field".into())),
                 why => return Err(EngineError::NotInteractable(r.to_owned(), why.into())),
@@ -3490,6 +3506,12 @@ impl Context for ChromiumContext {
             } else {
                 self.call(&tab, "Input.insertText", json!({ "text": text }))
                     .await?;
+            }
+            // A password field's value never leaves the page, also when the
+            // page cancelled the edit and the field still holds the person's
+            // password, or made the field a text field since it was selected.
+            if selected == "password" {
+                return Ok(String::new());
             }
             self.on_isolated(&tab, &object, FIELD_VALUE, json!([]))
                 .await

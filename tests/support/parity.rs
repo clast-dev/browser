@@ -397,8 +397,48 @@ async fn click_through<C: Context>(context: &C, tab: &TabId, fixture: &Fixture) 
     }
 }
 
+/// Asserts that fill never returns a password field's value: not the
+/// person's password a page kept by refusing the edit, and not after the
+/// page turned the field into a text field, on focus or after an edit.
+/// Other fields still read back.
+async fn assert_fill_hides_passwords<C: Context>(
+    engine: &str,
+    context: &C,
+    url_of: &impl Fn(&str) -> String,
+) {
+    let tab = context
+        .open_tab(Some(&url_of("parity/password.html")))
+        .await
+        .unwrap();
+    let snapshot = context.snapshot(&tab).await.unwrap().text;
+    let ref_named = |name: &str| {
+        parse(&snapshot)
+            .into_iter()
+            .find(|line| line.name == name)
+            .and_then(|line| line.reference)
+            .unwrap_or_else(|| panic!("{engine}: no ref for {name:?} in\n{snapshot}"))
+            .to_owned()
+    };
+    for (name, text) in [
+        ("Kept password", "agent text"),
+        ("Kept password", ""),
+        ("New password", "agent text"),
+        ("Focus password", "agent text"),
+        // The first fill turns it into a text field holding the password.
+        ("Shown password", "agent text"),
+        ("Shown password", "agent text"),
+    ] {
+        let value = context.fill(&tab, &ref_named(name), text).await.unwrap();
+        assert_eq!(value, "", "{engine}: fill on {name:?} returned its value");
+    }
+    let nickname = context.fill(&tab, &ref_named("Nickname"), "Ada").await;
+    assert_eq!(nickname.unwrap(), "Ada", "{engine}");
+    context.close_tab(&tab).await.unwrap();
+}
+
 /// Asserts this engine's differences are exactly the listed ones.
 pub async fn assert_parity<C: Context>(engine: &str, context: &C, url_of: impl Fn(&str) -> String) {
+    assert_fill_hides_passwords(engine, context, &url_of).await;
     let found = differences(context, &url_of).await;
     let listed: Vec<String> = known_differences::KNOWN
         .iter()

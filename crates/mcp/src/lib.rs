@@ -2177,7 +2177,7 @@ fn tools() -> Value {
                 "observation": string,
             }), &["tab", "ref", "gesture"]),
         },
-        { "name": "fill", "description": "Replace a text field's whole value and read it back.", "inputSchema": tab_ref(json!({ "text": string }), &["tab", "ref", "text"]) },
+        { "name": "fill", "description": "Replace a text field's whole value and read it back; a password field reads back empty.", "inputSchema": tab_ref(json!({ "text": string }), &["tab", "ref", "text"]) },
         { "name": "select_option", "description": "Choose a <select> option by value, else by label. Returns the option it then shows.", "inputSchema": tab_ref(json!({ "option": string }), &["tab", "ref", "option"]) },
         { "name": "paste", "description": "Paste text into the focused element, focusing ref first if given. The person's clipboard is untouched.", "inputSchema": tab_ref(json!({ "text": string }), &["tab", "text"]) },
         { "name": "upload", "description": "Set a file input to local files, at most 50 MB each; this server reads them.", "inputSchema": tab_ref(json!({ "paths": { "type": "array", "items": string, "minItems": 1 } }), &["tab", "ref", "paths"]) },

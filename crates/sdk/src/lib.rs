@@ -1167,7 +1167,8 @@ impl Client {
     }
 
     /// Replaces the text field's value with `text` and returns the value it
-    /// then holds, which the page may have changed.
+    /// then holds, which the page may have changed. A password field reads
+    /// back empty: its value never leaves the page.
     pub async fn fill(&mut self, tab: &Tab, r: &str, text: &str) -> Result<Untrusted> {
         match self
             .request(Op::Fill {

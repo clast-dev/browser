@@ -640,7 +640,8 @@ arrows, `Home`, `End`, `PageUp`, `PageDown`). An unknown name is a
 `bad_request`, and so are copy, cut and paste chords (they would reach the
 person's clipboard) and `Shift` with a digit (its symbol depends on the
 keyboard layout; `type` the symbol instead). `fill` focuses a text field, selects all of it, replaces it and
-returns the value the field then holds; an element that takes no text is
+returns the value the field then holds (empty for a password field, whose
+value never leaves the page); an element that takes no text is
 `not_interactable`. Both arrive as trusted input. Chromium sends browser
 input events. Hosted WebKit sends native key events and text input
 straight to the tab's view, never through the window server, so the
