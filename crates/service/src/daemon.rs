@@ -186,11 +186,17 @@ fn resolve_settings(
         report: Vec::new(),
     };
     for (key, flag) in Key::ALL.into_iter().zip(flags) {
-        let Some(name) = key.env() else {
-            // Read live where they are used and by config queries.
+        // The history reads the file's values from the start (#97); the
+        // other keys with no variable are read live where they are used
+        // and by config queries.
+        let history = matches!(key, Key::HistoryRecordAgents | Key::HistoryRetention);
+        if key.env().is_none() && !history {
             continue;
-        };
-        let env = std::env::var(name).ok().filter(|v| !v.is_empty());
+        }
+        let env = key
+            .env()
+            .and_then(|name| std::env::var(name).ok())
+            .filter(|v| !v.is_empty());
         let (setting, parsed) = settings::resolve(key, flag.as_deref(), env.as_deref(), &file)
             .map_err(|e| e.to_string())?;
         match (key, parsed) {
@@ -208,7 +214,9 @@ fn resolve_settings(
             )
             | (Key::PortRange, Parsed::PortRange(..))
             | (Key::JournalRetention, Parsed::Time(Some(_)))
-            | (Key::JournalMaxSize, Parsed::Bytes(_)) => {}
+            | (Key::JournalMaxSize, Parsed::Bytes(_))
+            | (Key::HistoryRecordAgents, Parsed::Switch(_))
+            | (Key::HistoryRetention, Parsed::Time(_)) => {}
             _ => unreachable!("each key parses to its own kind"),
         }
         out.report.push(setting);
@@ -630,8 +638,30 @@ mod tests {
             sources,
             [
                 "default", "default", "file", "flag", "default", "default", "default", "default",
-                "default", "default", "default", "default", "default", "default"
+                "default", "default", "default", "default", "default", "default", "default",
+                "default"
             ]
+        );
+    }
+
+    /// The history takes its settings from the report at start (#97).
+    #[test]
+    fn the_history_settings_reach_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            settings::path(dir.path()),
+            "[history]\nrecord_agents = \"on\"\n",
+        )
+        .unwrap();
+        let tabs = resolve_settings(dir.path(), Default::default()).unwrap();
+        let agents = tabs
+            .report
+            .iter()
+            .find(|s| s.key == "history.record_agents")
+            .unwrap();
+        assert_eq!(
+            (agents.value.as_str(), agents.source.as_str()),
+            ("on", "file")
         );
     }
 }
