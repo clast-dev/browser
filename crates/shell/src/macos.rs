@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Endpoint, Error, ErrorCode, Event, Role, Tab};
+use clast_browser_sdk::{Client, Endpoint, Error, ErrorCode, Event, Role, Tab};
 use clast_browser_view::{AgentCursorState, AppKitHost, Error as ViewError, SignIn, ViewEvent};
 use gpui::{
     App, AppContext as _, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler,
@@ -277,6 +277,16 @@ impl Reopen {
     }
 }
 
+/// Lets agents ask to join this window; a window on the person's profile
+/// asks the person for every join.
+async fn advertise(requests: &mut Client, profile: bool) -> clast_browser_sdk::Result<()> {
+    if profile {
+        requests.set_profile_joinable(WINDOW_TITLE).await
+    } else {
+        requests.set_joinable(Some(WINDOW_TITLE)).await
+    }
+}
+
 /// Runs one connection to the service until the window closes, the
 /// connection fails, or the person restarts the service. Then it hands
 /// back the window's commands and the tabs to open again.
@@ -305,12 +315,23 @@ async fn drive(
         if fresh && reopen.urls.is_empty() {
             session.act(Action::Open).await?;
         }
+        // A window on the person's profile asks before any agent joins (#105).
+        let profile = host
+            .store_id()
+            .is_some_and(|store| profile::is_profile_store(&store));
         let host = Arc::new(host);
         session.host = Some(host.clone());
         if fresh {
             reopen.run(&mut session).await?;
         }
-        session.requests.set_joinable(Some(WINDOW_TITLE)).await?;
+        advertise(&mut session.requests, profile).await?;
+        if updates
+            .send(Update::Pairing(PairingUpdate::Profile(profile)))
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
         let workspace = match session.requests.role() {
             Role::Workspace { workspace } | Role::Host { workspace } => Some(workspace.clone()),
             Role::Owner | Role::Pairing => None,
@@ -507,7 +528,7 @@ async fn drive(
                             // subscribing again so nobody waits on a lost prompt.
                             session.requests.set_joinable(None).await?;
                             session.apply_event(event).await?;
-                            session.requests.set_joinable(Some(WINDOW_TITLE)).await?;
+                            advertise(&mut session.requests, profile).await?;
                             if updates.send(Update::Pairing(PairingUpdate::ClearRequests)).await.is_err() {
                                 return Ok(None);
                             }
@@ -516,14 +537,14 @@ async fn drive(
                         }
                     }
                     match event {
-                        SessionEvent::Browser(Event::JoinRequested { request, name, .. }) => {
-                            Update::Pairing(PairingUpdate::Requested { request, name })
+                        SessionEvent::Browser(Event::JoinRequested { request, name, project }) => {
+                            Update::Pairing(PairingUpdate::Requested { request, name, project })
                         }
                         SessionEvent::Browser(Event::JoinEnded { request, .. }) => {
                             Update::Pairing(PairingUpdate::Ended(request))
                         }
-                        SessionEvent::Browser(Event::Joined { name, .. }) => {
-                            Update::Pairing(PairingUpdate::Joined(name))
+                        SessionEvent::Browser(Event::Joined { name, project, .. }) => {
+                            Update::Pairing(PairingUpdate::Joined { name, project })
                         }
                         SessionEvent::Browser(Event::PairedTabOpened { tab, grant, name }) => {
                             Update::PairedTabOpened { tab: Tab(tab), grant, name }
@@ -925,6 +946,12 @@ impl Shell {
         self.workspace_token.as_deref()
     }
 
+    /// The join request the prompt shows: the agent's name and reported
+    /// project.
+    pub fn join_request(&self) -> Option<(String, Option<String>)> {
+        self.pairing.shown_request()
+    }
+
     /// The address field's current value, including unsubmitted edits.
     pub fn address_text(&self, cx: &App) -> SharedString {
         self.address.read(cx).value()
@@ -1263,7 +1290,7 @@ impl Shell {
                 return;
             }
             Update::Pairing(update) => {
-                let joined = matches!(update, PairingUpdate::Joined(_));
+                let joined = matches!(update, PairingUpdate::Joined { .. });
                 if let Some(error) = self.pairing.update(update) {
                     self.error = Some(error);
                 }
@@ -2343,6 +2370,7 @@ fn install(cx: &mut gpui::App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clast_browser_sdk::JoinScope;
 
     #[test]
     fn workspace_token_is_concealed_and_transient() {
@@ -2944,6 +2972,7 @@ mod tests {
                     Update::Pairing(PairingUpdate::Requested {
                         request: 7,
                         name: "MCP agent".into(),
+                        project: None,
                     }),
                     window,
                     cx,
@@ -2952,12 +2981,15 @@ mod tests {
         });
         cx.run_until_parked();
         let allow = cx.debug_bounds("allow-join").expect("join prompt appears");
+        // A request with no project is offered only "this time".
+        assert!(cx.debug_bounds("allow-join-project").is_none());
         cx.simulate_click(allow.center(), gpui::Modifiers::none());
         assert!(matches!(
             commands.try_recv(),
             Ok(Command::Pairing(PairingCommand::Answer {
                 request: 7,
-                allow: true
+                allow: true,
+                scope: None,
             }))
         ));
         cx.update(|window, cx| {
@@ -2967,6 +2999,45 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("allow-join").is_none());
+    }
+
+    /// #105: the prompt shows the reported project and offers to approve
+    /// it for good.
+    #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn join_prompt_shows_the_project_and_approves_it_always(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(1);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.connected = true;
+                shell.update(Update::Pairing(PairingUpdate::Profile(true)), window, cx);
+                let requested = PairingUpdate::Requested {
+                    request: 8,
+                    name: "MCP agent".into(),
+                    project: Some("/work/app".into()),
+                };
+                shell.update(Update::Pairing(requested), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("join-project").is_some());
+        let always = cx
+            .debug_bounds("allow-join-project")
+            .expect("a request with a project can be approved for it");
+        cx.simulate_click(always.center(), gpui::Modifiers::none());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Pairing(PairingCommand::Answer {
+                request: 8,
+                allow: true,
+                scope: Some(JoinScope::Project),
+            }))
+        ));
     }
 
     #[gpui::test]
@@ -3053,7 +3124,10 @@ mod tests {
             shell.update(cx, |shell, cx| {
                 shell.connected = true;
                 shell.pairing.show_grants();
-                let joined = PairingUpdate::Joined("MCP agent".into());
+                let joined = PairingUpdate::Joined {
+                    name: "MCP agent".into(),
+                    project: None,
+                };
                 shell.update(Update::Pairing(joined), window, cx);
             });
         });
