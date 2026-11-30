@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use clast_browser_sdk::{Client, Error, ErrorCode, GrantEntry, Result};
+use clast_browser_sdk::{Client, Error, ErrorCode, GrantEntry, JoinScope, Result};
 use gpui::{Context, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -11,7 +11,13 @@ use super::Shell;
 
 pub(super) enum PairingCommand {
     Focused,
-    Answer { request: u64, allow: bool },
+    /// `scope` absent with `allow`: the service's default, "this time" in
+    /// a profile window.
+    Answer {
+        request: u64,
+        allow: bool,
+        scope: Option<JoinScope>,
+    },
     ListGrants,
     Revoke(String),
 }
@@ -23,8 +29,16 @@ impl PairingCommand {
                 client.focused().await?;
                 return Ok(None);
             }
-            Self::Answer { request, allow } => {
-                match client.answer_join(request, allow).await {
+            Self::Answer {
+                request,
+                allow,
+                scope,
+            } => {
+                let answered = match scope.filter(|_| allow) {
+                    Some(scope) => client.allow_join(request, scope).await,
+                    None => client.answer_join(request, allow).await,
+                };
+                match answered {
                     Err(error) if error.code() == Some(ErrorCode::UnknownJoin) => {
                         return Ok(Some(PairingUpdate::Ended(request)));
                     }
@@ -51,6 +65,7 @@ pub(super) enum PairingUpdate {
     Requested {
         request: u64,
         name: String,
+        project: Option<String>,
     },
     Ended(u64),
     AnswerFailed {
@@ -59,8 +74,15 @@ pub(super) enum PairingUpdate {
     },
     ClearRequests,
     Grants(Vec<GrantEntry>),
-    /// An agent joined with no prompt (`sessions.auto_allow_join`).
-    Joined(String),
+    /// An agent joined with no prompt: `sessions.auto_allow_join`, or a
+    /// project approved "always", named here.
+    Joined {
+        name: String,
+        project: Option<String>,
+    },
+    /// Whether this window is on the person's profile, where an approval
+    /// lasts "this time" unless the person picks the project.
+    Profile(bool),
 }
 
 /// How long the notice that an agent joined stays.
@@ -69,6 +91,7 @@ pub(super) const JOINED_NOTICE_FOR: std::time::Duration = std::time::Duration::f
 struct Request {
     id: u64,
     name: String,
+    project: Option<String>,
     answering: bool,
 }
 
@@ -80,15 +103,21 @@ pub(super) struct PairingUi {
     /// The latest notice that an agent joined, and its number.
     joined: Option<(u64, String)>,
     notices: u64,
+    profile: bool,
 }
 
 impl PairingUi {
     /// Applies an update; returns an error to show the person, if any.
     pub(super) fn update(&mut self, update: PairingUpdate) -> Option<String> {
         match update {
-            PairingUpdate::Requested { request, name } => self.pending.push_back(Request {
+            PairingUpdate::Requested {
+                request,
+                name,
+                project,
+            } => self.pending.push_back(Request {
                 id: request,
                 name,
+                project,
                 answering: false,
             }),
             PairingUpdate::Ended(request) => self.pending.retain(|entry| entry.id != request),
@@ -100,10 +129,15 @@ impl PairingUi {
             }
             PairingUpdate::ClearRequests => self.pending.clear(),
             PairingUpdate::Grants(grants) => self.grants = Some(grants),
-            PairingUpdate::Joined(name) => {
+            PairingUpdate::Joined { name, project } => {
                 self.notices += 1;
-                self.joined = Some((self.notices, name));
+                let notice = match project {
+                    Some(project) => format!("{name} joined this browser for {project}"),
+                    None => format!("{name} joined this browser"),
+                };
+                self.joined = Some((self.notices, notice));
             }
+            PairingUpdate::Profile(profile) => self.profile = profile,
         }
         None
     }
@@ -118,6 +152,12 @@ impl PairingUi {
         if self.joined_notice() == Some(n) {
             self.joined = None;
         }
+    }
+
+    /// The request the prompt shows: its name and reported project.
+    pub(super) fn shown_request(&self) -> Option<(String, Option<String>)> {
+        let shown = self.pending.front()?;
+        Some((shown.name.clone(), shown.project.clone()))
     }
 
     pub(super) fn is_managing(&self) -> bool {
@@ -135,7 +175,7 @@ impl Shell {
     pub(super) fn join_prompt(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let joining = self.pairing.pending.front()?;
         let request = joining.id;
-        let button = |id, label, allow| {
+        let button = |id, label, allow, scope| {
             Button::new((id, request))
                 .small()
                 .label(label)
@@ -147,7 +187,14 @@ impl Shell {
                         .pending
                         .front()
                         .is_some_and(|current| current.id == request && !current.answering)
-                        && shell.send(PairingCommand::Answer { request, allow }, cx)
+                        && shell.send(
+                            PairingCommand::Answer {
+                                request,
+                                allow,
+                                scope,
+                            },
+                            cx,
+                        )
                         && let Some(current) = shell.pairing.pending.front_mut()
                     {
                         current.answering = true;
@@ -169,22 +216,51 @@ impl Shell {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .line_clamp(2)
-                        .child(format!("{} wants to use this browser", joining.name)),
+                        .child(
+                            div()
+                                .line_clamp(2)
+                                .child(format!("{} wants to use this browser", joining.name)),
+                        )
+                        .when_some(joining.project.clone(), |text, project| {
+                            text.child(
+                                div()
+                                    .text_sm()
+                                    .truncate()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .debug_selector(|| "join-project".to_owned())
+                                    .child(format!("Project: {project}")),
+                            )
+                        }),
                 )
-                .child(button("deny-join", "Deny", false))
+                .child(button("deny-join", "Deny", false, None))
+                .when(joining.project.is_some(), |prompt| {
+                    prompt.child(
+                        div()
+                            .flex_shrink_0()
+                            .debug_selector(|| "allow-join-project".to_owned())
+                            .child(button(
+                                "allow-join-project",
+                                "Always for this project",
+                                true,
+                                Some(JoinScope::Project),
+                            )),
+                    )
+                })
                 .child(
                     div()
                         .flex_shrink_0()
                         .debug_selector(|| "allow-join".to_owned())
-                        .child(button("allow-join", "Allow", true).primary()),
+                        .child(
+                            button("allow-join", allow_label(self.pairing.profile), true, None)
+                                .primary(),
+                        ),
                 ),
         )
     }
 
     /// A short line naming the agent that joined; it asks nothing.
     pub(super) fn join_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (_, name) = self.pairing.joined.as_ref()?;
+        let (_, notice) = self.pairing.joined.as_ref()?;
         Some(
             div()
                 .flex_shrink_0()
@@ -197,7 +273,7 @@ impl Shell {
                 .bg(cx.theme().muted)
                 .text_color(cx.theme().muted_foreground)
                 .debug_selector(|| "joined-notice".to_owned())
-                .child(format!("{name} joined this browser")),
+                .child(notice.clone()),
         )
     }
 
@@ -252,8 +328,14 @@ impl Shell {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .child(entry.name.clone()),
+                                        .child(div().truncate().child(entry.name.clone()))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .truncate()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(grant_lasts(entry)),
+                                        ),
                                 )
                                 .child(
                                     Button::new(format!("revoke-{grant}"))
@@ -269,6 +351,21 @@ impl Shell {
     }
 }
 
+/// The allow button's label: in a profile window it lasts this time.
+fn allow_label(profile: bool) -> &'static str {
+    if profile { "Allow this time" } else { "Allow" }
+}
+
+/// How long an approved agent may stay, for the approved-agents list.
+fn grant_lasts(entry: &GrantEntry) -> String {
+    match (entry.scope, entry.project.as_deref()) {
+        (Some(JoinScope::Project), Some(project)) => format!("Always for {project}"),
+        (Some(JoinScope::ThisTime), Some(project)) => format!("This time, for {project}"),
+        (Some(JoinScope::ThisTime), None) => "This time".into(),
+        _ => "Until revoked".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +376,7 @@ mod tests {
         ui.update(PairingUpdate::Requested {
             request: 3,
             name: "agent".into(),
+            project: None,
         });
         ui.pending[0].answering = true;
         let shown = ui.update(PairingUpdate::AnswerFailed {
@@ -292,13 +390,40 @@ mod tests {
     #[test]
     fn a_join_notice_clears_only_itself() {
         let mut ui = PairingUi::default();
-        ui.update(PairingUpdate::Joined("first".into()));
+        let joined = |name: &str, project: Option<&str>| PairingUpdate::Joined {
+            name: name.into(),
+            project: project.map(str::to_owned),
+        };
+        ui.update(joined("first", None));
         let first = ui.joined_notice().unwrap();
-        ui.update(PairingUpdate::Joined("second".into()));
+        ui.update(joined("second", Some("/work/app")));
         ui.clear_joined(first);
-        assert_eq!(ui.joined.as_ref().map(|(_, n)| n.as_str()), Some("second"));
+        assert_eq!(
+            ui.joined.as_ref().map(|(_, n)| n.as_str()),
+            Some("second joined this browser for /work/app")
+        );
         ui.clear_joined(ui.joined_notice().unwrap());
         assert!(ui.joined.is_none());
+    }
+
+    #[test]
+    fn the_agent_list_says_how_long_each_grant_lasts() {
+        let entry = |scope, project: Option<&str>| GrantEntry {
+            grant: "g1".into(),
+            name: "agent".into(),
+            scope,
+            project: project.map(str::to_owned),
+        };
+        let project = Some(JoinScope::Project);
+        let this_time = Some(JoinScope::ThisTime);
+        assert_eq!(grant_lasts(&entry(project, Some("/p"))), "Always for /p");
+        assert_eq!(grant_lasts(&entry(this_time, None)), "This time");
+        assert_eq!(
+            grant_lasts(&entry(this_time, Some("/p"))),
+            "This time, for /p"
+        );
+        assert_eq!(grant_lasts(&entry(None, Some("/p"))), "Until revoked");
+        assert_eq!(allow_label(true), "Allow this time");
     }
 
     #[test]
