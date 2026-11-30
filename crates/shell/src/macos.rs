@@ -1252,7 +1252,9 @@ impl Shell {
                     self.send(Command::KeepSelection(previous), cx);
                     return;
                 }
+                // Settings and History cover the page the agent's tab needs.
                 self.settings = None;
+                self.history = None;
                 self.stop_watching(cx);
                 frame
             }
