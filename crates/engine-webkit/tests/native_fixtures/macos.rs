@@ -26,6 +26,8 @@ mod parity;
 mod picker;
 #[path = "pointer.rs"]
 mod pointer;
+#[path = "sign_in.rs"]
+mod sign_in;
 
 pub(super) fn run() {
     // A timeout on the async task alone cannot catch an AppKit call that
@@ -75,6 +77,7 @@ pub(super) fn run() {
         picker::exercise_picks(mtm, &runtime, &run_loop);
         pointer::exercise_pointer(mtm, &runtime, &run_loop);
         keys::exercise_keys(mtm, &runtime, &run_loop);
+        sign_in::exercise_sign_in(mtm, &runtime, &run_loop);
         exercise_host(mtm, &runtime, &run_loop);
         a_crashed_page_takes_its_dialog_with_it(mtm, &runtime, &run_loop);
         run_on_worker(

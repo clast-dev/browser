@@ -54,6 +54,67 @@ pub struct Login {
     pub username: String,
 }
 
+/// After the person signs in, the app offers to save the login, or to
+/// update the password it holds for it. The password stays in this offer
+/// until the person answers.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SaveOffer {
+    pub login: Login,
+    pub password: String,
+    /// The site already has a different password for this username.
+    pub update: bool,
+}
+
+impl SaveOffer {
+    /// The offer for a sign-in at `origin`, given the password saved for
+    /// that username (`saved`). None for a sign-in with no username, on a
+    /// page that is not HTTP or HTTPS, or whose password is already saved.
+    pub fn new(
+        origin: &str,
+        username: &str,
+        password: &str,
+        saved: impl FnOnce(&Login) -> Option<String>,
+    ) -> Option<SaveOffer> {
+        if username.is_empty() || password.is_empty() {
+            return None;
+        }
+        let login = Login {
+            site: Site::parse(origin)?,
+            username: username.to_owned(),
+        };
+        let update = match saved(&login) {
+            Some(saved) if saved == password => return None,
+            Some(_) => true,
+            None => false,
+        };
+        Some(SaveOffer {
+            login,
+            password: password.to_owned(),
+            update,
+        })
+    }
+
+    /// The question the offer asks.
+    pub fn question(&self) -> String {
+        let Login { site, username } = &self.login;
+        if self.update {
+            format!("Update the saved password for {username} on {site}?")
+        } else {
+            format!("Save the password for {username} on {site}?")
+        }
+    }
+}
+
+/// Hides the password.
+impl fmt::Debug for SaveOffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaveOffer")
+            .field("login", &self.login)
+            .field("update", &self.update)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What the Settings Passwords section shows, for native checks.
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
@@ -89,6 +150,44 @@ mod tests {
         assert_eq!(
             Site::parse("http://localhost:80/").unwrap().to_string(),
             "http://localhost"
+        );
+    }
+
+    fn offer(origin: &str, username: &str, saved: Option<&str>) -> Option<SaveOffer> {
+        SaveOffer::new(origin, username, "hunter2", |_| saved.map(str::to_owned))
+    }
+
+    #[test]
+    fn offers_to_save_a_new_login() {
+        let offer = offer("https://example.com", "ada", None).unwrap();
+        assert!(!offer.update);
+        assert_eq!(offer.login.username, "ada");
+        assert_eq!(offer.password, "hunter2");
+        assert_eq!(
+            offer.question(),
+            "Save the password for ada on https://example.com?"
+        );
+        assert!(!format!("{offer:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn offers_to_update_a_changed_password() {
+        let offer = offer("https://example.com", "ada", Some("old")).unwrap();
+        assert!(offer.update);
+        assert_eq!(
+            offer.question(),
+            "Update the saved password for ada on https://example.com?"
+        );
+    }
+
+    #[test]
+    fn offers_nothing_for_a_saved_or_unusable_sign_in() {
+        assert_eq!(offer("https://example.com", "ada", Some("hunter2")), None);
+        assert_eq!(offer("https://example.com", "", None), None);
+        assert_eq!(offer("file://", "ada", None), None);
+        assert_eq!(
+            SaveOffer::new("https://example.com", "ada", "", |_| None),
+            None
         );
     }
 

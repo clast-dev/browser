@@ -183,6 +183,12 @@ impl LoginStore {
 
     /// The password of `login`. Settings has macOS confirm the person first.
     pub fn password(&self, login: &Login) -> Result<String, String> {
+        self.saved(login)?.ok_or_else(|| failure(NOT_FOUND))
+    }
+
+    /// The password of `login`, or `None` when no such login is saved. The
+    /// app reads it to tell a new sign-in from one it already holds.
+    pub fn saved(&self, login: &Login) -> Result<Option<String>, String> {
         // SAFETY: as in `item`; kSecReturnData asks for the item's NSData.
         let extra = unsafe { [(kSecReturnData, kCFBooleanTrue)] };
         let query = self.item(login, &extra);
@@ -190,11 +196,16 @@ impl LoginStore {
         // SAFETY: on success the Copy function transfers ownership of the
         // CFData, which bridges to NSData.
         let status = unsafe { SecItemCopyMatching(Retained::as_ptr(&query).cast(), &mut data) };
+        if status == NOT_FOUND {
+            return Ok(None);
+        }
         checked(status)?;
         // SAFETY: a successful status leaves an owned NSData in `data`.
         let data: Retained<NSData> =
             unsafe { Retained::from_raw(data.cast()) }.ok_or("Keychain returned no password.")?;
-        String::from_utf8(data.to_vec()).map_err(|_| "The saved password is not text.".into())
+        String::from_utf8(data.to_vec())
+            .map(Some)
+            .map_err(|_| "The saved password is not text.".into())
     }
 
     /// Renames `login`'s username and, when given, replaces its password.

@@ -2,8 +2,8 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-use clast_browser_engine::Engine;
-use clast_browser_engine_webkit::{Backstage, StoreId, WebKitEngine, inspector};
+use clast_browser_engine::{Engine, TabId};
+use clast_browser_engine_webkit::{Backstage, SignIn, StoreId, WebKitEngine, inspector};
 use clast_browser_sdk::{Tab, host::Host};
 use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
@@ -33,6 +33,9 @@ pub enum ViewEvent {
     /// instant given. Ignore it after that instant, or to keep showing what
     /// the person chose.
     Select(Tab, std::time::Instant),
+    /// The person signed in on the tab's page (#102), for the app to offer
+    /// saving the login. It never reaches the service.
+    SignedIn(Tab, SignIn),
 }
 
 /// Navigation initiated by the person using a live native view.
@@ -50,6 +53,7 @@ pub struct AppKitHost {
     requests: mpsc::Sender<ViewWork>,
     events: Option<broadcast::Receiver<ViewEvent>>,
     task: tokio::task::JoinHandle<clast_browser_sdk::Result<()>>,
+    sign_ins: tokio::task::JoinHandle<()>,
     workspace: Option<String>,
     store: Option<StoreId>,
 }
@@ -121,14 +125,17 @@ impl AppKitHost {
             let workspace = calls.workspace().map(str::to_owned);
             let (events, receiver) = broadcast::channel(64);
             let _ = events.send(ViewEvent::Attached);
-            let views = Arc::new(HostedViews::new(context, events, state_dir));
+            let sign_ins = context.sign_ins();
+            let views = Arc::new(HostedViews::new(context, events.clone(), state_dir));
             let (requests, local) = mpsc::channel(8);
             let task = tokio::spawn(views.clone().serve(calls, sender, local));
+            let sign_ins = tokio::spawn(relay_sign_ins(sign_ins, Arc::downgrade(&views), events));
             Ok(Self {
                 views: Arc::downgrade(&views),
                 requests,
                 events: Some(receiver),
                 task,
+                sign_ins,
                 workspace,
                 store,
             })
@@ -335,6 +342,28 @@ impl AppKitHost {
 impl Drop for AppKitHost {
     fn drop(&mut self) {
         self.task.abort();
+        self.sign_ins.abort();
+    }
+}
+
+/// Hand the person's sign-ins to the app as [`ViewEvent::SignedIn`], under
+/// the service tab whose view they happened in.
+async fn relay_sign_ins(
+    mut sign_ins: broadcast::Receiver<(TabId, SignIn)>,
+    views: Weak<HostedViews>,
+    events: broadcast::Sender<ViewEvent>,
+) {
+    loop {
+        let (page, sign_in) = match sign_ins.recv().await {
+            Ok(sign_in) => sign_in,
+            // A missed sign-in only misses its offer.
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let Some(views) = views.upgrade() else { return };
+        if let Some(tab) = views.service_tab(&page) {
+            let _ = events.send(ViewEvent::SignedIn(Tab(tab), sign_in));
+        }
     }
 }
 

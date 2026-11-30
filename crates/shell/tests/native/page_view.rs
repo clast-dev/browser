@@ -501,6 +501,7 @@ async fn serve_fixtures() -> Fixtures {
                         "<!doctype html><title>Page A</title><a id='next' href='/b'>Page B</a>"
                     }
                     Some("/b") => "<!doctype html><title>Page B</title><h1>Page B</h1>",
+                    Some("/sign-in") => include_str!("../../../../fixtures/sign-in.html"),
                     // One flat pad at the viewport's origin that counts its clicks.
                     Some("/pad") => concat!(
                         "<!doctype html><title>Pad</title><style>body { margin: 0 } ",
@@ -1298,6 +1299,98 @@ fn tab_control(chrome: &NSView) {
 
 /// #823: an agent's claim on a tab's notes shows a badge naming it, in the
 /// sidebar and the rail, until it releases them.
+/// A sign-in on the window's tab asks to save the login (#102); Not now
+/// drops the offer without touching the Keychain.
+async fn a_sign_in_offers_to_save_the_login(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    fixtures: &Fixtures,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let token = cx.read_entity(shell, |shell, _| {
+        shell.workspace_token().unwrap().to_owned()
+    });
+    let url = fixtures.url("sign-in");
+    let (agent, tab) = runtime
+        .spawn(async move {
+            let mut agent = Client::connect(socket, &token).await.unwrap();
+            let tab = agent.open_tab(Some(&url)).await.unwrap();
+            agent.select_tab(&tab).await.unwrap();
+            (agent, tab)
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the sign-in page to show", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let active = shell.frame().active()?;
+            (active.tab == tab && active.title == "Sign in").then_some(())
+        })
+    })
+    .await;
+    let target = tab.clone();
+    let mut agent = runtime
+        .spawn(async move {
+            let mut agent = agent;
+            let snapshot = agent.snapshot(&target).await.unwrap();
+            let email = snapshot_ref(&snapshot, "textbox \"Email\"").to_owned();
+            let password = snapshot_ref(&snapshot, "textbox \"Password\"").to_owned();
+            agent
+                .fill(&target, &email, "ada@example.com")
+                .await
+                .unwrap();
+            agent.fill(&target, &password, "hunter2").await.unwrap();
+            agent
+                .press(&target, Some(&password), "Enter")
+                .await
+                .unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    let question = wait_for(cx, "the offer to save the login", |cx| {
+        cx.read_entity(shell, |shell, _| shell.save_offer())
+    })
+    .await;
+    assert_eq!(
+        question,
+        format!(
+            "Save the password for ada@example.com on {}?",
+            fixtures.base
+        )
+    );
+    let native = window
+        .update(cx, |_, window, _| {
+            Retained::<NSView>::from(chrome(window)).window().unwrap()
+        })
+        .unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    capture(&native, "save-login-offer");
+    shell.update(cx, |shell, cx| shell.decline_save_offer(cx));
+    assert_eq!(cx.read_entity(shell, |shell, _| shell.save_offer()), None);
+
+    let closing = tab.clone();
+    runtime
+        .spawn(async move { agent.close_tab(&closing).await.unwrap() })
+        .await
+        .unwrap();
+    wait_for(cx, "the sign-in tab to close", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            shell
+                .frame()
+                .tabs()
+                .iter()
+                .all(|t| t.tab != tab)
+                .then_some(())
+        })
+    })
+    .await;
+    println!("ok a_sign_in_offers_to_save_the_login");
+}
+
 async fn claimed_notes_show_their_holder(
     cx: &mut AsyncApp,
     window: ShellWindow,
@@ -2692,6 +2785,8 @@ async fn check_shell_page(
     native_picker_queues_a_note_and_draws_its_marker(cx, window, &shell, &fixtures).await;
     notes_follow_the_active_tab(cx, window, &shell, &fixtures, socket.clone(), runtime).await;
     sidebar_collapses_to_a_rail(cx, window, &shell).await;
+    a_sign_in_offers_to_save_the_login(cx, window, &shell, &fixtures, socket.clone(), runtime)
+        .await;
     claimed_notes_show_their_holder(cx, window, &shell, socket.clone(), runtime).await;
     agent_cursor_follows_the_agents_pointer(cx, window, &shell, &fixtures, socket.clone(), runtime)
         .await;
