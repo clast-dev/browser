@@ -234,6 +234,14 @@ impl Shell {
         let Some((browser, directory)) = import.selected(cx) else {
             return;
         };
+        // Named in the result, which outlives the pickers when Settings reopens.
+        let name = import
+            .sources
+            .iter()
+            .flat_map(|source| &source.profiles)
+            .find(|profile| profile.directory == directory)
+            .map_or_else(String::new, |profile| profile.name.clone());
+        let source = format!("{} · {name}", browser.label());
         let runtime = &cx.global::<Installed>().0;
         let task = runtime.spawn(profile::import_cookies(
             browser,
@@ -248,6 +256,9 @@ impl Shell {
             let result = task
                 .await
                 .unwrap_or_else(|_| Err("Cookie import stopped.".into()));
+            let result = result
+                .map(|summary| format!("{source}: {summary}"))
+                .map_err(|error| format!("{source}: {error}"));
             let _ = shell.update(cx, |shell, cx| {
                 shell.cookie_import = CookieImport {
                     busy: false,

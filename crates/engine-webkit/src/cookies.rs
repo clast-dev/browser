@@ -11,7 +11,7 @@ use objc2_foundation::{
     NSHTTPCookieExpires, NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookieSameSitePolicy,
     NSHTTPCookieSecure, NSHTTPCookieValue, NSString, ns_string,
 };
-use objc2_web_kit::{WKHTTPCookieStore, WKWebsiteDataStore};
+use objc2_web_kit::WKWebsiteDataStore;
 use tokio::sync::oneshot;
 
 use crate::{StoreId, lifecycle};
@@ -59,12 +59,14 @@ pub async fn write_cookies(store: StoreId, cookies: Vec<StoreCookie>) -> Result<
         // SAFETY: the store is accessed on AppKit.
         let store = unsafe { data.httpCookieStore() };
         let cookies = expected.values().cloned().collect::<Vec<_>>();
+        // The blocks hold the data store, not just its cookie store: a cookie
+        // store alone lets the data store go when its last window closes.
         let done = {
-            let store = store.clone();
+            let data = data.clone();
             let result = Cell::new(Some((expected, reply)));
             RcBlock::new(move || {
                 if let Some((expected, reply)) = result.take() {
-                    confirm(&store, expected, reply);
+                    confirm(data.clone(), expected, reply);
                 }
             })
         };
@@ -167,12 +169,15 @@ fn key(cookie: &NSHTTPCookie) -> (String, String, String) {
 }
 
 fn confirm(
-    store: &WKHTTPCookieStore,
+    data: Retained<WKWebsiteDataStore>,
     expected: HashMap<(String, String, String), Retained<NSHTTPCookie>>,
     reply: oneshot::Sender<Result<usize>>,
 ) {
+    // SAFETY: the store is accessed on AppKit.
+    let store = unsafe { data.httpCookieStore() };
     let result = Cell::new(Some((expected, reply)));
     let done = RcBlock::new(move |actual: NonNull<NSArray<NSHTTPCookie>>| {
+        let _data = &data;
         let Some((mut expected, reply)) = result.take() else {
             return;
         };

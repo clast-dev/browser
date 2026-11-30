@@ -199,7 +199,10 @@ async fn import_from_settings(cx: &mut AsyncApp, shell: &Entity<Shell>) {
         if let Some(result) =
             cx.read_entity(shell, |shell, _| shell.cookie_import_result().cloned())
         {
-            assert_eq!(result.unwrap(), "Imported 3. Skipped 1 (1 partitioned).");
+            assert_eq!(
+                result.unwrap(),
+                "Google Chrome · Personal: Imported 3. Skipped 1 (1 partitioned)."
+            );
             return;
         }
         cx.background_executor()

@@ -177,7 +177,7 @@ pub fn cookies(
     let mut statement = db
         .prepare(&format!(
             "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, \
-             is_httponly, samesite, is_persistent, {partition} FROM cookies"
+             is_httponly, samesite, is_persistent, {partition} FROM cookies ORDER BY rowid"
         ))
         .map_err(sqlite)?;
     let mut rows = statement.query([]).map_err(sqlite)?;
