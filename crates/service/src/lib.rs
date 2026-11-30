@@ -1842,8 +1842,9 @@ impl<E: Engine> Service<E> {
         };
         // A grant revoked between the lookup and here has no watch left.
         // Held while the connection lasts: "this time" grants count it.
+        let (idle, max) = *lock(&self.this_time);
         let held = match &grant {
-            Grant::Workspace(w, Access::Paired(id)) => match w.pairing.hold(id) {
+            Grant::Workspace(w, Access::Paired(id)) => match w.pairing.hold(id, idle, max) {
                 Some(held) => Some(held),
                 None => return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await,
             },
@@ -5129,7 +5130,8 @@ impl<E: Engine> Service<E> {
 
     /// How long a "this time" join grant may sit with no connection
     /// holding it (2 minutes unless set), and how long it lasts at most
-    /// (24 hours unless set). Applies to grants issued after the call.
+    /// (24 hours unless set). Set it before issuing grants: timers keep
+    /// the limits of their grant's issue.
     pub fn set_this_time_limits(&self, idle: Duration, max: Duration) {
         *lock(&self.this_time) = (idle, max);
     }
