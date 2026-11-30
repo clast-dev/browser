@@ -5455,7 +5455,7 @@ async fn a_takeover_mid_drag_releases_the_button_and_interrupts_the_drag() {
         .await
         .unwrap();
     let tab = agent
-        .open_tab(Some(&format!("{base}/pointer.html")))
+        .open_tab(Some(&format!("{base}/pointer.html#title-on-press")))
         .await
         .unwrap();
     let snap = agent.snapshot(&tab).await.unwrap().content.text;
@@ -5477,7 +5477,18 @@ async fn a_takeover_mid_drag_releases_the_button_and_interrupts_the_drag() {
             .pointer(&drag_tab, &drag_board, drag, Origin::Content, Unit::Frac)
             .await
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The takeover lands once the page has seen the pressed button move. A
+    // fixed wait could end before the press under load, and the takeover
+    // then stopped the drag at its first hover, with no rectangle (#137).
+    // The fixture marks the press in its title: a snapshot would wait for
+    // the drag to end, tab info does not.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while person.tab_info(&tab).await.unwrap().title.text != "Pointer pressed" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the drag pressed");
     person.take_over(&tab).await.unwrap();
 
     let err = dragging
@@ -5492,6 +5503,9 @@ async fn a_takeover_mid_drag_releases_the_button_and_interrupts_the_drag() {
         log.starts_with("rect ") && log.contains(" trusted"),
         "{log}"
     );
+    // Short of the path's end (285,173): the takeover released it, not the
+    // drag's own last step.
+    assert!(numbers(&log)[3] < 170.0, "{log}");
 }
 
 /// #817: a page that navigates to another document during a drag stops it

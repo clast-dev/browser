@@ -108,7 +108,11 @@
 		start.unpressed = !(e.buttons & 1);
 	});
 	board.addEventListener('pointermove', (e) => {
-		if (start && e.buttons === 1) say('move');
+		if (!start || e.buttons !== 1) return;
+		say('move');
+		// A drag holds the page, so a snapshot waits for it to end; a test
+		// that watches the drag reads the title from outside instead.
+		if (location.hash === '#title-on-press') document.title = 'Pointer pressed';
 	});
 	board.addEventListener('pointerup', (e) => {
 		if (!start) return;
