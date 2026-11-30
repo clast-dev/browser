@@ -187,6 +187,19 @@ pub(super) fn run() {
         &runtime,
         sdk_select_option_reaches_the_hosted_view(&mut clients, &tab),
     );
+    let tab = drive(
+        &runtime,
+        clients
+            .app
+            .open_tab(Some(&fixture_page("parity/password.html"))),
+    )
+    .unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(
+        &runtime,
+        sdk_fill_never_returns_a_password(&mut clients, &tab),
+    );
+    println!("sdk_fill_never_returns_a_password passed");
     println!("sdk_select_option_reaches_the_hosted_view passed");
     let tab = drive(
         &runtime,
@@ -585,6 +598,29 @@ async fn sdk_press_and_fill_reach_the_hosted_view(clients: &mut Clients, tab: &T
         after.content.text
     );
     clients.app.close_tab(&tab).await.unwrap();
+}
+
+/// #148: what the SDK receives from `fill` on a hosted WebKit tab never
+/// holds the person's password, even when the page refuses the edit, while
+/// an ordinary field still reads back.
+async fn sdk_fill_never_returns_a_password(clients: &mut Clients, tab: &Tab) {
+    let snapshot = clients.agent.snapshot(tab).await.unwrap().content.text;
+    let field = |name: &str| {
+        snapshot
+            .lines()
+            .find(|line| line.contains(&format!("\"{name}\"")))
+            .and_then(|line| line.split_once("[ref="))
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(r, _)| r.to_owned())
+            .unwrap_or_else(|| panic!("no {name} field: {snapshot}"))
+    };
+    for name in ["Kept password", "Focus password", "Shown password"] {
+        let value = clients.agent.fill(tab, &field(name), "x").await.unwrap();
+        assert_eq!(value.text, "", "{name}");
+    }
+    let value = clients.agent.fill(tab, &field("Nickname"), "Ada").await;
+    assert_eq!(value.unwrap().text, "Ada");
+    clients.app.close_tab(tab).await.unwrap();
 }
 
 /// #947: the real host declares `select_option` and `paste`, so they reach

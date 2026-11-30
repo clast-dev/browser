@@ -399,7 +399,8 @@ async fn click_through<C: Context>(context: &C, tab: &TabId, fixture: &Fixture) 
 
 /// Asserts that fill never returns a password field's value: not the
 /// person's password a page kept by refusing the edit, and not after the
-/// page turned the field into a text field. Other fields still read back.
+/// page turned the field into a text field, on focus or after an edit.
+/// Other fields still read back.
 async fn assert_fill_hides_passwords<C: Context>(
     engine: &str,
     context: &C,
@@ -422,6 +423,7 @@ async fn assert_fill_hides_passwords<C: Context>(
         ("Kept password", "agent text"),
         ("Kept password", ""),
         ("New password", "agent text"),
+        ("Focus password", "agent text"),
         // The first fill turns it into a text field holding the password.
         ("Shown password", "agent text"),
         ("Shown password", "agent text"),

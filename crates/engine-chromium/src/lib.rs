@@ -130,10 +130,20 @@ const CONNECTED_CHECK: &str = "function () {
     return this.isConnected ? 'connected' : 'detached';
 }";
 
+/// Run on a field in an isolated world before fill focuses it: marks a
+/// password field, so that a focus handler that shows the password as text
+/// does not make fill read it back. The mark lives as long as the tab's
+/// isolated world.
+const MARK_PASSWORD: &str = "function () {
+    if (this instanceof HTMLInputElement && this.type === 'password') {
+        (globalThis.__clastPasswords ??= new WeakSet()).add(this);
+    }
+}";
+
 /// Run on a focused element in an isolated world: selects all of its text
 /// so that the next insert replaces it. `ok`, `password` for a field that
-/// is or was a password field when fill selected it, or why it takes no
-/// text. The mark lives as long as the tab's isolated world.
+/// is or was a password field (see [`MARK_PASSWORD`]), or why it takes no
+/// text.
 const FILL_SELECT: &str = "function () {
     if (!this.isConnected) return 'detached';
     const textual = ['text', 'search', 'url', 'tel', 'email', 'password', 'number'];
@@ -3472,11 +3482,13 @@ impl Context for ChromiumContext {
         let revision = tab.revision.get();
         let node = self.element(&tab, r).await?;
         tab.mark_input();
-        self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
-            .await?;
         let group = "clast-fill";
         let value = async {
             let object = self.isolated_element(&tab, r, node, group).await?;
+            self.on_isolated(&tab, &object, MARK_PASSWORD, json!([]))
+                .await?;
+            self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
+                .await?;
             let selected = self
                 .on_isolated(&tab, &object, FILL_SELECT, json!([]))
                 .await?;

@@ -604,7 +604,8 @@ pub enum HostResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         test_id: Option<String>,
     },
-    /// Answers [`HostOp::Fill`]: the value the field then holds.
+    /// Answers [`HostOp::Fill`]: the value the field then holds, empty for a
+    /// password field.
     Filled {
         value: String,
     },
@@ -3172,6 +3173,7 @@ pub enum Reply {
         popup: Popup,
     },
     /// The field's value after [`Op::Fill`]; the page may have changed it.
+    /// Empty for a password field.
     Filled {
         value: Untrusted,
     },

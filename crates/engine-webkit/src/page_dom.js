@@ -410,6 +410,11 @@
 		const [ref, text] = argument;
 		const node = state.nodes.get(ref);
 		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
+		// Before scroll and focus run page handlers, which may show a password
+		// field's password as text: the 'value' readback then still hides it.
+		if ((operation === 'reach' || operation === 'fill') && isPassword(node)) {
+			(state.passwords ??= new WeakSet()).add(node);
+		}
 		node.scrollIntoView?.(instantScroll);
 		const box = node.getBoundingClientRect();
 		if (!box.width || !box.height || getComputedStyle(node).visibility !== 'visible') {
@@ -454,7 +459,6 @@
 		}
 		if (operation === 'focus') return JSON.stringify({ status: 'ok' });
 		if (operation === 'fill') {
-			if (isPassword(node)) (state.passwords ??= new WeakSet()).add(node);
 			const textual = ['text', 'search', 'url', 'tel', 'email', 'password', 'number'];
 			if (
 				node instanceof HTMLTextAreaElement ||
