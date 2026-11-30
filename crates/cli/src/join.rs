@@ -62,7 +62,10 @@ pub(crate) async fn shell_token(endpoint: &Endpoint, name: &str) -> Result<Optio
         })
     })?;
     eprintln!("clast-browser: joining the Clast Browser window; allow it there if it asks");
-    let grant = pairing.request_join(&shell.workspace, name).await?;
+    let project = Client::working_project();
+    let grant = pairing
+        .request_join_from(&shell.workspace, name, project.as_deref())
+        .await?;
     if let Some(file) = &file
         && let Err(e) = keep(file, &grant.token)
     {

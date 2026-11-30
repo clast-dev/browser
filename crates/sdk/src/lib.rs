@@ -32,11 +32,11 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 pub use clast_browser_protocol::{
     Area, Bounds, Condition, ConsoleLog, ConsoleMessage, Contributor, Dialog, DialogKind,
     ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep, GrantEntry,
-    JoinEnd, Joinable, Level, LoadState, LoadTimings, LongTask, MAX_EXTRACT_BYTES, MAX_SLEEP_MS,
-    MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer, NoteImage, NoteMarkers,
-    NoteStatus, Notice, Provenance, Recording, ResponseBody, Role, SessionInfo, SessionState,
-    Snapshot, SnapshotScope, Step, Target, TraceSummary, Untrusted, Usage, WORKFLOW_DEADLINE_MS,
-    WorkflowReport, WorkflowStep, WorkspaceEngine, same_page,
+    JoinEnd, JoinScope, Joinable, Level, LoadState, LoadTimings, LongTask, MAX_EXTRACT_BYTES,
+    MAX_SLEEP_MS, MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer, NoteImage,
+    NoteMarkers, NoteStatus, Notice, Provenance, Recording, ResponseBody, Role, SessionInfo,
+    SessionState, Snapshot, SnapshotScope, Step, Target, TraceSummary, Untrusted, Usage,
+    WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, same_page,
 };
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
@@ -795,9 +795,22 @@ impl Client {
     /// Pairing only: asks the person to let `name` join `workspace`, and
     /// waits for the answer (at most about 60 s).
     pub async fn request_join(&mut self, workspace: &str, name: &str) -> Result<JoinGrant> {
+        self.request_join_from(workspace, name, None).await
+    }
+
+    /// [`Self::request_join`], reporting the agent's `project` path: the
+    /// person can approve it "always for this project", and a later request
+    /// from the same project then joins with no prompt.
+    pub async fn request_join_from(
+        &mut self,
+        workspace: &str,
+        name: &str,
+        project: Option<&str>,
+    ) -> Result<JoinGrant> {
         let op = Op::RequestJoin {
             workspace: workspace.to_owned(),
             name: name.to_owned(),
+            project: project.map(str::to_owned),
         };
         match self.request(op).await? {
             Reply::Joined {
@@ -813,11 +826,41 @@ impl Client {
         }
     }
 
+    /// This process's working directory as the project a join request
+    /// reports ([`Self::request_join_from`]); `None` when it is unreadable,
+    /// not UTF-8, or longer than a project may be.
+    pub fn working_project() -> Option<String> {
+        let dir = std::env::current_dir()
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok()?;
+        let plain = !dir.chars().any(char::is_control) && dir.chars().count() <= 1024;
+        plain.then_some(dir)
+    }
+
     /// Host only: lets agents ask to join under `title`, or stops that
     /// with `None`, for as long as this connection lasts.
     pub async fn set_joinable(&mut self, title: Option<&str>) -> Result<()> {
         let title = title.map(str::to_owned);
-        self.done(Op::SetJoinable { title }).await
+        self.done(Op::SetJoinable {
+            title,
+            profile: false,
+        })
+        .await
+    }
+
+    /// Host only: [`Self::set_joinable`] for a window on the person's
+    /// profile. Every join asks the person, whatever
+    /// `sessions.auto_allow_join` says, and grants the person did not
+    /// approve that way end now.
+    pub async fn set_profile_joinable(&mut self, title: &str) -> Result<()> {
+        let title = Some(title.to_owned());
+        self.done(Op::SetJoinable {
+            title,
+            profile: true,
+        })
+        .await
     }
 
     /// Host only: the person focused the workspace's window.
@@ -827,7 +870,25 @@ impl Client {
 
     /// Host only: approves or denies an [`Event::JoinRequested`].
     pub async fn answer_join(&mut self, request: u64, allow: bool) -> Result<()> {
-        self.done(Op::AnswerJoin { request, allow }).await
+        let scope = None;
+        self.done(Op::AnswerJoin {
+            request,
+            allow,
+            scope,
+        })
+        .await
+    }
+
+    /// Host only: approves an [`Event::JoinRequested`] for `scope`.
+    /// [`JoinScope::Project`] needs a request that reported a project.
+    pub async fn allow_join(&mut self, request: u64, scope: JoinScope) -> Result<()> {
+        let scope = Some(scope);
+        self.done(Op::AnswerJoin {
+            request,
+            allow: true,
+            scope,
+        })
+        .await
     }
 
     /// Host only: approved grants that still work.

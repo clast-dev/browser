@@ -18,7 +18,7 @@ extended attributes, and with them the signature of the shell script
 `codesign --verify`. A Mach-O login launcher would remove that limit.
 
 Both download their pinned browser engine on first start; no engine ships in
-an asset. The Linux binary links the glibc of the `ubuntu-24.04` runner (2.39),
+an asset. The Linux binary links the glibc of the Ubuntu 24.04 runner (2.39),
 which the run's summary names. Linux arm64 and a standalone macOS CLI are not built
 yet: neither has a native test run behind it.
 
@@ -44,8 +44,8 @@ way. To retry after a failed run, delete the tag and draft it left behind.
 ## What a run checks
 
 1. It runs from `main` only, one release at a time, and only on fresh
-   GitHub-hosted runners: never on the self-hosted runners that run pull
-   requests.
+   ephemeral Blacksmith runners: never on the self-hosted runners that run
+   pull requests.
 2. The tag and any release (draft included) with that name must not exist;
    the tag is created through the API, so one created meanwhile fails the run
    instead of moving the release to another commit.
@@ -92,6 +92,8 @@ has never been exercised here.
 
 ## Cost
 
-The macOS job runs on a GitHub-hosted `macos-15` runner. While the repository
-is private, its minutes count against the account's Actions allowance at the
-macOS rate; public repositories run it free.
+Every job runs on Blacksmith (the `blacksmith-sh` app is installed for all
+`clast-dev` repositories), so a run spends no GitHub Actions minutes. The macOS
+job uses `blacksmith-6vcpu-macos-15` (Apple M4); the Linux build uses
+`blacksmith-4vcpu-ubuntu-2404`. Blacksmith bills per runner type beyond its
+monthly free minutes; a macOS build takes roughly 15–25 minutes.

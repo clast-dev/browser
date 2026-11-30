@@ -5,17 +5,28 @@
 //! Only host-token connections advertise, answer and revoke, so an agent
 //! never approves its own request. A request lives only while its asking
 //! connection waits, at most [`JOIN_TIMEOUT`] by default.
+//!
+//! A window on the person's profile (#105) always asks, and its approvals
+//! carry a [`JoinScope`]: "this time" ends once no connection has held the
+//! grant for a while or after a day; "always for this project" lets a later
+//! request reporting the same project join with no prompt.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use clast_browser_protocol::settings::{Key, Parsed, Setting};
-use clast_browser_protocol::{ErrorBody, ErrorCode, Event, GrantEntry, JoinEnd};
+use clast_browser_protocol::{ErrorBody, ErrorCode, Event, GrantEntry, JoinEnd, JoinScope};
 use tokio::sync::{oneshot, watch};
 
 /// How long a person has to answer a join request.
 pub(crate) const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a "this time" grant lasts with no connection holding it.
+pub(crate) const THIS_TIME_IDLE: Duration = Duration::from_secs(2 * 60);
+
+/// The longest a "this time" grant lasts.
+pub(crate) const THIS_TIME_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Join requests a workspace holds at once; more answer `busy`.
 const MAX_PENDING: usize = 8;
@@ -25,6 +36,9 @@ const MAX_AUTO_GRANTS: usize = 64;
 
 /// Longest join name or window title, in characters.
 const MAX_LABEL: usize = 100;
+
+/// Longest project path, in characters.
+const MAX_PROJECT: usize = 1024;
 
 #[derive(Default)]
 pub(crate) struct Pairing {
@@ -36,20 +50,66 @@ struct State {
     /// The connection that made the workspace joinable, and the title it
     /// gave.
     advert: Option<(u64, String)>,
+    /// A window on the person's profile; once set, it stays.
+    profile: bool,
     focused_unix_ms: Option<u64>,
     next_request: u64,
-    /// Each waiting request's name and the channel its answer goes to.
-    pending: HashMap<u64, (String, oneshot::Sender<Answer>)>,
+    pending: HashMap<u64, Pending>,
     grants: HashMap<String, Issued>,
     /// Host connections subscribed to the workspace's events: the only
     /// ones that see a request.
     host_subscribers: usize,
 }
 
+/// A waiting request: who asks, and the channel its answer goes to.
+struct Pending {
+    name: String,
+    project: Option<String>,
+    answer: oneshot::Sender<Answer>,
+}
+
 struct Issued {
     name: String,
+    project: Option<String>,
+    /// `None`: until revoked.
+    scope: Option<JoinScope>,
+    /// Issued under the profile rule: in a profile window, by the person.
+    profile: bool,
     digest: [u8; 32],
     revoked: watch::Sender<bool>,
+    /// Wall-clock times: a Mac's monotonic clock stops while it sleeps,
+    /// and "this time" counts the hours the person lived through.
+    issued_at: SystemTime,
+    /// Connections holding the grant now.
+    held: usize,
+    /// When the last one let go; also set at issue.
+    idle_since: Option<SystemTime>,
+    /// Ticks whenever `held` changes, for the "this time" timer.
+    changed: watch::Sender<()>,
+}
+
+impl Issued {
+    fn new(
+        name: String,
+        project: Option<String>,
+        scope: Option<JoinScope>,
+        profile: bool,
+        digest: [u8; 32],
+    ) -> Self {
+        let now = SystemTime::now();
+        Self {
+            name,
+            project,
+            scope,
+            profile,
+            digest,
+            revoked: watch::channel(false).0,
+            issued_at: now,
+            held: 0,
+            idle_since: Some(now),
+            changed: watch::channel(()).0,
+        }
+    }
 }
 
 pub(crate) enum Answer {
@@ -92,8 +152,28 @@ impl Drop for Waiting<'_> {
         } else if let Ok(Answer::Allow { grant, .. }) = self.answer.try_recv() {
             // Approved, but the requester left before taking the token:
             // nobody holds it, so the grant ends. Its token can no longer
-            // connect ([`Pairing::watch`] finds nothing).
+            // connect ([`Pairing::hold`] finds nothing).
             st.grants.remove(&grant);
+        }
+    }
+}
+
+/// A connection holding a grant; dropping it lets go.
+pub(crate) struct Held<'a> {
+    pairing: &'a Pairing,
+    grant: String,
+    pub(crate) revoked: watch::Receiver<bool>,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut st = self.pairing.state();
+        if let Some(issued) = st.grants.get_mut(&self.grant) {
+            issued.held -= 1;
+            if issued.held == 0 {
+                issued.idle_since = Some(SystemTime::now());
+            }
+            issued.changed.send_replace(());
         }
     }
 }
@@ -111,8 +191,16 @@ impl Pairing {
     }
 
     /// Makes the workspace joinable through connection `conn`, or stops
-    /// that with `None`. Stopping ends pending requests.
-    pub(crate) fn set_advert(&self, conn: u64, title: Option<String>, send: &dyn Fn(Event)) {
+    /// that with `None`. Stopping ends pending requests. Marking it a
+    /// `profile` window ends every grant not issued under the profile rule
+    /// and returns their digests for the caller to forget.
+    pub(crate) fn set_advert(
+        &self,
+        conn: u64,
+        title: Option<String>,
+        profile: bool,
+        send: &dyn Fn(Event),
+    ) -> Vec<[u8; 32]> {
         let mut st = self.state();
         match title {
             Some(title) => st.advert = Some((conn, title)),
@@ -121,6 +209,24 @@ impl Pairing {
                 end_all(&mut st, send);
             }
         }
+        if !profile {
+            return Vec::new();
+        }
+        st.profile = true;
+        let ended: Vec<String> = st
+            .grants
+            .iter()
+            .filter(|(_, g)| !g.profile)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ended
+            .iter()
+            .filter_map(|id| st.grants.remove(id))
+            .map(|g| {
+                g.revoked.send_replace(true);
+                g.digest
+            })
+            .collect()
     }
 
     pub(crate) fn focus(&self, unix_ms: u64) {
@@ -151,27 +257,29 @@ impl Pairing {
     pub(crate) fn ask<'a>(
         &'a self,
         name: String,
+        project: Option<String>,
         send: &'a (dyn Fn(Event) + Sync),
     ) -> Result<Waiting<'a>, ErrorBody> {
-        check_label("a join name", &name)?;
+        check_request(&name, project.as_deref())?;
         let mut st = self.state();
-        if st.advert.is_none() {
-            return Err(not_joinable());
-        }
-        if st.host_subscribers == 0 {
-            return Err(body(
-                ErrorCode::HostGone,
-                "no host is listening for requests",
-            ));
-        }
+        check_listening(&st)?;
         if st.pending.len() >= MAX_PENDING {
             return Err(body(ErrorCode::Busy, "too many join requests are waiting"));
         }
         st.next_request += 1;
         let request = st.next_request;
         let (answer, waiting) = oneshot::channel();
-        st.pending.insert(request, (name.clone(), answer));
-        send(Event::JoinRequested { request, name });
+        let entry = Pending {
+            name: name.clone(),
+            project: project.clone(),
+            answer,
+        };
+        st.pending.insert(request, entry);
+        send(Event::JoinRequested {
+            request,
+            name,
+            project,
+        });
         Ok(Waiting {
             pairing: self,
             send,
@@ -180,43 +288,77 @@ impl Pairing {
         })
     }
 
-    /// Grants a join with no prompt (`sessions.auto_allow_join`), under the
-    /// same conditions as [`Pairing::ask`], and tells the host who joined.
+    /// Grants a join with no prompt when nobody needs to be asked: a
+    /// `project` the person approved "always" here, or `auto_allow`
+    /// (`sessions.auto_allow_join`) outside a profile window. Checks the
+    /// same conditions as [`Pairing::ask`] and tells the host who joined.
+    /// `None` when the person must be asked. Admitted under a project, it
+    /// replaces that project's grants no connection holds, so one project
+    /// joining again and again keeps one entry, and returns their digests
+    /// for the caller to forget.
     pub(crate) fn admit(
         &self,
         name: String,
+        project: Option<String>,
+        auto_allow: bool,
         approval: Approval,
         send: &dyn Fn(Event),
-    ) -> Result<(), ErrorBody> {
-        check_label("a join name", &name)?;
+    ) -> Result<Option<Vec<[u8; 32]>>, ErrorBody> {
+        check_request(&name, project.as_deref())?;
         let mut st = self.state();
-        if st.advert.is_none() {
-            return Err(not_joinable());
-        }
-        if st.host_subscribers == 0 {
-            return Err(body(
-                ErrorCode::HostGone,
-                "no host is listening for requests",
-            ));
-        }
+        check_listening(&st)?;
+        let profile = st.profile;
+        let matched = project.as_ref().filter(|p| {
+            st.grants.values().any(|g| {
+                g.scope == Some(JoinScope::Project)
+                    && g.profile == profile
+                    && g.project.as_ref() == Some(*p)
+            })
+        });
+        let scope = match matched {
+            Some(_) => Some(JoinScope::Project),
+            None if auto_allow && !profile => None,
+            None => return Ok(None),
+        };
+        let unheld: Vec<String> = match matched {
+            Some(p) => st
+                .grants
+                .iter()
+                .filter(|(_, g)| g.scope == scope && g.project.as_ref() == Some(p) && g.held == 0)
+                .map(|(id, _)| id.clone())
+                .collect(),
+            None => Vec::new(),
+        };
         // Nobody approves these one by one, so a looping client could
-        // otherwise grow the grant list without bound.
-        if st.grants.len() >= MAX_AUTO_GRANTS {
+        // otherwise grow the grant list without bound. Checked before any
+        // grant is replaced, so a refusal keeps the project's approval.
+        if st.grants.len() - unheld.len() >= MAX_AUTO_GRANTS {
             let e = "too many agents have joined; revoke some in Manage Approved Agents";
             return Err(body(ErrorCode::Busy, e));
         }
-        let issued = Issued {
-            name: name.clone(),
-            digest: approval.digest,
-            revoked: watch::channel(false).0,
-        };
+        let replaced: Vec<[u8; 32]> = unheld
+            .iter()
+            .filter_map(|id| st.grants.remove(id))
+            .map(|g| {
+                g.revoked.send_replace(true);
+                g.digest
+            })
+            .collect();
+        let issued = Issued::new(
+            name.clone(),
+            project.clone(),
+            scope,
+            profile,
+            approval.digest,
+        );
         st.grants.insert(approval.grant.clone(), issued);
         drop(st);
         send(Event::Joined {
             grant: approval.grant,
             name,
+            project,
         });
-        Ok(())
+        Ok(Some(replaced))
     }
 
     /// Ends a request that ran out of time. False when an answer won the
@@ -234,19 +376,41 @@ impl Pairing {
 
     /// The host's answer: an approval carries the grant to record and hand
     /// to the requester, `None` denies. On approval, true when the grant
-    /// was recorded, false when the requester had already left.
+    /// was recorded, false when the requester had already left. `scope`
+    /// absent means until revoked, or "this time" in a profile window.
     pub(crate) fn answer(
         &self,
         request: u64,
         approval: Option<Approval>,
+        scope: Option<JoinScope>,
         send: &dyn Fn(Event),
     ) -> Result<bool, ErrorBody> {
         let mut st = self.state();
-        let Some((name, pending)) = st.pending.remove(&request) else {
+        let Some(asked) = st.pending.get(&request) else {
             return Err(body(
                 ErrorCode::UnknownJoin,
                 "no pending join request has that id",
             ));
+        };
+        // Checked before the request is taken, so it stays answerable. A
+        // denial ignores the scope.
+        match scope.filter(|_| approval.is_some()) {
+            Some(JoinScope::Unknown) => {
+                return Err(body(ErrorCode::BadRequest, "unknown join scope"));
+            }
+            Some(JoinScope::Project) if asked.project.is_none() => {
+                let e = "the request reported no project; allow it this time instead";
+                return Err(body(ErrorCode::BadRequest, e));
+            }
+            _ => {}
+        }
+        let Some(Pending {
+            name,
+            project,
+            answer: pending,
+        }) = st.pending.remove(&request)
+        else {
+            unreachable!("found above under the same lock");
         };
         let Some(Approval {
             grant,
@@ -266,12 +430,9 @@ impl Pairing {
             send(Event::JoinEnded { request, reason });
             return Ok(false);
         };
-        let revoked = watch::channel(false).0;
-        let issued = Issued {
-            name,
-            digest,
-            revoked,
-        };
+        let profile = st.profile;
+        let scope = scope.or(profile.then_some(JoinScope::ThisTime));
+        let issued = Issued::new(name, project, scope, profile, digest);
         let answer = Answer::Allow {
             grant: grant.clone(),
             token,
@@ -290,10 +451,40 @@ impl Pairing {
         Ok(recorded)
     }
 
-    /// A receiver that turns true when grant `id` is revoked; `None` once
-    /// it is.
-    pub(crate) fn watch(&self, id: &str) -> Option<watch::Receiver<bool>> {
-        self.state().grants.get(id).map(|g| g.revoked.subscribe())
+    /// A connection holding grant `id`, with a receiver that turns true
+    /// when the grant ends; `None` once it has.
+    /// A "this time" grant past its end counts as ended even before its
+    /// timer removes it, given its limits `idle` and `max`.
+    pub(crate) fn hold(&self, id: &str, idle: Duration, max: Duration) -> Option<Held<'_>> {
+        let mut st = self.state();
+        let issued = st.grants.get_mut(id)?;
+        if this_time_end(issued, idle, max).is_some_and(|end| end <= SystemTime::now()) {
+            return None;
+        }
+        issued.held += 1;
+        issued.idle_since = None;
+        issued.changed.send_replace(());
+        Some(Held {
+            pairing: self,
+            grant: id.to_owned(),
+            revoked: issued.revoked.subscribe(),
+        })
+    }
+
+    /// For a "this time" grant: when it ends unless held again, given how
+    /// long it may sit unheld (`idle`) and last (`max`), and a receiver
+    /// that ticks when that may change. `None` for any other grant, or
+    /// once it has ended.
+    pub(crate) fn this_time(
+        &self,
+        id: &str,
+        idle: Duration,
+        max: Duration,
+    ) -> Option<(SystemTime, watch::Receiver<()>)> {
+        let st = self.state();
+        let issued = st.grants.get(id)?;
+        let end = this_time_end(issued, idle, max)?;
+        Some((end, issued.changed.subscribe()))
     }
 
     pub(crate) fn name(&self, id: &str) -> Option<String> {
@@ -308,21 +499,55 @@ impl Pairing {
             .map(|(id, g)| GrantEntry {
                 grant: id.clone(),
                 name: g.name.clone(),
+                scope: g.scope,
+                project: g.project.clone(),
             })
             .collect();
         grants.sort_by(|a, b| a.grant.cmp(&b.grant));
         grants
     }
 
-    /// Ends grant `id`: returns its token's digest for the caller to
-    /// forget, and closes its connections.
-    pub(crate) fn revoke(&self, id: &str) -> Result<[u8; 32], ErrorBody> {
-        let issued = self.state().grants.remove(id);
-        let Some(issued) = issued else {
+    /// Ends "this time" grant `id` if its end has passed, checked under the
+    /// same lock as [`Pairing::hold`], so a connection that took it just
+    /// before keeps it. Its digest when it ended.
+    pub(crate) fn end_if_due(&self, id: &str, idle: Duration, max: Duration) -> Option<[u8; 32]> {
+        let mut st = self.state();
+        let end = this_time_end(st.grants.get(id)?, idle, max)?;
+        if end > SystemTime::now() {
+            return None;
+        }
+        let issued = st.grants.remove(id)?;
+        issued.revoked.send_replace(true);
+        Some(issued.digest)
+    }
+
+    /// Ends grant `id`, and with an "always for this project" grant every
+    /// other one of that project: returns their tokens' digests for the
+    /// caller to forget, and closes their connections.
+    pub(crate) fn revoke(&self, id: &str) -> Result<Vec<[u8; 32]>, ErrorBody> {
+        let mut st = self.state();
+        let Some(issued) = st.grants.remove(id) else {
             return Err(body(ErrorCode::UnknownJoin, "no grant has that id"));
         };
-        issued.revoked.send_replace(true);
-        Ok(issued.digest)
+        let mut ended = vec![issued];
+        if ended[0].scope == Some(JoinScope::Project) {
+            let project = ended[0].project.clone();
+            let same: Vec<String> = st
+                .grants
+                .iter()
+                .filter(|(_, g)| g.scope == Some(JoinScope::Project) && g.project == project)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ended.extend(same.iter().filter_map(|id| st.grants.remove(id)));
+        }
+        drop(st);
+        Ok(ended
+            .into_iter()
+            .map(|g| {
+                g.revoked.send_replace(true);
+                g.digest
+            })
+            .collect())
     }
 }
 
@@ -344,13 +569,49 @@ impl Drop for HostWatch<'_> {
 }
 
 fn end_all(st: &mut State, send: &dyn Fn(Event)) {
-    for (request, (_, pending)) in st.pending.drain() {
-        let _ = pending.send(Answer::HostGone);
+    for (request, pending) in st.pending.drain() {
+        let _ = pending.answer.send(Answer::HostGone);
         send(Event::JoinEnded {
             request,
             reason: JoinEnd::HostGone,
         });
     }
+}
+
+/// When a "this time" grant ends unless held again; `None` for another scope.
+fn this_time_end(issued: &Issued, idle: Duration, max: Duration) -> Option<SystemTime> {
+    if issued.scope != Some(JoinScope::ThisTime) {
+        return None;
+    }
+    let end = issued.issued_at + max;
+    Some(issued.idle_since.map_or(end, |since| end.min(since + idle)))
+}
+
+/// Whether a request could reach the person now.
+fn check_listening(st: &State) -> Result<(), ErrorBody> {
+    if st.advert.is_none() {
+        return Err(not_joinable());
+    }
+    if st.host_subscribers == 0 {
+        return Err(body(
+            ErrorCode::HostGone,
+            "no host is listening for requests",
+        ));
+    }
+    Ok(())
+}
+
+fn check_request(name: &str, project: Option<&str>) -> Result<(), ErrorBody> {
+    check_label("a join name", name)?;
+    let Some(project) = project else {
+        return Ok(());
+    };
+    let count = project.chars().count();
+    if count == 0 || count > MAX_PROJECT || project.chars().any(char::is_control) {
+        let e = format!("a project has 1 to {MAX_PROJECT} characters and no control characters");
+        return Err(body(ErrorCode::BadRequest, e));
+    }
+    Ok(())
 }
 
 /// The effective `sessions.auto_allow_join`, on unless set otherwise.
@@ -390,6 +651,14 @@ mod tests {
     use super::*;
     use clast_browser_protocol::settings::Source;
 
+    fn approval(grant: &str) -> Approval {
+        Approval {
+            grant: grant.into(),
+            token: "t".into(),
+            digest: [0; 32],
+        }
+    }
+
     #[test]
     fn auto_allow_join_is_on_unless_set_off() {
         let set = |value: &str| Setting {
@@ -406,20 +675,27 @@ mod tests {
     fn unprompted_joins_stop_at_the_grant_cap() {
         let pairing = Pairing::default();
         let send = |_| {};
-        pairing.set_advert(1, Some("w".into()), &send);
+        pairing.set_advert(1, Some("w".into()), false, &send);
         let _host = pairing.host_subscribed(&send);
-        let approval = |n: usize| Approval {
-            grant: format!("g{n}"),
-            token: String::new(),
-            digest: [0; 32],
-        };
         for n in 0..MAX_AUTO_GRANTS {
-            pairing.admit("agent".into(), approval(n), &send).unwrap();
+            let admitted = pairing.admit(
+                "agent".into(),
+                None,
+                true,
+                approval(&format!("g{n}")),
+                &send,
+            );
+            assert!(admitted.unwrap().is_some());
         }
-        let full = pairing.admit("agent".into(), approval(MAX_AUTO_GRANTS), &send);
+        let full = pairing.admit("agent".into(), None, true, approval("gx"), &send);
         assert_eq!(full.unwrap_err().code, ErrorCode::Busy);
         pairing.revoke("g0").unwrap();
-        pairing.admit("agent".into(), approval(0), &send).unwrap();
+        assert!(
+            pairing
+                .admit("agent".into(), None, true, approval("g0"), &send)
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// An approval that lands as the requester's time runs out stands: the
@@ -429,19 +705,11 @@ mod tests {
         let pairing = Pairing::default();
         let events = Mutex::new(Vec::new());
         let send = |e| events.lock().unwrap().push(e);
-        pairing.set_advert(1, Some("w".into()), &send);
+        pairing.set_advert(1, Some("w".into()), false, &send);
         let _host = pairing.host_subscribed(&send);
-        let mut waiting = pairing.ask("agent".into(), &send).unwrap();
-        let approval = Approval {
-            grant: "g1".into(),
-            token: "t".into(),
-            digest: [0; 32],
-        };
-        assert!(
-            pairing
-                .answer(waiting.request, Some(approval), &send)
-                .unwrap()
-        );
+        let mut waiting = pairing.ask("agent".into(), None, &send).unwrap();
+        let answered = pairing.answer(waiting.request, Some(approval("g1")), None, &send);
+        assert!(answered.unwrap());
         assert!(!pairing.expire(waiting.request, &send));
         let kept = waiting.answer.try_recv();
         assert!(matches!(kept, Ok(Answer::Allow { ref grant, .. }) if grant == "g1"));
@@ -454,21 +722,110 @@ mod tests {
     fn an_approval_nobody_took_is_withdrawn() {
         let pairing = Pairing::default();
         let send = |_| {};
-        pairing.set_advert(1, Some("w".into()), &send);
+        pairing.set_advert(1, Some("w".into()), false, &send);
         let _host = pairing.host_subscribed(&send);
-        let waiting = pairing.ask("agent".into(), &send).unwrap();
-        let approval = Approval {
-            grant: "g1".into(),
-            token: "t".into(),
-            digest: [0; 32],
-        };
-        assert!(
-            pairing
-                .answer(waiting.request, Some(approval), &send)
-                .unwrap()
-        );
+        let waiting = pairing.ask("agent".into(), None, &send).unwrap();
+        let answered = pairing.answer(waiting.request, Some(approval("g1")), None, &send);
+        assert!(answered.unwrap());
         drop(waiting);
         assert!(pairing.grants().is_empty());
-        assert!(pairing.watch("g1").is_none());
+        assert!(pairing.hold("g1", THIS_TIME_IDLE, THIS_TIME_MAX).is_none());
+    }
+
+    /// A "this time" grant past its end can't be held again, even before
+    /// its timer removes it (a Mac waking from sleep, say).
+    #[test]
+    fn an_ended_this_time_grant_cannot_be_held_again() {
+        let pairing = Pairing::default();
+        let send = |_| {};
+        pairing.set_advert(1, Some("w".into()), true, &send);
+        let _host = pairing.host_subscribed(&send);
+        let waiting = pairing.ask("agent".into(), None, &send).unwrap();
+        let answered = pairing.answer(waiting.request, Some(approval("g1")), None, &send);
+        assert!(answered.unwrap());
+        assert!(pairing.hold("g1", Duration::ZERO, THIS_TIME_MAX).is_none());
+        assert!(pairing.hold("g1", Duration::ZERO, Duration::ZERO).is_none());
+        let held = pairing.hold("g1", THIS_TIME_IDLE, THIS_TIME_MAX).unwrap();
+        // Held now, so the idle end no longer applies; only the cap does.
+        assert!(
+            pairing
+                .end_if_due("g1", Duration::ZERO, THIS_TIME_MAX)
+                .is_none()
+        );
+        drop(held);
+        assert!(
+            pairing
+                .end_if_due("g1", THIS_TIME_IDLE, THIS_TIME_MAX)
+                .is_none()
+        );
+        assert!(
+            pairing
+                .end_if_due("g1", Duration::ZERO, THIS_TIME_MAX)
+                .is_some()
+        );
+        assert!(pairing.grants().is_empty());
+    }
+
+    /// A project join refused at the grant cap keeps the project's
+    /// approval.
+    #[test]
+    fn a_project_join_refused_at_the_cap_keeps_the_approval() {
+        let pairing = Pairing::default();
+        let send = |_| {};
+        pairing.set_advert(1, Some("w".into()), false, &send);
+        let _host = pairing.host_subscribed(&send);
+        for n in 0..MAX_AUTO_GRANTS {
+            let admitted = pairing.admit("a".into(), None, true, approval(&format!("g{n}")), &send);
+            assert!(admitted.unwrap().is_some());
+        }
+        // A prompted approval is not capped.
+        let waiting = pairing.ask("p".into(), Some("/p".into()), &send).unwrap();
+        let scope = Some(JoinScope::Project);
+        assert!(
+            pairing
+                .answer(waiting.request, Some(approval("gp")), scope, &send)
+                .unwrap()
+        );
+        let refused = pairing.admit("p".into(), Some("/p".into()), true, approval("gq"), &send);
+        assert_eq!(refused.unwrap_err().code, ErrorCode::Busy);
+        assert!(pairing.grants().iter().any(|g| g.grant == "gp"));
+    }
+
+    /// A denial needs no valid scope: one a newer host sends still denies.
+    #[test]
+    fn a_denial_ignores_its_scope() {
+        let pairing = Pairing::default();
+        let send = |_| {};
+        pairing.set_advert(1, Some("w".into()), false, &send);
+        let _host = pairing.host_subscribed(&send);
+        let mut waiting = pairing.ask("agent".into(), None, &send).unwrap();
+        let denied = pairing.answer(waiting.request, None, Some(JoinScope::Unknown), &send);
+        assert!(!denied.unwrap());
+        assert!(matches!(waiting.answer.try_recv(), Ok(Answer::Deny)));
+    }
+
+    /// "This time" ends `idle` after the last holder let go, or `max` after
+    /// issue, whichever is first; holding it pushes only the idle end out.
+    #[test]
+    fn a_this_time_grant_ends_idle_after_its_last_holder_or_at_its_cap() {
+        let pairing = Pairing::default();
+        let send = |_| {};
+        pairing.set_advert(1, Some("w".into()), true, &send);
+        let _host = pairing.host_subscribed(&send);
+        let waiting = pairing.ask("agent".into(), None, &send).unwrap();
+        assert!(
+            pairing
+                .answer(waiting.request, Some(approval("g1")), None, &send)
+                .unwrap()
+        );
+        let (idle, max) = (Duration::from_secs(120), Duration::from_secs(86_400));
+        let (unheld, _) = pairing.this_time("g1", idle, max).unwrap();
+        let held = pairing.hold("g1", idle, max).unwrap();
+        let (capped, _) = pairing.this_time("g1", idle, max).unwrap();
+        assert!(capped > unheld + Duration::from_secs(3600));
+        drop(held);
+        let (released, _) = pairing.this_time("g1", idle, max).unwrap();
+        assert!(released >= unheld && released < capped);
+        assert_eq!(pairing.grants()[0].scope, Some(JoinScope::ThisTime));
     }
 }

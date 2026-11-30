@@ -210,6 +210,8 @@ pub struct Service<E: Engine> {
     /// The connection registered as the profile host ([`Op::AttachProfile`]).
     profile: profile::Profile,
     join_timeout: std::sync::Mutex<Duration>,
+    /// How long a "this time" grant sits unheld, and lasts at most.
+    this_time: std::sync::Mutex<(Duration, Duration)>,
     /// `sessions.auto_allow_join`: a join request is granted with no prompt.
     auto_allow_join: std::sync::atomic::AtomicBool,
     /// `sessions.keep_settled` in milliseconds as the settling pass last
@@ -880,6 +882,7 @@ impl<E: Engine> Service<E> {
             webkit: std::sync::Mutex::new(None),
             profile: profile::Profile::default(),
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
+            this_time: std::sync::Mutex::new((pairing::THIS_TIME_IDLE, pairing::THIS_TIME_MAX)),
             auto_allow_join: pairing::auto_allow_join(&config.settings).into(),
             keep_settled_ms: u64::MAX.into(),
             next_grant: std::sync::atomic::AtomicU64::new(1),
@@ -1838,13 +1841,16 @@ impl<E: Engine> Service<E> {
             None => return Ok(()),
         };
         // A grant revoked between the lookup and here has no watch left.
-        let revoked = match &grant {
-            Grant::Workspace(w, Access::Paired(id)) => match w.pairing.watch(id) {
-                Some(revoked) => Some(revoked),
+        // Held while the connection lasts: "this time" grants count it.
+        let (idle, max) = *lock(&self.this_time);
+        let held = match &grant {
+            Grant::Workspace(w, Access::Paired(id)) => match w.pairing.hold(id, idle, max) {
+                Some(held) => Some(held),
                 None => return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await,
             },
             _ => None,
         };
+        let revoked = held.as_ref().map(|held| held.revoked.clone());
         drop(handshake);
         let role = match &grant {
             Grant::Owner => Role::Owner,
@@ -5122,6 +5128,59 @@ impl<E: Engine> Service<E> {
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// How long a "this time" join grant may sit with no connection
+    /// holding it (2 minutes unless set), and how long it lasts at most
+    /// (24 hours unless set). Set it before issuing grants: timers keep
+    /// the limits of their grant's issue.
+    pub fn set_this_time_limits(&self, idle: Duration, max: Duration) {
+        *lock(&self.this_time) = (idle, max);
+    }
+
+    /// Makes join grants' tokens stop working; their pairing entries are
+    /// already gone.
+    async fn forget_grants(&self, digests: &[[u8; 32]]) {
+        if digests.is_empty() {
+            return;
+        }
+        let mut grants = self.grants.write().await;
+        for d in digests {
+            grants.remove(d);
+        }
+    }
+
+    /// Ends grant `grant` of `ws` once its "this time" runs out; nothing
+    /// for a grant of another scope.
+    fn end_this_time(&self, ws: Arc<WorkspaceEntry<Ctx<E::Context>>>, grant: String) {
+        let (idle, max) = *lock(&self.this_time);
+        if ws.pairing.this_time(&grant, idle, max).is_none() {
+            return;
+        }
+        let Some(service) = self.me.upgrade() else {
+            return;
+        };
+        tokio::spawn(async move {
+            // Gone (revoked, or the workspace ended) when `None`.
+            while let Some((end, mut changed)) = ws.pairing.this_time(&grant, idle, max) {
+                // Wall-clock: rechecked at least every 30 s, since timers
+                // stop while the Mac sleeps.
+                let Ok(left) = end.duration_since(std::time::SystemTime::now()) else {
+                    // Rechecked under the pairing lock: a reconnect since
+                    // the read above moved the end.
+                    if let Some(ended) = ws.pairing.end_if_due(&grant, idle, max) {
+                        service.forget_grants(&[ended]).await;
+                        return;
+                    }
+                    continue;
+                };
+                tokio::select! {
+                    () = tokio::time::sleep(left.min(Duration::from_secs(30))) => {}
+                    // A holder came or went: the end moved.
+                    _ = changed.changed() => {}
+                }
+            }
+        });
+    }
+
     /// A new join grant's id and token.
     fn mint_grant(&self) -> pairing::Approval {
         let n = self
@@ -5182,35 +5241,48 @@ impl<E: Engine> Service<E> {
                     workspaces,
                 })
             }
-            Op::RequestJoin { workspace, name } => {
+            Op::RequestJoin {
+                workspace,
+                name,
+                project,
+            } => {
                 let w = all.into_iter().find(|w| w.id == workspace);
                 let w = w.ok_or_else(pairing::not_joinable)?;
                 let announce = |e| w.events.send(e);
-                if self
+                let auto_allow = self
                     .auto_allow_join
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    let approval = self.mint_grant();
-                    let (grant, token, d) = (
-                        approval.grant.clone(),
-                        approval.token.clone(),
-                        approval.digest,
-                    );
-                    // As for an answered request: the token works before
-                    // the host hears of the join.
-                    let mut grants = self.grants.write().await;
-                    w.pairing.admit(name, approval, &announce)?;
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let approval = self.mint_grant();
+                let (grant, token, d) = (
+                    approval.grant.clone(),
+                    approval.token.clone(),
+                    approval.digest,
+                );
+                // As for an answered request: the token works before the
+                // host hears of the join.
+                let mut grants = self.grants.write().await;
+                let admitted = w.pairing.admit(
+                    name.clone(),
+                    project.clone(),
+                    auto_allow,
+                    approval,
+                    &announce,
+                )?;
+                if let Some(replaced) = admitted {
                     grants.insert(
                         d,
                         Grant::Workspace(w.clone(), Access::Paired(grant.clone())),
                     );
+                    drop(grants);
+                    self.forget_grants(&replaced).await;
                     return Ok(Reply::Joined {
                         workspace,
                         grant,
                         token,
                     });
                 }
-                let mut waiting = w.pairing.ask(name, &announce)?;
+                drop(grants);
+                let mut waiting = w.pairing.ask(name, project, &announce)?;
                 let timeout = *lock(&self.join_timeout);
                 let answer = match tokio::time::timeout(timeout, &mut waiting.answer).await {
                     Ok(Ok(answer)) => answer,
@@ -5256,13 +5328,16 @@ impl<E: Engine> Service<E> {
     ) -> Option<Result<Reply, ErrorBody>> {
         let announce = |e| ws.events.send(e);
         let reply = match op {
-            Op::SetJoinable { title } => {
+            Op::SetJoinable { title, profile } => {
                 if let Some(title) = title
                     && let Err(e) = pairing::check_label("a window title", title)
                 {
                     return Some(Err(e));
                 }
-                ws.pairing.set_advert(conn, title.clone(), &announce);
+                let ended = ws
+                    .pairing
+                    .set_advert(conn, title.clone(), *profile, &announce);
+                self.forget_grants(&ended).await;
                 Ok(Reply::Done)
             }
             Op::Focused => {
@@ -5275,13 +5350,15 @@ impl<E: Engine> Service<E> {
             Op::AnswerJoin {
                 request,
                 allow: false,
+                scope,
             } => ws
                 .pairing
-                .answer(*request, None, &announce)
+                .answer(*request, None, *scope, &announce)
                 .map(|_| Reply::Done),
             Op::AnswerJoin {
                 request,
                 allow: true,
+                scope,
             } => {
                 let approval = self.mint_grant();
                 let (grant, d) = (approval.grant.clone(), approval.digest);
@@ -5289,9 +5366,15 @@ impl<E: Engine> Service<E> {
                 // hears of the approval: the requester cannot connect with
                 // the token until this lock is released.
                 let mut grants = self.grants.write().await;
-                match ws.pairing.answer(*request, Some(approval), &announce) {
+                match ws
+                    .pairing
+                    .answer(*request, Some(approval), *scope, &announce)
+                {
                     Ok(true) => {
-                        grants.insert(d, Grant::Workspace(ws.clone(), Access::Paired(grant)));
+                        let paired = Access::Paired(grant.clone());
+                        grants.insert(d, Grant::Workspace(ws.clone(), paired));
+                        drop(grants);
+                        self.end_this_time(ws.clone(), grant);
                         Ok(Reply::Done)
                     }
                     Ok(false) => Ok(Reply::Done),
@@ -5302,8 +5385,8 @@ impl<E: Engine> Service<E> {
                 grants: ws.pairing.grants(),
             }),
             Op::RevokeGrant { grant } => match ws.pairing.revoke(grant) {
-                Ok(d) => {
-                    self.grants.write().await.remove(&d);
+                Ok(ended) => {
+                    self.forget_grants(&ended).await;
                     Ok(Reply::Done)
                 }
                 Err(e) => Err(e),

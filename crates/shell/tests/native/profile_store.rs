@@ -473,11 +473,65 @@ async fn two_windows_share_a_profile_that_outlives_other_workspaces(
     drop(first);
     let mut reopened = open_window(cx, runtime, &endpoint).await;
     let read = format!("{base}/read");
-    let text = on_runtime(runtime, async move { reopened.show(&read).await }).await;
+    let (reopened, text) = on_runtime(runtime, async move {
+        let text = reopened.show(&read).await;
+        (reopened, text)
+    })
+    .await;
     assert!(
         text.contains("a=1") && text.contains("b=1"),
         "a reopened window has the profile's cookies: {text}"
     );
+    a_profile_window_asks_before_an_agent_joins(cx, runtime, &endpoint, &reopened).await;
+}
+
+/// #105: this service auto-allows joins, yet a window on the profile asks,
+/// and its prompt names the agent and the project it reported.
+async fn a_profile_window_asks_before_an_agent_joins(
+    cx: &mut AsyncApp,
+    runtime: &tokio::runtime::Handle,
+    endpoint: &Endpoint,
+    window: &Window,
+) {
+    let clast_browser_sdk::Role::Workspace { workspace } = window.agent.role().clone() else {
+        panic!("the window's token reaches its workspace");
+    };
+    let socket = endpoint.socket.clone();
+    let asking = runtime.spawn(async move {
+        let mut pairing = Client::pair(&socket).await.unwrap();
+        pairing
+            .request_join_from(&workspace, "Example MCP agent", Some("/work/app"))
+            .await
+    });
+    let shell: Entity<Shell> = window
+        .handle
+        .update(cx, |root, _, _| {
+            root.view().clone().downcast().ok().unwrap()
+        })
+        .unwrap();
+    let mut waited = 0;
+    let shown = loop {
+        if let Some(shown) = cx.update(|cx| shell.read(cx).join_request()) {
+            break shown;
+        }
+        assert!(!asking.is_finished(), "the join was granted without asking");
+        assert!(waited < 800, "the join prompt never appeared");
+        waited += 1;
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    };
+    assert_eq!(
+        shown,
+        ("Example MCP agent".to_owned(), Some("/work/app".to_owned()))
+    );
+    capture_import(cx, window.handle, "profile-join-prompt.png").await;
+    assert!(
+        !asking.is_finished(),
+        "the prompt still waits for the person"
+    );
+    asking.abort();
+    println!("ok a_profile_window_asks_before_an_agent_joins");
 }
 
 pub(crate) fn run() {

@@ -10,9 +10,19 @@ both connections. Only one host can attach to a workspace at a time.
 
 When an agent joins, a short notice above the page names it. With
 `sessions.auto_allow_join` off, a prompt shows its name instead: click
-**Allow** to let it use the workspace or **Deny** to decline. **File →
-Manage Approved Agents** lists the grants for this window and lets you revoke
-them. **File → Copy Workspace Token** is available for manual setup.
+**Allow** to let it use the workspace or **Deny** to decline.
+
+A window on your profile (macOS 14 or later: it shares your cookies) always
+asks, whatever that setting says. The prompt names the agent and the project
+it reported. **Allow this time** lasts until no connection has used the
+approval for 2 minutes, or 24 hours at most. **Always for this project**,
+offered when the agent reported a project, also lets that project's later
+agents join this window with only the notice.
+
+**File → Manage Approved Agents** lists the grants for this window, with how
+long each lasts, and lets you revoke them. Revoking one "always" grant ends
+that project's approval. **File → Copy Workspace Token** is available for
+manual setup; a copied token keeps full access.
 
 When an agent starts MCP with `--mode visible` and no host is connected, the
 service asks the shell to open a window without taking focus. It starts the

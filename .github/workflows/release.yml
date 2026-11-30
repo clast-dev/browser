@@ -24,11 +24,11 @@ permissions:
   contents: read
 
 jobs:
-  # Release jobs run on fresh GitHub-hosted runners, never on the self-hosted
-  # runners that also run pull requests' code.
+  # Release jobs run on fresh, ephemeral Blacksmith runners, never on the
+  # self-hosted runners that also run pull requests' code.
   prepare:
     name: prepare
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
@@ -94,7 +94,7 @@ jobs:
   macos:
     name: macos
     needs: prepare
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -199,7 +199,7 @@ jobs:
   linux:
     name: linux
     needs: prepare
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -235,7 +235,7 @@ jobs:
   publish:
     name: publish
     needs: [prepare, macos, linux]
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     # The only job that can write: it creates the tag and the GitHub Release.
     permissions:
