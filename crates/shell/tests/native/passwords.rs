@@ -324,6 +324,12 @@ async fn settings_flow(
     // The never-saved site lists apart from the logins; Remove lets the
     // browser offer to save there again.
     let shop = Site::parse("https://shop.clast.test/").unwrap();
+    // Opened as the section's button does, over the shell's own store.
+    shell.update(cx, |shell, cx| {
+        shell.use_login_store(store.clone());
+        shell.select_settings_section(Section::Search, cx);
+        shell.select_settings_section(Section::Passwords, cx);
+    });
     assert_eq!(view(cx, shell).never, vec![shop.clone()]);
     capture(cx, window, "passwords-never-saved").await;
     shell.update(cx, |shell, cx| shell.allow_saving(&shop, cx));

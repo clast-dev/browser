@@ -536,6 +536,9 @@ impl Shell {
                 // Shown passwords stay only while their section is open.
                 ui.passwords = None;
             }
+            if section == Section::Passwords {
+                self.prepare_passwords();
+            }
             self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
             if section == Section::Agents {
                 self.agent_apps(None, cx);
@@ -589,8 +592,6 @@ impl Shell {
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         if section == Section::Import {
                             shell.prepare_cookie_import(window, cx);
-                        } else if section == Section::Passwords {
-                            shell.prepare_passwords();
                         }
                         shell.select_settings_section(section, cx);
                     }))

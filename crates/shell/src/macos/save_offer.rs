@@ -11,7 +11,7 @@ use gpui_component::{
 };
 
 use super::Shell;
-use crate::logins::SaveOffer;
+use crate::logins::{SaveOffer, Site};
 
 /// The person's answer to an offer.
 pub(super) enum Answer {
@@ -48,11 +48,16 @@ impl Shell {
             &sign_in.username,
             &sign_in.password.0,
             |login| {
-                // Nothing for a site the person never saves on (#149), or
-                // when Keychain cannot say: a login it cannot read may
-                // exist, and Save would overwrite it.
+                // Nothing for a site the person never saves on (#149),
+                // checked first so its saved login is never read, or when
+                // Keychain cannot say: a login it cannot read may exist,
+                // and Save would overwrite it.
+                if store.never_saves(&login.site).unwrap_or(true) {
+                    withheld = true;
+                    return None;
+                }
                 let saved = store.saved(login);
-                withheld = saved.is_err() || store.never_saves(&login.site).unwrap_or(true);
+                withheld = saved.is_err();
                 saved.unwrap_or(None)
             },
         );
@@ -64,15 +69,17 @@ impl Shell {
     }
 
     /// The offer the window shows: on its tab, once the tab left the page
-    /// the person signed in on.
+    /// the person signed in on, and only while the tab stays on that site,
+    /// so "Never for this site" names the site the person sees.
     pub(super) fn shown_save_offer(&self) -> Option<&SaveOffer> {
         let pending = self.save_offer.as_ref()?;
         let active = self.frame.active()?;
         (self.watching.is_none()
             && self.showing.is_none()
             && active.tab == pending.tab
-            && active.url != pending.page)
-            .then_some(&pending.offer)
+            && active.url != pending.page
+            && Site::parse(&active.url).as_ref() == Some(&pending.offer.login.site))
+        .then_some(&pending.offer)
     }
 
     /// Forget the offer once its tab closed, with the password it held.

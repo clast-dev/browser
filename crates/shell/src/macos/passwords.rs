@@ -133,7 +133,15 @@ impl LoginStore {
 
     /// Whether the person chose never to save a password on `site`.
     pub fn never_saves(&self, site: &Site) -> Result<bool, String> {
-        Ok(self.never().saved(&never_item(site))?.is_some())
+        let query = self.never().item(&never_item(site), &[]);
+        // SAFETY: NSDictionary bridges to CFDictionary. With no result
+        // asked for, the lookup reads no item data, so it never prompts.
+        let status =
+            unsafe { SecItemCopyMatching(Retained::as_ptr(&query).cast(), ptr::null_mut()) };
+        if status == NOT_FOUND {
+            return Ok(false);
+        }
+        checked(status).map(|()| true)
     }
 
     /// Never offer to save a password on `site` again.

@@ -1380,6 +1380,33 @@ async fn a_sign_in_offers_to_save_the_login(
         .timer(Duration::from_millis(300))
         .await;
     capture(&native, "save-login-offer");
+
+    // On another site the bar hides, so "Never for this site" never names
+    // a site the person has left; back on the sign-in's site it shows again.
+    let elsewhere = fixtures.url("a").replace("127.0.0.1", "localhost");
+    let back = fixtures.url("b");
+    for (address, shown) in [(elsewhere, false), (back, true)] {
+        let (target, going) = (tab.clone(), address.clone());
+        agent = runtime
+            .spawn(async move {
+                let mut agent = agent;
+                agent.navigate(&target, &going).await.unwrap();
+                agent
+            })
+            .await
+            .unwrap();
+        wait_for(cx, "the tab to move on", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                (shell.frame().active()?.url == address).then_some(())
+            })
+        })
+        .await;
+        assert_eq!(
+            cx.read_entity(shell, |shell, _| shell.save_offer().is_some()),
+            shown,
+            "the offer on {address}"
+        );
+    }
     shell.update(cx, |shell, cx| shell.decline_save_offer(cx));
     assert_eq!(cx.read_entity(shell, |shell, _| shell.save_offer()), None);
 
