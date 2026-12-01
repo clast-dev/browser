@@ -144,6 +144,23 @@ impl SignInState {
         step.used_on = Some(page.to_owned());
         Some(step.username.clone())
     }
+
+    /// Forget the first step once its flow is over: a sign-in names an
+    /// account itself, or the password page that used it moved on or
+    /// shows no password field any more.
+    fn end_first_step(&self, page: &str, named: bool, password_field: bool) {
+        let mut first_step = self.first_step.borrow_mut();
+        let over = first_step.as_ref().is_some_and(|step| {
+            named
+                || step
+                    .used_on
+                    .as_deref()
+                    .is_some_and(|used| used != page || !password_field)
+        });
+        if over {
+            *first_step = None;
+        }
+    }
 }
 
 define_class!(
@@ -193,6 +210,7 @@ define_class!(
                             .first_step_username(&origin, &page)
                             .unwrap_or_default()
                     } else {
+                        state.end_first_step(&page, true, true);
                         username
                     },
                     origin,
@@ -203,12 +221,15 @@ define_class!(
                     page,
                     shown,
                     password,
-                } => LoginEvent::Form(LoginForm {
-                    origin,
-                    page,
-                    shown,
-                    password_field: password,
-                }),
+                } => {
+                    state.end_first_step(&page, false, password);
+                    LoginEvent::Form(LoginForm {
+                        origin,
+                        page,
+                        shown,
+                        password_field: password,
+                    })
+                }
                 Report::Identifier { username } => {
                     *state.first_step.borrow_mut() = Some(FirstStep {
                         origin,

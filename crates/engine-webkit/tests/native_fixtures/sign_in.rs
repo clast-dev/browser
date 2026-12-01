@@ -154,6 +154,26 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         assert_eq!(sign_in.username, format!("{prefix}@example.com"));
         assert_eq!(sign_in.password, Password(password.into()));
     }
+    // The shadow root's password field counts as shown: removing the one in
+    // the document reports nothing gone, removing the shadow form does.
+    while next_form(run_loop, &mut sign_ins).is_some() {}
+    eval(
+        run_loop,
+        &view,
+        "document.querySelectorAll('[form=outside]').forEach(field => field.remove()); 'ok'",
+    );
+    assert!(
+        next_form(run_loop, &mut sign_ins).is_none_or(|(_, form)| form.password_field),
+        "the shadow root's password field still shows"
+    );
+    eval(
+        run_loop,
+        &view,
+        "document.querySelector('shadow-login').shadowRoot.querySelector('form').remove(); 'ok'",
+    );
+    let (_, shadow_gone) =
+        next_form(run_loop, &mut sign_ins).expect("the shadow form was reported gone");
+    assert!(!shadow_gone.password_field);
 
     // A two-step sign-in reports the first step's username with the second
     // step's password (#149). An email that is no first step, such as a
@@ -210,6 +230,14 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     let (_, combined) = next(run_loop, &mut sign_ins).expect("the combined form was reported");
     assert_eq!(combined.username, "both@example.com");
     assert_eq!(combined.password, Password("combined1".into()));
+    // Once the sign-in finished (its form is gone), a later password-only
+    // sign-in on the site, as a remembered-account page, names no account.
+    eval(run_loop, &view, "both.remove(); 'ok'");
+    let (_, finished) = next_form(run_loop, &mut sign_ins).expect("the finished form");
+    assert!(!finished.password_field);
+    step(Some("sign-in-step-2.html"), "Password", "remembered1");
+    let (_, remembered) = next(run_loop, &mut sign_ins).expect("the remembered sign-in");
+    assert_eq!(remembered.username, "", "a finished flow carries nothing");
     println!("a_persons_sign_in_reaches_the_app passed");
 
     // A shown login form is reported once. The app fills a saved login into

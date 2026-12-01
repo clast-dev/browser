@@ -97,6 +97,7 @@
     }
     // A password prompt that goes away before the next check still gets a
     // form report after it, which the app waits for at the same address.
+    watchRoot(chosen.getRootNode());
     present = null;
     later();
     // `page` lets the app wait for the page to move on, its sign of success.
@@ -165,11 +166,13 @@
   // no password field shows (#149).
   let shown = null;
   let present = null;
+  // Shadow roots a sign-in happened in.
+  const roots = new Set();
   let page = '';
   const look = () => {
     const now = Boolean(fillable());
-    const field = [...document.querySelectorAll('input')]
-      .some(input => secret(input) && visible(input));
+    const field = [document, ...roots].some(root => [...root.querySelectorAll('input')]
+      .some(input => secret(input) && visible(input)));
     if (now !== shown || field !== present || (now && location.href !== page)) {
       handler.postMessage(JSON.stringify({
         kind: 'form', page: location.href, shown: now, password: field,
@@ -198,12 +201,21 @@
     shown = null;
     look();
   }, true);
-  new MutationObserver(later).observe(document, {
+  const watched = {
     subtree: true,
     childList: true,
     attributes: true,
     attributeFilter: ['type', 'hidden', 'style', 'class', 'disabled', 'readonly', 'autocomplete'],
-  });
+  };
+  const observer = new MutationObserver(later);
+  observer.observe(document, watched);
+  // A sign-in in a shadow root: its password field counts too, so its
+  // removal there reports (#149).
+  const watchRoot = root => {
+    if (!(root instanceof ShadowRoot) || roots.has(root)) return;
+    roots.add(root);
+    observer.observe(root, watched);
+  };
 
   // Fill a saved login into the form, which the person chose in the app.
   // The value counts as their own input, so submitting it offers nothing
