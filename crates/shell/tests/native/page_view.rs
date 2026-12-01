@@ -22,8 +22,8 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
-    NSEventType, NSImage, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem,
-    NSPasteboardTypeString, NSPasteboardWriting, NSScreen, NSView, NSWindow,
+    NSEventType, NSFloatingWindowLevel, NSImage, NSMenu, NSMenuItem, NSPasteboard,
+    NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSScreen, NSView, NSWindow,
 };
 use objc2_foundation::{NSArray, NSError, NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
@@ -2474,6 +2474,9 @@ async fn check_shell_page(
         .await;
     } else {
         // An occluded GPUI window does not draw the frame that mounts WebKit.
+        // The active app can raise its own windows over this inactive one at
+        // any time during the run, so keep it above normal windows (#160).
+        native.setLevel(NSFloatingWindowLevel);
         native.orderFrontRegardless();
         assert!(!native.isKeyWindow());
     }
