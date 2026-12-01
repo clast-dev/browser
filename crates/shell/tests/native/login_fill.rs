@@ -17,6 +17,8 @@ use clast_browser_shell::logins::{Login, Site};
 use clast_browser_shell::{LoginStore, Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
+use objc2_app_kit::{NSFloatingWindowLevel, NSView};
+use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const ADA_PASSWORD: &str = "ada-fixture-password-7c41";
@@ -749,6 +751,22 @@ async fn run_all(cx: &mut AsyncApp, runtime: &tokio::runtime::Handle, endpoint: 
         let shell = window
             .update(cx, |root, _, _| {
                 root.view().clone().downcast().ok().unwrap()
+            })
+            .unwrap();
+        // An occluded GPUI window does not draw the frame that mounts
+        // WebKit, and the active app can raise its windows over this
+        // inactive one at any time: keep it above normal windows (#160).
+        window
+            .update(cx, |_, window, _| {
+                let RawWindowHandle::AppKit(handle) = window.window_handle().unwrap().as_raw()
+                else {
+                    panic!("the native harness needs an AppKit window");
+                };
+                // SAFETY: GPUI keeps its AppKit view alive while the window is open.
+                let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+                let native = view.window().unwrap();
+                native.setLevel(NSFloatingWindowLevel);
+                native.orderFrontRegardless();
             })
             .unwrap();
         (window, shell)
