@@ -1,0 +1,8 @@
+<!doctype html>
+<title>Sign in: email, Next outside the form</title>
+<!-- A first step whose Next button sits outside the form, tied to it by
+     its form attribute, and whose email field names no autocomplete. -->
+<form id="first" onsubmit="event.preventDefault(); location.href = 'sign-in-step-2.html'">
+	<input aria-label="Email" type="email" />
+</form>
+<button form="first">Next</button>

@@ -206,7 +206,12 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     assert_eq!(second.username, "step@example.com");
     assert_eq!(second.password, Password("second1".into()));
     assert_eq!(second.page, fixture_url("sign-in-step-2.html"));
-    // A retry on the same password page keeps it; another page does not.
+    // A retry on the same password page keeps it, also after the page hid
+    // its form while it checked; another page does not.
+    eval(run_loop, &view, "second.hidden = true; 'ok'");
+    let (_, checking) = next_form(run_loop, &mut sign_ins).expect("the hidden form");
+    assert!(!checking.password_field);
+    eval(run_loop, &view, "second.hidden = false; 'ok'");
     step(None, "Password", "second2");
     let (_, retry) = next(run_loop, &mut sign_ins).expect("the retry was reported");
     assert_eq!(retry.username, "step@example.com");
@@ -230,14 +235,24 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     let (_, combined) = next(run_loop, &mut sign_ins).expect("the combined form was reported");
     assert_eq!(combined.username, "both@example.com");
     assert_eq!(combined.password, Password("combined1".into()));
-    // Once the sign-in finished (its form is gone), a later password-only
-    // sign-in on the site, as a remembered-account page, names no account.
+    // Once the tab left the password page, a later password-only sign-in
+    // on the site, as a remembered-account page, names no account.
     eval(run_loop, &view, "both.remove(); 'ok'");
     let (_, finished) = next_form(run_loop, &mut sign_ins).expect("the finished form");
     assert!(!finished.password_field);
     step(Some("sign-in-step-2.html"), "Password", "remembered1");
     let (_, remembered) = next(run_loop, &mut sign_ins).expect("the remembered sign-in");
     assert_eq!(remembered.username, "", "a finished flow carries nothing");
+
+    // A Next button outside the first step's form, tied by `form`, counts.
+    step(
+        Some("sign-in-step-1-outside.html"),
+        "Email",
+        "outside@example.com",
+    );
+    step(None, "Password", "outside1");
+    let (_, outside) = next(run_loop, &mut sign_ins).expect("the outside-button flow");
+    assert_eq!(outside.username, "outside@example.com");
     println!("a_persons_sign_in_reaches_the_app passed");
 
     // A shown login form is reported once. The app fills a saved login into

@@ -69,7 +69,11 @@
   // whose button moves on to a sign-in, is a first step: a newsletter
   // signup's email is not.
   const STEP = /next|continue|weiter|sign\s*in|log\s*in|anmelden/i;
-  const stepButton = scope => [...scope.querySelectorAll('button, input[type=submit]')]
+  // A form's controls include buttons tied to it by their `form` attribute.
+  const stepButton = scope => (scope instanceof HTMLFormElement
+    ? [...scope.elements]
+    : [...scope.querySelectorAll('button, input[type=submit]')])
+    .filter(control => control.matches('button, input[type=submit]'))
     .some(button => STEP.test(button.textContent || button.value || ''));
   const firstStep = scope => {
     const fields = inputs(scope);
