@@ -910,6 +910,26 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
     },
+    /// The profile host only: an agent of `workspace` asks for the person's
+    /// sign-in to `site` ([`Op::RequestSiteSignin`]). Export the site's
+    /// cookies and answer with [`Op::AnswerSiteSignin`]; with `approved`,
+    /// an earlier approval of that scope covers it, so export with no
+    /// prompt.
+    SiteSigninRequested {
+        request: u64,
+        workspace: String,
+        site: String,
+        /// The project the agent reported; client-chosen, so untrusted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved: Option<SigninScope>,
+    },
+    /// The profile host only: a site sign-in request ended.
+    SiteSigninEnded {
+        request: u64,
+        reason: JoinEnd,
+    },
     /// Host subscribers only: a tab opened through an approved join grant.
     /// The regular tab lifecycle still comes through `TabOpened` and `TabClosed`.
     PairedTabOpened {
@@ -1578,7 +1598,9 @@ pub enum Op {
     /// (none, in the menu bar). The service holds one profile host at a
     /// time; a second `attach_profile` while one is registered answers
     /// [`ErrorCode::HostTaken`]. A workspace token answers
-    /// [`ErrorCode::Forbidden`]. Sending anything more closes the connection.
+    /// [`ErrorCode::Forbidden`]. The connection then carries
+    /// [`Event::SiteSigninRequested`] and [`Event::SiteSigninEnded`], and
+    /// takes [`Op::AnswerSiteSignin`] requests and nothing else.
     AttachProfile,
     /// Pins a draft note on a ref from the tab's snapshot or picker at its
     /// current `revision`. With `screenshot`, keeps a PNG of the element.
@@ -1731,6 +1753,118 @@ pub enum Op {
     RevokeGrant {
         grant: String,
     },
+    /// An agent's connection: asks the person to copy their sign-in to
+    /// `site`, a registrable domain such as `example.com`, from the profile
+    /// into this workspace's browser. The profile host
+    /// ([`Op::AttachProfile`]) asks the person, unless an earlier
+    /// [`SigninScope`] approval covers it, and exports the site's cookies.
+    /// The reply waits: [`Reply::SiteSignin`] counts what the context holds
+    /// after the copy, else [`ErrorCode::HostUnavailable`] (no profile
+    /// host), [`ErrorCode::HostGone`], [`ErrorCode::SigninDenied`],
+    /// [`ErrorCode::SigninTimeout`] (60 s), [`ErrorCode::NothingToCopy`] or
+    /// [`ErrorCode::CookiesRefused`].
+    RequestSiteSignin {
+        site: String,
+        /// The agent's project path, a display label and the key of an
+        /// "always for this project" approval; client-chosen, so untrusted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// The profile host's connection only: answers an
+    /// [`Event::SiteSigninRequested`] with the site's cookies as the
+    /// profile store holds them, or denies it.
+    AnswerSiteSignin {
+        request: u64,
+        allow: bool,
+        /// How long an approval lasts; absent means
+        /// [`SigninScope::ThisTime`]. Ignored for a request an earlier
+        /// approval covers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<SigninScope>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cookies: Vec<SiteCookie>,
+    },
+    /// Owner only: the site sign-in approvals still in force.
+    ListSiteSignins,
+    /// Owner only: ends a site sign-in approval. The cookies its copies own
+    /// are deleted from their workspaces, sleeping ones included, before
+    /// the reply.
+    RevokeSiteSignin {
+        approval: String,
+    },
+}
+
+/// One cookie of the person's profile, as the profile host exports it
+/// ([`Op::AnswerSiteSignin`]).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SiteCookie {
+    pub name: String,
+    pub value: String,
+    /// A leading dot includes subdomains; without one the cookie is
+    /// host-only.
+    pub domain: String,
+    pub path: String,
+    /// Unix seconds; absent for a session cookie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secure: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub http_only: bool,
+    /// Absent when the cookie sets no `SameSite`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_site: Option<CookieSameSite>,
+}
+
+/// Shows the cookie's name and domain, never its value.
+impl std::fmt::Debug for SiteCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SiteCookie")
+            .field("name", &self.name)
+            .field("domain", &self.domain)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CookieSameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+/// How long a site sign-in approval lasts, and which later requests it
+/// answers with no prompt ([`Op::AnswerSiteSignin`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SigninScope {
+    /// The requesting workspace and site. Ends 2 minutes after the
+    /// workspace's last agent connection closed, after 24 hours, or on
+    /// revoke, whichever comes first.
+    ThisTime,
+    /// The requesting workspace and site, until revoked.
+    Site,
+    /// Every site, for any workspace whose agent reports the same project,
+    /// until revoked. Only for a request that reported a project.
+    Project,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A site sign-in approval in force ([`Op::ListSiteSignins`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SigninEntry {
+    pub approval: String,
+    /// The workspace that asked for it.
+    pub workspace: String,
+    pub scope: SigninScope,
+    /// Absent for [`SigninScope::Project`], which covers every site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    /// The project the agent reported; client-chosen, so untrusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// How a workspace came to be.
@@ -3188,6 +3322,18 @@ pub enum Reply {
     Grants {
         grants: Vec<GrantEntry>,
     },
+    /// Answers [`Op::RequestSiteSignin`]: how many cookies the workspace's
+    /// browser now holds as the profile does, and the names of those it
+    /// refused.
+    SiteSignin {
+        scope: SigninScope,
+        copied: u64,
+        refused: Vec<String>,
+    },
+    /// Answers [`Op::ListSiteSignins`].
+    SiteSignins {
+        approvals: Vec<SigninEntry>,
+    },
     Tab {
         tab: String,
     },
@@ -3888,6 +4034,18 @@ pub enum ErrorCode {
     NotJoinable,
     /// No pending join request, or no grant, has that id.
     UnknownJoin,
+    /// The person denied the site sign-in request, or its approval ended
+    /// before the copy: nothing was copied.
+    SigninDenied,
+    /// Nobody answered the site sign-in request within 60 seconds.
+    SigninTimeout,
+    /// The profile holds no cookies for the site: nothing was copied.
+    NothingToCopy,
+    /// The browser refused every cookie of the site; the message names
+    /// them.
+    CookiesRefused,
+    /// No pending site sign-in request, or no approval, has that id.
+    UnknownSignin,
     /// No workspace has that id ([`Op::EndSession`], [`Op::CancelEnd`],
     /// [`Op::ReviveSession`]).
     UnknownSession,
@@ -4595,6 +4753,55 @@ mod tests {
             (ErrorCode::NotJoinable, "not_joinable"),
             (ErrorCode::UnknownJoin, "unknown_join"),
             (ErrorCode::UnknownSession, "unknown_session"),
+        ] {
+            assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{wire}\""));
+        }
+    }
+
+    /// #106: a site sign-in's wire shapes; a cookie leaves its unset flags
+    /// out, and a scope from a newer peer still decodes.
+    #[test]
+    fn site_signin_wire_shapes() {
+        let ask = Op::RequestSiteSignin {
+            site: "example.com".into(),
+            project: None,
+        };
+        let line = serde_json::to_string(&ask).unwrap();
+        assert_eq!(line, r#"{"op":"request_site_signin","site":"example.com"}"#);
+        let answer = Op::AnswerSiteSignin {
+            request: 1,
+            allow: true,
+            scope: Some(SigninScope::Site),
+            cookies: vec![SiteCookie {
+                name: "sid".into(),
+                value: "v".into(),
+                domain: ".example.com".into(),
+                path: "/".into(),
+                expires: None,
+                secure: true,
+                http_only: false,
+                same_site: Some(CookieSameSite::Lax),
+            }],
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"answer_site_signin","request":1,"allow":true,"scope":"site","cookies":[{"name":"sid","value":"v","domain":".example.com","path":"/","secure":true,"same_site":"lax"}]}"#
+        );
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), answer);
+        assert!(
+            !format!("{answer:?}").contains("\"v\""),
+            "Debug hides values"
+        );
+        let newer = r#"{"approval":"s1","workspace":"w1","scope":"later"}"#;
+        let entry: SigninEntry = serde_json::from_str(newer).unwrap();
+        assert_eq!(entry.scope, SigninScope::Unknown);
+        for (code, wire) in [
+            (ErrorCode::SigninDenied, "signin_denied"),
+            (ErrorCode::SigninTimeout, "signin_timeout"),
+            (ErrorCode::NothingToCopy, "nothing_to_copy"),
+            (ErrorCode::CookiesRefused, "cookies_refused"),
+            (ErrorCode::UnknownSignin, "unknown_signin"),
         ] {
             assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{wire}\""));
         }

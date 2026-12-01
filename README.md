@@ -1602,6 +1602,44 @@ Only a "Clear browsing data" action removes data from the profile; Settings has
 none yet, so nothing does. Persistent stores need macOS 14; before it the role
 is not taken and each window keeps its own store.
 
+#### Site sign-in for a headless workspace
+
+A headless workspace starts signed out. An agent asks for the person's sign-in
+to one site with `request_site_signin{site, project?}` (SDK:
+`Client::request_site_signin`), where `site` is a registrable domain such as
+`example.com`. The service sends `site_signin_requested{request, workspace,
+site, project?, approved?}` to the profile host's connection, which asks the
+person and answers there with `answer_site_signin{request, allow, scope?,
+cookies}` (SDK: `ProfileHost::next`, `allow_site_signin`, `deny_site_signin`):
+the site's cookies as the profile store exports them, a leading dot on the
+domain of one that includes subdomains. `site_signin_ended{request, reason}`
+tells it when a request ends. Scopes:
+
+- `this_time` (the default): the requesting workspace and site. It ends 2
+  minutes after the workspace's last agent connection closed, after 24 hours,
+  or on revoke. Any agent token of the workspace holds it, a
+  `resume_session` token too, so an MCP reconnect keeps it.
+- `site`: the requesting workspace and site, until revoked.
+- `project`: every site, for any workspace whose agent reports the same
+  project, until revoked. Only for a request that reported a project.
+
+A later request an approval covers comes with `approved` set to its scope:
+the profile host exports with no prompt. The service writes the cookies into
+the workspace's Chromium context and reads them back. The reply,
+`site_signin{scope, copied, refused}`, counts the cookies the context now
+holds as the profile does and names the rest, a cookie of another site
+included. Otherwise it answers `host_unavailable` (no profile host),
+`host_gone`, `signin_denied`, `signin_timeout` (60 s), `nothing_to_copy` (an
+empty export) or `cookies_refused` (every cookie refused). Only Chromium
+workspaces copy; others answer `unsupported`.
+
+A copy owns the cookies it confirmed; a later confirming copy takes them
+over. The owner token lists approvals with `list_site_signins` and ends one
+with `revoke_site_signin{approval}`. Once an approval ends, revoked or run
+out, no copy starts under it, one still waiting is discarded, and the cookies
+it owns are deleted from their workspaces, whatever their value now, and from
+a sleeping browser's saved cookies. Copying never syncs anything back.
+
 ### Firefox workspaces
 
 On Linux an owner can create a workspace on the pinned Firefox with

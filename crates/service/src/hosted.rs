@@ -8,10 +8,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use clast_browser_engine::{
-    Area, Carried, Chord, ConsoleMessage, Context, Described, Dialog, DriveInput, Driven,
-    FrameStream, HeldKey, Located, MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot,
-    PointFrame, Pointer, Recorded, Recording, ResponseBody, Result, Screenshot, SelectedOption,
-    TabEvent, TabId, TabInfo, TabObserver, TabStats, TraceSummary, UploadFile, Usage,
+    Area, Carried, Chord, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described,
+    Dialog, DriveInput, Driven, FrameStream, HeldKey, Located, MarkerPlacement, MarkerTarget,
+    NetworkRequest, PageSnapshot, PointFrame, Pointer, Recorded, Recording, ResponseBody, Result,
+    Screenshot, SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TabStats, TraceSummary,
+    UploadFile, Usage,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -96,6 +97,8 @@ impl<C: Context> Context for Ctx<C> {
         tab_stats() -> Vec<(TabId, TabStats)>;
         carry() -> Carried;
         adopt_unloaded(carried: Carried) -> ();
+        copy_cookies(cookies: &[Cookie]) -> CookieCopy;
+        delete_cookies(keys: &[CookieKey]) -> ();
         locate(tab: &TabId, selector: &str) -> Option<Located>;
         is_visible(tab: &TabId, r: &str) -> bool;
         describe(tab: &TabId, r: &str) -> Described;

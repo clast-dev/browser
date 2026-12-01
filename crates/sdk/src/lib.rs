@@ -41,6 +41,7 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
+pub use clast_browser_protocol::{CookieSameSite, SigninEntry, SigninScope, SiteCookie};
 pub use clast_browser_protocol::{
     DRIVE_KEYS, DriveInput, FrameFormat, MAX_DRIVE_SCALE, Popup, PopupOption,
 };
@@ -261,6 +262,16 @@ pub struct JoinableList {
     /// Whether any host app is connected to the service.
     pub host_connected: bool,
     pub workspaces: Vec<Joinable>,
+}
+
+/// What [`Client::request_site_signin`] copied: `copied` cookies the
+/// workspace's browser now holds as the profile does, and the names of
+/// those it refused.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SiteSignin {
+    pub scope: SigninScope,
+    pub copied: u64,
+    pub refused: Vec<String>,
 }
 
 /// An approved join from [`Client::request_join`]: connect with `token`.
@@ -903,6 +914,49 @@ impl Client {
     pub async fn revoke_grant(&mut self, grant: &str) -> Result<()> {
         let grant = grant.to_owned();
         self.done(Op::RevokeGrant { grant }).await
+    }
+
+    /// An agent's connection: asks the person to copy their sign-in to
+    /// `site`, a registrable domain, from the profile into this workspace,
+    /// and waits for the copy (at most about 60 s for the person).
+    /// `project` is the agent's project path, which the person can approve
+    /// "always" ([`SigninScope::Project`]).
+    pub async fn request_site_signin(
+        &mut self,
+        site: &str,
+        project: Option<&str>,
+    ) -> Result<SiteSignin> {
+        let op = Op::RequestSiteSignin {
+            site: site.to_owned(),
+            project: project.map(str::to_owned),
+        };
+        match self.request(op).await? {
+            Reply::SiteSignin {
+                scope,
+                copied,
+                refused,
+            } => Ok(SiteSignin {
+                scope,
+                copied,
+                refused,
+            }),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: the site sign-in approvals in force.
+    pub async fn list_site_signins(&mut self) -> Result<Vec<SigninEntry>> {
+        match self.request(Op::ListSiteSignins).await? {
+            Reply::SiteSignins { approvals } => Ok(approvals),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: ends a site sign-in approval; returns once the cookies
+    /// its copies own are gone.
+    pub async fn revoke_site_signin(&mut self, approval: &str) -> Result<()> {
+        let approval = approval.to_owned();
+        self.done(Op::RevokeSiteSignin { approval }).await
     }
 
     pub async fn open_tab(&mut self, url: Option<&str>) -> Result<Tab> {
@@ -1702,7 +1756,10 @@ impl Client {
             Reply::Profile { store } => Ok(ProfileHost {
                 store,
                 reader: self.reader,
-                _writer: self.writer,
+                writer: self.writer,
+                partial: Vec::new(),
+                next_id: self.next_id,
+                events: std::collections::VecDeque::new(),
             }),
             other => Err(unexpected(other)),
         }
@@ -1950,8 +2007,13 @@ impl Subscription {
 pub struct ProfileHost {
     store: String,
     reader: BufReader<OwnedReadHalf>,
-    /// Kept open: the service ends the registration when this side closes.
-    _writer: OwnedWriteHalf,
+    /// The service ends the registration when this side closes.
+    writer: OwnedWriteHalf,
+    /// The part of the next line read so far, kept across a cancelled read.
+    partial: Vec<u8>,
+    next_id: u64,
+    /// Events that arrived while an answer waited for its reply.
+    events: std::collections::VecDeque<Event>,
 }
 
 impl ProfileHost {
@@ -1961,18 +2023,100 @@ impl ProfileHost {
         &self.store
     }
 
+    /// The next [`Event::SiteSigninRequested`] or [`Event::SiteSigninEnded`];
+    /// `None` once the service closed the connection. Cancellation safe.
+    pub async fn next(&mut self) -> Result<Option<Event>> {
+        if let Some(event) = self.events.pop_front() {
+            return Ok(Some(event));
+        }
+        match self.message().await? {
+            None => Ok(None),
+            Some(ServerMessage::Event { event }) => Ok(Some(event)),
+            Some(other) => Err(Error::Protocol(format!("expected an event, got {other:?}"))),
+        }
+    }
+
+    /// Approves a site sign-in request for `scope` with the site's
+    /// `cookies` from the profile store. [`SigninScope::Project`] needs a
+    /// request that reported a project.
+    pub async fn allow_site_signin(
+        &mut self,
+        request: u64,
+        scope: SigninScope,
+        cookies: Vec<SiteCookie>,
+    ) -> Result<()> {
+        self.exchange(Op::AnswerSiteSignin {
+            request,
+            allow: true,
+            scope: Some(scope),
+            cookies,
+        })
+        .await
+    }
+
+    pub async fn deny_site_signin(&mut self, request: u64) -> Result<()> {
+        self.exchange(Op::AnswerSiteSignin {
+            request,
+            allow: false,
+            scope: None,
+            cookies: Vec::new(),
+        })
+        .await
+    }
+
     /// Returns once the service has closed the connection, which ends the
     /// registration. Cancellation safe.
     pub async fn closed(&mut self) {
-        let mut sink = Vec::new();
         while self
             .reader
-            .read_until(b'\n', &mut sink)
+            .read_until(b'\n', &mut self.partial)
             .await
             .is_ok_and(|n| n > 0)
         {
-            sink.clear();
+            self.partial.clear();
         }
+    }
+
+    async fn exchange(&mut self, op: Op) -> Result<()> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = ClientMessage::Request {
+            id,
+            action: None,
+            op,
+        };
+        let mut line = serde_json::to_vec(&request).map_err(|e| Error::Protocol(e.to_string()))?;
+        line.push(b'\n');
+        self.writer.write_all(&line).await?;
+        loop {
+            match self.message().await? {
+                None => return Err(Error::Protocol("service closed the connection".into())),
+                Some(ServerMessage::Event { event }) => self.events.push_back(event),
+                Some(ServerMessage::Response {
+                    id: got, result, ..
+                }) if got == id => {
+                    return match result {
+                        Outcome::Ok(_) => Ok(()),
+                        Outcome::Err(body) => Err(Error::Service(body)),
+                    };
+                }
+                Some(other) => {
+                    return Err(Error::Protocol(format!("unexpected message {other:?}")));
+                }
+            }
+        }
+    }
+
+    async fn message(&mut self) -> Result<Option<ServerMessage>> {
+        // `read_until` keeps what it read in `partial` when cancelled.
+        if self.reader.read_until(b'\n', &mut self.partial).await? == 0 && self.partial.is_empty() {
+            return Ok(None);
+        }
+        let line = std::mem::take(&mut self.partial);
+        serde_json::from_slice(&line).map(Some).map_err(|e| {
+            let line = String::from_utf8_lossy(&line);
+            Error::Protocol(format!("{e}: {line}"))
+        })
     }
 }
 
