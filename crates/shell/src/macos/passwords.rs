@@ -380,8 +380,7 @@ fn login(item: &NSDictionary<NSString, AnyObject>) -> Option<Login> {
 }
 
 /// The store agents' fills read: the shell's own, until a native check picks
-/// another.
-/// (a store's security domain: the store itself is not `Send`).
+/// another (by its security domain).
 static FILLED_FROM: Mutex<Option<String>> = Mutex::new(None);
 
 pub(super) fn fill_from(store: &LoginStore) {
