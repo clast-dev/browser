@@ -1,0 +1,8 @@
+<!doctype html>
+<title>Newsletter</title>
+<!-- An email with no password that is not a sign-in's first step. -->
+<form id="news" onsubmit="event.preventDefault(); done.textContent = 'subscribed'">
+	<input aria-label="Newsletter email" type="email" />
+	<button>Subscribe</button>
+</form>
+<p id="done"></p>

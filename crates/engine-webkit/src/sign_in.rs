@@ -116,20 +116,33 @@ const FIRST_STEP_KEPT: Duration = Duration::from_secs(10 * 60);
 pub(super) struct SignInState {
     tab: TabId,
     logins: broadcast::WeakSender<(TabId, LoginEvent)>,
-    /// The origin and username of the tab's last first step (#149). It
-    /// stays in this process, as the sign-in does.
-    first_step: RefCell<Option<(String, String, Instant)>>,
+    /// The tab's last first step (#149). It stays in this process, as the
+    /// sign-in does.
+    first_step: RefCell<Option<FirstStep>>,
+}
+
+/// The username a person typed on a two-step sign-in's first step.
+struct FirstStep {
+    origin: String,
+    username: String,
+    at: Instant,
+    /// The password page that used it, once one did.
+    used_on: Option<String>,
 }
 
 impl SignInState {
-    /// The username for a sign-in on `origin` whose form had none: the
-    /// first step's on the same origin, if recent.
-    fn first_step_username(&self, origin: &str) -> Option<String> {
-        self.first_step
-            .borrow()
-            .as_ref()
-            .filter(|(at, _, when)| at == origin && when.elapsed() < FIRST_STEP_KEPT)
-            .map(|(_, username, _)| username.clone())
+    /// The username for a sign-in on `origin`'s `page` whose form had none:
+    /// the first step's on the same origin, if recent. It serves one
+    /// password page, retries there included, and no later sign-in.
+    fn first_step_username(&self, origin: &str, page: &str) -> Option<String> {
+        let mut first_step = self.first_step.borrow_mut();
+        let step = first_step.as_mut().filter(|step| {
+            step.origin == origin
+                && step.at.elapsed() < FIRST_STEP_KEPT
+                && step.used_on.as_deref().is_none_or(|used| used == page)
+        })?;
+        step.used_on = Some(page.to_owned());
+        Some(step.username.clone())
     }
 }
 
@@ -176,7 +189,9 @@ define_class!(
                     page,
                 } => LoginEvent::SignedIn(SignIn {
                     username: if username.is_empty() {
-                        state.first_step_username(&origin).unwrap_or_default()
+                        state
+                            .first_step_username(&origin, &page)
+                            .unwrap_or_default()
                     } else {
                         username
                     },
@@ -195,7 +210,12 @@ define_class!(
                     password_field: password,
                 }),
                 Report::Identifier { username } => {
-                    *state.first_step.borrow_mut() = Some((origin, username, Instant::now()));
+                    *state.first_step.borrow_mut() = Some(FirstStep {
+                        origin,
+                        username,
+                        at: Instant::now(),
+                        used_on: None,
+                    });
                     return;
                 }
             };

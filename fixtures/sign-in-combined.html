@@ -1,0 +1,25 @@
+<!doctype html>
+<title>Sign in: one form, two steps</title>
+<!-- Both steps mounted up front: the password field waits hidden and
+     disabled until Next, which then hides the email. -->
+<form id="both">
+	<input aria-label="Email" type="email" name="email" />
+	<input aria-label="Password" type="password" hidden disabled />
+	<button>Next</button>
+</form>
+<p id="done"></p>
+<script>
+	const [email, password] = both.querySelectorAll('input');
+	both.onsubmit = (event) => {
+		event.preventDefault();
+		if (password.hidden) {
+			email.hidden = true;
+			email.disabled = true;
+			password.hidden = false;
+			password.disabled = false;
+			both.querySelector('button').textContent = 'Sign in';
+		} else {
+			done.textContent = 'submitted';
+		}
+	};
+</script>

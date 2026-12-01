@@ -451,6 +451,10 @@ async fn relay_logins(
             }
             // A newer form report for the page replaces a waiting one.
             early.retain(|(waiting, ..)| *waiting != page);
+        } else {
+            // A sign-in had a password field, even one that came and went
+            // between two form reports: the next "no form" report counts.
+            showing.insert(page.clone());
         }
         let Some(tab) = hosted.service_tab(&page).map(Tab) else {
             if let LoginEvent::Form(form) = event {

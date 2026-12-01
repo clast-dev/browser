@@ -64,11 +64,20 @@
   // The first step of a two-step sign-in (#149): a username the person
   // typed into a form with no password field. The app keeps it for the
   // password step, whose form has no username.
+  // A form that mounts both steps up front keeps its password field hidden
+  // on the first. Only a field that names itself the username, or a form
+  // whose button moves on to a sign-in, is a first step: a newsletter
+  // signup's email is not.
+  const STEP = /next|continue|weiter|sign\s*in|log\s*in|anmelden/i;
+  const stepButton = scope => [...scope.querySelectorAll('button, input[type=submit]')]
+    .some(button => STEP.test(button.textContent || button.value || ''));
   const firstStep = scope => {
     const fields = inputs(scope);
-    if (fields.some(secret)) return '';
-    return fields.find(field =>
-      filled(field) && typed.get(field) === field.value && identifier(field))?.value ?? '';
+    if (fields.some(field => secret(field) && visible(field))) return '';
+    const field = fields.find(field => !secret(field) && visible(field) && filled(field) &&
+      typed.get(field) === field.value && identifier(field));
+    if (!field) return '';
+    return /\busername\b/.test(field.autocomplete) || stepButton(scope) ? field.value : '';
   };
 
   const send = message => {
@@ -86,6 +95,10 @@
       if (user) send(JSON.stringify({ kind: 'identifier', username: user, page: location.href }));
       return;
     }
+    // A password prompt that goes away before the next check still gets a
+    // form report after it, which the app waits for at the same address.
+    present = null;
+    later();
     // `page` lets the app wait for the page to move on, its sign of success.
     send(JSON.stringify({
       kind: 'sign-in',

@@ -2,6 +2,8 @@
 //! report of the sign-in stays in this process; the bar asks, and only
 //! Save or Update writes the password to the Keychain.
 
+use std::time::{Duration, Instant};
+
 use clast_browser_sdk::Tab;
 use clast_browser_view::{LoginForm, SignIn};
 use gpui::{AnyElement, Context, div, prelude::*};
@@ -27,10 +29,15 @@ pub(super) struct PendingOffer {
     /// leaves the tab there, so the bar waits for the tab to move on, or
     /// for the page there to show no password field any more (#149).
     page: String,
-    /// The page at `page` reported no password field since the sign-in.
-    form_gone: bool,
+    /// Since when the page at `page` has shown no password field.
+    form_gone: Option<Instant>,
     offer: SaveOffer,
 }
+
+/// How long a page that keeps its address must show no password field
+/// before the bar asks: a page that hides its form while it checks the
+/// password, then shows it again to reject it, must not offer it.
+const FORM_GONE_SETTLES: Duration = Duration::from_secs(2);
 
 impl Shell {
     /// Offer to save a sign-in on the window's own tab. A sign-in in a tab
@@ -67,21 +74,32 @@ impl Shell {
         self.save_offer = offer.filter(|_| !withheld).map(|offer| PendingOffer {
             tab,
             page: sign_in.page.clone(),
-            form_gone: false,
+            form_gone: None,
             offer,
         });
     }
 
     /// A sign-in that keeps its address, as a form posted back to its own
     /// URL or a single-page app that swaps its login view, has finished
-    /// once the page there shows no password field. One that shows it
-    /// again, as after a rejected password, has not.
-    pub(super) fn note_login_form(&mut self, tab: &Tab, form: &LoginForm) {
-        if let Some(pending) = &mut self.save_offer
-            && pending.tab == *tab
-            && pending.page == form.page
-        {
-            pending.form_gone = !form.password_field;
+    /// once the page there shows no password field for a while. One that
+    /// shows it again, as after a rejected password, has not.
+    pub(super) fn note_login_form(&mut self, tab: &Tab, form: &LoginForm, cx: &mut Context<Self>) {
+        let Some(pending) = &mut self.save_offer else {
+            return;
+        };
+        if pending.tab != *tab || pending.page != form.page {
+            return;
+        }
+        if form.password_field {
+            pending.form_gone = None;
+        } else if pending.form_gone.is_none() {
+            pending.form_gone = Some(Instant::now());
+            // Draw the bar once the page has settled.
+            cx.spawn(async move |shell, cx| {
+                cx.background_executor().timer(FORM_GONE_SETTLES).await;
+                let _ = shell.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
         }
     }
 
@@ -95,7 +113,10 @@ impl Shell {
         (self.watching.is_none()
             && self.showing.is_none()
             && active.tab == pending.tab
-            && (active.url != pending.page || pending.form_gone)
+            && (active.url != pending.page
+                || pending
+                    .form_gone
+                    .is_some_and(|since| since.elapsed() >= FORM_GONE_SETTLES))
             && Site::parse(&active.url).as_ref() == Some(&pending.offer.login.site))
         .then_some(&pending.offer)
     }

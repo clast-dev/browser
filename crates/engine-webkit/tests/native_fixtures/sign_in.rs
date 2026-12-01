@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::{Chord, Context, Engine, TabId};
 use clast_browser_engine_webkit::{
-    Filled, LoginEvent, LoginForm, Password, SignIn, WebKitEngine, fill_login,
+    Filled, LoginEvent, LoginForm, Password, SignIn, WebKitContext, WebKitEngine, fill_login,
 };
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
@@ -156,58 +156,60 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     }
 
     // A two-step sign-in reports the first step's username with the second
-    // step's password (#149).
-    let shared = context.clone();
-    let tab_id = tab.clone();
-    run_on_worker(runtime, run_loop, async move {
-        shared
-            .navigate(&tab_id, &fixture_url("sign-in-step-1.html"))
-            .await
-            .unwrap();
-        let text = shared.snapshot(&tab_id).await.unwrap().text;
-        let email = ref_of(
-            text.lines()
-                .find(|line| line.contains("\"Email\""))
-                .unwrap(),
-        )
-        .to_owned();
-        shared
-            .fill(&tab_id, &email, "step@example.com")
-            .await
-            .unwrap();
-        shared
-            .press(&tab_id, Some(&email), &"Enter".parse::<Chord>().unwrap())
-            .await
-            .unwrap();
-    });
+    // step's password (#149). An email that is no first step, such as a
+    // newsletter's, is never carried.
+    let step = |page: Option<&str>, label: &'static str, value: &'static str| {
+        enter(
+            runtime,
+            run_loop,
+            &context,
+            &tab,
+            page.map(fixture_url),
+            label,
+            value,
+        );
+    };
+    step(
+        Some("sign-in-newsletter.html"),
+        "Newsletter email",
+        "news@example.com",
+    );
+    assert_eq!(next(run_loop, &mut sign_ins), None, "an email alone");
+    step(Some("sign-in-step-2.html"), "Password", "orphan1");
+    let (_, orphan) = next(run_loop, &mut sign_ins).expect("the password step was reported");
+    assert_eq!(orphan.username, "", "a newsletter email is no username");
+
+    step(Some("sign-in-step-1.html"), "Email", "step@example.com");
     assert_eq!(next(run_loop, &mut sign_ins), None, "a username alone");
-    let shared = context.clone();
-    let tab_id = tab.clone();
-    run_on_worker(runtime, run_loop, async move {
-        let mut text = String::new();
-        for _ in 0..100 {
-            text = shared.snapshot(&tab_id).await.unwrap().text;
-            if text.contains("\"Password\"") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let password = ref_of(
-            text.lines()
-                .find(|line| line.contains("\"Password\""))
-                .unwrap(),
-        )
-        .to_owned();
-        shared.fill(&tab_id, &password, "second1").await.unwrap();
-        shared
-            .press(&tab_id, Some(&password), &"Enter".parse::<Chord>().unwrap())
-            .await
-            .unwrap();
-    });
+    step(None, "Password", "second1");
     let (_, second) = next(run_loop, &mut sign_ins).expect("the second step was reported");
     assert_eq!(second.username, "step@example.com");
     assert_eq!(second.password, Password("second1".into()));
     assert_eq!(second.page, fixture_url("sign-in-step-2.html"));
+    // A retry on the same password page keeps it; another page does not.
+    step(None, "Password", "second2");
+    let (_, retry) = next(run_loop, &mut sign_ins).expect("the retry was reported");
+    assert_eq!(retry.username, "step@example.com");
+    let again = format!("{}?again", fixture_url("sign-in-step-2.html"));
+    enter(
+        runtime,
+        run_loop,
+        &context,
+        &tab,
+        Some(again),
+        "Password",
+        "second3",
+    );
+    let (_, later) = next(run_loop, &mut sign_ins).expect("the later page was reported");
+    assert_eq!(later.username, "", "one password page uses the first step");
+
+    // One form with both steps, its password field hidden on the first.
+    step(Some("sign-in-combined.html"), "Email", "both@example.com");
+    assert_eq!(next(run_loop, &mut sign_ins), None, "the first step alone");
+    step(None, "Password", "combined1");
+    let (_, combined) = next(run_loop, &mut sign_ins).expect("the combined form was reported");
+    assert_eq!(combined.username, "both@example.com");
+    assert_eq!(combined.password, Password("combined1".into()));
     println!("a_persons_sign_in_reaches_the_app passed");
 
     // A shown login form is reported once. The app fills a saved login into
@@ -499,4 +501,38 @@ fn fill(run_loop: &NSRunLoop, view: &WKWebView, origin: &str) -> Filled {
         pump(run_loop);
     }
     panic!("the fill did not finish");
+}
+
+/// Opens `page` when given, waits for the field labelled `label`, fills
+/// `value` into it and presses Enter there.
+fn enter(
+    runtime: &Runtime,
+    run_loop: &NSRunLoop,
+    context: &Arc<WebKitContext>,
+    tab: &TabId,
+    page: Option<String>,
+    label: &'static str,
+    value: &'static str,
+) {
+    let (shared, tab) = (context.clone(), tab.clone());
+    run_on_worker(runtime, run_loop, async move {
+        if let Some(page) = page {
+            shared.navigate(&tab, &page).await.unwrap();
+        }
+        let quoted = format!("\"{label}\"");
+        let mut text = String::new();
+        for _ in 0..100 {
+            text = shared.snapshot(&tab).await.unwrap().text;
+            if text.contains(&quoted) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let field = ref_of(text.lines().find(|line| line.contains(&quoted)).unwrap()).to_owned();
+        shared.fill(&tab, &field, value).await.unwrap();
+        shared
+            .press(&tab, Some(&field), &"Enter".parse::<Chord>().unwrap())
+            .await
+            .unwrap();
+    });
 }
