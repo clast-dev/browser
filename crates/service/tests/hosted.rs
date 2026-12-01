@@ -2941,3 +2941,162 @@ async fn select_tab_is_unsupported_on_a_host_that_does_not_show_tabs() {
     assert!(host.calls().contains(&HostOp::Wake));
     host.quit().await;
 }
+
+/// Each host call's page revision and op.
+type CallLog = Arc<Mutex<Vec<(Option<u64>, HostOp)>>>;
+
+/// A hosted profile window with an agent joined by a grant and a profile
+/// host to ask; the workspace's host declares `caps` and logs its calls.
+struct LoginWindow {
+    agent: Client,
+    tab: Tab,
+    field: String,
+    profile: clast_browser_sdk::ProfileHost,
+    calls: CallLog,
+    _host: JoinHandle<()>,
+}
+
+async fn login_window(env: &Env, caps: &[&str]) -> LoginWindow {
+    let grant = env
+        .client(&env.owner)
+        .await
+        .create_hosted_workspace()
+        .await
+        .unwrap();
+    let (host_token, workspace) = (grant.host_token, grant.workspace);
+    let (mut calls, sender) = Host::connect(&env.socket, &host_token, "webkit", caps)
+        .await
+        .unwrap();
+    let log: CallLog = Arc::default();
+    let seen = log.clone();
+    let serve = tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            seen.lock()
+                .unwrap()
+                .push((call.revision, call.call.clone()));
+            let result = match &call.call {
+                HostOp::Snapshot { .. } => HostResult::Snapshot {
+                    url: "https://example.test/login".into(),
+                    content: "- textbox \"Password\" [ref=e1]".into(),
+                },
+                HostOp::BindLogin { .. } => HostResult::LoginBound {
+                    binding: "b1".into(),
+                    origin: "https://example.test".into(),
+                    site: "example.test".into(),
+                    usernames: vec!["ada".into()],
+                },
+                _ => HostResult::Done,
+            };
+            sender.reply(call.id, 1, Ok(result)).await.unwrap();
+        }
+    });
+    let mut requests = env.client(&host_token).await.subscribe().await.unwrap();
+    let mut host = env.client(&host_token).await;
+    host.set_profile_joinable("Clast Browser").await.unwrap();
+    let profile = env.client(&env.owner).await.attach_profile().await.unwrap();
+    let socket = env.socket.clone();
+    let joining = tokio::spawn(async move {
+        let mut pairing = Client::pair(&socket).await.unwrap();
+        pairing
+            .request_join(&workspace, "Claude Code")
+            .await
+            .unwrap()
+    });
+    let request =
+        match next_event(&mut requests, |e| matches!(e, Event::JoinRequested { .. })).await {
+            Event::JoinRequested { request, .. } => request,
+            _ => unreachable!(),
+        };
+    host.answer_join(request, true).await.unwrap();
+    let joined = joining.await.unwrap();
+    let mut agent = env.client(&joined.token).await;
+    let tab = agent
+        .open_tab(Some("https://example.test/login"))
+        .await
+        .unwrap();
+    let field = ref_of(&agent.snapshot(&tab).await.unwrap().content.text);
+    LoginWindow {
+        agent,
+        tab,
+        field,
+        profile,
+        calls: log,
+        _host: serve,
+    }
+}
+
+#[tokio::test]
+async fn a_login_fill_binds_then_fills_through_a_host_that_declares_it() {
+    let env = start().await;
+    let mut window = login_window(&env, &["open", "snapshot", "fill_login"]).await;
+    let (mut agent, tab, field) = (window.agent, window.tab, window.field);
+    let filling = tokio::spawn(async move {
+        let filled = agent.fill_login(&tab, &field).await;
+        (agent, filled)
+    });
+    let request = match within("the request", window.profile.next())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        Event::LoginFillRequested {
+            request, usernames, ..
+        } => {
+            assert_eq!(usernames, ["ada"]);
+            request
+        }
+        other => panic!("expected a login fill request, got {other:?}"),
+    };
+    // The host has bound the field and nothing is filled while the person
+    // decides.
+    let ops: Vec<_> = window
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(2)
+        .cloned()
+        .collect();
+    assert_eq!(ops, [(Some(1), HostOp::BindLogin { r#ref: "e1".into() })]);
+    window
+        .profile
+        .allow_login_fill(request, clast_browser_sdk::SigninScope::ThisTime, None)
+        .await
+        .unwrap();
+    let (_agent, filled) = within("the fill", filling).await.unwrap();
+    let filled = filled.unwrap();
+    assert_eq!(
+        (&*filled.site, &*filled.username, &*filled.value),
+        ("example.test", "ada", "[secret]")
+    );
+    let ops: Vec<_> = window
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(2)
+        .cloned()
+        .collect();
+    assert_eq!(
+        ops[1].1,
+        HostOp::FillLogin {
+            binding: "b1".into(),
+            username: "ada".into()
+        }
+    );
+    assert_eq!(ops.len(), 2);
+}
+
+#[tokio::test]
+async fn a_login_fill_is_unsupported_on_a_host_that_does_not_declare_it() {
+    let env = start().await;
+    let window = login_window(&env, &["open", "snapshot"]).await;
+    let (mut agent, tab, field) = (window.agent, window.tab, window.field);
+    let err = agent.fill_login(&tab, &field).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+    assert_eq!(
+        window.calls.lock().unwrap().len(),
+        2,
+        "no host call went out"
+    );
+}

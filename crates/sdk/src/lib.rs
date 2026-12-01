@@ -41,7 +41,9 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
-pub use clast_browser_protocol::{CookieSameSite, SigninEntry, SigninScope, SiteCookie};
+pub use clast_browser_protocol::{
+    CookieSameSite, SigninEntry, SigninKind, SigninScope, SiteCookie,
+};
 pub use clast_browser_protocol::{
     DRIVE_KEYS, DriveInput, FrameFormat, MAX_DRIVE_SCALE, Popup, PopupOption,
 };
@@ -272,6 +274,16 @@ pub struct SiteSignin {
     pub scope: SigninScope,
     pub copied: u64,
     pub refused: Vec<String>,
+}
+
+/// What [`Client::fill_login`] filled: the saved login `username` of
+/// `site`. `value` is always `[secret]`: the password never reaches the
+/// service or the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginFill {
+    pub site: String,
+    pub username: String,
+    pub value: String,
 }
 
 /// An approved join from [`Client::request_join`]: connect with `token`.
@@ -1298,6 +1310,32 @@ impl Client {
         }
     }
 
+    /// An agent joined to a profile window by a grant: fills a saved login
+    /// into the password field behind `r`, in the person's browser, and
+    /// waits for the person's approval when the first fill for the site, or
+    /// several saved logins, ask for one (at most about 60 s). The password
+    /// stays in the Keychain and the host: the reply shows `[secret]`. A
+    /// page that navigated, or replaced the field, meanwhile answers
+    /// [`ErrorCode::StaleRef`] and nothing is filled.
+    pub async fn fill_login(&mut self, tab: &Tab, r: &str) -> Result<LoginFill> {
+        let op = Op::FillLogin {
+            tab: tab.0.clone(),
+            r#ref: r.to_owned(),
+        };
+        match self.request(op).await? {
+            Reply::LoginFilled {
+                site,
+                username,
+                value,
+            } => Ok(LoginFill {
+                site,
+                username,
+                value,
+            }),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Selects the `<select>` option whose value is `option`, or else the
     /// first whose label is, and returns the option's value and label as
     /// the select then shows them.
@@ -2023,7 +2061,8 @@ impl ProfileHost {
         &self.store
     }
 
-    /// The next [`Event::SiteSigninRequested`] or [`Event::SiteSigninEnded`];
+    /// The next site sign-in or login fill event, such as
+    /// [`Event::SiteSigninRequested`] or [`Event::LoginFillRequested`];
     /// `None` once the service closed the connection. Cancellation safe.
     pub async fn next(&mut self) -> Result<Option<Event>> {
         if let Some(event) = self.events.pop_front() {
@@ -2050,6 +2089,35 @@ impl ProfileHost {
             allow: true,
             scope: Some(scope),
             cookies,
+        })
+        .await
+    }
+
+    /// Approves a login fill request for `scope`, with the saved login
+    /// `username`: one of the request's usernames, left out when there is
+    /// one. [`SigninScope::Project`] needs a request that reported a
+    /// project.
+    pub async fn allow_login_fill(
+        &mut self,
+        request: u64,
+        scope: SigninScope,
+        username: Option<&str>,
+    ) -> Result<()> {
+        self.exchange(Op::AnswerLoginFill {
+            request,
+            allow: true,
+            scope: Some(scope),
+            username: username.map(str::to_owned),
+        })
+        .await
+    }
+
+    pub async fn deny_login_fill(&mut self, request: u64) -> Result<()> {
+        self.exchange(Op::AnswerLoginFill {
+            request,
+            allow: false,
+            scope: None,
+            username: None,
         })
         .await
     }

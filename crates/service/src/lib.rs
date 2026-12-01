@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     BodyContent, Capability, Carried, Chord, Context, Cookie, CookieKey, Engine, EngineError,
-    PointFrame, Pointer, Refusal, TabId, TabInfo,
+    LoginBinding, PointFrame, Pointer, Refusal, TabId, TabInfo,
 };
 use clast_browser_protocol::settings::{self, Key, Setting};
 use clast_browser_protocol::{
@@ -1894,6 +1894,19 @@ impl<E: Engine> Service<E> {
             }
             _ => None,
         };
+        // Likewise a join grant's connection holds the grant's "this time"
+        // login fills.
+        let _filling = match &grant {
+            Grant::Workspace(_, Access::Paired(id)) => {
+                let key = signin::grant_key(id);
+                let (held, ended) = self.signins.hold(&key, *lock(&self.this_time));
+                if ended {
+                    self.clean_signins_later();
+                }
+                Some(held)
+            }
+            _ => None,
+        };
         send(&mut write, &ServerMessage::Welcome { role }).await?;
         let conn = self
             .next_connection
@@ -2620,6 +2633,10 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("only the profile host's connection answers site sign-ins");
                 return (Err(denied), None);
             }
+            (_, Op::AnswerLoginFill { .. }) => {
+                let denied = forbidden("only the profile host's connection answers login fills");
+                return (Err(denied), None);
+            }
             (Grant::Owner, _) => return (Err(forbidden("an owner token cannot use pages")), None),
             (Grant::Workspace(..), Op::ListSiteSignins | Op::RevokeSiteSignin { .. }) => {
                 let denied = forbidden("only the owner token manages site sign-ins");
@@ -2737,6 +2754,17 @@ impl<E: Engine> Service<E> {
         if host_only && *access != Access::Host {
             let denied = forbidden("only the workspace's host token may do this");
             return (Err(denied), None);
+        }
+        if matches!(op, Op::FillLogin { .. }) {
+            if !matches!(access, Access::Paired(_)) {
+                let denied =
+                    forbidden("only an agent joined by the person's approval fills logins");
+                return (Err(denied), None);
+            }
+            if !ws.pairing.is_profile() {
+                let denied = forbidden("only a window on the person's profile fills saved logins");
+                return (Err(denied), None);
+            }
         }
         if let Some(admitted) = self.admit(ws, conn, &op).await {
             return (admitted, None);
@@ -2930,7 +2958,11 @@ impl<E: Engine> Service<E> {
                     *lock(&dispatched.described) = Some(described);
                 }
             }
-            self.executing(ws, &context, epoch, conn, op).await
+            let grant = match access {
+                Access::Paired(grant) => Some(grant.as_str()),
+                _ => None,
+            };
+            self.executing(ws, &context, epoch, conn, grant, op).await
         })
         .await;
         let crashed = match &result {
@@ -2972,10 +3004,11 @@ impl<E: Engine> Service<E> {
         ws: &Arc<Ctx<E::Context>>,
         epoch: u32,
         conn: u64,
+        grant: Option<&str>,
         op: Op,
     ) -> Result<Reply, ErrorBody> {
         // Boxed: its future is large, and a workflow nests more under it.
-        match Box::pin(self.execute(entry, ws, epoch, conn, op)).await {
+        match Box::pin(self.execute(entry, ws, epoch, conn, grant, op)).await {
             Ok(reply) => Ok(reply),
             Err(Failure::Opened(dialog)) => Ok(Reply::DialogOpen {
                 dialog: wire_dialog(dialog, &self.nonce),
@@ -3160,6 +3193,7 @@ impl<E: Engine> Service<E> {
         ws: &Arc<Ctx<E::Context>>,
         epoch: u32,
         conn: u64,
+        grant: Option<&str>,
         op: Op,
     ) -> Result<Reply, Failure> {
         let workspace = entry.id.as_str();
@@ -3192,6 +3226,7 @@ impl<E: Engine> Service<E> {
             | Op::RevokeGrant { .. }
             | Op::RequestSiteSignin { .. }
             | Op::AnswerSiteSignin { .. }
+            | Op::AnswerLoginFill { .. }
             | Op::ListSiteSignins
             | Op::RevokeSiteSignin { .. } => unreachable!("handled in run"),
             Op::OpenTab { url } => {
@@ -3330,6 +3365,12 @@ impl<E: Engine> Service<E> {
                 Ok(Reply::Filled {
                     value: self.untrusted(&url, value),
                 })
+            }
+            Op::FillLogin { tab, r#ref } => {
+                let grant = grant.ok_or_else(|| forbidden("only a join grant fills logins"))?;
+                let client = client_tab(tab.clone(), epoch);
+                self.fill_login(entry, ws, conn, grant, (TabId(tab), &client), &r#ref)
+                    .await
             }
             Op::SelectOption { tab, r#ref, option } => {
                 let _gate = entry
@@ -5202,6 +5243,24 @@ impl<E: Engine> Service<E> {
         for d in digests {
             grants.remove(d);
         }
+        drop(grants);
+        self.end_fill_approvals().await;
+    }
+
+    /// Ends the login fill approvals of grants that no longer exist.
+    async fn end_fill_approvals(&self) {
+        let live: std::collections::HashSet<(String, String)> =
+            workspaces(&*self.grants.read().await)
+                .iter()
+                .flat_map(|w| {
+                    let id = w.id.clone();
+                    let grants = w.pairing.grants();
+                    grants.into_iter().map(move |g| (id.clone(), g.grant))
+                })
+                .collect();
+        self.signins.retain_grants(|workspace, grant| {
+            live.contains(&(workspace.to_owned(), grant.to_owned()))
+        });
     }
 
     /// Ends grant `grant` of `ws` once its "this time" runs out; nothing
@@ -5279,9 +5338,23 @@ impl<E: Engine> Service<E> {
                         }
                         Err(e) => Outcome::Err(e),
                     },
+                    Op::AnswerLoginFill {
+                        request,
+                        allow,
+                        scope,
+                        username,
+                    } => match self.signins.answer_login(request, allow, scope, username) {
+                        Ok(this_time) => {
+                            if let Some(approval) = this_time {
+                                self.end_this_time_signin(approval);
+                            }
+                            Outcome::Ok(Reply::Done)
+                        }
+                        Err(e) => Outcome::Err(e),
+                    },
                     _ => Outcome::Err(err(
                         ErrorCode::BadRequest,
-                        "a profile host connection takes only answer_site_signin",
+                        "a profile host connection takes only answer_site_signin and answer_login_fill",
                     )),
                 };
                 let reply = ServerMessage::Response {
@@ -5311,6 +5384,77 @@ impl<E: Engine> Service<E> {
         }
     }
 
+    /// [`Op::FillLogin`] from join grant `grant`: the host binds the
+    /// password field, the profile host asks the person unless an approval
+    /// covers it and one login is saved, and the host fills the password
+    /// it keeps. Two host calls, as one waits up to the join timeout for a
+    /// person and a call has a deadline of seconds. The input gate is held
+    /// for each call but not while the person decides.
+    async fn fill_login(
+        &self,
+        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        ws: &Ctx<E::Context>,
+        conn: u64,
+        grant: &str,
+        (tab, client): (TabId, &str),
+        r: &str,
+    ) -> Result<Reply, Failure> {
+        let bound = {
+            let _gate = entry.input_gate(conn, client).await?;
+            ws.bind_login(&tab, r).await.map_err(fail)?
+        };
+        let LoginBinding {
+            binding,
+            site,
+            mut usernames,
+            ..
+        } = bound;
+        if usernames.is_empty() {
+            let e = format!("no login is saved for {site} in the profile");
+            return Err(err(ErrorCode::NoSavedLogin, &e).into());
+        }
+        let limits = *lock(&self.this_time);
+        let Some((name, project)) = entry.pairing.agent(grant) else {
+            return Err(err(ErrorCode::SigninDenied, "the join grant ended").into());
+        };
+        let asked = self.signins.ask_login(
+            &entry.id,
+            (grant, &name),
+            &site,
+            project,
+            usernames.clone(),
+            limits,
+        )?;
+        let (approval, username) = match asked {
+            signin::Asking::Covered(approval) => (approval, usernames.remove(0)),
+            signin::Asking::Waiting(waiting) => {
+                let timeout = *lock(&self.join_timeout);
+                let answer = self.signins.wait(waiting, timeout).await?;
+                answer.into_fill()?
+            }
+        };
+        // The person took time: the grant and the approval must still hold
+        // when the fill starts, and the host checks the page itself.
+        let _gate = entry.input_gate(conn, client).await?;
+        let (idle, max) = limits;
+        if !entry.pairing.live(grant, idle, max) {
+            let e = "the join grant ended before the fill; nothing was filled";
+            return Err(err(ErrorCode::ApprovalEnded, e).into());
+        }
+        if !self.signins.live(&approval, limits) {
+            let e = "the approval ended before the fill; nothing was filled";
+            return Err(err(ErrorCode::ApprovalEnded, e).into());
+        }
+        ws.fill_login(&tab, &binding, &username)
+            .await
+            .map_err(fail)?;
+        Ok(Reply::LoginFilled {
+            site,
+            username,
+            value: "[secret]".into(),
+        })
+    }
+
     /// [`Op::RequestSiteSignin`] from an agent of `ws`: asks the profile
     /// host, then copies what it exports.
     async fn site_signin(
@@ -5320,22 +5464,9 @@ impl<E: Engine> Service<E> {
         project: Option<String>,
     ) -> Result<Reply, ErrorBody> {
         let limits = *lock(&self.this_time);
-        let mut waiting = self.signins.ask(&ws.id, &site, project, limits)?;
+        let waiting = self.signins.ask(&ws.id, &site, project, limits)?;
         let timeout = *lock(&self.join_timeout);
-        let answer = match tokio::time::timeout(timeout, &mut waiting.answer).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => signin::Answer::HostGone,
-            Err(_) if self.signins.expire(waiting.request) => {
-                let e = "nobody answered the site sign-in request in time";
-                return Err(err(ErrorCode::SigninTimeout, e));
-            }
-            // Answered as the time ran out.
-            Err(_) => waiting
-                .answer
-                .try_recv()
-                .unwrap_or(signin::Answer::HostGone),
-        };
-        drop(waiting);
+        let answer = self.signins.wait(waiting, timeout).await?;
         match answer {
             signin::Answer::Allow {
                 approval,
@@ -5365,6 +5496,7 @@ impl<E: Engine> Service<E> {
                     .await
                     .unwrap_or_else(|_| Err(err(ErrorCode::Engine, "the copy stopped")))
             }
+            signin::Answer::Fill { .. } => Err(err(ErrorCode::Engine, "a login fill answered it")),
             signin::Answer::Deny => Err(err(
                 ErrorCode::SigninDenied,
                 "the person denied the site sign-in",
@@ -7026,6 +7158,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
         | Op::Fill { tab, .. }
+        | Op::FillLogin { tab, .. }
         | Op::SelectOption { tab, .. }
         | Op::Paste { tab, .. }
         | Op::Upload { tab, .. }
@@ -7094,6 +7227,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::RevokeGrant { .. }
         | Op::RequestSiteSignin { .. }
         | Op::AnswerSiteSignin { .. }
+        | Op::AnswerLoginFill { .. }
         | Op::ListSiteSignins
         | Op::RevokeSiteSignin { .. }
         | Op::Receipt { .. }
@@ -7116,6 +7250,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
         | Op::Fill { tab, .. }
+        | Op::FillLogin { tab, .. }
         | Op::SelectOption { tab, .. }
         | Op::Paste { tab, .. }
         | Op::Upload { tab, .. }
@@ -7193,6 +7328,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::RevokeGrant { .. }
         | Op::RequestSiteSignin { .. }
         | Op::AnswerSiteSignin { .. }
+        | Op::AnswerLoginFill { .. }
         | Op::ListSiteSignins
         | Op::RevokeSiteSignin { .. }
         | Op::Receipt { .. }
@@ -7215,6 +7351,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::ListGrants
         | Op::RevokeGrant { .. }
         | Op::AnswerSiteSignin { .. }
+        | Op::AnswerLoginFill { .. }
         | Op::ListSiteSignins
         | Op::RevokeSiteSignin { .. }
         | Op::Receipt { .. } => return None,
@@ -7270,6 +7407,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Click { .. } | Op::Type { .. } => Capability::Input,
         Op::Press { .. } => Capability::Press,
         Op::Fill { .. } => Capability::Fill,
+        Op::FillLogin { .. } => Capability::FillLogin,
         Op::SelectOption { .. } => Capability::SelectOption,
         Op::Paste { .. } => Capability::Paste,
         Op::UploadStart { .. }

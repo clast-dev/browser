@@ -21,8 +21,8 @@ use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
     Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Described, Dialog,
     DialogKind, EVENT_BUFFER, ElementShot, Engine, EngineError, Level, LoadState, Located,
-    NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal, Result,
-    Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    LoginBinding, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal,
+    Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
     TabLifecycleEvent, TabObserver, TabStats, Usage,
 };
 use clast_browser_protocol as wire;
@@ -41,6 +41,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Input,
     Capability::Press,
     Capability::Fill,
+    Capability::FillLogin,
     Capability::SelectOption,
     Capability::Paste,
     Capability::Pointer,
@@ -76,6 +77,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::Input,
     Capability::Press,
     Capability::Fill,
+    Capability::FillLogin,
     Capability::SelectOption,
     Capability::Paste,
     Capability::Pointer,
@@ -735,6 +737,9 @@ impl HostedContext {
             }
             wire::HostOp::Press { .. } => Some(Capability::Press),
             wire::HostOp::Fill { .. } => Some(Capability::Fill),
+            wire::HostOp::BindLogin { .. } | wire::HostOp::FillLogin { .. } => {
+                Some(Capability::FillLogin)
+            }
             wire::HostOp::SelectOption { .. } => Some(Capability::SelectOption),
             wire::HostOp::Paste { .. } => Some(Capability::Paste),
             wire::HostOp::AnswerDialog { .. } => Some(Capability::Dialogs),
@@ -772,6 +777,7 @@ impl HostedContext {
             | wire::HostOp::Describe { r#ref }
             | wire::HostOp::Type { r#ref, .. }
             | wire::HostOp::Fill { r#ref, .. }
+            | wire::HostOp::BindLogin { r#ref }
             | wire::HostOp::SelectOption { r#ref, .. }
             | wire::HostOp::Place { r#ref, .. }
             | wire::HostOp::Press {
@@ -1685,6 +1691,36 @@ impl Context for HostedContext {
             wire::HostResult::Filled { value } => Ok(value),
             other => Err(unexpected(&other)),
         }
+    }
+
+    async fn bind_login(&self, tab: &TabId, r: &str) -> Result<LoginBinding> {
+        self.lacks(Capability::FillLogin)?;
+        let op = wire::HostOp::BindLogin {
+            r#ref: r.to_owned(),
+        };
+        match self.input_call(tab, op).await?.result {
+            wire::HostResult::LoginBound {
+                binding,
+                origin,
+                site,
+                usernames,
+            } => Ok(LoginBinding {
+                binding,
+                origin,
+                site,
+                usernames,
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn fill_login(&self, tab: &TabId, binding: &str, username: &str) -> Result<()> {
+        self.lacks(Capability::FillLogin)?;
+        let op = wire::HostOp::FillLogin {
+            binding: binding.to_owned(),
+            username: username.to_owned(),
+        };
+        self.input_call(tab, op).await.map(|_| ())
     }
 
     async fn select_option(&self, tab: &TabId, r: &str, option: &str) -> Result<SelectedOption> {

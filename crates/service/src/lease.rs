@@ -183,6 +183,7 @@ pub(crate) fn mutates(op: &Op) -> bool {
             | Op::Type { .. }
             | Op::Press { .. }
             | Op::Fill { .. }
+            | Op::FillLogin { .. }
             | Op::SelectOption { .. }
             | Op::Paste { .. }
             | Op::Upload { .. }

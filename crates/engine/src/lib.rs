@@ -112,6 +112,9 @@ pub enum Capability {
     Press,
     /// Replace a text field's value and read it back ([`Context::fill`]).
     Fill,
+    /// Fill a saved login into a password field with a password the host
+    /// keeps to itself ([`Context::bind_login`], [`Context::fill_login`]).
+    FillLogin,
     /// Choose an option of a `<select>` ([`Context::select_option`]).
     SelectOption,
     /// Paste a payload the client sends, without the system clipboard
@@ -191,6 +194,7 @@ impl Capability {
             Capability::Input => "input",
             Capability::Press => "press",
             Capability::Fill => "fill",
+            Capability::FillLogin => "fill_login",
             Capability::SelectOption => "select_option",
             Capability::Paste => "paste",
             Capability::Upload => "upload",
@@ -216,6 +220,20 @@ impl Capability {
             Capability::SiteCookies => "site_cookies",
         }
     }
+}
+
+/// A password field bound for a saved-login fill ([`Context::bind_login`]).
+/// Holds the saved logins' usernames and never a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginBinding {
+    /// Opaque; names the bound field in [`Context::fill_login`].
+    pub binding: String,
+    /// The page's committed origin.
+    pub origin: String,
+    /// The origin's registrable domain.
+    pub site: String,
+    /// The saved logins for the origin.
+    pub usernames: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1193,6 +1211,36 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<String>> + Send {
         let _ = (tab, r, text);
         async { Err(EngineError::Unsupported(Capability::Fill)) }
+    }
+
+    /// Resolves the password field behind `r` and remembers it, with the
+    /// page's committed origin and document revision, under a fresh binding
+    /// ([`LoginBinding`]). An element that is not a password field of the
+    /// top document fails with [`EngineError::NotInteractable`]. For an
+    /// engine that fills saved logins ([`Capability::FillLogin`]).
+    fn bind_login(
+        &self,
+        tab: &TabId,
+        r: &str,
+    ) -> impl Future<Output = Result<LoginBinding>> + Send {
+        let _ = (tab, r);
+        async { Err(EngineError::Unsupported(Capability::FillLogin)) }
+    }
+
+    /// Fills the saved login `username` into the field `binding` names,
+    /// with a password this context never returns. Fails with
+    /// [`EngineError::StaleRef`], filling nothing, unless the tab, its
+    /// origin and document revision are those the binding saw and the field
+    /// is still connected. For an engine that fills saved logins
+    /// ([`Capability::FillLogin`]).
+    fn fill_login(
+        &self,
+        tab: &TabId,
+        binding: &str,
+        username: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, binding, username);
+        async { Err(EngineError::Unsupported(Capability::FillLogin)) }
     }
 
     /// Selects the option of the `<select>` behind `r` whose value is

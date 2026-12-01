@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use clast_browser_engine::{
     Area, Carried, Chord, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described,
-    Dialog, DriveInput, Driven, FrameStream, HeldKey, Located, MarkerPlacement, MarkerTarget,
-    NetworkRequest, PageSnapshot, PointFrame, Pointer, Recorded, Recording, ResponseBody, Result,
-    Screenshot, SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TabStats, TraceSummary,
-    UploadFile, Usage,
+    Dialog, DriveInput, Driven, FrameStream, HeldKey, Located, LoginBinding, MarkerPlacement,
+    MarkerTarget, NetworkRequest, PageSnapshot, PointFrame, Pointer, Recorded, Recording,
+    ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo, TabObserver,
+    TabStats, TraceSummary, UploadFile, Usage,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -70,6 +70,8 @@ impl<C: Context> Context for Ctx<C> {
         type_text(tab: &TabId, r: &str, text: &str) -> ();
         press(tab: &TabId, r: Option<&str>, key: &Chord) -> ();
         fill(tab: &TabId, r: &str, text: &str) -> String;
+        bind_login(tab: &TabId, r: &str) -> LoginBinding;
+        fill_login(tab: &TabId, binding: &str, username: &str) -> ();
         select_option(tab: &TabId, r: &str, option: &str) -> SelectedOption;
         paste(tab: &TabId, r: Option<&str>, text: &str) -> ();
         upload(tab: &TabId, r: &str, files: &[UploadFile]) -> ();

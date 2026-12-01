@@ -97,6 +97,14 @@ this repository existed; its full history is in `git log`.
 - MCP agents ask with the `request_site_signin` tool and shells with
   `clast-browser request-site-signin SITE`; both report their working
   directory as the project and say what to do when the request fails.
+- An agent joined to a profile window can fill a saved login into a password
+  field (`fill_login{tab, ref}`) without the password reaching the service:
+  the host binds the field, origin and document revision, the profile host
+  asks the person (this time, always for this site or project, and which
+  login when several are saved), and the host fills the password it keeps.
+  The reply, journal, events and snapshots show `[secret]`; a page that
+  navigated or replaced the field meanwhile answers `stale_ref`. The service
+  and SDK carry it; no host fills yet.
 - An embedded view API lets other macOS apps host the same tabs.
 - `--background` runs the shell from a menu-bar item with no window or Dock
   icon. Closing the last window returns it there, and a second launch hands
