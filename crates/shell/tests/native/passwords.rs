@@ -110,6 +110,32 @@ fn store_round_trip(store: &LoginStore, other: &LoginStore) {
     assert_eq!(other.list().unwrap(), Vec::new());
 }
 
+/// #149: never-saved sites round-trip apart from the logins.
+fn never_round_trip(store: &LoginStore, other: &LoginStore) {
+    let shop = Site::parse("https://shop.clast.test/login").unwrap();
+    let local = Site::parse("http://localhost:5173/").unwrap();
+    assert_eq!(store.never_sites().unwrap(), Vec::new());
+    assert!(!store.never_saves(&shop).unwrap());
+    store.never_save(&shop).unwrap();
+    store.never_save(&local).unwrap();
+    // Choosing it twice keeps one item.
+    store.never_save(&shop).unwrap();
+    assert_eq!(
+        store.never_sites().unwrap(),
+        vec![local.clone(), shop.clone()]
+    );
+    assert!(store.never_saves(&shop).unwrap());
+    assert!(!other.never_saves(&shop).unwrap(), "another store's list");
+    assert_eq!(
+        store.list().unwrap().len(),
+        2,
+        "never-saved sites are not logins"
+    );
+    store.allow_saving(&local).unwrap();
+    assert_eq!(store.never_sites().unwrap(), vec![shop]);
+    assert!(!store.never_saves(&local).unwrap());
+}
+
 fn unique() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -294,11 +320,30 @@ async fn settings_flow(
         .unwrap();
     assert_eq!(view(cx, shell).error, None);
     assert_eq!(store.password(&padded).unwrap(), "padded-edited");
+
+    // The never-saved site lists apart from the logins; Remove lets the
+    // browser offer to save there again.
+    let shop = Site::parse("https://shop.clast.test/").unwrap();
+    // Opened as the section's button does, over the shell's own store.
+    shell.update(cx, |shell, cx| {
+        shell.use_login_store(store.clone());
+        shell.select_settings_section(Section::Search, cx);
+        shell.select_settings_section(Section::Passwords, cx);
+    });
+    assert_eq!(view(cx, shell).never, vec![shop.clone()]);
+    capture(cx, window, "passwords-never-saved").await;
+    shell.update(cx, |shell, cx| shell.allow_saving(&shop, cx));
+    assert_eq!(view(cx, shell).never, Vec::new());
+    assert_eq!(view(cx, shell).error, None);
+    assert!(!store.never_saves(&shop).unwrap());
 }
 
 fn clear(store: &LoginStore) {
     for login in store.list().unwrap_or_default() {
         let _ = store.delete(&login);
+    }
+    for site in store.never_sites().unwrap_or_default() {
+        let _ = store.allow_saving(&site);
     }
 }
 
@@ -351,6 +396,7 @@ pub(crate) fn run() {
                         })
                         .await;
                         store_round_trip(&store, &other);
+                        never_round_trip(&store, &other);
                         settings_flow(cx, window, &shell, &store).await;
                     });
                     std::future::poll_fn(|cx| {
@@ -368,6 +414,7 @@ pub(crate) fn run() {
                     Vec::new(),
                     "no item outlives the check"
                 );
+                assert_eq!(store.never_sites().unwrap(), Vec::new());
                 drop(daemon);
                 if result.is_err() {
                     std::process::exit(1);

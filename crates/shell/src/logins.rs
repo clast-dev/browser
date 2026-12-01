@@ -252,6 +252,8 @@ pub fn import_replaces(source: Option<SystemTime>, saved: Option<SystemTime>) ->
 pub struct PasswordsView {
     pub logins: Vec<Login>,
     pub shown: HashMap<Login, String>,
+    /// The sites the app never offers to save a password for.
+    pub never: Vec<Site>,
     pub error: Option<String>,
 }
 

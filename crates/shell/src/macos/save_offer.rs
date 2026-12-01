@@ -11,7 +11,14 @@ use gpui_component::{
 };
 
 use super::Shell;
-use crate::logins::SaveOffer;
+use crate::logins::{SaveOffer, Site};
+
+/// The person's answer to an offer.
+pub(super) enum Answer {
+    Save,
+    NotNow,
+    Never,
+}
 
 /// An offer, held until its tab leaves the page the person signed in on.
 pub(super) struct PendingOffer {
@@ -35,20 +42,26 @@ impl Shell {
             return;
         }
         let store = &self.logins;
-        let mut unreadable = false;
+        let mut withheld = false;
         let offer = SaveOffer::new(
             &sign_in.origin,
             &sign_in.username,
             &sign_in.password.0,
             |login| {
-                store.saved(login).unwrap_or_else(|_| {
-                    unreadable = true;
-                    None
-                })
+                // Nothing for a site the person never saves on (#149),
+                // checked first so its saved login is never read, or when
+                // Keychain cannot say: a login it cannot read may exist,
+                // and Save would overwrite it.
+                if store.never_saves(&login.site).unwrap_or(true) {
+                    withheld = true;
+                    return None;
+                }
+                let saved = store.saved(login);
+                withheld = saved.is_err();
+                saved.unwrap_or(None)
             },
         );
-        // A login Keychain cannot read may exist; Save would overwrite it.
-        self.save_offer = offer.filter(|_| !unreadable).map(|offer| PendingOffer {
+        self.save_offer = offer.filter(|_| !withheld).map(|offer| PendingOffer {
             tab,
             page: sign_in.page.clone(),
             offer,
@@ -56,15 +69,17 @@ impl Shell {
     }
 
     /// The offer the window shows: on its tab, once the tab left the page
-    /// the person signed in on.
+    /// the person signed in on, and only while the tab stays on that site,
+    /// so "Never for this site" names the site the person sees.
     pub(super) fn shown_save_offer(&self) -> Option<&SaveOffer> {
         let pending = self.save_offer.as_ref()?;
         let active = self.frame.active()?;
         (self.watching.is_none()
             && self.showing.is_none()
             && active.tab == pending.tab
-            && active.url != pending.page)
-            .then_some(&pending.offer)
+            && active.url != pending.page
+            && Site::parse(&active.url).as_ref() == Some(&pending.offer.login.site))
+        .then_some(&pending.offer)
     }
 
     /// Forget the offer once its tab closed, with the password it held.
@@ -76,17 +91,20 @@ impl Shell {
         }
     }
 
-    /// Save the offered login, or with `save` false, drop the offer. A
-    /// failed save keeps the offer, so the person can try again.
-    pub(super) fn answer_save_offer(&mut self, save: bool, cx: &mut Context<Self>) {
+    /// Answers the offer. Not now only drops it, so the next sign-in asks
+    /// again; Never also keeps the site from asking. A failed write keeps
+    /// the offer, so the person can try again.
+    pub(super) fn answer_save_offer(&mut self, answer: Answer, cx: &mut Context<Self>) {
         let Some(pending) = self.save_offer.take() else {
             return;
         };
-        if save
-            && let Err(error) = self
-                .logins
-                .save(&pending.offer.login, &pending.offer.password)
-        {
+        let store = &self.logins;
+        let written = match answer {
+            Answer::Save => store.save(&pending.offer.login, &pending.offer.password),
+            Answer::NotNow => Ok(()),
+            Answer::Never => store.never_save(&pending.offer.login.site),
+        };
+        if let Err(error) = written {
             self.error = Some(error);
             self.save_offer = Some(pending);
         }
@@ -116,12 +134,21 @@ impl Shell {
                         .flex_shrink_0()
                         .gap_1()
                         .child(
+                            Button::new("save-login-never")
+                                .ghost()
+                                .xsmall()
+                                .label("Never for this site")
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    shell.answer_save_offer(Answer::Never, cx);
+                                })),
+                        )
+                        .child(
                             Button::new("save-login-not-now")
                                 .ghost()
                                 .xsmall()
                                 .label("Not now")
                                 .on_click(cx.listener(|shell, _, _, cx| {
-                                    shell.answer_save_offer(false, cx);
+                                    shell.answer_save_offer(Answer::NotNow, cx);
                                 })),
                         )
                         .child(
@@ -130,7 +157,7 @@ impl Shell {
                                 .xsmall()
                                 .label(if offer.update { "Update" } else { "Save" })
                                 .on_click(cx.listener(|shell, _, _, cx| {
-                                    shell.answer_save_offer(true, cx);
+                                    shell.answer_save_offer(Answer::Save, cx);
                                 })),
                         ),
                 )

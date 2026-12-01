@@ -1315,8 +1315,10 @@ async fn a_sign_in_offers_to_save_the_login(
         shell.workspace_token().unwrap().to_owned()
     });
     let url = fixtures.url("sign-in");
+    let opening = url.clone();
     let (agent, tab) = runtime
         .spawn(async move {
+            let url = opening;
             let mut agent = Client::connect(socket, &token).await.unwrap();
             let tab = agent.open_tab(Some(&url)).await.unwrap();
             agent.select_tab(&tab).await.unwrap();
@@ -1331,10 +1333,17 @@ async fn a_sign_in_offers_to_save_the_login(
         })
     })
     .await;
-    let target = tab.clone();
-    let mut agent = runtime
-        .spawn(async move {
+    // The checks keep their logins out of the person's Keychain items.
+    let store = LoginStore::marked(&format!(
+        "clast-browser check {} sign-in",
+        std::process::id()
+    ));
+    shell.update(cx, |shell, _| shell.use_login_store(store.clone()));
+    let sign_in = |agent: Client| {
+        let (target, url) = (tab.clone(), url.clone());
+        runtime.spawn(async move {
             let mut agent = agent;
+            agent.navigate(&target, &url).await.unwrap();
             let snapshot = agent.snapshot(&target).await.unwrap();
             let email = snapshot_ref(&snapshot, "textbox \"Email\"").to_owned();
             let password = snapshot_ref(&snapshot, "textbox \"Password\"").to_owned();
@@ -1349,8 +1358,8 @@ async fn a_sign_in_offers_to_save_the_login(
                 .unwrap();
             agent
         })
-        .await
-        .unwrap();
+    };
+    let mut agent = sign_in(agent).await.unwrap();
     let question = wait_for(cx, "the offer to save the login", |cx| {
         cx.read_entity(shell, |shell, _| shell.save_offer())
     })
@@ -1371,8 +1380,75 @@ async fn a_sign_in_offers_to_save_the_login(
         .timer(Duration::from_millis(300))
         .await;
     capture(&native, "save-login-offer");
+
+    // On another site the bar hides, so "Never for this site" never names
+    // a site the person has left; back on the sign-in's site it shows again.
+    let elsewhere = fixtures.url("a").replace("127.0.0.1", "localhost");
+    let back = fixtures.url("b");
+    for (address, shown) in [(elsewhere, false), (back, true)] {
+        let (target, going) = (tab.clone(), address.clone());
+        agent = runtime
+            .spawn(async move {
+                let mut agent = agent;
+                agent.navigate(&target, &going).await.unwrap();
+                agent
+            })
+            .await
+            .unwrap();
+        wait_for(cx, "the tab to move on", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                (shell.frame().active()?.url == address).then_some(())
+            })
+        })
+        .await;
+        assert_eq!(
+            cx.read_entity(shell, |shell, _| shell.save_offer().is_some()),
+            shown,
+            "the offer on {address}"
+        );
+    }
     shell.update(cx, |shell, cx| shell.decline_save_offer(cx));
     assert_eq!(cx.read_entity(shell, |shell, _| shell.save_offer()), None);
+
+    // #149: Not now asks again at the next sign-in; Never for this site
+    // keeps it from asking until the site is removed in Settings.
+    agent = sign_in(agent).await.unwrap();
+    wait_for(cx, "the offer after Not now", |cx| {
+        cx.read_entity(shell, |shell, _| shell.save_offer())
+    })
+    .await;
+    shell.update(cx, |shell, cx| shell.never_save_offer(cx));
+    assert_eq!(cx.read_entity(shell, |shell, _| shell.save_offer()), None);
+    let site = Site::parse(&fixtures.base).unwrap();
+    assert!(store.never_saves(&site).unwrap());
+
+    agent = sign_in(agent).await.unwrap();
+    let signed_in = format!("{}?signed-in", url);
+    wait_for(cx, "the sign-in to finish", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            (shell.frame().active()?.url == signed_in).then_some(())
+        })
+    })
+    .await;
+    cx.background_executor()
+        .timer(Duration::from_millis(500))
+        .await;
+    assert_eq!(
+        cx.read_entity(shell, |shell, _| shell.save_offer()),
+        None,
+        "a never-saved site offers nothing"
+    );
+
+    store.allow_saving(&site).unwrap();
+    agent = sign_in(agent).await.unwrap();
+    wait_for(cx, "the offer once the site is removed", |cx| {
+        cx.read_entity(shell, |shell, _| shell.save_offer())
+    })
+    .await;
+    shell.update(cx, |shell, cx| shell.decline_save_offer(cx));
+    assert_eq!(store.list().unwrap(), Vec::new(), "nothing was saved");
+    assert_eq!(store.never_sites().unwrap(), Vec::new());
+    shell.update(cx, |shell, _| shell.use_login_store(LoginStore::shell()));
 
     let closing = tab.clone();
     runtime

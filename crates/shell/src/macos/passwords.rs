@@ -86,10 +86,12 @@ fn checked(status: i32) -> Result<(), String> {
 pub struct LoginStore {
     // A String, not an NSString, so an import can run off the main thread.
     domain: String,
+    description: &'static str,
 }
 
 /// What Keychain Access shows as each item's kind.
 const DESCRIPTION: &str = "Clast Browser saved login";
+const NEVER_DESCRIPTION: &str = "Clast Browser: never save a password";
 
 impl LoginStore {
     /// The shell's own logins.
@@ -103,7 +105,53 @@ impl LoginStore {
     pub fn marked(domain: &str) -> LoginStore {
         LoginStore {
             domain: domain.to_owned(),
+            description: DESCRIPTION,
         }
+    }
+
+    /// The sites the person chose never to save a password for (#149):
+    /// password-less items in a security domain of their own, as Safari
+    /// keeps its never-saved sites, so they never list as logins.
+    fn never(&self) -> LoginStore {
+        LoginStore {
+            domain: format!("{} never", self.domain),
+            description: NEVER_DESCRIPTION,
+        }
+    }
+
+    /// Every site the app never offers to save a password for.
+    pub fn never_sites(&self) -> Result<Vec<Site>, String> {
+        let mut sites: Vec<_> = self
+            .never()
+            .list()?
+            .into_iter()
+            .map(|login| login.site)
+            .collect();
+        sites.dedup();
+        Ok(sites)
+    }
+
+    /// Whether the person chose never to save a password on `site`.
+    pub fn never_saves(&self, site: &Site) -> Result<bool, String> {
+        let query = self.never().item(&never_item(site), &[]);
+        // SAFETY: NSDictionary bridges to CFDictionary. With no result
+        // asked for, the lookup reads no item data, so it never prompts.
+        let status =
+            unsafe { SecItemCopyMatching(Retained::as_ptr(&query).cast(), ptr::null_mut()) };
+        if status == NOT_FOUND {
+            return Ok(false);
+        }
+        checked(status).map(|()| true)
+    }
+
+    /// Never offer to save a password on `site` again.
+    pub fn never_save(&self, site: &Site) -> Result<(), String> {
+        self.never().save(&never_item(site), "")
+    }
+
+    /// Offer to save passwords on `site` again.
+    pub fn allow_saving(&self, site: &Site) -> Result<(), String> {
+        self.never().delete(&never_item(site))
     }
 
     /// The query that names `login`'s item.
@@ -180,7 +228,7 @@ impl LoginStore {
     fn add(&self, login: &Login, password: &str) -> i32 {
         let data = NSData::with_bytes(password.as_bytes());
         let label = NSString::from_str(&login.site.to_string());
-        let description = NSString::from_str(DESCRIPTION);
+        let description = NSString::from_str(self.description);
         // SAFETY: Security exports these keys.
         let extra = unsafe {
             [
@@ -341,6 +389,14 @@ pub struct ImportCount {
     pub imported: usize,
     pub kept: usize,
     pub refused: usize,
+}
+
+/// A never-saved site's item: the site with no username.
+fn never_item(site: &Site) -> Login {
+    Login {
+        site: site.clone(),
+        username: String::new(),
+    }
 }
 
 /// The login an attribute dictionary describes; `None` for an item that is

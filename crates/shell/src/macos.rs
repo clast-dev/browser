@@ -770,7 +770,7 @@ pub struct Shell {
     save_offer: Option<save_offer::PendingOffer>,
     /// Each tab's offer to fill a saved login into its login form (#102).
     fill_offers: Vec<fill_offer::PendingFill>,
-    /// The Keychain logins the offers read and write.
+    /// The Keychain logins and never-saved sites the offers read and write.
     logins: LoginStore,
     guest: GuestSlot,
     watch_view: WatchView,
@@ -983,7 +983,13 @@ impl Shell {
     /// Answers the save offer with Not now, for native checks.
     #[doc(hidden)]
     pub fn decline_save_offer(&mut self, cx: &mut Context<Self>) {
-        self.answer_save_offer(false, cx);
+        self.answer_save_offer(save_offer::Answer::NotNow, cx);
+    }
+
+    /// Answers the save offer with Never for this site, for native checks.
+    #[doc(hidden)]
+    pub fn never_save_offer(&mut self, cx: &mut Context<Self>) {
+        self.answer_save_offer(save_offer::Answer::Never, cx);
     }
 
     /// The question the fill offer asks and the usernames it offers, for
