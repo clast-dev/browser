@@ -137,7 +137,23 @@ async fn first_agent_tab_keeps_keyboard_focus(
                 .unwrap()
         })
     };
-    let grant = join().await.unwrap();
+    // A profile window always asks (#105); the person allows each join.
+    let allow = async |cx: &mut AsyncApp| {
+        wait_for(cx, "the join prompt", |cx| {
+            window
+                .update(cx, |root, _, cx| {
+                    let shell = root.view().clone().downcast::<Shell>().unwrap();
+                    shell.update(cx, |shell, cx| {
+                        shell.join_request().map(|_| shell.answer_join(true, cx))
+                    })
+                })
+                .unwrap()
+        })
+        .await;
+    };
+    let joining = join();
+    allow(cx).await;
+    let grant = joining.await.unwrap();
     let frontmost = frontmost_pid();
     assert!(frontmost.is_some_and(|pid| pid != std::process::id() as i32));
     let key = app.keyWindow();
@@ -200,7 +216,9 @@ async fn first_agent_tab_keeps_keyboard_focus(
     assert_eq!(app.keyWindow(), key);
     println!("ok first approved agent tab is selected and shown non-key; later tab stays hidden");
 
-    let other_grant = join().await.unwrap();
+    let joining = join();
+    allow(cx).await;
+    let other_grant = joining.await.unwrap();
     native.orderFrontRegardless();
     native.miniaturize(None);
     wait_for(cx, "the browser window to minimize", |_| {

@@ -990,6 +990,15 @@ impl Shell {
         self.pairing.shown_request()
     }
 
+    /// Answers the shown join request with Allow (the default scope) or
+    /// Deny, for native checks.
+    #[doc(hidden)]
+    pub fn answer_join(&mut self, allow: bool, cx: &mut Context<Self>) {
+        if let Some(request) = self.shown_join_id() {
+            self.answer_join_prompt(request, allow, None, cx);
+        }
+    }
+
     /// The address field's current value, including unsubmitted edits.
     pub fn address_text(&self, cx: &App) -> SharedString {
         self.address.read(cx).value()
