@@ -133,6 +133,9 @@ fn chrome_profile(support: &Path) -> Connection {
         r#"{"profile":{"info_cache":{"Default":{"name":"Personal"}}}}"#,
     )
     .unwrap();
+    // Present before Settings discovers the profile, so Import passwords is
+    // enabled; the password check fills it.
+    std::fs::write(chrome.join("Default/Login Data"), []).unwrap();
     let db = Connection::open(network.join("Cookies")).unwrap();
     // v10 fixture values under FixtureKey. The partitioned row cannot be
     // represented by the destination cookie store.

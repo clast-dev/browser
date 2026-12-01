@@ -279,6 +279,13 @@ impl Shell {
         let Some(import) = self.settings.as_ref().and_then(|ui| ui.import.as_ref()) else {
             return;
         };
+        // As the button: only a profile with a saved-login database.
+        if !import
+            .selected_profile(cx)
+            .is_some_and(|profile| profile.logins)
+        {
+            return;
+        }
         let Some((browser, directory)) = import.selected(cx) else {
             return;
         };
