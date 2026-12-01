@@ -967,8 +967,8 @@ impl Shell {
     /// Answers the fill offer with a username, or Not now, for native checks.
     #[doc(hidden)]
     pub fn answer_fill(&mut self, username: Option<&str>, cx: &mut Context<Self>) {
-        if let Some(tab) = self.shown_fill_tab() {
-            self.answer_fill_offer(&tab, username, cx);
+        if let Some(serial) = self.shown_fill_serial() {
+            self.answer_fill_offer(serial, username, cx);
         }
     }
 
