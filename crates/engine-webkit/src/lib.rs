@@ -319,15 +319,19 @@ impl WebKitContext {
         + 'static,
     ) -> Result<T> {
         // An unmarked input only offers what a person would be offered.
-        let _ = self.mark_agent_input(tab, true).await;
+        let _ = self.start_agent_input(tab).await;
         let result = self.on_page(tab, operation, work).await;
-        let _ = self.mark_agent_input(tab, false).await;
+        // Ended past an open dialog too: the page runs it once the dialog
+        // closes, before the person can type there.
+        lifecycle::on_view(self.id, tab, |view| {
+            sign_in::mark_agent_input(view, false, |_| {});
+        });
         result
     }
 
-    async fn mark_agent_input(&self, tab: &TabId, acting: bool) -> Result<()> {
+    async fn start_agent_input(&self, tab: &TabId) -> Result<()> {
         self.on_page(tab, "mark agent input", move |view, _, reply| {
-            sign_in::mark_agent_input(view, acting, move |marked| {
+            sign_in::mark_agent_input(view, true, move |marked| {
                 let _ = reply.send(marked.map(|_| ()));
             });
         })

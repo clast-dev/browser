@@ -120,6 +120,53 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     assert_eq!(by_hand.password, Password("by-hand1".into()));
     assert!(!by_hand.by_agent, "a person's typing");
 
+    // An agent's password that the person only edits stays the agent's.
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        let text = shared.snapshot(&tab_id).await.unwrap().text;
+        let password = ref_of(
+            text.lines()
+                .find(|line| line.contains("\"Password\""))
+                .unwrap(),
+        )
+        .to_owned();
+        shared.fill(&tab_id, &password, "agent1").await.unwrap();
+    });
+    eval(
+        run_loop,
+        &view,
+        "(() => { const field = document.querySelector('[type=password]'); field.focus(); \
+         field.setSelectionRange(field.value.length, field.value.length); return 'ok'; })()",
+    );
+    // SAFETY: as above.
+    unsafe {
+        let text = objc2_foundation::NSString::from_str("x");
+        let selection = objc2_foundation::NSRange::new(isize::MAX as usize, 0);
+        let _: () = objc2::msg_send![&*view, insertText: &*text, replacementRange: selection];
+    }
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        let text = shared.snapshot(&tab_id).await.unwrap().text;
+        let password = ref_of(
+            text.lines()
+                .find(|line| line.contains("\"Password\""))
+                .unwrap(),
+        )
+        .to_owned();
+        shared
+            .press(&tab_id, Some(&password), &"Enter".parse::<Chord>().unwrap())
+            .await
+            .unwrap();
+    });
+    let (_, edited) = next(run_loop, &mut sign_ins).expect("the edited sign-in was reported");
+    assert_eq!(edited.password, Password("agent1x".into()));
+    assert!(
+        edited.by_agent,
+        "an edited agent password stays the agent's"
+    );
+
     // The page swaps the typed password for its own and submits: the field
     // no longer holds what the person typed, so nothing is reported.
     eval(
