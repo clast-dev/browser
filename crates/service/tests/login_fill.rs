@@ -397,7 +397,7 @@ async fn a_site_approval_covers_its_grant_only_and_a_project_approval_its_projec
 }
 
 #[tokio::test]
-async fn several_saved_logins_make_the_person_pick_one_every_time() {
+async fn several_saved_logins_ask_once_and_then_the_site_approval_remembers_the_pick() {
     let env = start().await;
     env.logins.save(ORIGIN, "example.test", "grace", GRACE);
     let mut window = env.window().await;
@@ -428,19 +428,126 @@ async fn several_saved_logins_make_the_person_pick_one_every_time() {
     assert_eq!(filled.unwrap().username, "grace");
     assert_eq!(env.logins.filled(), [("grace".into(), GRACE.into())]);
 
-    // Approved for the site, and still asked which one.
-    let filling = fill(client, &agent.tab, &agent.field);
+    // The site approval remembers the pick: no prompt, the same login.
+    let again = client.fill_login(&agent.tab, &agent.field).await.unwrap();
+    assert_eq!(again.username, "grace");
+    assert!(quiet(&mut window.profile).await);
+    assert_eq!(env.logins.filled()[1], ("grace".into(), GRACE.into()));
+    drop(client);
+}
+
+/// The page's field is a username field until the test says otherwise.
+async fn to_password_page(env: &Env, agent: &mut Agent, path: &str) {
+    env.logins.set_username_field(false);
+    let url = format!("{ORIGIN}/{path}");
+    agent.client.navigate(&agent.tab, &url).await.unwrap();
+    agent.field = field_ref(&mut agent.client, &agent.tab).await;
+}
+
+#[tokio::test]
+async fn an_identifier_first_sign_in_fills_the_same_login_on_both_steps_and_asks_once() {
+    let env = start().await;
+    env.logins.save(ORIGIN, "example.test", "grace", GRACE);
+    env.logins.set_username_field(true);
+    let mut window = env.window().await;
+    let mut agent = window.agent(&env).await;
+
+    // Step 1: the person picks grace for the username field.
+    let filling = fill(agent.client, &agent.tab, &agent.field);
     let ask = asked(&mut window.profile).await;
-    assert_eq!(ask.approved, Some(SigninScope::Site));
+    assert_eq!(ask.usernames, ["ada", "grace"]);
     window
         .profile
-        .allow_login_fill(ask.request, SigninScope::ThisTime, Some("ada"))
+        .allow_login_fill(ask.request, SigninScope::ThisTime, Some("grace"))
         .await
         .unwrap();
     ended(&mut window.profile).await;
-    (client, _) = done(filling).await;
-    assert_eq!(env.logins.filled()[1], ("ada".into(), ADA.into()));
-    drop(client);
+    let (client, first) = done(filling).await;
+    agent.client = client;
+    let first = first.unwrap();
+    assert_eq!((&*first.username, &*first.value), ("grace", "[secret]"));
+    assert_eq!(env.logins.filled_usernames(), ["grace"]);
+    assert!(env.logins.filled().is_empty(), "no password on step 1");
+
+    // Step 2, on a new document: the same login, no prompt.
+    to_password_page(&env, &mut agent, "password").await;
+    let second = agent
+        .client
+        .fill_login(&agent.tab, &agent.field)
+        .await
+        .unwrap();
+    assert_eq!((&*second.username, &*second.value), ("grace", "[secret]"));
+    assert!(quiet(&mut window.profile).await);
+    assert_eq!(env.logins.filled(), [("grace".into(), GRACE.into())]);
+    for reply in [format!("{first:?}"), format!("{second:?}")] {
+        assert!(!reply.contains(GRACE), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn a_remembered_login_that_was_deleted_is_asked_for_again() {
+    let env = start().await;
+    env.logins.save(ORIGIN, "example.test", "grace", GRACE);
+    env.logins
+        .save(ORIGIN, "example.test", "linus", "linus-password-77de");
+    env.logins.set_username_field(true);
+    let mut window = env.window().await;
+    let mut agent = window.agent(&env).await;
+    let (mut agent_after, _) = allowed(&mut window, agent, SigninScope::Site, Some("grace")).await;
+
+    env.logins.remove(ORIGIN, "grace");
+    to_password_page(&env, &mut agent_after, "password").await;
+    agent = agent_after;
+    let filling = fill(agent.client, &agent.tab, &agent.field);
+    let ask = asked(&mut window.profile).await;
+    assert_eq!(ask.approved, Some(SigninScope::Site));
+    assert_eq!(ask.usernames, ["ada", "linus"]);
+    window
+        .profile
+        .allow_login_fill(ask.request, SigninScope::Site, Some("linus"))
+        .await
+        .unwrap();
+    ended(&mut window.profile).await;
+    let (_client, filled) = done(filling).await;
+    assert_eq!(filled.unwrap().username, "linus");
+    assert_eq!(env.logins.filled()[0].0, "linus");
+}
+
+#[tokio::test]
+async fn another_grant_does_not_inherit_the_remembered_login() {
+    let env = start().await;
+    env.logins.save(ORIGIN, "example.test", "grace", GRACE);
+    let mut window = env.window().await;
+    let first = window.agent(&env).await;
+    let (_first, picked) = allowed(&mut window, first, SigninScope::Site, Some("grace")).await;
+    assert_eq!(picked.username, "grace");
+
+    let second = window.join(&env, "Second", None, JoinScope::ThisTime).await;
+    let filling = fill(second.client, &second.tab, &second.field);
+    let ask = asked(&mut window.profile).await;
+    assert_eq!((ask.name.as_str(), ask.approved), ("Second", None));
+    assert_eq!(ask.usernames, ["ada", "grace"]);
+    window.profile.deny_login_fill(ask.request).await.unwrap();
+    ended(&mut window.profile).await;
+    assert_eq!(code(done(filling).await.1), Some(ErrorCode::SigninDenied));
+}
+
+#[tokio::test]
+async fn a_project_approval_remembers_the_pick_per_site() {
+    let env = start().await;
+    env.logins.save(ORIGIN, "example.test", "grace", GRACE);
+    let mut window = env.window().await;
+    let agent = window
+        .join(&env, "One", Some("/work/app"), JoinScope::ThisTime)
+        .await;
+    let (mut agent, _) = allowed(&mut window, agent, SigninScope::Project, Some("grace")).await;
+    let again = agent
+        .client
+        .fill_login(&agent.tab, &agent.field)
+        .await
+        .unwrap();
+    assert_eq!(again.username, "grace");
+    assert!(quiet(&mut window.profile).await);
 }
 
 #[tokio::test]
@@ -681,9 +788,13 @@ async fn a_revoked_grant_or_approval_while_the_prompt_is_open_fills_nothing() {
     assert!(env.logins.filled().is_empty());
     assert!(env.approvals().await.is_empty());
 
-    // The approval ends while the person picks a login.
+    // The approval ends while the person picks a login. The remembered one
+    // is gone, so the approval alone does not answer.
+    env.logins
+        .save(ORIGIN, "example.test", "linus", "linus-password-77de");
     let agent = window.agent(&env).await;
     let (mut agent, _) = allowed(&mut window, agent, SigninScope::Site, Some("ada")).await;
+    env.logins.remove(ORIGIN, "ada");
     let approval = env.approvals().await.remove(0).approval;
     let filling = fill(agent.client, &agent.tab, &agent.field);
     let ask = asked(&mut window.profile).await;

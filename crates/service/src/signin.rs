@@ -4,12 +4,16 @@
 //! the workspace's browser.
 //!
 //! A saved-login fill shares the store: an agent joined to a profile window
-//! asks to fill a saved login into a password field, and the profile host
-//! asks the person unless an approval covers it. Its approvals carry the
-//! join grant that asked and never cover a site sign-in, nor the reverse.
+//! asks to fill a saved login into a password, username or email field, and
+//! the profile host asks the person unless an approval covers it. Its
+//! approvals carry the join grant that asked and never cover a site sign-in,
+//! nor the reverse.
 //! A fill's "this time" and "always for this site" approvals belong to the
 //! grant and site, "always for this project" to the grant's project; all of
-//! them end with their grant.
+//! them end with their grant. The login the person chose for a grant and
+//! site is remembered while the grant lives, so a covered fill of either
+//! field kind, as on the two pages of an identifier-first sign-in, uses it
+//! with no prompt while it is still saved.
 //!
 //! An approval belongs to the workspace that asked. "This time" and
 //! "always for this site" answer later requests of that workspace for that
@@ -51,6 +55,10 @@ struct State {
     pending: HashMap<u64, Pending>,
     next_approval: u64,
     approvals: HashMap<String, Approval>,
+    /// The username the person chose for a login fill, by workspace, join
+    /// grant and site, for the grant's life: the next fill of that site
+    /// under a covering approval uses it with no prompt.
+    chosen: HashMap<(String, String, String), String>,
     /// Each workspace's open agent connections, for "this time".
     holders: HashMap<String, Holders>,
 }
@@ -160,8 +168,9 @@ impl Answer {
 
 /// How a login fill gets its answer ([`Signins::ask_login`]).
 pub(crate) enum Asking<'a> {
-    /// An approval covers it and one login is saved: no prompt.
-    Covered(String),
+    /// An approval covers it and the login is known, the only one saved or
+    /// the one chosen before: the approval and the username, no prompt.
+    Covered(String, String),
     Waiting(Waiting<'a>),
 }
 
@@ -321,8 +330,10 @@ impl Signins {
     /// An agent of join grant `grant` (named `name`, in `workspace`, which
     /// the grant reported `project` from) asks to fill one of `usernames`,
     /// the saved logins of `site`. With no prompt needed, the covering
-    /// approval; otherwise the profile host hears of it, with the approval
-    /// that covers it, if any, and fails at once without a profile host.
+    /// approval and the login (the only one saved, or the one chosen
+    /// before and still saved); otherwise the profile host hears of it, with
+    /// the approval that covers it, if any, and fails at once without a
+    /// profile host.
     pub(crate) fn ask_login(
         &self,
         workspace: &str,
@@ -342,8 +353,18 @@ impl Signins {
             project.as_deref(),
             limits,
         );
-        if let (Some((id, _)), [_]) = (&approved, usernames.as_slice()) {
-            return Ok(Asking::Covered(id.clone()));
+        if let Some((id, _)) = &approved {
+            let chosen = st
+                .chosen
+                .get(&(workspace.to_owned(), grant.to_owned(), site.to_owned()))
+                .filter(|u| usernames.contains(u));
+            let known = chosen.or(match usernames.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            });
+            if let Some(username) = known {
+                return Ok(Asking::Covered(id.clone(), username.clone()));
+            }
         }
         if st.host.is_none() {
             let e = "no profile host is registered: the Clast Browser app is not running";
@@ -573,6 +594,7 @@ impl Signins {
             return Ok(None);
         };
         let grant = asked.login.expect("filtered above").grant;
+        let remembered = (asked.workspace.clone(), grant.clone(), asked.site.clone());
         let (approval, created) = match asked.approved {
             Some(id) => (id, false),
             None => {
@@ -596,7 +618,7 @@ impl Signins {
         };
         let allowed = Answer::Fill {
             approval: approval.clone(),
-            username,
+            username: username.clone(),
             created,
         };
         if asked.answer.send(allowed).is_err() {
@@ -606,6 +628,7 @@ impl Signins {
             notify(&st, ended(true, request, JoinEnd::RequesterGone));
             return Ok(None);
         }
+        st.chosen.insert(remembered, username);
         notify(&st, ended(true, request, JoinEnd::Allowed));
         let this_time = st
             .approvals
@@ -717,6 +740,7 @@ impl Signins {
         st.approvals.retain(|_, a| {
             a.workspace != workspace || (a.scope == SigninScope::Project && a.grant.is_none())
         });
+        st.chosen.retain(|(w, ..), _| w != workspace);
         st.holders.remove(workspace);
     }
 
@@ -729,6 +753,8 @@ impl Signins {
                 .as_deref()
                 .is_none_or(|grant| live(&a.workspace, grant))
         });
+        st.chosen
+            .retain(|(workspace, grant, _), _| live(workspace, grant));
         let State {
             holders, approvals, ..
         } = &mut *st;
@@ -941,7 +967,7 @@ mod tests {
         let covered = signins
             .ask_login("w1", ("g1", "agent"), site, None, logins(), LIMITS)
             .unwrap();
-        assert!(matches!(covered, Asking::Covered(_)));
+        assert!(matches!(covered, Asking::Covered(..)));
         let other_grant = signins
             .ask_login("w1", ("g2", "agent"), site, None, logins(), LIMITS)
             .unwrap();

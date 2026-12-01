@@ -3,7 +3,8 @@
 //! security domain. The password reaches the page and nowhere else: not the
 //! fill's reply, the session journal, the workspace's events or a snapshot.
 //! A page that navigates, or replaces the field, while the prompt is open is
-//! left alone.
+//! left alone. An identifier-first sign-in fills the username on one page and
+//! the password of the same login on the next, with one prompt.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
@@ -41,6 +42,29 @@ const LOGIN_PAGE: &str = r#"<title>Sign in</title>
     old.replaceWith(fresh);
     report(fresh);
   }, 50);
+</script>"#;
+
+/// The first step of an identifier-first sign-in: only the username, then
+/// the page moves on to the password page.
+const ID_PAGE: &str = r#"<title>Sign in</title>
+<form onsubmit="return false">
+  <label>Email <input id="email" name="email" type="email" autocomplete="username"></label>
+</form>
+<script>
+  document.getElementById('email').addEventListener('change', async (event) => {
+    await fetch('/seen', { method: 'POST', body: 'email=' + event.target.value });
+    location.href = '/pw';
+  });
+</script>"#;
+
+/// The second step: only the password field.
+const PW_PAGE: &str = r#"<title>Password</title>
+<form onsubmit="return false">
+  <label>Password <input id="pw" type="password" name="pw"></label>
+</form>
+<script>
+  document.getElementById('pw').addEventListener('change', (event) =>
+    fetch('/seen', { method: 'POST', body: 'pw=' + event.target.value }));
 </script>"#;
 
 /// The login page, a record of what it received and the command the test
@@ -103,6 +127,10 @@ impl Page {
                     } else if line.starts_with("GET /poll") {
                         let command = page.command.lock().unwrap().take();
                         ("text/plain", command.unwrap_or("stay").to_owned())
+                    } else if line.starts_with("GET /id") {
+                        ("text/html", ID_PAGE.to_owned())
+                    } else if line.starts_with("GET /pw") {
+                        ("text/html", PW_PAGE.to_owned())
                     } else if line.starts_with("GET /other") {
                         (
                             "text/html",
@@ -232,6 +260,40 @@ async fn open_login(
         .unwrap()
 }
 
+/// The ref of the field labelled `label` once the tab's page shows it, after
+/// navigating to `path` when given.
+async fn field_on_page(
+    runtime: &tokio::runtime::Handle,
+    env: &Env,
+    token: &str,
+    path: Option<&str>,
+    label: &'static str,
+) -> String {
+    let (socket, token, tab) = (
+        env.endpoint.socket.clone(),
+        token.to_owned(),
+        env.tab.clone(),
+    );
+    let url = path.map(|path| format!("{}{path}", env.base));
+    runtime
+        .spawn(async move {
+            let mut agent = Client::connect(&socket, &token).await.unwrap();
+            if let Some(url) = url {
+                agent.navigate(&tab, &url).await.unwrap();
+            }
+            for _ in 0..200 {
+                let text = agent.snapshot(&tab).await.unwrap().content.text;
+                if text.contains(&format!("\"{label}\"")) {
+                    return ref_of(&text, label);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the page never showed {label}");
+        })
+        .await
+        .unwrap()
+}
+
 type Fill = tokio::task::JoinHandle<clast_browser_sdk::Result<clast_browser_sdk::LoginFill>>;
 
 fn start_fill(runtime: &tokio::runtime::Handle, env: &Env, token: &str, field: &str) -> Fill {
@@ -253,6 +315,24 @@ async fn prompt(cx: &mut AsyncApp, env: &Env, fill: &Fill) -> clast_browser_shel
         cx.read_entity(&env.shell, |shell, _| shell.login_fill_request())
     })
     .await
+}
+
+/// A fill an approval covers: it finishes with no prompt.
+async fn fill_without_asking(
+    cx: &mut AsyncApp,
+    runtime: &tokio::runtime::Handle,
+    env: &Env,
+    token: &str,
+    field: &str,
+) -> clast_browser_sdk::LoginFill {
+    let fill = start_fill(runtime, env, token, field);
+    until(cx, "the covered fill", |cx| {
+        let asked = cx.read_entity(&env.shell, |shell, _| shell.login_fill_request());
+        assert_eq!(asked, None, "a covered fill asked again");
+        fill.is_finished().then_some(())
+    })
+    .await;
+    fill.await.unwrap().unwrap()
 }
 
 async fn snapshot(runtime: &tokio::runtime::Handle, env: &Env, token: &str) -> String {
@@ -448,8 +528,7 @@ async fn a_replaced_field_while_asking_fills_nothing(
 }
 
 /// Several saved logins: the person picks one. An approval for the site
-/// covers later fills, which still ask for the pick, without the scopes;
-/// Manage Approved Agents lists it as a login fill and revokes it.
+/// remembers the pick, so later fills ask nothing; Manage Approved Agents lists it as a login fill and revokes it.
 async fn several_logins_make_the_person_pick(
     cx: &mut AsyncApp,
     runtime: &tokio::runtime::Handle,
@@ -474,22 +553,18 @@ async fn several_logins_make_the_person_pick(
     page_received(cx, env, &format!("pw={GRACE_PASSWORD}")).await;
     page_received(cx, env, "email=grace").await;
 
-    // Covered by the site approval: it still asks which login, but not how
-    // long.
+    // Covered by the site approval, which remembers the pick: no prompt, the
+    // same login.
     let (_, field) = open_login(runtime, env, &token, "/login").await;
-    let fill = start_fill(runtime, env, &token, &field);
-    let shown = prompt(cx, env, &fill).await;
-    assert_eq!(shown.approved, Some(SigninScope::Site));
-    env.shell
-        .update(cx, |shell, cx| shell.pick_fill_login("ada", cx));
-    env.shell.update(cx, |shell, cx| {
-        shell.answer_signin(Some(SigninScope::ThisTime), cx)
-    });
-    assert_eq!(fill.await.unwrap().unwrap().username, "ada");
-    // The page received ada's password again, after the first scenario.
+    let again = fill_without_asking(cx, runtime, env, &token, &field).await;
+    assert_eq!(again.username, "grace");
+    assert_eq!(
+        cx.read_entity(&env.shell, |shell, _| shell.login_fill_request()),
+        None
+    );
     until(cx, "the second fill", |_| {
-        let ada = format!("pw={ADA_PASSWORD}");
-        (env.page.seen().iter().filter(|s| **s == ada).count() >= 2).then_some(())
+        let grace = format!("pw={GRACE_PASSWORD}");
+        (env.page.seen().iter().filter(|s| **s == grace).count() >= 2).then_some(())
     })
     .await;
 
@@ -514,6 +589,68 @@ async fn several_logins_make_the_person_pick(
     })
     .await;
     println!("ok several_logins_make_the_person_pick");
+}
+
+/// An identifier-first sign-in: the username page asks once with several
+/// saved logins; its page then moves on, and the password page fills the
+/// same login with no prompt. The password reaches the page only, and only
+/// on step 2.
+async fn an_identifier_first_sign_in_fills_one_login_on_both_pages(
+    cx: &mut AsyncApp,
+    runtime: &tokio::runtime::Handle,
+    env: &Env,
+) {
+    env.store
+        .save(&login(&env.base, "grace"), GRACE_PASSWORD)
+        .unwrap();
+    let token = join(cx, runtime, env, "Identifier agent").await;
+    let email = field_on_page(runtime, env, &token, Some("/id"), "Email").await;
+    let received = env.page.seen().len();
+
+    let fill = start_fill(runtime, env, &token, &email);
+    let shown = prompt(cx, env, &fill).await;
+    assert_eq!(shown.usernames, ["ada", "grace"]);
+    env.shell
+        .update(cx, |shell, cx| shell.pick_fill_login("grace", cx));
+    env.shell.update(cx, |shell, cx| {
+        shell.answer_signin(Some(SigninScope::ThisTime), cx)
+    });
+    let first = fill.await.unwrap().unwrap();
+    assert_eq!(
+        (first.username.as_str(), first.value.as_str()),
+        ("grace", "[secret]")
+    );
+    until(cx, "the page to receive the username", |_| {
+        (env.page.seen().len() > received).then_some(())
+    })
+    .await;
+    assert_eq!(env.page.seen()[received..], ["email=grace"]);
+
+    // The page navigated to its password page.
+    let field = field_on_page(runtime, env, &token, None, "Password").await;
+    let second = fill_without_asking(cx, runtime, env, &token, &field).await;
+    assert_eq!(second.username, "grace");
+    assert_eq!(
+        cx.read_entity(&env.shell, |shell, _| shell.login_fill_request()),
+        None
+    );
+    until(cx, "the page to receive the password", |_| {
+        (env.page.seen().len() > received + 1).then_some(())
+    })
+    .await;
+    let seen = env.page.seen();
+    assert_eq!(
+        seen[received..],
+        ["email=grace", &format!("pw={GRACE_PASSWORD}")]
+    );
+    assert_eq!(leaks(&format!("{first:?}{second:?}")), None);
+    let after = snapshot(runtime, env, &token).await;
+    assert_eq!(
+        leaks(&after),
+        None,
+        "the snapshot holds a password: {after}"
+    );
+    println!("ok an_identifier_first_sign_in_fills_one_login_on_both_pages");
 }
 
 async fn run_all(cx: &mut AsyncApp, runtime: &tokio::runtime::Handle, endpoint: Endpoint) {
@@ -580,6 +717,7 @@ async fn run_all(cx: &mut AsyncApp, runtime: &tokio::runtime::Handle, endpoint: 
             a_navigation_while_asking_fills_nothing(cx, runtime, &env).await;
             a_replaced_field_while_asking_fills_nothing(cx, runtime, &env).await;
             several_logins_make_the_person_pick(cx, runtime, &env).await;
+            an_identifier_first_sign_in_fills_one_login_on_both_pages(cx, runtime, &env).await;
         });
         std::future::poll_fn(|cx| {
             catch_unwind(AssertUnwindSafe(|| test.as_mut().poll(cx))).map_or_else(

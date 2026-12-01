@@ -392,17 +392,20 @@ pub enum HostOp {
         r#ref: String,
         text: String,
     },
-    /// Resolves the password field behind `ref` for a saved-login fill and
-    /// remembers it under a fresh `binding`; answers
-    /// [`HostResult::LoginBound`]. The host reads the page's committed
-    /// origin and document revision itself. A ref that is not a password
-    /// field of the top document is [`ErrorCode::NotInteractable`]. Hosts
-    /// that declare `fill_login`.
+    /// Resolves the password field behind `ref`, or a username or email
+    /// field, for a saved-login fill and remembers it under a fresh
+    /// `binding`; answers [`HostResult::LoginBound`]. The host reads the
+    /// page's committed origin and document revision itself. A username
+    /// field is a text, email or tel `<input>` of the top document, or one
+    /// whose autocomplete is `username` or `email`. A ref that is neither
+    /// that nor a password field of the top document is
+    /// [`ErrorCode::NotInteractable`]. Hosts that declare `fill_login`.
     BindLogin {
         r#ref: String,
     },
-    /// Fills the saved login for `username` into the field `binding` names,
-    /// with the password from the host's own store; answers
+    /// Fills the saved login for `username` into the field `binding` names:
+    /// the password from the host's own store into a password field, only
+    /// the username into a username field; answers
     /// [`HostResult::Done`]. The host first checks that the tab, origin and
     /// document revision are those of the binding and that the field is
     /// still connected, else answers [`ErrorCode::StaleRef`]. The password
@@ -631,12 +634,15 @@ pub enum HostResult {
     },
     /// Answers [`HostOp::BindLogin`]: `origin` is the page's committed
     /// origin, `site` its registrable domain and `usernames` the saved
-    /// logins for that origin. Never a password.
+    /// logins for that origin. `field` is the kind of field bound; a host
+    /// that does not say binds only password fields. Never a password.
     LoginBound {
         binding: String,
         origin: String,
         site: String,
         usernames: Vec<String>,
+        #[serde(default, skip_serializing_if = "LoginField::is_password")]
+        field: LoginField,
     },
     /// Answers [`HostOp::SelectOption`]: the option the select then shows.
     Selected {
@@ -1312,14 +1318,18 @@ pub enum Op {
         r#ref: String,
         text: String,
     },
-    /// Fills a saved login into the password field behind `ref`, for an
-    /// agent joined by a grant to a profile window. The person's Keychain
-    /// holds the password and the host fills it: the service, the reply,
-    /// the journal and events never see it. The host binds the field, its
-    /// origin and the document revision first; when the first fill for the
-    /// site is not covered by an earlier [`SigninScope`] approval, or
-    /// several logins are saved, the profile host asks the person
-    /// ([`Event::LoginFillRequested`]) and the reply waits, at most 60 s.
+    /// Fills a saved login into the password field behind `ref`, or only
+    /// its username into a username or email field (the first step of an
+    /// identifier-first sign-in), for an agent joined by a grant to a
+    /// profile window. The person's Keychain holds the password and the
+    /// host fills it: the service, the reply, the journal and events never
+    /// see it. The host binds the field, its origin and the document
+    /// revision first; when no earlier [`SigninScope`] approval covers the
+    /// site, or several logins are saved and none was chosen before, the
+    /// profile host asks the person ([`Event::LoginFillRequested`]) and the
+    /// reply waits, at most 60 s. The service remembers the login chosen
+    /// per grant and site while the grant lives, so a covered fill of
+    /// either field kind uses it with no prompt while it is still saved.
     /// The host rechecks just before filling, so a page that navigated or
     /// replaced the field meanwhile answers [`ErrorCode::StaleRef`] and
     /// nothing is filled. Answers [`Reply::LoginFilled`], else
@@ -1923,6 +1933,23 @@ pub enum CookieSameSite {
     Strict,
     Lax,
     None,
+}
+
+/// The kind of field a saved-login fill bound ([`HostResult::LoginBound`]).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginField {
+    /// A fill puts in the password.
+    #[default]
+    Password,
+    /// A username or email field: a fill puts in the username only.
+    Username,
+}
+
+impl LoginField {
+    fn is_password(&self) -> bool {
+        *self == Self::Password
+    }
 }
 
 /// How long a site sign-in approval lasts, and which later requests it
@@ -3451,8 +3478,8 @@ pub enum Reply {
         refused: Vec<String>,
     },
     /// Answers [`Op::FillLogin`]: the saved login `username` of `site` was
-    /// filled. `value` is always the literal `[secret]`; the password never
-    /// leaves the host.
+    /// filled, into a password or a username field. `value` is always the
+    /// literal `[secret]`; the password never leaves the host.
     LoginFilled {
         site: String,
         username: String,
@@ -4969,12 +4996,28 @@ mod tests {
             origin: "https://example.com".into(),
             site: "example.com".into(),
             usernames: vec!["ada".into()],
+            field: LoginField::Password,
         };
         let line = serde_json::to_string(&bound).unwrap();
         assert_eq!(
             line,
             r#"{"kind":"login_bound","binding":"b1","origin":"https://example.com","site":"example.com","usernames":["ada"]}"#
         );
+        // A host from before username fields says no field: a password.
+        assert_eq!(serde_json::from_str::<HostResult>(&line).unwrap(), bound);
+        let bound = HostResult::LoginBound {
+            binding: "b2".into(),
+            origin: "https://example.com".into(),
+            site: "example.com".into(),
+            usernames: vec!["ada".into()],
+            field: LoginField::Username,
+        };
+        let line = serde_json::to_string(&bound).unwrap();
+        assert_eq!(
+            line,
+            r#"{"kind":"login_bound","binding":"b2","origin":"https://example.com","site":"example.com","usernames":["ada"],"field":"username"}"#
+        );
+        assert_eq!(serde_json::from_str::<HostResult>(&line).unwrap(), bound);
         let line = serde_json::to_string(&HostOp::FillLogin {
             binding: "b1".into(),
             username: "ada".into(),

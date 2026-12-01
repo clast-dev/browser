@@ -108,6 +108,15 @@ this repository existed; its full history is in `git log`.
   host; Manage Approved Agents lists and revokes the approvals. WebKit
   snapshots show every password field's value as `[secret]`, also once the
   page shows it as text.
+- `fill_login` also takes a username or email field (a text, email or tel
+  input of the top document, or one with autocomplete `username` or `email`)
+  and fills only the username of the login the person picks. The service
+  remembers that pick per grant and site while the grant lives, so on an
+  identifier-first sign-in the password page fills the same login with no
+  second prompt, and a "this site" or "this project" approval no longer asks
+  again with several saved logins while the remembered one is still saved.
+  `login_bound` gains an optional `field` (`password` or `username`, default
+  `password`).
 - MCP agents fill a saved login with the `fill_login` tool and shells with
   `clast-browser fill-login TAB REF`; both print who was filled and
   `[secret]`, and say what to do when it fails.

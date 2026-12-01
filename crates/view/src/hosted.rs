@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::{
-    Capability, Context, EngineError, MarkerPlacement, Refusal, TabEvent, TabEventKind, TabId,
-    TabInfo,
+    Capability, Context, EngineError, LoginField as EngineField, MarkerPlacement, Refusal,
+    TabEvent, TabEventKind, TabId, TabInfo,
 };
 use clast_browser_engine_webkit::{LoadPhase, LoadStatus, Mouse, TabMetadata, WebKitContext};
 use clast_browser_sdk::host::{
     DialogKind, HostCall, HostCalls, HostDialog, HostElementShot, HostEvent, HostOp, HostResult,
-    HostSender, MarkerTarget, MouseEvent, ViewState,
+    HostSender, LoginField, MarkerTarget, MouseEvent, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
 use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, Initiator, LoadState, Tab};
@@ -1005,6 +1005,10 @@ impl HostedViews {
                     origin: bound.origin,
                     site: bound.site,
                     usernames: bound.usernames,
+                    field: match bound.field {
+                        EngineField::Password => LoginField::Password,
+                        EngineField::Username => LoginField::Username,
+                    },
                 }
             }
             HostOp::FillLogin { binding, username } => {

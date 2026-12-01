@@ -21,9 +21,9 @@ use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
     Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Described, Dialog,
     DialogKind, EVENT_BUFFER, ElementShot, Engine, EngineError, Level, LoadState, Located,
-    LoginBinding, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal,
-    Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TabStats, Usage,
+    LoginBinding, LoginField, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer,
+    Recorded, Refusal, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo,
+    TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, Usage,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -1704,11 +1704,16 @@ impl Context for HostedContext {
                 origin,
                 site,
                 usernames,
+                field,
             } => Ok(LoginBinding {
                 binding,
                 origin,
                 site,
                 usernames,
+                field: match field {
+                    wire::LoginField::Password => LoginField::Password,
+                    wire::LoginField::Username => LoginField::Username,
+                },
             }),
             other => Err(unexpected(&other)),
         }

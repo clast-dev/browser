@@ -5406,7 +5406,7 @@ impl<E: Engine> Service<E> {
         let LoginBinding {
             binding,
             site,
-            mut usernames,
+            usernames,
             ..
         } = bound;
         if usernames.is_empty() {
@@ -5426,7 +5426,7 @@ impl<E: Engine> Service<E> {
             limits,
         )?;
         let (approval, username) = match asked {
-            signin::Asking::Covered(approval) => (approval, usernames.remove(0)),
+            signin::Asking::Covered(approval, username) => (approval, username),
             signin::Asking::Waiting(waiting) => {
                 let timeout = *lock(&self.join_timeout);
                 let answer = self.signins.wait(waiting, timeout).await?;

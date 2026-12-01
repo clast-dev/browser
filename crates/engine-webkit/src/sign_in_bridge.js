@@ -176,13 +176,22 @@
       field.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
     }
   };
-  // A password field an agent asked to fill, kept by the field itself under
-  // a binding id, so a replaced or moved field is not the bound one.
+  // A username or email field of a saved-login fill, as page_dom.js tests it.
+  const identifier = field => field instanceof HTMLInputElement &&
+    field.type !== 'password' && field.type !== 'hidden' &&
+    (['text', 'email', 'tel'].includes(field.type) || /\b(username|email)\b/.test(field.autocomplete));
+  // The kind of field a saved-login fill can bind, or none.
+  const kindOf = field => {
+    if (field instanceof HTMLInputElement && field.type === 'password') return 'password';
+    return identifier(field) ? 'username' : '';
+  };
+  // A field an agent asked to fill, kept by the field itself under a binding
+  // id, so a replaced or moved field is not the bound one.
   const bound = new Map();
   const unbind = id => {
-    const field = bound.get(id)?.deref();
+    const held = bound.get(id);
     bound.delete(id);
-    return field;
+    return { field: held?.field.deref(), kind: held?.kind };
   };
   const sameSite = origin => {
     const opaque = globalThis.origin === 'null' && location.protocol !== 'file:';
@@ -198,9 +207,9 @@
     const listener = event => {
       removeEventListener(type, listener, true);
       const field = event.target;
-      if (field instanceof HTMLInputElement && field.type === 'password' &&
-        field.getRootNode() === document) {
-        bound.set(id, new WeakRef(field));
+      const kind = kindOf(field);
+      if (kind && field.getRootNode() === document) {
+        bound.set(id, { field: new WeakRef(field), kind });
         // Few at a time, as the app keeps: the oldest goes first.
         while (bound.size > 8) bound.delete(bound.keys().next().value);
       }
@@ -209,24 +218,30 @@
     setTimeout(() => removeEventListener(type, listener, true), 5000);
     return id;
   };
-  // The origin of this document if it holds the field bound under `id`.
+  // The origin of this document and the kind of the field ('password' or
+  // 'username') if it holds the field bound under `id`, as JSON.
   globalThis.clastBound = id => {
-    const field = bound.get(id)?.deref();
+    const held = bound.get(id);
     const here = `${location.protocol}//${location.host}`;
-    if (!field?.isConnected || !sameSite(here)) {
+    if (!held?.field.deref()?.isConnected || !sameSite(here)) {
       bound.delete(id);
       return '';
     }
-    return here;
+    return JSON.stringify({ origin: here, field: held.kind });
   };
-  // Fill the bound field, once. The username goes to the form's username
-  // field as in the person's fill; a page that replaces the password field
+  // Fill the bound field, once. A password field gets the password, and the
+  // username goes to the form's username field as in the person's fill; a
+  // username field gets the username only. A page that replaces the field
   // meanwhile gets nothing.
   globalThis.clastFillBound = (id, origin, user, secretValue) => {
-    const field = unbind(id);
-    const usable = () => field?.isConnected && field.type === 'password' &&
+    const { field, kind } = unbind(id);
+    const usable = () => field?.isConnected && kindOf(field) === kind &&
       !field.disabled && !field.readOnly && sameSite(origin);
     if (!usable()) return 'stale';
+    if (kind === 'username') {
+      put(field, user);
+      return 'filled';
+    }
     const name = nameField(inputs(scopeOf(field)), field);
     if (name) put(name, user);
     if (!usable()) return 'stale';
