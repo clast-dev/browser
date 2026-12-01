@@ -15,7 +15,10 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use clast_browser_engine::{EngineError, Result, SiteData, TabEvent, TabEventKind, from_page_json};
+use clast_browser_engine::{
+    Cookie, CookieCopy, CookieKey, EngineError, Result, SameSite, SiteData, TabEvent, TabEventKind,
+    from_page_json,
+};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -250,6 +253,152 @@ fn cookie_param(cookie: &Value) -> Option<Value> {
     Some(param)
 }
 
+/// The longest a cookie may last from when it is set: RFC 6265bis caps an
+/// expiry there, and Chromium keeps it.
+const MAX_COOKIE_LIFE: i64 = 400 * 24 * 60 * 60;
+
+/// Writes `cookies` into `context` one at a time, so one Chromium refuses
+/// costs only itself, then reads them back ([`Context::copy_cookies`]).
+/// An expiry past [`MAX_COOKIE_LIFE`] from now is written as that cap,
+/// and compared as written.
+///
+/// [`Context::copy_cookies`]: clast_browser_engine::Context::copy_cookies
+pub(crate) async fn copy(cdp: &Arc<Cdp>, context: &str, cookies: &[Cookie]) -> Result<CookieCopy> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let mut written = Vec::new();
+    for cookie in cookies {
+        let mut cookie = cookie.clone();
+        cookie.expires = cookie.expires.map(|e| e.min(now + MAX_COOKIE_LIFE));
+        let set = set_cookie(cdp, context, write_param(&cookie)).await?;
+        written.push(set.then_some(cookie));
+    }
+    let held = unpartitioned(cdp, context).await?;
+    let mut copy = CookieCopy::default();
+    for (cookie, given) in written.iter().zip(cookies) {
+        match cookie {
+            Some(c) if held.contains(c) => copy.copied.push(c.key()),
+            _ => copy.refused.push(given.name.clone()),
+        }
+    }
+    Ok(copy)
+}
+
+/// Deletes the unpartitioned cookies under `keys` from `context`: an
+/// expired cookie written under a key replaces the one there, and a
+/// `Secure` one from an `https` source may replace any.
+pub(crate) async fn delete(cdp: &Arc<Cdp>, context: &str, keys: &[CookieKey]) -> Result<()> {
+    for key in keys {
+        let mut param = json!({
+            "name": key.name, "value": "", "path": key.path, "secure": true, "expires": 1,
+        });
+        if key.host_only {
+            param["url"] = json!(format!("https://{}{}", key.domain, key.path));
+        } else {
+            param["domain"] = json!(format!(".{}", key.domain));
+        }
+        set_cookie(cdp, context, param).await?;
+    }
+    Ok(())
+}
+
+/// Drops the unpartitioned cookies under `keys` from site data [`save`]
+/// read.
+pub(crate) fn forget(data: &mut SiteData, keys: &[CookieKey]) {
+    data.cookies.retain(|c| {
+        let owned = read_cookie(c).is_some_and(|c| keys.contains(&c.key()));
+        c.get("partitionKey").is_some() || !owned
+    });
+}
+
+/// Sets one cookie; false when Chromium refused it. Fails only when the
+/// browser went away or stopped answering.
+async fn set_cookie(cdp: &Arc<Cdp>, context: &str, cookie: Value) -> Result<bool> {
+    let params = json!({ "cookies": [cookie], "browserContextId": context });
+    match cdp.call(None, "Storage.setCookies", params).await {
+        Ok(_) => Ok(true),
+        Err(e) if e.exited || e.timed_out || cdp.exited() => Err(engine(e)),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The context's unpartitioned cookies.
+async fn unpartitioned(cdp: &Arc<Cdp>, context: &str) -> Result<Vec<Cookie>> {
+    let reply = cdp
+        .call(
+            None,
+            "Storage.getCookies",
+            json!({ "browserContextId": context }),
+        )
+        .await
+        .map_err(engine)?;
+    let cookies = reply
+        .get("cookies")
+        .and_then(Value::as_array)
+        .ok_or_else(|| EngineError::Engine("Storage.getCookies without cookies".into()))?;
+    Ok(cookies
+        .iter()
+        .filter(|c| c.get("partitionKey").is_none())
+        .filter_map(read_cookie)
+        .collect())
+}
+
+/// The `Network.CookieParam` that writes `cookie`: a host-only cookie by
+/// URL, as [`cookie_param`] does.
+fn write_param(cookie: &Cookie) -> Value {
+    let mut param = json!({
+        "name": cookie.name,
+        "value": cookie.value,
+        "path": cookie.path,
+        "secure": cookie.secure,
+        "httpOnly": cookie.http_only,
+    });
+    if cookie.domain.starts_with('.') {
+        param["domain"] = json!(cookie.domain);
+    } else {
+        let scheme = if cookie.secure { "https" } else { "http" };
+        param["url"] = json!(format!("{scheme}://{}{}", cookie.domain, cookie.path));
+    }
+    if let Some(expires) = cookie.expires {
+        param["expires"] = json!(expires);
+    }
+    if let Some(same_site) = cookie.same_site {
+        param["sameSite"] = json!(match same_site {
+            SameSite::Strict => "Strict",
+            SameSite::Lax => "Lax",
+            SameSite::None => "None",
+        });
+    }
+    param
+}
+
+/// A `Network.Cookie` as a [`Cookie`], its expiry cut to the second.
+fn read_cookie(cookie: &Value) -> Option<Cookie> {
+    let text = |key: &str| cookie.get(key)?.as_str().map(str::to_owned);
+    let flag = |key: &str| cookie.get(key).and_then(Value::as_bool) == Some(true);
+    let expires = match flag("session") {
+        true => None,
+        false => Some(cookie.get("expires")?.as_f64()?.floor() as i64),
+    };
+    let same_site = match cookie.get("sameSite").and_then(Value::as_str) {
+        Some("Strict") => Some(SameSite::Strict),
+        Some("Lax") => Some(SameSite::Lax),
+        Some("None") => Some(SameSite::None),
+        _ => None,
+    };
+    Some(Cookie {
+        name: text("name")?,
+        value: text("value")?,
+        domain: text("domain")?,
+        path: text("path")?,
+        expires,
+        secure: flag("secure"),
+        http_only: flag("httpOnly"),
+        same_site,
+    })
+}
+
 /// A page in the context, never registered as a tab, whose navigations the
 /// engine answers itself with an empty document. Closed when dropped.
 struct Scratch {
@@ -417,6 +566,39 @@ mod tests {
         assert_eq!(list.len(), MAX_ORIGINS);
         assert_eq!(list.first().unwrap(), "https://3.test");
         assert_eq!(list.last().unwrap(), "https://2.test");
+    }
+
+    #[test]
+    fn forgetting_a_key_keeps_partitioned_cookies_and_other_keys() {
+        let cookie = |domain: &str, partitioned: bool| {
+            let mut c = json!({
+                "name": "sid", "value": "1", "domain": domain, "path": "/",
+                "expires": -1, "session": true, "secure": true, "httpOnly": false,
+            });
+            if partitioned {
+                c["partitionKey"] = json!({ "topLevelSite": "https://b.test" });
+            }
+            c
+        };
+        let mut data = SiteData {
+            cookies: vec![
+                cookie("a.test", false),
+                cookie("a.test", true),
+                cookie(".a.test", false),
+            ],
+            local_storage: Vec::new(),
+        };
+        let key = CookieKey {
+            name: "sid".into(),
+            domain: "a.test".into(),
+            host_only: true,
+            path: "/".into(),
+        };
+        forget(&mut data, &[key]);
+        assert_eq!(
+            data.cookies,
+            [cookie("a.test", true), cookie(".a.test", false)]
+        );
     }
 
     #[test]
