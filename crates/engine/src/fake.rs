@@ -10,11 +10,12 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 use crate::{
-    Area, Bounds, Capability, Chord, CloseReason, Context, Described, Dialog, DialogKind,
-    DriveInput, Driven, EVENT_BUFFER, Engine, EngineError, FrameStream, HeldKey, LoadState,
-    Located, PageSnapshot, PointFrame, Pointer, Popup, PopupOption, ProcessStats, Result,
-    Screenshot, SelectedOption, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TabStats, UploadFile,
+    Area, Bounds, Capability, Chord, CloseReason, Context, Cookie, CookieCopy, CookieKey,
+    Described, Dialog, DialogKind, DriveInput, Driven, EVENT_BUFFER, Engine, EngineError,
+    FrameStream, HeldKey, LoadState, Located, PageSnapshot, PointFrame, Pointer, Popup,
+    PopupOption, ProcessStats, Result, Screenshot, SelectedOption, StreamFrame, TabEvent,
+    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
+    UploadFile,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -173,6 +174,103 @@ impl Engine for FakeEngine {
 /// The heap every fake tab reports ([`Context::tab_stats`]).
 pub const FAKE_TAB_HEAP: u64 = 1 << 20;
 
+/// A [`FakeEngine`] whose contexts copy cookies ([`Context::copy_cookies`])
+/// into jars a test reads and steers through the [`FakeJars`].
+pub struct CookieEngine(pub FakeJars);
+
+impl Engine for CookieEngine {
+    type Context = FakeContext;
+
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+
+    fn capabilities(&self) -> &'static [Capability] {
+        &[
+            Capability::Open,
+            Capability::Navigate,
+            Capability::Snapshot,
+            Capability::Events,
+            Capability::SiteCookies,
+        ]
+    }
+
+    async fn create_context(&self) -> Result<FakeContext> {
+        self.0.0.creating.pass().await;
+        let jar = Arc::default();
+        lock(&self.0.0.contexts).push(Arc::clone(&jar));
+        Ok(FakeContext {
+            jar: Some((jar, self.0.clone())),
+            ..FakeContext::default()
+        })
+    }
+}
+
+/// The cookies of a [`CookieEngine`]'s contexts, and how its writes behave.
+#[derive(Clone, Default)]
+pub struct FakeJars(Arc<Jars>);
+
+#[derive(Default)]
+struct Jars {
+    /// Each context's cookies, in the order the contexts were made.
+    contexts: Mutex<Vec<Arc<Mutex<Vec<Cookie>>>>>,
+    /// Names a write leaves out, as a browser refusing them would.
+    refused: Mutex<Vec<String>>,
+    creating: Pause,
+    written: Pause,
+}
+
+/// A point a [`CookieEngine`] call passes only while no test holds it.
+#[derive(Default)]
+pub struct Pause {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    reached: tokio::sync::Notify,
+}
+
+impl Pause {
+    /// Holds every call that reaches the point from now on until the guard
+    /// drops.
+    pub async fn hold(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.gate.clone().lock_owned().await
+    }
+
+    /// Returns once a call has reached the point since the last return.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    async fn pass(&self) {
+        self.reached.notify_one();
+        drop(self.gate.lock().await);
+    }
+}
+
+impl FakeJars {
+    /// Where making a context starts.
+    pub fn creating(&self) -> &Pause {
+        &self.0.creating
+    }
+
+    /// Where a copy has written its cookies and not yet read them back.
+    pub fn written(&self) -> &Pause {
+        &self.0.written
+    }
+
+    /// The cookies of the `n`th context made, oldest first.
+    pub fn cookies(&self, n: usize) -> Vec<Cookie> {
+        lock(&lock(&self.0.contexts)[n]).clone()
+    }
+
+    /// Later writes leave out every cookie named `name`.
+    pub fn refuse(&self, name: &str) {
+        lock(&self.0.refused).push(name.to_owned());
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// One context: its own tabs in opening order behind its own lock. Opening,
 /// navigating and closing a tab send the events a real page would.
 pub struct FakeContext {
@@ -186,6 +284,8 @@ pub struct FakeContext {
     refused: std::sync::atomic::AtomicBool,
     /// The id of the last popup a press answered.
     popups: std::sync::atomic::AtomicU64,
+    /// A [`CookieEngine`]'s: its cookies, and its engine's jars.
+    jar: Option<(Arc<Mutex<Vec<Cookie>>>, FakeJars)>,
 }
 
 impl Default for FakeContext {
@@ -198,6 +298,7 @@ impl Default for FakeContext {
             shows: false,
             refused: Default::default(),
             popups: Default::default(),
+            jar: None,
         }
     }
 }
@@ -463,6 +564,40 @@ impl Context for FakeContext {
 
     fn events(&self) -> Result<broadcast::Receiver<TabEvent>> {
         Ok(self.events.subscribe())
+    }
+
+    /// A [`CookieEngine`]'s context writes every cookie whose name its
+    /// jars do not refuse, then waits at [`FakeJars::written`] before it
+    /// reads them back.
+    async fn copy_cookies(&self, cookies: &[Cookie]) -> Result<CookieCopy> {
+        let Some((jar, jars)) = &self.jar else {
+            return Err(EngineError::Unsupported(Capability::SiteCookies));
+        };
+        let refused = lock(&jars.0.refused).clone();
+        for cookie in cookies.iter().filter(|c| !refused.contains(&c.name)) {
+            let mut held = lock(jar);
+            held.retain(|c| c.key() != cookie.key());
+            held.push(cookie.clone());
+        }
+        jars.0.written.pass().await;
+        let held = lock(jar);
+        let mut copy = CookieCopy::default();
+        for cookie in cookies {
+            if held.iter().any(|c| c == cookie) {
+                copy.copied.push(cookie.key());
+            } else {
+                copy.refused.push(cookie.name.clone());
+            }
+        }
+        Ok(copy)
+    }
+
+    async fn delete_cookies(&self, keys: &[CookieKey]) -> Result<()> {
+        let Some((jar, _)) = &self.jar else {
+            return Err(EngineError::Unsupported(Capability::SiteCookies));
+        };
+        lock(jar).retain(|c| !keys.contains(&c.key()));
+        Ok(())
     }
 
     /// A loaded tab whose URL contains `noheap` reports no heap, as when its

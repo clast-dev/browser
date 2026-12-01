@@ -26,12 +26,13 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area, BodyContent, Capability, Carried, Chord, CloseReason, ConsoleMessage, Context, Described,
-    Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine, EngineError, FrameStream, HeldKey,
-    Located, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording,
-    ResponseBody, Result, Screenshot, SelectedOption, StreamFrame, TabEvent, TabEventKind, TabId,
-    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, TraceSummary, UploadFile,
-    Usage, anchor_expression, describe_expression, from_page_json,
+    Area, BodyContent, Capability, Carried, Chord, CloseReason, ConsoleMessage, Context, Cookie,
+    CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine,
+    EngineError, FrameStream, HeldKey, Located, NetworkRequest, PageSnapshot, PickedRefs,
+    PointFrame, Pointer, Recorded, Recording, ResponseBody, Result, Screenshot, SelectedOption,
+    SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver, TabStats, TraceSummary, UploadFile, Usage, anchor_expression, describe_expression,
+    from_page_json,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -74,6 +75,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Describe,
     Capability::Stats,
     Capability::Drive,
+    Capability::SiteCookies,
 ];
 
 use cdp::{Browser, Cdp, CdpError, Routed};
@@ -518,6 +520,25 @@ impl Engine for Chromium {
     }
 
     async fn create_context(&self) -> Result<ChromiumContext> {
+        self.context_with(json!({ "disposeOnDetach": false })).await
+    }
+
+    fn exited(&self) -> bool {
+        self.browser.cdp.exited()
+    }
+
+    async fn process_stats(&self) -> Result<Vec<clast_browser_engine::ProcessStats>> {
+        stats::processes(&self.browser.cdp).await
+    }
+
+    fn forget_cookies(data: &mut SiteData, keys: &[CookieKey]) {
+        site_data::forget(data, keys);
+    }
+}
+
+impl Chromium {
+    /// A new context made with `Target.createBrowserContext` `params`.
+    async fn context_with(&self, params: Value) -> Result<ChromiumContext> {
         let cdp = self.browser.cdp.clone();
         // Not disposed on detach: a context created after its call was
         // dropped or timed out would stay until the browser exits.
@@ -532,12 +553,7 @@ impl Engine for Chromium {
             }
         });
         let reply = cdp
-            .call_creating(
-                None,
-                "Target.createBrowserContext",
-                json!({ "disposeOnDetach": false }),
-                dispose_late,
-            )
+            .call_creating(None, "Target.createBrowserContext", params, dispose_late)
             .await
             .map_err(engine)?;
         let events = tokio::sync::broadcast::channel(clast_browser_engine::EVENT_BUFFER).0;
@@ -554,14 +570,6 @@ impl Engine for Chromium {
             lifecycle: TabLifecycle::default(),
             origins,
         })))
-    }
-
-    fn exited(&self) -> bool {
-        self.browser.cdp.exited()
-    }
-
-    async fn process_stats(&self) -> Result<Vec<clast_browser_engine::ProcessStats>> {
-        stats::processes(&self.browser.cdp).await
     }
 }
 
@@ -2844,6 +2852,14 @@ impl Context for ChromiumContext {
             next_tab: self.next_tab.load(Ordering::Relaxed),
             site_data,
         })
+    }
+
+    async fn copy_cookies(&self, cookies: &[Cookie]) -> Result<CookieCopy> {
+        site_data::copy(&self.cdp, &self.context, cookies).await
+    }
+
+    async fn delete_cookies(&self, keys: &[CookieKey]) -> Result<()> {
+        site_data::delete(&self.cdp, &self.context, keys).await
     }
 
     async fn adopt_unloaded(&self, carried: Carried) -> Result<()> {
@@ -5307,6 +5323,187 @@ mod tests {
         let third = next.create_context().await.unwrap();
         third.adopt_unloaded(bad).await.unwrap();
         assert_eq!(jar(third.cdp.clone(), third.context.clone()).await, before);
+    }
+
+    /// An HTTP proxy that answers every request itself and records the host
+    /// and `Cookie` header of each request for `/`.
+    async fn cookie_proxy() -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let record = record.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    let mut target = String::new();
+                    let mut cookie = String::new();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if line.is_empty() {
+                            break;
+                        }
+                        if target.is_empty() {
+                            target = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                        } else if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("cookie")
+                        {
+                            cookie = value.trim().to_owned();
+                        }
+                    }
+                    if let Some(host) = target
+                        .strip_prefix("http://")
+                        .and_then(|t| t.strip_suffix('/'))
+                    {
+                        record.lock().unwrap().push((host.to_owned(), cookie));
+                    }
+                    let reply = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = write.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (address, seen)
+    }
+
+    /// #106: a copied host-only cookie reaches its host and not the host's
+    /// subdomains, a replacement Chromium refuses counts as refused even
+    /// with the value it was meant to have, and deleted cookies are gone.
+    #[tokio::test]
+    async fn copied_cookies_reach_their_hosts_and_refusals_count() {
+        let (proxy, seen) = cookie_proxy().await;
+        let (chromium, _) = capped_context(4).await;
+        let context = chromium
+            .context_with(json!({ "disposeOnDetach": false, "proxyServer": proxy }))
+            .await
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let cookie = |name: &str, domain: &str, expires: Option<i64>| Cookie {
+            name: name.into(),
+            value: "same".into(),
+            domain: domain.into(),
+            path: "/".into(),
+            expires,
+            secure: false,
+            http_only: true,
+            same_site: Some(clast_browser_engine::SameSite::Lax),
+        };
+        assert_eq!(
+            context.copy_cookies(&[]).await.unwrap(),
+            CookieCopy::default()
+        );
+
+        let sid = cookie("sid", "auth.example.test", None);
+        let pref = cookie("pref", ".auth.example.test", Some(now + 3600));
+        // Past the 400-day cap: written and compared as the cap.
+        let long = cookie("long", "auth.example.test", Some(now + 3650 * 86_400));
+        let copied = context
+            .copy_cookies(&[sid.clone(), pref.clone(), long.clone()])
+            .await
+            .unwrap();
+        assert_eq!(copied.copied, vec![sid.key(), pref.key(), long.key()]);
+        assert!(copied.refused.is_empty());
+
+        let visit = |host: &'static str| {
+            let context = &context;
+            let seen = seen.clone();
+            async move {
+                let tab = context
+                    .open_tab(Some(&format!("http://{host}/")))
+                    .await
+                    .unwrap();
+                context.close_tab(&tab).await.unwrap();
+                let seen = seen.lock().unwrap();
+                let (_, cookie) = seen.iter().rev().find(|(h, _)| h == host).unwrap();
+                let mut names: Vec<&str> = cookie
+                    .split("; ")
+                    .filter_map(|c| c.split_once('=').map(|(n, _)| n))
+                    .collect();
+                names.sort_unstable();
+                names.join(" ")
+            }
+        };
+        assert_eq!(visit("auth.example.test").await, "long pref sid");
+        assert_eq!(visit("child.auth.example.test").await, "pref");
+
+        // The workspace already holds `keep`; a replacement with the same
+        // value and attributes, only an expiry Chromium will not keep (one
+        // past), is refused. Chromium takes any valid replacement, so a
+        // session flag alone cannot be refused here; the SDK tests cover
+        // that with the fake engine.
+        let seeded = json!([{
+            "name": "keep", "value": "same", "url": "http://auth.example.test/",
+            "httpOnly": true, "sameSite": "Lax", "expires": now + 7200,
+        }]);
+        context
+            .cdp
+            .call(
+                None,
+                "Storage.setCookies",
+                json!({ "cookies": seeded, "browserContextId": context.context }),
+            )
+            .await
+            .unwrap();
+        let expired = cookie("keep", "auth.example.test", Some(now - 60));
+        let refused = context.copy_cookies(&[expired]).await.unwrap();
+        assert!(refused.copied.is_empty(), "{refused:?}");
+        assert_eq!(refused.refused, ["keep"]);
+
+        // A sleep checkpoint without them, and the context without them.
+        let owned = [sid.key(), pref.key()];
+        let mut carried = context.carry().await.unwrap();
+        Chromium::forget_cookies(&mut carried.site_data, &owned);
+        let kept: Vec<&str> = carried
+            .site_data
+            .cookies
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        assert_eq!(kept, ["long"]);
+        context.delete_cookies(&owned).await.unwrap();
+        assert_eq!(visit("auth.example.test").await, "long");
+        assert_eq!(visit("child.auth.example.test").await, "");
+
+        // A domain in another case is copied as Chromium keeps it,
+        // lowercase, and owned under that key.
+        let mixed = cookie("mixed", "Auth.Example.test", None);
+        let copied = context.copy_cookies(&[mixed]).await.unwrap();
+        let lower = cookie("mixed", "auth.example.test", None).key();
+        assert_eq!(copied.copied, std::slice::from_ref(&lower), "{copied:?}");
+        assert_eq!(visit("auth.example.test").await, "long mixed");
+
+        // Prefixed cookies, `HttpOnly` ones included, delete too.
+        let prefixed = |name: &str| Cookie {
+            secure: true,
+            ..cookie(name, "auth.example.test", None)
+        };
+        let names = ["__Host-Http-a", "__Http-b", "__Host-c", "__Secure-d"];
+        let cookies: Vec<Cookie> = names.iter().map(|n| prefixed(n)).collect();
+        let keys: Vec<CookieKey> = cookies.iter().map(Cookie::key).collect();
+        let copied = context.copy_cookies(&cookies).await.unwrap();
+        assert_eq!(copied.copied, keys, "{copied:?}");
+        context.delete_cookies(&keys).await.unwrap();
+        context.delete_cookies(&[lower]).await.unwrap();
+        let reply = context
+            .cdp
+            .call(
+                None,
+                "Storage.getCookies",
+                json!({ "browserContextId": context.context }),
+            )
+            .await
+            .unwrap();
+        let left: Vec<&str> = reply["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        assert_eq!(left, ["long"]);
     }
 
     /// Dropping the last handle disposes the context in the browser, so an

@@ -174,6 +174,9 @@ pub enum Capability {
     /// A person's input at viewport points and a live frame stream of the
     /// tab ([`Context::drive`], [`Context::frames`]).
     Drive,
+    /// Copy a site's cookies into a context and delete them again
+    /// ([`Context::copy_cookies`], [`Context::delete_cookies`]).
+    SiteCookies,
 }
 
 impl Capability {
@@ -210,6 +213,7 @@ impl Capability {
             Capability::Describe => "describe",
             Capability::Stats => "stats",
             Capability::Drive => "drive",
+            Capability::SiteCookies => "site_cookies",
         }
     }
 }
@@ -714,6 +718,74 @@ impl std::fmt::Debug for SiteData {
     }
 }
 
+/// One cookie to copy into a context ([`Context::copy_cookies`]), in the
+/// shape a WebKit cookie store exports it. It holds a credential: `Debug`
+/// shows its name and domain, never its value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    /// A leading dot includes subdomains; without one the cookie is
+    /// host-only.
+    pub domain: String,
+    pub path: String,
+    /// Whole seconds since the Unix epoch; `None` for a session cookie.
+    pub expires: Option<i64>,
+    pub secure: bool,
+    pub http_only: bool,
+    /// `None` when the cookie sets no `SameSite`.
+    pub same_site: Option<SameSite>,
+}
+
+impl std::fmt::Debug for Cookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cookie")
+            .field("name", &self.name)
+            .field("domain", &self.domain)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Cookie {
+    pub fn key(&self) -> CookieKey {
+        let host_only = !self.domain.starts_with('.');
+        CookieKey {
+            name: self.name.clone(),
+            domain: self.domain.trim_start_matches('.').to_owned(),
+            host_only,
+            path: self.path.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+/// What names an unpartitioned cookie in a context: a cookie written with
+/// the same key replaces it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CookieKey {
+    pub name: String,
+    /// Without a leading dot.
+    pub domain: String,
+    pub host_only: bool,
+    pub path: String,
+}
+
+/// What a [`Context::copy_cookies`] left in the context.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CookieCopy {
+    /// The keys of the cookies read back as they were written.
+    pub copied: Vec<CookieKey>,
+    /// The names of the others, in the order they were given.
+    pub refused: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TabInfo {
     pub url: String,
@@ -972,6 +1044,14 @@ pub trait Engine: Send + Sync + 'static {
     /// second. Never starts a page or wakes a tab.
     fn process_stats(&self) -> impl Future<Output = Result<Vec<ProcessStats>>> + Send {
         async { Err(EngineError::Unsupported(Capability::Stats)) }
+    }
+
+    /// Takes the unpartitioned cookies under `keys` out of `data`, a
+    /// context's site data this engine saved ([`Context::carry`]), as
+    /// [`Context::delete_cookies`] takes them out of a running context.
+    /// Does nothing for an engine whose site data holds no cookies.
+    fn forget_cookies(data: &mut SiteData, keys: &[CookieKey]) {
+        let _ = (data, keys);
     }
 }
 
@@ -1324,6 +1404,32 @@ pub trait Context: Send + Sync + 'static {
     fn adopt_unloaded(&self, carried: Carried) -> impl Future<Output = Result<()>> + Send {
         let _ = carried;
         async { Err(EngineError::Unsupported(Capability::Budget)) }
+    }
+
+    /// Writes `cookies` into the context, unpartitioned, then reads its
+    /// cookies back. A cookie counts as copied only when the one read back
+    /// under its key equals it: value, domain, host-only flag, path,
+    /// Secure, HttpOnly, SameSite, whether it is a session cookie and, for
+    /// a persistent one, its expiry to the second. Any other counts as
+    /// refused, also one whose write the context took but whose earlier
+    /// cookie stayed. Each is written and compared in the form the engine
+    /// stores (Chromium: a lowercase domain, an empty path as `/`, an
+    /// expiry over 400 days away as that cap). A refused cookie the write
+    /// left under a key the context did not have before is deleted again.
+    /// For an engine that copies cookies
+    /// ([`Capability::SiteCookies`]).
+    fn copy_cookies(&self, cookies: &[Cookie]) -> impl Future<Output = Result<CookieCopy>> + Send {
+        let _ = cookies;
+        async { Err(EngineError::Unsupported(Capability::SiteCookies)) }
+    }
+
+    /// Deletes the context's unpartitioned cookies under `keys`, whatever
+    /// their value now, and fails when one is still there after. For an
+    /// engine that copies cookies
+    /// ([`Capability::SiteCookies`]).
+    fn delete_cookies(&self, keys: &[CookieKey]) -> impl Future<Output = Result<()>> + Send {
+        let _ = keys;
+        async { Err(EngineError::Unsupported(Capability::SiteCookies)) }
     }
 
     /// Caps how many of the context's tabs are loaded at once (`None`: no

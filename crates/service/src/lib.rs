@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    BodyContent, Capability, Carried, Chord, Context, Engine, EngineError, PointFrame, Pointer,
-    Refusal, TabId, TabInfo,
+    BodyContent, Capability, Carried, Chord, Context, Cookie, CookieKey, Engine, EngineError,
+    PointFrame, Pointer, Refusal, TabId, TabInfo,
 };
 use clast_browser_protocol::settings::{self, Key, Setting};
 use clast_browser_protocol::{
@@ -74,6 +74,7 @@ mod receipts;
 mod scope;
 mod secrets;
 mod sessions;
+mod signin;
 mod tab_lifecycle;
 mod uploads;
 mod webkit_host;
@@ -209,6 +210,8 @@ pub struct Service<E: Engine> {
     webkit: std::sync::Mutex<Option<webkit_host::Launcher>>,
     /// The connection registered as the profile host ([`Op::AttachProfile`]).
     profile: profile::Profile,
+    /// Site sign-in requests to the profile host, and the approvals made.
+    signins: signin::Signins,
     join_timeout: std::sync::Mutex<Duration>,
     /// How long a "this time" grant sits unheld, and lasts at most.
     this_time: std::sync::Mutex<(Duration, Duration)>,
@@ -484,6 +487,10 @@ struct WorkspaceEntry<C> {
     startup: tokio::sync::watch::Sender<Startup>,
     /// Who may ask to join, who is asking, and the grants approved.
     pairing: pairing::Pairing,
+    /// The site sign-in approval that owns each cookie its copies confirmed
+    /// here. Held while a copy writes, reads back and takes ownership, and
+    /// while an ended approval's cookies are removed: one at a time.
+    cookie_owners: tokio::sync::Mutex<HashMap<CookieKey, String>>,
     /// File contents staged for `upload`.
     uploads: uploads::Uploads,
     /// What became of the changes its clients sent with action ids.
@@ -881,6 +888,7 @@ impl<E: Engine> Service<E> {
             firefox: std::sync::Mutex::new(None),
             webkit: std::sync::Mutex::new(None),
             profile: profile::Profile::default(),
+            signins: signin::Signins::default(),
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
             this_time: std::sync::Mutex::new((pairing::THIS_TIME_IDLE, pairing::THIS_TIME_MAX)),
             auto_allow_join: pairing::auto_allow_join(&config.settings).into(),
@@ -1874,6 +1882,18 @@ impl<E: Engine> Service<E> {
             }
             _ => None,
         };
+        // Holds the workspace's "this time" site sign-ins: any agent token
+        // of it does, a resumed one too.
+        let _signin = match &grant {
+            Grant::Workspace(w, Access::Agent | Access::Resumed | Access::Paired(_)) => {
+                let (held, ended) = self.signins.hold(&w.id, *lock(&self.this_time));
+                if ended {
+                    self.clean_signins_later();
+                }
+                Some(held)
+            }
+            _ => None,
+        };
         send(&mut write, &ServerMessage::Welcome { role }).await?;
         let conn = self
             .next_connection
@@ -2161,11 +2181,12 @@ impl<E: Engine> Service<E> {
                 let Ok(_registered) = registered else {
                     continue;
                 };
-                // Registered until the app sends anything or hangs up.
-                if ahead.is_empty() {
-                    let _ = reader.fill_buf().await;
-                }
-                return Ok(());
+                // Registered until the app hangs up.
+                let (to_host, events) = tokio::sync::mpsc::unbounded_channel();
+                let _attached = self.signins.attach(to_host);
+                return self
+                    .profile_stream(events, &mut reader, &mut ahead, &mut write)
+                    .await;
             }
             if let (Op::Watch { session, tab }, Grant::Owner) = (&op, grant)
                 && action.is_none()
@@ -2581,7 +2602,29 @@ impl<E: Engine> Service<E> {
                 }
                 return (Ok(Reply::Settings { settings: values }), None);
             }
+            (Grant::Owner, Op::ListSiteSignins) => {
+                let approvals = self.signins.entries();
+                return (Ok(Reply::SiteSignins { approvals }), None);
+            }
+            (Grant::Owner, Op::RevokeSiteSignin { approval }) => {
+                if let Err(e) = self.signins.revoke(&approval) {
+                    return (Err(e), None);
+                }
+                // The cleanup outlives this connection should it hang up.
+                if let Some(cleaning) = self.clean_signins_later() {
+                    let _ = cleaning.await;
+                }
+                return (Ok(Reply::Done), None);
+            }
+            (_, Op::AnswerSiteSignin { .. }) => {
+                let denied = forbidden("only the profile host's connection answers site sign-ins");
+                return (Err(denied), None);
+            }
             (Grant::Owner, _) => return (Err(forbidden("an owner token cannot use pages")), None),
+            (Grant::Workspace(..), Op::ListSiteSignins | Op::RevokeSiteSignin { .. }) => {
+                let denied = forbidden("only the owner token manages site sign-ins");
+                return (Err(denied), None);
+            }
             (Grant::Workspace(..), Op::CreateWorkspace { .. }) => {
                 let denied = forbidden("a workspace token cannot create workspaces");
                 return (Err(denied), None);
@@ -2735,6 +2778,13 @@ impl<E: Engine> Service<E> {
             Op::Receipt { action } => {
                 let limits = *lock(&self.receipt_limits);
                 return (ws.receipts.lookup(&action, limits), None);
+            }
+            Op::RequestSiteSignin { .. } if *access == Access::Host => {
+                let denied = forbidden("only an agent's connection asks for a site sign-in");
+                return (Err(denied), None);
+            }
+            Op::RequestSiteSignin { site, project } => {
+                return (self.site_signin(ws, site, project).await, None);
             }
             other => op = other,
         }
@@ -3139,7 +3189,11 @@ impl<E: Engine> Service<E> {
             | Op::Focused
             | Op::AnswerJoin { .. }
             | Op::ListGrants
-            | Op::RevokeGrant { .. } => unreachable!("handled in run"),
+            | Op::RevokeGrant { .. }
+            | Op::RequestSiteSignin { .. }
+            | Op::AnswerSiteSignin { .. }
+            | Op::ListSiteSignins
+            | Op::RevokeSiteSignin { .. } => unreachable!("handled in run"),
             Op::OpenTab { url } => {
                 let tab = ws.open_tab(url.as_deref()).await.map_err(fail)?;
                 Ok(Reply::Tab { tab: tab.0 })
@@ -4590,6 +4644,7 @@ impl<E: Engine> Service<E> {
             })
             .0,
             pairing: pairing::Pairing::default(),
+            cookie_owners: tokio::sync::Mutex::default(),
             uploads: uploads::Uploads::default(),
             receipts: receipts::Receipts::default(),
             workflows: AtomicUsize::default(),
@@ -5011,6 +5066,7 @@ impl<E: Engine> Service<E> {
         if !ws.session.close() {
             return;
         }
+        self.signins.closed(&ws.id);
         self.grants
             .write()
             .await
@@ -5179,6 +5235,319 @@ impl<E: Engine> Service<E> {
                 }
             }
         });
+    }
+
+    /// Serves the registered profile host (#106): site sign-in requests go
+    /// out to it as events, and its answers come in as requests. Ends when
+    /// it hangs up.
+    async fn profile_stream(
+        &self,
+        mut events: tokio::sync::mpsc::UnboundedReceiver<Event>,
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        ahead: &mut Vec<u8>,
+        write: &mut tokio::net::unix::OwnedWriteHalf,
+    ) -> std::io::Result<()> {
+        loop {
+            while ahead.contains(&b'\n') {
+                let Some(msg) = read_message(reader, ahead, MAX_LINE).await? else {
+                    return Ok(());
+                };
+                let (id, op) = match msg {
+                    Ok(ClientMessage::Request {
+                        id,
+                        op,
+                        action: None,
+                    }) => (id, op),
+                    Ok(_) => {
+                        let e = "a profile host connection takes only requests, with no action id";
+                        return reject(write, ErrorCode::BadRequest, e).await;
+                    }
+                    Err(e) => return reject(write, ErrorCode::BadRequest, e).await,
+                };
+                let result = match op {
+                    Op::AnswerSiteSignin {
+                        request,
+                        allow,
+                        scope,
+                        cookies,
+                    } => match self.signins.answer(request, allow, scope, cookies) {
+                        Ok(this_time) => {
+                            if let Some(approval) = this_time {
+                                self.end_this_time_signin(approval);
+                            }
+                            Outcome::Ok(Reply::Done)
+                        }
+                        Err(e) => Outcome::Err(e),
+                    },
+                    _ => Outcome::Err(err(
+                        ErrorCode::BadRequest,
+                        "a profile host connection takes only answer_site_signin",
+                    )),
+                };
+                let reply = ServerMessage::Response {
+                    id,
+                    result,
+                    notice: None,
+                    identity: None,
+                    close_reason: None,
+                };
+                send(write, &reply).await?;
+            }
+            if ahead.len() as u64 > MAX_LINE {
+                let e = format!("message longer than {MAX_LINE} bytes");
+                return reject(write, ErrorCode::BadRequest, e).await;
+            }
+            tokio::select! {
+                event = events.recv() => {
+                    let Some(event) = event else { return Ok(()) };
+                    send(write, &ServerMessage::Event { event }).await?;
+                }
+                read = reader.read_buf(ahead) => {
+                    if read? == 0 {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`Op::RequestSiteSignin`] from an agent of `ws`: asks the profile
+    /// host, then copies what it exports.
+    async fn site_signin(
+        &self,
+        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        site: String,
+        project: Option<String>,
+    ) -> Result<Reply, ErrorBody> {
+        let limits = *lock(&self.this_time);
+        let mut waiting = self.signins.ask(&ws.id, &site, project, limits)?;
+        let timeout = *lock(&self.join_timeout);
+        let answer = match tokio::time::timeout(timeout, &mut waiting.answer).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => signin::Answer::HostGone,
+            Err(_) if self.signins.expire(waiting.request) => {
+                let e = "nobody answered the site sign-in request in time";
+                return Err(err(ErrorCode::SigninTimeout, e));
+            }
+            // Answered as the time ran out.
+            Err(_) => waiting
+                .answer
+                .try_recv()
+                .unwrap_or(signin::Answer::HostGone),
+        };
+        drop(waiting);
+        match answer {
+            signin::Answer::Allow {
+                approval,
+                scope,
+                cookies,
+                host,
+                ..
+            } => {
+                // Run by the service, not this request: a requester that
+                // hangs up mid-copy drops only the wait for its answer.
+                let Some(service) = self.me.upgrade() else {
+                    return Err(err(ErrorCode::Engine, "the service is stopping"));
+                };
+                let (ws, (answer, answered)) = (ws.clone(), tokio::sync::oneshot::channel());
+                tokio::spawn(async move {
+                    let export = signin::Export {
+                        site,
+                        approval,
+                        scope,
+                        host,
+                        cookies,
+                    };
+                    let copied = service.copy_signin(&ws, export, &answer).await;
+                    let _ = answer.send(copied);
+                });
+                answered
+                    .await
+                    .unwrap_or_else(|_| Err(err(ErrorCode::Engine, "the copy stopped")))
+            }
+            signin::Answer::Deny => Err(err(
+                ErrorCode::SigninDenied,
+                "the person denied the site sign-in",
+            )),
+            signin::Answer::HostGone => Err(err(
+                ErrorCode::HostGone,
+                "the profile host went away before it answered",
+            )),
+        }
+    }
+
+    /// Writes an export's cookies into the workspace's browser, reads them
+    /// back and makes its approval own those confirmed; a cookie of another
+    /// site counts as refused. The workspace's ownership lock is held from
+    /// the checks before the write to the ownership commit. Nothing is
+    /// written once `requester` has gone, or the profile host that
+    /// answered, or the approval has ended; a requester gone by the end, or
+    /// a failed write or read-back, rolls back what the copy wrote.
+    async fn copy_signin<T>(
+        &self,
+        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        export: signin::Export,
+        requester: &tokio::sync::oneshot::Sender<T>,
+    ) -> Result<Reply, ErrorBody> {
+        let signin::Export {
+            site,
+            approval,
+            scope,
+            host,
+            cookies,
+        } = export;
+        if cookies.is_empty() {
+            let e = format!("the profile holds no cookies for {site}; sign in there first");
+            return Err(err(ErrorCode::NothingToCopy, &e));
+        }
+        let (inside, outside): (Vec<_>, Vec<_>) = cookies
+            .into_iter()
+            .partition(|c| signin::in_site(&c.domain, &site));
+        let _active = Active::enter(&self.activity);
+        let mut owners = ws.cookie_owners.lock().await;
+        self.sweep(ws, &mut owners).await;
+        self.may_copy(&approval, host, requester)?;
+        let (mut copied, mut refused) = (Vec::new(), Vec::new());
+        if !inside.is_empty() {
+            let browser = self.browser().await?;
+            let (context, ..) = self.context(ws, &browser).await?;
+            // Again once the browser is ready: nothing awaits between this
+            // check and the write.
+            self.may_copy(&approval, host, requester)?;
+            let cookies: Vec<Cookie> = inside.into_iter().map(engine_cookie).collect();
+            let written: Vec<CookieKey> = cookies.iter().map(Cookie::key).collect();
+            match context.copy_cookies(&cookies).await {
+                Ok(copy) if !requester.is_closed() => {
+                    for key in &copy.copied {
+                        owners.insert(key.clone(), approval.clone());
+                    }
+                    (copied, refused) = (copy.copied, copy.refused);
+                }
+                outcome => {
+                    roll_back(context.as_ref(), &mut owners, &written, &approval).await;
+                    outcome.map_err(error)?;
+                    return Err(err(ErrorCode::SigninDenied, "the requester left"));
+                }
+            }
+        }
+        drop(owners);
+        refused.extend(outside.into_iter().map(|c| c.name));
+        if copied.is_empty() {
+            let e = format!(
+                "the browser refused every cookie of {site}: {}",
+                refused.join(", ")
+            );
+            return Err(err(ErrorCode::CookiesRefused, &e));
+        }
+        Ok(Reply::SiteSignin {
+            scope,
+            copied: copied.len() as u64,
+            refused,
+        })
+    }
+
+    /// Whether a copy may still write: its requester waits, the profile
+    /// host that answered is still registered, and its approval is in
+    /// force, its deadlines included.
+    fn may_copy<T>(
+        &self,
+        approval: &str,
+        host: u64,
+        requester: &tokio::sync::oneshot::Sender<T>,
+    ) -> Result<(), ErrorBody> {
+        if requester.is_closed() {
+            return Err(err(ErrorCode::SigninDenied, "the requester left"));
+        }
+        if !self.signins.host_is(host) {
+            let e = "the profile host went away before the copy; nothing was copied";
+            return Err(err(ErrorCode::HostGone, e));
+        }
+        if !self.signins.live(approval, *lock(&self.this_time)) {
+            let e = "the approval ended before the copy; nothing was copied";
+            return Err(err(ErrorCode::SigninDenied, e));
+        }
+        Ok(())
+    }
+
+    /// Deletes the cookies of ended approvals from `ws`, whatever their
+    /// value now: from its browser context, or from its sleep checkpoint
+    /// while its browser sleeps. When the delete fails they stay owned, and
+    /// the workspace's next copy or approval end tries again.
+    async fn sweep(
+        &self,
+        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        owners: &mut HashMap<CookieKey, String>,
+    ) {
+        let limits = *lock(&self.this_time);
+        let ended: Vec<CookieKey> = owners
+            .iter()
+            .filter(|(_, approval)| !self.signins.live(approval, limits))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if ended.is_empty() {
+            return;
+        }
+        let mut b = ws.binding.lock().await;
+        if let Some(carried) = &mut b.asleep {
+            E::forget_cookies(&mut carried.site_data, &ended);
+        }
+        let deleted = match &b.context {
+            Some((generation, context)) if !self.crashed(*generation) => {
+                context.delete_cookies(&ended).await.is_ok()
+            }
+            // A crashed browser, or none, holds none of them.
+            _ => true,
+        };
+        if deleted {
+            owners.retain(|key, _| !ended.contains(key));
+        }
+    }
+
+    /// Ends "this time" site sign-in `approval` once its time runs out, and
+    /// removes the cookies its copies own.
+    fn end_this_time_signin(&self, approval: String) {
+        let Some(service) = self.me.upgrade() else {
+            return;
+        };
+        let limits = *lock(&self.this_time);
+        tokio::spawn(async move {
+            // Gone (revoked, or its workspace ended) when `None`.
+            while let Some((end, mut changed)) = service.signins.this_time(&approval, limits) {
+                // Wall-clock: rechecked at least every 30 s, since timers
+                // stop while the Mac sleeps.
+                let Ok(left) = end.duration_since(std::time::SystemTime::now()) else {
+                    // Rechecked under the lock: a connection since moved it.
+                    if service.signins.end_if_due(&approval, limits) {
+                        service.clean_signins().await;
+                        return;
+                    }
+                    continue;
+                };
+                tokio::select! {
+                    () = tokio::time::sleep(left.min(Duration::from_secs(30))) => {}
+                    // A connection came or went: the end moved.
+                    _ = changed.changed() => {}
+                }
+            }
+        });
+    }
+
+    /// [`Service::clean_signins`] in a task of the service's own, which no
+    /// caller's hang-up cancels; it ends with the cleanup.
+    fn clean_signins_later(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let service = self.me.upgrade()?;
+        Some(tokio::spawn(async move { service.clean_signins().await }))
+    }
+
+    /// Removes the cookies of ended site sign-in approvals from every
+    /// workspace ([`Service::sweep`]).
+    async fn clean_signins(&self) {
+        let _active = Active::enter(&self.activity);
+        let all = workspaces(&*self.grants.read().await);
+        for w in all {
+            let mut owners = w.cookie_owners.lock().await;
+            self.sweep(&w, &mut owners).await;
+        }
     }
 
     /// A new join grant's id and token.
@@ -5897,6 +6266,48 @@ async fn release_hold<C: Context>(
     let live = live_tab(entry, client).await;
     let live = live.as_ref().map(|(ws, tab)| (ws, tab.clone()));
     release_locked(entry, live, client, only).await;
+}
+
+/// Deletes the cookies a copy wrote under `keys` that no approval owns. One
+/// that cannot be deleted goes to `approval`, whose end removes it.
+async fn roll_back<C: Context>(
+    context: &C,
+    owners: &mut HashMap<CookieKey, String>,
+    keys: &[CookieKey],
+    approval: &str,
+) {
+    let unowned: Vec<CookieKey> = keys
+        .iter()
+        .filter(|key| !owners.contains_key(*key))
+        .cloned()
+        .collect();
+    if !unowned.is_empty() && context.delete_cookies(&unowned).await.is_err() {
+        for key in unowned {
+            owners.insert(key, approval.to_owned());
+        }
+    }
+}
+
+/// A profile cookie as the engine writes it, its domain lowercase as every
+/// browser keeps it, so the keys a copy owns or takes back are the stored
+/// ones.
+fn engine_cookie(c: clast_browser_protocol::SiteCookie) -> Cookie {
+    use clast_browser_engine::SameSite;
+    use clast_browser_protocol::CookieSameSite;
+    Cookie {
+        name: c.name,
+        value: c.value,
+        domain: c.domain.to_ascii_lowercase(),
+        path: c.path,
+        expires: c.expires,
+        secure: c.secure,
+        http_only: c.http_only,
+        same_site: c.same_site.map(|s| match s {
+            CookieSameSite::Strict => SameSite::Strict,
+            CookieSameSite::Lax => SameSite::Lax,
+            CookieSameSite::None => SameSite::None,
+        }),
+    }
 }
 
 fn forbidden(message: &str) -> ErrorBody {
@@ -6681,6 +7092,10 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::AnswerJoin { .. }
         | Op::ListGrants
         | Op::RevokeGrant { .. }
+        | Op::RequestSiteSignin { .. }
+        | Op::AnswerSiteSignin { .. }
+        | Op::ListSiteSignins
+        | Op::RevokeSiteSignin { .. }
         | Op::Receipt { .. }
         | Op::UploadStart { .. }
         | Op::UploadChunk { .. }
@@ -6776,6 +7191,10 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::AnswerJoin { .. }
         | Op::ListGrants
         | Op::RevokeGrant { .. }
+        | Op::RequestSiteSignin { .. }
+        | Op::AnswerSiteSignin { .. }
+        | Op::ListSiteSignins
+        | Op::RevokeSiteSignin { .. }
         | Op::Receipt { .. }
         | Op::UploadStart { .. }
         | Op::UploadChunk { .. }
@@ -6795,7 +7214,11 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::AnswerJoin { .. }
         | Op::ListGrants
         | Op::RevokeGrant { .. }
+        | Op::AnswerSiteSignin { .. }
+        | Op::ListSiteSignins
+        | Op::RevokeSiteSignin { .. }
         | Op::Receipt { .. } => return None,
+        Op::RequestSiteSignin { .. } => Capability::SiteCookies,
         Op::CreateWorkspace { .. }
         | Op::Settings
         | Op::Stats
