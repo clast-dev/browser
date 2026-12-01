@@ -281,6 +281,27 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         "saved1"
     );
 
+    // A Show password control that turns the field into text keeps the form
+    // (#157), also when nobody typed or filled into the field yet.
+    eval(
+        run_loop,
+        &view,
+        &format!(
+            "window.revealed = document.createElement('input'); revealed.type = 'password'; \
+             {password}.replaceWith(revealed); 'ok'"
+        ),
+    );
+    assert_eq!(next_form(run_loop, &mut logins), None);
+    eval(run_loop, &view, "revealed.type = 'text'; 'ok'");
+    assert_eq!(
+        next_form(run_loop, &mut logins),
+        None,
+        "a revealed password field keeps the form"
+    );
+    assert_eq!(fill(run_loop, &view, "file://"), Filled::Filled);
+    assert_eq!(eval(run_loop, &view, "revealed.value"), "saved1");
+    eval(run_loop, &view, "revealed.type = 'password'; 'ok'");
+
     // A new document without a form says so once it loads, which withdraws
     // the previous document's offer.
     let shared = context.clone();

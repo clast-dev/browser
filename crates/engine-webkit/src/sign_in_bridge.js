@@ -115,9 +115,14 @@
     const style = getComputedStyle(field);
     return style.visibility === 'visible' && style.opacity !== '0';
   };
-  const fillable = () => [...document.querySelectorAll('input[type=password]')].find(field =>
-    !field.disabled && !field.readOnly && !/new-password/.test(field.autocomplete) &&
-    visible(field));
+  // A field seen as a password field stays one when a Show password control
+  // makes it text (#157).
+  const fillable = () => {
+    for (const field of document.querySelectorAll('input[type=password]')) secrets.add(field);
+    return [...document.querySelectorAll('input')].find(field =>
+      secret(field) && !field.disabled && !field.readOnly &&
+      !/new-password/.test(field.autocomplete) && visible(field));
+  };
 
   // Tell the app whether a login form shows when the document loads, then
   // when one shows or goes away, as when a single-page app swaps its sign-in
