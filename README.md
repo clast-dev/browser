@@ -523,7 +523,9 @@ captured (see [Workflows](#workflows)). `notes`, `note_ack`, `note_answer`
 and `note_image` work the person's notes, and `claim` and `release` take a
 tab's notes so they arrive without polling (see [Notes](#notes)).
 `request_human` asks the person to come to a tab (see [Asking for the
-person](#asking-for-the-person)). The evidence
+person](#asking-for-the-person)). `request_site_signin{site}` asks for their
+sign-in to one site (see [Site sign-in for a headless
+workspace](#site-sign-in-for-a-headless-workspace)). The evidence
 tools are `console`,
 `network` and `response_body`, plus
 `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start` and
@@ -1606,8 +1608,12 @@ is not taken and each window keeps its own store.
 
 A headless workspace starts signed out. An agent asks for the person's sign-in
 to one site with `request_site_signin{site, project?}` (SDK:
-`Client::request_site_signin`), where `site` is a registrable domain such as
-`example.com`. The service sends `site_signin_requested{request, workspace,
+`Client::request_site_signin`, MCP tool `request_site_signin{site}`, CLI
+`clast-browser request-site-signin SITE`), where `site` is a registrable
+domain such as `example.com`. MCP and the CLI report their working directory
+as the project, print the scope and the copied and refused counts, and add
+what to do next to `host_unavailable`, `signin_denied`, `signin_timeout`,
+`nothing_to_copy` and `cookies_refused`. The service sends `site_signin_requested{request, workspace,
 site, project?, approved?}` to the profile host's connection, which asks the
 person and answers there with `answer_site_signin{request, allow, scope?,
 cookies}` (SDK: `ProfileHost::next`, `allow_site_signin`, `deny_site_signin`):

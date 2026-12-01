@@ -2356,6 +2356,58 @@ pub fn describe_receipt(r: &Receipt) -> String {
     text
 }
 
+/// A site sign-in of `site` as one line for an agent or a person: what was
+/// copied, for how long, and what the browser refused. The MCP adapter and
+/// the CLI both print it.
+pub fn describe_site_signin(site: &str, s: &SiteSignin) -> String {
+    let scope = match s.scope {
+        SigninScope::ThisTime => {
+            "this time (until 2 minutes after this session's last connection closes, at most 24 hours)"
+        }
+        SigninScope::Site => "always for this site, until the person revokes it",
+        SigninScope::Project => "always for this project, until the person revokes it",
+        SigninScope::Unknown => "for a scope this version does not know",
+    };
+    let plural = if s.copied == 1 { "" } else { "s" };
+    let mut text = format!(
+        "signed in to {site}: copied {} cookie{plural}, approved {scope}",
+        s.copied
+    );
+    if !s.refused.is_empty() {
+        let names = s.refused.join(", ");
+        text.push_str(&format!("; refused {}: {names}", s.refused.len()));
+    }
+    text
+}
+
+/// `e` from a site sign-in, with what to do next for a code that has
+/// advice of its own. The MCP adapter and the CLI both report it.
+pub fn site_signin_error(e: Error) -> Error {
+    let Error::Service(mut body) = e else {
+        return e;
+    };
+    let advice = match body.code {
+        ErrorCode::HostUnavailable => {
+            "The Clast Browser app holds the person's sign-ins and is not running: ask the person to open it, then try again."
+        }
+        ErrorCode::SigninDenied => {
+            "The person said no: do not ask again for this site unless they tell you to."
+        }
+        ErrorCode::SigninTimeout => {
+            "The person did not answer within 60 seconds: ask them before trying again."
+        }
+        ErrorCode::NothingToCopy => {
+            "The person is not signed in to this site in the Clast Browser app: ask them to sign in there, then try again."
+        }
+        ErrorCode::CookiesRefused => {
+            "The browser kept none of the site's cookies, so the sign-in cannot be copied: ask the person to sign in in this session's browser instead."
+        }
+        _ => return Error::Service(body),
+    };
+    body.message = format!("{}. {advice}", body.message.trim_end_matches('.'));
+    Error::Service(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
