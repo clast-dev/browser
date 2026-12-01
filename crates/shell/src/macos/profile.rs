@@ -17,6 +17,8 @@ use clast_browser_sdk::Endpoint;
 use clast_browser_view::{SameSite, StoreCookie, StoreId, write_cookies};
 use tokio::runtime::Handle;
 
+use super::site_signin;
+
 /// The profile store while this app is the registered host.
 static STORE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -140,7 +142,7 @@ pub(super) async fn store(endpoint: &Endpoint) -> Option<StoreId> {
     if let Some(store) = registered() {
         return StoreId::parse(&store);
     }
-    let mut host = match endpoint.attach_profile().await {
+    let host = match endpoint.attach_profile().await {
         Ok(host) => host,
         Err(error) => {
             if error.code() != Some(clast_browser_sdk::ErrorCode::HostTaken) {
@@ -150,13 +152,14 @@ pub(super) async fn store(endpoint: &Endpoint) -> Option<StoreId> {
         }
     };
     let store = host.store().to_owned();
-    *STORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
+    let id = StoreId::parse(&store)?;
+    *STORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
     // The registration lasts as long as this task holds the connection.
     tokio::spawn(async move {
-        host.closed().await;
+        site_signin::serve(host, id).await;
         *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     });
-    StoreId::parse(&store)
+    Some(id)
 }
 
 /// Registers in the background when this app is not the profile host yet:

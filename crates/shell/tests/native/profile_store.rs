@@ -483,6 +483,7 @@ async fn two_windows_share_a_profile_that_outlives_other_workspaces(
         "a reopened window has the profile's cookies: {text}"
     );
     a_profile_window_asks_before_an_agent_joins(cx, runtime, &endpoint, &reopened).await;
+    a_profile_window_answers_site_sign_in_requests(cx, runtime, &endpoint, &reopened).await;
 }
 
 /// #105: this service auto-allows joins, yet a window on the profile asks,
@@ -532,6 +533,198 @@ async fn a_profile_window_asks_before_an_agent_joins(
     );
     asking.abort();
     println!("ok a_profile_window_asks_before_an_agent_joins");
+}
+
+fn store_cookie(
+    name: &str,
+    domain: &str,
+    expires: Option<SystemTime>,
+) -> clast_browser_view::StoreCookie {
+    clast_browser_view::StoreCookie {
+        name: name.into(),
+        value: format!("{name}-value"),
+        domain: domain.into(),
+        path: "/account".into(),
+        expires,
+        secure: true,
+        http_only: true,
+        same_site: Some(clast_browser_view::SameSite::Lax),
+    }
+}
+
+/// Polls the window until `read` has something, or panics naming `what`.
+async fn until<T>(
+    cx: &mut AsyncApp,
+    what: &str,
+    mut read: impl FnMut(&mut AsyncApp) -> Option<T>,
+) -> T {
+    for _ in 0..800 {
+        if let Some(found) = read(cx) {
+            return found;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// An agent connection asks for the person's sign-in to `signin.test`.
+fn ask_for_sign_in(
+    runtime: &tokio::runtime::Handle,
+    socket: &Path,
+    token: &str,
+    project: Option<&'static str>,
+) -> tokio::task::JoinHandle<clast_browser_sdk::Result<clast_browser_sdk::SiteSignin>> {
+    let (socket, token) = (socket.to_owned(), token.to_owned());
+    runtime.spawn(async move {
+        let mut agent = Client::connect(&socket, &token).await?;
+        agent.request_site_signin("signin.test", project).await
+    })
+}
+
+/// #161: the profile window prompts for an agent's site sign-in request and
+/// exports only that site's cookies; an earlier approval answers the next
+/// request with no prompt; revoking it in Manage Approved Agents ends it.
+async fn a_profile_window_answers_site_sign_in_requests(
+    cx: &mut AsyncApp,
+    runtime: &tokio::runtime::Handle,
+    endpoint: &Endpoint,
+    window: &Window,
+) {
+    use clast_browser_sdk::{ErrorCode, SigninScope};
+
+    let shell: Entity<Shell> = window
+        .handle
+        .update(cx, |root, _, _| {
+            root.view().clone().downcast().ok().unwrap()
+        })
+        .unwrap();
+    let store = cx
+        .read_entity(&shell, |shell, _| shell.profile_store())
+        .expect("the window uses the profile store");
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    let seeded = vec![
+        store_cookie("sid", ".signin.test", Some(later)),
+        store_cookie("host", "www.signin.test", None),
+        store_cookie("bare", "signin.test", None),
+        store_cookie("other", ".other.test", Some(later)),
+        store_cookie("lookalike", ".notsignin.test", Some(later)),
+    ];
+    let written = on_runtime(runtime, clast_browser_view::write_cookies(store, seeded)).await;
+    assert_eq!(written.unwrap(), 5);
+
+    // Only that registrable domain's cookies are exported, as they are.
+    let mut exported = on_runtime(
+        runtime,
+        clast_browser_shell::export_site_cookies(store, "signin.test"),
+    )
+    .await
+    .unwrap();
+    exported.sort_by(|a, b| a.name.cmp(&b.name));
+    let shapes: Vec<_> = exported
+        .iter()
+        .map(|c| (c.name.as_str(), c.domain.as_str(), c.expires.is_some()))
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            ("bare", "signin.test", false),
+            ("host", "www.signin.test", false),
+            ("sid", ".signin.test", true),
+        ]
+    );
+    let sid = &exported[2];
+    assert_eq!(
+        (
+            sid.value.as_str(),
+            sid.path.as_str(),
+            sid.secure,
+            sid.http_only
+        ),
+        ("sid-value", "/account", true, true)
+    );
+    assert_eq!(sid.same_site, Some(clast_browser_sdk::CookieSameSite::Lax));
+    assert_eq!(
+        sid.expires,
+        Some(later.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64)
+    );
+
+    // An agent in a headless workspace asks; the window prompts with the
+    // workspace, the site and the project it reported.
+    let state_dir = endpoint.state_dir.clone().unwrap();
+    let socket = endpoint.socket.clone();
+    let grant = on_runtime(runtime, async move {
+        let owner = std::fs::read_to_string(state_dir.join("owner-token")).unwrap();
+        let mut owner = Client::connect(&socket, owner.trim()).await.unwrap();
+        owner.create_chromium_workspace().await.unwrap()
+    })
+    .await;
+    let asking = ask_for_sign_in(runtime, &endpoint.socket, &grant.token, Some("/work/app"));
+    let shown = until(cx, "the sign-in prompt", |cx| {
+        assert!(!asking.is_finished(), "the request was answered unasked");
+        cx.read_entity(&shell, |shell, _| shell.signin_request())
+    })
+    .await;
+    assert_eq!(
+        shown,
+        (
+            grant.workspace.clone(),
+            "signin.test".to_owned(),
+            Some("/work/app".to_owned())
+        )
+    );
+    capture_import(cx, window.handle, "site-signin-prompt.png").await;
+    shell.update(cx, |shell, cx| {
+        shell.answer_signin(Some(SigninScope::Site), cx);
+    });
+    let copied = asking.await.unwrap().unwrap();
+    assert_eq!((copied.scope, copied.copied), (SigninScope::Site, 3));
+    assert!(copied.refused.is_empty(), "{:?}", copied.refused);
+
+    // The approval covers the next request: no prompt.
+    let again = ask_for_sign_in(runtime, &endpoint.socket, &grant.token, None);
+    while !again.is_finished() {
+        assert_eq!(
+            cx.read_entity(&shell, |shell, _| shell.signin_request()),
+            None,
+            "a covered request asked again"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    assert_eq!(again.await.unwrap().unwrap().copied, 3);
+
+    // Manage Approved Agents lists the approval and revokes it.
+    shell.update(cx, |shell, cx| shell.open_approved_agents(cx));
+    let approvals = until(cx, "the approvals", |cx| {
+        cx.read_entity(&shell, |shell, _| shell.site_signins())
+            .filter(|approvals| !approvals.is_empty())
+    })
+    .await;
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].site.as_deref(), Some("signin.test"));
+    assert_eq!(approvals[0].scope, SigninScope::Site);
+    capture_import(cx, window.handle, "site-signin-approvals.png").await;
+    let approval = approvals[0].approval.clone();
+    shell.update(cx, |shell, cx| shell.revoke_site_signin(&approval, cx));
+    until(cx, "the revoked approval to leave the list", |cx| {
+        cx.read_entity(&shell, |shell, _| shell.site_signins())
+            .filter(Vec::is_empty)
+    })
+    .await;
+
+    // Revoked, the next request asks again, and a denial reaches the agent.
+    let asking = ask_for_sign_in(runtime, &endpoint.socket, &grant.token, None);
+    until(cx, "a prompt after the revoke", |cx| {
+        cx.read_entity(&shell, |shell, _| shell.signin_request())
+    })
+    .await;
+    shell.update(cx, |shell, cx| shell.answer_signin(None, cx));
+    let denied = asking.await.unwrap().unwrap_err();
+    assert_eq!(denied.code(), Some(ErrorCode::SigninDenied));
+    println!("ok a_profile_window_answers_site_sign_in_requests");
 }
 
 pub(crate) fn run() {
