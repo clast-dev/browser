@@ -80,8 +80,9 @@ pub(super) async fn import_cookies(
     let imported = write_cookies(store, newest)
         .await
         .map_err(|error| error.to_string())?;
-    Ok(crate::settings::cookie_import_summary(
+    Ok(crate::settings::import_summary(
         imported,
+        None,
         &read.skipped,
         &[
             (expired.len(), "expired"),

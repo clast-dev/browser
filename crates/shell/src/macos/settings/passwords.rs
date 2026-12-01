@@ -70,6 +70,13 @@ impl Shell {
         self.settings.as_mut()?.passwords.as_mut()
     }
 
+    /// Lists the logins again after an import added some.
+    pub(super) fn reload_passwords(&mut self) {
+        if let Some(ui) = self.passwords() {
+            ui.changed(Ok(()));
+        }
+    }
+
     pub(super) fn prepare_passwords(&mut self) {
         if let Some(ui) = &mut self.settings
             && ui.passwords.is_none()

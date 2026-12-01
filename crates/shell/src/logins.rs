@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::time::{Duration, SystemTime};
 
 use url::Url;
 
@@ -166,6 +167,85 @@ impl FillOffer {
     }
 }
 
+/// One login an import would write, with its password and the date the
+/// source last changed it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Imported {
+    pub login: Login,
+    pub password: String,
+    pub modified: Option<SystemTime>,
+}
+
+/// Hides the password.
+impl fmt::Debug for Imported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Imported")
+            .field("login", &self.login)
+            .field("modified", &self.modified)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The logins a browser's saved logins give, one per site and username.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportPlan {
+    pub logins: Vec<Imported>,
+    /// Source logins for an address that is not HTTP or HTTPS, such as an
+    /// Android app's.
+    pub not_web: usize,
+    /// Older source logins for a site and username another row also holds.
+    pub duplicates: usize,
+}
+
+impl ImportPlan {
+    /// Keys the `source` logins by (site, username); of several, the one
+    /// whose password changed last wins.
+    pub fn new(source: Vec<clast_browser_import::Login>) -> ImportPlan {
+        let mut plan = ImportPlan::default();
+        let mut newest: HashMap<Login, Imported> = HashMap::new();
+        for item in source {
+            let Some(site) = Site::parse(&item.origin).or_else(|| Site::parse(&item.signon_realm))
+            else {
+                plan.not_web += 1;
+                continue;
+            };
+            let login = Login {
+                site,
+                username: item.username,
+            };
+            let candidate = Imported {
+                login: login.clone(),
+                password: item.password,
+                modified: item.password_modified,
+            };
+            match newest.get_mut(&login) {
+                Some(kept) => {
+                    plan.duplicates += 1;
+                    // `None` sorts before every date.
+                    if candidate.modified > kept.modified {
+                        *kept = candidate;
+                    }
+                }
+                None => {
+                    newest.insert(login, candidate);
+                }
+            }
+        }
+        plan.logins = newest.into_values().collect();
+        plan.logins.sort_by(|a, b| a.login.cmp(&b.login));
+        plan
+    }
+}
+
+/// An imported login replaces a saved one only when the source changed its
+/// password after the saved item was last changed. A source login without
+/// that date never replaces one. Keychain reports whole seconds, so a
+/// source change within the item's second may be the older one: it keeps.
+pub fn import_replaces(source: Option<SystemTime>, saved: Option<SystemTime>) -> bool {
+    matches!((source, saved), (Some(source), Some(saved))
+        if source >= saved + Duration::from_secs(1))
+}
+
 /// What the Settings Passwords section shows, for native checks.
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
@@ -177,6 +257,10 @@ pub struct PasswordsView {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use clast_browser_import::Login as SourceLogin;
+
     use super::*;
 
     #[test]
@@ -279,6 +363,56 @@ mod tests {
         assert_eq!(FillOffer::new("https://example.com:8443", &saved), None);
         assert_eq!(FillOffer::new("file://", &saved), None);
         assert_eq!(FillOffer::new("https://example.com", &[]), None);
+    }
+
+    fn source(origin: &str, username: &str, password: &str, at: Option<u64>) -> SourceLogin {
+        SourceLogin {
+            origin: origin.into(),
+            action: String::new(),
+            signon_realm: origin.into(),
+            username: username.into(),
+            password: password.into(),
+            created: None,
+            password_modified: at.map(|secs| UNIX_EPOCH + Duration::from_secs(secs)),
+        }
+    }
+
+    #[test]
+    fn an_import_keeps_the_newest_login_per_site_and_username() {
+        let plan = ImportPlan::new(vec![
+            source("https://example.com/login", "ada", "older", Some(10)),
+            source("https://example.com/", "ada", "newer", Some(20)),
+            source("https://example.com/other", "ada", "undated", None),
+            source("https://example.com/", "grace", "grace", None),
+            source("android://hash@com.example.app/", "ada", "app", Some(30)),
+        ]);
+        assert_eq!(plan.not_web, 1);
+        assert_eq!(plan.duplicates, 2);
+        let got: Vec<_> = plan
+            .logins
+            .iter()
+            .map(|item| (item.login.username.as_str(), item.password.as_str()))
+            .collect();
+        assert_eq!(got, [("ada", "newer"), ("grace", "grace")]);
+        assert_eq!(plan.logins[0].login.site.to_string(), "https://example.com");
+        assert!(
+            !format!("{:?}", plan).contains("newer"),
+            "Debug hides passwords"
+        );
+    }
+
+    #[test]
+    fn an_import_replaces_only_a_login_changed_before_the_source() {
+        let at = |secs| Some(UNIX_EPOCH + Duration::from_secs(secs));
+        assert!(import_replaces(at(20), at(10)));
+        assert!(!import_replaces(at(10), at(20)));
+        assert!(!import_replaces(at(10), at(10)));
+        // Keychain's 10 s may be 10.9 s: a source change at 10.5 s keeps.
+        let within = Some(UNIX_EPOCH + Duration::from_millis(10_500));
+        assert!(!import_replaces(within, at(10)));
+        assert!(import_replaces(at(11), at(10)));
+        assert!(!import_replaces(None, at(10)));
+        assert!(!import_replaces(at(10), None));
     }
 
     #[test]

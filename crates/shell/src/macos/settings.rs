@@ -28,7 +28,7 @@ use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
 
 mod import;
 mod passwords;
-pub(super) use import::CookieImport;
+pub(super) use import::ImportProgress;
 
 /// How often an open view looks for hand edits to the files.
 const POLL: Duration = Duration::from_secs(1);

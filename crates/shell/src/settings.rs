@@ -77,7 +77,7 @@ impl Section {
             Section::Passwords => {
                 "Logins the browser saved for sites, kept in your macOS Keychain. Showing a password asks macOS to confirm it's you."
             }
-            Section::Import => "Bring cookies from another browser into your profile.",
+            Section::Import => "Bring cookies and saved passwords from another browser.",
         }
     }
 
@@ -112,8 +112,10 @@ impl Section {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn cookie_import_summary(
+pub(crate) fn import_summary(
     imported: usize,
+    // Saved logins an import left as they were.
+    kept: Option<usize>,
     skipped: &[clast_browser_import::Skipped],
     // Skips found after reading: (count, reason).
     dropped: &[(usize, &str)],
@@ -139,7 +141,11 @@ pub(crate) fn cookie_import_summary(
         }
     }
     let total = skipped.len() + dropped.iter().map(|(count, _)| count).sum::<usize>();
-    let mut summary = format!("Imported {imported}. Skipped {total}");
+    let mut summary = format!("Imported {imported}. ");
+    if let Some(kept) = kept {
+        summary.push_str(&format!("Kept {kept}. "));
+    }
+    summary.push_str(&format!("Skipped {total}"));
     if !counts.is_empty() {
         summary.push_str(&format!(" ({})", counts.join(", ")));
     }
@@ -163,8 +169,9 @@ fn cookie_import_counts_each_skip_reason_without_showing_cookie_names() {
         reason,
     });
     assert_eq!(
-        cookie_import_summary(
+        import_summary(
             4,
+            None,
             &skipped,
             &[
                 (2, "expired"),
@@ -174,7 +181,16 @@ fn cookie_import_counts_each_skip_reason_without_showing_cookie_names() {
         ),
         "Imported 4. Skipped 7 (2 partitioned, 1 unsupported encryption, 1 could not decrypt, 2 expired, 1 WebKit could not keep)."
     );
-    assert_eq!(cookie_import_summary(0, &[], &[]), "Imported 0. Skipped 0.");
+    assert_eq!(import_summary(0, None, &[], &[]), "Imported 0. Skipped 0.");
+    assert_eq!(
+        import_summary(
+            2,
+            Some(1),
+            &skipped[3..],
+            &[(1, "not a website"), (0, "duplicate")]
+        ),
+        "Imported 2. Kept 1. Skipped 2 (1 could not decrypt, 1 not a website)."
+    );
 }
 
 /// What the Profile section says: your windows share one profile on macOS 14

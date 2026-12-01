@@ -54,7 +54,7 @@ async fn import_site(
     .ok_or("No Google Chrome profile with cookies was found.")?;
     let selected = chrome
         .preferred_profile()
-        .expect("discovered profiles are nonempty");
+        .ok_or("No Google Chrome profile with cookies was found.")?;
     let label = format!("{} · {}", chrome.browser.label(), selected.name);
     let result = profile::import_cookies(
         store,

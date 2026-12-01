@@ -4,10 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
+use clast_browser_import::{Browser, KeySource, logins};
 use clast_browser_sdk::{
     Area, Client, ErrorCode, Event, Gesture, NoteStatus, Origin, Snapshot, Tab, Unit,
 };
-use clast_browser_shell::logins::{Login, Site};
+use clast_browser_shell::logins::{ImportPlan, Login, Site};
 use clast_browser_shell::{LoginStore, PickerState, Shell, open_shell};
 use clast_browser_view::AgentCursorState;
 use gpui::{
@@ -1392,6 +1393,38 @@ async fn a_sign_in_offers_to_save_the_login(
     println!("ok a_sign_in_offers_to_save_the_login");
 }
 
+struct FixtureKey;
+
+impl KeySource for FixtureKey {
+    fn password(&self, _: Browser) -> Result<Vec<u8>, String> {
+        Ok(b"fixture-safe-storage-password".to_vec())
+    }
+}
+
+/// Imports a Chrome profile holding grace's login at `origin` into `store`;
+/// answers how many logins the import wrote.
+fn import_chrome_login(store: &LoginStore, origin: &str) -> usize {
+    let profile = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(profile.path().join("Login Data")).unwrap();
+    // `imported-grace`, v10 under FixtureKey.
+    db.execute_batch(
+        "CREATE TABLE logins(origin_url VARCHAR NOT NULL, action_url VARCHAR,
+           username_element VARCHAR, username_value VARCHAR, password_element VARCHAR,
+           password_value BLOB, signon_realm VARCHAR NOT NULL, date_created INTEGER NOT NULL,
+           blacklisted_by_user INTEGER NOT NULL, date_password_modified INTEGER NOT NULL DEFAULT 0);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO logins VALUES (?1, ?1, 'email', 'grace@example.com', 'password',
+           x'763130d4d3985f0a67c4c08689ec9237e2a87b', ?1, 13300000000000000, 0,
+           13300000000000000)",
+        [origin],
+    )
+    .unwrap();
+    let read = logins(Browser::Chrome, profile.path(), &FixtureKey, None).unwrap();
+    store.import(&ImportPlan::new(read.items).logins).imported
+}
+
 /// A login form on a site with saved logins offers them (#102). The person
 /// picks one and the app fills it into the page; Not now drops the offer.
 async fn a_login_form_offers_saved_logins(
@@ -1404,16 +1437,14 @@ async fn a_login_form_offers_saved_logins(
 ) {
     let store = LoginStore::marked(&format!("clast-browser check {} fill", std::process::id()));
     let site = Site::parse(&fixtures.base).unwrap();
-    for (username, password) in [
-        ("ada@example.com", "saved-ada"),
-        ("grace@example.com", "saved-grace"),
-    ] {
-        let login = Login {
-            site: site.clone(),
-            username: username.into(),
-        };
-        store.save(&login, password).unwrap();
-    }
+    let ada = Login {
+        site: site.clone(),
+        username: "ada@example.com".into(),
+    };
+    store.save(&ada, "saved-ada").unwrap();
+    // Grace's login comes from a Chrome profile's import (#103) and fills
+    // like one saved here.
+    assert_eq!(import_chrome_login(&store, &fixtures.url("sign-in")), 1);
     shell.update(cx, |shell, _| shell.use_login_store(store.clone()));
 
     let token = cx.read_entity(shell, |shell, _| {
@@ -1460,7 +1491,7 @@ async fn a_login_form_offers_saved_logins(
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let filled = javascript(&page, values).await;
-        if filled == "grace@example.com saved-grace" {
+        if filled == "grace@example.com imported-grace" {
             break;
         }
         assert!(
