@@ -6,17 +6,18 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSNumber, NSString};
+use objc2_foundation::{NSArray, NSData, NSDate, NSDictionary, NSError, NSNumber, NSString};
 use tokio::sync::oneshot;
 
 use clast_browser_view::SavedLogins;
 
-use crate::logins::{FillOffer, Login, Site};
+use crate::logins::{FillOffer, Imported, Login, Site, import_replaces};
 
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
@@ -31,6 +32,7 @@ unsafe extern "C" {
     static kSecAttrDescription: &'static NSString;
     static kSecAttrSecurityDomain: &'static NSString;
     static kSecAttrLabel: &'static NSString;
+    static kSecAttrModificationDate: &'static NSString;
     static kSecValueData: &'static NSString;
     static kSecReturnAttributes: &'static NSString;
     static kSecReturnData: &'static NSString;
@@ -82,7 +84,8 @@ fn checked(status: i32) -> Result<(), String> {
 /// domain.
 #[derive(Clone)]
 pub struct LoginStore {
-    domain: Retained<NSString>,
+    // A String, not an NSString, so an import can run off the main thread.
+    domain: String,
 }
 
 /// What Keychain Access shows as each item's kind.
@@ -99,12 +102,13 @@ impl LoginStore {
     #[doc(hidden)]
     pub fn marked(domain: &str) -> LoginStore {
         LoginStore {
-            domain: NSString::from_str(domain),
+            domain: domain.to_owned(),
         }
     }
 
     /// The query that names `login`'s item.
     fn item(&self, login: &Login, extra: &[(&NSString, &AnyObject)]) -> Query {
+        let domain = NSString::from_str(&self.domain);
         let server = NSString::from_str(&login.site.host);
         let port = NSNumber::new_u16(login.site.port);
         let account = NSString::from_str(&login.username);
@@ -112,7 +116,7 @@ impl LoginStore {
         let mut pairs: Vec<(&NSString, &AnyObject)> = unsafe {
             vec![
                 (kSecClass, kSecClassInternetPassword.as_ref()),
-                (kSecAttrSecurityDomain, self.domain.as_ref()),
+                (kSecAttrSecurityDomain, domain.as_ref()),
                 (kSecAttrServer, server.as_ref()),
                 (
                     kSecAttrProtocol,
@@ -133,12 +137,13 @@ impl LoginStore {
 
     /// Every login, by site then username. Reads no password.
     pub fn list(&self) -> Result<Vec<Login>, String> {
+        let domain = NSString::from_str(&self.domain);
         // SAFETY: as in `item`; kSecMatchLimitAll with kSecReturnAttributes
         // asks for an array of attribute dictionaries and no data.
         let query = unsafe {
             query(&[
                 (kSecClass, kSecClassInternetPassword.as_ref()),
-                (kSecAttrSecurityDomain, self.domain.as_ref()),
+                (kSecAttrSecurityDomain, domain.as_ref()),
                 (kSecMatchLimit, kSecMatchLimitAll.as_ref()),
                 (kSecReturnAttributes, kCFBooleanTrue),
             ])
@@ -242,6 +247,66 @@ impl LoginStore {
         // SAFETY: NSDictionary bridges to CFDictionary.
         checked(unsafe { SecItemDelete(Retained::as_ptr(&query).cast()) })
     }
+
+    /// When `login`'s item last changed: `None` when no such login is
+    /// saved, `Some(None)` for an item without that date. Reads no password.
+    fn modified(&self, login: &Login) -> Result<Option<Option<SystemTime>>, String> {
+        // SAFETY: as in `item`; kSecReturnAttributes asks for one attribute
+        // dictionary and no data.
+        let extra = unsafe { [(kSecReturnAttributes, kCFBooleanTrue)] };
+        let query = self.item(login, &extra);
+        let mut found = ptr::null_mut();
+        // SAFETY: on success the Copy function transfers ownership of a
+        // CFDictionary, which bridges to NSDictionary.
+        let status = unsafe { SecItemCopyMatching(Retained::as_ptr(&query).cast(), &mut found) };
+        if status == NOT_FOUND {
+            return Ok(None);
+        }
+        checked(status)?;
+        // SAFETY: a single match with attributes is a dictionary keyed by
+        // attribute name; the modification date is a CFDate (NSDate).
+        let item: Retained<NSDictionary<NSString, AnyObject>> =
+            unsafe { Retained::from_raw(found.cast()) }.ok_or("Keychain returned no login.")?;
+        let date = unsafe { item.objectForKey(kSecAttrModificationDate) }
+            .and_then(|value| value.downcast::<NSDate>().ok())
+            .map(|date| {
+                let secs = date.timeIntervalSince1970();
+                let offset = Duration::from_secs_f64(secs.abs());
+                if secs >= 0. {
+                    UNIX_EPOCH + offset
+                } else {
+                    UNIX_EPOCH - offset
+                }
+            });
+        Ok(Some(date))
+    }
+
+    /// Writes an import's logins (#103). A login not saved yet is added; a
+    /// saved one is replaced only when the source changed its password
+    /// after the item last changed, so an edit made here survives.
+    pub fn import(&self, logins: &[Imported]) -> Result<ImportCount, String> {
+        let mut count = ImportCount::default();
+        for item in logins {
+            let replace = match self.modified(&item.login)? {
+                None => true,
+                Some(saved) => import_replaces(item.modified, saved),
+            };
+            if replace {
+                self.save(&item.login, &item.password)?;
+                count.imported += 1;
+            } else {
+                count.kept += 1;
+            }
+        }
+        Ok(count)
+    }
+}
+
+/// How many logins an import wrote, and how many saved ones it kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportCount {
+    pub imported: usize,
+    pub kept: usize,
 }
 
 /// The login an attribute dictionary describes; `None` for an item that is

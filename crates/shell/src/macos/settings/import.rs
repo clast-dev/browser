@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clast_browser_import::{Browser, BrowserProfiles, KeySource, discover};
+use clast_browser_import::{Browser, BrowserProfiles, KeySource, discover, logins};
 use gpui::{AnyElement, Context, Entity, SharedString, Subscription, Window, div, prelude::*, px};
 use gpui_component::{
     Disableable as _, IndexPath, Sizable as _,
@@ -10,13 +10,25 @@ use gpui_component::{
 };
 
 use super::{CONTROL_WIDTH, SettingsUi, Shell, card, setting_row, theme};
+use crate::logins::ImportPlan;
 use crate::macos::{Installed, import_keychain::Keychain, profile};
-use crate::settings::Section;
+use crate::settings::{Section, import_summary};
 
 #[derive(Default)]
-pub(in crate::macos) struct CookieImport {
+pub(in crate::macos) struct ImportProgress {
     busy: bool,
     result: Option<Result<String, String>>,
+}
+
+impl ImportProgress {
+    /// The row's hint and error.
+    fn shown(&self) -> (Option<String>, Option<String>) {
+        match &self.result {
+            Some(Ok(summary)) => (Some(summary.clone()), None),
+            Some(Err(error)) => (None, Some(error.clone())),
+            None => (None, None),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -76,6 +88,18 @@ impl ImportUi {
             .profiles
             .get(*self.profile.read(cx).selected_value()?)?;
         Some((source.browser, profile.directory.clone()))
+    }
+
+    /// Names the source in a result, which outlives the pickers when
+    /// Settings reopens.
+    fn source_label(&self, browser: Browser, directory: &Path) -> String {
+        let name = self
+            .sources
+            .iter()
+            .flat_map(|source| &source.profiles)
+            .find(|profile| profile.directory == directory)
+            .map_or_else(String::new, |profile| profile.name.clone());
+        format!("{} · {name}", browser.label())
     }
 }
 
@@ -171,12 +195,10 @@ impl Shell {
         let Some(import) = &ui.import else {
             return div().into_any_element();
         };
-        let busy = self.cookie_import.busy;
-        let (hint, error) = match &self.cookie_import.result {
-            Some(Ok(summary)) => (Some(summary.clone()), None),
-            Some(Err(error)) => (None, Some(error.clone())),
-            None => (None, None),
-        };
+        let busy = self.cookie_import.busy || self.password_import.busy;
+        let (hint, error) = self.cookie_import.shown();
+        let (password_hint, password_error) = self.password_import.shown();
+        let unselected = import.selected(cx).is_none();
         card()
             .child(setting_row(
                 "Browser",
@@ -210,16 +232,91 @@ impl Shell {
                 Button::new("import-cookies")
                     .small()
                     .primary()
-                    .label(if busy {
+                    .label(if self.cookie_import.busy {
                         "Importing…"
                     } else {
                         "Import cookies"
                     })
-                    .disabled(busy || import.selected(cx).is_none())
+                    .disabled(busy || unselected)
                     .on_click(cx.listener(|shell, _, _, cx| shell.start_cookie_import(cx)))
                     .into_any_element(),
             ))
+            .child(setting_row(
+                "Passwords",
+                password_hint,
+                None,
+                password_error,
+                Button::new("import-passwords")
+                    .small()
+                    .primary()
+                    .label(if self.password_import.busy {
+                        "Importing…"
+                    } else {
+                        "Import passwords"
+                    })
+                    .disabled(busy || unselected)
+                    .on_click(cx.listener(|shell, _, _, cx| shell.start_password_import(cx)))
+                    .into_any_element(),
+            ))
             .into_any_element()
+    }
+
+    /// Imports the selected profile's saved logins into the login store
+    /// (#103). Also used by the native shell check.
+    #[doc(hidden)]
+    pub fn start_password_import(&mut self, cx: &mut Context<Self>) {
+        if self.cookie_import.busy || self.password_import.busy {
+            return;
+        }
+        let Some(import) = self.settings.as_ref().and_then(|ui| ui.import.as_ref()) else {
+            return;
+        };
+        let Some((browser, directory)) = import.selected(cx) else {
+            return;
+        };
+        let source = import.source_label(browser, &directory);
+        let keys = import.keys.clone();
+        let store = self.logins.clone();
+        let task = cx.background_spawn(async move {
+            let read = logins(browser, &directory, &*keys, None).map_err(|e| e.to_string())?;
+            let plan = ImportPlan::new(read.items);
+            let count = store.import(&plan.logins)?;
+            Ok::<_, String>(import_summary(
+                count.imported,
+                Some(count.kept),
+                &read.skipped,
+                &[
+                    (plan.not_web, "not a website"),
+                    (plan.duplicates, "duplicate"),
+                ],
+            ))
+        });
+        self.password_import = ImportProgress {
+            busy: true,
+            result: None,
+        };
+        cx.spawn(async move |shell, cx| {
+            let result = task
+                .await
+                .map(|summary| format!("{source}: {summary}"))
+                .map_err(|error| format!("{source}: {error}"));
+            let _ = shell.update(cx, |shell, cx| {
+                shell.password_import = ImportProgress {
+                    busy: false,
+                    result: Some(result),
+                };
+                shell.reload_passwords();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Reports the password import's result, for native checks.
+    #[doc(hidden)]
+    pub fn password_import_result(&self) -> Option<&Result<String, String>> {
+        self.password_import.result.as_ref()
     }
 
     /// Starts the selected import. Also used by the native shell check.
@@ -237,14 +334,7 @@ impl Shell {
         let Some((browser, directory)) = import.selected(cx) else {
             return;
         };
-        // Named in the result, which outlives the pickers when Settings reopens.
-        let name = import
-            .sources
-            .iter()
-            .flat_map(|source| &source.profiles)
-            .find(|profile| profile.directory == directory)
-            .map_or_else(String::new, |profile| profile.name.clone());
-        let source = format!("{} · {name}", browser.label());
+        let source = import.source_label(browser, &directory);
         let runtime = &cx.global::<Installed>().0;
         let task = runtime.spawn(profile::import_cookies(
             store,
@@ -253,7 +343,7 @@ impl Shell {
             import.keys.clone(),
             None,
         ));
-        self.cookie_import = CookieImport {
+        self.cookie_import = ImportProgress {
             busy: true,
             result: None,
         };
@@ -265,7 +355,7 @@ impl Shell {
                 .map(|summary| format!("{source}: {summary}"))
                 .map_err(|error| format!("{source}: {error}"));
             let _ = shell.update(cx, |shell, cx| {
-                shell.cookie_import = CookieImport {
+                shell.cookie_import = ImportProgress {
                     busy: false,
                     result: Some(result),
                 };
