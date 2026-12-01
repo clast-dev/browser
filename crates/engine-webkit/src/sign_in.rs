@@ -58,6 +58,9 @@ pub struct SignIn {
     /// The page's address when the person submitted. A failed sign-in
     /// usually leaves the tab there; a successful one moves on.
     pub page: String,
+    /// An agent's input on this engine typed the password, not the person
+    /// (#149).
+    pub by_agent: bool,
 }
 
 /// A login form shown in a tab's top frame, which the app may offer to
@@ -100,6 +103,7 @@ enum Report {
         username: String,
         password: String,
         page: String,
+        agent: bool,
     },
     Form {
         page: String,
@@ -201,7 +205,9 @@ define_class!(
                     username,
                     password,
                     page,
+                    agent,
                 } => LoginEvent::SignedIn(SignIn {
+                    by_agent: agent,
                     username: if username.is_empty() {
                         state
                             .first_step_username(&origin, &page)
@@ -349,6 +355,23 @@ pub fn fill_login(
     );
 }
 
+/// Marks the start (`acting`) or end of an agent's text input in `view`:
+/// a password typed meanwhile is the agent's, and the app offers nothing
+/// to save for it (#149).
+pub(crate) fn mark_agent_input(
+    view: &WKWebView,
+    acting: bool,
+    finish: impl FnOnce(Result<String>) + 'static,
+) {
+    let acting = if acting { "true" } else { "false" };
+    call_bridge(
+        view,
+        "clastAgentInput(acting)",
+        &[("acting", acting)],
+        finish,
+    );
+}
+
 /// The first step of binding a password field for an agent's fill: the
 /// bridge listens for one event named with a nonce only it and the caller
 /// know, and answers the nonce, which then names the binding.
@@ -462,6 +485,7 @@ mod tests {
             username: "ada".into(),
             password: Password("hunter2".into()),
             page: "https://example.com/login".into(),
+            by_agent: false,
         };
         assert!(!format!("{sign_in:?}").contains("hunter2"));
     }

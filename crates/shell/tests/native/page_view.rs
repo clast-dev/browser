@@ -1355,11 +1355,11 @@ async fn a_sign_in_offers_to_save_the_login(
         std::process::id()
     ));
     shell.update(cx, |shell, _| shell.use_login_store(store.clone()));
-    let sign_in = |agent: Client| {
-        let (target, url) = (tab.clone(), url.clone());
-        runtime.spawn(async move {
+    // #149: a password only an agent typed offers nothing.
+    let target = tab.clone();
+    let mut agent = runtime
+        .spawn(async move {
             let mut agent = agent;
-            agent.navigate(&target, &url).await.unwrap();
             let snapshot = agent.snapshot(&target).await.unwrap();
             let email = snapshot_ref(&snapshot, "textbox \"Email\"").to_owned();
             let password = snapshot_ref(&snapshot, "textbox \"Password\"").to_owned();
@@ -1367,15 +1367,41 @@ async fn a_sign_in_offers_to_save_the_login(
                 .fill(&target, &email, "ada@example.com")
                 .await
                 .unwrap();
-            agent.fill(&target, &password, "hunter2").await.unwrap();
+            agent.fill(&target, &password, "agent-typed").await.unwrap();
             agent
                 .press(&target, Some(&password), "Enter")
                 .await
                 .unwrap();
             agent
         })
-    };
-    let mut agent = sign_in(agent).await.unwrap();
+        .await
+        .unwrap();
+    let signed_in = format!("{}?signed-in", url);
+    wait_for(cx, "the agent's sign-in to finish", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            (shell.frame().active()?.url == signed_in).then_some(())
+        })
+    })
+    .await;
+    cx.background_executor()
+        .timer(Duration::from_millis(500))
+        .await;
+    assert_eq!(
+        cx.read_entity(shell, |shell, _| shell.save_offer()),
+        None,
+        "an agent's password offers nothing"
+    );
+
+    let sign_in_url = Some(url.clone());
+    agent = person_signs_in(
+        cx,
+        window,
+        runtime,
+        (agent, &tab),
+        sign_in_url.clone(),
+        "hunter2",
+    )
+    .await;
     let question = wait_for(cx, "the offer to save the login", |cx| {
         cx.read_entity(shell, |shell, _| shell.save_offer())
     })
@@ -1428,7 +1454,15 @@ async fn a_sign_in_offers_to_save_the_login(
 
     // #149: Not now asks again at the next sign-in; Never for this site
     // keeps it from asking until the site is removed in Settings.
-    agent = sign_in(agent).await.unwrap();
+    agent = person_signs_in(
+        cx,
+        window,
+        runtime,
+        (agent, &tab),
+        sign_in_url.clone(),
+        "hunter2",
+    )
+    .await;
     wait_for(cx, "the offer after Not now", |cx| {
         cx.read_entity(shell, |shell, _| shell.save_offer())
     })
@@ -1438,8 +1472,15 @@ async fn a_sign_in_offers_to_save_the_login(
     let site = Site::parse(&fixtures.base).unwrap();
     assert!(store.never_saves(&site).unwrap());
 
-    agent = sign_in(agent).await.unwrap();
-    let signed_in = format!("{}?signed-in", url);
+    agent = person_signs_in(
+        cx,
+        window,
+        runtime,
+        (agent, &tab),
+        sign_in_url.clone(),
+        "hunter2",
+    )
+    .await;
     wait_for(cx, "the sign-in to finish", |cx| {
         cx.read_entity(shell, |shell, _| {
             (shell.frame().active()?.url == signed_in).then_some(())
@@ -1456,7 +1497,15 @@ async fn a_sign_in_offers_to_save_the_login(
     );
 
     store.allow_saving(&site).unwrap();
-    agent = sign_in(agent).await.unwrap();
+    agent = person_signs_in(
+        cx,
+        window,
+        runtime,
+        (agent, &tab),
+        sign_in_url.clone(),
+        "hunter2",
+    )
+    .await;
     wait_for(cx, "the offer once the site is removed", |cx| {
         cx.read_entity(shell, |shell, _| shell.save_offer())
     })
@@ -1489,6 +1538,7 @@ async fn a_sign_in_offers_to_save_the_login(
 /// gone; a rejected password that renders the form anew offers nothing.
 async fn a_sign_in_that_keeps_its_address_offers_once_the_form_goes(
     cx: &mut AsyncApp,
+    window: ShellWindow,
     shell: &Entity<Shell>,
     fixtures: &Fixtures,
     socket: PathBuf,
@@ -1520,26 +1570,13 @@ async fn a_sign_in_that_keeps_its_address_offers_once_the_form_goes(
         })
     })
     .await;
-    let attempt = |agent: Client, password: &'static str| {
-        let target = tab.clone();
-        runtime.spawn(async move {
-            let mut agent = agent;
-            let snapshot = agent.snapshot(&target).await.unwrap();
-            let email = snapshot_ref(&snapshot, "textbox \"Email\"").to_owned();
-            let field = snapshot_ref(&snapshot, "textbox \"Password\"").to_owned();
-            agent
-                .fill(&target, &email, "ada@example.com")
-                .await
-                .unwrap();
-            agent.fill(&target, &field, password).await.unwrap();
-            agent.press(&target, Some(&field), "Enter").await.unwrap();
-            // The page answers after 600 ms.
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            let text = agent.snapshot(&target).await.unwrap().content.text;
-            (agent, text)
-        })
-    };
-    let (agent, text) = attempt(agent, "wrong").await.unwrap();
+    let agent = person_signs_in(cx, window, runtime, (agent, &tab), None, "wrong").await;
+    // The page answers after 600 ms.
+    cx.background_executor()
+        .timer(Duration::from_millis(1200))
+        .await;
+    let page = mounted(cx, window).unwrap();
+    let text = javascript(&page, "document.body.innerText").await;
     assert!(text.contains("Wrong password"), "{text}");
     cx.background_executor()
         .timer(Duration::from_millis(2500))
@@ -1549,7 +1586,11 @@ async fn a_sign_in_that_keeps_its_address_offers_once_the_form_goes(
         None,
         "a rejected password offers nothing, also after a pause without a form"
     );
-    let (mut agent, text) = attempt(agent, "hunter2").await.unwrap();
+    let mut agent = person_signs_in(cx, window, runtime, (agent, &tab), None, "hunter2").await;
+    cx.background_executor()
+        .timer(Duration::from_millis(1200))
+        .await;
+    let text = javascript(&page, "document.body.innerText").await;
     assert!(text.contains("Welcome"), "{text}");
     let question = wait_for(cx, "the offer once the form is gone", |cx| {
         cx.read_entity(shell, |shell, _| shell.save_offer())
@@ -2396,6 +2437,61 @@ async fn wait_for_lease(cx: &mut AsyncApp, shell: &Entity<Shell>, tab: &Tab, hel
     .await;
 }
 
+/// Signs in on `tab` as a person would with an agent's help (#149): the
+/// agent opens `url` (when given) and fills the email, the person types
+/// `password` with native text input, and the agent presses Enter. A
+/// password only an agent typed is never offered.
+async fn person_signs_in(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    runtime: &tokio::runtime::Runtime,
+    (agent, tab): (Client, &Tab),
+    url: Option<String>,
+    password: &str,
+) -> Client {
+    let target = tab.clone();
+    let (agent, field) = runtime
+        .spawn(async move {
+            let mut agent = agent;
+            if let Some(url) = url {
+                agent.navigate(&target, &url).await.unwrap();
+            }
+            let snapshot = agent.snapshot(&target).await.unwrap();
+            let email = snapshot_ref(&snapshot, "textbox \"Email\"").to_owned();
+            let field = snapshot_ref(&snapshot, "textbox \"Password\"").to_owned();
+            agent
+                .fill(&target, &email, "ada@example.com")
+                .await
+                .unwrap();
+            (agent, field)
+        })
+        .await
+        .unwrap();
+    let page = wait_for(cx, "the sign-in page's view", |cx| mounted(cx, window)).await;
+    javascript(
+        &page,
+        "(() => { const typed = document.querySelector('[type=password]'); \
+         typed.focus(); typed.select(); return 'ok'; })()",
+    )
+    .await;
+    let text = NSString::from_str(password);
+    // SAFETY: WKWebView implements NSTextInputClient on the main thread;
+    // NSNotFound as the location means the current selection.
+    unsafe {
+        let selection = objc2_foundation::NSRange::new(isize::MAX as usize, 0);
+        let _: () = objc2::msg_send![&*page, insertText: &*text, replacementRange: selection];
+    }
+    let target = tab.clone();
+    runtime
+        .spawn(async move {
+            let mut agent = agent;
+            agent.press(&target, Some(&field), "Enter").await.unwrap();
+            agent
+        })
+        .await
+        .unwrap()
+}
+
 fn snapshot_ref<'a>(snapshot: &'a Snapshot, node: &str) -> &'a str {
     snapshot
         .content
@@ -3161,6 +3257,7 @@ async fn check_shell_page(
         .await;
     a_sign_in_that_keeps_its_address_offers_once_the_form_goes(
         cx,
+        window,
         &shell,
         &fixtures,
         socket.clone(),

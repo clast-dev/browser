@@ -303,6 +303,37 @@ impl WebKitContext {
         dialog::unless_open(self.shown(tab), page).await
     }
 
+    /// [`Self::on_page`] for an agent's text input: the sign-in script marks
+    /// what it types as the agent's, so a password an agent typed is not
+    /// offered to save (#149). The mark ends with the input; a mark the end
+    /// cannot reach, as behind a dialog, runs out on its own.
+    async fn agent_input<T: Send + 'static>(
+        &self,
+        tab: &TabId,
+        operation: &'static str,
+        work: impl FnOnce(
+            &WKWebView,
+            &Retained<navigation::NavigationDelegate>,
+            oneshot::Sender<Result<T>>,
+        ) + Send
+        + 'static,
+    ) -> Result<T> {
+        // An unmarked input only offers what a person would be offered.
+        let _ = self.mark_agent_input(tab, true).await;
+        let result = self.on_page(tab, operation, work).await;
+        let _ = self.mark_agent_input(tab, false).await;
+        result
+    }
+
+    async fn mark_agent_input(&self, tab: &TabId, acting: bool) -> Result<()> {
+        self.on_page(tab, "mark agent input", move |view, _, reply| {
+            sign_in::mark_agent_input(view, acting, move |marked| {
+                let _ = reply.send(marked.map(|_| ()));
+            });
+        })
+        .await
+    }
+
     /// [`Self::on_page`] for a button release: with a dialog open it does
     /// not reach the blocked page, but the hold it ends still goes, so
     /// input after the answer starts with the button up.
@@ -617,7 +648,7 @@ impl Context for WebKitContext {
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
         let (r, text) = (r.to_owned(), text.to_owned());
         let (windowed, id) = (self.windowed(), tab.clone());
-        self.on_page(tab, "type text", move |view, _, reply| {
+        self.agent_input(tab, "type text", move |view, _, reply| {
             if let Err(e) = require_window(windowed, view, &id) {
                 let _ = reply.send(Err(e));
                 return;
@@ -644,7 +675,7 @@ impl Context for WebKitContext {
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
         let (r, key) = (r.map(str::to_owned), key.clone());
         let (windowed, id) = (self.windowed(), tab.clone());
-        self.on_page(tab, "press", move |view, _, reply| {
+        self.agent_input(tab, "press", move |view, _, reply| {
             if let Err(e) = require_window(windowed, view, &id) {
                 let _ = reply.send(Err(e));
                 return;
@@ -687,7 +718,7 @@ impl Context for WebKitContext {
     async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
         let (r, text) = (r.to_owned(), text.to_owned());
         let (windowed, id) = (self.windowed(), tab.clone());
-        self.on_page(tab, "fill", move |view, delegate, reply| {
+        self.agent_input(tab, "fill", move |view, delegate, reply| {
             if let Err(e) = require_window(windowed, view, &id) {
                 let _ = reply.send(Err(e));
                 return;
@@ -887,7 +918,7 @@ impl Context for WebKitContext {
     async fn paste(&self, tab: &TabId, r: Option<&str>, text: &str) -> Result<()> {
         let (r, text) = (r.map(str::to_owned), text.to_owned());
         let (windowed, id) = (self.windowed(), tab.clone());
-        self.on_page(tab, "paste", move |view, delegate, reply| {
+        self.agent_input(tab, "paste", move |view, delegate, reply| {
             if let Err(e) = require_window(windowed, view, &id) {
                 let _ = reply.send(Err(e));
                 return;

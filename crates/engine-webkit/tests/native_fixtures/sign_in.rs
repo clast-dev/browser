@@ -79,10 +79,46 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
             username: "ada@example.com".into(),
             password: Password("hunter2".into()),
             page: fixture_url("sign-in.html"),
+            // This engine's fill typed it, as for an agent (#149).
+            by_agent: true,
         }
     );
     // Enter submits the form too; the same sign-in is reported once.
     assert_eq!(next(run_loop, &mut sign_ins), None);
+
+    // A password typed with native text input outside an agent's action is
+    // the person's, also when an agent presses Enter after it.
+    eval(
+        run_loop,
+        &view,
+        "const typed = document.querySelector('[type=password]'); \
+         typed.focus(); typed.select(); 'ok'",
+    );
+    // SAFETY: WKWebView implements NSTextInputClient on the main thread;
+    // NSNotFound as the location means the current selection.
+    unsafe {
+        let text = objc2_foundation::NSString::from_str("by-hand1");
+        let selection = objc2_foundation::NSRange::new(isize::MAX as usize, 0);
+        let _: () = objc2::msg_send![&*view, insertText: &*text, replacementRange: selection];
+    }
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        let text = shared.snapshot(&tab_id).await.unwrap().text;
+        let password = ref_of(
+            text.lines()
+                .find(|line| line.contains("\"Password\""))
+                .unwrap(),
+        )
+        .to_owned();
+        shared
+            .press(&tab_id, Some(&password), &"Enter".parse::<Chord>().unwrap())
+            .await
+            .unwrap();
+    });
+    let (_, by_hand) = next(run_loop, &mut sign_ins).expect("the typed sign-in was reported");
+    assert_eq!(by_hand.password, Password("by-hand1".into()));
+    assert!(!by_hand.by_agent, "a person's typing");
 
     // The page swaps the typed password for its own and submits: the field
     // no longer holds what the person typed, so nothing is reported.

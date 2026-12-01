@@ -23,11 +23,24 @@
   // window only sees events retargeted to the shadow host.
   const actual = event => event.composedPath()[0];
 
+  // The engine marks the time an agent's text input runs (#149): what it
+  // types is the agent's, and a password an agent typed is not offered.
+  // A mark the engine could not end, as when the input opened a dialog,
+  // runs out on its own.
+  let agentUntil = 0;
+  const agentTyped = new WeakSet();
+  globalThis.clastAgentInput = acting => {
+    agentUntil = acting === 'true' ? Date.now() + 10000 : 0;
+    return 'ok';
+  };
+
   addEventListener('input', event => {
     const field = actual(event);
     if (!event.isTrusted || !(field instanceof HTMLInputElement)) return;
     typed.set(field, field.value);
     if (field.type === 'password') secrets.add(field);
+    if (Date.now() < agentUntil) agentTyped.add(field);
+    else agentTyped.delete(field);
   }, true);
 
   const filled = field => field.value !== '' && !field.disabled;
@@ -110,6 +123,7 @@
       username: username(scope, chosen),
       password: chosen.value,
       page: location.href,
+      agent: agentTyped.has(chosen),
     }));
   };
 
