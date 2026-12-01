@@ -119,8 +119,7 @@ impl Page {
                 });
             }
         });
-        // A name with a registrable domain: the service refuses a bare IP.
-        format!("http://fill.localhost:{port}")
+        format!("http://localhost:{port}")
     }
 }
 
@@ -316,7 +315,7 @@ async fn fills_without_the_password_reaching_anyone(
         shown,
         clast_browser_shell::LoginFillPrompt {
             agent: "Fill agent".into(),
-            site: "fill.localhost".into(),
+            site: "localhost".into(),
             project: Some("/work/app".into()),
             usernames: vec!["ada".into()],
             approved: None,
@@ -332,7 +331,7 @@ async fn fills_without_the_password_reaching_anyone(
             filled.username.as_str(),
             filled.value.as_str()
         ),
-        ("fill.localhost", "ada", "[secret]")
+        ("localhost", "ada", "[secret]")
     );
     assert_eq!(leaks(&format!("{filled:?}")), None);
 
@@ -505,7 +504,7 @@ async fn several_logins_make_the_person_pick(
     })
     .await;
     let entry = approvals.iter().find(|a| site_fill(a)).unwrap();
-    assert_eq!(entry.site.as_deref(), Some("fill.localhost"));
+    assert_eq!(entry.site.as_deref(), Some("localhost"));
     let approval = entry.approval.clone();
     env.shell
         .update(cx, |shell, cx| shell.revoke_site_signin(&approval, cx));

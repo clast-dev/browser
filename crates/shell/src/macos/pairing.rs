@@ -491,7 +491,7 @@ impl Shell {
                     .when(asking.project.is_some(), |bar| {
                         bar.child(button(
                             "allow-signin-project",
-                            "Always for this project",
+                            "Always on any site for this project",
                             Some(SigninScope::Project),
                         ))
                     })
@@ -685,7 +685,10 @@ fn grant_lasts(entry: &GrantEntry) -> String {
 fn signin_title(entry: &SigninEntry) -> String {
     match (entry.kind, entry.site.as_deref()) {
         (SigninKind::LoginFill, Some(site)) => format!("Saved login fill on {site}"),
-        (SigninKind::LoginFill, None) => "Saved login fill".into(),
+        (SigninKind::LoginFill, None) => match entry.project.as_deref() {
+            Some(project) => format!("Saved login fill on any site for {project}"),
+            None => "Saved login fill on any site".into(),
+        },
         (_, Some(site)) => format!("Sign-in to {site}"),
         (_, None) => "Sign-in to any site".into(),
     }

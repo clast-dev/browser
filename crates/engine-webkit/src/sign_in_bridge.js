@@ -201,6 +201,8 @@
       if (field instanceof HTMLInputElement && field.type === 'password' &&
         field.getRootNode() === document) {
         bound.set(id, new WeakRef(field));
+        // Few at a time, as the app keeps: the oldest goes first.
+        while (bound.size > 8) bound.delete(bound.keys().next().value);
       }
     };
     addEventListener(type, listener, true);

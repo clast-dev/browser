@@ -27,7 +27,6 @@ use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
 use objc2_foundation::{NSString, NSUUID};
 use objc2_web_kit::WKWebView;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{broadcast, oneshot};
@@ -171,7 +170,7 @@ pub struct WebKitContext {
     /// The app's saved logins, once it lends them for agents' fills.
     saved: OnceLock<Arc<dyn SavedLogins>>,
     /// The password fields bound for a fill, by binding id.
-    bindings: Mutex<HashMap<String, Bound>>,
+    bindings: Mutex<Bindings>,
     /// Input to a view outside any window fails with `ViewNotMounted`.
     input_needs_window: AtomicBool,
 }
@@ -182,6 +181,41 @@ struct Bound {
     origin: String,
     /// The document's revision when the field was bound.
     revision: u64,
+}
+
+/// The most bindings a tab keeps; binding another drops its oldest.
+const BINDINGS_PER_TAB: usize = 8;
+
+/// The bound fields by binding id, oldest first.
+#[derive(Default)]
+struct Bindings(Vec<(String, Bound)>);
+
+impl Bindings {
+    /// Keeps `bound` under `binding`, after dropping the tab's bindings of
+    /// earlier documents and its oldest ones beyond [`BINDINGS_PER_TAB`].
+    fn add(&mut self, binding: String, bound: Bound) {
+        self.0
+            .retain(|(_, held)| held.tab != bound.tab || held.revision == bound.revision);
+        let own = |(_, held): &(String, Bound)| held.tab == bound.tab;
+        if self.0.iter().filter(|entry| own(entry)).count() >= BINDINGS_PER_TAB {
+            let oldest = self.0.iter().position(own).expect("the tab holds one");
+            self.0.remove(oldest);
+        }
+        self.0.push((binding, bound));
+    }
+
+    /// Takes the binding, if `tab` holds it.
+    fn take(&mut self, binding: &str, tab: &TabId) -> Option<Bound> {
+        let at = self
+            .0
+            .iter()
+            .position(|(id, held)| id == binding && held.tab == *tab)?;
+        Some(self.0.remove(at).1)
+    }
+
+    fn forget_tab(&mut self, tab: &TabId) {
+        self.0.retain(|(_, held)| held.tab != *tab);
+    }
 }
 
 /// A paste whose page changed under it, with or without a target ref.
@@ -442,6 +476,7 @@ impl WebKitContext {
     /// Disposes of a native view whose hosted tab still exists. Any active
     /// pick emits its cancellation before the native view goes away.
     pub async fn close_tab_for_sleep(&self, tab: &TabId) -> Result<()> {
+        self.bindings.lock().unwrap().forget_tab(tab);
         lifecycle::close_tab(self.id, tab, true).await
     }
 
@@ -454,7 +489,11 @@ impl WebKitContext {
         revision: u64,
         eligible: impl FnOnce(&str) -> bool + Send + 'static,
     ) -> Result<Option<TabMetadata>> {
-        lifecycle::close_idle_tab(self.id, tab, revision, eligible).await
+        let closed = lifecycle::close_idle_tab(self.id, tab, revision, eligible).await;
+        if matches!(closed, Ok(Some(_))) {
+            self.bindings.lock().unwrap().forget_tab(tab);
+        }
+        closed
     }
 
     /// Gets an open tab's view on the AppKit thread so the host can size it,
@@ -487,6 +526,7 @@ impl Context for WebKitContext {
     }
 
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
+        self.bindings.lock().unwrap().forget_tab(tab);
         lifecycle::close_tab(self.id, tab, false).await
     }
 
@@ -724,22 +764,20 @@ impl Context for WebKitContext {
                 });
             })
             .await?;
-        let mut bindings = self.bindings.lock().unwrap();
-        // Bindings of an earlier document of the tab are of no use.
-        bindings.retain(|_, held| held.tab != *tab || held.revision == revision);
-        bindings.insert(
-            binding.clone(),
-            Bound {
+        let usernames = saved.usernames(&origin);
+        // With no saved login the agent's call ends here: nothing fills.
+        if !usernames.is_empty() {
+            let bound = Bound {
                 tab: tab.clone(),
                 origin: origin.clone(),
                 revision,
-            },
-        );
-        drop(bindings);
+            };
+            self.bindings.lock().unwrap().add(binding.clone(), bound);
+        }
         Ok(LoginBinding {
             binding,
             site: saved.site(&origin),
-            usernames: saved.usernames(&origin),
+            usernames,
             origin,
         })
     }
@@ -750,13 +788,7 @@ impl Context for WebKitContext {
     /// fills nothing. The binding ends with the call.
     async fn fill_login(&self, tab: &TabId, binding: &str, username: &str) -> Result<()> {
         let saved = self.saved_logins()?;
-        let held = {
-            let mut bindings = self.bindings.lock().unwrap();
-            match bindings.get(binding) {
-                Some(held) if held.tab == *tab => bindings.remove(binding),
-                _ => None,
-            }
-        };
+        let held = self.bindings.lock().unwrap().take(binding, tab);
         let stale = || EngineError::StaleRef(binding.to_owned());
         let held = held.ok_or_else(stale)?;
         let password = saved
@@ -999,5 +1031,46 @@ impl Context for WebKitContext {
             delegate.picker().set_markers(view, &markers, reply);
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bound(tab: &str, revision: u64) -> Bound {
+        Bound {
+            tab: TabId(tab.into()),
+            origin: "https://example.com".into(),
+            revision,
+        }
+    }
+
+    #[test]
+    fn a_tab_keeps_a_few_bindings_and_drops_the_oldest() {
+        let mut bindings = Bindings::default();
+        bindings.add("other".into(), bound("t2", 1));
+        for n in 0..=BINDINGS_PER_TAB {
+            bindings.add(format!("b{n}"), bound("t1", 1));
+        }
+        let t1 = TabId("t1".into());
+        assert!(bindings.take("b0", &t1).is_none());
+        assert!(bindings.take("b1", &t1).is_some());
+        // Another tab's binding is not the first tab's to take or lose.
+        assert!(bindings.take("other", &t1).is_none());
+        assert_eq!(bindings.0.len(), BINDINGS_PER_TAB);
+    }
+
+    #[test]
+    fn a_new_document_or_a_closed_tab_ends_bindings() {
+        let (t1, t2) = (TabId("t1".into()), TabId("t2".into()));
+        let mut bindings = Bindings::default();
+        bindings.add("old".into(), bound("t1", 1));
+        bindings.add("kept".into(), bound("t2", 1));
+        bindings.add("new".into(), bound("t1", 2));
+        assert!(bindings.take("old", &t1).is_none());
+        bindings.forget_tab(&t1);
+        assert!(bindings.take("new", &t1).is_none());
+        assert!(bindings.take("kept", &t2).is_some());
     }
 }
