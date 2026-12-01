@@ -12,8 +12,8 @@ use tokio::sync::broadcast;
 use crate::{
     Area, Bounds, Capability, Chord, CloseReason, Context, Cookie, CookieCopy, CookieKey,
     Described, Dialog, DialogKind, DriveInput, Driven, EVENT_BUFFER, Engine, EngineError,
-    FrameStream, HeldKey, LoadState, Located, PageSnapshot, PointFrame, Pointer, Popup,
-    PopupOption, ProcessStats, Result, Screenshot, SelectedOption, StreamFrame, TabEvent,
+    FrameStream, HeldKey, LoadState, Located, LoginBinding, PageSnapshot, PointFrame, Pointer,
+    Popup, PopupOption, ProcessStats, Result, Screenshot, SelectedOption, StreamFrame, TabEvent,
     TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
     UploadFile,
 };
@@ -23,6 +23,10 @@ pub const FAKE_TITLE: &str = "Fake page";
 /// check that others still make progress.
 pub const FAKE_BLOCKING_URL: &str = "fake:block";
 pub const FAKE_SNAPSHOT: &str = "- document \"Fake page\"\n  - button \"Fake button\" [ref=e1]\n";
+/// What a [`LoginEngine`] tab's snapshot shows: one password field, whose
+/// value a snapshot reports as `[secret]`.
+pub const FAKE_LOGIN_SNAPSHOT: &str =
+    "- document \"Fake page\"\n  - textbox \"Password\" [ref=e1] value=\"[secret]\"\n";
 
 #[derive(Default)]
 pub struct FakeEngine;
@@ -206,6 +210,107 @@ impl Engine for CookieEngine {
     }
 }
 
+/// A [`FakeEngine`] whose contexts fill saved logins ([`Context::bind_login`],
+/// [`Context::fill_login`]) from the logins a test saves in its
+/// [`FakeLogins`]. Every tab shows one password field, ref `e1` renumbered
+/// per document like the button's.
+pub struct LoginEngine(pub FakeLogins);
+
+impl Engine for LoginEngine {
+    type Context = FakeContext;
+
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+
+    fn capabilities(&self) -> &'static [Capability] {
+        &[
+            Capability::Open,
+            Capability::Navigate,
+            Capability::Snapshot,
+            Capability::Events,
+            Capability::FillLogin,
+        ]
+    }
+
+    async fn create_context(&self) -> Result<FakeContext> {
+        Ok(FakeContext {
+            logins: Some(self.0.clone()),
+            ..FakeContext::default()
+        })
+    }
+}
+
+/// The saved logins of a [`LoginEngine`], what its page's field received,
+/// and the page's state a test changes between a bind and a fill.
+#[derive(Clone, Default)]
+pub struct FakeLogins(Arc<Mutex<Logins>>);
+
+#[derive(Default)]
+struct Logins {
+    saved: Vec<SavedLogin>,
+    /// The field is not a password field.
+    plain: bool,
+    /// Bumped when the page replaces the field without navigating.
+    field: u64,
+    next_binding: u64,
+    bound: Vec<(String, Bound)>,
+    /// The `(username, password)` pairs the field received.
+    filled: Vec<(String, String)>,
+}
+
+struct SavedLogin {
+    origin: String,
+    site: String,
+    username: String,
+    password: String,
+}
+
+struct Bound {
+    tab: String,
+    origin: String,
+    revision: u64,
+    field: u64,
+}
+
+impl FakeLogins {
+    /// Saves a login for `origin` (`https://example.test`), whose
+    /// registrable domain is `site`.
+    pub fn save(&self, origin: &str, site: &str, username: &str, password: &str) {
+        lock(&self.0).saved.push(SavedLogin {
+            origin: origin.to_owned(),
+            site: site.to_owned(),
+            username: username.to_owned(),
+            password: password.to_owned(),
+        });
+    }
+
+    /// Whether the page's field is a password field (it is until a test
+    /// says otherwise).
+    pub fn set_password_field(&self, password: bool) {
+        lock(&self.0).plain = !password;
+    }
+
+    /// The page replaces its field without navigating.
+    pub fn replace_field(&self) {
+        lock(&self.0).field += 1;
+    }
+
+    /// The `(username, password)` pairs the page's field received, in order.
+    pub fn filled(&self) -> Vec<(String, String)> {
+        lock(&self.0).filled.clone()
+    }
+}
+
+/// `https://example.test:8080` of `https://example.test:8080/a?b#c`.
+fn origin_of(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return String::new();
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    format!("{scheme}://{host}")
+}
+
 /// The cookies of a [`CookieEngine`]'s contexts, and how its writes behave.
 #[derive(Clone, Default)]
 pub struct FakeJars(Arc<Jars>);
@@ -286,6 +391,8 @@ pub struct FakeContext {
     popups: std::sync::atomic::AtomicU64,
     /// A [`CookieEngine`]'s: its cookies, and its engine's jars.
     jar: Option<(Arc<Mutex<Vec<Cookie>>>, FakeJars)>,
+    /// A [`LoginEngine`]'s saved logins.
+    logins: Option<FakeLogins>,
 }
 
 impl Default for FakeContext {
@@ -299,6 +406,7 @@ impl Default for FakeContext {
             refused: Default::default(),
             popups: Default::default(),
             jar: None,
+            logins: None,
         }
     }
 }
@@ -712,11 +820,90 @@ impl Context for FakeContext {
     }
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
+        let canned = if self.logins.is_some() {
+            FAKE_LOGIN_SNAPSHOT
+        } else {
+            FAKE_SNAPSHOT
+        };
         self.with_page(tab, |page| PageSnapshot {
             url: page.history[page.index].0.clone(),
-            text: FAKE_SNAPSHOT.replace("e1", &page.button_ref()),
+            text: canned.replace("e1", &page.button_ref()),
             revision: page.revision,
         })
+    }
+
+    /// The page's one field is the ref its snapshot last showed; a ref of
+    /// an earlier document is stale.
+    async fn bind_login(&self, tab: &TabId, r: &str) -> Result<LoginBinding> {
+        let Some(logins) = &self.logins else {
+            return Err(EngineError::Unsupported(Capability::FillLogin));
+        };
+        let (url, revision, current) = self.with_page(tab, |page| {
+            let current = page.current_ref.map(|n| format!("e{n}"));
+            (page.history[page.index].0.clone(), page.revision, current)
+        })?;
+        if current.as_deref() != Some(r) {
+            return Err(EngineError::StaleRef(r.to_owned()));
+        }
+        let mut st = lock(&logins.0);
+        if st.plain {
+            let why = "not a password field".to_owned();
+            return Err(EngineError::NotInteractable(r.to_owned(), why));
+        }
+        let origin = origin_of(&url);
+        let matching = st.saved.iter().filter(|l| l.origin == origin);
+        let site = matching.clone().next().map(|l| l.site.clone());
+        let usernames: Vec<String> = matching.map(|l| l.username.clone()).collect();
+        st.next_binding += 1;
+        let binding = format!("b{}", st.next_binding);
+        let bound = Bound {
+            tab: tab.0.clone(),
+            origin: origin.clone(),
+            revision,
+            field: st.field,
+        };
+        st.bound.push((binding.clone(), bound));
+        Ok(LoginBinding {
+            binding,
+            site: site.unwrap_or_else(|| origin.clone()),
+            origin,
+            usernames,
+        })
+    }
+
+    async fn fill_login(&self, tab: &TabId, binding: &str, username: &str) -> Result<()> {
+        let Some(logins) = &self.logins else {
+            return Err(EngineError::Unsupported(Capability::FillLogin));
+        };
+        let (url, revision) = self.with_page(tab, |page| {
+            (page.history[page.index].0.clone(), page.revision)
+        })?;
+        let mut st = lock(&logins.0);
+        let stale = || EngineError::StaleRef(binding.to_owned());
+        let bound = st
+            .bound
+            .iter()
+            .find(|(id, _)| id == binding)
+            .map(|(_, b)| b)
+            .ok_or_else(stale)?;
+        let origin = origin_of(&url);
+        if bound.tab != tab.0
+            || bound.origin != origin
+            || bound.revision != revision
+            || bound.field != st.field
+        {
+            return Err(stale());
+        }
+        let password = st
+            .saved
+            .iter()
+            .find(|l| l.origin == origin && l.username == username)
+            .map(|l| l.password.clone())
+            .ok_or_else(|| {
+                EngineError::NotInteractable(binding.to_owned(), "no such saved login".into())
+            })?;
+        st.filled.push((username.to_owned(), password));
+        Ok(())
     }
 
     /// The button is the only element with a subtree of its own.

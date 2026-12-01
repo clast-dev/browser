@@ -392,6 +392,25 @@ pub enum HostOp {
         r#ref: String,
         text: String,
     },
+    /// Resolves the password field behind `ref` for a saved-login fill and
+    /// remembers it under a fresh `binding`; answers
+    /// [`HostResult::LoginBound`]. The host reads the page's committed
+    /// origin and document revision itself. A ref that is not a password
+    /// field of the top document is [`ErrorCode::NotInteractable`]. Hosts
+    /// that declare `fill_login`.
+    BindLogin {
+        r#ref: String,
+    },
+    /// Fills the saved login for `username` into the field `binding` names,
+    /// with the password from the host's own store; answers
+    /// [`HostResult::Done`]. The host first checks that the tab, origin and
+    /// document revision are those of the binding and that the field is
+    /// still connected, else answers [`ErrorCode::StaleRef`]. The password
+    /// never leaves the host. Hosts that declare `fill_login`.
+    FillLogin {
+        binding: String,
+        username: String,
+    },
     /// Selects the `<select>` option whose value, or else whose label, is
     /// `option`; answers [`HostResult::Selected`]. Hosts that declare
     /// `select_option`.
@@ -529,6 +548,7 @@ impl HostOp {
                 | HostOp::Type { .. }
                 | HostOp::Press { .. }
                 | HostOp::Fill { .. }
+                | HostOp::FillLogin { .. }
                 | HostOp::SelectOption { .. }
                 | HostOp::Paste { .. }
                 | HostOp::AnswerDialog { .. }
@@ -608,6 +628,15 @@ pub enum HostResult {
     /// password field.
     Filled {
         value: String,
+    },
+    /// Answers [`HostOp::BindLogin`]: `origin` is the page's committed
+    /// origin, `site` its registrable domain and `usernames` the saved
+    /// logins for that origin. Never a password.
+    LoginBound {
+        binding: String,
+        origin: String,
+        site: String,
+        usernames: Vec<String>,
     },
     /// Answers [`HostOp::SelectOption`]: the option the select then shows.
     Selected {
@@ -927,6 +956,31 @@ pub enum Event {
     },
     /// The profile host only: a site sign-in request ended.
     SiteSigninEnded {
+        request: u64,
+        reason: JoinEnd,
+    },
+    /// The profile host only: the agent `name` of join grant `grant` in
+    /// `workspace` asks to fill a saved login into a password field of
+    /// `site` ([`Op::FillLogin`]). Answer with [`Op::AnswerLoginFill`],
+    /// naming one of `usernames`, the saved logins for the page's origin.
+    /// With `approved`, an earlier approval of that scope covers the fill,
+    /// and the agent asks only because several logins are saved: the
+    /// person picks one. Passwords are never in the event.
+    LoginFillRequested {
+        request: u64,
+        workspace: String,
+        grant: String,
+        name: String,
+        site: String,
+        /// The project the agent reported; client-chosen, so untrusted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved: Option<SigninScope>,
+        usernames: Vec<String>,
+    },
+    /// The profile host only: a login fill request ended.
+    LoginFillEnded {
         request: u64,
         reason: JoinEnd,
     },
@@ -1257,6 +1311,26 @@ pub enum Op {
         tab: String,
         r#ref: String,
         text: String,
+    },
+    /// Fills a saved login into the password field behind `ref`, for an
+    /// agent joined by a grant to a profile window. The person's Keychain
+    /// holds the password and the host fills it: the service, the reply,
+    /// the journal and events never see it. The host binds the field, its
+    /// origin and the document revision first; when the first fill for the
+    /// site is not covered by an earlier [`SigninScope`] approval, or
+    /// several logins are saved, the profile host asks the person
+    /// ([`Event::LoginFillRequested`]) and the reply waits, at most 60 s.
+    /// The host rechecks just before filling, so a page that navigated or
+    /// replaced the field meanwhile answers [`ErrorCode::StaleRef`] and
+    /// nothing is filled. Answers [`Reply::LoginFilled`], else
+    /// [`ErrorCode::NoSavedLogin`], [`ErrorCode::NotInteractable`],
+    /// [`ErrorCode::HostUnavailable`] (no profile host), [`ErrorCode::HostGone`],
+    /// [`ErrorCode::SigninDenied`] or [`ErrorCode::SigninTimeout`]. Any
+    /// connection but a join grant's, or a window that is not the profile's,
+    /// answers [`ErrorCode::Forbidden`].
+    FillLogin {
+        tab: String,
+        r#ref: String,
     },
     /// Selects one option of a `<select>`: the first whose value is
     /// `option`, or else the first whose label is. The page gets `input`
@@ -1600,7 +1674,9 @@ pub enum Op {
     /// [`ErrorCode::HostTaken`]. A workspace token answers
     /// [`ErrorCode::Forbidden`]. The connection then carries
     /// [`Event::SiteSigninRequested`] and [`Event::SiteSigninEnded`], and
-    /// takes [`Op::AnswerSiteSignin`] requests and nothing else.
+    /// [`Event::LoginFillRequested`] and [`Event::LoginFillEnded`], and
+    /// takes [`Op::AnswerSiteSignin`] and [`Op::AnswerLoginFill`] requests
+    /// and nothing else.
     AttachProfile,
     /// Pins a draft note on a ref from the tab's snapshot or picker at its
     /// current `revision`. With `screenshot`, keeps a PNG of the element.
@@ -1784,7 +1860,22 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         cookies: Vec<SiteCookie>,
     },
-    /// Owner only: the site sign-in approvals still in force.
+    /// The profile host's connection only: answers an
+    /// [`Event::LoginFillRequested`]. `username` must be one of the
+    /// request's `usernames`; it may be left out when there is one.
+    AnswerLoginFill {
+        request: u64,
+        allow: bool,
+        /// How long an approval lasts; absent means
+        /// [`SigninScope::ThisTime`]. Ignored for a request an earlier
+        /// approval covers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<SigninScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+    },
+    /// Owner only: the site sign-in and login fill approvals still in
+    /// force.
     ListSiteSignins,
     /// Owner only: ends a site sign-in approval. The cookies its copies own
     /// are deleted from their workspaces, sleeping ones included, before
@@ -1852,19 +1943,46 @@ pub enum SigninScope {
     Unknown,
 }
 
-/// A site sign-in approval in force ([`Op::ListSiteSignins`]).
+/// What an approval of [`Op::ListSiteSignins`] lets an agent do.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SigninKind {
+    /// Copy the site's cookies into the workspace ([`Op::RequestSiteSignin`]).
+    #[default]
+    SiteSignin,
+    /// Fill a saved login of the site into a password field
+    /// ([`Op::FillLogin`]); the entry names its grant.
+    LoginFill,
+    #[serde(other)]
+    Unknown,
+}
+
+impl SigninKind {
+    fn is_site_signin(&self) -> bool {
+        *self == Self::SiteSignin
+    }
+}
+
+/// A site sign-in or login fill approval in force ([`Op::ListSiteSignins`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SigninEntry {
     pub approval: String,
     /// The workspace that asked for it.
     pub workspace: String,
     pub scope: SigninScope,
-    /// Absent for [`SigninScope::Project`], which covers every site.
+    /// Absent for a site sign-in of [`SigninScope::Project`], which covers
+    /// every site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
     /// The project the agent reported; client-chosen, so untrusted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "SigninKind::is_site_signin")]
+    pub kind: SigninKind,
+    /// The join grant a [`SigninKind::LoginFill`] approval belongs to; it
+    /// ends with the grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
 }
 
 /// How a workspace came to be.
@@ -3332,6 +3450,14 @@ pub enum Reply {
         copied: u64,
         refused: Vec<String>,
     },
+    /// Answers [`Op::FillLogin`]: the saved login `username` of `site` was
+    /// filled. `value` is always the literal `[secret]`; the password never
+    /// leaves the host.
+    LoginFilled {
+        site: String,
+        username: String,
+        value: String,
+    },
     /// Answers [`Op::ListSiteSignins`].
     SiteSignins {
         approvals: Vec<SigninEntry>,
@@ -4046,8 +4172,11 @@ pub enum ErrorCode {
     /// The browser refused every cookie of the site; the message names
     /// them.
     CookiesRefused,
-    /// No pending site sign-in request, or no approval, has that id.
+    /// No pending site sign-in or login fill request, or no approval, has
+    /// that id.
     UnknownSignin,
+    /// No login is saved for the page's origin: nothing was filled.
+    NoSavedLogin,
     /// No workspace has that id ([`Op::EndSession`], [`Op::CancelEnd`],
     /// [`Op::ReviveSession`]).
     UnknownSession,
@@ -4807,6 +4936,73 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{wire}\""));
         }
+    }
+
+    /// A saved-login fill's wire shapes: the host calls and the agent's
+    /// reply carry no password, and an entry from before login fills still
+    /// decodes as a site sign-in.
+    #[test]
+    fn login_fill_wire_shapes() {
+        let fill = Op::FillLogin {
+            tab: "t1".into(),
+            r#ref: "e3".into(),
+        };
+        let line = serde_json::to_string(&fill).unwrap();
+        assert_eq!(line, r#"{"op":"fill_login","tab":"t1","ref":"e3"}"#);
+        let answer = Op::AnswerLoginFill {
+            request: 2,
+            allow: true,
+            scope: Some(SigninScope::Site),
+            username: Some("ada".into()),
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"answer_login_fill","request":2,"allow":true,"scope":"site","username":"ada"}"#
+        );
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), answer);
+        let bound = HostResult::LoginBound {
+            binding: "b1".into(),
+            origin: "https://example.com".into(),
+            site: "example.com".into(),
+            usernames: vec!["ada".into()],
+        };
+        let line = serde_json::to_string(&bound).unwrap();
+        assert_eq!(
+            line,
+            r#"{"kind":"login_bound","binding":"b1","origin":"https://example.com","site":"example.com","usernames":["ada"]}"#
+        );
+        let line = serde_json::to_string(&HostOp::FillLogin {
+            binding: "b1".into(),
+            username: "ada".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            line,
+            r#"{"kind":"fill_login","binding":"b1","username":"ada"}"#
+        );
+        assert!(
+            HostOp::FillLogin {
+                binding: "b1".into(),
+                username: "ada".into()
+            }
+            .mutates()
+        );
+        assert!(!HostOp::BindLogin { r#ref: "e3".into() }.mutates());
+        let old = r#"{"approval":"s1","workspace":"w1","scope":"site","site":"example.com"}"#;
+        let entry: SigninEntry = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            (entry.kind, entry.grant.as_deref()),
+            (SigninKind::SiteSignin, None)
+        );
+        assert_eq!(serde_json::to_string(&entry).unwrap(), old);
+        let newer = r#"{"approval":"s1","workspace":"w1","scope":"site","kind":"later"}"#;
+        let entry: SigninEntry = serde_json::from_str(newer).unwrap();
+        assert_eq!(entry.kind, SigninKind::Unknown);
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::NoSavedLogin).unwrap(),
+            "\"no_saved_login\""
+        );
     }
 
     #[test]

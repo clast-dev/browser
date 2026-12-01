@@ -570,6 +570,12 @@ impl Pending {
                     "type"
                 }
             }
+            // The password is never the service's to record: the event
+            // names the field and nothing more.
+            Op::FillLogin { r#ref, .. } => {
+                event.target = reference(r#ref);
+                "fill_login"
+            }
             Op::Press { r#ref, key, .. } => {
                 event.target = r#ref.as_deref().and_then(reference);
                 event.key = chord_key(key);
@@ -706,6 +712,7 @@ pub(crate) fn target_ref(op: &Op) -> Option<(&str, &str)> {
         Op::Click { tab, r#ref }
         | Op::Type { tab, r#ref, .. }
         | Op::Fill { tab, r#ref, .. }
+        | Op::FillLogin { tab, r#ref }
         | Op::SelectOption { tab, r#ref, .. }
         | Op::Upload { tab, r#ref, .. }
         | Op::Pointer { tab, r#ref, .. }

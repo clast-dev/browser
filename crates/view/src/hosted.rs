@@ -993,6 +993,10 @@ impl HostedViews {
                 self.cursor.show(mark, &call.tab, page, pointer(*event));
                 HostResult::Done
             }
+            // This host does not declare `fill_login`, so none reaches it.
+            HostOp::BindLogin { .. } | HostOp::FillLogin { .. } => {
+                return Err(EngineError::Unsupported(Capability::FillLogin));
+            }
             HostOp::OpenTab { .. }
             | HostOp::CloseTab
             | HostOp::ReleasePointer

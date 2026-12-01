@@ -1652,6 +1652,44 @@ writes nothing once its requester, the profile host or its approval is gone,
 and one whose requester hangs up or whose write fails takes back what it
 wrote. Copying never syncs anything back.
 
+#### Saved-login fill for a joined agent
+
+An agent joined to a window on the person's profile fills a saved login into
+a password field with `fill_login{tab, ref}` (SDK: `Client::fill_login`). The
+password never reaches the service: the reply, `login_filled{site, username,
+value}`, carries the literal `[secret]`, and the journal, events and snapshots
+never hold it. Only a join grant's connection in a profile window may call it;
+a workspace token, a host token or any other window answers `forbidden`.
+
+It takes two host calls around one optional prompt. `bind_login{ref}` (hosts
+that declare `fill_login`) resolves the field, which must be a password field
+of the top document, reads the committed origin and document revision itself,
+remembers the element under an opaque `binding` and answers `login_bound{binding, origin,
+site, usernames}`, the saved logins for the origin and never a password. With
+none, the agent gets `no_saved_login`. Otherwise the service asks the profile
+host with `login_fill_requested{request, workspace, grant, name, site, project?,
+approved?, usernames}` and the person answers with `answer_login_fill{request,
+allow, scope?, username?}` (SDK: `ProfileHost::next`, `allow_login_fill`,
+`deny_login_fill`); `login_fill_ended{request, reason}` ends it. Several saved
+logins always ask, even when approved, and `username` must be one of the
+listed ones. A request ends like a site sign-in: `signin_denied`,
+`signin_timeout` (60 s), `host_unavailable`, `host_gone`.
+
+Just before filling, the service checks that the grant and the approval still
+hold, then sends `fill_login{binding, username}`. The host rechecks the tab,
+origin and revision and that the bound element is still connected, else
+answers `stale_ref` and fills nothing, and fills the password from the
+Keychain itself.
+
+Approvals share the site sign-in store and its scopes, with a kind and the
+grant that asked: `this_time` and `site` cover the same grant and site,
+`project` any grant reporting the project, and only fills. A site sign-in
+approval never covers a fill, nor the reverse. `this_time` ends 2 minutes
+after no connection held the grant, after 24 hours, or on revoke; every fill
+approval ends with its grant. The owner token lists and revokes them with
+`list_site_signins` and `revoke_site_signin`; an entry has `kind`
+(`site_signin` or `login_fill`) and, for a fill, `grant`.
+
 ### Firefox workspaces
 
 On Linux an owner can create a workspace on the pinned Firefox with

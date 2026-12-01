@@ -487,6 +487,27 @@ impl Pairing {
         Some((end, issued.changed.subscribe()))
     }
 
+    /// Whether the workspace is a window on the person's profile.
+    pub(crate) fn is_profile(&self) -> bool {
+        self.state().profile
+    }
+
+    /// The name and reported project of grant `id`, while it exists.
+    pub(crate) fn agent(&self, id: &str) -> Option<(String, Option<String>)> {
+        let st = self.state();
+        let g = st.grants.get(id)?;
+        Some((g.name.clone(), g.project.clone()))
+    }
+
+    /// Whether grant `id` exists and is not past its "this time" end,
+    /// given the limits `idle` and `max`, even before its timer removes it.
+    pub(crate) fn live(&self, id: &str, idle: Duration, max: Duration) -> bool {
+        let st = self.state();
+        st.grants
+            .get(id)
+            .is_some_and(|g| this_time_end(g, idle, max).is_none_or(|end| end > SystemTime::now()))
+    }
+
     pub(crate) fn name(&self, id: &str) -> Option<String> {
         self.state().grants.get(id).map(|g| g.name.clone())
     }
