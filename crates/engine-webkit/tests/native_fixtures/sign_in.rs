@@ -154,6 +154,60 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         assert_eq!(sign_in.username, format!("{prefix}@example.com"));
         assert_eq!(sign_in.password, Password(password.into()));
     }
+
+    // A two-step sign-in reports the first step's username with the second
+    // step's password (#149).
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        shared
+            .navigate(&tab_id, &fixture_url("sign-in-step-1.html"))
+            .await
+            .unwrap();
+        let text = shared.snapshot(&tab_id).await.unwrap().text;
+        let email = ref_of(
+            text.lines()
+                .find(|line| line.contains("\"Email\""))
+                .unwrap(),
+        )
+        .to_owned();
+        shared
+            .fill(&tab_id, &email, "step@example.com")
+            .await
+            .unwrap();
+        shared
+            .press(&tab_id, Some(&email), &"Enter".parse::<Chord>().unwrap())
+            .await
+            .unwrap();
+    });
+    assert_eq!(next(run_loop, &mut sign_ins), None, "a username alone");
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        let mut text = String::new();
+        for _ in 0..100 {
+            text = shared.snapshot(&tab_id).await.unwrap().text;
+            if text.contains("\"Password\"") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let password = ref_of(
+            text.lines()
+                .find(|line| line.contains("\"Password\""))
+                .unwrap(),
+        )
+        .to_owned();
+        shared.fill(&tab_id, &password, "second1").await.unwrap();
+        shared
+            .press(&tab_id, Some(&password), &"Enter".parse::<Chord>().unwrap())
+            .await
+            .unwrap();
+    });
+    let (_, second) = next(run_loop, &mut sign_ins).expect("the second step was reported");
+    assert_eq!(second.username, "step@example.com");
+    assert_eq!(second.password, Password("second1".into()));
+    assert_eq!(second.page, fixture_url("sign-in-step-2.html"));
     println!("a_persons_sign_in_reaches_the_app passed");
 
     // A shown login form is reported once. The app fills a saved login into
@@ -176,6 +230,7 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
             origin: "file://".into(),
             page: fixture_url("sign-in.html"),
             shown: true,
+            password_field: true,
         }
     );
     assert_eq!(next_form(run_loop, &mut logins), None);
@@ -216,9 +271,29 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     eval(run_loop, &view, "login.hidden = true; 'ok'");
     let (_, gone) = next_form(run_loop, &mut logins).expect("the form was reported gone");
     assert!(!gone.shown);
+    assert!(!gone.password_field);
     eval(run_loop, &view, "login.hidden = false; 'ok'");
     let (_, back) = next_form(run_loop, &mut logins).expect("the form was reported again");
     assert!(back.shown);
+    assert!(back.password_field);
+
+    // A page that disables its form while it submits leaves nothing to
+    // fill, but its password field still shows (#149).
+    eval(
+        run_loop,
+        &view,
+        "document.querySelector('[type=password]').disabled = true; 'ok'",
+    );
+    let (_, busy) = next_form(run_loop, &mut logins).expect("the disabled form was reported");
+    assert!(!busy.shown);
+    assert!(busy.password_field);
+    eval(
+        run_loop,
+        &view,
+        "document.querySelector('[type=password]').disabled = false; 'ok'",
+    );
+    let (_, again) = next_form(run_loop, &mut logins).expect("the enabled form was reported");
+    assert!(again.shown);
 
     // A new address while the form shows is reported with the form.
     eval(run_loop, &view, "location.hash = 'step-2'; 'ok'");
@@ -247,7 +322,9 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         &view,
         &format!("clearInterval(busy); {password}.readOnly = true; login.hidden = false; 'ok'"),
     );
-    assert_eq!(next_form(run_loop, &mut logins), None);
+    let (_, read_only) = next_form(run_loop, &mut logins).expect("the shown field was reported");
+    assert!(!read_only.shown);
+    assert!(read_only.password_field);
     eval(
         run_loop,
         &view,

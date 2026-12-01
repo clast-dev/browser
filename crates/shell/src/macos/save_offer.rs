@@ -3,7 +3,7 @@
 //! Save or Update writes the password to the Keychain.
 
 use clast_browser_sdk::Tab;
-use clast_browser_view::SignIn;
+use clast_browser_view::{LoginForm, SignIn};
 use gpui::{AnyElement, Context, div, prelude::*};
 use gpui_component::{
     ActiveTheme as _, Sizable as _,
@@ -24,8 +24,11 @@ pub(super) enum Answer {
 pub(super) struct PendingOffer {
     tab: Tab,
     /// The page's address at the sign-in. A rejected password usually
-    /// leaves the tab there, so the bar waits for the tab to move on.
+    /// leaves the tab there, so the bar waits for the tab to move on, or
+    /// for the page there to show no password field any more (#149).
     page: String,
+    /// The page at `page` reported no password field since the sign-in.
+    form_gone: bool,
     offer: SaveOffer,
 }
 
@@ -64,12 +67,27 @@ impl Shell {
         self.save_offer = offer.filter(|_| !withheld).map(|offer| PendingOffer {
             tab,
             page: sign_in.page.clone(),
+            form_gone: false,
             offer,
         });
     }
 
+    /// A sign-in that keeps its address, as a form posted back to its own
+    /// URL or a single-page app that swaps its login view, has finished
+    /// once the page there shows no password field. One that shows it
+    /// again, as after a rejected password, has not.
+    pub(super) fn note_login_form(&mut self, tab: &Tab, form: &LoginForm) {
+        if let Some(pending) = &mut self.save_offer
+            && pending.tab == *tab
+            && pending.page == form.page
+        {
+            pending.form_gone = !form.password_field;
+        }
+    }
+
     /// The offer the window shows: on its tab, once the tab left the page
-    /// the person signed in on, and only while the tab stays on that site,
+    /// the person signed in on or that page's password field went away, and
+    /// only while the tab stays on that site,
     /// so "Never for this site" names the site the person sees.
     pub(super) fn shown_save_offer(&self) -> Option<&SaveOffer> {
         let pending = self.save_offer.as_ref()?;
@@ -77,7 +95,7 @@ impl Shell {
         (self.watching.is_none()
             && self.showing.is_none()
             && active.tab == pending.tab
-            && active.url != pending.page
+            && (active.url != pending.page || pending.form_gone)
             && Site::parse(&active.url).as_ref() == Some(&pending.offer.login.site))
         .then_some(&pending.offer)
     }

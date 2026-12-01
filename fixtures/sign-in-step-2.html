@@ -1,0 +1,8 @@
+<!doctype html>
+<title>Sign in: password</title>
+<!-- The second step of a two-step sign-in: a password, no username. -->
+<form id="second" onsubmit="event.preventDefault(); done.textContent = 'submitted'">
+	<input aria-label="Password" type="password" autocomplete="current-password" />
+	<button>Sign in</button>
+</form>
+<p id="done"></p>

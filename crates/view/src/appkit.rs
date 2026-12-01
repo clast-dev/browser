@@ -442,8 +442,9 @@ async fn relay_logins(
         };
         if let LoginEvent::Form(form) = &event {
             // Each document reports on load that it shows no form; that
-            // matters only to withdraw a form an earlier one showed.
-            if form.shown {
+            // matters only to withdraw a form or a password field an
+            // earlier report showed.
+            if form.shown || form.password_field {
                 showing.insert(page.clone());
             } else if !showing.remove(&page) {
                 continue;

@@ -61,20 +61,38 @@
     chosen,
   )?.value ?? '';
 
-  const report = scope => {
-    const chosen = scope && password(scope);
-    if (!chosen) return;
-    // `page` lets the app wait for the page to move on, its sign of success.
-    const message = JSON.stringify({
-      kind: 'sign-in',
-      username: username(scope, chosen),
-      password: chosen.value,
-      page: location.href,
-    });
+  // The first step of a two-step sign-in (#149): a username the person
+  // typed into a form with no password field. The app keeps it for the
+  // password step, whose form has no username.
+  const firstStep = scope => {
+    const fields = inputs(scope);
+    if (fields.some(secret)) return '';
+    return fields.find(field =>
+      filled(field) && typed.get(field) === field.value && identifier(field))?.value ?? '';
+  };
+
+  const send = message => {
     const now = Date.now();
     if (message === last.message && now - last.at < ATTEMPT_MS) return;
     last = { message, at: now };
     handler.postMessage(message);
+  };
+
+  const report = scope => {
+    if (!scope) return;
+    const chosen = password(scope);
+    if (!chosen) {
+      const user = firstStep(scope);
+      if (user) send(JSON.stringify({ kind: 'identifier', username: user, page: location.href }));
+      return;
+    }
+    // `page` lets the app wait for the page to move on, its sign of success.
+    send(JSON.stringify({
+      kind: 'sign-in',
+      username: username(scope, chosen),
+      password: chosen.value,
+      page: location.href,
+    }));
   };
 
   const scopeOf = element => element.form ?? element.closest('form') ?? element.getRootNode();
@@ -129,14 +147,23 @@
   // view in and out, and again when the page's address changes while it
   // shows: the app offers it on that page. The first report also withdraws
   // an offer the previous document at the same address left.
+  // `password` also counts a disabled or read-only password field, as while
+  // a page submits: a sign-in that keeps its address has finished only once
+  // no password field shows (#149).
   let shown = null;
+  let present = null;
   let page = '';
   const look = () => {
     const now = Boolean(fillable());
-    if (now !== shown || (now && location.href !== page)) {
-      handler.postMessage(JSON.stringify({ kind: 'form', page: location.href, shown: now }));
+    const field = [...document.querySelectorAll('input')]
+      .some(input => secret(input) && visible(input));
+    if (now !== shown || field !== present || (now && location.href !== page)) {
+      handler.postMessage(JSON.stringify({
+        kind: 'form', page: location.href, shown: now, password: field,
+      }));
     }
     shown = now;
+    present = field;
     page = location.href;
   };
   // At most one check per 250 ms: a page that changes its DOM all the time

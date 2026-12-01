@@ -1490,6 +1490,7 @@ impl Shell {
                 return;
             }
             Update::LoginForm(tab, form) => {
+                self.note_login_form(&tab, &form);
                 self.offer_to_fill(tab, &form);
                 cx.notify();
                 return;
