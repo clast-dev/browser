@@ -1,17 +1,18 @@
 use std::collections::VecDeque;
 
 use clast_browser_sdk::{
-    Client, Endpoint, Error, ErrorCode, GrantEntry, JoinScope, Result, SigninEntry, SigninScope,
+    Client, Endpoint, Error, ErrorCode, GrantEntry, JoinScope, Result, SigninEntry, SigninKind,
+    SigninScope,
 };
-use gpui::{App, Context, Div, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Div, SharedString, div, prelude::*, px};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 
 use super::{
     Shell,
-    site_signin::{self, SigninRequest},
+    site_signin::{self, LoginFillAsk, SigninRequest},
 };
 
 #[derive(Clone)]
@@ -26,10 +27,12 @@ pub(super) enum PairingCommand {
     },
     ListGrants,
     Revoke(String),
-    /// Answers a site sign-in request, or denies it with no `scope`.
+    /// Answers a site sign-in or login fill request, or denies it with no
+    /// `scope`. A fill names the saved login the person picked.
     AnswerSignin {
         request: u64,
         scope: Option<SigninScope>,
+        username: Option<String>,
     },
     ListSignins,
     RevokeSignin(String),
@@ -73,8 +76,12 @@ impl PairingCommand {
             }
             Self::ListGrants => {}
             Self::Revoke(grant) => client.revoke_grant(&grant).await?,
-            Self::AnswerSignin { request, scope } => {
-                site_signin::answer(request, scope);
+            Self::AnswerSignin {
+                request,
+                scope,
+                username,
+            } => {
+                site_signin::answer(request, scope, username);
                 return Ok(None);
             }
             Self::ListSignins => return Ok(Some(site_signins(endpoint, None).await)),
@@ -146,6 +153,9 @@ pub(super) struct PairingUi {
     managing: bool,
     grants: Option<Vec<GrantEntry>>,
     signin_requests: Vec<SigninRequest>,
+    /// The login the person picked for the login fill the prompt shows,
+    /// with that request's id; the first one until they pick.
+    fill_pick: Option<(u64, String)>,
     signins: Option<Vec<SigninEntry>>,
     /// The latest notice that an agent joined, and its number.
     joined: Option<(u64, String)>,
@@ -238,6 +248,22 @@ impl PairingUi {
     /// The id of the site sign-in the prompt shows.
     pub(super) fn shown_signin_id(&self) -> Option<u64> {
         self.signin_requests.first().map(|shown| shown.request)
+    }
+
+    /// The login fill the prompt shows, if it shows one.
+    pub(super) fn shown_fill(&self) -> Option<(&SigninRequest, &LoginFillAsk)> {
+        let shown = self.signin_requests.first()?;
+        Some((shown, shown.fill.as_ref()?))
+    }
+
+    /// The login the person picked for the fill the prompt shows: the first
+    /// saved one until they pick another.
+    pub(super) fn picked_login(&self) -> Option<&str> {
+        let (shown, fill) = self.shown_fill()?;
+        match &self.fill_pick {
+            Some((request, username)) if *request == shown.request => Some(username),
+            _ => fill.usernames.first().map(String::as_str),
+        }
     }
 
     pub(super) fn site_signins(&self) -> Option<&[SigninEntry]> {
@@ -339,13 +365,37 @@ impl Shell {
             .first()
             .is_some_and(|shown| shown.request == request)
         {
-            self.send(PairingCommand::AnswerSignin { request, scope }, cx);
+            let username = self.pairing.picked_login().map(str::to_owned);
+            let answer = PairingCommand::AnswerSignin {
+                request,
+                scope,
+                username,
+            };
+            self.send(answer, cx);
         }
     }
 
-    /// Asks whether an agent may use the person's sign-in to a site.
-    pub(super) fn signin_prompt(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    /// Picks `username` for the login fill `request` while the prompt shows
+    /// it.
+    pub(super) fn pick_login(&mut self, request: u64, username: &str, cx: &mut Context<Self>) {
+        if self.pairing.shown_signin_id() == Some(request)
+            && self
+                .pairing
+                .shown_fill()
+                .is_some_and(|(_, fill)| fill.usernames.iter().any(|saved| saved == username))
+        {
+            self.pairing.fill_pick = Some((request, username.to_owned()));
+            cx.notify();
+        }
+    }
+
+    /// Asks whether an agent may use the person's sign-in to a site, or
+    /// fill a saved login of it.
+    pub(super) fn signin_prompt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let asking = self.pairing.signin_requests.first()?;
+        if asking.fill.is_some() {
+            return self.fill_prompt(cx);
+        }
         let request = asking.request;
         let button = |id, label, scope| {
             Button::new((id, request))
@@ -386,7 +436,80 @@ impl Shell {
                     Some(SigninScope::ThisTime),
                 )
                 .primary(),
-            ),
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// Asks whether an agent may fill a saved login into a page: the agent,
+    /// the project it reported and the site, a pick among several saved
+    /// logins, and the scopes unless an earlier approval already covers it.
+    fn fill_prompt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (asking, fill) = self.pairing.shown_fill()?;
+        let request = asking.request;
+        let picked = self.pairing.picked_login().map(str::to_owned);
+        let button = |id, label, scope| {
+            Button::new((id, request))
+                .small()
+                .label(label)
+                .flex_shrink_0()
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.answer_signin_prompt(request, scope, cx);
+                }))
+        };
+        let logins = (fill.usernames.len() > 1).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(fill.usernames.iter().enumerate().map(|(index, username)| {
+                    let chosen = picked.as_deref() == Some(username.as_str());
+                    let pick = username.clone();
+                    Button::new(SharedString::from(format!("pick-login-{request}-{index}")))
+                        .xsmall()
+                        .label(username.clone())
+                        .selected(chosen)
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.pick_login(request, &pick, cx);
+                        }))
+                }))
+        });
+        let title = format!(
+            "{} wants to fill a saved login on {}",
+            fill.name, asking.site
+        );
+        let bar = prompt_bar(cx, title, asking.project.clone(), "signin-project")
+            .when_some(logins, |bar, logins| bar.child(logins))
+            .child(button("deny-signin", "Deny", None));
+        Some(
+            match fill.approved {
+                // An earlier approval covers it: only the pick is open.
+                Some(approved) => {
+                    bar.child(button("allow-signin", "Fill", Some(approved)).primary())
+                }
+                None => bar
+                    .when(asking.project.is_some(), |bar| {
+                        bar.child(button(
+                            "allow-signin-project",
+                            "Always for this project",
+                            Some(SigninScope::Project),
+                        ))
+                    })
+                    .child(button(
+                        "allow-signin-site",
+                        "Always for this site",
+                        Some(SigninScope::Site),
+                    ))
+                    .child(
+                        button(
+                            "allow-signin",
+                            "Allow this time",
+                            Some(SigninScope::ThisTime),
+                        )
+                        .primary(),
+                    ),
+            }
+            .into_any_element(),
         )
     }
 
@@ -560,9 +683,11 @@ fn grant_lasts(entry: &GrantEntry) -> String {
 
 /// What a site sign-in approval is for, for the approved-agents list.
 fn signin_title(entry: &SigninEntry) -> String {
-    match entry.site.as_deref() {
-        Some(site) => format!("Sign-in to {site}"),
-        None => "Sign-in to any site".into(),
+    match (entry.kind, entry.site.as_deref()) {
+        (SigninKind::LoginFill, Some(site)) => format!("Saved login fill on {site}"),
+        (SigninKind::LoginFill, None) => "Saved login fill".into(),
+        (_, Some(site)) => format!("Sign-in to {site}"),
+        (_, None) => "Sign-in to any site".into(),
     }
 }
 

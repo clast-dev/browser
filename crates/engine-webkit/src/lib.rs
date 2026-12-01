@@ -20,14 +20,16 @@ mod unthrottle;
 
 use clast_browser_engine::{
     Area, Capability, Chord, Context, Described, Dialog, Engine, EngineError, Located,
-    MarkerPlacement, MarkerTarget, PageSnapshot, Result, Screenshot, SelectedOption, TabEvent,
-    TabId, TabInfo,
+    LoginBinding, MarkerPlacement, MarkerTarget, PageSnapshot, Result, Screenshot, SelectedOption,
+    TabEvent, TabId, TabInfo,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
 use objc2_foundation::{NSString, NSUUID};
 use objc2_web_kit::WKWebView;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{broadcast, oneshot};
 
 use navigation::Navigation;
@@ -38,7 +40,7 @@ pub use cookies::{SameSite, StoreCookie, read_cookies, write_cookies};
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 pub use page::{CapturedElement, CapturedShot};
 pub use pointer::{Mouse, Placement};
-pub use sign_in::{Filled, LoginEvent, LoginForm, Password, SignIn, fill_login};
+pub use sign_in::{Filled, LoginEvent, LoginForm, Password, SavedLogins, SignIn, fill_login};
 pub use unthrottle::{HiddenThrottling, hidden_throttling};
 
 /// An async handle to native WebKit contexts on the process's main thread.
@@ -166,8 +168,20 @@ pub struct WebKitContext {
     metadata: broadcast::Sender<(TabId, TabMetadata)>,
     dialogs: lifecycle::Dialogs,
     logins: broadcast::Sender<(TabId, LoginEvent)>,
+    /// The app's saved logins, once it lends them for agents' fills.
+    saved: OnceLock<Arc<dyn SavedLogins>>,
+    /// The password fields bound for a fill, by binding id.
+    bindings: Mutex<HashMap<String, Bound>>,
     /// Input to a view outside any window fails with `ViewNotMounted`.
     input_needs_window: AtomicBool,
+}
+
+/// A password field bound for a saved-login fill ([`Context::bind_login`]).
+struct Bound {
+    tab: TabId,
+    origin: String,
+    /// The document's revision when the field was bound.
+    revision: u64,
 }
 
 /// A paste whose page changed under it, with or without a target ref.
@@ -410,6 +424,19 @@ impl WebKitContext {
     /// to the service.
     pub fn logins(&self) -> broadcast::Receiver<(TabId, LoginEvent)> {
         self.logins.subscribe()
+    }
+
+    /// Lends the app's saved logins to this context, so agents can fill them
+    /// ([`Context::bind_login`], [`Context::fill_login`]); until then both
+    /// are unsupported. The first call counts.
+    pub fn lend_saved_logins(&self, saved: Arc<dyn SavedLogins>) {
+        let _ = self.saved.set(saved);
+    }
+
+    fn saved_logins(&self) -> Result<&Arc<dyn SavedLogins>> {
+        self.saved
+            .get()
+            .ok_or(EngineError::Unsupported(Capability::FillLogin))
     }
 
     /// Disposes of a native view whose hosted tab still exists. Any active
@@ -677,6 +704,91 @@ impl Context for WebKitContext {
             });
         })
         .await
+    }
+
+    /// Binds the password field in the sign-in bridge's world and notes the
+    /// tab, origin and document revision it was bound at.
+    async fn bind_login(&self, tab: &TabId, r: &str) -> Result<LoginBinding> {
+        let saved = self.saved_logins()?;
+        let r = r.to_owned();
+        let (revision, binding, origin) = self
+            .on_page(tab, "bind login", move |view, delegate, reply| {
+                let (delegate, revision) = (delegate.clone(), delegate.revision());
+                page::bind_login(view, r.clone(), move |bound| {
+                    let bound = match bound {
+                        // A script that replaced the document leaves no field.
+                        Ok(_) if delegate.revision() != revision => Err(EngineError::StaleRef(r)),
+                        other => other,
+                    };
+                    let _ = reply.send(bound.map(|(binding, origin)| (revision, binding, origin)));
+                });
+            })
+            .await?;
+        let mut bindings = self.bindings.lock().unwrap();
+        // Bindings of an earlier document of the tab are of no use.
+        bindings.retain(|_, held| held.tab != *tab || held.revision == revision);
+        bindings.insert(
+            binding.clone(),
+            Bound {
+                tab: tab.clone(),
+                origin: origin.clone(),
+                revision,
+            },
+        );
+        drop(bindings);
+        Ok(LoginBinding {
+            binding,
+            site: saved.site(&origin),
+            usernames: saved.usernames(&origin),
+            origin,
+        })
+    }
+
+    /// Reads the password from the app's store and fills it into the bound
+    /// field only: a changed tab, origin or document, or a field that is no
+    /// longer the connected one, fails with [`EngineError::StaleRef`] and
+    /// fills nothing. The binding ends with the call.
+    async fn fill_login(&self, tab: &TabId, binding: &str, username: &str) -> Result<()> {
+        let saved = self.saved_logins()?;
+        let held = {
+            let mut bindings = self.bindings.lock().unwrap();
+            match bindings.get(binding) {
+                Some(held) if held.tab == *tab => bindings.remove(binding),
+                _ => None,
+            }
+        };
+        let stale = || EngineError::StaleRef(binding.to_owned());
+        let held = held.ok_or_else(stale)?;
+        let password = saved
+            .password(&held.origin, username)
+            .ok_or_else(|| EngineError::Engine("the saved login is gone".into()))?;
+        let (windowed, id) = (self.windowed(), tab.clone());
+        let (name, username) = (binding.to_owned(), username.to_owned());
+        let filled = self
+            .on_page(tab, "fill login", move |view, delegate, reply| {
+                let ready = require_window(windowed, view, &id).and_then(|()| {
+                    if delegate.revision() == held.revision {
+                        Ok(())
+                    } else {
+                        Err(EngineError::StaleRef(name.clone()))
+                    }
+                });
+                if let Err(e) = ready {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                let origin = held.origin;
+                sign_in::fill_bound(
+                    view,
+                    (&name, &origin),
+                    (&username, &password),
+                    move |filled| {
+                        let _ = reply.send(filled);
+                    },
+                );
+            })
+            .await?;
+        if filled { Ok(()) } else { Err(stale()) }
     }
 
     /// Sets the option from the isolated world and fires synthetic `input`

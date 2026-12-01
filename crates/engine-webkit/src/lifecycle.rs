@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -358,6 +358,8 @@ pub(super) async fn create_context(store: Option<StoreId>) -> Result<WebKitConte
             metadata,
             dialogs,
             logins,
+            saved: OnceLock::new(),
+            bindings: Mutex::default(),
             input_needs_window: Default::default(),
         }));
     })

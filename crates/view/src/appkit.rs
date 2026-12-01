@@ -2,9 +2,10 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-use clast_browser_engine::{Engine, TabId};
+use clast_browser_engine::{Capability, Engine, TabId};
 use clast_browser_engine_webkit::{
-    Backstage, LoginEvent, LoginForm, SignIn, StoreId, WebKitEngine, fill_login, inspector,
+    Backstage, LoginEvent, LoginForm, SavedLogins, SignIn, StoreId, WebKitEngine, fill_login,
+    inspector,
 };
 use clast_browser_sdk::{Tab, host::Host};
 use objc2::rc::Retained;
@@ -68,10 +69,13 @@ pub struct AppKitHost {
 const HOST_PROVIDED: &[&str] = &["pointer", "pointer_hold", "select_tab"];
 
 /// The hello's capabilities: every operation the WebKit engine implements,
-/// since the views forward those to it, plus [`HOST_PROVIDED`].
-fn declared_capabilities() -> Vec<&'static str> {
+/// since the views forward those to it, plus [`HOST_PROVIDED`], and
+/// `fill_login` for a host that has saved logins to fill.
+fn declared_capabilities(fill_login: bool) -> Vec<&'static str> {
     WebKitEngine::CAPABILITIES
         .iter()
+        .copied()
+        .chain(fill_login.then_some(Capability::FillLogin))
         .map(|c| c.name())
         .chain(HOST_PROVIDED.iter().copied())
         .collect()
@@ -110,6 +114,21 @@ impl AppKitHost {
         state_dir: Option<&Path>,
         store: Option<StoreId>,
     ) -> impl Future<Output = Result<Self>> + Send + 'static {
+        Self::connect_with_logins(mtm, socket, token, state_dir, store, None)
+    }
+
+    /// [`AppKitHost::connect_in_store`] for a window on the person's
+    /// profile. With `saved` it declares `fill_login`: an agent joined to
+    /// the window may fill a saved login into a password field, and the
+    /// engine reads the password from `saved` only to put it there.
+    pub fn connect_with_logins(
+        mtm: MainThreadMarker,
+        socket: &Path,
+        token: &str,
+        state_dir: Option<&Path>,
+        store: Option<StoreId>,
+        saved: Option<Arc<dyn SavedLogins>>,
+    ) -> impl Future<Output = Result<Self>> + Send + 'static {
         let engine = WebKitEngine::new(mtm);
         let socket = socket.to_owned();
         let token = token.to_owned();
@@ -125,8 +144,11 @@ impl AppKitHost {
             // The app shows one tab at a time; input to the others, which
             // are detached, would change a page the person cannot see.
             context.require_window_for_input();
-            let (calls, sender) =
-                Host::connect(socket, &token, "webkit", &declared_capabilities()).await?;
+            let declared = declared_capabilities(saved.is_some());
+            if let Some(saved) = saved {
+                context.lend_saved_logins(saved);
+            }
+            let (calls, sender) = Host::connect(socket, &token, "webkit", &declared).await?;
             let workspace = calls.workspace().map(str::to_owned);
             let (events, receiver) = broadcast::channel(64);
             let _ = events.send(ViewEvent::Attached);
@@ -561,7 +583,6 @@ fn set_inspectable(view: &WKWebView, enabled: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use clast_browser_engine::Capability;
     use clast_browser_engine_hosted::declared_capability;
 
     use super::*;
@@ -577,7 +598,9 @@ mod tests {
                 "a host cannot declare {capability:?}"
             );
         }
-        let declared = declared_capabilities();
+        let declared = declared_capabilities(false);
+        assert!(!declared.contains(&"fill_login"), "{declared:?}");
+        assert!(declared_capabilities(true).contains(&"fill_login"));
         let from_engine: Vec<Capability> = declared
             .iter()
             .filter(|n| !HOST_PROVIDED.contains(n))

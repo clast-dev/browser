@@ -833,6 +833,7 @@ impl HostedViews {
             | HostOp::Type { .. }
             | HostOp::Press { .. }
             | HostOp::Fill { .. }
+            | HostOp::FillLogin { .. }
             | HostOp::SelectOption { .. }
             | HostOp::Paste { .. }
             | HostOp::Place { .. }
@@ -842,7 +843,11 @@ impl HostedViews {
         if let Some(expected) = call.revision
             && ctx.tab_info(page).await?.revision + tab.base != expected
         {
-            return Err(EngineError::StaleRevision("the page changed".into()));
+            // A fill's binding belongs to the document it was made in.
+            return Err(match &call.call {
+                HostOp::FillLogin { binding, .. } => EngineError::StaleRef(binding.clone()),
+                _ => EngineError::StaleRevision("the page changed".into()),
+            });
         }
         if call.expired() {
             return Err(EngineError::HostUnavailable(
@@ -993,9 +998,18 @@ impl HostedViews {
                 self.cursor.show(mark, &call.tab, page, pointer(*event));
                 HostResult::Done
             }
-            // This host does not declare `fill_login`, so none reaches it.
-            HostOp::BindLogin { .. } | HostOp::FillLogin { .. } => {
-                return Err(EngineError::Unsupported(Capability::FillLogin));
+            HostOp::BindLogin { r#ref } => {
+                let bound = ctx.bind_login(page, r#ref).await?;
+                HostResult::LoginBound {
+                    binding: bound.binding,
+                    origin: bound.origin,
+                    site: bound.site,
+                    usernames: bound.usernames,
+                }
+            }
+            HostOp::FillLogin { binding, username } => {
+                ctx.fill_login(page, binding, username).await?;
+                HostResult::Done
             }
             HostOp::OpenTab { .. }
             | HostOp::CloseTab

@@ -176,6 +176,61 @@
       field.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
     }
   };
+  // A password field an agent asked to fill, kept by the field itself under
+  // a binding id, so a replaced or moved field is not the bound one.
+  const bound = new Map();
+  const unbind = id => {
+    const field = bound.get(id)?.deref();
+    bound.delete(id);
+    return field;
+  };
+  const sameSite = origin => {
+    const opaque = globalThis.origin === 'null' && location.protocol !== 'file:';
+    return !opaque && `${location.protocol}//${location.host}` === origin;
+  };
+  // The page's DOM nodes reach this world only through events, so binding
+  // takes two steps. This one listens, once and briefly, for an event whose
+  // name holds a nonce the page never sees, and the nonce names the binding.
+  globalThis.clastArmBind = () => {
+    const id = [...crypto.getRandomValues(new Uint8Array(16))]
+      .map(byte => byte.toString(16).padStart(2, '0')).join('');
+    const type = `clast-bind-${id}`;
+    const listener = event => {
+      removeEventListener(type, listener, true);
+      const field = event.target;
+      if (field instanceof HTMLInputElement && field.type === 'password' &&
+        field.getRootNode() === document) {
+        bound.set(id, new WeakRef(field));
+      }
+    };
+    addEventListener(type, listener, true);
+    setTimeout(() => removeEventListener(type, listener, true), 5000);
+    return id;
+  };
+  // The origin of this document if it holds the field bound under `id`.
+  globalThis.clastBound = id => {
+    const field = bound.get(id)?.deref();
+    const here = `${location.protocol}//${location.host}`;
+    if (!field?.isConnected || !sameSite(here)) {
+      bound.delete(id);
+      return '';
+    }
+    return here;
+  };
+  // Fill the bound field, once. The username goes to the form's username
+  // field as in the person's fill; a page that replaces the password field
+  // meanwhile gets nothing.
+  globalThis.clastFillBound = (id, origin, user, secretValue) => {
+    const field = unbind(id);
+    const usable = () => field?.isConnected && field.type === 'password' &&
+      !field.disabled && !field.readOnly && sameSite(origin);
+    if (!usable()) return 'stale';
+    const name = nameField(inputs(scopeOf(field)), field);
+    if (name) put(name, user);
+    if (!usable()) return 'stale';
+    put(field, secretValue);
+    return 'filled';
+  };
   globalThis.clastFillLogin = (origin, user, secretValue) => {
     // The page may have moved to another site since the app offered it.
     // A sandboxed document has the address of its site but an opaque origin.

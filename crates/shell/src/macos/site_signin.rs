@@ -19,12 +19,28 @@ pub(super) struct SigninRequest {
     pub site: String,
     /// What the agent reported; untrusted.
     pub project: Option<String>,
+    /// Set for an agent's request to fill a saved login rather than to
+    /// copy the site's cookies.
+    pub fill: Option<LoginFillAsk>,
+}
+
+/// What a login fill request adds to a [`SigninRequest`].
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct LoginFillAsk {
+    /// The agent's name, as it joined.
+    pub name: String,
+    /// The saved logins for the page's origin: the person picks one.
+    pub usernames: Vec<String>,
+    /// An earlier approval covers the fill; only the pick is open.
+    pub approved: Option<SigninScope>,
 }
 
 struct Answer {
     request: u64,
     /// Absent denies.
     scope: Option<SigninScope>,
+    /// The login a person picked for a fill.
+    username: Option<String>,
 }
 
 /// Outlives each registration, so a window subscribes once.
@@ -39,14 +55,23 @@ pub(super) fn requests() -> watch::Receiver<Vec<SigninRequest>> {
     PENDING.subscribe()
 }
 
-/// Answers `request` with `scope`, or denies it with none. `false` when
-/// this app is no longer the profile host.
-pub(super) fn answer(request: u64, scope: Option<SigninScope>) -> bool {
+/// Answers `request` with `scope`, or denies it with none; a login fill
+/// also names the `username` picked. `false` when this app is no longer the
+/// profile host.
+pub(super) fn answer(request: u64, scope: Option<SigninScope>, username: Option<String>) -> bool {
     ANSWERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|answers| answers.send(Answer { request, scope }).is_ok())
+        .is_some_and(|answers| {
+            answers
+                .send(Answer {
+                    request,
+                    scope,
+                    username,
+                })
+                .is_ok()
+        })
 }
 
 /// Serves the profile host's requests until the service closes it.
@@ -60,32 +85,77 @@ pub(super) async fn serve(mut host: ProfileHost, store: StoreId) {
                     if approved.is_some() {
                         reply(&mut host, store, request, &site, approved).await;
                     } else {
-                        let waiting = SigninRequest { request, workspace, site, project };
+                        let waiting = SigninRequest { request, workspace, site, project, fill: None };
                         PENDING.send_modify(|pending| pending.push(waiting));
                     }
                 }
-                Ok(Some(Event::SiteSigninEnded { request, .. })) => {
+                Ok(Some(Event::LoginFillRequested {
+                    request, workspace, name, site, project, approved, usernames, ..
+                })) => {
+                    // An approval covers a fill of the one saved login; the
+                    // person picks only among several.
+                    if let (Some(scope), [only]) = (approved, usernames.as_slice()) {
+                        let only = only.clone();
+                        reply_fill(&mut host, request, Some(scope), Some(only)).await;
+                    } else {
+                        let fill = LoginFillAsk { name, usernames, approved };
+                        let waiting = SigninRequest {
+                            request, workspace, site, project, fill: Some(fill),
+                        };
+                        PENDING.send_modify(|pending| pending.push(waiting));
+                    }
+                }
+                Ok(Some(Event::SiteSigninEnded { request, .. } | Event::LoginFillEnded { request, .. })) => {
                     PENDING.send_modify(|pending| pending.retain(|r| r.request != request));
                 }
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break,
             },
-            Some(Answer { request, scope }) = answered.recv() => {
+            Some(Answer { request, scope, username }) = answered.recv() => {
                 // Another window may have answered first.
-                let mut site = None;
+                let mut taken = None;
                 PENDING.send_if_modified(|pending| {
                     let at = pending.iter().position(|r| r.request == request);
-                    site = at.map(|at| pending.remove(at).site);
+                    taken = at.map(|at| pending.remove(at));
                     at.is_some()
                 });
-                if let Some(site) = site {
-                    reply(&mut host, store, request, &site, scope).await;
+                match taken {
+                    Some(SigninRequest { fill: Some(fill), .. }) => {
+                        // An approved fill keeps its scope, which the service ignores.
+                        let scope = scope.map(|scope| fill.approved.unwrap_or(scope));
+                        reply_fill(&mut host, request, scope, username).await;
+                    }
+                    Some(SigninRequest { site, .. }) => {
+                        reply(&mut host, store, request, &site, scope).await;
+                    }
+                    None => {}
                 }
             }
         }
     }
     *ANSWERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     PENDING.send_replace(Vec::new());
+}
+
+/// Answers a login fill request: allowed for `scope` with the login
+/// `username`, or denied with no scope.
+async fn reply_fill(
+    host: &mut ProfileHost,
+    request: u64,
+    scope: Option<SigninScope>,
+    username: Option<String>,
+) {
+    let answered = match scope {
+        Some(scope) => {
+            host.allow_login_fill(request, scope, username.as_deref())
+                .await
+        }
+        None => host.deny_login_fill(request).await,
+    };
+    // The request may have ended while the person decided.
+    if let Err(error) = answered {
+        eprintln!("clast-browser-shell: cannot answer the login fill request: {error}");
+    }
 }
 
 async fn reply(

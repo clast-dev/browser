@@ -14,7 +14,9 @@ use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSNumber, NSString};
 use tokio::sync::oneshot;
 
-use crate::logins::{Login, Site};
+use clast_browser_view::SavedLogins;
+
+use crate::logins::{FillOffer, Login, Site};
 
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
@@ -275,6 +277,53 @@ fn login(item: &NSDictionary<NSString, AnyObject>) -> Option<Login> {
             },
             username: text(kSecAttrAccount).unwrap_or_default(),
         })
+    }
+}
+
+/// The store agents' fills read: the shell's own, until a native check picks
+/// another.
+/// (a store's security domain: the store itself is not `Send`).
+static FILLED_FROM: Mutex<Option<String>> = Mutex::new(None);
+
+pub(super) fn fill_from(store: &LoginStore) {
+    *FILLED_FROM.lock().unwrap_or_else(|e| e.into_inner()) = Some(store.domain.to_string());
+}
+
+/// The logins an agent may fill into the profile's pages, which the engine
+/// reads from the Keychain only at the moment it fills one.
+pub(super) struct FillableLogins;
+
+impl FillableLogins {
+    fn store() -> LoginStore {
+        let domain = FILLED_FROM.lock().unwrap_or_else(|e| e.into_inner());
+        domain
+            .as_deref()
+            .map_or_else(LoginStore::shell, LoginStore::marked)
+    }
+}
+
+impl SavedLogins for FillableLogins {
+    fn usernames(&self, origin: &str) -> Vec<String> {
+        // An unreadable Keychain offers nothing.
+        let saved = Self::store().list().unwrap_or_default();
+        FillOffer::new(origin, &saved).map_or_else(Vec::new, |offer| offer.usernames)
+    }
+
+    fn site(&self, origin: &str) -> String {
+        let host = Site::parse(origin).map_or_else(|| origin.to_owned(), |site| site.host);
+        let is_address = host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[');
+        match psl::domain_str(&host) {
+            Some(site) if !is_address => site.to_owned(),
+            _ => host,
+        }
+    }
+
+    fn password(&self, origin: &str, username: &str) -> Option<String> {
+        let login = Login {
+            site: Site::parse(origin)?,
+            username: username.to_owned(),
+        };
+        Self::store().saved(&login).ok().flatten()
     }
 }
 

@@ -33,6 +33,18 @@ impl fmt::Debug for Password {
     }
 }
 
+/// The saved logins an agent's fill reads, kept by the app (its Keychain).
+/// `origin` is a page's origin, such as `https://example.com`. The engine
+/// asks for a password only at the moment it fills it into the page.
+pub trait SavedLogins: Send + Sync + 'static {
+    /// The usernames saved for `origin`, sorted.
+    fn usernames(&self, origin: &str) -> Vec<String>;
+    /// The registrable domain of `origin`.
+    fn site(&self, origin: &str) -> String;
+    /// The password saved for `username` on `origin`.
+    fn password(&self, origin: &str, username: &str) -> Option<String>;
+}
+
 /// A sign-in the person submitted in a tab's top frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignIn {
@@ -188,35 +200,30 @@ impl SignInHandler {
     }
 }
 
-/// Fill a saved login into the login form of `view`'s top frame, if the
-/// frame is still on `origin` (as [`LoginForm::origin`] gives it). Call it
-/// only for a login the person chose: the page sees the password.
-pub fn fill_login(
+/// Calls `function` in the bridge's world, in the main frame, with
+/// `arguments` as values rather than script text; the script's string
+/// result goes to `finish`.
+fn call_bridge(
     view: &WKWebView,
-    origin: &str,
-    username: &str,
-    password: &str,
-    finish: impl FnOnce(Result<Filled>) + 'static,
+    function: &str,
+    arguments: &[(&str, &str)],
+    finish: impl FnOnce(Result<String>) + 'static,
 ) {
-    let keys = ["origin", "username", "password"].map(NSString::from_str);
-    let values = [origin, username, password].map(NSString::from_str);
+    let keys: Vec<Retained<NSString>> = arguments
+        .iter()
+        .map(|(k, _)| NSString::from_str(k))
+        .collect();
+    let values: Vec<Retained<NSString>> = arguments
+        .iter()
+        .map(|(_, v)| NSString::from_str(v))
+        .collect();
     let keys: Vec<&NSString> = keys.iter().map(|key| &**key).collect();
     let values: Vec<&AnyObject> = values.iter().map(|value| value.as_ref()).collect();
     let arguments = NSDictionary::from_slices(&keys, &values);
-    let body = NSString::from_str("return clastFillLogin(origin, username, password);");
-    let callback = crate::page::script_callback(move |result| {
-        finish(result.and_then(|outcome| match outcome.as_str() {
-            "filled" => Ok(Filled::Filled),
-            "other-site" => Ok(Filled::OtherSite),
-            "no-form" => Ok(Filled::NoForm),
-            other => Err(crate::page::engine(format!(
-                "unexpected fill result {other}"
-            ))),
-        }));
-    });
+    let body = NSString::from_str(&format!("return {function};"));
+    let callback = crate::page::script_callback(finish);
     // SAFETY: main-thread objects and a block WebKit copies. The function
-    // runs in the bridge's own world, in the main frame, with the login as
-    // arguments rather than script text.
+    // runs in the bridge's own world with its arguments as values.
     unsafe {
         let world = WKContentWorld::worldWithName(&NSString::from_str(BINDING), view.mtm());
         view.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
@@ -227,6 +234,86 @@ pub fn fill_login(
             Some(&callback),
         );
     }
+}
+
+/// Fill a saved login into the login form of `view`'s top frame, if the
+/// frame is still on `origin` (as [`LoginForm::origin`] gives it). Call it
+/// only for a login the person chose: the page sees the password.
+pub fn fill_login(
+    view: &WKWebView,
+    origin: &str,
+    username: &str,
+    password: &str,
+    finish: impl FnOnce(Result<Filled>) + 'static,
+) {
+    call_bridge(
+        view,
+        "clastFillLogin(origin, username, password)",
+        &[
+            ("origin", origin),
+            ("username", username),
+            ("password", password),
+        ],
+        move |result| {
+            finish(result.and_then(|outcome| match outcome.as_str() {
+                "filled" => Ok(Filled::Filled),
+                "other-site" => Ok(Filled::OtherSite),
+                "no-form" => Ok(Filled::NoForm),
+                other => Err(crate::page::engine(format!(
+                    "unexpected fill result {other}"
+                ))),
+            }));
+        },
+    );
+}
+
+/// The first step of binding a password field for an agent's fill: the
+/// bridge listens for one event named with a nonce only it and the caller
+/// know, and answers the nonce, which then names the binding.
+pub(crate) fn arm_bind(view: &WKWebView, finish: impl FnOnce(Result<String>) + 'static) {
+    call_bridge(view, "clastArmBind()", &[], finish);
+}
+
+/// The last step of binding: the origin of the document the bridge took the
+/// field in under `binding`, or an empty string when it took none (the
+/// field is gone, or the origin is opaque).
+pub(crate) fn bound_origin(
+    view: &WKWebView,
+    binding: &str,
+    finish: impl FnOnce(Result<String>) + 'static,
+) {
+    call_bridge(view, "clastBound(binding)", &[("binding", binding)], finish);
+}
+
+/// Fill the field bound under `binding` and drop the binding. The login's
+/// password goes to the page in this call and nowhere else. Answers whether
+/// it filled: the field is the same one, still connected, a password field
+/// of a document on `origin`.
+pub(crate) fn fill_bound(
+    view: &WKWebView,
+    (binding, origin): (&str, &str),
+    (username, password): (&str, &str),
+    finish: impl FnOnce(Result<bool>) + 'static,
+) {
+    call_bridge(
+        view,
+        "clastFillBound(binding, origin, username, password)",
+        &[
+            ("binding", binding),
+            ("origin", origin),
+            ("username", username),
+            ("password", password),
+        ],
+        move |result| {
+            finish(result.and_then(|outcome| match outcome.as_str() {
+                "filled" => Ok(true),
+                "stale" => Ok(false),
+                other => Err(crate::page::engine(format!(
+                    "unexpected fill result {other}"
+                ))),
+            }));
+        },
+    );
 }
 
 /// `protocol://host:port`; WebKit gives port 0 for the scheme's default.

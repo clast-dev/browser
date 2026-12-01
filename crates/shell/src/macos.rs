@@ -34,7 +34,8 @@ use clast_browser_sdk::{
     Client, Endpoint, Error, ErrorCode, Event, Role, SigninEntry, SigninScope, Tab,
 };
 use clast_browser_view::{
-    AgentCursorState, AppKitHost, Error as ViewError, LoginForm, SignIn, StoreId, ViewEvent,
+    AgentCursorState, AppKitHost, Error as ViewError, LoginForm, SavedLogins, SignIn, StoreId,
+    ViewEvent,
 };
 use gpui::{
     App, AppContext as _, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler,
@@ -708,6 +709,18 @@ async fn drive(
     }
 }
 
+/// What the prompt for an agent's login fill shows, for native checks.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoginFillPrompt {
+    pub agent: String,
+    pub site: String,
+    pub project: Option<String>,
+    pub usernames: Vec<String>,
+    /// The scope of an earlier approval that already covers the fill.
+    pub approved: Option<SigninScope>,
+}
+
 /// The native chrome inside the window's GPUI root.
 pub struct Shell {
     frame: Frame,
@@ -989,6 +1002,8 @@ impl Shell {
     /// native checks.
     #[doc(hidden)]
     pub fn use_login_store(&mut self, store: LoginStore) {
+        // Agents' fills read the same store.
+        passwords::fill_from(&store);
         self.logins = store;
     }
 
@@ -1018,8 +1033,32 @@ impl Shell {
         self.pairing.shown_signin()
     }
 
-    /// Answers the shown site sign-in request with `scope`, or denies it
-    /// with none, for native checks.
+    /// The login fill request the prompt shows: the agent's name, the site,
+    /// the project it reported, the saved logins to pick from, and the scope
+    /// an earlier approval already gives it.
+    #[doc(hidden)]
+    pub fn login_fill_request(&self) -> Option<LoginFillPrompt> {
+        let (shown, fill) = self.pairing.shown_fill()?;
+        Some(LoginFillPrompt {
+            agent: fill.name.clone(),
+            site: shown.site.clone(),
+            project: shown.project.clone(),
+            usernames: fill.usernames.clone(),
+            approved: fill.approved,
+        })
+    }
+
+    /// Picks one of the login fill request's saved logins as its buttons do,
+    /// for native checks.
+    #[doc(hidden)]
+    pub fn pick_fill_login(&mut self, username: &str, cx: &mut Context<Self>) {
+        if let Some(request) = self.pairing.shown_signin_id() {
+            self.pick_login(request, username, cx);
+        }
+    }
+
+    /// Answers the shown site sign-in or login fill request with `scope`, or
+    /// denies it with none, for native checks. A fill gets the login picked.
     #[doc(hidden)]
     pub fn answer_signin(&mut self, scope: Option<SigninScope>, cx: &mut Context<Self>) {
         if let Some(request) = self.pairing.shown_signin_id() {
@@ -1854,13 +1893,18 @@ async fn connect_workspace(
             .spawn(async move { profile::store(&probe).await })
             .await
             .map_err(|error| error.to_string())?;
+        // Only a window on the profile fills saved logins for agents.
+        let saved = store
+            .filter(profile::is_profile_store)
+            .map(|_| Arc::new(passwords::FillableLogins) as Arc<dyn SavedLogins>);
         let result = runtime
-            .spawn(AppKitHost::connect_in_store(
+            .spawn(AppKitHost::connect_with_logins(
                 mtm,
                 &endpoint.socket,
                 &tokens.host_token,
                 endpoint.state_dir.as_deref(),
                 store,
+                saved,
             ))
             .await
             .map_err(|error| error.to_string())?;
@@ -3131,6 +3175,7 @@ mod tests {
             workspace: "w1".into(),
             site: "example.com".into(),
             project: project.map(str::to_owned),
+            fill: None,
         };
         cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {
@@ -3159,6 +3204,7 @@ mod tests {
             Ok(Command::Pairing(PairingCommand::AnswerSignin {
                 request: 4,
                 scope: Some(SigninScope::Project),
+                username: None,
             }))
         ));
         cx.update(|window, cx| {

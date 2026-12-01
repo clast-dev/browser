@@ -14,9 +14,10 @@ use clast_browser_engine::{
     describe_expression,
 };
 use objc2::rc::{Retained, Weak};
-use objc2::{AnyThread, MainThreadOnly};
+use objc2::{AnyThread, MainThreadOnly, Message as _};
 
 use crate::navigation::NavigationDelegate;
+use crate::sign_in;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSBitmapImageFileType, NSBitmapImageRep, NSCompositingOperation, NSDeviceRGBColorSpace,
@@ -433,6 +434,64 @@ pub(crate) fn select_option(
                 Err(EngineError::NotInteractable(reference, reason))
             }
         }));
+    });
+}
+
+/// Binds the password field behind `reference` for a saved-login fill: the
+/// sign-in bridge keeps the field under a fresh binding id. Answers the id
+/// and the origin of the document holding the field.
+pub(crate) fn bind_login(
+    view: &WKWebView,
+    reference: String,
+    finish: impl FnOnce(Result<(String, String)>) + 'static,
+) {
+    let Some(number) = ref_number(&reference) else {
+        finish(Err(EngineError::UnknownRef(reference)));
+        return;
+    };
+    let previously_issued = was_issued(view, number);
+    let view = view.retain();
+    let armed = view.clone();
+    sign_in::arm_bind(&armed, move |nonce| {
+        let nonce = match nonce {
+            Ok(nonce) if !nonce.is_empty() => nonce,
+            Ok(_) => return finish(Err(engine("the page cannot bind a login field"))),
+            Err(error) => return finish(Err(error)),
+        };
+        let argument = serde_json::json!([number, nonce]).to_string();
+        let bound = view.clone();
+        evaluate(&view, "bind_login", argument, move |result| {
+            let result = result.and_then(|json| match parse(&json)? {
+                InputResult::Ok => Ok(()),
+                InputResult::Stale if previously_issued => {
+                    Err(EngineError::StaleRef(reference.clone()))
+                }
+                InputResult::Stale => Err(EngineError::UnknownRef(reference.clone())),
+                InputResult::Hidden => Err(EngineError::NotInteractable(
+                    reference.clone(),
+                    "element has no visible box".into(),
+                )),
+                InputResult::Rejected { reason } => {
+                    Err(EngineError::NotInteractable(reference.clone(), reason))
+                }
+            });
+            if let Err(error) = result {
+                return finish(Err(error));
+            }
+            let binding = nonce.clone();
+            sign_in::bound_origin(&bound, &binding, move |origin| {
+                finish(origin.and_then(|origin| {
+                    if origin.is_empty() {
+                        Err(EngineError::NotInteractable(
+                            reference,
+                            "the page keeps no password field there".into(),
+                        ))
+                    } else {
+                        Ok((nonce, origin))
+                    }
+                }));
+            });
+        });
     });
 }
 

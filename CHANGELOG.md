@@ -103,8 +103,11 @@ this repository existed; its full history is in `git log`.
   asks the person (this time, always for this site or project, and which
   login when several are saved), and the host fills the password it keeps.
   The reply, journal, events and snapshots show `[secret]`; a page that
-  navigated or replaced the field meanwhile answers `stale_ref`. The service
-  and SDK carry it; no host fills yet.
+  navigated or replaced the field meanwhile answers `stale_ref`. The Mac
+  app's profile windows fill from the Keychain and prompt as the profile
+  host; Manage Approved Agents lists and revokes the approvals. WebKit
+  snapshots show every password field's value as `[secret]`, also once the
+  page shows it as text.
 - An embedded view API lets other macOS apps host the same tabs.
 - `--background` runs the shell from a menu-bar item with no window or Dock
   icon. Closing the last window returns it there, and a second launch hands
