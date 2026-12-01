@@ -777,6 +777,7 @@ async fn lists_the_tools() {
             "select_tab",
             "pointer",
             "fill",
+            "fill_login",
             "select_option",
             "paste",
             "upload",
@@ -1364,6 +1365,138 @@ async fn request_site_signin_copies_through_the_profile_host() {
         project.is_some(),
         "the server reports its working directory"
     );
+}
+
+/// `fill_login` is listed, refused for a workspace token that did not join
+/// a profile window, and for one that did asks the profile host, fills and
+/// answers `[secret]` with no password anywhere in what the agent sees.
+#[tokio::test]
+async fn fill_login_fills_through_the_profile_host_and_shows_no_password() {
+    use clast_browser_engine::fake::{FakeLogins, LoginEngine};
+    use clast_browser_sdk::{JoinScope, SigninScope};
+
+    const PASSWORD: &str = "mcp-password-5e90";
+    let state = tempfile::tempdir().unwrap();
+    let socket = state.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let logins = FakeLogins::default();
+    logins.save("https://example.test", "example.test", "ada", PASSWORD);
+    let (service, owner) = Service::new(LoginEngine(logins.clone()), state.path().join("files"));
+    tokio::spawn(service.serve(listener));
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut requests = Client::connect(&socket, &grant.host_token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
+    let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
+    host.set_profile_joinable("Clast Browser").await.unwrap();
+    let mut profile = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .attach_profile()
+        .await
+        .unwrap();
+    let joining = {
+        let (socket, workspace) = (socket.clone(), grant.workspace.clone());
+        tokio::spawn(async move {
+            let mut pairing = Client::pair(&socket).await.unwrap();
+            pairing.request_join(&workspace, "agent").await.unwrap()
+        })
+    };
+    let request = loop {
+        if let Some(Event::JoinRequested { request, .. }) = requests.next().await.unwrap() {
+            break request;
+        }
+    };
+    host.allow_join(request, JoinScope::ThisTime).await.unwrap();
+    let joined = joining.await.unwrap();
+
+    let start = |token: String| {
+        let socket = socket.clone();
+        Mcp::start_with(move |cmd| {
+            cmd.env_clear()
+                .env("CLAST_BROWSER_SOCKET", &socket)
+                .env("CLAST_BROWSER_TOKEN", &token);
+        })
+    };
+    let mut mcp = start(joined.token.clone()).await;
+    let tools = mcp.rpc("tools/list", json!({})).await;
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "fill_login")
+        .unwrap()
+        .clone();
+    assert_eq!(tool["inputSchema"]["required"], json!(["tab", "ref"]));
+    let description = tool["description"].as_str().unwrap();
+    for word in [
+        "[secret]",
+        "no_saved_login",
+        "stale_ref",
+        "approval_ended",
+        "signin_denied",
+    ] {
+        assert!(description.contains(word), "{description}");
+    }
+
+    mcp.ok("open", json!({ "url": "https://example.test/login" }))
+        .await;
+    let snap = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
+    let field = ref_of(&snap, "Password");
+    let args = json!({ "tab": "t1", "ref": field });
+
+    let answering = tokio::spawn(async move {
+        let Some(Event::LoginFillRequested {
+            request,
+            usernames,
+            project,
+            ..
+        }) = profile.next().await.unwrap()
+        else {
+            panic!("expected a login fill request");
+        };
+        profile
+            .allow_login_fill(request, SigninScope::ThisTime, None)
+            .await
+            .unwrap();
+        (usernames, project, profile)
+    });
+    let filled = mcp.ok("fill_login", args.clone()).await;
+    assert!(
+        filled.starts_with(
+            "filled the saved login ada of example.test into the password field; the password stays hidden: [secret]"
+        ),
+        "{filled}"
+    );
+    assert!(!filled.contains(PASSWORD), "{filled}");
+    assert_eq!(logins.filled(), [("ada".into(), PASSWORD.into())]);
+    let (usernames, project, _profile) = answering.await.unwrap();
+    assert_eq!(usernames, ["ada"]);
+    assert!(
+        project.is_none(),
+        "a grant reports a project only if it joined with one"
+    );
+
+    // A workspace token that did not join is refused, with what to do.
+    let mut plain = start(grant.token.clone()).await;
+    plain
+        .ok("open", json!({ "url": "https://example.test/login" }))
+        .await;
+    let snap = plain.ok("snapshot", json!({ "tab": "t1" })).await;
+    let field = ref_of(&snap, "Password");
+    let refused = plain
+        .err("fill_login", json!({ "tab": "t1", "ref": field }))
+        .await;
+    assert!(refused.starts_with("forbidden: "), "{refused}");
+    assert!(refused.contains("may fill saved logins"), "{refused}");
 }
 
 /// #911: `request_human` is listed with its schema, sets a request the

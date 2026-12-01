@@ -29,7 +29,9 @@ use clast_browser_sdk::{
 };
 use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
-use clast_browser_sdk::{describe_site_signin, site_signin_error};
+use clast_browser_sdk::{
+    describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -486,6 +488,7 @@ const CHANGE_TOOLS: &[&str] = &[
     "key_up",
     "pointer",
     "fill",
+    "fill_login",
     "select_option",
     "paste",
     "upload",
@@ -516,6 +519,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         | "chromium_record_stop" => &[TAB],
         "click" => &[TAB, ("ref", Kind::Str, true)],
         "type" | "fill" => &[TAB, ("ref", Kind::Str, true), ("text", Kind::Str, true)],
+        "fill_login" => &[TAB, ("ref", Kind::Str, true)],
         "press" => &[TAB, ("ref", Kind::Str, false), ("key", Kind::Str, true)],
         "select_option" => &[TAB, ("ref", Kind::Str, true), ("option", Kind::Str, true)],
         "paste" => &[TAB, ("ref", Kind::Str, false), ("text", Kind::Str, true)],
@@ -1371,6 +1375,16 @@ impl Session {
                     state(c, &tab, &mut broken).await
                 ))]
             }
+            "fill_login" => {
+                let filled = c.fill_login(&tab, arg("ref")).await;
+                main.capture(c);
+                let filled = filled.map_err(login_fill_error)?;
+                vec![text_item(format!(
+                    "{}\n{}",
+                    describe_login_fill(&filled),
+                    state(c, &tab, &mut broken).await
+                ))]
+            }
             "select_option" => {
                 let selected = c.select_option(&tab, arg("ref"), arg("option")).await;
                 main.capture(c);
@@ -2119,9 +2133,9 @@ const HELP_TOPICS: &[&str] = &["workflow", "saved", "pointer", "keys", "notes", 
 
 /// Most `tools/list` may weigh, as the compact JSON this server sends.
 /// `tools_list_stays_within_its_budget` holds it there. 12.5 KiB since
-/// `request_site_signin` (#162).
+/// `request_site_signin` (#162), 13 KiB since `fill_login`.
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 12 * 1024 + 512;
+const TOOLS_BUDGET: usize = 13 * 1024;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2193,6 +2207,7 @@ fn tools() -> Value {
             }), &["tab", "ref", "gesture"]),
         },
         { "name": "fill", "description": "Replace a text field's whole value and read it back; a password field reads back empty.", "inputSchema": tab_ref(json!({ "text": string }), &["tab", "ref", "text"]) },
+        { "name": "fill_login", "description": "Fill the person's saved login into a password field; the password never reaches you (reply says [secret]). Only for a profile window you joined by approval. Waits up to 60 s for the person. Errors: no_saved_login; stale_ref, approval_ended (retry); signin_denied (don't retry).", "inputSchema": tab_ref(json!({}), &["tab", "ref"]) },
         { "name": "select_option", "description": "Choose a <select> option by value, else by label. Returns the option it then shows.", "inputSchema": tab_ref(json!({ "option": string }), &["tab", "ref", "option"]) },
         { "name": "paste", "description": "Paste text into the focused element, focusing ref first if given. The person's clipboard is untouched.", "inputSchema": tab_ref(json!({ "text": string }), &["tab", "text"]) },
         { "name": "upload", "description": "Set a file input to local files, at most 50 MB each; this server reads them.", "inputSchema": tab_ref(json!({ "paths": { "type": "array", "items": string, "minItems": 1 } }), &["tab", "ref", "paths"]) },
