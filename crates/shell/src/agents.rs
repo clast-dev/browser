@@ -220,6 +220,8 @@ pub enum Problem {
     PinnedToken,
     /// Registered but turned off, so the agent never starts it.
     Disabled,
+    /// Runs the link, which is missing or points at a deleted app.
+    MissingLink,
 }
 
 impl Problem {
@@ -234,6 +236,7 @@ impl Problem {
                 "It pins CLAST_BROWSER_TOKEN, which a reinstall invalidates".into()
             }
             Problem::Disabled => "It is turned off, so the agent never starts it".into(),
+            Problem::MissingLink => "The link it runs is missing".into(),
         }
     }
 }
@@ -320,11 +323,29 @@ fn status(agent: Agent, env: &Env) -> Status {
         };
     }
     match agent.parse(&stdout) {
-        Some(entry) => judge(&entry, &env.link),
+        Some(entry) => with_link(judge(&entry, &env.link), env),
         None => Status::Unknown(format!(
             "could not read `{} mcp get` output",
             agent.program()
         )),
+    }
+}
+
+/// An entry that runs the link is broken while the link is missing or
+/// dangling (the app it pointed at was deleted, say).
+fn with_link(status: Status, env: &Env) -> Status {
+    if env.link.exists() {
+        return status;
+    }
+    match status {
+        Status::Current => Status::NeedsFix(vec![Problem::MissingLink]),
+        Status::NeedsFix(mut problems)
+            if !problems.iter().any(|p| matches!(p, Problem::Command(_))) =>
+        {
+            problems.push(Problem::MissingLink);
+            Status::NeedsFix(problems)
+        }
+        other => other,
     }
 }
 
@@ -818,6 +839,27 @@ esac
 
         assert_eq!(fs::read_link(&fx.env.link).unwrap(), bundled);
         assert_eq!(state(&fx, Agent::Claude).status, Status::Current);
+    }
+
+    #[test]
+    fn a_current_entry_with_a_dangling_link_needs_fixing() {
+        let mut fx = fixture(&[Agent::Codex], false);
+        std::os::unix::fs::symlink("/gone/clast-browser", &fx.env.link).unwrap();
+        seed(&fx, Agent::Codex, fx.env.link.to_str().unwrap(), false);
+        let broken = state(&fx, Agent::Codex);
+        assert_eq!(broken.status, Status::NeedsFix(vec![Problem::MissingLink]));
+        // Without a copy to link, only Remove; the view warns about the link.
+        assert_eq!(broken.actions(), [Action::Remove]);
+        assert!(!broken.link_ready);
+
+        let bundled = downloaded(&mut fx, "Clast Browser.app");
+        assert_eq!(
+            state(&fx, Agent::Codex).actions(),
+            [Action::Fix, Action::Remove]
+        );
+        act(Agent::Codex, Action::Fix, &fx.env).unwrap();
+        assert_eq!(fs::read_link(&fx.env.link).unwrap(), bundled);
+        assert_eq!(state(&fx, Agent::Codex).status, Status::Current);
     }
 
     #[test]
