@@ -2448,6 +2448,49 @@ pub fn describe_site_signin(site: &str, s: &SiteSignin) -> String {
     text
 }
 
+/// A saved-login fill as one line for an agent or a person. The MCP adapter
+/// and the CLI both print it. The password is never in it.
+pub fn describe_login_fill(f: &LoginFill) -> String {
+    format!(
+        "filled the saved login {} of {} into the password field; the password stays hidden: {}",
+        f.username, f.site, f.value
+    )
+}
+
+/// `e` from a login fill, with what to do next for a code that has advice
+/// of its own. The MCP adapter and the CLI both report it.
+pub fn login_fill_error(e: Error) -> Error {
+    let Error::Service(mut body) = e else {
+        return e;
+    };
+    let advice = match body.code {
+        ErrorCode::Forbidden => {
+            "Only an agent the person let join a Clast Browser profile window may fill saved logins."
+        }
+        ErrorCode::HostUnavailable => {
+            "The Clast Browser app holds the person's logins and is not running: ask the person to open it, then try again."
+        }
+        ErrorCode::NoSavedLogin => {
+            "The person has no login saved for this site: ask them to save one in the app."
+        }
+        ErrorCode::StaleRef => {
+            "The page changed while the person decided; take a new snapshot and ask again."
+        }
+        ErrorCode::ApprovalEnded => {
+            "The approval or your join ended before the fill; nothing was filled. Try again."
+        }
+        ErrorCode::SigninDenied => {
+            "The person said no: do not ask again for this site unless they tell you to."
+        }
+        ErrorCode::SigninTimeout => {
+            "The person did not answer within 60 seconds: ask them before trying again."
+        }
+        _ => return Error::Service(body),
+    };
+    body.message = format!("{}. {advice}", body.message.trim_end_matches('.'));
+    Error::Service(body)
+}
+
 /// `e` from a site sign-in, with what to do next for a code that has
 /// advice of its own. The MCP adapter and the CLI both report it.
 pub fn site_signin_error(e: Error) -> Error {

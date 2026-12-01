@@ -28,7 +28,10 @@
 //! clast-browser request-human TAB --resolved  # ends the tab's request
 //! clast-browser request-site-signin SITE  # copies the person's sign-in to
 //!     # SITE (example.com) from the Clast Browser app, once they allow it
-//! clast-browser receipt ID               # what became of a change sent with --action ID
+//! clast-browser fill-login TAB REF  # fills the person's saved login into a
+//!     # password field; only for a profile window joined by approval, and
+//!     # the password never reaches this process
+//! clast-browser receipt ID             # what became of a change sent with --action ID
 //! clast-browser config list              # each setting, its value and its source
 //! clast-browser config get KEY           # tabs.max_loaded
 //! clast-browser config set KEY VALUE     # writes settings.toml
@@ -106,9 +109,11 @@ use clast_browser_sdk::{
     Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, WorkflowReport,
     WorkspaceEngine, describe_notice, describe_receipt, parse_workspace_engine, settings,
 };
-use clast_browser_sdk::{describe_site_signin, site_signin_error};
+use clast_browser_sdk::{
+    describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
+};
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -238,6 +243,7 @@ fn valid(args: &[&str]) -> bool {
             | ["close", _]
             | ["request-human", _, "--resolved"]
             | ["request-site-signin", _]
+            | ["fill-login", _, _]
             | ["select", _]
             | ["receipt", _]
             | ["config", "list"]
@@ -365,6 +371,7 @@ fn takes_action(args: &[&str]) -> bool {
                 | "type"
                 | "press"
                 | "fill"
+                | "fill-login"
                 | "select-option"
                 | "paste"
                 | "upload"
@@ -591,6 +598,10 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 let signin = c.request_site_signin(site, project.as_deref()).await;
                 let signin = signin.map_err(site_signin_error)?;
                 println!("{}", describe_site_signin(site, &signin));
+            }
+            ["fill-login", t, r] => {
+                let filled = c.fill_login(&tab(t), r).await.map_err(login_fill_error)?;
+                println!("{}", describe_login_fill(&filled));
             }
             ["select", t] => c.select_tab(&tab(t)).await?,
             ["receipt", id] => println!("{}", describe_receipt(&c.receipt(id).await?)),

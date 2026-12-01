@@ -108,6 +108,9 @@ this repository existed; its full history is in `git log`.
   host; Manage Approved Agents lists and revokes the approvals. WebKit
   snapshots show every password field's value as `[secret]`, also once the
   page shows it as text.
+- MCP agents fill a saved login with the `fill_login` tool and shells with
+  `clast-browser fill-login TAB REF`; both print who was filled and
+  `[secret]`, and say what to do when it fails.
 - An embedded view API lets other macOS apps host the same tabs.
 - `--background` runs the shell from a menu-bar item with no window or Dock
   icon. Closing the last window returns it there, and a second launch hands

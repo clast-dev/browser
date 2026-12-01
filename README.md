@@ -1655,7 +1655,11 @@ wrote. Copying never syncs anything back.
 #### Saved-login fill for a joined agent
 
 An agent joined to a window on the person's profile fills a saved login into
-a password field with `fill_login{tab, ref}` (SDK: `Client::fill_login`). The
+a password field with `fill_login{tab, ref}` (SDK: `Client::fill_login`, MCP
+tool `fill_login{tab, ref}`, CLI `clast-browser fill-login TAB REF`). MCP and
+the CLI print who was filled and `[secret]`, and add what to do next to
+`forbidden`, `no_saved_login`, `stale_ref`, `approval_ended` (retry),
+`signin_denied` (do not retry) and `signin_timeout`. The
 password never reaches the service: the reply, `login_filled{site, username,
 value}`, carries the literal `[secret]`, and the journal, events and snapshots
 never hold it. Only a join grant's connection in a profile window may call it;
