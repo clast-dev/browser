@@ -172,6 +172,39 @@ impl PairingUi {
 }
 
 impl Shell {
+    /// Answers `request` if the prompt still shows it and no answer is in
+    /// flight.
+    pub(super) fn answer_join_prompt(
+        &mut self,
+        request: u64,
+        allow: bool,
+        scope: Option<JoinScope>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .pairing
+            .pending
+            .front()
+            .is_some_and(|current| current.id == request && !current.answering)
+            && self.send(
+                PairingCommand::Answer {
+                    request,
+                    allow,
+                    scope,
+                },
+                cx,
+            )
+            && let Some(current) = self.pairing.pending.front_mut()
+        {
+            current.answering = true;
+        }
+    }
+
+    /// The id of the request the prompt shows.
+    pub(super) fn shown_join_id(&self) -> Option<u64> {
+        self.pairing.pending.front().map(|request| request.id)
+    }
+
     pub(super) fn join_prompt(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let joining = self.pairing.pending.front()?;
         let request = joining.id;
@@ -182,23 +215,7 @@ impl Shell {
                 .disabled(joining.answering)
                 .flex_shrink_0()
                 .on_click(cx.listener(move |shell, _, _, cx| {
-                    if shell
-                        .pairing
-                        .pending
-                        .front()
-                        .is_some_and(|current| current.id == request && !current.answering)
-                        && shell.send(
-                            PairingCommand::Answer {
-                                request,
-                                allow,
-                                scope,
-                            },
-                            cx,
-                        )
-                        && let Some(current) = shell.pairing.pending.front_mut()
-                    {
-                        current.answering = true;
-                    }
+                    shell.answer_join_prompt(request, allow, scope, cx);
                 }))
         };
         Some(
