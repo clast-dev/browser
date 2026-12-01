@@ -33,7 +33,7 @@
 //!     # (run it on each page of an identifier-first sign-in: the login the
 //!     # person picked on the first is used on the second); only for a
 //!     # profile window joined by approval, and the password never reaches
-//!     # this process
+//!     # this process (a username fill prints the username)
 //! clast-browser receipt ID             # what became of a change sent with --action ID
 //! clast-browser config list              # each setting, its value and its source
 //! clast-browser config get KEY           # tabs.max_loaded

@@ -10,7 +10,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clast_browser_sdk::{Client, Endpoint, ErrorCode, Role, SigninKind, SigninScope, Tab};
+use clast_browser_sdk::{
+    Client, Endpoint, ErrorCode, LoginField, Role, SigninKind, SigninScope, Tab,
+};
 use clast_browser_shell::logins::{Login, Site};
 use clast_browser_shell::{LoginStore, Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
@@ -19,7 +21,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const ADA_PASSWORD: &str = "ada-fixture-password-7c41";
 const GRACE_PASSWORD: &str = "grace-fixture-password-e9d2";
-const ALL: [&str; 2] = [ADA_PASSWORD, GRACE_PASSWORD];
+const LINUS_PASSWORD: &str = "linus-fixture-password-3b8a";
+const ALL: [&str; 3] = [ADA_PASSWORD, GRACE_PASSWORD, LINUS_PASSWORD];
 
 const LOGIN_PAGE: &str = r#"<title>Sign in</title>
 <form onsubmit="return false">
@@ -56,6 +59,10 @@ const ID_PAGE: &str = r#"<title>Sign in</title>
     location.href = '/pw';
   });
 </script>"#;
+
+/// A page with a search box and nothing else: no username field.
+const SEARCH_PAGE: &str = r#"<title>Search</title>
+<input type="text" name="q" aria-label="Search">"#;
 
 /// The second step: only the password field.
 const PW_PAGE: &str = r#"<title>Password</title>
@@ -129,6 +136,8 @@ impl Page {
                         ("text/plain", command.unwrap_or("stay").to_owned())
                     } else if line.starts_with("GET /id") {
                         ("text/html", ID_PAGE.to_owned())
+                    } else if line.starts_with("GET /search") {
+                        ("text/html", SEARCH_PAGE.to_owned())
                     } else if line.starts_with("GET /pw") {
                         ("text/html", PW_PAGE.to_owned())
                     } else if line.starts_with("GET /other") {
@@ -317,6 +326,56 @@ async fn prompt(cx: &mut AsyncApp, env: &Env, fill: &Fill) -> clast_browser_shel
     .await
 }
 
+/// Collects the workspace events the grant's connection sees, as text.
+fn watch_events(
+    runtime: &tokio::runtime::Handle,
+    env: &Env,
+    token: &str,
+) -> (Arc<Mutex<String>>, tokio::task::JoinHandle<()>) {
+    let events = Arc::new(Mutex::new(String::new()));
+    let (socket, token, seen) = (
+        env.endpoint.socket.clone(),
+        token.to_owned(),
+        events.clone(),
+    );
+    let watching = runtime.spawn(async move {
+        let mut watch = Client::connect(&socket, &token)
+            .await
+            .unwrap()
+            .subscribe()
+            .await
+            .unwrap();
+        while let Ok(Some(event)) = watch.next().await {
+            seen.lock().unwrap().push_str(&format!("{event:?}\n"));
+        }
+    });
+    (events, watching)
+}
+
+/// Every session journal event, as text.
+async fn journal_text(runtime: &tokio::runtime::Handle, env: &Env) -> String {
+    let endpoint = env.endpoint.clone();
+    runtime
+        .spawn(async move {
+            let mut owner = endpoint.journal().await.unwrap();
+            let mut text = String::new();
+            for day in owner.journal_list().await.unwrap() {
+                let mut cursor = None;
+                loop {
+                    let (events, next) = owner.journal_show(&day.session, cursor).await.unwrap();
+                    text.push_str(&format!("{events:?}"));
+                    if next.is_none() {
+                        break;
+                    }
+                    cursor = next;
+                }
+            }
+            text
+        })
+        .await
+        .unwrap()
+}
+
 /// A fill an approval covers: it finishes with no prompt.
 async fn fill_without_asking(
     cx: &mut AsyncApp,
@@ -370,21 +429,7 @@ async fn fills_without_the_password_reaching_anyone(
     env: &Env,
 ) {
     let token = join(cx, runtime, env, "Fill agent").await;
-    let events = Arc::new(Mutex::new(String::new()));
-    let watching = {
-        let (socket, token, events) = (env.endpoint.socket.clone(), token.clone(), events.clone());
-        runtime.spawn(async move {
-            let mut watch = Client::connect(&socket, &token)
-                .await
-                .unwrap()
-                .subscribe()
-                .await
-                .unwrap();
-            while let Ok(Some(event)) = watch.next().await {
-                events.lock().unwrap().push_str(&format!("{event:?}\n"));
-            }
-        })
-    };
+    let (events, watching) = watch_events(runtime, env, &token);
     let (before, field) = open_login(runtime, env, &token, "/login").await;
     // An empty password field already reads as a secret.
     assert!(before.contains("\"[secret]\""), "{before}");
@@ -399,6 +444,7 @@ async fn fills_without_the_password_reaching_anyone(
             project: Some("/work/app".into()),
             usernames: vec!["ada".into()],
             approved: None,
+            field: LoginField::Password,
         }
     );
     env.shell.update(cx, |shell, cx| {
@@ -435,26 +481,7 @@ async fn fills_without_the_password_reaching_anyone(
     assert_eq!(leaks(&text), None, "a revealed field holds the password");
     assert!(text.contains("\"[secret]\""), "{text}");
 
-    let endpoint = env.endpoint.clone();
-    let journal = runtime
-        .spawn(async move {
-            let mut owner = endpoint.journal().await.unwrap();
-            let mut text = String::new();
-            for day in owner.journal_list().await.unwrap() {
-                let mut cursor = None;
-                loop {
-                    let (events, next) = owner.journal_show(&day.session, cursor).await.unwrap();
-                    text.push_str(&format!("{events:?}"));
-                    if next.is_none() {
-                        break;
-                    }
-                    cursor = next;
-                }
-            }
-            text
-        })
-        .await
-        .unwrap();
+    let journal = journal_text(runtime, env).await;
     assert_eq!(leaks(&journal), None, "the journal holds the password");
     assert!(
         journal.contains("fill_login"),
@@ -568,6 +595,26 @@ async fn several_logins_make_the_person_pick(
     })
     .await;
 
+    // The remembered login is deleted and another saved: the covered fill
+    // asks for a pick again, still under the site approval.
+    env.store.delete(&login(&env.base, "grace")).unwrap();
+    env.store
+        .save(&login(&env.base, "linus"), LINUS_PASSWORD)
+        .unwrap();
+    let (_, field) = open_login(runtime, env, &token, "/login").await;
+    let fill = start_fill(runtime, env, &token, &field);
+    let shown = prompt(cx, env, &fill).await;
+    assert_eq!(shown.approved, Some(SigninScope::Site));
+    assert_eq!(shown.usernames, ["ada", "linus"]);
+    env.shell
+        .update(cx, |shell, cx| shell.pick_fill_login("linus", cx));
+    env.shell.update(cx, |shell, cx| {
+        shell.answer_signin(Some(SigninScope::Site), cx)
+    });
+    assert_eq!(fill.await.unwrap().unwrap().username, "linus");
+    page_received(cx, env, &format!("pw={LINUS_PASSWORD}")).await;
+    env.store.delete(&login(&env.base, "linus")).unwrap();
+
     env.shell
         .update(cx, |shell, cx| shell.open_approved_agents(cx));
     let site_fill = |a: &clast_browser_sdk::SigninEntry| {
@@ -604,12 +651,31 @@ async fn an_identifier_first_sign_in_fills_one_login_on_both_pages(
         .save(&login(&env.base, "grace"), GRACE_PASSWORD)
         .unwrap();
     let token = join(cx, runtime, env, "Identifier agent").await;
+    let (events, watching) = watch_events(runtime, env, &token);
+
+    // A search box is no username field: refused, with no prompt.
+    let search = field_on_page(runtime, env, &token, Some("/search"), "Search").await;
+    let refused = start_fill(runtime, env, &token, &search)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        refused.code(),
+        Some(ErrorCode::NotInteractable),
+        "{refused}"
+    );
+    assert_eq!(
+        cx.read_entity(&env.shell, |shell, _| shell.login_fill_request()),
+        None
+    );
+
     let email = field_on_page(runtime, env, &token, Some("/id"), "Email").await;
     let received = env.page.seen().len();
 
     let fill = start_fill(runtime, env, &token, &email);
     let shown = prompt(cx, env, &fill).await;
     assert_eq!(shown.usernames, ["ada", "grace"]);
+    assert_eq!(shown.field, LoginField::Username);
     env.shell
         .update(cx, |shell, cx| shell.pick_fill_login("grace", cx));
     env.shell.update(cx, |shell, cx| {
@@ -617,8 +683,8 @@ async fn an_identifier_first_sign_in_fills_one_login_on_both_pages(
     });
     let first = fill.await.unwrap().unwrap();
     assert_eq!(
-        (first.username.as_str(), first.value.as_str()),
-        ("grace", "[secret]")
+        (first.field, first.username.as_str(), first.value.as_str()),
+        (LoginField::Username, "grace", "grace")
     );
     until(cx, "the page to receive the username", |_| {
         (env.page.seen().len() > received).then_some(())
@@ -629,7 +695,14 @@ async fn an_identifier_first_sign_in_fills_one_login_on_both_pages(
     // The page navigated to its password page.
     let field = field_on_page(runtime, env, &token, None, "Password").await;
     let second = fill_without_asking(cx, runtime, env, &token, &field).await;
-    assert_eq!(second.username, "grace");
+    assert_eq!(
+        (
+            second.field,
+            second.username.as_str(),
+            second.value.as_str()
+        ),
+        (LoginField::Password, "grace", "[secret]")
+    );
     assert_eq!(
         cx.read_entity(&env.shell, |shell, _| shell.login_fill_request()),
         None
@@ -650,6 +723,15 @@ async fn an_identifier_first_sign_in_fills_one_login_on_both_pages(
         None,
         "the snapshot holds a password: {after}"
     );
+    let journal = journal_text(runtime, env).await;
+    assert_eq!(leaks(&journal), None, "the journal holds a password");
+    // Let the events of both fills arrive before reading them.
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    watching.abort();
+    let events = events.lock().unwrap().clone();
+    assert_eq!(leaks(&events), None, "an event holds a password");
     println!("ok an_identifier_first_sign_in_fills_one_login_on_both_pages");
 }
 

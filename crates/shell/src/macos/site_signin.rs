@@ -7,7 +7,7 @@
 use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
-use clast_browser_sdk::{CookieSameSite, Event, ProfileHost, SigninScope, SiteCookie};
+use clast_browser_sdk::{CookieSameSite, Event, LoginField, ProfileHost, SigninScope, SiteCookie};
 use clast_browser_view::{SameSite, StoreCookie, StoreId, read_cookies};
 use tokio::sync::{mpsc, watch};
 
@@ -33,6 +33,8 @@ pub(super) struct LoginFillAsk {
     pub usernames: Vec<String>,
     /// An earlier approval covers the fill; only the pick is open.
     pub approved: Option<SigninScope>,
+    /// What is filled: a password, or only the username of a first step.
+    pub field: LoginField,
 }
 
 struct Answer {
@@ -90,7 +92,7 @@ pub(super) async fn serve(mut host: ProfileHost, store: StoreId) {
                     }
                 }
                 Ok(Some(Event::LoginFillRequested {
-                    request, workspace, name, site, project, approved, usernames, ..
+                    request, workspace, name, site, project, approved, usernames, field, ..
                 })) => {
                     // An approval covers a fill of the one saved login; the
                     // person picks only among several.
@@ -98,7 +100,7 @@ pub(super) async fn serve(mut host: ProfileHost, store: StoreId) {
                         let only = only.clone();
                         reply_fill(&mut host, request, Some(scope), Some(only)).await;
                     } else {
-                        let fill = LoginFillAsk { name, usernames, approved };
+                        let fill = LoginFillAsk { name, usernames, approved, field };
                         let waiting = SigninRequest {
                             request, workspace, site, project, fill: Some(fill),
                         };

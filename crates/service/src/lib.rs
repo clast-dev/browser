@@ -28,10 +28,10 @@ use clast_browser_engine::{
 use clast_browser_protocol::settings::{self, Key, Setting};
 use clast_browser_protocol::{
     Area, BUILD_ID, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog,
-    DialogKind, ErrorBody, ErrorCode, Joinable, Level, NetworkLog, NetworkRequest, Notice, Op,
-    Outcome, PROTOCOL_MIN, PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity, ResponseBody, Role,
-    ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine,
-    monotonic_now_ms,
+    DialogKind, ErrorBody, ErrorCode, Joinable, Level, LoginField, NetworkLog, NetworkRequest,
+    Notice, Op, Outcome, PROTOCOL_MIN, PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity,
+    ResponseBody, Role, ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted, Usage,
+    WorkspaceEngine, monotonic_now_ms,
 };
 use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{
@@ -5407,8 +5407,13 @@ impl<E: Engine> Service<E> {
             binding,
             site,
             usernames,
+            field,
             ..
         } = bound;
+        let field = match field {
+            clast_browser_engine::LoginField::Password => LoginField::Password,
+            clast_browser_engine::LoginField::Username => LoginField::Username,
+        };
         if usernames.is_empty() {
             let e = format!("no login is saved for {site} in the profile");
             return Err(err(ErrorCode::NoSavedLogin, &e).into());
@@ -5422,7 +5427,7 @@ impl<E: Engine> Service<E> {
             (grant, &name),
             &site,
             project,
-            usernames.clone(),
+            (usernames, field),
             limits,
         )?;
         let (approval, username) = match asked {
@@ -5448,10 +5453,16 @@ impl<E: Engine> Service<E> {
         ws.fill_login(&tab, &binding, &username)
             .await
             .map_err(fail)?;
+        // A username is no secret; only a password is hidden.
+        let value = match field {
+            LoginField::Password => "[secret]".to_owned(),
+            LoginField::Username => username.clone(),
+        };
         Ok(Reply::LoginFilled {
             site,
             username,
-            value: "[secret]".into(),
+            value,
+            field,
         })
     }
 

@@ -177,9 +177,17 @@
     }
   };
   // A username or email field of a saved-login fill, as page_dom.js tests it.
-  const identifier = field => field instanceof HTMLInputElement &&
-    field.type !== 'password' && field.type !== 'hidden' &&
-    (['text', 'email', 'tel'].includes(field.type) || /\b(username|email)\b/.test(field.autocomplete));
+  const identifier = field => {
+    if (!(field instanceof HTMLInputElement) || field.disabled) return false;
+    if (/\b(username|email)\b/.test(field.autocomplete)) {
+      return field.type !== 'password' && field.type !== 'hidden';
+    }
+    if (field.type === 'email') return true;
+    if (field.type !== 'text' && field.type !== 'tel') return false;
+    const form = field.form ?? field.closest('form');
+    if (form?.querySelector('input[type=password]')) return true;
+    return /user|login|email|account|identifier/i.test(`${field.name} ${field.id} ${field.autocomplete}`);
+  };
   // The kind of field a saved-login fill can bind, or none.
   const kindOf = field => {
     if (field instanceof HTMLInputElement && field.type === 'password') return 'password';

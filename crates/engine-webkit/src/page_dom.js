@@ -39,14 +39,20 @@
 	const instantScroll = { block: 'nearest', inline: 'nearest', behavior: 'instant' };
 
 	const isPassword = (node) => node instanceof HTMLInputElement && node.type === 'password';
-	// A username or email field of a saved-login fill: a text, email or tel
-	// input, or any other visible-type input that says it takes a username
-	// or email. The sign-in bridge applies the same test.
-	const isIdentifier = (node) =>
-		node instanceof HTMLInputElement &&
-		node.type !== 'password' &&
-		node.type !== 'hidden' &&
-		(['text', 'email', 'tel'].includes(node.type) || /\b(username|email)\b/.test(node.autocomplete));
+	// A username or email field of a saved-login fill: one that says it takes
+	// a username or email (autocomplete), an email input, a text or tel input
+	// in a form that also has a password field, or a text or tel input whose
+	// name, id or autocomplete hint reads like an identifier. A search box or
+	// comment field is none. The sign-in bridge applies the same test.
+	const isIdentifier = (node) => {
+		if (!(node instanceof HTMLInputElement) || node.disabled) return false;
+		if (/\b(username|email)\b/.test(node.autocomplete)) return node.type !== 'password' && node.type !== 'hidden';
+		if (node.type === 'email') return true;
+		if (node.type !== 'text' && node.type !== 'tel') return false;
+		const form = node.form ?? node.closest('form');
+		if (form?.querySelector('input[type=password]')) return true;
+		return /user|login|email|account|identifier/i.test(`${node.name} ${node.id} ${node.autocomplete}`);
+	};
 
 	function pruneRefs() {
 		for (const [ref, node] of state.nodes) {

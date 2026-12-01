@@ -27,7 +27,8 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use clast_browser_protocol::{
-    ErrorBody, ErrorCode, Event, JoinEnd, SigninEntry, SigninKind, SigninScope, SiteCookie,
+    ErrorBody, ErrorCode, Event, JoinEnd, LoginField, SigninEntry, SigninKind, SigninScope,
+    SiteCookie,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -340,7 +341,7 @@ impl Signins {
         (grant, name): (&str, &str),
         site: &str,
         project: Option<String>,
-        usernames: Vec<String>,
+        (usernames, field): (Vec<String>, LoginField),
         limits: (Duration, Duration),
     ) -> Result<Asking<'_>, ErrorBody> {
         check_login_site(site)?;
@@ -401,6 +402,7 @@ impl Signins {
                 project,
                 approved: approved.map(|(_, scope)| scope),
                 usernames,
+                field,
             },
         );
         Ok(Asking::Waiting(Waiting {
@@ -957,7 +959,14 @@ mod tests {
         let _waiting = signins.ask("w1", site, None, LIMITS).unwrap();
         approve_site(&signins, false);
         let asked = signins
-            .ask_login("w1", ("g1", "agent"), site, None, logins(), LIMITS)
+            .ask_login(
+                "w1",
+                ("g1", "agent"),
+                site,
+                None,
+                (logins(), LoginField::Password),
+                LIMITS,
+            )
             .unwrap();
         assert!(matches!(asked, Asking::Waiting(_)), "a site approval");
         approve_site(&signins, true);
@@ -965,11 +974,25 @@ mod tests {
         // The fill's approval covers a fill of its grant, one login, no
         // prompt; a site sign-in of the same workspace still asks.
         let covered = signins
-            .ask_login("w1", ("g1", "agent"), site, None, logins(), LIMITS)
+            .ask_login(
+                "w1",
+                ("g1", "agent"),
+                site,
+                None,
+                (logins(), LoginField::Password),
+                LIMITS,
+            )
             .unwrap();
         assert!(matches!(covered, Asking::Covered(..)));
         let other_grant = signins
-            .ask_login("w1", ("g2", "agent"), site, None, logins(), LIMITS)
+            .ask_login(
+                "w1",
+                ("g2", "agent"),
+                site,
+                None,
+                (logins(), LoginField::Password),
+                LIMITS,
+            )
             .unwrap();
         assert!(matches!(other_grant, Asking::Waiting(_)));
         drop(other_grant);

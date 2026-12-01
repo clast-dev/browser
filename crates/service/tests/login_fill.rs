@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use clast_browser_engine::fake::{FakeLogins, LoginEngine};
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, JoinEnd, JoinScope, LoginFill, ProfileHost, SigninKind, SigninScope,
-    Subscription, Tab, WorkspaceGrant,
+    Client, ErrorCode, Event, JoinEnd, JoinScope, LoginField, LoginFill, ProfileHost, SigninKind,
+    SigninScope, Subscription, Tab, WorkspaceGrant,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -211,6 +211,7 @@ struct Asked {
     project: Option<String>,
     approved: Option<SigninScope>,
     usernames: Vec<String>,
+    field: LoginField,
 }
 
 async fn asked(profile: &mut ProfileHost) -> Asked {
@@ -224,6 +225,7 @@ async fn asked(profile: &mut ProfileHost) -> Asked {
             project,
             approved,
             usernames,
+            field,
         } => Asked {
             request,
             workspace,
@@ -233,6 +235,7 @@ async fn asked(profile: &mut ProfileHost) -> Asked {
             project,
             approved,
             usernames,
+            field,
         },
         other => panic!("expected a login fill request, got {other:?}"),
     }
@@ -465,7 +468,10 @@ async fn an_identifier_first_sign_in_fills_the_same_login_on_both_steps_and_asks
     let (client, first) = done(filling).await;
     agent.client = client;
     let first = first.unwrap();
-    assert_eq!((&*first.username, &*first.value), ("grace", "[secret]"));
+    assert_eq!(
+        (first.field, &*first.username, &*first.value),
+        (LoginField::Username, "grace", "grace")
+    );
     assert_eq!(env.logins.filled_usernames(), ["grace"]);
     assert!(env.logins.filled().is_empty(), "no password on step 1");
 
@@ -873,13 +879,16 @@ async fn this_time_ends_once_no_connection_held_the_grant_for_the_idle_limit() {
 #[tokio::test]
 async fn the_password_appears_in_no_reply_event_snapshot_journal_or_listing() {
     let env = start().await;
+    // The username step, then a covered password step.
+    env.logins.set_username_field(true);
     let mut window = env.window().await;
-    let agent = window.agent(&env).await;
+    let mut agent = window.agent(&env).await;
     let mut watcher = env.client(&agent.token).await.subscribe().await.unwrap();
 
     let mut seen = String::new();
     let filling = fill(agent.client, &agent.tab, &agent.field);
     let ask = asked(&mut window.profile).await;
+    assert_eq!(ask.field, LoginField::Username);
     seen += &format!("{ask:?}");
     window
         .profile
@@ -888,10 +897,27 @@ async fn the_password_appears_in_no_reply_event_snapshot_journal_or_listing() {
         .unwrap();
     let end = next(&mut window.profile).await;
     seen += &serde_json::to_string(&end).unwrap();
-    let (mut client, filled) = done(filling).await;
+    let (client, filled) = done(filling).await;
+    agent.client = client;
     let filled = filled.unwrap();
-    assert_eq!(filled.value, "[secret]");
+    assert_eq!(
+        (filled.field, &*filled.value),
+        (LoginField::Username, "ada")
+    );
     seen += &format!("{filled:?}");
+    assert!(env.logins.filled().is_empty());
+    to_password_page(&env, &mut agent, "password").await;
+    let filled = agent
+        .client
+        .fill_login(&agent.tab, &agent.field)
+        .await
+        .unwrap();
+    assert_eq!(
+        (filled.field, &*filled.value),
+        (LoginField::Password, "[secret]")
+    );
+    seen += &format!("{filled:?}");
+    let mut client = agent.client;
     assert_eq!(env.logins.filled(), [("ada".into(), ADA.into())]);
 
     let snapshot = client.snapshot(&agent.tab).await.unwrap();
