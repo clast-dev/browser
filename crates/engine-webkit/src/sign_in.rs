@@ -6,7 +6,9 @@
 //! reaches the service or its agents. [`fill_login`] puts a saved login
 //! into the page from that same world.
 
+use std::cell::RefCell;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use clast_browser_engine::{LoginField, Result, TabId};
 use objc2::rc::Retained;
@@ -68,6 +70,9 @@ pub struct LoginForm {
     pub page: String,
     /// False once the form went away, as after a single-page app signed in.
     pub shown: bool,
+    /// A password field still shows, usable or not. A sign-in that keeps
+    /// its address has finished once none does (#149).
+    pub password_field: bool,
 }
 
 /// What a tab's sign-in script reports to the app.
@@ -99,12 +104,60 @@ enum Report {
     Form {
         page: String,
         shown: bool,
+        password: bool,
     },
+    /// The username of a two-step sign-in's first step.
+    Identifier { username: String },
 }
+
+/// How long a two-step sign-in's username waits for its password step.
+const FIRST_STEP_KEPT: Duration = Duration::from_secs(10 * 60);
 
 pub(super) struct SignInState {
     tab: TabId,
     logins: broadcast::WeakSender<(TabId, LoginEvent)>,
+    /// The tab's last first step (#149). It stays in this process, as the
+    /// sign-in does.
+    first_step: RefCell<Option<FirstStep>>,
+}
+
+/// The username a person typed on a two-step sign-in's first step.
+struct FirstStep {
+    origin: String,
+    username: String,
+    at: Instant,
+    /// The password page that used it, once one did.
+    used_on: Option<String>,
+}
+
+impl SignInState {
+    /// The username for a sign-in on `origin`'s `page` whose form had none:
+    /// the first step's on the same origin, if recent. It serves one
+    /// password page, retries there included, and no later sign-in.
+    fn first_step_username(&self, origin: &str, page: &str) -> Option<String> {
+        let mut first_step = self.first_step.borrow_mut();
+        let step = first_step.as_mut().filter(|step| {
+            step.origin == origin
+                && step.at.elapsed() < FIRST_STEP_KEPT
+                && step.used_on.as_deref().is_none_or(|used| used == page)
+        })?;
+        step.used_on = Some(page.to_owned());
+        Some(step.username.clone())
+    }
+
+    /// Forget the first step once its flow is over: a sign-in names an
+    /// account itself, or the tab left the password page that used it.
+    /// A password page that hides its form while it checks keeps it, so a
+    /// retry there still names the account.
+    fn end_first_step(&self, page: &str, named: bool) {
+        let mut first_step = self.first_step.borrow_mut();
+        let over = first_step
+            .as_ref()
+            .is_some_and(|step| named || step.used_on.as_deref().is_some_and(|used| used != page));
+        if over {
+            *first_step = None;
+        }
+    }
 }
 
 define_class!(
@@ -142,22 +195,47 @@ define_class!(
                     origin.port(),
                 )
             };
+            let state = self.ivars();
             let event = match report {
                 Report::SignIn {
                     username,
                     password,
                     page,
                 } => LoginEvent::SignedIn(SignIn {
+                    username: if username.is_empty() {
+                        state
+                            .first_step_username(&origin, &page)
+                            .unwrap_or_default()
+                    } else {
+                        state.end_first_step(&page, true);
+                        username
+                    },
                     origin,
-                    username,
                     password: Password(password),
                     page,
                 }),
-                Report::Form { page, shown } => LoginEvent::Form(LoginForm {
-                    origin,
+                Report::Form {
                     page,
                     shown,
-                }),
+                    password,
+                } => {
+                    state.end_first_step(&page, false);
+                    LoginEvent::Form(LoginForm {
+                        origin,
+                        page,
+                        shown,
+                        password_field: password,
+                    })
+                }
+                Report::Identifier { username } => {
+                    *state.first_step.borrow_mut() = Some(FirstStep {
+                        origin,
+                        username,
+                        at: Instant::now(),
+                        used_on: None,
+                    });
+                    return;
+                }
             };
             if let Some(logins) = self.ivars().logins.upgrade() {
                 let _ = logins.send((self.ivars().tab.clone(), event));
@@ -175,7 +253,11 @@ impl SignInHandler {
         logins: broadcast::WeakSender<(TabId, LoginEvent)>,
     ) {
         let mtm = config.mtm();
-        let this = Self::alloc(mtm).set_ivars(SignInState { tab, logins });
+        let this = Self::alloc(mtm).set_ivars(SignInState {
+            tab,
+            logins,
+            first_step: RefCell::new(None),
+        });
         // SAFETY: the configuration is being built on the AppKit thread. The
         // script and its handler live in a world of their own, in the main
         // frame only; the controller retains the handler.

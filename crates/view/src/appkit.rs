@@ -442,14 +442,19 @@ async fn relay_logins(
         };
         if let LoginEvent::Form(form) = &event {
             // Each document reports on load that it shows no form; that
-            // matters only to withdraw a form an earlier one showed.
-            if form.shown {
+            // matters only to withdraw a form or a password field an
+            // earlier report showed.
+            if form.shown || form.password_field {
                 showing.insert(page.clone());
             } else if !showing.remove(&page) {
                 continue;
             }
             // A newer form report for the page replaces a waiting one.
             early.retain(|(waiting, ..)| *waiting != page);
+        } else {
+            // A sign-in had a password field, even one that came and went
+            // between two form reports: the next "no form" report counts.
+            showing.insert(page.clone());
         }
         let Some(tab) = hosted.service_tab(&page).map(Tab) else {
             if let LoginEvent::Form(form) = event {

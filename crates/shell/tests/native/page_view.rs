@@ -504,6 +504,22 @@ async fn serve_fixtures() -> Fixtures {
                     }
                     Some("/b") => "<!doctype html><title>Page B</title><h1>Page B</h1>",
                     Some("/sign-in") => include_str!("../../../../fixtures/sign-in.html"),
+                    // A single-page sign-in that keeps its address: it shows
+                    // no form for 600 ms while it checks, then the right
+                    // password replaces the form, a wrong one renders it anew.
+                    Some("/sign-in-in-place") => concat!(
+                        "<!doctype html><title>Sign in here</title><main id='app'></main>",
+                        "<script>const form = () => { app.innerHTML = ",
+                        "\"<form><input aria-label='Email' type='email' autocomplete='username'>",
+                        "<input aria-label='Password' type='password'>",
+                        "<button>Sign in</button></form><p id='note'></p>\"; ",
+                        "app.querySelector('form').onsubmit = event => { event.preventDefault(); ",
+                        "const right = app.querySelector('[type=password]').value === 'hunter2'; ",
+                        "app.innerHTML = '<p>Checking</p>'; ",
+                        "setTimeout(() => { if (right) app.innerHTML = '<h1>Welcome</h1>'; ",
+                        "else { form(); note.textContent = 'Wrong password'; } }, 600); }; }; ",
+                        "form();</script>",
+                    ),
                     // One flat pad at the viewport's origin that counts its clicks.
                     Some("/pad") => concat!(
                         "<!doctype html><title>Pad</title><style>body { margin: 0 } ",
@@ -1467,6 +1483,109 @@ async fn a_sign_in_offers_to_save_the_login(
     })
     .await;
     println!("ok a_sign_in_offers_to_save_the_login");
+}
+
+/// #149: a sign-in that keeps its address offers to save once its form is
+/// gone; a rejected password that renders the form anew offers nothing.
+async fn a_sign_in_that_keeps_its_address_offers_once_the_form_goes(
+    cx: &mut AsyncApp,
+    shell: &Entity<Shell>,
+    fixtures: &Fixtures,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let token = cx.read_entity(shell, |shell, _| {
+        shell.workspace_token().unwrap().to_owned()
+    });
+    let store = LoginStore::marked(&format!(
+        "clast-browser check {} sign-in in place",
+        std::process::id()
+    ));
+    shell.update(cx, |shell, _| shell.use_login_store(store.clone()));
+    let url = fixtures.url("sign-in-in-place");
+    let opening = url.clone();
+    let (agent, tab) = runtime
+        .spawn(async move {
+            let mut agent = Client::connect(socket, &token).await.unwrap();
+            let tab = agent.open_tab(Some(&opening)).await.unwrap();
+            agent.select_tab(&tab).await.unwrap();
+            (agent, tab)
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the in-place sign-in page to show", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let active = shell.frame().active()?;
+            (active.tab == tab && active.title == "Sign in here").then_some(())
+        })
+    })
+    .await;
+    let attempt = |agent: Client, password: &'static str| {
+        let target = tab.clone();
+        runtime.spawn(async move {
+            let mut agent = agent;
+            let snapshot = agent.snapshot(&target).await.unwrap();
+            let email = snapshot_ref(&snapshot, "textbox \"Email\"").to_owned();
+            let field = snapshot_ref(&snapshot, "textbox \"Password\"").to_owned();
+            agent
+                .fill(&target, &email, "ada@example.com")
+                .await
+                .unwrap();
+            agent.fill(&target, &field, password).await.unwrap();
+            agent.press(&target, Some(&field), "Enter").await.unwrap();
+            // The page answers after 600 ms.
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let text = agent.snapshot(&target).await.unwrap().content.text;
+            (agent, text)
+        })
+    };
+    let (agent, text) = attempt(agent, "wrong").await.unwrap();
+    assert!(text.contains("Wrong password"), "{text}");
+    cx.background_executor()
+        .timer(Duration::from_millis(2500))
+        .await;
+    assert_eq!(
+        cx.read_entity(shell, |shell, _| shell.save_offer()),
+        None,
+        "a rejected password offers nothing, also after a pause without a form"
+    );
+    let (mut agent, text) = attempt(agent, "hunter2").await.unwrap();
+    assert!(text.contains("Welcome"), "{text}");
+    let question = wait_for(cx, "the offer once the form is gone", |cx| {
+        cx.read_entity(shell, |shell, _| shell.save_offer())
+    })
+    .await;
+    assert!(question.contains("for ada@example.com"), "{question}");
+    assert_eq!(
+        cx.read_entity(shell, |shell, _| shell
+            .frame()
+            .active()
+            .unwrap()
+            .url
+            .clone()),
+        url,
+        "the address never changed"
+    );
+    shell.update(cx, |shell, cx| shell.decline_save_offer(cx));
+    assert_eq!(store.list().unwrap(), Vec::new());
+    shell.update(cx, |shell, _| shell.use_login_store(LoginStore::shell()));
+    let closing = tab.clone();
+    runtime
+        .spawn(async move { agent.close_tab(&closing).await.unwrap() })
+        .await
+        .unwrap();
+    wait_for(cx, "the in-place sign-in tab to close", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            shell
+                .frame()
+                .tabs()
+                .iter()
+                .all(|t| t.tab != tab)
+                .then_some(())
+        })
+    })
+    .await;
+    println!("ok a_sign_in_that_keeps_its_address_offers_once_the_form_goes");
 }
 
 struct FixtureKey;
@@ -3040,6 +3159,14 @@ async fn check_shell_page(
     sidebar_collapses_to_a_rail(cx, window, &shell).await;
     a_sign_in_offers_to_save_the_login(cx, window, &shell, &fixtures, socket.clone(), runtime)
         .await;
+    a_sign_in_that_keeps_its_address_offers_once_the_form_goes(
+        cx,
+        &shell,
+        &fixtures,
+        socket.clone(),
+        runtime,
+    )
+    .await;
     a_login_form_offers_saved_logins(cx, window, &shell, &fixtures, socket.clone(), runtime).await;
     claimed_notes_show_their_holder(cx, window, &shell, socket.clone(), runtime).await;
     agent_cursor_follows_the_agents_pointer(cx, window, &shell, &fixtures, socket.clone(), runtime)

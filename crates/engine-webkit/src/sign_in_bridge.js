@@ -61,20 +61,56 @@
     chosen,
   )?.value ?? '';
 
-  const report = scope => {
-    const chosen = scope && password(scope);
-    if (!chosen) return;
-    // `page` lets the app wait for the page to move on, its sign of success.
-    const message = JSON.stringify({
-      kind: 'sign-in',
-      username: username(scope, chosen),
-      password: chosen.value,
-      page: location.href,
-    });
+  // The first step of a two-step sign-in (#149): a username the person
+  // typed into a form with no password field. The app keeps it for the
+  // password step, whose form has no username.
+  // A form that mounts both steps up front keeps its password field hidden
+  // on the first. Only a field that names itself the username, or a form
+  // whose button moves on to a sign-in, is a first step: a newsletter
+  // signup's email is not.
+  const STEP = /next|continue|weiter|sign\s*in|log\s*in|anmelden/i;
+  // A form's controls include buttons tied to it by their `form` attribute.
+  const stepButton = scope => (scope instanceof HTMLFormElement
+    ? [...scope.elements]
+    : [...scope.querySelectorAll('button, input[type=submit]')])
+    .filter(control => control.matches('button, input[type=submit]'))
+    .some(button => STEP.test(button.textContent || button.value || ''));
+  const firstStep = scope => {
+    const fields = inputs(scope);
+    if (fields.some(field => secret(field) && visible(field))) return '';
+    const field = fields.find(field => !secret(field) && visible(field) && filled(field) &&
+      typed.get(field) === field.value && identifier(field));
+    if (!field) return '';
+    return /\busername\b/.test(field.autocomplete) || stepButton(scope) ? field.value : '';
+  };
+
+  const send = message => {
     const now = Date.now();
     if (message === last.message && now - last.at < ATTEMPT_MS) return;
     last = { message, at: now };
     handler.postMessage(message);
+  };
+
+  const report = scope => {
+    if (!scope) return;
+    const chosen = password(scope);
+    if (!chosen) {
+      const user = firstStep(scope);
+      if (user) send(JSON.stringify({ kind: 'identifier', username: user, page: location.href }));
+      return;
+    }
+    // A password prompt that goes away before the next check still gets a
+    // form report after it, which the app waits for at the same address.
+    watchRoot(chosen.getRootNode());
+    present = null;
+    later();
+    // `page` lets the app wait for the page to move on, its sign of success.
+    send(JSON.stringify({
+      kind: 'sign-in',
+      username: username(scope, chosen),
+      password: chosen.value,
+      page: location.href,
+    }));
   };
 
   const scopeOf = element => element.form ?? element.closest('form') ?? element.getRootNode();
@@ -129,14 +165,25 @@
   // view in and out, and again when the page's address changes while it
   // shows: the app offers it on that page. The first report also withdraws
   // an offer the previous document at the same address left.
+  // `password` also counts a disabled or read-only password field, as while
+  // a page submits: a sign-in that keeps its address has finished only once
+  // no password field shows (#149).
   let shown = null;
+  let present = null;
+  // Shadow roots a sign-in happened in.
+  const roots = new Set();
   let page = '';
   const look = () => {
     const now = Boolean(fillable());
-    if (now !== shown || (now && location.href !== page)) {
-      handler.postMessage(JSON.stringify({ kind: 'form', page: location.href, shown: now }));
+    const field = [document, ...roots].some(root => [...root.querySelectorAll('input')]
+      .some(input => secret(input) && visible(input)));
+    if (now !== shown || field !== present || (now && location.href !== page)) {
+      handler.postMessage(JSON.stringify({
+        kind: 'form', page: location.href, shown: now, password: field,
+      }));
     }
     shown = now;
+    present = field;
     page = location.href;
   };
   // At most one check per 250 ms: a page that changes its DOM all the time
@@ -158,12 +205,21 @@
     shown = null;
     look();
   }, true);
-  new MutationObserver(later).observe(document, {
+  const watched = {
     subtree: true,
     childList: true,
     attributes: true,
     attributeFilter: ['type', 'hidden', 'style', 'class', 'disabled', 'readonly', 'autocomplete'],
-  });
+  };
+  const observer = new MutationObserver(later);
+  observer.observe(document, watched);
+  // A sign-in in a shadow root: its password field counts too, so its
+  // removal there reports (#149).
+  const watchRoot = root => {
+    if (!(root instanceof ShadowRoot) || roots.has(root)) return;
+    roots.add(root);
+    observer.observe(root, watched);
+  };
 
   // Fill a saved login into the form, which the person chose in the app.
   // The value counts as their own input, so submitting it offers nothing

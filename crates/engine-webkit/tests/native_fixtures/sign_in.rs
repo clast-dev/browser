@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::{Chord, Context, Engine, TabId};
 use clast_browser_engine_webkit::{
-    Filled, LoginEvent, LoginForm, Password, SignIn, WebKitEngine, fill_login,
+    Filled, LoginEvent, LoginForm, Password, SignIn, WebKitContext, WebKitEngine, fill_login,
 };
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
@@ -154,6 +154,105 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         assert_eq!(sign_in.username, format!("{prefix}@example.com"));
         assert_eq!(sign_in.password, Password(password.into()));
     }
+    // The shadow root's password field counts as shown: removing the one in
+    // the document reports nothing gone, removing the shadow form does.
+    while next_form(run_loop, &mut sign_ins).is_some() {}
+    eval(
+        run_loop,
+        &view,
+        "document.querySelectorAll('[form=outside]').forEach(field => field.remove()); 'ok'",
+    );
+    assert!(
+        next_form(run_loop, &mut sign_ins).is_none_or(|(_, form)| form.password_field),
+        "the shadow root's password field still shows"
+    );
+    eval(
+        run_loop,
+        &view,
+        "document.querySelector('shadow-login').shadowRoot.querySelector('form').remove(); 'ok'",
+    );
+    let (_, shadow_gone) =
+        next_form(run_loop, &mut sign_ins).expect("the shadow form was reported gone");
+    assert!(!shadow_gone.password_field);
+
+    // A two-step sign-in reports the first step's username with the second
+    // step's password (#149). An email that is no first step, such as a
+    // newsletter's, is never carried.
+    let step = |page: Option<&str>, label: &'static str, value: &'static str| {
+        enter(
+            runtime,
+            run_loop,
+            &context,
+            &tab,
+            page.map(fixture_url),
+            label,
+            value,
+        );
+    };
+    step(
+        Some("sign-in-newsletter.html"),
+        "Newsletter email",
+        "news@example.com",
+    );
+    assert_eq!(next(run_loop, &mut sign_ins), None, "an email alone");
+    step(Some("sign-in-step-2.html"), "Password", "orphan1");
+    let (_, orphan) = next(run_loop, &mut sign_ins).expect("the password step was reported");
+    assert_eq!(orphan.username, "", "a newsletter email is no username");
+
+    step(Some("sign-in-step-1.html"), "Email", "step@example.com");
+    assert_eq!(next(run_loop, &mut sign_ins), None, "a username alone");
+    step(None, "Password", "second1");
+    let (_, second) = next(run_loop, &mut sign_ins).expect("the second step was reported");
+    assert_eq!(second.username, "step@example.com");
+    assert_eq!(second.password, Password("second1".into()));
+    assert_eq!(second.page, fixture_url("sign-in-step-2.html"));
+    // A retry on the same password page keeps it, also after the page hid
+    // its form while it checked; another page does not.
+    eval(run_loop, &view, "second.hidden = true; 'ok'");
+    let (_, checking) = next_form(run_loop, &mut sign_ins).expect("the hidden form");
+    assert!(!checking.password_field);
+    eval(run_loop, &view, "second.hidden = false; 'ok'");
+    step(None, "Password", "second2");
+    let (_, retry) = next(run_loop, &mut sign_ins).expect("the retry was reported");
+    assert_eq!(retry.username, "step@example.com");
+    let again = format!("{}?again", fixture_url("sign-in-step-2.html"));
+    enter(
+        runtime,
+        run_loop,
+        &context,
+        &tab,
+        Some(again),
+        "Password",
+        "second3",
+    );
+    let (_, later) = next(run_loop, &mut sign_ins).expect("the later page was reported");
+    assert_eq!(later.username, "", "one password page uses the first step");
+
+    // One form with both steps, its password field hidden on the first.
+    step(Some("sign-in-combined.html"), "Email", "both@example.com");
+    assert_eq!(next(run_loop, &mut sign_ins), None, "the first step alone");
+    step(None, "Password", "combined1");
+    let (_, combined) = next(run_loop, &mut sign_ins).expect("the combined form was reported");
+    assert_eq!(combined.username, "both@example.com");
+    assert_eq!(combined.password, Password("combined1".into()));
+    // Once the tab left the password page, a later password-only sign-in
+    // on the site, as a remembered-account page, names no account.
+    eval(run_loop, &view, "both.remove(); 'ok'");
+    let (_, finished) = next_form(run_loop, &mut sign_ins).expect("the finished form");
+    assert!(!finished.password_field);
+    step(Some("sign-in-step-2.html"), "Password", "remembered1");
+    let (_, remembered) = next(run_loop, &mut sign_ins).expect("the remembered sign-in");
+    assert_eq!(remembered.username, "", "a finished flow carries nothing");
+
+    // A Next button outside the first step's form, tied by `form`, counts.
+    step(
+        Some("sign-in-step-1-outside.html"),
+        "Email",
+        "outside@example.com",
+    );
+    step(None, "Password", "outside1");
+    let (_, outside) = next(run_loop, &mut sign_ins).expect("the outside-button flow");
+    assert_eq!(outside.username, "outside@example.com");
     println!("a_persons_sign_in_reaches_the_app passed");
 
     // A shown login form is reported once. The app fills a saved login into
@@ -176,6 +275,7 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
             origin: "file://".into(),
             page: fixture_url("sign-in.html"),
             shown: true,
+            password_field: true,
         }
     );
     assert_eq!(next_form(run_loop, &mut logins), None);
@@ -216,9 +316,29 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     eval(run_loop, &view, "login.hidden = true; 'ok'");
     let (_, gone) = next_form(run_loop, &mut logins).expect("the form was reported gone");
     assert!(!gone.shown);
+    assert!(!gone.password_field);
     eval(run_loop, &view, "login.hidden = false; 'ok'");
     let (_, back) = next_form(run_loop, &mut logins).expect("the form was reported again");
     assert!(back.shown);
+    assert!(back.password_field);
+
+    // A page that disables its form while it submits leaves nothing to
+    // fill, but its password field still shows (#149).
+    eval(
+        run_loop,
+        &view,
+        "document.querySelector('[type=password]').disabled = true; 'ok'",
+    );
+    let (_, busy) = next_form(run_loop, &mut logins).expect("the disabled form was reported");
+    assert!(!busy.shown);
+    assert!(busy.password_field);
+    eval(
+        run_loop,
+        &view,
+        "document.querySelector('[type=password]').disabled = false; 'ok'",
+    );
+    let (_, again) = next_form(run_loop, &mut logins).expect("the enabled form was reported");
+    assert!(again.shown);
 
     // A new address while the form shows is reported with the form.
     eval(run_loop, &view, "location.hash = 'step-2'; 'ok'");
@@ -247,7 +367,9 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         &view,
         &format!("clearInterval(busy); {password}.readOnly = true; login.hidden = false; 'ok'"),
     );
-    assert_eq!(next_form(run_loop, &mut logins), None);
+    let (_, read_only) = next_form(run_loop, &mut logins).expect("the shown field was reported");
+    assert!(!read_only.shown);
+    assert!(read_only.password_field);
     eval(
         run_loop,
         &view,
@@ -422,4 +544,38 @@ fn fill(run_loop: &NSRunLoop, view: &WKWebView, origin: &str) -> Filled {
         pump(run_loop);
     }
     panic!("the fill did not finish");
+}
+
+/// Opens `page` when given, waits for the field labelled `label`, fills
+/// `value` into it and presses Enter there.
+fn enter(
+    runtime: &Runtime,
+    run_loop: &NSRunLoop,
+    context: &Arc<WebKitContext>,
+    tab: &TabId,
+    page: Option<String>,
+    label: &'static str,
+    value: &'static str,
+) {
+    let (shared, tab) = (context.clone(), tab.clone());
+    run_on_worker(runtime, run_loop, async move {
+        if let Some(page) = page {
+            shared.navigate(&tab, &page).await.unwrap();
+        }
+        let quoted = format!("\"{label}\"");
+        let mut text = String::new();
+        for _ in 0..100 {
+            text = shared.snapshot(&tab).await.unwrap().text;
+            if text.contains(&quoted) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let field = ref_of(text.lines().find(|line| line.contains(&quoted)).unwrap()).to_owned();
+        shared.fill(&tab, &field, value).await.unwrap();
+        shared
+            .press(&tab, Some(&field), &"Enter".parse::<Chord>().unwrap())
+            .await
+            .unwrap();
+    });
 }
