@@ -42,7 +42,7 @@ pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdenti
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
 pub use clast_browser_protocol::{
-    CookieSameSite, SigninEntry, SigninKind, SigninScope, SiteCookie,
+    CookieSameSite, LoginField, SigninEntry, SigninKind, SigninScope, SiteCookie,
 };
 pub use clast_browser_protocol::{
     DRIVE_KEYS, DriveInput, FrameFormat, MAX_DRIVE_SCALE, Popup, PopupOption,
@@ -277,13 +277,15 @@ pub struct SiteSignin {
 }
 
 /// What [`Client::fill_login`] filled: the saved login `username` of
-/// `site`. `value` is always `[secret]`: the password never reaches the
+/// `site` into a `field`. `value` is `[secret]` for a password field and
+/// the username for a username field: the password never reaches the
 /// service or the agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginFill {
     pub site: String,
     pub username: String,
     pub value: String,
+    pub field: LoginField,
 }
 
 /// An approved join from [`Client::request_join`]: connect with `token`.
@@ -1314,7 +1316,8 @@ impl Client {
     /// into the password field behind `r`, in the person's browser, and
     /// waits for the person's approval when the first fill for the site, or
     /// several saved logins, ask for one (at most about 60 s). The password
-    /// stays in the Keychain and the host: the reply shows `[secret]`. A
+    /// stays in the Keychain and the host: the reply shows `[secret]` for a
+    /// password field and the username for a username field. A
     /// page that navigated, or replaced the field, meanwhile answers
     /// [`ErrorCode::StaleRef`] and nothing is filled.
     pub async fn fill_login(&mut self, tab: &Tab, r: &str) -> Result<LoginFill> {
@@ -1327,10 +1330,12 @@ impl Client {
                 site,
                 username,
                 value,
+                field,
             } => Ok(LoginFill {
                 site,
                 username,
                 value,
+                field,
             }),
             other => Err(unexpected(other)),
         }
@@ -2451,10 +2456,16 @@ pub fn describe_site_signin(site: &str, s: &SiteSignin) -> String {
 /// A saved-login fill as one line for an agent or a person. The MCP adapter
 /// and the CLI both print it. The password is never in it.
 pub fn describe_login_fill(f: &LoginFill) -> String {
-    format!(
-        "filled the saved login {} of {} into the password field; the password stays hidden: {}",
-        f.username, f.site, f.value
-    )
+    match f.field {
+        LoginField::Password => format!(
+            "filled the saved login {} of {} into the password field; the password stays hidden: {}",
+            f.username, f.site, f.value
+        ),
+        LoginField::Username => format!(
+            "filled the username {} of the saved login of {} into the username field; fill_login on the password field of the next page fills the same login",
+            f.username, f.site
+        ),
+    }
 }
 
 /// `e` from a login fill, with what to do next for a code that has advice

@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use clast_browser_engine::{Result, TabId};
+use clast_browser_engine::{LoginField, Result, TabId};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
@@ -274,21 +274,53 @@ pub(crate) fn arm_bind(view: &WKWebView, finish: impl FnOnce(Result<String>) + '
     call_bridge(view, "clastArmBind()", &[], finish);
 }
 
-/// The last step of binding: the origin of the document the bridge took the
-/// field in under `binding`, or an empty string when it took none (the
-/// field is gone, or the origin is opaque).
-pub(crate) fn bound_origin(
-    view: &WKWebView,
-    binding: &str,
-    finish: impl FnOnce(Result<String>) + 'static,
-) {
-    call_bridge(view, "clastBound(binding)", &[("binding", binding)], finish);
+#[derive(Deserialize)]
+struct BoundField {
+    origin: String,
+    field: String,
 }
 
-/// Fill the field bound under `binding` and drop the binding. The login's
-/// password goes to the page in this call and nowhere else. Answers whether
-/// it filled: the field is the same one, still connected, a password field
-/// of a document on `origin`.
+/// The last step of binding: the origin of the document the bridge took the
+/// field in under `binding` and the kind of field it is, or `None` when it
+/// took none (the field is gone, or the origin is opaque).
+pub(crate) fn bound_field(
+    view: &WKWebView,
+    binding: &str,
+    finish: impl FnOnce(Result<Option<(String, LoginField)>>) + 'static,
+) {
+    call_bridge(
+        view,
+        "clastBound(binding)",
+        &[("binding", binding)],
+        move |result| {
+            finish(result.and_then(|json| {
+                if json.is_empty() {
+                    return Ok(None);
+                }
+                let bound: BoundField = serde_json::from_str(&json).map_err(|e| {
+                    crate::page::engine(format!("unexpected bound field {json}: {e}"))
+                })?;
+                let field = match bound.field.as_str() {
+                    "password" => LoginField::Password,
+                    "username" => LoginField::Username,
+                    other => {
+                        return Err(crate::page::engine(format!(
+                            "unexpected field kind {other}"
+                        )));
+                    }
+                };
+                Ok(Some((bound.origin, field)))
+            }));
+        },
+    );
+}
+
+/// Fill the field bound under `binding` and drop the binding: the login's
+/// password into a password field (with the username into the form's
+/// username field), only the username into a username field, whose call
+/// carries an empty `password`. The password goes to the page in this call
+/// and nowhere else. Answers whether it filled: the field is the same one,
+/// still connected, of the bound kind, in a document on `origin`.
 pub(crate) fn fill_bound(
     view: &WKWebView,
     (binding, origin): (&str, &str),

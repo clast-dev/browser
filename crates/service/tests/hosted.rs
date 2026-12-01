@@ -2984,6 +2984,7 @@ async fn login_window(env: &Env, caps: &[&str]) -> LoginWindow {
                     origin: "https://example.test".into(),
                     site: "example.test".into(),
                     usernames: vec!["ada".into()],
+                    field: Default::default(),
                 },
                 _ => HostResult::Done,
             };

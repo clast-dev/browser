@@ -20,8 +20,8 @@ mod unthrottle;
 
 use clast_browser_engine::{
     Area, Capability, Chord, Context, Described, Dialog, Engine, EngineError, Located,
-    LoginBinding, MarkerPlacement, MarkerTarget, PageSnapshot, Result, Screenshot, SelectedOption,
-    TabEvent, TabId, TabInfo,
+    LoginBinding, LoginField, MarkerPlacement, MarkerTarget, PageSnapshot, Result, Screenshot,
+    SelectedOption, TabEvent, TabId, TabInfo,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -175,10 +175,11 @@ pub struct WebKitContext {
     input_needs_window: AtomicBool,
 }
 
-/// A password field bound for a saved-login fill ([`Context::bind_login`]).
+/// A field bound for a saved-login fill ([`Context::bind_login`]).
 struct Bound {
     tab: TabId,
     origin: String,
+    field: LoginField,
     /// The document's revision when the field was bound.
     revision: u64,
 }
@@ -746,12 +747,13 @@ impl Context for WebKitContext {
         .await
     }
 
-    /// Binds the password field in the sign-in bridge's world and notes the
-    /// tab, origin and document revision it was bound at.
+    /// Binds the password, username or email field in the sign-in bridge's
+    /// world and notes the tab, origin, kind and document revision it was
+    /// bound at.
     async fn bind_login(&self, tab: &TabId, r: &str) -> Result<LoginBinding> {
         let saved = self.saved_logins()?;
         let r = r.to_owned();
-        let (revision, binding, origin) = self
+        let (revision, binding, origin, field) = self
             .on_page(tab, "bind login", move |view, delegate, reply| {
                 let (delegate, revision) = (delegate.clone(), delegate.revision());
                 page::bind_login(view, r.clone(), move |bound| {
@@ -760,7 +762,11 @@ impl Context for WebKitContext {
                         Ok(_) if delegate.revision() != revision => Err(EngineError::StaleRef(r)),
                         other => other,
                     };
-                    let _ = reply.send(bound.map(|(binding, origin)| (revision, binding, origin)));
+                    let _ =
+                        reply
+                            .send(bound.map(|(binding, origin, field)| {
+                                (revision, binding, origin, field)
+                            }));
                 });
             })
             .await?;
@@ -770,6 +776,7 @@ impl Context for WebKitContext {
             let bound = Bound {
                 tab: tab.clone(),
                 origin: origin.clone(),
+                field,
                 revision,
             };
             self.bindings.lock().unwrap().add(binding.clone(), bound);
@@ -779,11 +786,13 @@ impl Context for WebKitContext {
             site: saved.site(&origin),
             usernames,
             origin,
+            field,
         })
     }
 
-    /// Reads the password from the app's store and fills it into the bound
-    /// field only: a changed tab, origin or document, or a field that is no
+    /// Reads the password from the app's store and fills it into a bound
+    /// password field, or fills only the username into a bound username
+    /// field, without reading the password: a changed tab, origin or document, or a field that is no
     /// longer the connected one, fails with [`EngineError::StaleRef`] and
     /// fills nothing. The binding ends with the call.
     async fn fill_login(&self, tab: &TabId, binding: &str, username: &str) -> Result<()> {
@@ -791,9 +800,17 @@ impl Context for WebKitContext {
         let held = self.bindings.lock().unwrap().take(binding, tab);
         let stale = || EngineError::StaleRef(binding.to_owned());
         let held = held.ok_or_else(stale)?;
-        let password = saved
-            .password(&held.origin, username)
-            .ok_or_else(|| EngineError::Engine("the saved login is gone".into()))?;
+        let password = match held.field {
+            LoginField::Password => saved
+                .password(&held.origin, username)
+                .ok_or_else(|| EngineError::Engine("the saved login is gone".into()))?,
+            LoginField::Username => {
+                if !saved.usernames(&held.origin).iter().any(|u| u == username) {
+                    return Err(EngineError::Engine("the saved login is gone".into()));
+                }
+                String::new()
+            }
+        };
         let (windowed, id) = (self.windowed(), tab.clone());
         let (name, username) = (binding.to_owned(), username.to_owned());
         let filled = self
@@ -1042,6 +1059,7 @@ mod tests {
         Bound {
             tab: TabId(tab.into()),
             origin: "https://example.com".into(),
+            field: LoginField::Password,
             revision,
         }
     }

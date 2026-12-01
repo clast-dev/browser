@@ -12,9 +12,9 @@ use tokio::sync::broadcast;
 use crate::{
     Area, Bounds, Capability, Chord, CloseReason, Context, Cookie, CookieCopy, CookieKey,
     Described, Dialog, DialogKind, DriveInput, Driven, EVENT_BUFFER, Engine, EngineError,
-    FrameStream, HeldKey, LoadState, Located, LoginBinding, PageSnapshot, PointFrame, Pointer,
-    Popup, PopupOption, ProcessStats, Result, Screenshot, SelectedOption, StreamFrame, TabEvent,
-    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
+    FrameStream, HeldKey, LoadState, Located, LoginBinding, LoginField, PageSnapshot, PointFrame,
+    Pointer, Popup, PopupOption, ProcessStats, Result, Screenshot, SelectedOption, StreamFrame,
+    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
     UploadFile,
 };
 
@@ -251,12 +251,16 @@ struct Logins {
     saved: Vec<SavedLogin>,
     /// The field is not a password field.
     plain: bool,
+    /// The field is a username field.
+    username: bool,
     /// Bumped when the page replaces the field without navigating.
     field: u64,
     next_binding: u64,
     bound: Vec<(String, Bound)>,
     /// The `(username, password)` pairs the field received.
     filled: Vec<(String, String)>,
+    /// The usernames the field received while it was a username field.
+    filled_usernames: Vec<String>,
 }
 
 struct SavedLogin {
@@ -271,6 +275,7 @@ struct Bound {
     origin: String,
     revision: u64,
     field: u64,
+    kind: LoginField,
 }
 
 impl FakeLogins {
@@ -285,10 +290,29 @@ impl FakeLogins {
         });
     }
 
+    /// Deletes the saved login `username` of `origin`.
+    pub fn remove(&self, origin: &str, username: &str) {
+        lock(&self.0)
+            .saved
+            .retain(|l| l.origin != origin || l.username != username);
+    }
+
     /// Whether the page's field is a password field (it is until a test
     /// says otherwise).
     pub fn set_password_field(&self, password: bool) {
         lock(&self.0).plain = !password;
+    }
+
+    /// Whether the page's field is a username field, as on the first step of
+    /// an identifier-first sign-in (it is a password field until a test says
+    /// otherwise).
+    pub fn set_username_field(&self, username: bool) {
+        lock(&self.0).username = username;
+    }
+
+    /// The usernames a username field received, in order.
+    pub fn filled_usernames(&self) -> Vec<String> {
+        lock(&self.0).filled_usernames.clone()
     }
 
     /// The page replaces its field without navigating.
@@ -850,6 +874,11 @@ impl Context for FakeContext {
             let why = "not a password field".to_owned();
             return Err(EngineError::NotInteractable(r.to_owned(), why));
         }
+        let kind = if st.username {
+            LoginField::Username
+        } else {
+            LoginField::Password
+        };
         let origin = origin_of(&url);
         let matching = st.saved.iter().filter(|l| l.origin == origin);
         let site = matching.clone().next().map(|l| l.site.clone());
@@ -861,6 +890,7 @@ impl Context for FakeContext {
             origin: origin.clone(),
             revision,
             field: st.field,
+            kind,
         };
         st.bound.push((binding.clone(), bound));
         Ok(LoginBinding {
@@ -868,6 +898,7 @@ impl Context for FakeContext {
             site: site.unwrap_or_else(|| origin.clone()),
             origin,
             usernames,
+            field: kind,
         })
     }
 
@@ -886,6 +917,7 @@ impl Context for FakeContext {
             .find(|(id, _)| id == binding)
             .map(|(_, b)| b)
             .ok_or_else(stale)?;
+        let kind = bound.kind;
         let origin = origin_of(&url);
         if bound.tab != tab.0
             || bound.origin != origin
@@ -902,7 +934,10 @@ impl Context for FakeContext {
             .ok_or_else(|| {
                 EngineError::NotInteractable(binding.to_owned(), "no such saved login".into())
             })?;
-        st.filled.push((username.to_owned(), password));
+        match kind {
+            LoginField::Password => st.filled.push((username.to_owned(), password)),
+            LoginField::Username => st.filled_usernames.push(username.to_owned()),
+        }
         Ok(())
     }
 

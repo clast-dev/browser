@@ -1655,35 +1655,54 @@ wrote. Copying never syncs anything back.
 #### Saved-login fill for a joined agent
 
 An agent joined to a window on the person's profile fills a saved login into
-a password field with `fill_login{tab, ref}` (SDK: `Client::fill_login`, MCP
+a password field, or its username into a username or email field, with
+`fill_login{tab, ref}` (SDK: `Client::fill_login`, MCP
 tool `fill_login{tab, ref}`, CLI `clast-browser fill-login TAB REF`). MCP and
 the CLI print who was filled and `[secret]`, and add what to do next to
 `forbidden`, `no_saved_login`, `stale_ref`, `approval_ended` (retry),
 `signin_denied` (do not retry) and `signin_timeout`. The
 password never reaches the service: the reply, `login_filled{site, username,
-value}`, carries the literal `[secret]`, and the journal, events and snapshots
-never hold it. Only a join grant's connection in a profile window may call it;
+value, field?}`, carries the literal `[secret]` for a password field and the
+username for a username field (`field` is `username`, and absent for a
+password), and the journal, events and snapshots never hold the password. Only a join grant's connection in a profile window may call it;
 a workspace token, a host token or any other window answers `forbidden`.
 
 It takes two host calls around one optional prompt. `bind_login{ref}` (hosts
 that declare `fill_login`) resolves the field, which must be a password field
-of the top document, reads the committed origin and document revision itself,
+or a username or email field of the top document: an input whose
+autocomplete is `username` or `email`, a `type=email` input, a text or tel
+input in a form that also has a password field, or a text or tel input whose
+name, id or autocomplete hint matches `user|login|email|account|identifier`.
+A search box or comment field is none and answers `not_interactable`. It reads
+the committed origin and document revision itself,
 remembers the element under an opaque `binding` and answers `login_bound{binding, origin,
-site, usernames}`, the saved logins for the origin and never a password. With
+site, usernames, field?}`, the saved logins for the origin and never a password;
+`field` is `password` (the default when absent) or `username`. With
 none, the agent gets `no_saved_login`. Otherwise the service asks the profile
 host with `login_fill_requested{request, workspace, grant, name, site, project?,
-approved?, usernames}` and the person answers with `answer_login_fill{request,
+approved?, usernames, field?}` (`field` as in `login_bound`; the app tells the
+person a username step fills the username now and the password on the next
+page) and the person answers with `answer_login_fill{request,
 allow, scope?, username?}` (SDK: `ProfileHost::next`, `allow_login_fill`,
-`deny_login_fill`); `login_fill_ended{request, reason}` ends it. Several saved
-logins always ask, even when approved, and `username` must be one of the
-listed ones. A request ends like a site sign-in: `signin_denied`,
+`deny_login_fill`); `login_fill_ended{request, reason}` ends it. With several
+saved logins, `username` must be one of the listed ones. The service
+remembers the username chosen per grant and site while the grant lives. A fill
+of either field kind that a covering approval allows uses it with no prompt
+while it is still saved; with nothing remembered and several logins, it asks,
+even when approved. A project approval remembers per site as well. A request ends like a site sign-in: `signin_denied`,
 `signin_timeout` (60 s), `host_unavailable`, `host_gone`.
 
 Just before filling, the service checks that the grant and the approval still
 hold, then sends `fill_login{binding, username}`. The host rechecks the tab,
 origin and revision and that the bound element is still connected, else
 answers `stale_ref` and fills nothing, and fills the password from the
-Keychain itself. Only the Mac app's profile windows declare `fill_login`. Its
+Keychain itself into a password field, or only the username into a username
+field. The reply is `login_filled{site, username, value, field?}`: `value` is
+the literal `[secret]` for a password and the username for a username field.
+
+On an identifier-first sign-in, call `fill_login` on the username field, then
+on the password field of the next page: the person is asked once and the
+second fill uses the same login. Only the Mac app's profile windows declare `fill_login`. Its
 WebKit snapshots report a password field's value as `[secret]`, filled or
 not, also once the page shows the field as text.
 

@@ -10,8 +10,8 @@ use std::ptr;
 use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::{
-    Area, Capability, Described, EngineError, Located, PageSnapshot, Result, SelectedOption,
-    describe_expression,
+    Area, Capability, Described, EngineError, Located, LoginField, PageSnapshot, Result,
+    SelectedOption, describe_expression,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly, Message as _};
@@ -437,13 +437,14 @@ pub(crate) fn select_option(
     });
 }
 
-/// Binds the password field behind `reference` for a saved-login fill: the
-/// sign-in bridge keeps the field under a fresh binding id. Answers the id
-/// and the origin of the document holding the field.
+/// Binds the password, username or email field behind `reference` for a
+/// saved-login fill: the sign-in bridge keeps the field under a fresh
+/// binding id. Answers the id, the origin of the document holding the field
+/// and the kind of field.
 pub(crate) fn bind_login(
     view: &WKWebView,
     reference: String,
-    finish: impl FnOnce(Result<(String, String)>) + 'static,
+    finish: impl FnOnce(Result<(String, String, LoginField)>) + 'static,
 ) {
     let Some(number) = ref_number(&reference) else {
         finish(Err(EngineError::UnknownRef(reference)));
@@ -479,16 +480,13 @@ pub(crate) fn bind_login(
                 return finish(Err(error));
             }
             let binding = nonce.clone();
-            sign_in::bound_origin(&bound, &binding, move |origin| {
-                finish(origin.and_then(|origin| {
-                    if origin.is_empty() {
-                        Err(EngineError::NotInteractable(
-                            reference,
-                            "the page keeps no password field there".into(),
-                        ))
-                    } else {
-                        Ok((nonce, origin))
-                    }
+            sign_in::bound_field(&bound, &binding, move |bound| {
+                finish(bound.and_then(|bound| match bound {
+                    Some((origin, field)) => Ok((nonce, origin, field)),
+                    None => Err(EngineError::NotInteractable(
+                        reference,
+                        "the page keeps no login field there".into(),
+                    )),
                 }));
             });
         });

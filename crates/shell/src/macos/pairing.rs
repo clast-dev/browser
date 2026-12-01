@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 
 use clast_browser_sdk::{
-    Client, Endpoint, Error, ErrorCode, GrantEntry, JoinScope, Result, SigninEntry, SigninKind,
-    SigninScope,
+    Client, Endpoint, Error, ErrorCode, GrantEntry, JoinScope, LoginField, Result, SigninEntry,
+    SigninKind, SigninScope,
 };
 use gpui::{AnyElement, App, Context, Div, SharedString, div, prelude::*, px};
 use gpui_component::{
@@ -474,10 +474,16 @@ impl Shell {
                         }))
                 }))
         });
-        let title = format!(
-            "{} wants to fill a saved login on {}",
-            fill.name, asking.site
-        );
+        let title = match fill.field {
+            LoginField::Password => format!(
+                "{} wants to fill a saved login on {}",
+                fill.name, asking.site
+            ),
+            LoginField::Username => format!(
+                "{} wants to fill your username on {} now, and the password on the next page",
+                fill.name, asking.site
+            ),
+        };
         let bar = prompt_bar(cx, title, asking.project.clone(), "signin-project")
             .when_some(logins, |bar, logins| bar.child(logins))
             .child(button("deny-signin", "Deny", None));

@@ -30,7 +30,7 @@ use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{
     DialogKind, HostConsoleMessage, HostDialog, HostElementShot, HostEvent, HostOp, HostResult,
-    MarkerTarget, MouseEvent, ViewState,
+    LoginField, MarkerTarget, MouseEvent, ViewState,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;

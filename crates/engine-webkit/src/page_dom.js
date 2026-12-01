@@ -39,6 +39,20 @@
 	const instantScroll = { block: 'nearest', inline: 'nearest', behavior: 'instant' };
 
 	const isPassword = (node) => node instanceof HTMLInputElement && node.type === 'password';
+	// A username or email field of a saved-login fill: one that says it takes
+	// a username or email (autocomplete), an email input, a text or tel input
+	// in a form that also has a password field, or a text or tel input whose
+	// name, id or autocomplete hint reads like an identifier. A search box or
+	// comment field is none. The sign-in bridge applies the same test.
+	const isIdentifier = (node) => {
+		if (!(node instanceof HTMLInputElement) || node.disabled) return false;
+		if (/\b(username|email)\b/.test(node.autocomplete)) return node.type !== 'password' && node.type !== 'hidden';
+		if (node.type === 'email') return true;
+		if (node.type !== 'text' && node.type !== 'tel') return false;
+		const form = node.form ?? node.closest('form');
+		if (form?.querySelector('input[type=password]')) return true;
+		return /user|login|email|account|identifier/i.test(`${node.name} ${node.id} ${node.autocomplete}`);
+	};
 
 	function pruneRefs() {
 		for (const [ref, node] of state.nodes) {
@@ -338,19 +352,20 @@
 		return JSON.stringify({ status: 'ok', value: text });
 	}
 	if (operation === 'bind_login') {
-		// Hands a password field of the top document to the sign-in bridge,
-		// which holds it for a saved-login fill: the bridge's world only gets
-		// DOM nodes through an event, named with a nonce the page never sees.
+		// Hands a password, username or email field of the top document to the
+		// sign-in bridge, which holds it for a saved-login fill: the bridge's
+		// world only gets DOM nodes through an event, named with a nonce the
+		// page never sees.
 		const [ref, nonce] = argument;
 		const node = state.nodes.get(ref);
 		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
-		if (!isPassword(node) || node.getRootNode() !== document) {
+		if (!(isPassword(node) || isIdentifier(node)) || node.getRootNode() !== document) {
 			return JSON.stringify({
 				status: 'rejected',
-				reason: 'element is not a password field of the page'
+				reason: 'element is not a password, username or email field of the page'
 			});
 		}
-		(state.passwords ??= new WeakSet()).add(node);
+		if (isPassword(node)) (state.passwords ??= new WeakSet()).add(node);
 		node.dispatchEvent(new Event(`clast-bind-${nonce}`));
 		return JSON.stringify({ status: 'ok' });
 	}

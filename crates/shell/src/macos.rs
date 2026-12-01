@@ -719,6 +719,8 @@ pub struct LoginFillPrompt {
     pub usernames: Vec<String>,
     /// The scope of an earlier approval that already covers the fill.
     pub approved: Option<SigninScope>,
+    /// What the fill puts in: a password, or the username of a first step.
+    pub field: clast_browser_sdk::LoginField,
 }
 
 /// The native chrome inside the window's GPUI root.
@@ -1047,6 +1049,7 @@ impl Shell {
             project: shown.project.clone(),
             usernames: fill.usernames.clone(),
             approved: fill.approved,
+            field: fill.field,
         })
     }
 

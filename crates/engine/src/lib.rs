@@ -222,7 +222,16 @@ impl Capability {
     }
 }
 
-/// A password field bound for a saved-login fill ([`Context::bind_login`]).
+/// Which part of a saved login a bound field takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoginField {
+    #[default]
+    Password,
+    /// A username or email field: a fill puts in the username only.
+    Username,
+}
+
+/// A field bound for a saved-login fill ([`Context::bind_login`]).
 /// Holds the saved logins' usernames and never a password.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginBinding {
@@ -234,6 +243,8 @@ pub struct LoginBinding {
     pub site: String,
     /// The saved logins for the origin.
     pub usernames: Vec<String>,
+    /// The kind of field that was bound.
+    pub field: LoginField,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1213,10 +1224,11 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::Fill)) }
     }
 
-    /// Resolves the password field behind `r` and remembers it, with the
-    /// page's committed origin and document revision, under a fresh binding
-    /// ([`LoginBinding`]). An element that is not a password field of the
-    /// top document fails with [`EngineError::NotInteractable`]. For an
+    /// Resolves the password, username or email field behind `r` and
+    /// remembers it, with the page's committed origin and document
+    /// revision, under a fresh binding ([`LoginBinding`], which says which
+    /// kind). An element that is none of those in the top document fails
+    /// with [`EngineError::NotInteractable`]. For an
     /// engine that fills saved logins ([`Capability::FillLogin`]).
     fn bind_login(
         &self,
@@ -1227,8 +1239,9 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::FillLogin)) }
     }
 
-    /// Fills the saved login `username` into the field `binding` names,
-    /// with a password this context never returns. Fails with
+    /// Fills the saved login `username` into the field `binding` names: its
+    /// password, which this context never returns, into a password field,
+    /// only the username into a username field. Fails with
     /// [`EngineError::StaleRef`], filling nothing, unless the tab, its
     /// origin and document revision are those the binding saw and the field
     /// is still connected. For an engine that fills saved logins
