@@ -4177,6 +4177,9 @@ pub enum ErrorCode {
     UnknownSignin,
     /// No login is saved for the page's origin: nothing was filled.
     NoSavedLogin,
+    /// The join grant or the approval a login fill rested on ended while it
+    /// waited: nothing was filled, and asking again may succeed.
+    ApprovalEnded,
     /// No workspace has that id ([`Op::EndSession`], [`Op::CancelEnd`],
     /// [`Op::ReviveSession`]).
     UnknownSession,
@@ -5002,6 +5005,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ErrorCode::NoSavedLogin).unwrap(),
             "\"no_saved_login\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::ApprovalEnded).unwrap(),
+            "\"approval_ended\""
         );
     }
 

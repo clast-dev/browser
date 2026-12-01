@@ -5427,35 +5427,10 @@ impl<E: Engine> Service<E> {
         )?;
         let (approval, username) = match asked {
             signin::Asking::Covered(approval) => (approval, usernames.remove(0)),
-            signin::Asking::Waiting(mut waiting) => {
+            signin::Asking::Waiting(waiting) => {
                 let timeout = *lock(&self.join_timeout);
-                let answer = match tokio::time::timeout(timeout, &mut waiting.answer).await {
-                    Ok(Ok(answer)) => answer,
-                    Ok(Err(_)) => signin::Answer::HostGone,
-                    Err(_) if self.signins.expire(waiting.request) => {
-                        let e = "nobody answered the login fill request in time";
-                        return Err(err(ErrorCode::SigninTimeout, e).into());
-                    }
-                    // Answered as the time ran out.
-                    Err(_) => waiting
-                        .answer
-                        .try_recv()
-                        .unwrap_or(signin::Answer::HostGone),
-                };
-                drop(waiting);
-                match answer {
-                    signin::Answer::Fill {
-                        approval, username, ..
-                    } => (approval, username),
-                    signin::Answer::Deny | signin::Answer::Allow { .. } => {
-                        let e = "the person denied the login fill";
-                        return Err(err(ErrorCode::SigninDenied, e).into());
-                    }
-                    signin::Answer::HostGone => {
-                        let e = "the profile host went away before it answered";
-                        return Err(err(ErrorCode::HostGone, e).into());
-                    }
-                }
+                let answer = self.signins.wait(waiting, timeout).await?;
+                answer.into_fill()?
             }
         };
         // The person took time: the grant and the approval must still hold
@@ -5464,11 +5439,11 @@ impl<E: Engine> Service<E> {
         let (idle, max) = limits;
         if !entry.pairing.live(grant, idle, max) {
             let e = "the join grant ended before the fill; nothing was filled";
-            return Err(err(ErrorCode::SigninDenied, e).into());
+            return Err(err(ErrorCode::ApprovalEnded, e).into());
         }
         if !self.signins.live(&approval, limits) {
             let e = "the approval ended before the fill; nothing was filled";
-            return Err(err(ErrorCode::SigninDenied, e).into());
+            return Err(err(ErrorCode::ApprovalEnded, e).into());
         }
         ws.fill_login(&tab, &binding, &username)
             .await
@@ -5489,22 +5464,9 @@ impl<E: Engine> Service<E> {
         project: Option<String>,
     ) -> Result<Reply, ErrorBody> {
         let limits = *lock(&self.this_time);
-        let mut waiting = self.signins.ask(&ws.id, &site, project, limits)?;
+        let waiting = self.signins.ask(&ws.id, &site, project, limits)?;
         let timeout = *lock(&self.join_timeout);
-        let answer = match tokio::time::timeout(timeout, &mut waiting.answer).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => signin::Answer::HostGone,
-            Err(_) if self.signins.expire(waiting.request) => {
-                let e = "nobody answered the site sign-in request in time";
-                return Err(err(ErrorCode::SigninTimeout, e));
-            }
-            // Answered as the time ran out.
-            Err(_) => waiting
-                .answer
-                .try_recv()
-                .unwrap_or(signin::Answer::HostGone),
-        };
-        drop(waiting);
+        let answer = self.signins.wait(waiting, timeout).await?;
         match answer {
             signin::Answer::Allow {
                 approval,
@@ -5534,7 +5496,7 @@ impl<E: Engine> Service<E> {
                     .await
                     .unwrap_or_else(|_| Err(err(ErrorCode::Engine, "the copy stopped")))
             }
-            signin::Answer::Fill { .. } => unreachable!("a site sign-in asks no login fill"),
+            signin::Answer::Fill { .. } => Err(err(ErrorCode::Engine, "a login fill answered it")),
             signin::Answer::Deny => Err(err(
                 ErrorCode::SigninDenied,
                 "the person denied the site sign-in",

@@ -696,7 +696,7 @@ async fn a_revoked_grant_or_approval_while_the_prompt_is_open_fills_nothing() {
         .await
         .unwrap();
     let (client, filled) = done(filling).await;
-    assert_eq!(code(filled), Some(ErrorCode::SigninDenied));
+    assert_eq!(code(filled), Some(ErrorCode::ApprovalEnded));
     agent.client = client;
     assert_eq!(env.logins.filled().len(), 1, "only the first fill ran");
 }
@@ -826,4 +826,63 @@ fn files(dir: &Path) -> String {
         }
     }
     text
+}
+
+#[tokio::test]
+async fn a_dev_server_login_fills_on_localhost_and_an_ip_address() {
+    let env = start().await;
+    env.logins
+        .save("http://localhost:5173", "localhost", "dev", "dev-pw");
+    env.logins
+        .save("http://127.0.0.1:8080", "127.0.0.1", "ip", "ip-pw");
+    let mut window = env.window().await;
+    let mut agent = window.agent(&env).await;
+    for (url, site) in [
+        ("http://localhost:5173/login", "localhost"),
+        ("http://127.0.0.1:8080/login", "127.0.0.1"),
+    ] {
+        agent.client.navigate(&agent.tab, url).await.unwrap();
+        agent.field = field_ref(&mut agent.client, &agent.tab).await;
+        let filling = fill(agent.client, &agent.tab, &agent.field);
+        let ask = asked(&mut window.profile).await;
+        assert_eq!(ask.site, site);
+        window
+            .profile
+            .allow_login_fill(ask.request, SigninScope::Site, None)
+            .await
+            .unwrap();
+        ended(&mut window.profile).await;
+        let (client, filled) = done(filling).await;
+        assert_eq!(filled.unwrap().site, site);
+        agent.client = client;
+    }
+}
+
+/// A project approval is not limited to the site it was made on, as for a
+/// site sign-in, and its entry names no site.
+#[tokio::test]
+async fn a_project_approval_covers_another_site_and_lists_no_site() {
+    let env = start().await;
+    env.logins
+        .save("https://other.test", "other.test", "bob", "bob-pw");
+    let mut window = env.window().await;
+    let mut agent = window
+        .join(&env, "Claude Code", Some("/work/app"), JoinScope::ThisTime)
+        .await;
+    let (mut agent2, _) = allowed(&mut window, agent, SigninScope::Project, None).await;
+    let approvals = env.approvals().await;
+    assert_eq!(approvals[0].site, None);
+    assert_eq!(approvals[0].kind, SigninKind::LoginFill);
+
+    agent2
+        .client
+        .navigate(&agent2.tab, "https://other.test/login")
+        .await
+        .unwrap();
+    let field = field_ref(&mut agent2.client, &agent2.tab).await;
+    let filled = agent2.client.fill_login(&agent2.tab, &field).await.unwrap();
+    assert_eq!((&*filled.site, &*filled.username), ("other.test", "bob"));
+    assert!(quiet(&mut window.profile).await);
+    agent = agent2;
+    drop(agent);
 }

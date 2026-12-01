@@ -137,6 +137,27 @@ pub(crate) enum Answer {
     HostGone,
 }
 
+impl Answer {
+    /// A login fill's answer: the approval and the login to fill, or why
+    /// there is none.
+    pub(crate) fn into_fill(self) -> Result<(String, String), ErrorBody> {
+        match self {
+            Answer::Fill {
+                approval, username, ..
+            } => Ok((approval, username)),
+            Answer::Deny => {
+                let e = "the person denied the login fill";
+                Err(body(ErrorCode::SigninDenied, e))
+            }
+            Answer::HostGone => {
+                let e = "the profile host went away before it answered";
+                Err(body(ErrorCode::HostGone, e))
+            }
+            Answer::Allow { .. } => Err(body(ErrorCode::Engine, "a site sign-in answered it")),
+        }
+    }
+}
+
 /// How a login fill gets its answer ([`Signins::ask_login`]).
 pub(crate) enum Asking<'a> {
     /// An approval covers it and one login is saved: no prompt.
@@ -311,7 +332,7 @@ impl Signins {
         usernames: Vec<String>,
         limits: (Duration, Duration),
     ) -> Result<Asking<'_>, ErrorBody> {
-        check_site(site)?;
+        check_login_site(site)?;
         let mut st = self.state();
         let approved = covering(
             &st,
@@ -366,6 +387,27 @@ impl Signins {
             request,
             answer: waiting,
         }))
+    }
+
+    /// Waits for `waiting`'s answer, at most `timeout`: a request nobody
+    /// answered in time is [`ErrorCode::SigninTimeout`]. Consumes the
+    /// request, so a requester that drops this future ends it.
+    pub(crate) async fn wait(
+        &self,
+        mut waiting: Waiting<'_>,
+        timeout: Duration,
+    ) -> Result<Answer, ErrorBody> {
+        let answer = match tokio::time::timeout(timeout, &mut waiting.answer).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Answer::HostGone,
+            Err(_) if self.expire(waiting.request) => {
+                let e = "nobody answered the request in time";
+                return Err(body(ErrorCode::SigninTimeout, e));
+            }
+            // Answered as the time ran out.
+            Err(_) => waiting.answer.try_recv().unwrap_or(Answer::HostGone),
+        };
+        Ok(answer)
     }
 
     /// Ends a request that ran out of time. False when an answer won the
@@ -653,8 +695,7 @@ impl Signins {
                 approval: id.clone(),
                 workspace: a.workspace.clone(),
                 scope: a.scope,
-                site: (a.scope != SigninScope::Project || a.grant.is_some())
-                    .then(|| a.site.clone()),
+                site: (a.scope != SigninScope::Project).then(|| a.site.clone()),
                 project: a.project.clone(),
                 kind: if a.grant.is_some() {
                     SigninKind::LoginFill
@@ -790,6 +831,18 @@ fn check_site(site: &str) -> Result<(), ErrorBody> {
     Err(body(ErrorCode::BadRequest, e))
 }
 
+/// The site of a login fill: a registrable domain, or `localhost`, or an IP
+/// literal in its canonical form, which a dev server's saved login has.
+fn check_login_site(site: &str) -> Result<(), ErrorBody> {
+    let canonical_ip = site
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.to_string() == site);
+    if site == "localhost" || canonical_ip {
+        return Ok(());
+    }
+    check_site(site)
+}
+
 /// Whether a cookie for `domain` (a leading dot allowed) belongs to `site`,
 /// a registrable domain: `site` itself, or a subdomain in it.
 pub(crate) fn in_site(domain: &str, site: &str) -> bool {
@@ -901,6 +954,20 @@ mod tests {
         signins.retain_grants(|_, _| false);
         let kinds: Vec<_> = signins.entries().iter().map(|e| e.kind).collect();
         assert_eq!(kinds, [SigninKind::SiteSignin]);
+    }
+
+    #[test]
+    fn a_login_fill_also_takes_localhost_and_canonical_ip_addresses() {
+        for good in ["localhost", "127.0.0.1", "::1", "example.com"] {
+            assert!(check_login_site(good).is_ok(), "{good}");
+        }
+        for bad in ["LOCALHOST", "127.000.0.1", "[::1]", "com", ""] {
+            assert!(check_login_site(bad).is_err(), "{bad}");
+        }
+        // A site sign-in stays strict.
+        for strict in ["localhost", "127.0.0.1"] {
+            assert!(check_site(strict).is_err(), "{strict}");
+        }
     }
 
     #[test]
