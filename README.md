@@ -1628,7 +1628,9 @@ the profile host exports with no prompt. The service writes the cookies into
 the workspace's Chromium context and reads them back. The reply,
 `site_signin{scope, copied, refused}`, counts the cookies the context now
 holds as the profile does and names the rest, a cookie of another site
-included. Otherwise it answers `host_unavailable` (no profile host),
+included. A cookie whose exported expiry is over 400 days away is written
+with Chromium's 400-day cap and counts as copied when it holds that capped
+expiry. Otherwise it answers `host_unavailable` (no profile host),
 `host_gone`, `signin_denied`, `signin_timeout` (60 s), `nothing_to_copy` (an
 empty export) or `cookies_refused` (every cookie refused). Only Chromium
 workspaces copy; others answer `unsupported`.
@@ -1638,7 +1640,11 @@ over. The owner token lists approvals with `list_site_signins` and ends one
 with `revoke_site_signin{approval}`. Once an approval ends, revoked or run
 out, no copy starts under it, one still waiting is discarded, and the cookies
 it owns are deleted from their workspaces, whatever their value now, and from
-a sleeping browser's saved cookies. Copying never syncs anything back.
+a sleeping browser's saved cookies. A delete that fails is tried again at
+the workspace's next copy or approval end. A copy that has not written yet
+writes nothing once its requester, the profile host or its approval is gone,
+and one whose requester hangs up or whose write fails takes back what it
+wrote. Copying never syncs anything back.
 
 ### Firefox workspaces
 

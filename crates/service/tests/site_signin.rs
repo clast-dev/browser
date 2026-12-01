@@ -285,6 +285,246 @@ async fn an_empty_export_and_an_all_refused_copy_are_errors() {
     assert!(refused.to_string().contains("blocked"), "{refused}");
 }
 
+/// A replacement the browser refuses counts as refused even when the
+/// cookie the workspace keeps has the same value and attributes, only
+/// another lifetime.
+#[tokio::test]
+async fn a_refused_replacement_with_the_same_value_counts_as_refused() {
+    let env = start().await;
+    let mut host = env.host().await;
+    let grant = env
+        .client(&env.owner)
+        .await
+        .create_workspace()
+        .await
+        .unwrap();
+    let persistent = SiteCookie {
+        expires: Some(4_000_000_000),
+        ..cookie("keep", "same", "example.test")
+    };
+    let agent = env.client(&grant.token).await;
+    copied(
+        &mut host,
+        agent,
+        "example.test",
+        None,
+        SigninScope::Site,
+        vec![persistent.clone()],
+    )
+    .await;
+    env.jars.refuse("keep");
+
+    let asked = ask(env.client(&grant.token).await, "example.test", None);
+    let (request, ..) = requested(&mut host).await;
+    let session = cookie("keep", "same", "example.test");
+    host.allow_site_signin(request, SigninScope::Site, vec![session])
+        .await
+        .unwrap();
+    ended(&mut host).await;
+    assert_eq!(code(answered(asked).await), Some(ErrorCode::CookiesRefused));
+    let kept = env.jars.cookies(0);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].expires, persistent.expires);
+}
+
+/// "This time" ends at its cap even while a connection holds it.
+#[tokio::test]
+async fn this_time_ends_at_its_cap_while_held() {
+    let env = start().await;
+    let max = Duration::from_millis(400);
+    env.service
+        .set_this_time_limits(Duration::from_secs(60), max);
+    let mut host = env.host().await;
+    let grant = env
+        .client(&env.owner)
+        .await
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut holding = env.client(&grant.token).await;
+    let cookies = vec![cookie("sid", "1", "example.test")];
+    let agent = env.client(&grant.token).await;
+    copied(
+        &mut host,
+        agent,
+        "example.test",
+        None,
+        SigninScope::ThisTime,
+        cookies,
+    )
+    .await;
+    tokio::time::sleep(max * 3).await;
+    holding.list_tabs().await.unwrap();
+    assert!(env.approvals().await.is_empty());
+    assert!(env.jars.cookies(0).is_empty(), "its cookies are gone");
+}
+
+/// Polls `done` until it holds, for up to 5 s.
+async fn until<F: std::future::Future<Output = bool>>(mut done: impl FnMut() -> F) {
+    timeout(Duration::from_secs(5), async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("in time");
+}
+
+impl Env {
+    async fn agents(&self, workspace: &str) -> u64 {
+        let mut owner = self.client(&self.owner).await;
+        let sessions = owner.list_sessions().await.unwrap();
+        sessions
+            .iter()
+            .find(|s| s.id == workspace)
+            .map_or(0, |s| s.agents)
+    }
+
+    /// Drops `host` and returns once the service has seen it go: another
+    /// registers.
+    async fn host_gone(&self, host: ProfileHost) -> ProfileHost {
+        drop(host);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(next) = self.client(&self.owner).await.attach_profile().await {
+                    return next;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the service sees the host go")
+    }
+
+    async fn approval_of(&self, site: &str) -> Option<String> {
+        let approvals = self.approvals().await;
+        let found = approvals.iter().find(|a| a.site.as_deref() == Some(site));
+        found.map(|a| a.approval.clone())
+    }
+}
+
+/// Answers the next request for `site` with one cookie `name` there.
+async fn allow_one(host: &mut ProfileHost, name: &str, site: &str) {
+    let (request, ..) = requested(host).await;
+    let cookies = vec![cookie(name, "1", site)];
+    host.allow_site_signin(request, SigninScope::Site, cookies)
+        .await
+        .unwrap();
+    ended(host).await;
+}
+
+/// The copy runs on when its requester hangs up after the write, and
+/// takes back what it wrote: nothing copied stays.
+#[tokio::test]
+async fn a_requester_that_hangs_up_mid_copy_leaves_no_cookie() {
+    let env = start().await;
+    let mut host = env.host().await;
+    let (workspace, agent) = env.agent().await;
+    let gate = env.jars.written().hold().await;
+    let asked = ask(agent, "example.test", None);
+    allow_one(&mut host, "sid", "example.test").await;
+    env.jars.written().reached().await;
+    assert_eq!(env.jar(0).len(), 1, "written");
+    asked.abort();
+    until(|| async { env.agents(&workspace).await == 0 }).await;
+    drop(gate);
+    until(|| async { env.jar(0).is_empty() }).await;
+}
+
+/// A revoke's cleanup finishes after its owner connection hangs up while
+/// it waits for a copy in the same workspace.
+#[tokio::test]
+async fn a_revoke_whose_owner_hangs_up_still_cleans_up() {
+    let env = start().await;
+    let mut host = env.host().await;
+    let grant = env
+        .client(&env.owner)
+        .await
+        .create_workspace()
+        .await
+        .unwrap();
+    let agent = env.client(&grant.token).await;
+    let asked = ask(agent, "example.test", None);
+    allow_one(&mut host, "sid", "example.test").await;
+    answered(asked).await.unwrap();
+    env.jars.written().reached().await;
+    let first = env.approval_of("example.test").await.unwrap();
+
+    let gate = env.jars.written().hold().await;
+    let other = ask(env.client(&grant.token).await, "other.test", None);
+    allow_one(&mut host, "t", "other.test").await;
+    env.jars.written().reached().await;
+    let mut owner = env.client(&env.owner).await;
+    let revoking = tokio::spawn(async move { owner.revoke_site_signin(&first).await });
+    until(|| async { env.approval_of("example.test").await.is_none() }).await;
+    revoking.abort();
+    drop(gate);
+    answered(other).await.unwrap();
+    until(|| async { env.jar(0) == [("t".into(), "1".into())] }).await;
+}
+
+/// A copy waiting for another copy of its workspace writes nothing once
+/// the profile host has gone, and the copy ahead, its export in hand,
+/// finishes.
+#[tokio::test]
+async fn a_copy_waiting_behind_another_writes_nothing_once_the_host_left() {
+    let env = start().await;
+    let mut host = env.host().await;
+    let grant = env
+        .client(&env.owner)
+        .await
+        .create_workspace()
+        .await
+        .unwrap();
+    let gate = env.jars.written().hold().await;
+    let ahead = ask(env.client(&grant.token).await, "example.test", None);
+    allow_one(&mut host, "sid", "example.test").await;
+    env.jars.written().reached().await;
+    let behind = ask(env.client(&grant.token).await, "other.test", None);
+    allow_one(&mut host, "t", "other.test").await;
+    let _next = env.host_gone(host).await;
+    drop(gate);
+    assert_eq!(answered(ahead).await.unwrap().copied, 1);
+    assert_eq!(code(answered(behind).await), Some(ErrorCode::HostGone));
+    assert_eq!(env.jar(0), [("sid".into(), "1".into())]);
+}
+
+/// A revoke, or the profile host leaving, while the browser starts for a
+/// copy: the copy writes nothing.
+#[tokio::test]
+async fn a_copy_whose_approval_or_host_ends_during_startup_writes_nothing() {
+    for revoke in [true, false] {
+        let env = start().await;
+        let mut host = env.host().await;
+        let (_, agent) = env.agent().await;
+        let starting = env.jars.creating().hold().await;
+        let asked = ask(agent, "example.test", None);
+        allow_one(&mut host, "sid", "example.test").await;
+        env.jars.creating().reached().await;
+        let ending = if revoke {
+            let approval = env.approval_of("example.test").await.unwrap();
+            let mut owner = env.client(&env.owner).await;
+            // Its cleanup waits for the copy.
+            let revoking = tokio::spawn(async move { owner.revoke_site_signin(&approval).await });
+            until(|| async { env.approvals().await.is_empty() }).await;
+            Some(revoking)
+        } else {
+            env.host_gone(host).await;
+            None
+        };
+        drop(starting);
+        let expected = match revoke {
+            true => ErrorCode::SigninDenied,
+            false => ErrorCode::HostGone,
+        };
+        assert_eq!(code(answered(asked).await), Some(expected));
+        if let Some(revoking) = ending {
+            revoking.await.unwrap().unwrap();
+        }
+        assert!(env.jar(0).is_empty(), "nothing written");
+    }
+}
+
 /// "Always for this site" covers its workspace and site; "always for this
 /// project" any site of any workspace reporting the project.
 #[tokio::test]
@@ -443,12 +683,12 @@ async fn a_revocation_during_a_later_copy_leaves_that_copy_and_discards_its_own(
         sid("first"),
     )
     .await;
-    env.jars.writing().await;
+    env.jars.written().reached().await;
     let first = env.approvals().await[0].approval.clone();
 
-    // A later approval of the same site copies the same cookie, held at
-    // its write.
-    let gate = env.jars.hold().await;
+    // A later approval of the same site copies the same cookie, held
+    // between its write and its read-back.
+    let gate = env.jars.written().hold().await;
     let later = ask(agent().await, "example.test", None);
     let (request, _, _, approved) = requested(&mut host).await;
     assert_eq!(approved, None);
@@ -456,7 +696,7 @@ async fn a_revocation_during_a_later_copy_leaves_that_copy_and_discards_its_own(
         .await
         .unwrap();
     ended(&mut host).await;
-    env.jars.writing().await;
+    env.jars.written().reached().await;
     // A third copy, under its own approval, waits behind it.
     let third = ask(agent().await, "other.test", None);
     let (request, ..) = requested(&mut host).await;

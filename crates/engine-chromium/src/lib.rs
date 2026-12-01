@@ -5430,12 +5430,14 @@ mod tests {
         assert_eq!(visit("auth.example.test").await, "long pref sid");
         assert_eq!(visit("child.auth.example.test").await, "pref");
 
-        // The workspace already holds `keep` as a Secure persistent cookie,
-        // and Chromium refuses a `SameSite=None` cookie that is not Secure:
-        // the context keeps the same value with the other lifetime.
+        // The workspace already holds `keep`; a replacement with the same
+        // value and attributes, only an expiry Chromium will not keep (one
+        // past), is refused. Chromium takes any valid replacement, so a
+        // session flag alone cannot be refused here; the SDK tests cover
+        // that with the fake engine.
         let seeded = json!([{
-            "name": "keep", "value": "same", "url": "https://auth.example.test/",
-            "secure": true, "httpOnly": true, "sameSite": "Lax", "expires": now + 7200,
+            "name": "keep", "value": "same", "url": "http://auth.example.test/",
+            "httpOnly": true, "sameSite": "Lax", "expires": now + 7200,
         }]);
         context
             .cdp
@@ -5446,31 +5448,23 @@ mod tests {
             )
             .await
             .unwrap();
-        let insecure = |expires| Cookie {
-            same_site: Some(clast_browser_engine::SameSite::None),
-            ..cookie("keep", "auth.example.test", expires)
-        };
-        let refused = context
-            .copy_cookies(&[insecure(None), insecure(Some(now + 60))])
-            .await
-            .unwrap();
+        let expired = cookie("keep", "auth.example.test", Some(now - 60));
+        let refused = context.copy_cookies(&[expired]).await.unwrap();
         assert!(refused.copied.is_empty(), "{refused:?}");
-        assert_eq!(refused.refused, ["keep", "keep"]);
+        assert_eq!(refused.refused, ["keep"]);
 
         // A sleep checkpoint without them, and the context without them.
         let owned = [sid.key(), pref.key()];
         let mut carried = context.carry().await.unwrap();
         Chromium::forget_cookies(&mut carried.site_data, &owned);
-        let mut kept: Vec<&str> = carried
+        let kept: Vec<&str> = carried
             .site_data
             .cookies
             .iter()
             .filter_map(|c| c["name"].as_str())
             .collect();
-        kept.sort_unstable();
-        assert_eq!(kept, ["keep", "long"]);
+        assert_eq!(kept, ["long"]);
         context.delete_cookies(&owned).await.unwrap();
-        // `keep` is Secure, so plain HTTP never carries it.
         assert_eq!(visit("auth.example.test").await, "long");
         assert_eq!(visit("child.auth.example.test").await, "");
     }

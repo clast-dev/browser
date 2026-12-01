@@ -1887,7 +1887,9 @@ impl<E: Engine> Service<E> {
         let _signin = match &grant {
             Grant::Workspace(w, Access::Agent | Access::Resumed | Access::Paired(_)) => {
                 let (held, ended) = self.signins.hold(&w.id, *lock(&self.this_time));
-                self.clean_signins_later(ended);
+                if ended {
+                    self.clean_signins_later();
+                }
                 Some(held)
             }
             _ => None,
@@ -2608,7 +2610,10 @@ impl<E: Engine> Service<E> {
                 if let Err(e) = self.signins.revoke(&approval) {
                     return (Err(e), None);
                 }
-                self.clean_signins(&[approval]).await;
+                // The cleanup outlives this connection should it hang up.
+                if let Some(cleaning) = self.clean_signins_later() {
+                    let _ = cleaning.await;
+                }
                 return (Ok(Reply::Done), None);
             }
             (_, Op::AnswerSiteSignin { .. }) => {
@@ -5310,7 +5315,7 @@ impl<E: Engine> Service<E> {
     /// host, then copies what it exports.
     async fn site_signin(
         &self,
-        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
         site: String,
         project: Option<String>,
     ) -> Result<Reply, ErrorBody> {
@@ -5336,8 +5341,30 @@ impl<E: Engine> Service<E> {
                 approval,
                 scope,
                 cookies,
+                host,
                 ..
-            } => self.copy_signin(ws, &site, &approval, scope, cookies).await,
+            } => {
+                // Run by the service, not this request: a requester that
+                // hangs up mid-copy drops only the wait for its answer.
+                let Some(service) = self.me.upgrade() else {
+                    return Err(err(ErrorCode::Engine, "the service is stopping"));
+                };
+                let (ws, (answer, answered)) = (ws.clone(), tokio::sync::oneshot::channel());
+                tokio::spawn(async move {
+                    let export = signin::Export {
+                        site,
+                        approval,
+                        scope,
+                        host,
+                        cookies,
+                    };
+                    let copied = service.copy_signin(&ws, export, &answer).await;
+                    let _ = answer.send(copied);
+                });
+                answered
+                    .await
+                    .unwrap_or_else(|_| Err(err(ErrorCode::Engine, "the copy stopped")))
+            }
             signin::Answer::Deny => Err(err(
                 ErrorCode::SigninDenied,
                 "the person denied the site sign-in",
@@ -5349,45 +5376,63 @@ impl<E: Engine> Service<E> {
         }
     }
 
-    /// Writes `cookies` into the workspace's browser under `approval`, reads
-    /// them back and makes the approval own those confirmed. A cookie of
-    /// another site counts as refused.
-    async fn copy_signin(
+    /// Writes an export's cookies into the workspace's browser, reads them
+    /// back and makes its approval own those confirmed; a cookie of another
+    /// site counts as refused. The workspace's ownership lock is held from
+    /// the checks before the write to the ownership commit. Nothing is
+    /// written once `requester` has gone, or the profile host that
+    /// answered, or the approval has ended; a requester gone by the end, or
+    /// a failed write or read-back, rolls back what the copy wrote.
+    async fn copy_signin<T>(
         &self,
         ws: &WorkspaceEntry<Ctx<E::Context>>,
-        site: &str,
-        approval: &str,
-        scope: clast_browser_protocol::SigninScope,
-        cookies: Vec<clast_browser_protocol::SiteCookie>,
+        export: signin::Export,
+        requester: &tokio::sync::oneshot::Sender<T>,
     ) -> Result<Reply, ErrorBody> {
+        let signin::Export {
+            site,
+            approval,
+            scope,
+            host,
+            cookies,
+        } = export;
         if cookies.is_empty() {
             let e = format!("the profile holds no cookies for {site}; sign in there first");
             return Err(err(ErrorCode::NothingToCopy, &e));
         }
         let (inside, outside): (Vec<_>, Vec<_>) = cookies
             .into_iter()
-            .partition(|c| signin::in_site(&c.domain, site));
+            .partition(|c| signin::in_site(&c.domain, &site));
         let _active = Active::enter(&self.activity);
         let mut owners = ws.cookie_owners.lock().await;
-        if !self.signins.live(approval) {
-            let e = "the approval ended before the copy; nothing was copied";
-            return Err(err(ErrorCode::SigninDenied, e));
-        }
-        let copy = if inside.is_empty() {
-            clast_browser_engine::CookieCopy::default()
-        } else {
+        self.sweep(ws, &mut owners).await;
+        self.may_copy(&approval, host, requester)?;
+        let (mut copied, mut refused) = (Vec::new(), Vec::new());
+        if !inside.is_empty() {
             let browser = self.browser().await?;
             let (context, ..) = self.context(ws, &browser).await?;
+            // Again once the browser is ready: nothing awaits between this
+            // check and the write.
+            self.may_copy(&approval, host, requester)?;
             let cookies: Vec<Cookie> = inside.into_iter().map(engine_cookie).collect();
-            context.copy_cookies(&cookies).await.map_err(error)?
-        };
-        for key in &copy.copied {
-            owners.insert(key.clone(), approval.to_owned());
+            let written: Vec<CookieKey> = cookies.iter().map(Cookie::key).collect();
+            match context.copy_cookies(&cookies).await {
+                Ok(copy) if !requester.is_closed() => {
+                    for key in &copy.copied {
+                        owners.insert(key.clone(), approval.clone());
+                    }
+                    (copied, refused) = (copy.copied, copy.refused);
+                }
+                outcome => {
+                    roll_back(context.as_ref(), &mut owners, &written, &approval).await;
+                    outcome.map_err(error)?;
+                    return Err(err(ErrorCode::SigninDenied, "the requester left"));
+                }
+            }
         }
         drop(owners);
-        let mut refused = copy.refused;
         refused.extend(outside.into_iter().map(|c| c.name));
-        if copy.copied.is_empty() {
+        if copied.is_empty() {
             let e = format!(
                 "the browser refused every cookie of {site}: {}",
                 refused.join(", ")
@@ -5396,9 +5441,66 @@ impl<E: Engine> Service<E> {
         }
         Ok(Reply::SiteSignin {
             scope,
-            copied: copy.copied.len() as u64,
+            copied: copied.len() as u64,
             refused,
         })
+    }
+
+    /// Whether a copy may still write: its requester waits, the profile
+    /// host that answered is still registered, and its approval is in
+    /// force, its deadlines included.
+    fn may_copy<T>(
+        &self,
+        approval: &str,
+        host: u64,
+        requester: &tokio::sync::oneshot::Sender<T>,
+    ) -> Result<(), ErrorBody> {
+        if requester.is_closed() {
+            return Err(err(ErrorCode::SigninDenied, "the requester left"));
+        }
+        if !self.signins.host_is(host) {
+            let e = "the profile host went away before the copy; nothing was copied";
+            return Err(err(ErrorCode::HostGone, e));
+        }
+        if !self.signins.live(approval, *lock(&self.this_time)) {
+            let e = "the approval ended before the copy; nothing was copied";
+            return Err(err(ErrorCode::SigninDenied, e));
+        }
+        Ok(())
+    }
+
+    /// Deletes the cookies of ended approvals from `ws`, whatever their
+    /// value now: from its browser context, or from its sleep checkpoint
+    /// while its browser sleeps. When the delete fails they stay owned, and
+    /// the workspace's next copy or approval end tries again.
+    async fn sweep(
+        &self,
+        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        owners: &mut HashMap<CookieKey, String>,
+    ) {
+        let limits = *lock(&self.this_time);
+        let ended: Vec<CookieKey> = owners
+            .iter()
+            .filter(|(_, approval)| !self.signins.live(approval, limits))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if ended.is_empty() {
+            return;
+        }
+        let mut b = ws.binding.lock().await;
+        if let Some(carried) = &mut b.asleep {
+            E::forget_cookies(&mut carried.site_data, &ended);
+        }
+        let deleted = match &b.context {
+            Some((generation, context)) if !self.crashed(*generation) => {
+                context.delete_cookies(&ended).await.is_ok()
+            }
+            // A crashed browser, or none, holds none of them.
+            _ => true,
+        };
+        if deleted {
+            owners.retain(|key, _| !ended.contains(key));
+        }
     }
 
     /// Ends "this time" site sign-in `approval` once its time runs out, and
@@ -5416,7 +5518,7 @@ impl<E: Engine> Service<E> {
                 let Ok(left) = end.duration_since(std::time::SystemTime::now()) else {
                     // Rechecked under the lock: a connection since moved it.
                     if service.signins.end_if_due(&approval, limits) {
-                        service.clean_signins(&[approval]).await;
+                        service.clean_signins().await;
                         return;
                     }
                     continue;
@@ -5430,41 +5532,21 @@ impl<E: Engine> Service<E> {
         });
     }
 
-    /// [`Service::clean_signins`] in the background.
-    fn clean_signins_later(&self, ended: Vec<String>) {
-        if ended.is_empty() {
-            return;
-        }
-        if let Some(service) = self.me.upgrade() {
-            tokio::spawn(async move { service.clean_signins(&ended).await });
-        }
+    /// [`Service::clean_signins`] in a task of the service's own, which no
+    /// caller's hang-up cancels; it ends with the cleanup.
+    fn clean_signins_later(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let service = self.me.upgrade()?;
+        Some(tokio::spawn(async move { service.clean_signins().await }))
     }
 
-    /// Removes the cookies the ended site sign-in approvals `ids` own from
-    /// every workspace, whatever their value now: from its browser context,
-    /// or from its sleep checkpoint while its browser sleeps.
-    async fn clean_signins(&self, ids: &[String]) {
+    /// Removes the cookies of ended site sign-in approvals from every
+    /// workspace ([`Service::sweep`]).
+    async fn clean_signins(&self) {
         let _active = Active::enter(&self.activity);
         let all = workspaces(&*self.grants.read().await);
         for w in all {
             let mut owners = w.cookie_owners.lock().await;
-            let keys: Vec<CookieKey> = owners
-                .iter()
-                .filter(|(_, owner)| ids.contains(owner))
-                .map(|(key, _)| key.clone())
-                .collect();
-            if keys.is_empty() {
-                continue;
-            }
-            let mut b = w.binding.lock().await;
-            if let Some((_, context)) = &b.context {
-                // A browser that went away took them along.
-                let _ = context.delete_cookies(&keys).await;
-            }
-            if let Some(carried) = &mut b.asleep {
-                E::forget_cookies(&mut carried.site_data, &keys);
-            }
-            owners.retain(|_, owner| !ids.contains(owner));
+            self.sweep(&w, &mut owners).await;
         }
     }
 
@@ -6184,6 +6266,26 @@ async fn release_hold<C: Context>(
     let live = live_tab(entry, client).await;
     let live = live.as_ref().map(|(ws, tab)| (ws, tab.clone()));
     release_locked(entry, live, client, only).await;
+}
+
+/// Deletes the cookies a copy wrote under `keys` that no approval owns. One
+/// that cannot be deleted goes to `approval`, whose end removes it.
+async fn roll_back<C: Context>(
+    context: &C,
+    owners: &mut HashMap<CookieKey, String>,
+    keys: &[CookieKey],
+    approval: &str,
+) {
+    let unowned: Vec<CookieKey> = keys
+        .iter()
+        .filter(|key| !owners.contains_key(*key))
+        .cloned()
+        .collect();
+    if !unowned.is_empty() && context.delete_cookies(&unowned).await.is_err() {
+        for key in unowned {
+            owners.insert(key, approval.to_owned());
+        }
+    }
 }
 
 /// A profile cookie as the engine writes it.

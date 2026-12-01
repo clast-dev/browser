@@ -196,6 +196,7 @@ impl Engine for CookieEngine {
     }
 
     async fn create_context(&self) -> Result<FakeContext> {
+        self.0.0.creating.pass().await;
         let jar = Arc::default();
         lock(&self.0.0.contexts).push(Arc::clone(&jar));
         Ok(FakeContext {
@@ -215,12 +216,46 @@ struct Jars {
     contexts: Mutex<Vec<Arc<Mutex<Vec<Cookie>>>>>,
     /// Names a write leaves out, as a browser refusing them would.
     refused: Mutex<Vec<String>>,
-    /// Writes wait for it while [`FakeJars::hold`] holds it.
+    creating: Pause,
+    written: Pause,
+}
+
+/// A point a [`CookieEngine`] call passes only while no test holds it.
+#[derive(Default)]
+pub struct Pause {
     gate: Arc<tokio::sync::Mutex<()>>,
-    started: tokio::sync::Notify,
+    reached: tokio::sync::Notify,
+}
+
+impl Pause {
+    /// Holds every call that reaches the point from now on until the guard
+    /// drops.
+    pub async fn hold(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.gate.clone().lock_owned().await
+    }
+
+    /// Returns once a call has reached the point since the last return.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    async fn pass(&self) {
+        self.reached.notify_one();
+        drop(self.gate.lock().await);
+    }
 }
 
 impl FakeJars {
+    /// Where making a context starts.
+    pub fn creating(&self) -> &Pause {
+        &self.0.creating
+    }
+
+    /// Where a copy has written its cookies and not yet read them back.
+    pub fn written(&self) -> &Pause {
+        &self.0.written
+    }
+
     /// The cookies of the `n`th context made, oldest first.
     pub fn cookies(&self, n: usize) -> Vec<Cookie> {
         lock(&lock(&self.0.contexts)[n]).clone()
@@ -229,16 +264,6 @@ impl FakeJars {
     /// Later writes leave out every cookie named `name`.
     pub fn refuse(&self, name: &str) {
         lock(&self.0.refused).push(name.to_owned());
-    }
-
-    /// Holds every write that starts from now on until the guard drops.
-    pub async fn hold(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.0.gate.clone().lock_owned().await
-    }
-
-    /// Returns once a write has started since the last return.
-    pub async fn writing(&self) {
-        self.0.started.notified().await;
     }
 }
 
@@ -542,19 +567,20 @@ impl Context for FakeContext {
     }
 
     /// A [`CookieEngine`]'s context writes every cookie whose name its
-    /// jars do not refuse, waiting while [`FakeJars::hold`] holds them.
+    /// jars do not refuse, then waits at [`FakeJars::written`] before it
+    /// reads them back.
     async fn copy_cookies(&self, cookies: &[Cookie]) -> Result<CookieCopy> {
         let Some((jar, jars)) = &self.jar else {
             return Err(EngineError::Unsupported(Capability::SiteCookies));
         };
-        jars.0.started.notify_one();
-        let _open = jars.0.gate.lock().await;
         let refused = lock(&jars.0.refused).clone();
-        let mut held = lock(jar);
         for cookie in cookies.iter().filter(|c| !refused.contains(&c.name)) {
+            let mut held = lock(jar);
             held.retain(|c| c.key() != cookie.key());
             held.push(cookie.clone());
         }
+        jars.0.written.pass().await;
+        let held = lock(jar);
         let mut copy = CookieCopy::default();
         for cookie in cookies {
             if held.iter().any(|c| c == cookie) {

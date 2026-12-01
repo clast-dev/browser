@@ -287,7 +287,8 @@ pub(crate) async fn copy(cdp: &Arc<Cdp>, context: &str, cookies: &[Cookie]) -> R
 
 /// Deletes the unpartitioned cookies under `keys` from `context`: an
 /// expired cookie written under a key replaces the one there, and a
-/// `Secure` one from an `https` source may replace any.
+/// `Secure` one from an `https` source may replace any. Fails when a read
+/// back still finds one.
 pub(crate) async fn delete(cdp: &Arc<Cdp>, context: &str, keys: &[CookieKey]) -> Result<()> {
     for key in keys {
         let mut param = json!({
@@ -300,7 +301,14 @@ pub(crate) async fn delete(cdp: &Arc<Cdp>, context: &str, keys: &[CookieKey]) ->
         }
         set_cookie(cdp, context, param).await?;
     }
-    Ok(())
+    let held = unpartitioned(cdp, context).await?;
+    match held.iter().find(|c| keys.contains(&c.key())) {
+        Some(c) => Err(EngineError::Engine(format!(
+            "cookie {} of {} is still there after its delete",
+            c.name, c.domain
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Drops the unpartitioned cookies under `keys` from site data [`save`]

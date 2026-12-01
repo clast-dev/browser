@@ -3324,7 +3324,9 @@ pub enum Reply {
     },
     /// Answers [`Op::RequestSiteSignin`]: how many cookies the workspace's
     /// browser now holds as the profile does, and the names of those it
-    /// refused.
+    /// refused. A cookie whose exported expiry is over 400 days away is
+    /// written with Chromium's 400-day cap and counts as copied when it
+    /// holds that capped expiry.
     SiteSignin {
         scope: SigninScope,
         copied: u64,

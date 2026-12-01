@@ -35,8 +35,10 @@ pub(crate) struct Signins {
 
 #[derive(Default)]
 struct State {
-    /// Where the registered profile host's events go.
-    host: Option<mpsc::UnboundedSender<Event>>,
+    /// The registered profile host's registration number, and where its
+    /// events go.
+    host: Option<(u64, mpsc::UnboundedSender<Event>)>,
+    next_host: u64,
     next_request: u64,
     pending: HashMap<u64, Pending>,
     next_approval: u64,
@@ -84,14 +86,26 @@ impl Holders {
 
 pub(crate) enum Answer {
     /// Copy `cookies` under `approval`; `created` when this answer made it.
+    /// `host` is the registration that answered ([`Signins::host_is`]).
     Allow {
         approval: String,
         scope: SigninScope,
         cookies: Vec<SiteCookie>,
         created: bool,
+        host: u64,
     },
     Deny,
     HostGone,
+}
+
+/// An approved request's export: what to write for `site`, under which
+/// approval, from which profile host registration.
+pub(crate) struct Export {
+    pub(crate) site: String,
+    pub(crate) approval: String,
+    pub(crate) scope: SigninScope,
+    pub(crate) host: u64,
+    pub(crate) cookies: Vec<SiteCookie>,
 }
 
 /// A request its asking connection waits on. One still pending when this
@@ -159,8 +173,15 @@ impl Signins {
 
     /// The registered profile host takes requests through `events`.
     pub(crate) fn attach(&self, events: mpsc::UnboundedSender<Event>) -> Attached<'_> {
-        self.state().host = Some(events);
+        let mut st = self.state();
+        st.next_host += 1;
+        st.host = Some((st.next_host, events));
         Attached(self)
+    }
+
+    /// Whether registration `host` is still the profile host.
+    pub(crate) fn host_is(&self, host: u64) -> bool {
+        self.state().host.as_ref().is_some_and(|(h, _)| *h == host)
     }
 
     /// An agent of `workspace` asks for `site`. Fails at once without a
@@ -312,6 +333,7 @@ impl Signins {
             scope,
             cookies,
             created,
+            host: st.host.as_ref().map_or(0, |(h, _)| *h),
         };
         if asked.answer.send(allowed).is_err() {
             if created {
@@ -325,13 +347,9 @@ impl Signins {
     }
 
     /// An agent connection to `workspace` opened. "This time" approvals of
-    /// the workspace past their end have ended first: their ids, for the
-    /// caller to clean up.
-    pub(crate) fn hold(
-        &self,
-        workspace: &str,
-        limits: (Duration, Duration),
-    ) -> (Held<'_>, Vec<String>) {
+    /// the workspace past their end have ended first; true when any did,
+    /// for the caller to clean up.
+    pub(crate) fn hold(&self, workspace: &str, limits: (Duration, Duration)) -> (Held<'_>, bool) {
         let mut st = self.state();
         let ended = due(&st, workspace, limits);
         for id in &ended {
@@ -347,7 +365,7 @@ impl Signins {
             signins: self,
             workspace: workspace.to_owned(),
         };
-        (held, ended)
+        (held, !ended.is_empty())
     }
 
     /// For a "this time" approval: when it ends unless its workspace is
@@ -380,9 +398,15 @@ impl Signins {
         due
     }
 
-    /// Whether approval `id` is still in force: copies under it may run.
-    pub(crate) fn live(&self, id: &str) -> bool {
-        self.state().approvals.contains_key(id)
+    /// Whether approval `id` is still in force, its "this time" end not yet
+    /// passed even if its timer has not fired: copies under it may run, and
+    /// the cookies it owns stay.
+    pub(crate) fn live(&self, id: &str, limits: (Duration, Duration)) -> bool {
+        let st = self.state();
+        st.approvals.get(id).is_some_and(|a| {
+            let end = this_time_end(a, st.holders.get(&a.workspace), limits);
+            end.is_none_or(|end| end > SystemTime::now())
+        })
     }
 
     /// Stops approval `id`: no copy starts under it from now on.
@@ -451,7 +475,7 @@ fn this_time_end(
 }
 
 fn notify(st: &State, event: Event) {
-    if let Some(events) = &st.host {
+    if let Some((_, events)) = &st.host {
         let _ = events.send(event);
     }
 }
