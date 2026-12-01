@@ -1412,9 +1412,11 @@ pub trait Context: Send + Sync + 'static {
     /// Secure, HttpOnly, SameSite, whether it is a session cookie and, for
     /// a persistent one, its expiry to the second. Any other counts as
     /// refused, also one whose write the context took but whose earlier
-    /// cookie stayed. An engine that caps a cookie's lifetime (Chromium:
-    /// 400 days) writes a longer expiry as its cap and compares it as
-    /// written. For an engine that copies cookies
+    /// cookie stayed. Each is written and compared in the form the engine
+    /// stores (Chromium: a lowercase domain, an empty path as `/`, an
+    /// expiry over 400 days away as that cap). A refused cookie the write
+    /// left under a key the context did not have before is deleted again.
+    /// For an engine that copies cookies
     /// ([`Capability::SiteCookies`]).
     fn copy_cookies(&self, cookies: &[Cookie]) -> impl Future<Output = Result<CookieCopy>> + Send {
         let _ = cookies;

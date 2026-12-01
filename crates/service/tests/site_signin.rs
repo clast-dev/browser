@@ -175,6 +175,31 @@ async fn without_a_profile_host_a_request_is_unavailable_and_a_site_is_a_registr
     }
 }
 
+/// A domain exported in another case is copied lowercase and owned under
+/// that key, so the approval's end removes it.
+#[tokio::test]
+async fn a_mixed_case_domain_is_copied_owned_and_removed() {
+    let env = start().await;
+    let mut host = env.host().await;
+    let (_, agent) = env.agent().await;
+    let cookies = vec![cookie("sid", "1", "Auth.Example.test")];
+    let copy = copied(
+        &mut host,
+        agent,
+        "example.test",
+        None,
+        SigninScope::Site,
+        cookies,
+    )
+    .await;
+    assert_eq!(copy.copied, 1);
+    assert_eq!(env.jars.cookies(0)[0].domain, "auth.example.test");
+    let approval = env.approval_of("example.test").await.unwrap();
+    let mut owner = env.client(&env.owner).await;
+    owner.revoke_site_signin(&approval).await.unwrap();
+    assert!(env.jar(0).is_empty());
+}
+
 #[tokio::test]
 async fn an_approved_copy_lands_in_the_workspace_and_counts_what_it_holds() {
     let env = start().await;

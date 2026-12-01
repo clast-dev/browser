@@ -6288,14 +6288,16 @@ async fn roll_back<C: Context>(
     }
 }
 
-/// A profile cookie as the engine writes it.
+/// A profile cookie as the engine writes it, its domain lowercase as every
+/// browser keeps it, so the keys a copy owns or takes back are the stored
+/// ones.
 fn engine_cookie(c: clast_browser_protocol::SiteCookie) -> Cookie {
     use clast_browser_engine::SameSite;
     use clast_browser_protocol::CookieSameSite;
     Cookie {
         name: c.name,
         value: c.value,
-        domain: c.domain,
+        domain: c.domain.to_ascii_lowercase(),
         path: c.path,
         expires: c.expires,
         secure: c.secure,

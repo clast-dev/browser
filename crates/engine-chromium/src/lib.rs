@@ -5467,6 +5467,43 @@ mod tests {
         context.delete_cookies(&owned).await.unwrap();
         assert_eq!(visit("auth.example.test").await, "long");
         assert_eq!(visit("child.auth.example.test").await, "");
+
+        // A domain in another case is copied as Chromium keeps it,
+        // lowercase, and owned under that key.
+        let mixed = cookie("mixed", "Auth.Example.test", None);
+        let copied = context.copy_cookies(&[mixed]).await.unwrap();
+        let lower = cookie("mixed", "auth.example.test", None).key();
+        assert_eq!(copied.copied, std::slice::from_ref(&lower), "{copied:?}");
+        assert_eq!(visit("auth.example.test").await, "long mixed");
+
+        // Prefixed cookies, `HttpOnly` ones included, delete too.
+        let prefixed = |name: &str| Cookie {
+            secure: true,
+            ..cookie(name, "auth.example.test", None)
+        };
+        let names = ["__Host-Http-a", "__Http-b", "__Host-c", "__Secure-d"];
+        let cookies: Vec<Cookie> = names.iter().map(|n| prefixed(n)).collect();
+        let keys: Vec<CookieKey> = cookies.iter().map(Cookie::key).collect();
+        let copied = context.copy_cookies(&cookies).await.unwrap();
+        assert_eq!(copied.copied, keys, "{copied:?}");
+        context.delete_cookies(&keys).await.unwrap();
+        context.delete_cookies(&[lower]).await.unwrap();
+        let reply = context
+            .cdp
+            .call(
+                None,
+                "Storage.getCookies",
+                json!({ "browserContextId": context.context }),
+            )
+            .await
+            .unwrap();
+        let left: Vec<&str> = reply["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        assert_eq!(left, ["long"]);
     }
 
     /// Dropping the last handle disposes the context in the browser, so an

@@ -259,18 +259,24 @@ const MAX_COOKIE_LIFE: i64 = 400 * 24 * 60 * 60;
 
 /// Writes `cookies` into `context` one at a time, so one Chromium refuses
 /// costs only itself, then reads them back ([`Context::copy_cookies`]).
-/// An expiry past [`MAX_COOKIE_LIFE`] from now is written as that cap,
-/// and compared as written.
+/// Each is written and compared as Chromium stores it ([`canonical`]).
+/// A refused cookie that left one under a key the context did not have
+/// before (Chromium took the write in another form) is deleted again;
+/// a key the context had keeps its cookie.
 ///
 /// [`Context::copy_cookies`]: clast_browser_engine::Context::copy_cookies
 pub(crate) async fn copy(cdp: &Arc<Cdp>, context: &str, cookies: &[Cookie]) -> Result<CookieCopy> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
+    let before: Vec<CookieKey> = unpartitioned(cdp, context)
+        .await?
+        .iter()
+        .map(Cookie::key)
+        .collect();
     let mut written = Vec::new();
     for cookie in cookies {
-        let mut cookie = cookie.clone();
-        cookie.expires = cookie.expires.map(|e| e.min(now + MAX_COOKIE_LIFE));
+        let cookie = canonical(cookie, now);
         let set = set_cookie(cdp, context, write_param(&cookie)).await?;
         written.push(set.then_some(cookie));
     }
@@ -282,17 +288,41 @@ pub(crate) async fn copy(cdp: &Arc<Cdp>, context: &str, cookies: &[Cookie]) -> R
             _ => copy.refused.push(given.name.clone()),
         }
     }
+    let strays: Vec<CookieKey> = held
+        .iter()
+        .map(Cookie::key)
+        .filter(|k| copy.refused.contains(&k.name))
+        .filter(|k| !before.contains(k) && !copy.copied.contains(k))
+        .collect();
+    if !strays.is_empty() {
+        delete(cdp, context, &strays).await?;
+    }
     Ok(copy)
 }
 
+/// `cookie` as Chromium stores it: a lowercase domain, an empty path as
+/// `/`, and an expiry past [`MAX_COOKIE_LIFE`] from `now` as that cap.
+fn canonical(cookie: &Cookie, now: i64) -> Cookie {
+    let mut cookie = cookie.clone();
+    cookie.domain.make_ascii_lowercase();
+    if cookie.path.is_empty() {
+        cookie.path = "/".into();
+    }
+    cookie.expires = cookie.expires.map(|e| e.min(now + MAX_COOKIE_LIFE));
+    cookie
+}
+
 /// Deletes the unpartitioned cookies under `keys` from `context`: an
-/// expired cookie written under a key replaces the one there, and a
-/// `Secure` one from an `https` source may replace any. Fails when a read
-/// back still finds one.
+/// expired cookie written under a key replaces the one there. It is
+/// `Secure`, from an `https` source, and `HttpOnly`, and a host-only one
+/// names no domain, so it meets every name prefix's rules (`__Secure-`,
+/// `__Host-`, `__Http-`, `__Host-Http-`) and may replace any cookie. Fails
+/// when a read back still finds one.
 pub(crate) async fn delete(cdp: &Arc<Cdp>, context: &str, keys: &[CookieKey]) -> Result<()> {
     for key in keys {
         let mut param = json!({
-            "name": key.name, "value": "", "path": key.path, "secure": true, "expires": 1,
+            "name": key.name, "value": "", "path": key.path, "secure": true,
+            "httpOnly": true, "expires": 1,
         });
         if key.host_only {
             param["url"] = json!(format!("https://{}{}", key.domain, key.path));
