@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clast_browser_import::{Browser, BrowserProfiles, KeySource, discover, logins};
+use clast_browser_import::{Browser, BrowserProfiles, KeySource, Profile, discover, logins};
 use gpui::{AnyElement, Context, Entity, SharedString, Subscription, Window, div, prelude::*, px};
 use gpui_component::{
     Disableable as _, IndexPath, Sizable as _,
@@ -84,10 +84,15 @@ fn profile_choices(source: &BrowserProfiles) -> Vec<Choice> {
 impl ImportUi {
     fn selected(&self, cx: &Context<Shell>) -> Option<(Browser, PathBuf)> {
         let source = self.sources.get(*self.browser.read(cx).selected_value()?)?;
-        let profile = source
-            .profiles
-            .get(*self.profile.read(cx).selected_value()?)?;
+        let profile = self.selected_profile(cx)?;
         Some((source.browser, profile.directory.clone()))
+    }
+
+    fn selected_profile(&self, cx: &Context<Shell>) -> Option<&Profile> {
+        let source = self.sources.get(*self.browser.read(cx).selected_value()?)?;
+        source
+            .profiles
+            .get(*self.profile.read(cx).selected_value()?)
     }
 
     /// Names the source in a result, which outlives the pickers when
@@ -156,12 +161,14 @@ impl Shell {
                     select.set_selected_index(selected, window, cx);
                 });
                 shell.cookie_import.result = None;
+                shell.password_import.result = None;
                 cx.notify();
             },
         );
         let profile_change =
             cx.subscribe(&profile, |shell, _, _: &SelectEvent<Vec<Choice>>, cx| {
                 shell.cookie_import.result = None;
+                shell.password_import.result = None;
                 cx.notify();
             });
         ui.import = Some(ImportUi {
@@ -179,26 +186,27 @@ impl Shell {
         ui: &SettingsUi,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let message = profile::import_store().err().or_else(|| {
-            ui.import
-                .as_ref()
-                .filter(|import| import.sources.is_empty())
-                .map(|_| "No Chrome, Arc, Brave or Edge profiles with cookies were found.")
-        });
-        if let Some(message) = message {
-            return card()
-                .p(px(14.))
-                .text_color(theme::FG_2)
-                .child(message)
-                .into_any_element();
-        }
         let Some(import) = &ui.import else {
             return div().into_any_element();
         };
+        if import.sources.is_empty() {
+            return card()
+                .p(px(14.))
+                .text_color(theme::FG_2)
+                .child("No Chrome, Arc, Brave or Edge profiles with cookies or saved passwords were found.")
+                .into_any_element();
+        }
         let busy = self.cookie_import.busy || self.password_import.busy;
-        let (hint, error) = self.cookie_import.shown();
+        // Cookies need the profile's persistent store; passwords only Keychain.
+        let store = profile::import_store();
+        let (mut hint, error) = self.cookie_import.shown();
+        if let Err(message) = store {
+            hint = Some(message.into());
+        }
         let (password_hint, password_error) = self.password_import.shown();
-        let unselected = import.selected(cx).is_none();
+        let selected = import.selected_profile(cx);
+        let cookies = store.is_ok() && selected.is_some_and(|profile| profile.cookies);
+        let logins = selected.is_some_and(|profile| profile.logins);
         card()
             .child(setting_row(
                 "Browser",
@@ -237,7 +245,7 @@ impl Shell {
                     } else {
                         "Import cookies"
                     })
-                    .disabled(busy || unselected)
+                    .disabled(busy || !cookies)
                     .on_click(cx.listener(|shell, _, _, cx| shell.start_cookie_import(cx)))
                     .into_any_element(),
             ))
@@ -254,7 +262,7 @@ impl Shell {
                     } else {
                         "Import passwords"
                     })
-                    .disabled(busy || unselected)
+                    .disabled(busy || !logins)
                     .on_click(cx.listener(|shell, _, _, cx| shell.start_password_import(cx)))
                     .into_any_element(),
             ))
@@ -280,7 +288,7 @@ impl Shell {
         let task = cx.background_spawn(async move {
             let read = logins(browser, &directory, &*keys, None).map_err(|e| e.to_string())?;
             let plan = ImportPlan::new(read.items);
-            let count = store.import(&plan.logins)?;
+            let count = store.import(&plan.logins);
             Ok::<_, String>(import_summary(
                 count.imported,
                 Some(count.kept),
@@ -288,6 +296,7 @@ impl Shell {
                 &[
                     (plan.not_web, "not a website"),
                     (plan.duplicates, "duplicate"),
+                    (count.refused, "Keychain refused"),
                 ],
             ))
         });

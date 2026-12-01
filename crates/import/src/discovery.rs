@@ -23,25 +23,29 @@ pub struct BrowserProfiles {
 }
 
 impl BrowserProfiles {
-    /// The browser's last-used profile, falling back to Default and then the
-    /// first profile with a cookie database.
+    /// Of the profiles with a cookie database, the browser's last-used one,
+    /// falling back to Default and then the first.
     pub fn preferred_profile(&self) -> Option<&Profile> {
+        let with_cookies = || self.profiles.iter().filter(|profile| profile.cookies);
         let find = |name: &str| {
-            self.profiles
-                .iter()
+            with_cookies()
                 .find(|profile| profile.directory.file_name().is_some_and(|dir| dir == name))
         };
         self.last_used
             .as_deref()
             .and_then(find)
             .or_else(|| find("Default"))
-            .or_else(|| self.profiles.first())
+            .or_else(|| with_cookies().next())
     }
 }
 
 pub struct Profile {
     pub directory: PathBuf,
     pub name: String,
+    /// It has a cookie database.
+    pub cookies: bool,
+    /// It has a saved-login database.
+    pub logins: bool,
 }
 
 /// Profiles listed by each browser under the user's Application Support directory.
@@ -80,8 +84,12 @@ fn profiles(browser: Browser, root: &Path) -> Option<BrowserProfiles> {
                     return None;
                 }
                 let path = root.join(directory);
-                cookie_file(&path).is_file().then(|| Profile {
+                let cookies = cookie_file(&path).is_file();
+                let logins = path.join("Login Data").is_file();
+                (cookies || logins).then(|| Profile {
                     directory: path,
+                    cookies,
+                    logins,
                     name: info
                         .get("name")
                         .and_then(Value::as_str)
@@ -108,7 +116,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_only_listed_profiles_with_cookie_databases() {
+    fn finds_only_listed_profiles_with_a_cookie_or_login_database() {
         let support = tempfile::tempdir().unwrap();
         let chrome = support.path().join("Google/Chrome");
         for profile in ["Default/Network", "Profile 1", "Unlisted"] {
@@ -116,10 +124,13 @@ mod tests {
             fs::create_dir_all(&path).unwrap();
             fs::write(path.join("Cookies"), []).unwrap();
         }
+        fs::create_dir_all(chrome.join("Passwords only")).unwrap();
+        fs::write(chrome.join("Passwords only/Login Data"), []).unwrap();
+        fs::write(chrome.join("Profile 1/Login Data"), []).unwrap();
         fs::write(
             chrome.join("Local State"),
             r#"{"profile":{"info_cache":{
-                "Default":{"name":"Personal"}, "Profile 1":{},
+                "Default":{"name":"Personal"}, "Profile 1":{}, "Passwords only":{},
                 "Missing":{"name":"No database"}, "Unlisted/..":{}, "../Chrome/Unlisted":{}
             }}}"#,
         )
@@ -132,11 +143,36 @@ mod tests {
         assert_eq!(browsers.len(), 1);
         assert_eq!(browsers[0].browser, Browser::Chrome);
         let profiles = &browsers[0].profiles;
-        assert_eq!(profiles.len(), 2);
-        assert_eq!(profiles[0].name, "Personal");
+        let found: Vec<_> = profiles
+            .iter()
+            .map(|p| (p.name.as_str(), p.cookies, p.logins))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("Personal", true, false),
+                ("Passwords only", false, true),
+                ("Profile 1", true, true)
+            ]
+        );
         assert_eq!(profiles[0].directory, chrome.join("Default"));
-        assert_eq!(profiles[1].name, "Profile 1");
-        assert_eq!(profiles[1].directory, chrome.join("Profile 1"));
+        assert_eq!(profiles[2].directory, chrome.join("Profile 1"));
+    }
+
+    #[test]
+    fn prefers_only_a_profile_with_cookies() {
+        let support = tempfile::tempdir().unwrap();
+        let chrome = support.path().join("Google/Chrome");
+        fs::create_dir_all(chrome.join("Default")).unwrap();
+        fs::write(chrome.join("Default/Login Data"), []).unwrap();
+        fs::write(
+            chrome.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{}},"last_used":"Default"}}"#,
+        )
+        .unwrap();
+        let sources = discover(support.path());
+        assert_eq!(sources[0].profiles.len(), 1);
+        assert!(sources[0].preferred_profile().is_none());
     }
 
     #[test]

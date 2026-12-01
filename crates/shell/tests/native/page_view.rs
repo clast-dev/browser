@@ -1422,10 +1422,7 @@ fn import_chrome_login(store: &LoginStore, origin: &str) -> usize {
     )
     .unwrap();
     let read = logins(Browser::Chrome, profile.path(), &FixtureKey, None).unwrap();
-    store
-        .import(&ImportPlan::new(read.items).logins)
-        .unwrap()
-        .imported
+    store.import(&ImportPlan::new(read.items).logins).imported
 }
 
 /// A login form on a site with saved logins offers them (#102). The person

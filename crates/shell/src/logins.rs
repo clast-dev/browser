@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use url::Url;
 
@@ -239,9 +239,11 @@ impl ImportPlan {
 
 /// An imported login replaces a saved one only when the source changed its
 /// password after the saved item was last changed. A source login without
-/// that date never replaces one.
+/// that date never replaces one. Keychain reports whole seconds, so a
+/// source change within the item's second may be the older one: it keeps.
 pub fn import_replaces(source: Option<SystemTime>, saved: Option<SystemTime>) -> bool {
-    matches!((source, saved), (Some(source), Some(saved)) if source > saved)
+    matches!((source, saved), (Some(source), Some(saved))
+        if source >= saved + Duration::from_secs(1))
 }
 
 /// What the Settings Passwords section shows, for native checks.
@@ -405,6 +407,10 @@ mod tests {
         assert!(import_replaces(at(20), at(10)));
         assert!(!import_replaces(at(10), at(20)));
         assert!(!import_replaces(at(10), at(10)));
+        // Keychain's 10 s may be 10.9 s: a source change at 10.5 s keeps.
+        let within = Some(UNIX_EPOCH + Duration::from_millis(10_500));
+        assert!(!import_replaces(within, at(10)));
+        assert!(import_replaces(at(11), at(10)));
         assert!(!import_replaces(None, at(10)));
         assert!(!import_replaces(at(10), None));
     }

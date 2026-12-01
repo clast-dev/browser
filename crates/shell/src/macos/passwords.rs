@@ -168,6 +168,16 @@ impl LoginStore {
 
     /// Saves `login`, replacing the password of an existing one.
     pub fn save(&self, login: &Login, password: &str) -> Result<(), String> {
+        let _write = write_lock();
+        let status = self.add(login, password);
+        if status == DUPLICATE {
+            return self.update(login, &login.username, Some(password));
+        }
+        checked(status)
+    }
+
+    /// Adds `login`'s item; the Keychain status.
+    fn add(&self, login: &Login, password: &str) -> i32 {
         let data = NSData::with_bytes(password.as_bytes());
         let label = NSString::from_str(&login.site.to_string());
         let description = NSString::from_str(DESCRIPTION);
@@ -181,11 +191,7 @@ impl LoginStore {
         };
         let attributes = self.item(login, &extra);
         // SAFETY: NSDictionary bridges to CFDictionary; no result is asked for.
-        let status = unsafe { SecItemAdd(Retained::as_ptr(&attributes).cast(), ptr::null_mut()) };
-        if status == DUPLICATE {
-            return self.change(login, &login.username, Some(password));
-        }
-        checked(status)
+        unsafe { SecItemAdd(Retained::as_ptr(&attributes).cast(), ptr::null_mut()) }
     }
 
     /// The password of `login`. Settings has macOS confirm the person first.
@@ -222,6 +228,11 @@ impl LoginStore {
         username: &str,
         password: Option<&str>,
     ) -> Result<(), String> {
+        let _write = write_lock();
+        self.update(login, username, password)
+    }
+
+    fn update(&self, login: &Login, username: &str, password: Option<&str>) -> Result<(), String> {
         let account = NSString::from_str(username);
         let data = password.map(|password| NSData::with_bytes(password.as_bytes()));
         // SAFETY: Security exports these keys.
@@ -243,6 +254,7 @@ impl LoginStore {
     }
 
     pub fn delete(&self, login: &Login) -> Result<(), String> {
+        let _write = write_lock();
         let query = self.item(login, &[]);
         // SAFETY: NSDictionary bridges to CFDictionary.
         checked(unsafe { SecItemDelete(Retained::as_ptr(&query).cast()) })
@@ -283,30 +295,52 @@ impl LoginStore {
 
     /// Writes an import's logins (#103). A login not saved yet is added; a
     /// saved one is replaced only when the source changed its password
-    /// after the item last changed, so an edit made here survives.
-    pub fn import(&self, logins: &[Imported]) -> Result<ImportCount, String> {
+    /// after the item last changed, so an edit made here survives. Each
+    /// check and write holds the write lock, so a save or edit in Settings
+    /// cannot land between them. A login Keychain refuses is counted, and
+    /// the rest still import.
+    pub fn import(&self, logins: &[Imported]) -> ImportCount {
         let mut count = ImportCount::default();
         for item in logins {
-            let replace = match self.modified(&item.login)? {
-                None => true,
-                Some(saved) => import_replaces(item.modified, saved),
+            let _write = write_lock();
+            let written = match self.modified(&item.login) {
+                Ok(None) => match self.add(&item.login, &item.password) {
+                    0 => Ok(true),
+                    // Saved by another app since the check: keep it.
+                    DUPLICATE => Ok(false),
+                    status => Err(failure(status)),
+                },
+                Ok(Some(saved)) if import_replaces(item.modified, saved) => self
+                    .update(&item.login, &item.login.username, Some(&item.password))
+                    .map(|()| true),
+                Ok(Some(_)) => Ok(false),
+                Err(error) => Err(error),
             };
-            if replace {
-                self.save(&item.login, &item.password)?;
-                count.imported += 1;
-            } else {
-                count.kept += 1;
+            match written {
+                Ok(true) => count.imported += 1,
+                Ok(false) => count.kept += 1,
+                Err(_) => count.refused += 1,
             }
         }
-        Ok(count)
+        count
     }
 }
 
-/// How many logins an import wrote, and how many saved ones it kept.
+/// Serializes the store's writes within the app.
+fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static WRITES: Mutex<()> = Mutex::new(());
+    WRITES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// How many logins an import wrote, how many saved ones it kept, and how
+/// many Keychain refused.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportCount {
     pub imported: usize,
     pub kept: usize,
+    pub refused: usize,
 }
 
 /// The login an attribute dictionary describes; `None` for an item that is
