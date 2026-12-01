@@ -115,6 +115,57 @@ impl fmt::Debug for SaveOffer {
     }
 }
 
+/// On a page that shows a login form, the app offers the logins saved for
+/// its site. The person picks one when there are several.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FillOffer {
+    pub site: Site,
+    /// The site's saved usernames, sorted.
+    pub usernames: Vec<String>,
+}
+
+impl FillOffer {
+    /// The offer for a login form at `origin`, among the `saved` logins.
+    /// None on a page that is not HTTP or HTTPS, or with nothing saved for
+    /// its site.
+    pub fn new(origin: &str, saved: &[Login]) -> Option<FillOffer> {
+        let site = Site::parse(origin)?;
+        let mut usernames: Vec<String> = saved
+            .iter()
+            .filter(|login| login.site == site)
+            .map(|login| login.username.clone())
+            .collect();
+        usernames.sort();
+        usernames.dedup();
+        (!usernames.is_empty()).then_some(FillOffer { site, usernames })
+    }
+
+    /// What the offer asks after naming its site, which the bar shows
+    /// first and never cuts off.
+    pub fn prompt(&self) -> String {
+        match self.usernames.as_slice() {
+            [username] => format!("Fill the saved password for {username}?"),
+            _ => "Fill a saved login:".to_owned(),
+        }
+    }
+
+    /// The site and the question the offer asks.
+    pub fn question(&self) -> String {
+        format!("{} · {}", self.site, self.prompt())
+    }
+
+    /// `username`'s login, if the offer holds it.
+    pub fn login(&self, username: &str) -> Option<Login> {
+        self.usernames
+            .iter()
+            .any(|saved| saved == username)
+            .then(|| Login {
+                site: self.site.clone(),
+                username: username.to_owned(),
+            })
+    }
+}
+
 /// What the Settings Passwords section shows, for native checks.
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
@@ -189,6 +240,45 @@ mod tests {
             SaveOffer::new("https://example.com", "ada", "", |_| None),
             None
         );
+    }
+
+    fn login(origin: &str, username: &str) -> Login {
+        Login {
+            site: Site::parse(origin).unwrap(),
+            username: username.into(),
+        }
+    }
+
+    #[test]
+    fn offers_the_sites_saved_logins_to_fill() {
+        let saved = [
+            login("https://example.com", "grace"),
+            login("https://example.com", "ada"),
+            login("https://other.example", "eve"),
+            login("http://example.com", "plain"),
+        ];
+        let offer = FillOffer::new("https://example.com", &saved).unwrap();
+        assert_eq!(offer.usernames, ["ada", "grace"]);
+        assert_eq!(
+            offer.question(),
+            "https://example.com · Fill a saved login:"
+        );
+        assert_eq!(offer.login("ada"), Some(saved[1].clone()));
+        assert_eq!(offer.login("eve"), None);
+
+        let one = FillOffer::new("https://other.example", &saved).unwrap();
+        assert_eq!(
+            one.question(),
+            "https://other.example · Fill the saved password for eve?"
+        );
+    }
+
+    #[test]
+    fn offers_nothing_to_fill_without_a_saved_login() {
+        let saved = [login("https://example.com", "ada")];
+        assert_eq!(FillOffer::new("https://example.com:8443", &saved), None);
+        assert_eq!(FillOffer::new("file://", &saved), None);
+        assert_eq!(FillOffer::new("https://example.com", &[]), None);
     }
 
     #[test]

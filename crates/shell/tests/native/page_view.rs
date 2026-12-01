@@ -7,7 +7,8 @@ use block2::RcBlock;
 use clast_browser_sdk::{
     Area, Client, ErrorCode, Event, Gesture, NoteStatus, Origin, Snapshot, Tab, Unit,
 };
-use clast_browser_shell::{PickerState, Shell, open_shell};
+use clast_browser_shell::logins::{Login, Site};
+use clast_browser_shell::{LoginStore, PickerState, Shell, open_shell};
 use clast_browser_view::AgentCursorState;
 use gpui::{
     AppContext as _, AsyncApp, Entity, MouseButton, MouseDownEvent, MouseUpEvent, OwnedMenuItem,
@@ -1389,6 +1390,148 @@ async fn a_sign_in_offers_to_save_the_login(
     })
     .await;
     println!("ok a_sign_in_offers_to_save_the_login");
+}
+
+/// A login form on a site with saved logins offers them (#102). The person
+/// picks one and the app fills it into the page; Not now drops the offer.
+async fn a_login_form_offers_saved_logins(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    fixtures: &Fixtures,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let store = LoginStore::marked(&format!("clast-browser check {} fill", std::process::id()));
+    let site = Site::parse(&fixtures.base).unwrap();
+    for (username, password) in [
+        ("ada@example.com", "saved-ada"),
+        ("grace@example.com", "saved-grace"),
+    ] {
+        let login = Login {
+            site: site.clone(),
+            username: username.into(),
+        };
+        store.save(&login, password).unwrap();
+    }
+    shell.update(cx, |shell, _| shell.use_login_store(store.clone()));
+
+    let token = cx.read_entity(shell, |shell, _| {
+        shell.workspace_token().unwrap().to_owned()
+    });
+    let url = fixtures.url("sign-in");
+    let (mut agent, tab) = runtime
+        .spawn(async move {
+            let mut agent = Client::connect(socket, &token).await.unwrap();
+            let tab = agent.open_tab(Some(&url)).await.unwrap();
+            agent.select_tab(&tab).await.unwrap();
+            (agent, tab)
+        })
+        .await
+        .unwrap();
+    let offer = wait_for(cx, "the offer to fill a saved login", |cx| {
+        cx.read_entity(shell, |shell, _| shell.fill_offer())
+    })
+    .await;
+    assert_eq!(
+        offer,
+        (
+            format!("{} · Fill a saved login:", fixtures.base),
+            vec!["ada@example.com".to_owned(), "grace@example.com".to_owned()],
+        )
+    );
+    let native = window
+        .update(cx, |_, window, _| {
+            Retained::<NSView>::from(chrome(window)).window().unwrap()
+        })
+        .unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    capture(&native, "fill-login-offer");
+
+    shell.update(cx, |shell, cx| {
+        shell.answer_fill(Some("grace@example.com"), cx);
+    });
+    assert_eq!(cx.read_entity(shell, |shell, _| shell.fill_offer()), None);
+    let page = wait_for(cx, "the sign-in page to mount", |cx| mounted(cx, window)).await;
+    let values = "[document.querySelector('[type=email]').value, \
+                  document.querySelector('[type=password]').value].join(' ')";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let filled = javascript(&page, values).await;
+        if filled == "grace@example.com saved-grace" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the form was not filled: {filled}"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+    }
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    capture(&native, "fill-login-filled");
+
+    // Showing the form again offers again, and a form that goes away takes
+    // its offer along. The page reports changes 250 ms after they settle.
+    let toggle = |hidden: bool| {
+        format!(
+            "document.querySelector('[type=password]').value = ''; \
+             login.hidden = {hidden}; 'ok'"
+        )
+    };
+    let settle = Duration::from_millis(600);
+    javascript(&page, &toggle(true)).await;
+    cx.background_executor().timer(settle).await;
+    javascript(&page, &toggle(false)).await;
+    wait_for(cx, "the offer to show again", |cx| {
+        cx.read_entity(shell, |shell, _| shell.fill_offer())
+    })
+    .await;
+    javascript(&page, &toggle(true)).await;
+    wait_for(cx, "the offer to go with its form", |cx| {
+        cx.read_entity(shell, |shell, _| shell.fill_offer().is_none().then_some(()))
+    })
+    .await;
+    cx.background_executor().timer(settle).await;
+    javascript(&page, &toggle(false)).await;
+    wait_for(cx, "the offer to come back", |cx| {
+        cx.read_entity(shell, |shell, _| shell.fill_offer())
+    })
+    .await;
+    // Not now drops the offer and fills nothing.
+    shell.update(cx, |shell, cx| shell.answer_fill(None, cx));
+    assert_eq!(cx.read_entity(shell, |shell, _| shell.fill_offer()), None);
+    assert_eq!(
+        javascript(&page, "document.querySelector('[type=password]').value").await,
+        ""
+    );
+
+    for login in store.list().unwrap() {
+        store.delete(&login).unwrap();
+    }
+    shell.update(cx, |shell, _| shell.use_login_store(LoginStore::shell()));
+    let closing = tab.clone();
+    runtime
+        .spawn(async move { agent.close_tab(&closing).await.unwrap() })
+        .await
+        .unwrap();
+    wait_for(cx, "the sign-in tab to close", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            shell
+                .frame()
+                .tabs()
+                .iter()
+                .all(|t| t.tab != tab)
+                .then_some(())
+        })
+    })
+    .await;
+    println!("ok a_login_form_offers_saved_logins");
 }
 
 async fn claimed_notes_show_their_holder(
@@ -2787,6 +2930,7 @@ async fn check_shell_page(
     sidebar_collapses_to_a_rail(cx, window, &shell).await;
     a_sign_in_offers_to_save_the_login(cx, window, &shell, &fixtures, socket.clone(), runtime)
         .await;
+    a_login_form_offers_saved_logins(cx, window, &shell, &fixtures, socket.clone(), runtime).await;
     claimed_notes_show_their_holder(cx, window, &shell, socket.clone(), runtime).await;
     agent_cursor_follows_the_agents_pointer(cx, window, &shell, &fixtures, socket.clone(), runtime)
         .await;

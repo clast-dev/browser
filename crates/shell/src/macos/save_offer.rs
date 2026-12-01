@@ -10,7 +10,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
 };
 
-use super::{LoginStore, Shell};
+use super::Shell;
 use crate::logins::SaveOffer;
 
 /// An offer, held until its tab leaves the page the person signed in on.
@@ -34,7 +34,7 @@ impl Shell {
         {
             return;
         }
-        let store = LoginStore::shell();
+        let store = &self.logins;
         let mut unreadable = false;
         let offer = SaveOffer::new(
             &sign_in.origin,
@@ -83,8 +83,9 @@ impl Shell {
             return;
         };
         if save
-            && let Err(error) =
-                LoginStore::shell().save(&pending.offer.login, &pending.offer.password)
+            && let Err(error) = self
+                .logins
+                .save(&pending.offer.login, &pending.offer.password)
         {
             self.error = Some(error);
             self.save_offer = Some(pending);

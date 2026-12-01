@@ -1,7 +1,8 @@
 // Runs in the "clastSignIn" content world, which the page cannot reach.
 // Reports a person's sign-in (#102): a submitted password and the username
 // typed before it. Only trusted input counts, so a page's own script cannot
-// fake one.
+// fake one. It also reports a shown login form and fills a saved login the
+// person picked in the app.
 (() => {
   const handler = globalThis.webkit?.messageHandlers?.clastSignIn;
   if (!handler) return;
@@ -44,22 +45,28 @@
     return fields.find(field => /new-password/.test(field.autocomplete)) ?? fields[0];
   };
 
-  // Never a password field, and never the password itself.
-  const username = (scope, chosen) => {
-    const fields = inputs(scope)
-      .filter(field => !secret(field) && filled(field) && field.value !== chosen.value);
-    const named = fields.find(field => /\busername\b/.test(field.autocomplete));
-    if (named) return named.value;
-    const before = fields.filter(field =>
-      chosen.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_PRECEDING);
-    return before.filter(field => TEXT.has(field.type)).at(-1)?.value ?? '';
+  // The username field among `fields` for the password field `chosen`:
+  // never a password field.
+  const nameField = (fields, chosen) => {
+    const others = fields.filter(field => !secret(field) && field !== chosen);
+    const named = others.find(field => /\busername\b/.test(field.autocomplete));
+    if (named) return named;
+    return others.filter(field => TEXT.has(field.type) &&
+      chosen.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_PRECEDING).at(-1);
   };
+
+  // Never a password field, and never the password itself.
+  const username = (scope, chosen) => nameField(
+    inputs(scope).filter(field => filled(field) && field.value !== chosen.value),
+    chosen,
+  )?.value ?? '';
 
   const report = scope => {
     const chosen = scope && password(scope);
     if (!chosen) return;
     // `page` lets the app wait for the page to move on, its sign of success.
     const message = JSON.stringify({
+      kind: 'sign-in',
       username: username(scope, chosen),
       password: chosen.value,
       page: location.href,
@@ -96,4 +103,87 @@
       report(scopeOf(target));
     }
   }, true);
+
+  // A login form the app can fill with a saved login: a shown password
+  // field for the current password, in the document (not a shadow root).
+  // macOS 13 WebKit lacks checkVisibility, as in page_dom.js.
+  const visible = field => {
+    if (field.getClientRects().length === 0) return false;
+    if (field.checkVisibility) {
+      return field.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    }
+    const style = getComputedStyle(field);
+    return style.visibility === 'visible' && style.opacity !== '0';
+  };
+  const fillable = () => [...document.querySelectorAll('input[type=password]')].find(field =>
+    !field.disabled && !field.readOnly && !/new-password/.test(field.autocomplete) &&
+    visible(field));
+
+  // Tell the app whether a login form shows when the document loads, then
+  // when one shows or goes away, as when a single-page app swaps its sign-in
+  // view in and out, and again when the page's address changes while it
+  // shows: the app offers it on that page. The first report also withdraws
+  // an offer the previous document at the same address left.
+  let shown = null;
+  let page = '';
+  const look = () => {
+    const now = Boolean(fillable());
+    if (now !== shown || (now && location.href !== page)) {
+      handler.postMessage(JSON.stringify({ kind: 'form', page: location.href, shown: now }));
+    }
+    shown = now;
+    page = location.href;
+  };
+  // At most one check per 250 ms: a page that changes its DOM all the time
+  // must not postpone it forever.
+  let pending = 0;
+  const later = () => {
+    pending ||= setTimeout(() => {
+      pending = 0;
+      look();
+    }, 250);
+  };
+  addEventListener('DOMContentLoaded', look);
+  addEventListener('popstate', later);
+  addEventListener('hashchange', later);
+  // A page restored from the back/forward cache reports again: the page
+  // shown meanwhile withdrew its offer.
+  addEventListener('pageshow', event => {
+    if (!event.isTrusted || !event.persisted) return;
+    shown = null;
+    look();
+  }, true);
+  new MutationObserver(later).observe(document, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ['type', 'hidden', 'style', 'class', 'disabled', 'readonly', 'autocomplete'],
+  });
+
+  // Fill a saved login into the form, which the person chose in the app.
+  // The value counts as their own input, so submitting it offers nothing
+  // new to save. Only this world can call it.
+  const put = (field, value) => {
+    field.value = value;
+    typed.set(field, value);
+    if (field.type === 'password') secrets.add(field);
+    for (const type of ['input', 'change']) {
+      field.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
+    }
+  };
+  globalThis.clastFillLogin = (origin, user, secretValue) => {
+    // The page may have moved to another site since the app offered it.
+    // A sandboxed document has the address of its site but an opaque origin.
+    const opaque = globalThis.origin === 'null' && location.protocol !== 'file:';
+    if (opaque || `${location.protocol}//${location.host}` !== origin) return 'other-site';
+    const field = fillable();
+    if (!field) return 'no-form';
+    const name = nameField(inputs(scopeOf(field)), field);
+    if (name) put(name, user);
+    // The page may render its password field anew on the username's input.
+    const now = fillable();
+    if (!now) return 'no-form';
+    put(now, secretValue);
+    return 'filled';
+  };
 })();

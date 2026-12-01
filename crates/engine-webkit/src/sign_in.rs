@@ -1,19 +1,21 @@
 //! A person's sign-in on a page (#102), for the app to offer saving the
-//! login. A script in a content world of its own reports the submitted
-//! password and the username before it; the report stays in this process,
-//! on [`WebKitContext::sign_ins`](crate::WebKitContext::sign_ins), and never
-//! reaches the service or its agents.
+//! login, and login forms the app can fill with a saved one. A script in a
+//! content world of its own reports the submitted password and the username
+//! before it; the report stays in this process, on
+//! [`WebKitContext::logins`](crate::WebKitContext::logins), and never
+//! reaches the service or its agents. [`fill_login`] puts a saved login
+//! into the page from that same world.
 
 use std::fmt;
 
-use clast_browser_engine::TabId;
+use clast_browser_engine::{Result, TabId};
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSDictionary, NSString};
 use objc2_web_kit::{
     WKContentWorld, WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKUserScript,
-    WKUserScriptInjectionTime, WKWebViewConfiguration,
+    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast;
@@ -44,16 +46,53 @@ pub struct SignIn {
     pub page: String,
 }
 
+/// A login form shown in a tab's top frame, which the app may offer to
+/// fill with a saved login for its origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginForm {
+    /// The frame's origin, as in [`SignIn::origin`].
+    pub origin: String,
+    /// The page's address when the form showed or went away.
+    pub page: String,
+    /// False once the form went away, as after a single-page app signed in.
+    pub shown: bool,
+}
+
+/// What a tab's sign-in script reports to the app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginEvent {
+    SignedIn(SignIn),
+    /// A login form showed or went away.
+    Form(LoginForm),
+}
+
+/// What [`fill_login`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filled {
+    Filled,
+    /// The page is on another origin now; nothing was filled.
+    OtherSite,
+    /// The page shows no login form any more.
+    NoForm,
+}
+
 #[derive(Deserialize)]
-struct Report {
-    username: String,
-    password: String,
-    page: String,
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum Report {
+    SignIn {
+        username: String,
+        password: String,
+        page: String,
+    },
+    Form {
+        page: String,
+        shown: bool,
+    },
 }
 
 pub(super) struct SignInState {
     tab: TabId,
-    sign_ins: broadcast::WeakSender<(TabId, SignIn)>,
+    logins: broadcast::WeakSender<(TabId, LoginEvent)>,
 }
 
 define_class!(
@@ -91,28 +130,40 @@ define_class!(
                     origin.port(),
                 )
             };
-            let sign_in = SignIn {
-                origin,
-                username: report.username,
-                password: Password(report.password),
-                page: report.page,
+            let event = match report {
+                Report::SignIn {
+                    username,
+                    password,
+                    page,
+                } => LoginEvent::SignedIn(SignIn {
+                    origin,
+                    username,
+                    password: Password(password),
+                    page,
+                }),
+                Report::Form { page, shown } => LoginEvent::Form(LoginForm {
+                    origin,
+                    page,
+                    shown,
+                }),
             };
-            if let Some(sign_ins) = self.ivars().sign_ins.upgrade() {
-                let _ = sign_ins.send((self.ivars().tab.clone(), sign_in));
+            if let Some(logins) = self.ivars().logins.upgrade() {
+                let _ = logins.send((self.ivars().tab.clone(), event));
             }
         }
     }
 );
 
 impl SignInHandler {
-    /// Report sign-ins in the view built from `config` to `sign_ins`.
+    /// Report sign-ins and login forms in the view built from `config` to
+    /// `logins`.
     pub(super) fn install(
         config: &WKWebViewConfiguration,
         tab: TabId,
-        sign_ins: broadcast::WeakSender<(TabId, SignIn)>,
+        logins: broadcast::WeakSender<(TabId, LoginEvent)>,
     ) {
         let mtm = config.mtm();
-        let this = Self::alloc(mtm).set_ivars(SignInState { tab, sign_ins });
+        let this = Self::alloc(mtm).set_ivars(SignInState { tab, logins });
         // SAFETY: the configuration is being built on the AppKit thread. The
         // script and its handler live in a world of their own, in the main
         // frame only; the controller retains the handler.
@@ -134,6 +185,47 @@ impl SignInHandler {
                 &NSString::from_str(BINDING),
             );
         }
+    }
+}
+
+/// Fill a saved login into the login form of `view`'s top frame, if the
+/// frame is still on `origin` (as [`LoginForm::origin`] gives it). Call it
+/// only for a login the person chose: the page sees the password.
+pub fn fill_login(
+    view: &WKWebView,
+    origin: &str,
+    username: &str,
+    password: &str,
+    finish: impl FnOnce(Result<Filled>) + 'static,
+) {
+    let keys = ["origin", "username", "password"].map(NSString::from_str);
+    let values = [origin, username, password].map(NSString::from_str);
+    let keys: Vec<&NSString> = keys.iter().map(|key| &**key).collect();
+    let values: Vec<&AnyObject> = values.iter().map(|value| value.as_ref()).collect();
+    let arguments = NSDictionary::from_slices(&keys, &values);
+    let body = NSString::from_str("return clastFillLogin(origin, username, password);");
+    let callback = crate::page::script_callback(move |result| {
+        finish(result.and_then(|outcome| match outcome.as_str() {
+            "filled" => Ok(Filled::Filled),
+            "other-site" => Ok(Filled::OtherSite),
+            "no-form" => Ok(Filled::NoForm),
+            other => Err(crate::page::engine(format!(
+                "unexpected fill result {other}"
+            ))),
+        }));
+    });
+    // SAFETY: main-thread objects and a block WebKit copies. The function
+    // runs in the bridge's own world, in the main frame, with the login as
+    // arguments rather than script text.
+    unsafe {
+        let world = WKContentWorld::worldWithName(&NSString::from_str(BINDING), view.mtm());
+        view.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+            &body,
+            Some(&arguments),
+            None,
+            &world,
+            Some(&callback),
+        );
     }
 }
 

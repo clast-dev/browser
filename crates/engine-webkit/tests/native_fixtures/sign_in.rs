@@ -1,15 +1,19 @@
-//! A person's sign-in reaches the app on `sign_ins` with its password
-//! (#102); a page's own script cannot fake one.
+//! A person's sign-in reaches the app on `logins` with its password
+//! (#102); a page's own script cannot fake one. A saved login fills a
+//! shown login form on its own site only.
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use clast_browser_engine::{Chord, Context, Engine, TabId};
-use clast_browser_engine_webkit::{Password, SignIn, WebKitEngine};
+use clast_browser_engine_webkit::{
+    Filled, LoginEvent, LoginForm, Password, SignIn, WebKitEngine, fill_login,
+};
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
 use objc2_app_kit::NSView;
 use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize};
+use objc2_web_kit::WKWebView;
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
@@ -27,7 +31,7 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
             .unwrap();
         (Arc::new(context), tab)
     });
-    let mut sign_ins = context.sign_ins();
+    let mut sign_ins = context.logins();
     let view = context.view(mtm, &tab).unwrap();
     let frame = NSRect::new(NSPoint::ZERO, NSSize::new(480.0, 320.0));
     let window = test_window(mtm, frame);
@@ -151,18 +155,250 @@ pub(super) fn exercise_sign_in(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         assert_eq!(sign_in.password, Password(password.into()));
     }
     println!("a_persons_sign_in_reaches_the_app passed");
+
+    // A shown login form is reported once. The app fills a saved login into
+    // it only on the form's own site, and submitting it reports the filled
+    // login like a typed one.
+    let mut logins = context.logins();
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        shared
+            .navigate(&tab_id, &fixture_url("sign-in.html"))
+            .await
+            .unwrap();
+    });
+    let (from, form) = next_form(run_loop, &mut logins).expect("the login form was reported");
+    assert_eq!(from, tab);
+    assert_eq!(
+        form,
+        LoginForm {
+            origin: "file://".into(),
+            page: fixture_url("sign-in.html"),
+            shown: true,
+        }
+    );
+    assert_eq!(next_form(run_loop, &mut logins), None);
+    eval(
+        run_loop,
+        &view,
+        "window.inputs = 0; addEventListener('input', () => inputs++); 'ok'",
+    );
+    let values = "[document.querySelector('[type=email]').value, \
+                  document.querySelector('[type=password]').value, inputs].join(' ')";
+    assert_eq!(
+        fill(run_loop, &view, "https://example.com"),
+        Filled::OtherSite
+    );
+    assert_eq!(eval(run_loop, &view, values), "  0");
+    assert_eq!(fill(run_loop, &view, "file://"), Filled::Filled);
+    assert_eq!(eval(run_loop, &view, values), "ada@example.com saved1 2");
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        let text = shared.snapshot(&tab_id).await.unwrap().text;
+        let password = ref_of(
+            text.lines()
+                .find(|line| line.contains("\"Password\""))
+                .unwrap(),
+        )
+        .to_owned();
+        shared
+            .press(&tab_id, Some(&password), &"Enter".parse::<Chord>().unwrap())
+            .await
+            .unwrap();
+    });
+    let (_, filled) = next(run_loop, &mut logins).expect("the filled sign-in was reported");
+    assert_eq!(filled.username, "ada@example.com");
+    assert_eq!(filled.password, Password("saved1".into()));
+
+    // A form that goes away is reported gone, and again when it shows.
+    eval(run_loop, &view, "login.hidden = true; 'ok'");
+    let (_, gone) = next_form(run_loop, &mut logins).expect("the form was reported gone");
+    assert!(!gone.shown);
+    eval(run_loop, &view, "login.hidden = false; 'ok'");
+    let (_, back) = next_form(run_loop, &mut logins).expect("the form was reported again");
+    assert!(back.shown);
+
+    // A new address while the form shows is reported with the form.
+    eval(run_loop, &view, "location.hash = 'step-2'; 'ok'");
+    let (_, moved) = next_form(run_loop, &mut logins).expect("the new address was reported");
+    assert!(moved.shown);
+    assert_eq!(
+        moved.page,
+        format!("{}#step-2", fixture_url("sign-in.html"))
+    );
+
+    // A page that changes its DOM every 100 ms does not postpone the check.
+    eval(
+        run_loop,
+        &view,
+        "window.busy = setInterval(() => done.textContent = Date.now(), 100); \
+         login.hidden = true; 'ok'",
+    );
+    let (_, busy) = next_form(run_loop, &mut logins).expect("the busy page reported its form");
+    assert!(!busy.shown);
+
+    // A read-only password field is not a form to fill until the page makes
+    // it editable.
+    let password = "document.querySelector('[type=password]')";
+    eval(
+        run_loop,
+        &view,
+        &format!("clearInterval(busy); {password}.readOnly = true; login.hidden = false; 'ok'"),
+    );
+    assert_eq!(next_form(run_loop, &mut logins), None);
+    eval(
+        run_loop,
+        &view,
+        &format!("{password}.readOnly = false; 'ok'"),
+    );
+    let (_, editable) = next_form(run_loop, &mut logins).expect("the editable form was reported");
+    assert!(editable.shown);
+
+    // A form hidden with `visibility` is gone.
+    eval(run_loop, &view, "login.style.visibility = 'hidden'; 'ok'");
+    let (_, invisible) = next_form(run_loop, &mut logins).expect("the invisible form was reported");
+    assert!(!invisible.shown);
+    eval(run_loop, &view, "login.style.visibility = ''; 'ok'");
+    let (_, visible) = next_form(run_loop, &mut logins).expect("the visible form was reported");
+    assert!(visible.shown);
+
+    // A page that renders its password field anew on the username's input
+    // gets the password in the new field.
+    eval(
+        run_loop,
+        &view,
+        &format!(
+            "document.querySelector('[type=email]').addEventListener('input', () => {{ \
+               const fresh = document.createElement('input'); fresh.type = 'password'; \
+               {password}.replaceWith(fresh); }}, {{ once: true }}); 'ok'"
+        ),
+    );
+    assert_eq!(fill(run_loop, &view, "file://"), Filled::Filled);
+    assert_eq!(
+        eval(run_loop, &view, &format!("{password}.value")),
+        "saved1"
+    );
+
+    // A new document without a form says so once it loads, which withdraws
+    // the previous document's offer.
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        shared
+            .navigate(&tab_id, &fixture_url("counter.html"))
+            .await
+            .unwrap();
+    });
+    let (_, absent) = next_form(run_loop, &mut logins).expect("the new document reported no form");
+    assert!(!absent.shown);
+    assert_eq!(absent.page, fixture_url("counter.html"));
+
+    // Going back shows the login form again, also when WebKit restores the
+    // page from its back/forward cache.
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        shared.back(&tab_id).await.unwrap();
+    });
+    let (_, restored) = next_form(run_loop, &mut logins).expect("the restored form was reported");
+    assert!(restored.shown);
+
+    // A sandboxed document has its site's address but an opaque origin:
+    // nothing fills it.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let body = "<form><input type=email><input type=password></form>";
+        for mut stream in server.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                 Content-Security-Policy: sandbox allow-scripts\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    let sandboxed = format!("{site}/sandboxed");
+    run_on_worker(runtime, run_loop, async move {
+        shared.navigate(&tab_id, &sandboxed).await.unwrap();
+    });
+    assert_eq!(eval(run_loop, &view, "String(self.origin)"), "null");
+    assert_eq!(fill(run_loop, &view, &site), Filled::OtherSite);
+    assert_eq!(
+        eval(
+            run_loop,
+            &view,
+            "document.querySelector('[type=password]').value"
+        ),
+        ""
+    );
+    println!("a_saved_login_fills_the_form passed");
     window.close();
 }
 
-/// The next sign-in, pumping AppKit for up to a second while none arrives.
-fn next(run_loop: &NSRunLoop, sign_ins: &mut Receiver<(TabId, SignIn)>) -> Option<(TabId, SignIn)> {
+/// The next event `pick` takes, pumping AppKit for up to a second while
+/// none arrives. Events it does not take are skipped.
+fn next_event<T>(
+    run_loop: &NSRunLoop,
+    logins: &mut Receiver<(TabId, LoginEvent)>,
+    pick: impl Fn(LoginEvent) -> Option<T>,
+) -> Option<(TabId, T)> {
     let deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < deadline {
-        match sign_ins.try_recv() {
-            Ok(sign_in) => return Some(sign_in),
+        match logins.try_recv() {
+            Ok((tab, event)) => {
+                if let Some(picked) = pick(event) {
+                    return Some((tab, picked));
+                }
+            }
             Err(TryRecvError::Empty) => pump(run_loop),
-            Err(error) => panic!("sign-in stream: {error}"),
+            Err(error) => panic!("login stream: {error}"),
         }
     }
     None
+}
+
+/// The next sign-in.
+fn next(
+    run_loop: &NSRunLoop,
+    logins: &mut Receiver<(TabId, LoginEvent)>,
+) -> Option<(TabId, SignIn)> {
+    next_event(run_loop, logins, |event| match event {
+        LoginEvent::SignedIn(sign_in) => Some(sign_in),
+        LoginEvent::Form(_) => None,
+    })
+}
+
+/// The next shown login form.
+fn next_form(
+    run_loop: &NSRunLoop,
+    logins: &mut Receiver<(TabId, LoginEvent)>,
+) -> Option<(TabId, LoginForm)> {
+    next_event(run_loop, logins, |event| match event {
+        LoginEvent::Form(form) => Some(form),
+        LoginEvent::SignedIn(_) => None,
+    })
+}
+
+/// Fills the login `ada@example.com` / `saved1` for `origin` into `view`.
+fn fill(run_loop: &NSRunLoop, view: &WKWebView, origin: &str) -> Filled {
+    let (send, receive) = mpsc::channel();
+    fill_login(view, origin, "ada@example.com", "saved1", move |result| {
+        send.send(result).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(result) = receive.try_recv() {
+            return result.unwrap();
+        }
+        pump(run_loop);
+    }
+    panic!("the fill did not finish");
 }

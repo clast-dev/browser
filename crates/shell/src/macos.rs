@@ -1,6 +1,7 @@
 mod activity;
 mod address_suggestions;
 mod engine_host;
+mod fill_offer;
 mod history;
 mod idle;
 mod import_keychain;
@@ -29,7 +30,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{Client, Endpoint, Error, ErrorCode, Event, Role, Tab};
-use clast_browser_view::{AgentCursorState, AppKitHost, Error as ViewError, SignIn, ViewEvent};
+use clast_browser_view::{
+    AgentCursorState, AppKitHost, Error as ViewError, LoginForm, SignIn, ViewEvent,
+};
 use gpui::{
     App, AppContext as _, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Focusable as _, KeyBinding, Menu, MenuItem, OsAction, Render, ScrollHandle,
@@ -166,6 +169,8 @@ enum Update {
     ViewChanged(Option<Tab>),
     /// The person signed in on the tab's page (#102).
     SignedIn(Tab, SignIn),
+    /// The tab's page shows a login form (#102).
+    LoginForm(Tab, LoginForm),
     WorkspaceRejected(&'static str, Option<oneshot::Sender<()>>),
     Disconnected(String),
     /// The service's effective settings; `None` when it did not answer.
@@ -578,7 +583,10 @@ async fn drive(
                         let (tab, asleep) = match view {
                             ViewEvent::Ready(tab) => (tab, false),
                             ViewEvent::Slept(tab) => (tab, true),
-                            ViewEvent::Attached | ViewEvent::Select(..) | ViewEvent::SignedIn(..) => {
+                            ViewEvent::Attached
+                            | ViewEvent::Select(..)
+                            | ViewEvent::SignedIn(..)
+                            | ViewEvent::LoginForm(..) => {
                                 unreachable!("matched above")
                             }
                         };
@@ -625,6 +633,7 @@ async fn drive(
                         Update::SelectedByAgent(session.frame().clone())
                     }
                     Ok(ViewEvent::SignedIn(tab, sign_in)) => Update::SignedIn(tab, sign_in),
+                    Ok(ViewEvent::LoginForm(tab, form)) => Update::LoginForm(tab, form),
                     Ok(ViewEvent::Attached) | Err(broadcast::error::RecvError::Lagged(_)) => Update::ViewChanged(None),
                     Err(broadcast::error::RecvError::Closed) => {
                         let _ = updates.send(Update::Disconnected("The workspace host disconnected.".into())).await;
@@ -730,6 +739,10 @@ pub struct Shell {
     showing: Option<Showing>,
     /// The offer to save the login the person just used on a tab (#102).
     save_offer: Option<save_offer::PendingOffer>,
+    /// Each tab's offer to fill a saved login into its login form (#102).
+    fill_offers: Vec<fill_offer::PendingFill>,
+    /// The Keychain logins the offers read and write.
+    logins: LoginStore,
     guest: GuestSlot,
     watch_view: WatchView,
     /// The watched page's text input (#14).
@@ -905,6 +918,8 @@ impl Shell {
             watching: None,
             showing: None,
             save_offer: None,
+            fill_offers: Vec::new(),
+            logins: LoginStore::shell(),
             guest,
             watch_view,
             page_keys,
@@ -939,6 +954,29 @@ impl Shell {
     #[doc(hidden)]
     pub fn decline_save_offer(&mut self, cx: &mut Context<Self>) {
         self.answer_save_offer(false, cx);
+    }
+
+    /// The question the fill offer asks and the usernames it offers, for
+    /// native checks.
+    #[doc(hidden)]
+    pub fn fill_offer(&self) -> Option<(String, Vec<String>)> {
+        self.shown_fill_offer()
+            .map(|offer| (offer.question(), offer.usernames.clone()))
+    }
+
+    /// Answers the fill offer with a username, or Not now, for native checks.
+    #[doc(hidden)]
+    pub fn answer_fill(&mut self, username: Option<&str>, cx: &mut Context<Self>) {
+        if let Some(serial) = self.shown_fill_serial() {
+            self.answer_fill_offer(serial, username, cx);
+        }
+    }
+
+    /// Reads and writes logins in `store` instead of the person's, for
+    /// native checks.
+    #[doc(hidden)]
+    pub fn use_login_store(&mut self, store: LoginStore) {
+        self.logins = store;
     }
 
     /// The credential an SDK client can use to join this window's workspace.
@@ -1016,6 +1054,7 @@ impl Shell {
         self.connected = false;
         // The next workspace reuses tab ids; an offer must not follow one.
         self.save_offer = None;
+        self.fill_offers.clear();
         self.address_suggestions.clear();
         self.workspace_token = None;
         self.page.unmount();
@@ -1338,6 +1377,11 @@ impl Shell {
                 cx.notify();
                 return;
             }
+            Update::LoginForm(tab, form) => {
+                self.offer_to_fill(tab, &form);
+                cx.notify();
+                return;
+            }
             Update::Sessions(list) => {
                 self.set_sessions(list, cx);
                 return;
@@ -1422,8 +1466,15 @@ impl Shell {
             self.tab_scroll.scroll_to_item(index);
         }
         let note_focus = self.notes.sync(&self.frame, &frame, window, cx);
+        let before: Vec<Tab> = self
+            .frame
+            .tabs()
+            .iter()
+            .map(|tab| tab.tab.clone())
+            .collect();
         self.frame = frame;
         self.drop_save_offer_of_closed_tab();
+        self.drop_fill_offers_of_closed_tabs(&before);
         if !selected {
             self.refresh_address_suggestions(window, cx);
         }
@@ -2120,6 +2171,7 @@ impl Render for Shell {
                         },
                     )
                     .children(self.save_offer_bar(cx))
+                    .children(self.fill_offer_bar(cx))
                     .when(self.frame.active_reloaded(), |frame| {
                         frame.child(
                             div()
