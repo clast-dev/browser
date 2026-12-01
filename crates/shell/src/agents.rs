@@ -5,7 +5,8 @@
 //!
 //! The right entry runs `<link> mcp`, where the link is
 //! `~/.local/bin/clast-browser`, which `scripts/mac-app-install.sh` points at
-//! the installed app's copy. Updating the app then updates what agents run.
+//! the installed app's copy; Connect and Fix create it from the running app
+//! when it is missing. Updating the app then updates what agents run.
 //! An entry for any other program, or one pinning `CLAST_BROWSER_TOKEN` (a
 //! token a reinstall invalidates; joining the window needs none), is wrong.
 //!
@@ -90,6 +91,10 @@ pub struct Env {
     pub home: PathBuf,
     /// The stable path the entry must run.
     pub link: PathBuf,
+    /// The running app's own `clast-browser`, which Connect and Fix link
+    /// when the link is missing or dangling: a downloaded app never ran
+    /// `scripts/mac-app-install.sh`.
+    pub bundled: Option<PathBuf>,
 }
 
 impl Env {
@@ -111,6 +116,10 @@ impl Env {
             path: std::env::join_paths(dirs).ok()?,
             link: link_dir.join(SERVER),
             home,
+            bundled: std::env::current_exe()
+                .ok()
+                .and_then(|exe| Some(exe.parent()?.join(SERVER)))
+                .filter(|path| path.is_file()),
         })
     }
 
@@ -148,8 +157,38 @@ impl Env {
         }
     }
 
+    /// Whether Connect and Fix have a target: the link, or a copy to link.
     fn link_ready(&self) -> bool {
-        self.link.exists()
+        self.link.exists() || self.bundled.is_some()
+    }
+
+    /// Points a missing or dangling link at the bundled copy. An existing
+    /// link (a development install, say) is the user's and stays.
+    fn ensure_link(&self) -> Result<(), String> {
+        if self.link.exists() {
+            return Ok(());
+        }
+        let Some(bundled) = &self.bundled else {
+            return Err(format!(
+                "{} does not exist; install the app with scripts/mac-app.sh --install",
+                self.link.display()
+            ));
+        };
+        // Gatekeeper runs a quarantined download from a random read-only
+        // path that is gone after a restart.
+        if bundled.to_string_lossy().contains("/AppTranslocation/") {
+            return Err(
+                "move Clast Browser to Applications, open it from there and try again".into(),
+            );
+        }
+        let fail = |e: std::io::Error| format!("could not link {}: {e}", self.link.display());
+        if let Some(dir) = self.link.parent() {
+            std::fs::create_dir_all(dir).map_err(fail)?;
+        }
+        if self.link.symlink_metadata().is_ok() {
+            std::fs::remove_file(&self.link).map_err(fail)?;
+        }
+        std::os::unix::fs::symlink(bundled, &self.link).map_err(fail)
     }
 
     /// What the link reports for `--version`: the build it runs.
@@ -234,7 +273,8 @@ pub struct Report {
     pub status: Status,
     /// The path an entry must run.
     pub link: PathBuf,
-    /// Whether the link exists; without it Connect and Fix have no target.
+    /// Whether the link exists or the running app can create it; without
+    /// either, Connect and Fix have no target.
     pub link_ready: bool,
     /// The build the link runs (`clast-browser --version`).
     pub build: Option<String>,
@@ -336,21 +376,14 @@ pub fn act(agent: Agent, action: Action, env: &Env) -> Result<(), String> {
         let args: Vec<OsString> = agent.remove_args().iter().map(OsString::from).collect();
         call(&args)
     };
-    let add = || {
-        if !env.link_ready() {
-            return Err(format!(
-                "{} does not exist; install the app with scripts/mac-app.sh --install",
-                env.link.display()
-            ));
-        }
-        call(&agent.add_args(&env.link))
-    };
+    let add = || call(&agent.add_args(&env.link));
     match action {
-        Action::Connect => add(),
+        Action::Connect => {
+            env.ensure_link()?;
+            add()
+        }
         Action::Fix => {
-            if !env.link_ready() {
-                return add();
-            }
+            env.ensure_link()?;
             remove()?;
             add()
         }
@@ -601,6 +634,7 @@ esac
             path: format!("{}:/usr/bin:/bin", bin.display()).into(),
             home,
             link: link_path,
+            bundled: None,
         };
         Fixture {
             _dir: dir,
@@ -736,5 +770,73 @@ esac
         assert_eq!(before.build, None);
         let error = act(Agent::Claude, Action::Connect, &fx.env).unwrap_err();
         assert!(error.contains("mac-app.sh --install"), "{error}");
+    }
+
+    /// A downloaded app has its `clast-browser` but no link yet.
+    fn downloaded(fx: &mut Fixture, app: &str) -> PathBuf {
+        let macos = fx._dir.path().join(app).join("Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        let bundled = macos.join("clast-browser");
+        script(
+            &bundled,
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo build-7\n",
+        );
+        fx.env.bundled = Some(bundled.clone());
+        bundled
+    }
+
+    #[test]
+    fn connect_links_the_bundled_copy_when_the_link_is_missing() {
+        for agent in Agent::ALL {
+            let mut fx = fixture(&[agent], false);
+            fs::remove_dir(fx.env.link.parent().unwrap()).unwrap();
+            let bundled = downloaded(&mut fx, "Clast Browser.app");
+            let before = state(&fx, agent);
+            assert_eq!(before.actions(), [Action::Connect], "{agent:?}");
+
+            act(agent, Action::Connect, &fx.env).unwrap();
+
+            assert_eq!(fs::read_link(&fx.env.link).unwrap(), bundled);
+            let after = state(&fx, agent);
+            assert_eq!(after.status, Status::Current, "{agent:?}");
+            assert_eq!(after.build.as_deref(), Some("build-7"));
+        }
+    }
+
+    #[test]
+    fn fix_replaces_a_link_to_a_deleted_app() {
+        let mut fx = fixture(&[Agent::Claude], false);
+        std::os::unix::fs::symlink("/gone/clast-browser", &fx.env.link).unwrap();
+        seed(&fx, Agent::Claude, fx.env.link.to_str().unwrap(), true);
+        let bundled = downloaded(&mut fx, "Clast Browser.app");
+        assert_eq!(
+            state(&fx, Agent::Claude).actions(),
+            [Action::Fix, Action::Remove]
+        );
+
+        act(Agent::Claude, Action::Fix, &fx.env).unwrap();
+
+        assert_eq!(fs::read_link(&fx.env.link).unwrap(), bundled);
+        assert_eq!(state(&fx, Agent::Claude).status, Status::Current);
+    }
+
+    #[test]
+    fn an_existing_link_is_left_alone() {
+        let mut fx = fixture(&[Agent::Claude], true);
+        downloaded(&mut fx, "Clast Browser.app");
+        act(Agent::Claude, Action::Connect, &fx.env).unwrap();
+        assert!(
+            fs::read_link(&fx.env.link).is_err(),
+            "still the user's file"
+        );
+    }
+
+    #[test]
+    fn a_translocated_app_asks_to_be_moved_first() {
+        let mut fx = fixture(&[Agent::Claude], false);
+        downloaded(&mut fx, "AppTranslocation/X/d/Clast Browser.app");
+        let error = act(Agent::Claude, Action::Connect, &fx.env).unwrap_err();
+        assert!(error.contains("Applications"), "{error}");
+        assert!(fs::symlink_metadata(&fx.env.link).is_err());
     }
 }
