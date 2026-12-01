@@ -23,11 +23,38 @@
   // window only sees events retargeted to the shadow host.
   const actual = event => event.composedPath()[0];
 
+  // The engine marks the time an agent's text input runs (#149): what it
+  // types is the agent's, and a password an agent typed is not offered.
+  // A mark the engine could not end, as when the input opened a dialog,
+  // runs out on its own.
+  let agentUntil = 0;
+  const agentTyped = new WeakSet();
+  globalThis.clastAgentInput = acting => {
+    agentUntil = acting === 'true' ? Date.now() + 10000 : 0;
+    return 'ok';
+  };
+
+  // Fields whose next input replaces their whole value.
+  const replacing = new WeakSet();
+  addEventListener('beforeinput', event => {
+    const field = actual(event);
+    if (!event.isTrusted || !(field instanceof HTMLInputElement)) return;
+    // Fields without a text selection (email) report null.
+    const whole = field.selectionStart === 0 && field.selectionEnd === field.value.length;
+    if (whole) replacing.add(field);
+    else replacing.delete(field);
+  }, true);
+
   addEventListener('input', event => {
     const field = actual(event);
     if (!event.isTrusted || !(field instanceof HTMLInputElement)) return;
     typed.set(field, field.value);
     if (field.type === 'password') secrets.add(field);
+    // A field stays the agent's while it holds any of the agent's text: a
+    // person's edit of one character still leaves the agent's password.
+    // Only input that replaced all of it, or emptied it, is the person's.
+    if (Date.now() < agentUntil) agentTyped.add(field);
+    else if (field.value === '' || replacing.has(field)) agentTyped.delete(field);
   }, true);
 
   const filled = field => field.value !== '' && !field.disabled;
@@ -110,6 +137,7 @@
       username: username(scope, chosen),
       password: chosen.value,
       page: location.href,
+      agent: agentTyped.has(chosen),
     }));
   };
 
@@ -310,6 +338,8 @@
     if (name) put(name, user);
     if (!usable()) return 'stale';
     put(field, secretValue);
+    // An agent's fill: the password is the agent's, never offered to save.
+    agentTyped.add(field);
     return 'filled';
   };
   globalThis.clastFillLogin = (origin, user, secretValue) => {

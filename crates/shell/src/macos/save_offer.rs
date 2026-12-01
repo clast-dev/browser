@@ -51,6 +51,12 @@ impl Shell {
         {
             return;
         }
+        // A password an agent typed is the agent's to keep, not the person's
+        // to save (#149). It still replaces an earlier offer.
+        if sign_in.by_agent {
+            self.save_offer = None;
+            return;
+        }
         let store = &self.logins;
         let mut withheld = false;
         let offer = SaveOffer::new(
