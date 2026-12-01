@@ -124,13 +124,13 @@ mod tests {
             fs::create_dir_all(&path).unwrap();
             fs::write(path.join("Cookies"), []).unwrap();
         }
-        fs::create_dir_all(chrome.join("Passwords only")).unwrap();
-        fs::write(chrome.join("Passwords only/Login Data"), []).unwrap();
+        fs::create_dir_all(chrome.join("Profile 2")).unwrap();
+        fs::write(chrome.join("Profile 2/Login Data"), []).unwrap();
         fs::write(chrome.join("Profile 1/Login Data"), []).unwrap();
         fs::write(
             chrome.join("Local State"),
             r#"{"profile":{"info_cache":{
-                "Default":{"name":"Personal"}, "Profile 1":{}, "Passwords only":{},
+                "Default":{"name":"Personal"}, "Profile 1":{}, "Profile 2":{"name":"Passwords only"},
                 "Missing":{"name":"No database"}, "Unlisted/..":{}, "../Chrome/Unlisted":{}
             }}}"#,
         )
@@ -151,12 +151,12 @@ mod tests {
             found,
             [
                 ("Personal", true, false),
-                ("Passwords only", false, true),
-                ("Profile 1", true, true)
+                ("Profile 1", true, true),
+                ("Passwords only", false, true)
             ]
         );
         assert_eq!(profiles[0].directory, chrome.join("Default"));
-        assert_eq!(profiles[2].directory, chrome.join("Profile 1"));
+        assert_eq!(profiles[1].directory, chrome.join("Profile 1"));
     }
 
     #[test]
