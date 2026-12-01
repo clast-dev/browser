@@ -337,6 +337,23 @@
 		const text = placeholder ? '' : node.innerText;
 		return JSON.stringify({ status: 'ok', value: text });
 	}
+	if (operation === 'bind_login') {
+		// Hands a password field of the top document to the sign-in bridge,
+		// which holds it for a saved-login fill: the bridge's world only gets
+		// DOM nodes through an event, named with a nonce the page never sees.
+		const [ref, nonce] = argument;
+		const node = state.nodes.get(ref);
+		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
+		if (!isPassword(node) || node.getRootNode() !== document) {
+			return JSON.stringify({
+				status: 'rejected',
+				reason: 'element is not a password field of the page'
+			});
+		}
+		(state.passwords ??= new WeakSet()).add(node);
+		node.dispatchEvent(new Event(`clast-bind-${nonce}`));
+		return JSON.stringify({ status: 'ok' });
+	}
 	if (operation === 'paste') {
 		// As the Chromium engine's PASTE_EVENT: a cancelable `paste` event
 		// carrying the text, sent to the focused element, inside open shadow
@@ -693,6 +710,10 @@
 	const lines = [];
 	// The live form value, which the DOM's attributes do not reflect.
 	function valueOf(node) {
+		// A password field, also once the page shows it as text, reports no
+		// value, however it got one: always the same marker.
+		if (isPassword(node)) (state.passwords ??= new WeakSet()).add(node);
+		if (node instanceof HTMLInputElement && state.passwords?.has(node)) return '[secret]';
 		if (node instanceof HTMLSelectElement) {
 			return normalize([...node.selectedOptions].map((option) => option.label).join(', '));
 		}

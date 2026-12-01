@@ -81,5 +81,9 @@ harness = false
 name = "passwords"
 harness = false
 
+[[test]]
+name = "login_fill"
+harness = false
+
 [lints]
 workspace = true

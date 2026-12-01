@@ -1679,7 +1679,9 @@ Just before filling, the service checks that the grant and the approval still
 hold, then sends `fill_login{binding, username}`. The host rechecks the tab,
 origin and revision and that the bound element is still connected, else
 answers `stale_ref` and fills nothing, and fills the password from the
-Keychain itself.
+Keychain itself. Only the Mac app's profile windows declare `fill_login`. Its
+WebKit snapshots report a password field's value as `[secret]`, filled or
+not, also once the page shows the field as text.
 
 Approvals share the site sign-in store and its scopes, with a kind and the
 grant that asked: `this_time` and `site` cover the same grant and site,
