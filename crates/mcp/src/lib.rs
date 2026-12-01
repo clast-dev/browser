@@ -29,6 +29,7 @@ use clast_browser_sdk::{
 };
 use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
+use clast_browser_sdk::{describe_site_signin, site_signin_error};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -573,6 +574,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("detail", Kind::Str, false),
             ("resolved", Kind::Bool, false),
         ],
+        "request_site_signin" => &[("site", Kind::Str, true)],
         "browser_help" => &[("topic", Kind::OneOf(HELP_TOPICS), true)],
         _ => return None,
     })
@@ -1689,6 +1691,16 @@ impl Session {
                     None => format!("the request for the person on tab {} is resolved", tab.0),
                 })]
             }
+            "request_site_signin" => {
+                let site = arg("site");
+                // The project is where the harness started this server, as
+                // for a join.
+                let project = Client::working_project();
+                let done = c.request_site_signin(site, project.as_deref()).await;
+                main.capture(c);
+                let signin = done.map_err(site_signin_error)?;
+                vec![text_item(describe_site_signin(site, &signin))]
+            }
             other => unreachable!("parse_call admits only known tools, not {other}"),
         };
         if broken {
@@ -2106,9 +2118,10 @@ fn initialize(params: &Value) -> Value {
 const HELP_TOPICS: &[&str] = &["workflow", "saved", "pointer", "keys", "notes", "actions"];
 
 /// Most `tools/list` may weigh, as the compact JSON this server sends.
-/// `tools_list_stays_within_its_budget` holds it there.
+/// `tools_list_stays_within_its_budget` holds it there. 12.5 KiB since
+/// `request_site_signin` (#162).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 12 * 1024;
+const TOOLS_BUDGET: usize = 12 * 1024 + 512;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2226,6 +2239,11 @@ fn tools() -> Value {
                 "detail": { "type": "string", "maxLength": HUMAN_DETAIL_MAX },
                 "resolved": { "type": "boolean" },
             }), &["tab"]),
+        },
+        {
+            "name": "request_site_signin",
+            "description": "Ask the person to copy their sign-in to one site, such as example.com, into this session. Waits up to 60 s; returns copied and refused cookies.",
+            "inputSchema": schema(json!({ "site": string }), &["site"]),
         },
         { "name": "chromium_trace_start", "description": "Chromium only: start a performance trace of the tab.", "inputSchema": on_tab.clone() },
         { "name": "chromium_trace_stop", "description": "Chromium only: stop the trace; returns load timings, long tasks and the trace's path.", "inputSchema": on_tab.clone() },

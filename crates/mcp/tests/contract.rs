@@ -798,6 +798,7 @@ async fn lists_the_tools() {
             "note_answer",
             "note_image",
             "request_human",
+            "request_site_signin",
             "chromium_trace_start",
             "chromium_trace_stop",
             "chromium_record_start",
@@ -1269,6 +1270,100 @@ async fn an_explicit_socket_and_token_need_no_home() {
     })
     .await;
     assert_eq!(mcp.ok("tabs", json!({})).await, "no open tabs");
+}
+
+/// #162: `request_site_signin` is listed, says what to do without a profile
+/// host, and with one asks it, reporting this server's working directory as
+/// the project, then returns the copied and refused counts.
+#[tokio::test]
+async fn request_site_signin_copies_through_the_profile_host() {
+    use clast_browser_engine::fake::{CookieEngine, FakeJars};
+    use clast_browser_sdk::{SigninScope, SiteCookie};
+
+    let state = tempfile::tempdir().unwrap();
+    let socket = state.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let jars = FakeJars::default();
+    jars.refuse("blocked");
+    let (service, owner) = Service::new(CookieEngine(jars), state.path().join("files"));
+    tokio::spawn(service.serve(listener));
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut mcp = Mcp::start_with(|cmd| {
+        cmd.env_clear()
+            .env("CLAST_BROWSER_SOCKET", &socket)
+            .env("CLAST_BROWSER_TOKEN", &grant.token);
+    })
+    .await;
+    let tools = mcp.rpc("tools/list", json!({})).await;
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "request_site_signin")
+        .unwrap()
+        .clone();
+    assert_eq!(tool["inputSchema"]["required"], json!(["site"]));
+
+    let site = json!({ "site": "example.test" });
+    let unavailable = mcp.err("request_site_signin", site.clone()).await;
+    assert!(
+        unavailable.starts_with("host_unavailable: "),
+        "{unavailable}"
+    );
+    assert!(
+        unavailable.contains("ask the person to open it"),
+        "{unavailable}"
+    );
+
+    let mut host = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .attach_profile()
+        .await
+        .unwrap();
+    let answering = tokio::spawn(async move {
+        let Some(Event::SiteSigninRequested {
+            request,
+            site,
+            project,
+            ..
+        }) = host.next().await.unwrap()
+        else {
+            panic!("expected a site sign-in request");
+        };
+        let cookie = |name: &str| SiteCookie {
+            name: name.into(),
+            value: "1".into(),
+            domain: "auth.example.test".into(),
+            path: "/".into(),
+            expires: None,
+            secure: true,
+            http_only: true,
+            same_site: None,
+        };
+        let cookies = vec![cookie("sid"), cookie("blocked")];
+        host.allow_site_signin(request, SigninScope::ThisTime, cookies)
+            .await
+            .unwrap();
+        (site, project, host)
+    });
+    let copied = mcp.ok("request_site_signin", site).await;
+    assert!(
+        copied.starts_with("signed in to example.test: copied 1 cookie, approved this time"),
+        "{copied}"
+    );
+    assert!(copied.ends_with("; refused 1: blocked"), "{copied}");
+    let (asked, project, _host) = answering.await.unwrap();
+    assert_eq!(asked, "example.test");
+    assert!(
+        project.is_some(),
+        "the server reports its working directory"
+    );
 }
 
 /// #911: `request_human` is listed with its schema, sets a request the

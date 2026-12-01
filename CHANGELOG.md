@@ -94,6 +94,9 @@ this repository existed; its full history is in `git log`.
   with the agent's workspace, the site and the project, and Manage Approved
   Agents lists the site sign-ins and revokes them. With no window open, a
   request waits for one and times out after 60 seconds.
+- MCP agents ask with the `request_site_signin` tool and shells with
+  `clast-browser request-site-signin SITE`; both report their working
+  directory as the project and say what to do when the request fails.
 - An embedded view API lets other macOS apps host the same tabs.
 - `--background` runs the shell from a menu-bar item with no window or Dock
   icon. Closing the last window returns it there, and a second launch hands
