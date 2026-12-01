@@ -90,6 +90,10 @@ this repository existed; its full history is in `git log`.
   and exports the site's cookies; the reply counts the cookies the workspace
   now holds. When the approval ends, the copied cookies are deleted again.
   An expiry over 400 days away is copied as Chromium's 400-day cap.
+- The macOS app answers those requests as the profile host. Its window asks
+  with the agent's workspace, the site and the project, and Manage Approved
+  Agents lists the site sign-ins and revokes them. With no window open, a
+  request waits for one and times out after 60 seconds.
 - An embedded view API lets other macOS apps host the same tabs.
 - `--background` runs the shell from a menu-bar item with no window or Dock
   icon. Closing the last window returns it there, and a second launch hands

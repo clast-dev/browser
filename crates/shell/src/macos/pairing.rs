@@ -1,14 +1,20 @@
 use std::collections::VecDeque;
 
-use clast_browser_sdk::{Client, Error, ErrorCode, GrantEntry, JoinScope, Result};
-use gpui::{Context, div, prelude::*, px};
+use clast_browser_sdk::{
+    Client, Endpoint, Error, ErrorCode, GrantEntry, JoinScope, Result, SigninEntry, SigninScope,
+};
+use gpui::{App, Context, Div, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 
-use super::Shell;
+use super::{
+    Shell,
+    site_signin::{self, SigninRequest},
+};
 
+#[derive(Clone)]
 pub(super) enum PairingCommand {
     Focused,
     /// `scope` absent with `allow`: the service's default, "this time" in
@@ -20,10 +26,21 @@ pub(super) enum PairingCommand {
     },
     ListGrants,
     Revoke(String),
+    /// Answers a site sign-in request, or denies it with no `scope`.
+    AnswerSignin {
+        request: u64,
+        scope: Option<SigninScope>,
+    },
+    ListSignins,
+    RevokeSignin(String),
 }
 
 impl PairingCommand {
-    pub(super) async fn run(self, client: &mut Client) -> Result<Option<PairingUpdate>> {
+    pub(super) async fn run(
+        self,
+        client: &mut Client,
+        endpoint: &Endpoint,
+    ) -> Result<Option<PairingUpdate>> {
         match self {
             Self::Focused => {
                 client.focused().await?;
@@ -56,8 +73,32 @@ impl PairingCommand {
             }
             Self::ListGrants => {}
             Self::Revoke(grant) => client.revoke_grant(&grant).await?,
+            Self::AnswerSignin { request, scope } => {
+                site_signin::answer(request, scope);
+                return Ok(None);
+            }
+            Self::ListSignins => return Ok(Some(site_signins(endpoint, None).await)),
+            Self::RevokeSignin(approval) => {
+                return Ok(Some(site_signins(endpoint, Some(&approval)).await));
+            }
         }
         Ok(Some(PairingUpdate::Grants(client.list_grants().await?)))
+    }
+}
+
+/// The site sign-in approvals, after revoking `revoke` first. Only the
+/// owner reads and ends them, so this connects as the owner.
+async fn site_signins(endpoint: &Endpoint, revoke: Option<&str>) -> PairingUpdate {
+    let read = async {
+        let mut owner = endpoint.journal().await?;
+        if let Some(approval) = revoke {
+            owner.revoke_site_signin(approval).await?;
+        }
+        owner.list_site_signins().await
+    };
+    match read.await {
+        Ok(approvals) => PairingUpdate::Signins(approvals),
+        Err(error) => PairingUpdate::SigninsFailed(error.to_string()),
     }
 }
 
@@ -74,6 +115,10 @@ pub(super) enum PairingUpdate {
     },
     ClearRequests,
     Grants(Vec<GrantEntry>),
+    /// The site sign-ins waiting for the person.
+    SigninRequests(Vec<SigninRequest>),
+    Signins(Vec<SigninEntry>),
+    SigninsFailed(String),
     /// An agent joined with no prompt: `sessions.auto_allow_join`, or a
     /// project approved "always", named here.
     Joined {
@@ -100,6 +145,8 @@ pub(super) struct PairingUi {
     pending: VecDeque<Request>,
     managing: bool,
     grants: Option<Vec<GrantEntry>>,
+    signin_requests: Vec<SigninRequest>,
+    signins: Option<Vec<SigninEntry>>,
     /// The latest notice that an agent joined, and its number.
     joined: Option<(u64, String)>,
     notices: u64,
@@ -129,6 +176,12 @@ impl PairingUi {
             }
             PairingUpdate::ClearRequests => self.pending.clear(),
             PairingUpdate::Grants(grants) => self.grants = Some(grants),
+            PairingUpdate::SigninRequests(requests) => self.signin_requests = requests,
+            PairingUpdate::Signins(approvals) => self.signins = Some(approvals),
+            PairingUpdate::SigninsFailed(message) => {
+                self.signins = Some(Vec::new());
+                return Some(message);
+            }
             PairingUpdate::Joined { name, project } => {
                 self.notices += 1;
                 let notice = match project {
@@ -168,6 +221,27 @@ impl PairingUi {
     pub(super) fn show_grants(&mut self) {
         self.managing = true;
         self.grants = None;
+        self.signins = None;
+    }
+
+    /// The site sign-in the prompt shows: the agent's workspace, the site
+    /// and the project it reported.
+    pub(super) fn shown_signin(&self) -> Option<(String, String, Option<String>)> {
+        let shown = self.signin_requests.first()?;
+        Some((
+            shown.workspace.clone(),
+            shown.site.clone(),
+            shown.project.clone(),
+        ))
+    }
+
+    /// The id of the site sign-in the prompt shows.
+    pub(super) fn shown_signin_id(&self) -> Option<u64> {
+        self.signin_requests.first().map(|shown| shown.request)
+    }
+
+    pub(super) fn site_signins(&self) -> Option<&[SigninEntry]> {
+        self.signins.as_deref()
     }
 }
 
@@ -219,60 +293,110 @@ impl Shell {
                 }))
         };
         Some(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_2()
-                .px_4()
-                .py_2()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().muted)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .line_clamp(2)
-                                .child(format!("{} wants to use this browser", joining.name)),
-                        )
-                        .when_some(joining.project.clone(), |text, project| {
-                            text.child(
-                                div()
-                                    .text_sm()
-                                    .truncate()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .debug_selector(|| "join-project".to_owned())
-                                    .child(format!("Project: {project}")),
-                            )
-                        }),
-                )
-                .child(button("deny-join", "Deny", false, None))
-                .when(joining.project.is_some(), |prompt| {
-                    prompt.child(
-                        div()
-                            .flex_shrink_0()
-                            .debug_selector(|| "allow-join-project".to_owned())
-                            .child(button(
-                                "allow-join-project",
-                                "Always for this project",
-                                true,
-                                Some(JoinScope::Project),
-                            )),
-                    )
-                })
-                .child(
+            prompt_bar(
+                cx,
+                format!("{} wants to use this browser", joining.name),
+                joining.project.clone(),
+                "join-project",
+            )
+            .child(button("deny-join", "Deny", false, None))
+            .when(joining.project.is_some(), |prompt| {
+                prompt.child(
                     div()
                         .flex_shrink_0()
-                        .debug_selector(|| "allow-join".to_owned())
-                        .child(
-                            button("allow-join", allow_label(self.pairing.profile), true, None)
-                                .primary(),
-                        ),
-                ),
+                        .debug_selector(|| "allow-join-project".to_owned())
+                        .child(button(
+                            "allow-join-project",
+                            "Always for this project",
+                            true,
+                            Some(JoinScope::Project),
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .debug_selector(|| "allow-join".to_owned())
+                    .child(
+                        button("allow-join", allow_label(self.pairing.profile), true, None)
+                            .primary(),
+                    ),
+            ),
         )
+    }
+
+    /// Answers `request` if the prompt still shows it: with `scope`, or a
+    /// denial with none.
+    pub(super) fn answer_signin_prompt(
+        &mut self,
+        request: u64,
+        scope: Option<SigninScope>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .pairing
+            .signin_requests
+            .first()
+            .is_some_and(|shown| shown.request == request)
+        {
+            self.send(PairingCommand::AnswerSignin { request, scope }, cx);
+        }
+    }
+
+    /// Asks whether an agent may use the person's sign-in to a site.
+    pub(super) fn signin_prompt(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let asking = self.pairing.signin_requests.first()?;
+        let request = asking.request;
+        let button = |id, label, scope| {
+            Button::new((id, request))
+                .small()
+                .label(label)
+                .flex_shrink_0()
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.answer_signin_prompt(request, scope, cx);
+                }))
+        };
+        Some(
+            prompt_bar(
+                cx,
+                format!(
+                    "An agent in workspace {} wants your sign-in to {}",
+                    asking.workspace, asking.site
+                ),
+                asking.project.clone(),
+                "signin-project",
+            )
+            .child(button("deny-signin", "Deny", None))
+            .when(asking.project.is_some(), |bar| {
+                bar.child(button(
+                    "allow-signin-project",
+                    "Always for this project",
+                    Some(SigninScope::Project),
+                ))
+            })
+            .child(button(
+                "allow-signin-site",
+                "Always for this site",
+                Some(SigninScope::Site),
+            ))
+            .child(
+                button(
+                    "allow-signin",
+                    "Allow this time",
+                    Some(SigninScope::ThisTime),
+                )
+                .primary(),
+            ),
+        )
+    }
+
+    /// Opens the list of approved agents and sign-ins, empty until fresh
+    /// ones arrive.
+    pub(super) fn manage_approved_agents(&mut self, cx: &mut Context<Self>) {
+        if self.send(PairingCommand::ListGrants, cx) {
+            self.send(PairingCommand::ListSignins, cx);
+            self.pairing.show_grants();
+        }
     }
 
     /// A short line naming the agent that joined; it asks nothing.
@@ -298,11 +422,30 @@ impl Shell {
         if !self.pairing.managing {
             return None;
         }
-        let (empty, grants) = match self.pairing.grants.as_deref() {
-            None => (Some("Loading approved agents…"), &[][..]),
-            Some([]) => (Some("No agents have been approved."), &[][..]),
-            Some(grants) => (None, grants),
-        };
+        let (empty, grants, signins) =
+            match (self.pairing.grants.as_deref(), self.pairing.site_signins()) {
+                (None, _) | (_, None) => (Some("Loading approved agents…"), &[][..], &[][..]),
+                (Some([]), Some([])) => (Some("No agents have been approved."), &[][..], &[][..]),
+                (Some(grants), Some(signins)) => (None, grants, signins),
+            };
+        let rows = grants
+            .iter()
+            .map(|entry| {
+                (
+                    format!("revoke-{}", entry.grant),
+                    entry.name.clone(),
+                    grant_lasts(entry),
+                    PairingCommand::Revoke(entry.grant.clone()),
+                )
+            })
+            .chain(signins.iter().map(|entry| {
+                (
+                    format!("revoke-signin-{}", entry.approval),
+                    signin_title(entry),
+                    signin_lasts(entry),
+                    PairingCommand::RevokeSignin(entry.approval.clone()),
+                )
+            }));
         Some(
             div()
                 .flex_shrink_0()
@@ -334,8 +477,7 @@ impl Shell {
                         .id("approved-agent-list")
                         .max_h(px(144.))
                         .overflow_y_scroll()
-                        .children(grants.iter().map(|entry| {
-                            let grant = entry.grant.clone();
+                        .children(rows.map(|(id, title, lasts, revoke)| {
                             div()
                                 .flex()
                                 .items_center()
@@ -345,27 +487,60 @@ impl Shell {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .child(div().truncate().child(entry.name.clone()))
+                                        .child(div().truncate().child(title))
                                         .child(
                                             div()
                                                 .text_sm()
                                                 .truncate()
                                                 .text_color(cx.theme().muted_foreground)
-                                                .child(grant_lasts(entry)),
+                                                .child(lasts),
                                         ),
                                 )
-                                .child(
-                                    Button::new(format!("revoke-{grant}"))
-                                        .small()
-                                        .label("Revoke")
-                                        .on_click(cx.listener(move |shell, _, _, cx| {
-                                            shell.send(PairingCommand::Revoke(grant.clone()), cx);
-                                        })),
-                                )
+                                .child(Button::new(id).small().label("Revoke").on_click(
+                                    cx.listener(move |shell, _, _, cx| {
+                                        shell.send(revoke.clone(), cx);
+                                    }),
+                                ))
                         })),
                 ),
         )
     }
+}
+
+/// The banner the join and sign-in prompts share: a `title`, the `project`
+/// the agent reported, and room for the caller's buttons.
+fn prompt_bar(
+    cx: &App,
+    title: String,
+    project: Option<String>,
+    project_selector: &'static str,
+) -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2()
+        .px_4()
+        .py_2()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().muted)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(div().line_clamp(2).child(title))
+                .when_some(project, |text, project| {
+                    text.child(
+                        div()
+                            .text_sm()
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .debug_selector(|| project_selector.to_owned())
+                            .child(format!("Project: {project}")),
+                    )
+                }),
+        )
 }
 
 /// The allow button's label: in a profile window it lasts this time.
@@ -380,6 +555,25 @@ fn grant_lasts(entry: &GrantEntry) -> String {
         (Some(JoinScope::ThisTime), Some(project)) => format!("This time, for {project}"),
         (Some(JoinScope::ThisTime), None) => "This time".into(),
         _ => "Until revoked".into(),
+    }
+}
+
+/// What a site sign-in approval is for, for the approved-agents list.
+fn signin_title(entry: &SigninEntry) -> String {
+    match entry.site.as_deref() {
+        Some(site) => format!("Sign-in to {site}"),
+        None => "Sign-in to any site".into(),
+    }
+}
+
+/// How long it lasts and whose it is.
+fn signin_lasts(entry: &SigninEntry) -> String {
+    match (entry.scope, entry.project.as_deref()) {
+        (SigninScope::Project, Some(project)) => format!("Always for {project}"),
+        (SigninScope::Project, None) => "Always for a project".into(),
+        (SigninScope::Site, _) => format!("Always for this site · {}", entry.workspace),
+        (SigninScope::ThisTime, _) => format!("This time · {}", entry.workspace),
+        (SigninScope::Unknown, _) => "Until revoked".into(),
     }
 }
 

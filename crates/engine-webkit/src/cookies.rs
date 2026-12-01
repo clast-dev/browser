@@ -94,6 +94,84 @@ pub async fn write_cookies(store: StoreId, cookies: Vec<StoreCookie>) -> Result<
     .await
 }
 
+/// Reads the cookies of the named persistent store whose domain `keep`
+/// accepts. Partitioned cookies are left out, and so is any whose value
+/// WebKit cannot report. Wait for this inside a Tokio runtime, with AppKit
+/// running on the main thread.
+pub async fn read_cookies(
+    store: StoreId,
+    keep: impl Fn(&str) -> bool + Send + 'static,
+) -> Result<Vec<StoreCookie>> {
+    if !lifecycle::persistent_stores() {
+        return Err(EngineError::Engine(
+            "Persistent WebKit stores need macOS 14 or later.".into(),
+        ));
+    }
+    lifecycle::request("read cookies", move |mtm, reply| {
+        // SAFETY: called on AppKit, from macOS 14, using a non-zero identifier.
+        let data = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&store.uuid(), mtm) };
+        // SAFETY: the store is accessed on AppKit.
+        let cookies = unsafe { data.httpCookieStore() };
+        let reply = Cell::new(Some(reply));
+        let done = {
+            let data = data.clone();
+            RcBlock::new(move |actual: NonNull<NSArray<NSHTTPCookie>>| {
+                let _data = &data;
+                let Some(reply) = reply.take() else { return };
+                // SAFETY: the array is live for this WebKit callback.
+                let actual = unsafe { actual.as_ref() };
+                let kept = actual
+                    .to_vec()
+                    .iter()
+                    .filter(|cookie| keep(&cookie.domain().to_string()) && !is_partitioned(cookie))
+                    .map(|cookie| store_cookie(cookie))
+                    .collect();
+                let _ = reply.send(Ok(kept));
+            })
+        };
+        // SAFETY: called on AppKit; the block owns the data store.
+        unsafe { cookies.getAllCookies(&done) };
+    })
+    .await
+}
+
+/// A cookie with a partition key, which has no place in a sign-in.
+fn is_partitioned(cookie: &NSHTTPCookie) -> bool {
+    cookie.properties().is_some_and(|properties| {
+        properties
+            .allKeys()
+            .to_vec()
+            .iter()
+            .any(|key| key.to_string().to_ascii_lowercase().contains("partition"))
+    })
+}
+
+fn store_cookie(cookie: &NSHTTPCookie) -> StoreCookie {
+    let secure = cookie.isSecure();
+    StoreCookie {
+        name: cookie.name().to_string(),
+        value: cookie.value().to_string(),
+        domain: cookie.domain().to_string(),
+        path: cookie.path().to_string(),
+        expires: expiry_seconds(cookie)
+            .filter(|_| !cookie.isSessionOnly())
+            .and_then(|seconds| u64::try_from(seconds).ok())
+            .map(|seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
+        secure,
+        http_only: cookie.isHTTPOnly(),
+        // WebKit reports an absent policy as "none". Browsers refuse an
+        // insecure SameSite=None, so only a secure cookie keeps it.
+        same_site: cookie
+            .sameSitePolicy()
+            .and_then(|policy| match policy.to_string().as_str() {
+                "lax" => Some(SameSite::Lax),
+                "strict" => Some(SameSite::Strict),
+                "none" if secure => Some(SameSite::None),
+                _ => None,
+            }),
+    }
+}
+
 fn native_cookie(cookie: &StoreCookie) -> Option<Retained<NSHTTPCookie>> {
     let name = NSString::from_str(&cookie.name);
     let value = NSString::from_str(&cookie.value);

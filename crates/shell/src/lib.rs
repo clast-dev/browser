@@ -17,8 +17,8 @@ pub mod sessions;
 pub mod settings;
 #[cfg(target_os = "macos")]
 pub use macos::{
-    Authenticate, EndpointSource, LoginStore, Shell, ShellAssets, host_workspace, open_browser,
-    open_settings, open_shell, open_shell_with_idle_timeout, run_app,
+    Authenticate, EndpointSource, LoginStore, Shell, ShellAssets, export_site_cookies,
+    host_workspace, open_browser, open_settings, open_shell, open_shell_with_idle_timeout, run_app,
 };
 #[cfg(any(target_os = "macos", test))]
 mod sleep;

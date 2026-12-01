@@ -21,6 +21,7 @@ mod settings;
 mod show;
 mod sidebar;
 mod site_import;
+mod site_signin;
 mod theme;
 mod watch;
 
@@ -29,9 +30,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Client, Endpoint, Error, ErrorCode, Event, Role, Tab};
+use clast_browser_sdk::{
+    Client, Endpoint, Error, ErrorCode, Event, Role, SigninEntry, SigninScope, Tab,
+};
 use clast_browser_view::{
-    AgentCursorState, AppKitHost, Error as ViewError, LoginForm, SignIn, ViewEvent,
+    AgentCursorState, AppKitHost, Error as ViewError, LoginForm, SignIn, StoreId, ViewEvent,
 };
 use gpui::{
     App, AppContext as _, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler,
@@ -58,6 +61,8 @@ use crate::alerts::{AgentTabs, Alert, FirstTab, WindowVisibility};
 pub use self::engine_host::host as host_workspace;
 pub use self::menu_bar::{EndpointSource, open_browser, open_settings, run_app};
 pub use self::passwords::{Authenticate, LoginStore};
+#[doc(hidden)]
+pub use self::site_signin::export as export_site_cookies;
 use self::{
     activity::ActivityUi,
     address_suggestions::AddressSuggestions,
@@ -365,6 +370,10 @@ async fn drive(
         let mut usage_stale = false;
         // Ends with this connection: dropping it unwatches.
         let mut _watch: Option<Stream> = None;
+        // The requests the profile host holds for the person, shown now and
+        // again whenever they change.
+        let mut signins = site_signin::requests();
+        signins.mark_changed();
         // A stats read samples CPU for a second, so it runs beside the
         // loop, one at a time, and ends with this connection.
         let mut stats: Option<StatsRead> = None;
@@ -374,6 +383,10 @@ async fn drive(
             idle.observe(frame.tabs(), active.as_ref(), Instant::now());
             let idle_check = !timeout.is_zero() && sweep.is_none();
             let update = tokio::select! {
+                Ok(()) = signins.changed() => {
+                    let waiting = signins.borrow_and_update().clone();
+                    Update::Pairing(PairingUpdate::SigninRequests(waiting))
+                }
                 action = actions.recv() => {
                     let action = match action {
                         None => return Ok(None),
@@ -485,7 +498,7 @@ async fn drive(
                             continue;
                         }
                         Some(Command::Pairing(action)) => {
-                            let update = match action.run(&mut session.requests).await {
+                            let update = match action.run(&mut session.requests, &endpoint).await {
                                 Ok(Some(update)) => Update::Pairing(update),
                                 Ok(None) => continue,
                                 Err(Error::Service(error)) => {
@@ -997,6 +1010,46 @@ impl Shell {
         if let Some(request) = self.shown_join_id() {
             self.answer_join_prompt(request, allow, None, cx);
         }
+    }
+
+    /// The site sign-in request the prompt shows: the agent's workspace, the
+    /// site and the project it reported.
+    pub fn signin_request(&self) -> Option<(String, String, Option<String>)> {
+        self.pairing.shown_signin()
+    }
+
+    /// Answers the shown site sign-in request with `scope`, or denies it
+    /// with none, for native checks.
+    #[doc(hidden)]
+    pub fn answer_signin(&mut self, scope: Option<SigninScope>, cx: &mut Context<Self>) {
+        if let Some(request) = self.pairing.shown_signin_id() {
+            self.answer_signin_prompt(request, scope, cx);
+        }
+    }
+
+    /// Opens Manage Approved Agents, for native checks.
+    #[doc(hidden)]
+    pub fn open_approved_agents(&mut self, cx: &mut Context<Self>) {
+        self.manage_approved_agents(cx);
+    }
+
+    /// The site sign-in approvals Manage Approved Agents lists, once read.
+    pub fn site_signins(&self) -> Option<Vec<SigninEntry>> {
+        self.pairing.site_signins().map(<[_]>::to_vec)
+    }
+
+    /// Revokes a site sign-in approval as the list's button does, for
+    /// native checks.
+    #[doc(hidden)]
+    pub fn revoke_site_signin(&mut self, approval: &str, cx: &mut Context<Self>) {
+        self.send(PairingCommand::RevokeSignin(approval.to_owned()), cx);
+    }
+
+    /// The persistent store of the person's profile, when this window uses
+    /// it, for native checks.
+    #[doc(hidden)]
+    pub fn profile_store(&self) -> Option<StoreId> {
+        self.page.host.as_ref()?.store_id()
     }
 
     /// The address field's current value, including unsubmitted edits.
@@ -1956,9 +2009,7 @@ impl Render for Shell {
             })
             .when(self.connected, |frame| {
                 frame.on_action(cx.listener(|shell, _: &ManageApprovedAgents, _, cx| {
-                    if shell.send(PairingCommand::ListGrants, cx) {
-                        shell.pairing.show_grants();
-                    }
+                    shell.manage_approved_agents(cx);
                 }))
             })
             .capture_any_mouse_down(cx.listener(|shell, _, window, cx| {
@@ -2085,6 +2136,7 @@ impl Render for Shell {
                         frame.child(banners)
                     })
                     .when_some(self.join_prompt(cx), |frame, prompt| frame.child(prompt))
+                    .when_some(self.signin_prompt(cx), |frame, prompt| frame.child(prompt))
                     .when_some(self.join_notice(cx), |frame, notice| frame.child(notice))
                     .when_some(self.approved_agents(cx), |frame, agents| {
                         frame.child(agents)
@@ -3060,6 +3112,71 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("allow-join").is_none());
+    }
+
+    /// #161: a site sign-in request shows its workspace, site and project;
+    /// the answer goes to the profile host, and the prompt goes when the
+    /// request does.
+    #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn signin_prompt_answers_the_request_it_shows(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(2);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let waiting = |request, project: Option<&str>| site_signin::SigninRequest {
+            request,
+            workspace: "w1".into(),
+            site: "example.com".into(),
+            project: project.map(str::to_owned),
+        };
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.connected = true;
+                let requests = vec![waiting(4, Some("/work/app")), waiting(5, None)];
+                shell.update(
+                    Update::Pairing(PairingUpdate::SigninRequests(requests)),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    shell.signin_request(),
+                    Some((
+                        "w1".to_owned(),
+                        "example.com".to_owned(),
+                        Some("/work/app".to_owned())
+                    ))
+                );
+                shell.answer_signin(Some(SigninScope::Project), cx);
+                shell.answer_signin(None, cx);
+            });
+        });
+        // The prompt stays until the profile host takes the request away.
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Pairing(PairingCommand::AnswerSignin {
+                request: 4,
+                scope: Some(SigninScope::Project),
+            }))
+        ));
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.update(
+                    Update::Pairing(PairingUpdate::SigninRequests(vec![waiting(5, None)])),
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.signin_request().unwrap().2, None);
+                shell.update(
+                    Update::Pairing(PairingUpdate::SigninRequests(Vec::new())),
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.signin_request(), None);
+            });
+        });
     }
 
     /// #105: the prompt shows the reported project and offers to approve
