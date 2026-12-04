@@ -727,36 +727,26 @@ impl HostedContext {
         if matches!(op, wire::HostOp::ReleasePointer) && !host.pointer_hold {
             return Err(EngineError::Unsupported(Capability::Pointer));
         }
+        let capability = needed(&op);
         // Checked again against the host the call goes to: the one checked
-        // before a wake may have been replaced meanwhile.
-        let declared = match op {
-            wire::HostOp::FindAnchor { .. } => Some(Capability::Anchor),
-            wire::HostOp::Describe { .. } => Some(Capability::Describe),
-            wire::HostOp::Locate { .. } | wire::HostOp::IsVisible { .. } => {
-                Some(Capability::Locate)
-            }
-            wire::HostOp::Press { .. } => Some(Capability::Press),
-            wire::HostOp::Fill { .. } => Some(Capability::Fill),
-            wire::HostOp::BindLogin { .. } | wire::HostOp::FillLogin { .. } => {
-                Some(Capability::FillLogin)
-            }
-            wire::HostOp::SelectOption { .. } => Some(Capability::SelectOption),
-            wire::HostOp::Paste { .. } => Some(Capability::Paste),
-            wire::HostOp::AnswerDialog { .. } => Some(Capability::Dialogs),
-            wire::HostOp::SelectTab => Some(Capability::SelectTab),
-            wire::HostOp::Place { .. } | wire::HostOp::Mouse { .. } => Some(Capability::Pointer),
-            _ => None,
-        };
-        if let Some(capability) = declared
-            && !host.capabilities.contains(&capability)
-        {
+        // before a wake may have been replaced meanwhile. A host without
+        // roots would ignore one and send the whole page.
+        let declared = matches!(
+            capability,
+            Capability::Anchor
+                | Capability::Describe
+                | Capability::Locate
+                | Capability::Press
+                | Capability::Fill
+                | Capability::FillLogin
+                | Capability::SelectOption
+                | Capability::Paste
+                | Capability::Dialogs
+                | Capability::SelectTab
+                | Capability::SnapshotRoot
+        ) || matches!(op, wire::HostOp::Place { .. } | wire::HostOp::Mouse { .. });
+        if declared && !host.capabilities.contains(&capability) {
             return Err(EngineError::Unsupported(capability));
-        }
-        // A host without roots would ignore one and send the whole page.
-        if matches!(op, wire::HostOp::Snapshot { root: Some(_) })
-            && !host.capabilities.contains(&Capability::SnapshotRoot)
-        {
-            return Err(EngineError::Unsupported(Capability::SnapshotRoot));
         }
         let generation = host.generation;
         let calls = host.calls.clone();
@@ -873,6 +863,7 @@ impl HostedContext {
             mutates,
             tab: tab.clone(),
             reference,
+            capability,
         })
     }
 
@@ -889,6 +880,7 @@ impl HostedContext {
             mutates,
             tab,
             reference,
+            capability,
         } = queued;
         let opening = opens.is_some();
         // A caller that gives up leaves nothing behind, and its call is not
@@ -926,7 +918,8 @@ impl HostedContext {
                 // A host's open that ended in a dialog opened the tab.
                 let keep = e.code == wire::ErrorCode::OutcomeUnknown
                     || (opening && e.code == wire::ErrorCode::DialogOpen);
-                let error = dialog.unwrap_or_else(|| host_error(e, &tab.0, reference.as_deref()));
+                let error = dialog
+                    .unwrap_or_else(|| host_error(e, &tab.0, reference.as_deref(), capability));
                 (keep, Err(error))
             }
             Ok(Err(_)) => {
@@ -1071,6 +1064,8 @@ struct Queued {
     mutates: bool,
     tab: TabId,
     reference: Option<String>,
+    /// What the call needs, named when the host answers `unsupported`.
+    capability: Capability,
 }
 
 /// A waiting call's bookkeeping, settled in one critical section when its
@@ -1139,12 +1134,48 @@ fn unavailable(why: &str) -> EngineError {
     EngineError::HostUnavailable(why.to_owned())
 }
 
+/// The capability a host call needs.
+fn needed(op: &wire::HostOp) -> Capability {
+    use wire::HostOp as O;
+    match op {
+        O::OpenTab { .. } | O::CloseTab | O::Wake => Capability::Open,
+        O::Navigate { .. } => Capability::Navigate,
+        O::Back | O::Forward | O::Reload | O::Stop => Capability::History,
+        O::Snapshot { root: None } => Capability::Snapshot,
+        O::Snapshot { root: Some(_) } => Capability::SnapshotRoot,
+        O::Click { .. } | O::Type { .. } => Capability::Input,
+        O::Press { .. } => Capability::Press,
+        O::Fill { .. } => Capability::Fill,
+        O::BindLogin { .. } | O::FillLogin { .. } => Capability::FillLogin,
+        O::SelectOption { .. } => Capability::SelectOption,
+        O::Paste { .. } => Capability::Paste,
+        O::AnswerDialog { .. } => Capability::Dialogs,
+        O::Screenshot { .. } => Capability::Screenshot,
+        O::Console => Capability::Console,
+        O::Network => Capability::Network,
+        O::PickStart | O::PickCancel => Capability::Pick,
+        O::SetMarkers { .. } => Capability::Markers,
+        O::FindAnchor { .. } => Capability::Anchor,
+        O::Locate { .. } | O::IsVisible { .. } => Capability::Locate,
+        O::Describe { .. } => Capability::Describe,
+        O::SelectTab => Capability::SelectTab,
+        O::Place { .. } | O::Mouse { .. } | O::ReleasePointer => Capability::Pointer,
+    }
+}
+
 /// A host's failure as the engine error the service maps back to the same
-/// code. `subject` is the ref or tab the call named.
-fn host_error(e: wire::ErrorBody, tab: &str, reference: Option<&str>) -> EngineError {
+/// code. `subject` is the ref or tab the call named; `capability` is what
+/// the call needed, for a host that cannot do it.
+fn host_error(
+    e: wire::ErrorBody,
+    tab: &str,
+    reference: Option<&str>,
+    capability: Capability,
+) -> EngineError {
     use wire::ErrorCode as C;
     let subject = reference.unwrap_or(tab).to_owned();
     match e.code {
+        C::Unsupported => EngineError::Unsupported(capability),
         C::UnknownTab => EngineError::UnknownTab(tab.to_owned()),
         C::StaleRef => EngineError::StaleRef(subject),
         C::UnknownRef => EngineError::UnknownRef(subject),

@@ -989,6 +989,50 @@ async fn a_hosted_root_is_unsupported_without_the_host_capability() {
     assert_eq!(error.code(), Some(ErrorCode::Unsupported));
 }
 
+/// A host that declares `screenshot` but cannot capture one element (WebKit
+/// refuses one bigger than the view) answers `unsupported`. The service keeps
+/// that code, so the shell pins the note without an image instead of failing.
+#[tokio::test]
+async fn a_hosted_screenshot_the_host_cannot_take_stays_unsupported() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "screenshot"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            let result = match &call.call {
+                HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                    url: "http://fixture.test/".into(),
+                    content: "- document\n  - region \"Big\" [ref=e1]\n".into(),
+                }),
+                HostOp::Screenshot { .. } => Err(error(
+                    ErrorCode::Unsupported,
+                    "this engine does not support Screenshot",
+                )),
+                _ => Ok(HostResult::Done),
+            };
+            sender.reply(call.id, 1, result).await.unwrap();
+        }
+    });
+    let mut client = env.client(&token).await;
+    let tab = client.open_tab(Some("http://fixture.test/")).await.unwrap();
+    let snap = client.snapshot(&tab).await.unwrap();
+    let r#ref = ref_of(&snap.content.text);
+
+    let err = client
+        .create_note(&tab, &r#ref, snap.revision, "Too big", true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+    let note = client
+        .create_note(&tab, &r#ref, snap.revision, "Too big", false)
+        .await
+        .unwrap();
+    assert!(!note.screenshot);
+}
+
 #[tokio::test]
 async fn note_markers_are_unsupported_without_the_host_capability() {
     let env = start().await;
