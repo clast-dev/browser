@@ -5,7 +5,6 @@ bench answers it for the real service, replacing the pre-build baseline.
 The other measurement, tokens per completed task, is in [tokens/](tokens/README.md).
 
 ```sh
-cd browser
 cargo build --release --locked
 target/release/clast-browser-memory-bench --out bench/results/<os>-<arch>-<date>.json
 ```

@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      # Reading CI's workflow runs on a private repository.
+      # Reads CI's workflow runs (a private repository requires the grant).
       actions: read
     outputs:
       version: ${{ steps.plan.outputs.version }}
