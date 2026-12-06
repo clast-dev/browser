@@ -71,21 +71,6 @@ jobs:
             sha=$(gh api "$ci_runs&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
             [ -n "$sha" ] || { echo "::error::No main commit has a passing CI push run"; exit 1; }
             git checkout --quiet "$sha"
-            # Any lookup error other than 404 stops the run.
-            if current=$(gh api "repos/$GITHUB_REPOSITORY/commits/nightly" --jq .sha 2>&1); then
-              # Skip only a complete nightly: a failed publish can leave the
-              # tag with a draft or no release, which this run then replaces.
-              assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/nightly" \
-                --jq 'if .draft then 0 else (.assets | length) end' 2>/dev/null) || assets=0
-              if [ "$current" = "$sha" ] && [ "$assets" -eq 3 ]; then
-                echo "skip=true" >> "$GITHUB_OUTPUT"
-                echo "The nightly already is $sha; nothing to publish." >> "$GITHUB_STEP_SUMMARY"
-                exit 0
-              fi
-            elif [[ $current != *"HTTP 404"* && $current != *"HTTP 422"* ]]; then
-              echo "::error::Could not look up the nightly tag: $current"
-              exit 1
-            fi
           else
             sha=$(git rev-parse HEAD)
           fi
@@ -94,8 +79,20 @@ jobs:
           [ -n "$version" ] || { echo "::error::No [workspace.package] version in Cargo.toml"; exit 1; }
           case "$CHANNEL" in
             nightly)
-              label="$version-nightly.$(date -u +%Y%m%d).$(git rev-parse --short HEAD)"
-              tag=nightly ;;
+              short=$(git rev-parse --short HEAD)
+              # Skip only a complete nightly of this commit: a failed publish
+              # can leave a draft or a tag alone, which this run replaces.
+              assets=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "[.[]
+                | select(.draft | not)
+                | select(.tag_name | startswith(\"v$version-nightly.\") and endswith(\".$short\"))
+                | .assets | length] | max // 0")
+              if [ "$assets" -eq 3 ]; then
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                echo "$sha already has a nightly; nothing to publish." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              label="$version-nightly.$(date -u +%Y%m%d).$short"
+              tag="v$label" ;;
             alpha)
               # The next free alpha number for this version.
               last=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version-alpha." \
@@ -108,8 +105,9 @@ jobs:
             *) echo "::error::Unknown channel $CHANNEL"; exit 1 ;;
           esac
           # An early answer, to save the builds; publish creates the tag
-          # atomically. Any lookup error other than 404 stops the run. The
-          # nightly tag moves, so it is not checked.
+          # atomically. Any lookup error other than 404 stops the run. A
+          # nightly tag that exists was left by a failed run of this commit
+          # today; publish replaces it.
           if [ "$CHANNEL" = nightly ]; then
             :
           elif out=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1); then
@@ -337,17 +335,11 @@ jobs:
           CHANNEL: ${{ inputs.channel || 'nightly' }}
           KEEP_DRAFT: ${{ inputs.draft }}
         run: |
-          # The nightly replaces the previous one: its release and tag go
-          # first. Until the new one is published there is no nightly.
+          # A nightly tag or draft with this name was left by a failed run of
+          # the same commit today: replace it.
           if [ "$CHANNEL" = nightly ]; then
-            if out=$(gh release delete nightly -R "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>&1); then
-              echo "Replaced the previous nightly." >> "$GITHUB_STEP_SUMMARY"
-            elif [[ $out != *"release not found"* ]]; then
-              echo "::error::Could not delete the previous nightly: $out"
-              exit 1
-            fi
-            # A tag left without a release, by a failed run.
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" >/dev/null 2>&1 || true
+            gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes >/dev/null 2>&1 || true
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" >/dev/null 2>&1 || true
           fi
           # Drafts are visible only to a token that can write, so check here.
           # Any error other than "not found" stops the run.
@@ -375,3 +367,19 @@ jobs:
           fi
           url=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json url --jq .url)
           echo "Release: $url" >> "$GITHUB_STEP_SUMMARY"
+          # Only the newest nightly stays: once this one is published, delete
+          # the older nightly releases and tags (and the old rolling `nightly`).
+          if [ "$CHANNEL" = nightly ] && [ "$KEEP_DRAFT" != true ]; then
+            old=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[].tag_name
+              | select((test(\"^v.*-nightly\\\\.\") or . == \"nightly\") and . != \"$TAG\")")
+            for t in $old; do
+              gh release delete "$t" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes
+              echo "Deleted the older nightly $t." >> "$GITHUB_STEP_SUMMARY"
+            done
+            tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/" --jq ".[].ref
+              | ltrimstr(\"refs/tags/\")
+              | select((test(\"^v.*-nightly\\\\.\") or . == \"nightly\") and . != \"$TAG\")")
+            for t in $tags; do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$t" >/dev/null
+            done
+          fi

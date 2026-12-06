@@ -26,10 +26,11 @@ yet: neither has a native test run behind it.
 
 - **nightly**: runs every day at 03:17 UTC, and on demand (the default
   choice). It builds the newest `main` commit whose CI push run passed and
-  publishes it as one GitHub prerelease tagged `nightly`, replacing the
-  previous one; assets are labelled `<version>-nightly.<yyyymmdd>.<short sha>`.
-  When that commit already is the nightly, the run publishes nothing. While a
-  run replaces it, briefly there is no nightly.
+  publishes it as a GitHub prerelease tagged
+  `v<version>-nightly.<yyyymmdd>.<short sha>`: the build date (UTC) and the
+  commit. Once it is published, the run deletes the older nightly releases and
+  tags, so one nightly exists at a time. When that commit already has a
+  nightly, the run publishes nothing.
 - **alpha**: tag `v<version>-alpha.<n>`, a GitHub prerelease, with `n` one
   past the highest existing alpha of that version. Cut one when there is
   something worth announcing, after adding its notes to `CHANGELOG.md`.
@@ -48,6 +49,10 @@ source. Bump it, and add its `CHANGELOG.md` section, by PR before a release
 run; the release notes include the section whose heading starts with
 `## <version>`.
 
+`clast-browser --version` names the release and its commit:
+`0.1.0-nightly.20261206.633078a`, `0.1.0-alpha.1+633078a` or `0.1.0+633078a`.
+A local build prints just the commit.
+
 Tick **draft** to keep the GitHub Release as a draft for review; publish it
 from the Releases page. The run creates the tag at the checked commit either
 way. To retry after a failed run, delete the tag and draft it left behind.
@@ -59,8 +64,8 @@ way. To retry after a failed run, delete the tag and draft it left behind.
    pull requests.
 2. The tag and any release (draft included) with that name must not exist;
    the tag is created through the API, so one created meanwhile fails the run
-   instead of moving the release to another commit. The nightly deletes its
-   previous release and tag first.
+   instead of moving the release to another commit. A nightly replaces a
+   tag or draft of its own name that a failed run left behind.
 3. CI's latest push run on `main` for the commit (its `test` and `licenses`
    jobs) passed. The run does not repeat it.
 4. The native macOS tests are not rerun: they gate macOS PRs before merge

@@ -42,11 +42,14 @@ export MACOSX_DEPLOYMENT_TARGET=$min_macos
 # Name the output directory and target, so no environment or Cargo config
 # can send the build somewhere other than where the copies below read.
 export CARGO_TARGET_DIR="$PWD/target"
-# The build id `clast-browser --version` prints: the commit, `-dirty` when the
-# tree has changes (untracked files included).
-build=$(git rev-parse --short HEAD)
-[ -z "$(git status --porcelain)" ] || build="$build-dirty"
-export CLAST_BROWSER_BUILD=$build
+# The build id `clast-browser --version` prints: CLAST_BROWSER_BUILD when set
+# (scripts/release-package.sh sets the release version and commit), else the
+# commit, `-dirty` when the tree has changes (untracked files included).
+if [ -z "${CLAST_BROWSER_BUILD:-}" ]; then
+  build=$(git rev-parse --short HEAD)
+  [ -z "$(git status --porcelain)" ] || build="$build-dirty"
+  export CLAST_BROWSER_BUILD=$build
+fi
 triple=aarch64-apple-darwin
 bin="target/$triple/release"
 
