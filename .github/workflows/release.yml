@@ -73,7 +73,11 @@ jobs:
             git checkout --quiet "$sha"
             # Any lookup error other than 404 stops the run.
             if current=$(gh api "repos/$GITHUB_REPOSITORY/commits/nightly" --jq .sha 2>&1); then
-              if [ "$current" = "$sha" ]; then
+              # Skip only a complete nightly: a failed publish can leave the
+              # tag with a draft or no release, which this run then replaces.
+              assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/nightly" \
+                --jq 'if .draft then 0 else (.assets | length) end' 2>/dev/null) || assets=0
+              if [ "$current" = "$sha" ] && [ "$assets" -eq 3 ]; then
                 echo "skip=true" >> "$GITHUB_OUTPUT"
                 echo "The nightly already is $sha; nothing to publish." >> "$GITHUB_STEP_SUMMARY"
                 exit 0
