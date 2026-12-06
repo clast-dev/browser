@@ -18,8 +18,8 @@
 # Linux: the one `clast-browser` binary with LICENSE, NOTICE and the
 # third-party notices. It downloads its pinned Chromium on first start.
 #
-# Both builds stamp `clast-browser --version` with the commit, and the check
-# runs the packaged binary to confirm it.
+# Both builds stamp `clast-browser --version` with the version and commit,
+# and the check runs the packaged binary to confirm it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -40,11 +40,18 @@ platform=$1 label=$2 out=$3
 }
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-build=$(git rev-parse --short HEAD)
+commit=$(git rev-parse --short HEAD)
+# What `clast-browser --version` prints: the version and the commit, such as
+# 0.1.0-alpha.1+1a4e7b2. A nightly label already ends with the commit.
+case "$label" in
+  *".$commit") build=$label ;;
+  *) build="$label+$commit" ;;
+esac
+export CLAST_BROWSER_BUILD=$build
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
-# The packaged binary must report this commit.
+# The packaged binary must report this build.
 check_version() {
   local got
   got=$("$1" --version)
