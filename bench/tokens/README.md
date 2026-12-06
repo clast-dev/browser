@@ -7,7 +7,6 @@ owner's rule for two models: drop only if workflows fail on both; if the models
 disagree, the split goes to the owner.
 
 ```sh
-cd browser
 cargo build --release --locked
 python3 bench/tokens/run.py --dry-run          # every task, scripted, no model
 uv run bench/tokens/run.py --repeats 3 --out bench/tokens/results/<os>-<arch>-<date>.jsonl

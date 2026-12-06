@@ -5,7 +5,37 @@ One process per machine owns one pinned Chromium. Clients connect over a local
 socket with a token and each get a workspace (a browser context with its own
 tabs and cookies) in that browser. No client ever gets a raw CDP endpoint.
 
-Licensed under [Apache-2.0](LICENSE). Bug reports and pull requests are welcome.
+Licensed under [Apache-2.0](LICENSE). Bug reports and pull requests are welcome;
+see [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues privately as
+[SECURITY.md](SECURITY.md) describes.
+
+## Quickstart
+
+Build and install the `clast-browser` command from a clone (the pinned Rust
+toolchain in `rust-toolchain.toml` installs itself through rustup):
+
+```sh
+git clone https://github.com/clast-dev/browser
+cd browser
+cargo install --locked --path crates/cli
+```
+
+Then add the MCP server to your agent:
+
+```sh
+claude mcp add browser -- clast-browser mcp   # Claude Code
+codex mcp add browser -- clast-browser mcp    # Codex
+```
+
+The first browser tool call starts the service and downloads the pinned
+Chromium. On macOS, new workspaces default to WebKit, which needs the Mac app;
+without it, add `--engine chromium` after `mcp` ([engines](#use-it-from-an-agent)).
+Prebuilt Linux builds and the Mac app are on the
+[releases page](https://github.com/clast-dev/browser/releases). The rest of
+this README is the reference; every command in it runs from the repository
+root.
+
+## Crates
 
 | Crate                    | Role                                                                                                       |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------- |
@@ -30,7 +60,6 @@ deprecation note on stderr.
 ## Run it
 
 ```sh
-cd browser
 cargo run --bin clast-browser -- serve --socket /tmp/clast-browser.sock --state-dir /tmp/clast-browser
 ```
 
@@ -506,7 +535,6 @@ With `CLAST_BROWSER_SOCKET` and `CLAST_BROWSER_TOKEN` both set, no state dir is 
 Start the daemon on those paths, then build the clients:
 
 ```sh
-cd browser
 dir="${XDG_STATE_HOME:-$HOME/.local/state}/clast-browser"
 cargo install --path crates/cli
 clast-browser serve --socket "$dir/browser.sock" --state-dir "$dir"
@@ -1828,7 +1856,6 @@ tab and reloads its URL.
 ## Test
 
 ```sh
-cd browser
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
@@ -1850,7 +1877,7 @@ on every pull request.
 
 ## Licences and advisories
 
-The workspace is `UNLICENSED` and may ship as a binary, so dependencies may use
+The workspace is Apache-2.0 and ships as a binary, so dependencies may use
 only the permissive and file-level copyleft licences in `deny.toml`. RustSec
 vulnerabilities, unsound crates and yanked versions fail the check too, as do
 unmaintained direct dependencies. Both scripts resolve the Linux and macOS
@@ -1859,14 +1886,14 @@ Linux (x86_64, aarch64) and Apple silicon Macs; the tools publish no Intel Mac
 build.
 
 ```sh
-cd browser
 scripts/licenses.sh check     # cargo deny check licenses advisories
 scripts/licenses.sh notices   # writes target/THIRD-PARTY-NOTICES.md
 ```
 
-CI runs both in the `browser-licenses` job on every change and weekly, and
-uploads the notices as an artifact. No packaging step exists yet: whoever
-builds a distributable must ship `target/THIRD-PARTY-NOTICES.md` with it. A
+CI runs both in the `licenses` job on every change and weekly, and
+uploads the notices as an artifact. `scripts/release-package.sh` ships
+`target/THIRD-PARTY-NOTICES.md` with LICENSE and NOTICE in every release
+archive; any other distributable must ship it too. A
 crate that bundles assets under a licence its manifest omits gets a `clarify`
 entry in `about.toml`. The `gpui-kit-assets` entry adds the ISC licence of the
 Lucide icons the macOS shell bundles; until that crate is in the graph,

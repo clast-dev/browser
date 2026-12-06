@@ -34,6 +34,10 @@ Mac before a PR that changes them.
 
 ## Scheduled queue
 
+This section is for the maintainers' scheduled agents; `kit:autopilot` is
+their agent setup and is not part of this repository. Contributors' agents
+skip it and follow "Branches and PRs" and "Gates".
+
 Use `kit:autopilot` queue mode and its `references/queue.md` for selection,
 per-issue ownership, delivery, review and cleanup, with its default candidate
 rules. Beyond those defaults:
