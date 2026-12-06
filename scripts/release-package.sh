@@ -5,7 +5,7 @@
 #   scripts/release-package.sh linux LABEL OUT   clast-browser-LABEL-linux-x86_64.tar.gz
 #
 # LABEL is the release's version without the leading v, such as 0.1.0 or
-# 0.1.0-preview.1a4e7b2. The Release workflow (.github/workflows/release.yml)
+# 0.1.0-alpha.1. The Release workflow (.github/workflows/release.yml)
 # runs this; it runs the same on a Mac or Linux machine for a local check.
 #
 # macOS: scripts/mac-app.sh builds the app, ad-hoc signed unless
@@ -30,7 +30,7 @@ usage() {
 [ $# -eq 3 ] || usage
 platform=$1 label=$2 out=$3
 [[ $label =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
-  echo "release-package.sh: LABEL must be a version such as 0.1.0 or 0.1.0-preview.abc1234" >&2
+  echo "release-package.sh: LABEL must be a version such as 0.1.0 or 0.1.0-alpha.1" >&2
   exit 2
 }
 # A release names a commit: a dirty tree would stamp `-dirty` into the build.

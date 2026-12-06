@@ -1,8 +1,8 @@
 # Releases
 
-Releases are manual. Nothing publishes on a push, a tag or a schedule: a
+The nightly publishes itself on a schedule. Alphas and releases are manual: a
 maintainer runs **Actions → Release → Run workflow** on `main`
-(`.github/workflows/release.yml`).
+(`.github/workflows/release.yml`). Nothing publishes on a push or a tag.
 
 ## What a release contains
 
@@ -24,13 +24,24 @@ yet: neither has a native test run behind it.
 
 ## Channels
 
-- **preview** (default): tag `v<version>-preview.<short sha>`, a GitHub
-  prerelease. The app is ad-hoc signed, so Gatekeeper blocks it on first
-  open; the release notes give the `xattr` step to run it anyway. Use it for
-  people who know they are running a test build.
+- **nightly**: runs every day at 03:17 UTC, and on demand (the default
+  choice). It builds the newest `main` commit whose CI push run passed and
+  publishes it as one GitHub prerelease tagged `nightly`, replacing the
+  previous one; assets are labelled `<version>-nightly.<yyyymmdd>.<short sha>`.
+  When that commit already is the nightly, the run publishes nothing. While a
+  run replaces it, briefly there is no nightly.
+- **alpha**: tag `v<version>-alpha.<n>`, a GitHub prerelease, with `n` one
+  past the highest existing alpha of that version. Cut one when there is
+  something worth announcing, after adding its notes to `CHANGELOG.md`.
+- **beta** does not exist yet. Add it once the protocol and SDK promise not
+  to break between releases.
 - **release**: tag `v<version>`. The app is signed with a Developer ID
   Application certificate and the hardened runtime, notarized and stapled.
   The run fails before building when any Apple secret below is missing.
+
+Nightly and alpha apps are ad-hoc signed, so Gatekeeper blocks them on first
+open; the release notes give the `xattr` step to run them anyway. Older
+`v0.1.0-preview.<sha>` prereleases came from a channel the alphas replaced.
 
 `<version>` is `[workspace.package] version` in `Cargo.toml`, the only version
 source. Bump it, and add its `CHANGELOG.md` section, by PR before a release
@@ -48,7 +59,8 @@ way. To retry after a failed run, delete the tag and draft it left behind.
    pull requests.
 2. The tag and any release (draft included) with that name must not exist;
    the tag is created through the API, so one created meanwhile fails the run
-   instead of moving the release to another commit.
+   instead of moving the release to another commit. The nightly deletes its
+   previous release and tag first.
 3. CI's latest push run on `main` for the commit (its `test` and `licenses`
    jobs) passed. The run does not repeat it.
 4. The native macOS tests are not rerun: they gate macOS PRs before merge
@@ -96,4 +108,5 @@ Every job runs on Blacksmith (the `blacksmith-sh` app is installed for all
 `clast-dev` repositories), so a run spends no GitHub Actions minutes. The macOS
 job uses `blacksmith-6vcpu-macos-15` (Apple M4); the Linux build uses
 `blacksmith-4vcpu-ubuntu-2404`. Blacksmith bills per runner type beyond its
-monthly free minutes; a macOS build takes roughly 15–25 minutes.
+monthly free minutes; a macOS build takes roughly 15–25 minutes. The nightly
+builds only on days when `main` has a new green commit.

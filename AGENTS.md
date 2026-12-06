@@ -53,8 +53,9 @@ rules. Beyond those defaults:
   `area:macos`; only a session on a Mac takes them. A Linux session skips
   `area:macos` issues, and if a fix turns out to need macOS-gated code, it
   adds the label, releases its claim and takes other work.
-- Mirror progress with `status:in-progress`, `status:in-review` and
-  `status:done`; these labels are display state, not ownership locks.
+- Mirror progress with `status:in-progress` and `status:in-review`, and
+  remove them when the issue closes; these labels are display state, not
+  ownership locks. A closed issue needs no label.
 - Merge only after every CI job passed on the PR's final head, using
   `gh pr merge --squash --match-head-commit <sha>`. Merges stay serial.
 - Every issue, PR and commit message follows "Public repository" above.

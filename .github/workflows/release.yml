@@ -1,15 +1,19 @@
 name: Release
 
-# Manual only: Actions → Release → Run workflow, on main. Nothing publishes on
-# push, tag or schedule. docs/releases.md explains the channels and secrets.
+# The nightly channel runs on a schedule; alpha and release run only from
+# Actions → Release → Run workflow, on main. Nothing publishes on push or tag.
+# docs/releases.md explains the channels and secrets.
 on:
+  schedule:
+    # Nightly, 03:17 UTC. It publishes only when main has a newer green commit.
+    - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
       channel:
-        description: 'preview: ad-hoc signed prerelease v<version>-preview.<sha>. release: Developer ID signed and notarized v<version> (needs the Apple secrets).'
+        description: 'nightly: rolling prerelease tagged nightly, newest green main. alpha: prerelease v<version>-alpha.<n>. release: Developer ID signed and notarized v<version> (needs the Apple secrets).'
         type: choice
-        options: [preview, release]
-        default: preview
+        options: [nightly, alpha, release]
+        default: nightly
       draft:
         description: 'Leave the GitHub Release as a draft instead of publishing it'
         type: boolean
@@ -39,6 +43,7 @@ jobs:
       label: ${{ steps.plan.outputs.label }}
       tag: ${{ steps.plan.outputs.tag }}
       sha: ${{ steps.plan.outputs.sha }}
+      skip: ${{ steps.plan.outputs.skip }}
     steps:
       - name: Only from main
         if: github.ref != 'refs/heads/main'
@@ -50,25 +55,64 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+          # The nightly may build an older commit than main's head.
+          fetch-depth: 0
 
       - name: Version, tag and checks
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          CHANNEL: ${{ inputs.channel }}
+          CHANNEL: ${{ inputs.channel || 'nightly' }}
         run: |
-          sha=$(git rev-parse HEAD)
+          ci_runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main"
+          if [ "$CHANNEL" = nightly ]; then
+            # The newest main commit whose CI push run passed, so a red or
+            # still-running head never blocks the nightly.
+            sha=$(gh api "$ci_runs&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
+            [ -n "$sha" ] || { echo "::error::No main commit has a passing CI push run"; exit 1; }
+            git checkout --quiet "$sha"
+            # Any lookup error other than 404 stops the run.
+            if current=$(gh api "repos/$GITHUB_REPOSITORY/commits/nightly" --jq .sha 2>&1); then
+              # Skip only a complete nightly: a failed publish can leave the
+              # tag with a draft or no release, which this run then replaces.
+              assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/nightly" \
+                --jq 'if .draft then 0 else (.assets | length) end' 2>/dev/null) || assets=0
+              if [ "$current" = "$sha" ] && [ "$assets" -eq 3 ]; then
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                echo "The nightly already is $sha; nothing to publish." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            elif [[ $current != *"HTTP 404"* && $current != *"HTTP 422"* ]]; then
+              echo "::error::Could not look up the nightly tag: $current"
+              exit 1
+            fi
+          else
+            sha=$(git rev-parse HEAD)
+          fi
           # Cargo.toml's [workspace.package] version is the one version source.
           version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
           [ -n "$version" ] || { echo "::error::No [workspace.package] version in Cargo.toml"; exit 1; }
           case "$CHANNEL" in
-            preview) label="$version-preview.$(git rev-parse --short HEAD)" ;;
-            release) label="$version" ;;
+            nightly)
+              label="$version-nightly.$(date -u +%Y%m%d).$(git rev-parse --short HEAD)"
+              tag=nightly ;;
+            alpha)
+              # The next free alpha number for this version.
+              last=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version-alpha." \
+                --jq '[.[].ref | capture("-alpha\\.(?<n>[0-9]+)$").n | tonumber] | max // 0')
+              label="$version-alpha.$((last + 1))"
+              tag="v$label" ;;
+            release)
+              label="$version"
+              tag="v$label" ;;
+            *) echo "::error::Unknown channel $CHANNEL"; exit 1 ;;
           esac
-          tag="v$label"
           # An early answer, to save the builds; publish creates the tag
-          # atomically. Any lookup error other than 404 stops the run.
-          if out=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1); then
+          # atomically. Any lookup error other than 404 stops the run. The
+          # nightly tag moves, so it is not checked.
+          if [ "$CHANNEL" = nightly ]; then
+            :
+          elif out=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1); then
             echo "::error::Tag $tag already exists. Bump the version in Cargo.toml by PR, or, if a failed run left it behind, delete the tag and its draft release."
             exit 1
           elif [[ $out != *"HTTP 404"* ]]; then
@@ -77,7 +121,7 @@ jobs:
           fi
           # Release only a commit whose CI push run on main passed (its test
           # and licenses jobs); this does not rerun it.
-          conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main&per_page=20" \
+          conclusion=$(gh api "$ci_runs&head_sha=$sha&per_page=20" \
             --jq '[.workflow_runs[]] | sort_by(.created_at) | last | .conclusion // "missing"')
           if [ "$conclusion" != success ]; then
             echo "::error::CI's push run on $sha is '$conclusion'. Release a commit whose CI passed."
@@ -94,6 +138,7 @@ jobs:
   macos:
     name: macos
     needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
     runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 90
     steps:
@@ -132,7 +177,7 @@ jobs:
         run: |
           for name in P12_BASE64 P12_PASSWORD NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER; do
             if [ -z "${!name}" ]; then
-              echo "::error::The release channel needs the Apple signing secrets (docs/releases.md); $name is empty. Use the preview channel until they exist."
+              echo "::error::The release channel needs the Apple signing secrets (docs/releases.md); $name is empty. Use the alpha channel until they exist."
               exit 1
             fi
           done
@@ -199,6 +244,7 @@ jobs:
   linux:
     name: linux
     needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
@@ -256,7 +302,7 @@ jobs:
 
       - name: Checksums and notes
         env:
-          CHANNEL: ${{ inputs.channel }}
+          CHANNEL: ${{ inputs.channel || 'nightly' }}
           VERSION: ${{ needs.prepare.outputs.version }}
           SHA: ${{ needs.prepare.outputs.sha }}
         run: |
@@ -266,8 +312,12 @@ jobs:
           cat SHA256SUMS
           cd ..
           {
-            if [ "$CHANNEL" = preview ]; then
-              echo "**Preview build of $SHA.** The macOS app is ad-hoc signed, not notarized: Gatekeeper blocks it on first open. To run it anyway, unzip it, move it to /Applications and run \`xattr -dr com.apple.quarantine \"/Applications/Clast Browser.app\"\`."
+            if [ "$CHANNEL" = nightly ]; then
+              echo "**Nightly build of $SHA**, the newest \`main\` commit whose CI passed. It is replaced by the next nightly and may break at any time."
+              echo
+            fi
+            if [ "$CHANNEL" != release ]; then
+              echo "**Prerelease.** The macOS app is ad-hoc signed, not notarized: Gatekeeper blocks it on first open. To run it anyway, unzip it, move it to /Applications and run \`xattr -dr com.apple.quarantine \"/Applications/Clast Browser.app\"\`."
               echo
             fi
             echo "- \`Clast-Browser-*-macos-arm64.zip\`: the Mac app (Apple silicon, macOS 13 or later), with \`clast-browser\` inside \`Contents/MacOS\`. Open the zip in Finder or with \`ditto -x -k\`; plain \`unzip\` drops the login launcher's signature."
@@ -282,10 +332,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          LABEL: ${{ needs.prepare.outputs.label }}
           SHA: ${{ needs.prepare.outputs.sha }}
-          CHANNEL: ${{ inputs.channel }}
+          CHANNEL: ${{ inputs.channel || 'nightly' }}
           KEEP_DRAFT: ${{ inputs.draft }}
         run: |
+          # The nightly replaces the previous one: its release and tag go
+          # first. Until the new one is published there is no nightly.
+          if [ "$CHANNEL" = nightly ]; then
+            if out=$(gh release delete nightly -R "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>&1); then
+              echo "Replaced the previous nightly." >> "$GITHUB_STEP_SUMMARY"
+            elif [[ $out != *"release not found"* ]]; then
+              echo "::error::Could not delete the previous nightly: $out"
+              exit 1
+            fi
+            # A tag left without a release, by a failed run.
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" >/dev/null 2>&1 || true
+          fi
           # Drafts are visible only to a token that can write, so check here.
           # Any error other than "not found" stops the run.
           if out=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" 2>&1); then
@@ -300,11 +363,11 @@ jobs:
           # silently use their tag and commit instead.
           gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
           flags=()
-          [ "$CHANNEL" = preview ] && flags+=(--prerelease)
+          [ "$CHANNEL" != release ] && flags+=(--prerelease)
           # Upload to a draft first, so a failed upload never leaves a public
           # release with missing assets.
           gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --title "Clast Browser $TAG" --notes-file notes.md "${flags[@]}"
+            --title "Clast Browser v$LABEL" --notes-file notes.md "${flags[@]}"
           uploaded=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
           [ "$uploaded" -eq 3 ] || { echo "::error::Release $TAG has $uploaded assets, expected 3; it stays a draft."; exit 1; }
           if [ "$KEEP_DRAFT" != true ]; then
