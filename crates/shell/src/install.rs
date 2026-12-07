@@ -135,15 +135,29 @@ pub fn unpack(zip: &Path, expected: &Build) -> Result<PathBuf, String> {
 
 /// Waits for `$1` to exit, copies `$2` beside `$3`, swaps it in (putting
 /// the old app back if that fails) and, when `$4` is 1, restarts the login
-/// agent and opens the app.
+/// agent and opens the app. Its staging and rollback copies are its own,
+/// named after the app and this helper, and helpers replacing the same app
+/// take turns under a lock beside it, taken over when its holder died.
 const SWAP: &str = r#"
 pid=$1 new=$2 dest=$3 relaunch=$4 agent=$5
 while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
 dir=$(dirname "$dest")
-staging="$dir/.Clast Browser.app.updating"
-old="$dir/.Clast Browser.app.old"
+name=$(basename "$dest")
+lock="$dir/.$name.swap-lock"
+until mkdir "$lock" 2>/dev/null; do
+  holder=$(cat "$lock/pid" 2>/dev/null)
+  if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+    rm -rf "$lock"
+    continue
+  fi
+  sleep 0.2
+done
+echo $$ >"$lock/pid"
+trap 'rm -rf "$lock"' EXIT
+staging="$dir/.$name.updating.$$"
+old="$dir/.$name.old.$$"
 rm -rf "$staging" "$old"
-ditto "$new" "$staging" || exit 1
+ditto "$new" "$staging" || { rm -rf "$staging"; exit 1; }
 mv "$dest" "$old" || { rm -rf "$staging"; exit 1; }
 if ! mv "$staging" "$dest"; then
   mv "$old" "$dest"
@@ -323,47 +337,115 @@ mod tests {
         other.wait().unwrap();
     }
 
+    /// An app at `<dir>/<name>` holding a file `mark`.
+    fn app(dir: &Path, name: &str, mark: &str) -> PathBuf {
+        let app = dir.join(name);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join(mark), "").unwrap();
+        app
+    }
+
+    /// Waits for a helper to log its swap and release the lock on `dest`.
+    /// (Its pid stays a zombie of this test process, which never reaps it;
+    /// an app's helper outlives the app instead.)
+    fn wait_for_helper(dest: &Path, log: &Path) {
+        let lock = dest.with_file_name(format!(
+            ".{}.swap-lock",
+            dest.file_name().unwrap().to_string_lossy()
+        ));
+        for _ in 0..200 {
+            let logged = std::fs::read_to_string(log).is_ok_and(|log| log.contains("updated"));
+            if logged && !lock.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!(
+            "the helper did not finish: {}",
+            std::fs::read_to_string(log).unwrap_or_default()
+        );
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn the_helper_swaps_the_bundle_after_the_app_exits() {
         let dir = tempfile::tempdir().unwrap();
         let installed = dir.path().join("Applications");
-        std::fs::create_dir_all(installed.join(APP)).unwrap();
-        std::fs::write(installed.join(APP).join("old"), "").unwrap();
-        let bundle = installed.join(APP);
-        let update = dir.path().join("update");
-        std::fs::create_dir_all(update.join(APP)).unwrap();
-        std::fs::write(update.join(APP).join("new"), "").unwrap();
+        let bundle = app(&installed, APP, "old");
+        let new = app(&dir.path().join("download/update"), APP, "new");
         can_replace(&bundle).unwrap();
 
-        let mut app = Command::new("/bin/sleep").arg("1").spawn().unwrap();
+        let mut running_app = Command::new("/bin/sleep").arg("1").spawn().unwrap();
         let log = dir.path().join("swap.log");
-        swap_after_exit(app.id(), &update.join(APP), &bundle, false, &log).unwrap();
-        let helper = std::fs::read_to_string(dir.path().join(HELPER_PID)).unwrap();
+        swap_after_exit(running_app.id(), &new, &bundle, false, &log).unwrap();
+        let folder = dir.path().join("download");
+        let helper = std::fs::read_to_string(folder.join(HELPER_PID)).unwrap();
         assert!(
             running(helper.parse().unwrap()),
             "the download folder names its running helper"
         );
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(bundle.join("old").exists(), "it waits for the app to exit");
-        app.wait().unwrap();
-        // The helper logs its last step, after removing the old copy.
-        for _ in 0..100 {
-            if std::fs::read_to_string(&log).is_ok_and(|log| log.contains("updated")) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(
-            bundle.join("new").exists(),
-            "{}",
-            std::fs::read_to_string(&log).unwrap()
-        );
+        running_app.wait().unwrap();
+        wait_for_helper(&bundle, &log);
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(bundle.join("new").exists(), "{log}");
         assert!(!bundle.join("old").exists());
-        let left: Vec<_> = std::fs::read_dir(&installed)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
-        assert_eq!(left, [APP], "no staging copy is left behind");
+        assert_eq!(
+            entries(&installed),
+            [APP],
+            "no staging copy or lock is left"
+        );
+    }
+
+    /// Two helpers replacing one app take turns, each installing its own
+    /// copy whole; a helper replacing an app of another name beside it
+    /// never touches theirs.
+    #[test]
+    fn helpers_never_mix_their_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("Applications");
+        let nightly = "Clast Browser Nightly.app";
+        let bundle = app(&installed, APP, "old");
+        let other = app(&installed, nightly, "old");
+        let mut running_app = Command::new("/bin/sleep").arg("1").spawn().unwrap();
+        let mut helpers = Vec::new();
+        for (name, target, mark) in [
+            ("a", &bundle, "from-a"),
+            ("b", &bundle, "from-b"),
+            ("c", &other, "from-c"),
+        ] {
+            let folder = dir.path().join(name);
+            let new = app(&folder.join("update"), APP, mark);
+            // Big enough that the copies overlap in time.
+            std::fs::write(new.join("payload"), vec![0u8; 8 << 20]).unwrap();
+            let log = folder.join("swap.log");
+            swap_after_exit(running_app.id(), &new, target, false, &log).unwrap();
+            helpers.push((target.clone(), log));
+        }
+        running_app.wait().unwrap();
+        for (target, log) in &helpers {
+            wait_for_helper(target, log);
+        }
+        let marks = entries(&bundle);
+        assert!(
+            marks == ["from-a", "payload"] || marks == ["from-b", "payload"],
+            "one helper's copy, whole: {marks:?}"
+        );
+        assert_eq!(entries(&other), ["from-c", "payload"]);
+        assert_eq!(
+            entries(&installed),
+            [nightly, APP],
+            "no staging copy or lock is left"
+        );
     }
 }

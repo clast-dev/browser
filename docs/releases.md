@@ -62,8 +62,9 @@ and the new `clast-browser --version` to name the release. A new download
 removes only the folders of shells that ended, so another running shell keeps
 the update it waits to restart into. **Restart to update** then quits the
 app; a detached helper, whose pid the download folder records so no cleanup
-removes it meanwhile, waits for the app to exit, swaps the bundle (restoring
-the old one if the swap fails), restarts the Start at login agent if it is on,
+removes it meanwhile, waits for the app to exit, swaps the bundle through its own staging copy
+(restoring the old one if the swap fails; helpers replacing the same app take
+turns under a lock beside it), restarts the Start at login agent if it is on,
 and opens the app. It logs to `swap.log` beside the unpacked app. The next
 connection restarts an idle service of the old build. Otherwise **Update**
 opens the release page.
