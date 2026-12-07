@@ -28,6 +28,7 @@ use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
 
 mod import;
 mod passwords;
+mod updates;
 pub(super) use import::ImportProgress;
 
 /// How often an open view looks for hand edits to the files.
@@ -172,6 +173,7 @@ fn section_icon(section: Section) -> IconName {
         Section::Profile => IconName::User,
         Section::Passwords => IconName::KeyRound,
         Section::Import => IconName::Download,
+        Section::Updates => IconName::CircleArrowDown,
     }
 }
 
@@ -598,9 +600,10 @@ impl Shell {
             }))
     }
 
-    /// The gear at the sidebar's foot. It opens the view and, while open,
+    /// The gear at the sidebar's foot, with the update button beside it, or
+    /// above it in the rail. The gear opens the view and, while open,
     /// returns to the tabs.
-    pub(super) fn settings_entry(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn settings_entry(&self, cx: &mut Context<Self>) -> AnyElement {
         let open = self.settings_open();
         let label = if open { "Back to tabs" } else { "Settings" };
         let button = Button::new("settings")
@@ -619,21 +622,34 @@ impl Shell {
             .tooltip_placement(Placement::Right)
             .accessibility_label(label)
             .on_click(cx.listener(|shell, _, window, cx| shell.toggle_settings(window, cx)));
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .h(px(36.))
-            .px(px(6.))
-            .border_t_1()
-            .border_color(theme::LINE)
-            .map(|row| {
-                if self.sidebar_collapsed {
-                    row.justify_center().child(button)
-                } else {
-                    row.child(button.w_full().justify_start().label(label))
-                }
-            })
+        let update = self.update_button(cx);
+        let row = || {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .h(px(36.))
+                .px(px(6.))
+        };
+        if self.sidebar_collapsed {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .border_t_1()
+                .border_color(theme::LINE)
+                .children(update.map(|update| row().justify_center().child(update)))
+                .child(row().justify_center().child(button))
+                .into_any_element()
+        } else {
+            row()
+                .gap_1()
+                .border_t_1()
+                .border_color(theme::LINE)
+                .child(button.flex_1().min_w_0().justify_start().label(label))
+                .children(update)
+                .into_any_element()
+        }
     }
 
     /// The header strip in place of the address bar.
@@ -699,6 +715,8 @@ impl Shell {
                             page
                         } else if section == Section::Import {
                             page.child(self.cookie_import_controls(ui, cx))
+                        } else if section == Section::Updates {
+                            page.child(self.updates_controls(cx))
                         } else if section == Section::Passwords {
                             page.child(self.passwords_controls(ui, cx))
                         } else if section == Section::AgentCursor {

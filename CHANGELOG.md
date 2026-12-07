@@ -139,6 +139,10 @@ this repository existed; its full history is in `git log`.
 - Your windows share one browser profile: a cookie set in one window shows in
   the others and outlives the agents' workspaces. It needs macOS 14; Settings →
   Profile says so on older macOS.
+- The button beside the sidebar gear checks for a newer build of the installed
+  channel (nightly, alpha or release) and turns into **Update** when one is
+  out. Settings → Updates shows the installed build, the last check and the
+  newer release. A local build does not check.
 
 ### Benchmarks
 
