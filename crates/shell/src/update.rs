@@ -325,7 +325,8 @@ pub struct Updates {
     /// Where the app replaces itself; `None` when it does not run from its
     /// bundle, and then Update opens the release page.
     pub target: Option<Target>,
-    pub install: Option<Install>,
+    /// The release being installed, and how far it got.
+    installing: Option<(Build, Install)>,
 }
 
 /// What the sidebar's update button shows.
@@ -378,9 +379,9 @@ impl Updates {
         match result {
             Ok(available) => {
                 if available != self.available
-                    && !matches!(self.install, Some(Install::Downloading(..)))
+                    && !matches!(self.install(), Some(Install::Downloading(..)))
                 {
-                    self.install = None;
+                    self.installing = None;
                 }
                 self.available = available;
                 self.last = Some((at, None));
@@ -395,7 +396,7 @@ impl Updates {
     pub fn start_install(&mut self) -> Option<(Release, Download)> {
         if self.target.is_none()
             || matches!(
-                self.install,
+                self.install(),
                 Some(Install::Downloading(..) | Install::Ready(_))
             )
         {
@@ -403,23 +404,39 @@ impl Updates {
         }
         let release = self.available.clone()?;
         let download = release.download.clone()?;
-        self.install = Some(Install::Downloading(0, None));
+        self.installing = Some((release.build.clone(), Install::Downloading(0, None)));
         Some((release, download))
+    }
+
+    /// How far the install got; it is always for [`Updates::available`],
+    /// except while a download outlives a check that found a newer release.
+    pub fn install(&self) -> Option<&Install> {
+        self.installing.as_ref().map(|(_, install)| install)
     }
 
     /// The bytes downloaded so far, while downloading.
     pub fn downloaded(&mut self, done: u64, total: Option<u64>) {
-        if let Some(Install::Downloading(..)) = self.install {
-            self.install = Some(Install::Downloading(done, total));
+        if let Some((_, install @ Install::Downloading(..))) = &mut self.installing {
+            *install = Install::Downloading(done, total);
         }
     }
 
-    /// The new app, or why it could not be downloaded or checked.
-    pub fn finish_install(&mut self, result: Result<std::path::PathBuf, String>) {
-        self.install = Some(match result {
+    /// The new app for `build`, or why it could not be downloaded or
+    /// checked. A result for a release that is no longer the available one
+    /// is dropped, so Restart never installs another release than it names.
+    pub fn finish_install(&mut self, build: &Build, result: Result<std::path::PathBuf, String>) {
+        if !self.installing.as_ref().is_some_and(|(b, _)| b == build) {
+            return;
+        }
+        if !self.available.as_ref().is_some_and(|r| r.build == *build) {
+            self.installing = None;
+            return;
+        }
+        let install = match result {
             Ok(app) => Install::Ready(app),
             Err(error) => Install::Failed(error),
-        });
+        };
+        self.installing = Some((build.clone(), install));
     }
 
     /// The sidebar's button; none for a local build. A failed check shows
@@ -427,23 +444,25 @@ impl Updates {
     /// belong in the settings.
     pub fn button(&self) -> Option<UpdateButton> {
         let installed = self.installed.as_ref()?;
-        let label = self.available.as_ref().map(|r| r.build.label.as_str());
-        Some(match (&self.install, label) {
-            (Some(Install::Ready(_)), Some(label)) => UpdateButton::Restart {
-                tooltip: format!("Restart to update to {label}"),
-            },
-            (Some(Install::Downloading(done, total)), Some(label)) => {
-                let percent = percent(*done, *total);
-                UpdateButton::Downloading {
-                    tooltip: match percent {
-                        Some(percent) => format!("Downloading {label}… {percent}%"),
-                        None => format!("Downloading {label}…"),
-                    },
-                    percent,
+        let installing = self.installing.as_ref();
+        Some(
+            match installing.map(|(build, install)| (build.label.as_str(), install)) {
+                Some((label, Install::Ready(_))) => UpdateButton::Restart {
+                    tooltip: format!("Restart to update to {label}"),
+                },
+                Some((label, Install::Downloading(done, total))) => {
+                    let percent = percent(*done, *total);
+                    UpdateButton::Downloading {
+                        tooltip: match percent {
+                            Some(percent) => format!("Downloading {label}… {percent}%"),
+                            None => format!("Downloading {label}…"),
+                        },
+                        percent,
+                    }
                 }
-            }
-            _ => self.check_button(installed),
-        })
+                _ => self.check_button(installed),
+            },
+        )
     }
 
     fn check_button(&self, installed: &Build) -> UpdateButton {
@@ -788,13 +807,14 @@ mod tests {
                 percent: Some(42)
             })
         );
-        updates.finish_install(Err("offline".to_owned()));
+        let alpha2 = tag("v0.1.0-alpha.2");
+        updates.finish_install(&alpha2, Err("offline".to_owned()));
         assert!(
             matches!(updates.button(), Some(UpdateButton::Update { .. })),
             "a failed install offers Update again"
         );
         assert!(updates.start_install().is_some(), "and tries again");
-        updates.finish_install(Ok("/tmp/new.app".into()));
+        updates.finish_install(&alpha2, Ok("/tmp/new.app".into()));
         let restart = UpdateButton::Restart {
             tooltip: "Restart to update to 0.1.0-alpha.2".to_owned(),
         };
@@ -811,12 +831,39 @@ mod tests {
 
         let newer = Release {
             build: tag("v0.1.0-alpha.3"),
-            ..found
+            ..found.clone()
         };
-        updates.finish(Ok(Some(newer)), now);
+        updates.finish(Ok(Some(newer.clone())), now);
         assert!(
             matches!(updates.button(), Some(UpdateButton::Update { .. })),
             "a newer release drops the older install"
+        );
+
+        // A check that finds alpha.3 while alpha.2 downloads: the button
+        // keeps naming alpha.2, and its finished download is dropped rather
+        // than offered as Restart to alpha.3.
+        let mut updates = Updates::new(Build::installed("0.1.0-alpha.1+633078a"));
+        updates.target = Some(Target {
+            bundle: "/Applications/Clast Browser.app".into(),
+            cache: "/tmp/updates".into(),
+        });
+        updates.start();
+        updates.finish(Ok(Some(found)), now);
+        assert!(updates.start_install().is_some());
+        updates.start();
+        updates.finish(Ok(Some(newer)), now);
+        assert_eq!(
+            updates.button(),
+            Some(UpdateButton::Downloading {
+                tooltip: "Downloading 0.1.0-alpha.2…".to_owned(),
+                percent: None
+            })
+        );
+        updates.finish_install(&alpha2, Ok("/tmp/alpha.2.app".into()));
+        assert_eq!(updates.install(), None);
+        assert_eq!(
+            updates.button().map(|b| matches!(b, UpdateButton::Update { tooltip, .. } if tooltip == "Update to 0.1.0-alpha.3")),
+            Some(true)
         );
         assert_eq!(percent(5, Some(0)), None);
         assert_eq!(percent(150, Some(100)), Some(100));

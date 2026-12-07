@@ -97,11 +97,11 @@ impl Shell {
         // Bytes so far, and the total or `u64::MAX` while unknown.
         let progress = Arc::new([AtomicU64::new(0), AtomicU64::new(u64::MAX)]);
         let reported = progress.clone();
+        let build = release.build.clone();
         let task = cx.background_executor().spawn(async move {
             install::can_replace(&target.bundle)?;
-            // One download at a time: drop older ones.
-            let _ = std::fs::remove_dir_all(&target.cache);
-            let dir = target.cache.join(&release.build.label);
+            install::remove_stale_downloads(&target.cache);
+            let dir = install::download_dir(&target.cache, &release.build.label);
             let zip = update::fetch_app(&download, &dir, &|done, total| {
                 reported[0].store(done, Ordering::Relaxed);
                 reported[1].store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
@@ -118,7 +118,7 @@ impl Shell {
                         .updates
                         .downloaded(done, (total != u64::MAX).then_some(total));
                     cx.notify();
-                    matches!(shell.updates.install, Some(Install::Downloading(..)))
+                    matches!(shell.updates.install(), Some(Install::Downloading(..)))
                 });
                 if !downloading.unwrap_or(false) {
                     break;
@@ -129,7 +129,7 @@ impl Shell {
         cx.spawn(async move |shell, cx| {
             let result = task.await;
             let _ = shell.update(cx, |shell, cx| {
-                shell.updates.finish_install(result);
+                shell.updates.finish_install(&build, result);
                 cx.notify();
             });
         })
@@ -139,18 +139,30 @@ impl Shell {
     /// Hands the checked app to a helper that replaces this one once it
     /// quits and opens it again, then quits.
     fn restart_to_update(&mut self, cx: &mut Context<Self>) {
-        let (Some(Install::Ready(app)), Some(target)) =
-            (&self.updates.install, &self.updates.target)
-        else {
+        let (Some(Install::Ready(app)), Some(target), Some(release)) = (
+            self.updates.install(),
+            &self.updates.target,
+            &self.updates.available,
+        ) else {
             return;
         };
-        let log = target.cache.join("swap.log");
-        match install::can_replace(&target.bundle).and_then(|()| {
-            install::swap_after_exit(std::process::id(), app, &target.bundle, true, &log)
-        }) {
+        let build = release.build.clone();
+        // Its download folder: `<dir>/<zip name>/Clast Browser.app`.
+        let log = app
+            .parent()
+            .map_or_else(|| target.cache.clone(), |dir| dir.to_owned())
+            .join("swap.log");
+        let result = if app.join("Contents/MacOS/clast-browser").is_file() {
+            install::can_replace(&target.bundle).and_then(|()| {
+                install::swap_after_exit(std::process::id(), app, &target.bundle, true, &log)
+            })
+        } else {
+            Err("The downloaded update is gone. Update again.".to_owned())
+        };
+        match result {
             Ok(()) => cx.quit(),
             Err(error) => {
-                self.updates.finish_install(Err(error));
+                self.updates.finish_install(&build, Err(error));
                 cx.notify();
             }
         }
@@ -305,12 +317,12 @@ impl Shell {
         } else {
             "Update downloads and checks it; Restart installs it and opens the browser again."
         };
-        let error = match &updates.install {
+        let error = match updates.install() {
             Some(Install::Failed(error)) => Some(format!("Couldn't update: {error}")),
             _ => None,
         };
         let notes = release.clone();
-        let action = match &updates.install {
+        let action = match updates.install() {
             Some(Install::Downloading(done, total)) => Button::new("update-now")
                 .small()
                 .primary()

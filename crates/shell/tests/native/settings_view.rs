@@ -581,7 +581,8 @@ async fn update_button_follows_the_check(
             tooltip: "Restart to update to 0.1.0-alpha.2".into()
         }
     );
-    let app = cache.join("0.1.0-alpha.2/Clast-Browser-0.1.0-alpha.2-macos-arm64/Clast Browser.app");
+    let app = clast_browser_shell::install::download_dir(&cache, "0.1.0-alpha.2")
+        .join("Clast-Browser-0.1.0-alpha.2-macos-arm64/Clast Browser.app");
     assert!(
         app.join("Contents/MacOS/clast-browser").is_file(),
         "the unpacked app waits in the cache"

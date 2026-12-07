@@ -29,6 +29,46 @@ pub fn cache_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join("Library/Caches/dev.clast.browser/updates"))
 }
 
+/// This process's folder for the download of `label` in `cache`. Each
+/// shell keeps its own, so one shell's update never touches the app
+/// another shell waits to restart into.
+pub fn download_dir(cache: &Path, label: &str) -> PathBuf {
+    cache.join(format!("{label}-{}", std::process::id()))
+}
+
+/// Removes the download folders of processes that ended, and this
+/// process's own earlier ones; those of other running shells stay.
+pub fn remove_stale_downloads(cache: &Path) {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return;
+    };
+    let own = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|name| name.rsplit_once('-'))
+            .and_then(|(_, pid)| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == own || !running(pid) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn running(pid: u32) -> bool {
+    Command::new("/bin/kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 fn run(command: &mut Command, what: &str) -> Result<String, String> {
     let output = command
         .stdin(Stdio::null())
@@ -230,6 +270,31 @@ mod tests {
     }
 
     #[test]
+    fn stale_downloads_go_and_other_shells_keep_theirs() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut ended = Command::new("/usr/bin/true").spawn().unwrap();
+        let ended_pid = ended.id();
+        ended.wait().unwrap();
+        let mut other = Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let ours = download_dir(cache.path(), "0.1.0-alpha.2");
+        assert!(ours.ends_with(format!("0.1.0-alpha.2-{}", std::process::id())));
+        let theirs = cache.path().join(format!("0.1.0-alpha.2-{}", other.id()));
+        let gone = cache.path().join(format!("0.1.0-alpha.1-{ended_pid}"));
+        for dir in [&ours, &theirs, &gone] {
+            std::fs::create_dir_all(dir.join(APP)).unwrap();
+        }
+        std::fs::write(cache.path().join("unrelated"), "").unwrap();
+
+        remove_stale_downloads(cache.path());
+        assert!(!ours.exists(), "this shell's earlier download");
+        assert!(!gone.exists(), "an ended shell's download");
+        assert!(theirs.join(APP).is_dir(), "a running shell keeps its own");
+        assert!(cache.path().join("unrelated").exists());
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    #[test]
     fn the_helper_swaps_the_bundle_after_the_app_exits() {
         let dir = tempfile::tempdir().unwrap();
         let installed = dir.path().join("Applications");
@@ -247,8 +312,9 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(bundle.join("old").exists(), "it waits for the app to exit");
         app.wait().unwrap();
+        // The helper logs its last step, after removing the old copy.
         for _ in 0..100 {
-            if bundle.join("new").exists() {
+            if std::fs::read_to_string(&log).is_ok_and(|log| log.contains("updated")) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
