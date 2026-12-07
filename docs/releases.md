@@ -51,6 +51,17 @@ newest alpha, a release the newest release that is not a prerelease or draft.
 A local build names no channel and does not check. Set
 `CLAST_BROWSER_UPDATE_FEED` to a URL serving the same JSON to test it.
 
+**Update** installs it when the app runs from `Clast Browser.app` and the
+release has the Mac zip and `SHA256SUMS` (`crates/shell/src/install.rs`): it
+downloads the zip to `~/Library/Caches/dev.clast.browser/updates`, checks its
+SHA-256, unpacks it with `ditto -x -k`, and requires `codesign --verify
+--deep --strict` to pass and the new `clast-browser --version` to name the
+release. **Restart to update** then quits the app; a detached helper waits
+for it to exit, swaps the bundle (restoring the old one if the swap fails),
+restarts the Start at login agent if it is on, and opens the app. Its log is `swap.log`
+in that folder. The next connection restarts an idle service of the old
+build. Otherwise **Update** opens the release page.
+
 `<version>` is `[workspace.package] version` in `Cargo.toml`, the only version
 source. Bump it, and add its `CHANGELOG.md` section, by PR before a release
 run; the release notes include the section whose heading starts with

@@ -964,9 +964,7 @@ impl Shell {
             workspace: None,
             preferences,
             drag_window: false,
-            updates: crate::update::Updates::new(crate::update::Build::installed(
-                clast_browser_sdk::BUILD_ID,
-            )),
+            updates: Self::new_updates(),
             _address_events: address_events,
             _address_blur: address_blur,
             _address_value: address_value,

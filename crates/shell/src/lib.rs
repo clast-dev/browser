@@ -6,6 +6,8 @@ pub mod alerts;
 #[cfg(any(target_os = "macos", test))]
 mod drive;
 pub mod history;
+#[cfg(target_os = "macos")]
+pub mod install;
 pub mod instance;
 pub mod launch;
 pub mod login;

@@ -1,22 +1,40 @@
-//! The update check: its button beside the settings gear and the Updates
-//! section (`crate::update`).
+//! The update check and install: its button beside the settings gear and
+//! the Updates section (`crate::update`, `crate::install`).
 
-use std::time::SystemTime;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 use gpui_component::{
     Disableable as _, Icon, Placement, Sizable as _,
     button::{Button, ButtonVariants as _},
+    progress::ProgressCircle,
 };
 use gpui_kit_assets::IconName;
 
 use super::{Shell, card, setting_row};
 use crate::Action;
+use crate::install;
 use crate::macos::theme;
 use crate::settings::Section;
-use crate::update::{self, Build, Release, UpdateButton, Updates};
+use crate::update::{self, Build, Install, Release, Target, UpdateButton, Updates};
+
+/// How often the button redraws a download's progress.
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
 impl Shell {
+    /// The installed build's update state; it installs into the bundle this
+    /// app runs from, if any.
+    pub(in crate::macos) fn new_updates() -> Updates {
+        let mut updates = Updates::new(Build::installed(clast_browser_sdk::BUILD_ID));
+        updates.target = install::running_bundle()
+            .zip(install::cache_dir())
+            .map(|(bundle, cache)| Target { bundle, cache });
+        updates
+    }
+
     /// Checks now, then every [`update::CHECK_EVERY`] while the window lives.
     pub(in crate::macos) fn schedule_update_checks(cx: &mut Context<Self>) {
         cx.spawn(async move |shell, cx| {
@@ -61,12 +79,98 @@ impl Shell {
         }
     }
 
+    /// Downloads, checks and unpacks the release on the background
+    /// executor. An app not run from its bundle, or a release without a Mac
+    /// app, opens the release page instead.
+    fn update_to(&mut self, release: &Release, cx: &mut Context<Self>) {
+        if self.updates.target.is_none() || release.download.is_none() {
+            self.open_release(release, cx);
+            return;
+        }
+        let Some((release, download)) = self.updates.start_install() else {
+            return;
+        };
+        let Some(target) = self.updates.target.clone() else {
+            return;
+        };
+        cx.notify();
+        // Bytes so far, and the total or `u64::MAX` while unknown.
+        let progress = Arc::new([AtomicU64::new(0), AtomicU64::new(u64::MAX)]);
+        let reported = progress.clone();
+        let task = cx.background_executor().spawn(async move {
+            install::can_replace(&target.bundle)?;
+            // One download at a time: drop older ones.
+            let _ = std::fs::remove_dir_all(&target.cache);
+            let dir = target.cache.join(&release.build.label);
+            let zip = update::fetch_app(&download, &dir, &|done, total| {
+                reported[0].store(done, Ordering::Relaxed);
+                reported[1].store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
+            })?;
+            install::unpack(&zip, &release.build)
+        });
+        cx.spawn(async move |shell, cx| {
+            loop {
+                cx.background_executor().timer(PROGRESS_EVERY).await;
+                let done = progress[0].load(Ordering::Relaxed);
+                let total = progress[1].load(Ordering::Relaxed);
+                let downloading = shell.update(cx, |shell, cx| {
+                    shell
+                        .updates
+                        .downloaded(done, (total != u64::MAX).then_some(total));
+                    cx.notify();
+                    matches!(shell.updates.install, Some(Install::Downloading(..)))
+                });
+                if !downloading.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |shell, cx| {
+            let result = task.await;
+            let _ = shell.update(cx, |shell, cx| {
+                shell.updates.finish_install(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Hands the checked app to a helper that replaces this one once it
+    /// quits and opens it again, then quits.
+    fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+        let (Some(Install::Ready(app)), Some(target)) =
+            (&self.updates.install, &self.updates.target)
+        else {
+            return;
+        };
+        let log = target.cache.join("swap.log");
+        match install::can_replace(&target.bundle).and_then(|()| {
+            install::swap_after_exit(std::process::id(), app, &target.bundle, true, &log)
+        }) {
+            Ok(()) => cx.quit(),
+            Err(error) => {
+                self.updates.finish_install(Err(error));
+                cx.notify();
+            }
+        }
+    }
+
     /// Checks as though `build` were installed, for native checks: a test
     /// build names no channel.
     #[doc(hidden)]
     pub fn check_for_updates_as(&mut self, build: &str, cx: &mut Context<Self>) {
+        let target = self.updates.target.take();
         self.updates = Updates::new(Build::installed(build));
+        self.updates.target = target;
         self.check_for_updates(cx);
+    }
+
+    /// Installs updates over `bundle`, downloading into `cache`, for native
+    /// checks: a test build does not run from its bundle.
+    #[doc(hidden)]
+    pub fn install_updates_into(&mut self, bundle: PathBuf, cache: PathBuf) {
+        self.updates.target = Some(Target { bundle, cache });
     }
 
     /// What the update button beside the gear shows, for native checks.
@@ -96,12 +200,26 @@ impl Shell {
                 .icon(Icon::new(IconName::CircleArrowDown).text_color(theme::INFO))
                 .tooltip(tooltip.clone())
                 .accessibility_label(tooltip)
-                .on_click(cx.listener(move |shell, _, _, cx| shell.open_release(&release, cx))),
+                .on_click(cx.listener(move |shell, _, _, cx| shell.update_to(&release, cx))),
+            UpdateButton::Downloading { tooltip, percent } => button
+                .icon(
+                    ProgressCircle::new("update-progress")
+                        .color(theme::INFO)
+                        .loading(percent.is_none())
+                        .value(f32::from(percent.unwrap_or(0))),
+                )
+                .tooltip(tooltip.clone())
+                .accessibility_label(tooltip),
+            UpdateButton::Restart { tooltip } => button
+                .icon(Icon::new(IconName::RotateCw).text_color(theme::INFO))
+                .tooltip(tooltip.clone())
+                .accessibility_label(tooltip)
+                .on_click(cx.listener(|shell, _, _, cx| shell.restart_to_update(cx))),
         })
     }
 
     /// The Updates section: the installed build, the last check, and the
-    /// newer release it found.
+    /// newer release it found with its install.
     pub(super) fn updates_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let updates = &self.updates;
         let Some(installed) = &updates.installed else {
@@ -138,40 +256,10 @@ impl Shell {
             .label("Check now")
             .loading(updates.checking)
             .on_click(cx.listener(|shell, _, _, cx| shell.check_for_updates(cx)));
-        let available = updates.available.clone().map(|release| {
-            let title = format!("{} is available", release.build.label);
-            let notes = release.clone();
-            let controls = div()
-                .flex()
-                .gap_2()
-                .child(
-                    Button::new("release-notes")
-                        .small()
-                        .ghost()
-                        .label("Release notes")
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.open_release(&notes, cx);
-                        })),
-                )
-                .child(
-                    Button::new("update-now")
-                        .small()
-                        .primary()
-                        .icon(IconName::CircleArrowDown)
-                        .label("Update")
-                        .disabled(!self.can_act())
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.open_release(&release, cx);
-                        })),
-                );
-            setting_row(
-                title,
-                Some("Update opens its release page in a new tab.".to_owned()),
-                None,
-                None,
-                controls.into_any_element(),
-            )
-        });
+        let available = updates
+            .available
+            .clone()
+            .map(|release| self.available_row(release, cx));
         card()
             .child(setting_row(
                 "Installed",
@@ -204,6 +292,68 @@ impl Shell {
                     )),
             )
             .into_any_element()
+    }
+
+    /// The newer release: its notes, and Update, its progress or Restart.
+    fn available_row(&self, release: Release, cx: &mut Context<Self>) -> AnyElement {
+        let updates = &self.updates;
+        let title = format!("{} is available", release.build.label);
+        let hint = if updates.target.is_none() {
+            "Update opens its release page: this browser does not run from Clast Browser.app."
+        } else if release.download.is_none() {
+            "It has no Mac app yet; Update opens its release page."
+        } else {
+            "Update downloads and checks it; Restart installs it and opens the browser again."
+        };
+        let error = match &updates.install {
+            Some(Install::Failed(error)) => Some(format!("Couldn't update: {error}")),
+            _ => None,
+        };
+        let notes = release.clone();
+        let action = match &updates.install {
+            Some(Install::Downloading(done, total)) => Button::new("update-now")
+                .small()
+                .primary()
+                .loading(true)
+                .label(match update::percent(*done, *total) {
+                    Some(percent) => format!("Downloading… {percent}%"),
+                    None => "Downloading…".to_owned(),
+                }),
+            Some(Install::Ready(_)) => Button::new("update-now")
+                .small()
+                .primary()
+                .icon(IconName::RotateCw)
+                .label("Restart to update")
+                .on_click(cx.listener(|shell, _, _, cx| shell.restart_to_update(cx))),
+            _ => Button::new("update-now")
+                .small()
+                .primary()
+                .icon(IconName::CircleArrowDown)
+                .label("Update")
+                .disabled(updates.target.is_none() && !self.can_act())
+                .on_click(cx.listener(move |shell, _, _, cx| shell.update_to(&release, cx))),
+        };
+        let controls = div()
+            .flex()
+            .gap_2()
+            .child(
+                Button::new("release-notes")
+                    .small()
+                    .ghost()
+                    .label("Release notes")
+                    .disabled(!self.can_act())
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.open_release(&notes, cx);
+                    })),
+            )
+            .child(action);
+        setting_row(
+            title,
+            Some(hint.to_owned()),
+            None,
+            error,
+            controls.into_any_element(),
+        )
     }
 
     /// Opens the Updates section, for native checks.

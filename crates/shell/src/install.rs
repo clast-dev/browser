@@ -1,0 +1,269 @@
+//! Installs a downloaded update (`crate::update`) over the running app:
+//! unpacks the zip with `ditto` (plain `unzip` drops the extended attributes
+//! a signature needs, `docs/releases.md`), checks the app's signature and
+//! build, and after the app quits, a detached helper swaps the bundle and
+//! opens it again.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::update::Build;
+
+pub const APP: &str = "Clast Browser.app";
+/// The bundle's launch agent label (`scripts/mac-app.sh`).
+const LOGIN_AGENT: &str = "dev.clast.browser.login";
+
+/// The bundle the running executable sits in, `<bundle>/Contents/MacOS/<exe>`;
+/// `None` for a build run from `target/`.
+pub fn running_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let macos = exe.parent()?;
+    let bundle = macos.parent()?.parent()?;
+    (macos.ends_with("Contents/MacOS") && bundle.extension().is_some_and(|ext| ext == "app"))
+        .then(|| bundle.to_owned())
+}
+
+/// Where downloads wait for a restart: the user's caches.
+pub fn cache_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    Some(PathBuf::from(home).join("Library/Caches/dev.clast.browser/updates"))
+}
+
+fn run(command: &mut Command, what: &str) -> Result<String, String> {
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("{what}: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("{what} failed: {}", stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Unpacks `zip` beside it and checks the app inside: a valid signature
+/// over the whole bundle, and a `clast-browser --version` that names
+/// `expected`. Returns the app's path.
+pub fn unpack(zip: &Path, expected: &Build) -> Result<PathBuf, String> {
+    let dir = zip.with_extension("");
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    }
+    run(
+        Command::new("/usr/bin/ditto")
+            .arg("-x")
+            .arg("-k")
+            .arg(zip)
+            .arg(&dir),
+        "Unpacking the update",
+    )?;
+    let app = dir.join(APP);
+    if !app.is_dir() {
+        return Err(format!("The update has no {APP}"));
+    }
+    run(
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&app),
+        "Checking the update's signature",
+    )?;
+    let printed = run(
+        Command::new(app.join("Contents/MacOS/clast-browser")).arg("--version"),
+        "Reading the update's version",
+    )?;
+    if !Build::installed(&printed).is_some_and(|build| build == *expected) {
+        return Err(format!("The update is {printed}, not {}", expected.label));
+    }
+    Ok(app)
+}
+
+/// Waits for `$1` to exit, copies `$2` beside `$3`, swaps it in (putting
+/// the old app back if that fails) and, when `$4` is 1, restarts the login
+/// agent and opens the app.
+const SWAP: &str = r#"
+pid=$1 new=$2 dest=$3 relaunch=$4 agent=$5
+while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+dir=$(dirname "$dest")
+staging="$dir/.Clast Browser.app.updating"
+old="$dir/.Clast Browser.app.old"
+rm -rf "$staging" "$old"
+ditto "$new" "$staging" || exit 1
+mv "$dest" "$old" || { rm -rf "$staging"; exit 1; }
+if ! mv "$staging" "$dest"; then
+  mv "$old" "$dest"
+  exit 1
+fi
+rm -rf "$old"
+echo "updated $dest"
+[ "$relaunch" = 1 ] || exit 0
+launchctl kickstart -k "gui/$(id -u)/$agent" 2>/dev/null
+open "$dest"
+"#;
+
+/// Whether the person may replace `bundle`: its folder takes new entries.
+pub fn can_replace(bundle: &Path) -> Result<(), String> {
+    let dir = bundle.parent().ok_or("The app has no folder")?;
+    let probe = dir.join(".clast-browser-update-probe");
+    std::fs::write(&probe, b"")
+        .and_then(|()| std::fs::remove_file(&probe))
+        .map_err(|error| format!("Cannot replace the app in {}: {error}", dir.display()))
+}
+
+/// Starts the helper that replaces `bundle` with `app` once process `pid`
+/// exits; it outlives this process and logs to `log`. With `relaunch`, it
+/// opens the replaced app.
+pub fn swap_after_exit(
+    pid: u32,
+    app: &Path,
+    bundle: &Path,
+    relaunch: bool,
+    log: &Path,
+) -> Result<(), String> {
+    use std::os::unix::process::CommandExt as _;
+
+    let log = std::fs::File::create(log).map_err(|error| format!("{}: {error}", log.display()))?;
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(SWAP)
+        .arg("clast-browser-update")
+        .arg(pid.to_string())
+        .arg(app)
+        .arg(bundle)
+        .arg(if relaunch { "1" } else { "0" })
+        .arg(LOGIN_AGENT)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().map_err(|error| error.to_string())?)
+        .stderr(log)
+        // Its own process group: quitting the app does not end it.
+        .process_group(0)
+        .spawn()
+        .map(drop)
+        .map_err(|error| format!("Starting the update: {error}"))
+}
+
+/// Builds `<dir>/Clast Browser.app` whose `clast-browser --version` prints
+/// `build`, ad-hoc signed, and zips it as a release does. For tests.
+#[doc(hidden)]
+pub fn fixture_zip(dir: &Path, build: &str, name: &str) -> PathBuf {
+    let app = dir.join(APP);
+    let macos = app.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos).unwrap();
+    std::fs::write(
+        app.join("Contents/Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.clast.browser.fixture</string>
+<key>CFBundleExecutable</key><string>clast-browser</string>
+</dict></plist>
+"#,
+    )
+    .unwrap();
+    let exe = macos.join("clast-browser");
+    std::fs::write(&exe, format!("#!/bin/sh\necho '{build}'\n")).unwrap();
+    run(Command::new("/bin/chmod").arg("755").arg(&exe), "chmod").unwrap();
+    run(
+        Command::new("/usr/bin/codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(&app),
+        "codesign",
+    )
+    .unwrap();
+    let zip = dir.join(name);
+    run(
+        Command::new("/usr/bin/ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .arg(&app)
+            .arg(&zip),
+        "ditto",
+    )
+    .unwrap();
+    zip
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build(id: &str) -> Build {
+        Build::installed(id).unwrap()
+    }
+
+    #[test]
+    fn an_unpacked_update_must_be_signed_and_the_expected_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = fixture_zip(dir.path(), "0.1.0-alpha.2+abc1234", "update.zip");
+        let app = unpack(&zip, &build("0.1.0-alpha.2+abc1234")).unwrap();
+        assert!(app.ends_with("update/Clast Browser.app"));
+        // Unpacking again replaces the first copy.
+        unpack(&zip, &build("0.1.0-alpha.2+abc1234")).unwrap();
+
+        let error = unpack(&zip, &build("0.1.0-alpha.3+abc1234")).unwrap_err();
+        assert_eq!(
+            error,
+            "The update is 0.1.0-alpha.2+abc1234, not 0.1.0-alpha.3"
+        );
+
+        // A file changed after signing breaks the signature.
+        let other = tempfile::tempdir().unwrap();
+        let app = other.path().join(APP);
+        fixture_zip(other.path(), "0.1.0-alpha.2+abc1234", "unused.zip");
+        std::fs::write(
+            app.join("Contents/MacOS/clast-browser"),
+            "#!/bin/sh\necho evil\n",
+        )
+        .unwrap();
+        let tampered = other.path().join("tampered.zip");
+        run(
+            Command::new("/usr/bin/ditto")
+                .args(["-c", "-k", "--keepParent"])
+                .arg(&app)
+                .arg(&tampered),
+            "ditto",
+        )
+        .unwrap();
+        let error = unpack(&tampered, &build("0.1.0-alpha.2+abc1234")).unwrap_err();
+        assert!(
+            error.starts_with("Checking the update's signature failed"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_helper_swaps_the_bundle_after_the_app_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("Applications");
+        std::fs::create_dir_all(installed.join(APP)).unwrap();
+        std::fs::write(installed.join(APP).join("old"), "").unwrap();
+        let bundle = installed.join(APP);
+        let update = dir.path().join("update");
+        std::fs::create_dir_all(update.join(APP)).unwrap();
+        std::fs::write(update.join(APP).join("new"), "").unwrap();
+        can_replace(&bundle).unwrap();
+
+        let mut app = Command::new("/bin/sleep").arg("1").spawn().unwrap();
+        let log = dir.path().join("swap.log");
+        swap_after_exit(app.id(), &update.join(APP), &bundle, false, &log).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(bundle.join("old").exists(), "it waits for the app to exit");
+        app.wait().unwrap();
+        for _ in 0..100 {
+            if bundle.join("new").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            bundle.join("new").exists(),
+            "{}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        assert!(!bundle.join("old").exists());
+        let left: Vec<_> = std::fs::read_dir(&installed)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, [APP], "no staging copy is left behind");
+    }
+}
