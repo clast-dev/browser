@@ -1,6 +1,7 @@
 //! #27: the settings gear stays at the sidebar's foot however many tabs it
 //! lists and however narrow it is, and an agent-cursor value changed in the
-//! view reaches the next cursor without a restart.
+//! view reaches the next cursor without a restart. #184: the update button
+//! beside the gear follows the update check.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -8,6 +9,7 @@ use std::time::Duration;
 
 use clast_browser_sdk::{Client, Gesture, Origin, Snapshot, Tab, Unit};
 use clast_browser_shell::agents::{Action, Agent, Status};
+use clast_browser_shell::update::UpdateButton;
 use clast_browser_shell::{AGENT_CURSOR_FILE, Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, Window, WindowHandle};
 use gpui_component::Root;
@@ -63,8 +65,9 @@ async fn delay(cx: &mut AsyncApp, time: Duration) {
     cx.background_executor().timer(time).await;
 }
 
-/// A click at `(x, y)` points from the view's top-left corner.
-fn click(view: &NSView, x: f64, y: f64) {
+/// A mouse event of `kind` at `(x, y)` points from the view's top-left
+/// corner; a button event holds the button.
+fn mouse(view: &NSView, kind: NSEventType, x: f64, y: f64) {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     let window = view.window().unwrap();
     let y = if view.isFlipped() {
@@ -73,13 +76,22 @@ fn click(view: &NSView, x: f64, y: f64) {
         view.bounds().size.height - y
     };
     let point = view.convertPoint_toView(NSPoint::new(x, y), None);
-    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
-        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            kind, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 1, 1, 1.,
-        )
-        .unwrap();
-        app.sendEvent(&event);
-    }
+    let pressure = if kind == NSEventType::MouseMoved {
+        0.
+    } else {
+        1.
+    };
+    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        kind, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 1, 1, pressure,
+    )
+    .unwrap();
+    app.sendEvent(&event);
+}
+
+/// A click at `(x, y)` points from the view's top-left corner.
+fn click(view: &NSView, x: f64, y: f64) {
+    mouse(view, NSEventType::LeftMouseDown, x, y);
+    mouse(view, NSEventType::LeftMouseUp, x, y);
 }
 
 /// A left-button drag in `view`'s points, as AppKit delivers one.
@@ -333,6 +345,195 @@ async fn check_settings_view(
         runtime,
     )
     .await;
+
+    update_button_follows_the_check(cx, window, &chrome, &shell).await;
+}
+
+/// Serves a releases list at `/releases`, 404 at `/missing`, and a page
+/// for every other path, until the test ends. Returns its origin.
+fn serve_release_feed() -> String {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let release = |tag: &str, prerelease: bool| {
+        format!(
+            r#"{{"tag_name":"{tag}","draft":false,"prerelease":{prerelease},"html_url":"{origin}/release/{tag}"}}"#
+        )
+    };
+    let feed = format!(
+        "[{},{},{}]",
+        release("v0.1.0-alpha.2", true),
+        release("v0.1.0-nightly.20261207.abc1234", true),
+        release("v0.1.0-alpha.1", true),
+    );
+    let answer = |mut stream: std::net::TcpStream, feed: &str| {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request = String::new();
+        let _ = reader.read_line(&mut request);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 2 {
+            line.clear();
+        }
+        let path = request.split(' ').nth(1).unwrap_or("/");
+        let (status, kind, body) = match path {
+            "/releases" => ("200 OK", "application/json", feed.to_owned()),
+            "/missing" => (
+                "404 Not Found",
+                "application/json",
+                r#"{"message":"Not Found"}"#.to_owned(),
+            ),
+            _ => (
+                "200 OK",
+                "text/html",
+                format!("<title>Release</title><h1>Release {path}</h1>"),
+            ),
+        };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    };
+    let feed = std::sync::Arc::new(feed);
+    // A connection each: an engine's idle preconnect must not hold the rest.
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let feed = feed.clone();
+            std::thread::spawn(move || answer(stream, &feed));
+        }
+    });
+    origin
+}
+
+/// Checks as `build` against the feed at `url` and waits for the result.
+async fn check_as(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    url: &str,
+    build: &str,
+) -> UpdateButton {
+    // SAFETY: the shell reads it only on the check it starts below.
+    unsafe { std::env::set_var(clast_browser_shell::update::FEED_ENV, url) };
+    let started = window
+        .update(cx, |_, _, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.check_for_updates_as(build, cx);
+                shell.update_button_state()
+            })
+        })
+        .unwrap();
+    assert_eq!(started, Some(UpdateButton::Checking), "{build}");
+    wait_for(cx, &format!("the check as {build}"), |cx| {
+        cx.read_entity(shell, |shell, _| shell.update_button_state())
+            .filter(|state| *state != UpdateButton::Checking)
+    })
+    .await
+}
+
+/// The button beside the gear checks, says when the build is current, and
+/// turns into Update when the channel has a newer build, which opens its
+/// release page in a new tab. A failed check leaves it on Check.
+async fn update_button_follows_the_check(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    chrome: &NSView,
+    shell: &Entity<Shell>,
+) {
+    let native = chrome.window().unwrap();
+    let origin = serve_release_feed();
+    let feed = format!("{origin}/releases");
+    assert_eq!(
+        cx.read_entity(shell, |shell, _| shell.update_button_state()),
+        None,
+        "a local test build shows no update button"
+    );
+
+    let failed = check_as(
+        cx,
+        window,
+        shell,
+        &format!("{origin}/missing"),
+        "0.1.0-alpha.1+633078a",
+    )
+    .await;
+    assert_eq!(
+        failed,
+        UpdateButton::Check {
+            tooltip: "Check for updates".into()
+        },
+        "a failed check stays out of the sidebar"
+    );
+    capture(cx, &native, "update-idle-sidebar").await;
+    toggle_sidebar(&native);
+    wait_for(cx, "the rail", |cx| {
+        cx.read_entity(shell, |shell, _| shell.sidebar_is_collapsed())
+            .then_some(())
+    })
+    .await;
+    capture(cx, &native, "update-idle-rail").await;
+    toggle_sidebar(&native);
+    window
+        .update(cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.show_updates(window, cx))
+        })
+        .unwrap();
+    capture(cx, &native, "settings-updates-failed").await;
+
+    let current = check_as(cx, window, shell, &feed, "0.1.0-alpha.2+633078a").await;
+    assert_eq!(
+        current,
+        UpdateButton::Check {
+            tooltip: "Up to date · 0.1.0-alpha.2".into()
+        },
+        "an alpha is not offered the newer nightly"
+    );
+    capture(cx, &native, "settings-updates-current").await;
+
+    let available = check_as(cx, window, shell, &feed, "0.1.0-alpha.1+633078a").await;
+    let UpdateButton::Update { tooltip, release } = available else {
+        panic!("alpha.1 is offered alpha.2, got {available:?}");
+    };
+    assert_eq!(tooltip, "Update to 0.1.0-alpha.2");
+    capture(cx, &native, "settings-updates-available").await;
+    let foot = chrome.bounds().size.height - GEAR_FROM_BOTTOM;
+    click(chrome, SIDEBAR_WIDTH / 2., foot);
+    wait_for(cx, "the gear to return to the tabs", |cx| {
+        (!settings_open(cx, shell)).then_some(())
+    })
+    .await;
+    capture(cx, &native, "update-available-sidebar").await;
+    toggle_sidebar(&native);
+    wait_for(cx, "the rail", |cx| {
+        cx.read_entity(shell, |shell, _| shell.sidebar_is_collapsed())
+            .then_some(())
+    })
+    .await;
+    capture(cx, &native, "update-available-rail").await;
+
+    // The rail's update button sits right above the gear. The pointer
+    // reaches it first, as a person's does.
+    let tabs = tab_count(cx, shell);
+    mouse(chrome, NSEventType::MouseMoved, RAIL / 2., foot - 36.);
+    delay(cx, Duration::from_millis(300)).await;
+    click(chrome, RAIL / 2., foot - 36.);
+    wait_for(cx, "Update to open the release page in a new tab", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let frame = shell.frame();
+            (frame.tabs().len() == tabs + 1
+                && frame.active().is_some_and(|tab| tab.url == release.page))
+            .then_some(())
+        })
+    })
+    .await;
+    toggle_sidebar(&native);
+    wait_for(cx, "the sidebar to expand again", |cx| {
+        (!cx.read_entity(shell, |shell, _| shell.sidebar_is_collapsed())).then_some(())
+    })
+    .await;
+    capture(cx, &native, "update-release-page").await;
+    println!("ok update_button_follows_the_check");
 }
 
 /// A stand-in `claude` keeping one entry in `$CLAST_STUB_DIR`, printing

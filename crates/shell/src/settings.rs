@@ -24,10 +24,11 @@ pub enum Section {
     Profile,
     Passwords,
     Import,
+    Updates,
 }
 
 impl Section {
-    pub const ALL: [Section; 11] = [
+    pub const ALL: [Section; 12] = [
         Section::Tabs,
         Section::Sessions,
         Section::Agents,
@@ -39,6 +40,7 @@ impl Section {
         Section::Profile,
         Section::Passwords,
         Section::Import,
+        Section::Updates,
     ];
 
     pub fn label(self) -> &'static str {
@@ -54,6 +56,7 @@ impl Section {
             Section::Profile => "Profile",
             Section::Passwords => "Passwords",
             Section::Import => "Import",
+            Section::Updates => "Updates",
         }
     }
 
@@ -78,6 +81,7 @@ impl Section {
                 "Logins the browser saved for sites, kept in your macOS Keychain. Showing a password asks macOS to confirm it's you."
             }
             Section::Import => "Bring cookies and saved passwords from another browser.",
+            Section::Updates => "Whether a newer build of this browser's channel is out.",
         }
     }
 
@@ -106,7 +110,11 @@ impl Section {
             Section::NewTab => &[Key::ScanPorts, Key::PortRange],
             Section::Search => &[Key::SearchEngine],
             Section::Service => &[Key::ServiceExitIdleAfter],
-            Section::AgentCursor | Section::Profile | Section::Passwords | Section::Import => &[],
+            Section::AgentCursor
+            | Section::Profile
+            | Section::Passwords
+            | Section::Import
+            | Section::Updates => &[],
         }
     }
 }

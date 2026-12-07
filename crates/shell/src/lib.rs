@@ -25,6 +25,7 @@ pub use macos::{
 mod sleep;
 pub mod status;
 pub mod suggest;
+pub mod update;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -43,6 +44,8 @@ use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 #[derive(Debug)]
 pub enum Action {
     Open,
+    /// Opens a tab on this address and shows it.
+    OpenUrl(String),
     Select(Tab),
     Wake(Tab),
     Close(Tab),
@@ -433,10 +436,16 @@ impl Session {
     }
 
     pub async fn act(&mut self, action: Action) -> std::result::Result<(), ActionError> {
-        let active_may_change =
-            matches!(action, Action::Open | Action::Select(_) | Action::Close(_));
+        let active_may_change = matches!(
+            action,
+            Action::Open | Action::OpenUrl(_) | Action::Select(_) | Action::Close(_)
+        );
         match action {
-            Action::Open => {
+            Action::Open | Action::OpenUrl(_) => {
+                let load = match &action {
+                    Action::OpenUrl(address) => Some(navigation_url(address)?),
+                    _ => None,
+                };
                 let tab = match self.requests.open_tab(None).await {
                     // The first call after a crash can be the workspace's
                     // crash receipt. The service accepts a new tab after it.
@@ -446,8 +455,11 @@ impl Session {
                     result => result?,
                 };
                 self.frame.opened(tab.clone());
-                self.frame.active = Some(tab);
-                self.refresh_dev_servers();
+                self.frame.active = Some(tab.clone());
+                match load {
+                    Some(url) => self.start_load(tab, Navigation::Submit(url)).await?,
+                    None => self.refresh_dev_servers(),
+                }
             }
             Action::Select(tab) => {
                 // Selection is local to the window. Confirm the tab still

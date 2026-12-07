@@ -109,6 +109,7 @@ gpui_kit_assets::icon_assets!(
     [
         Activity,
         Bot,
+        CircleArrowDown,
         Download,
         Hand,
         KeyRound,
@@ -514,7 +515,10 @@ async fn drive(
                         }
                     };
                     let selected_from_chrome = matches!(action, Action::Select(_));
-                    if matches!(action, Action::Select(_) | Action::Open | Action::Close(_)) {
+                    if matches!(
+                        action,
+                        Action::Select(_) | Action::Open | Action::OpenUrl(_) | Action::Close(_)
+                    ) {
                         sweep = None;
                     }
                     let error = match session.act(action).await {
@@ -786,6 +790,8 @@ pub struct Shell {
     /// The pointer's x and the width when a sidebar resize started.
     sidebar_resize: Option<(gpui::Pixels, f32)>,
     drag_window: bool,
+    /// The update check beside the settings gear.
+    updates: crate::update::Updates,
     _address_events: Subscription,
     _address_blur: Subscription,
     _address_value: Subscription,
@@ -894,6 +900,7 @@ impl Shell {
             }
         })
         .detach();
+        Self::schedule_update_checks(cx);
         let cursor_settings = preferences
             .as_deref()
             .map(|dir| dir.join(AGENT_CURSOR_FILE));
@@ -957,6 +964,9 @@ impl Shell {
             workspace: None,
             preferences,
             drag_window: false,
+            updates: crate::update::Updates::new(crate::update::Build::installed(
+                clast_browser_sdk::BUILD_ID,
+            )),
             _address_events: address_events,
             _address_blur: address_blur,
             _address_value: address_value,

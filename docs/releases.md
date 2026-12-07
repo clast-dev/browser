@@ -44,6 +44,13 @@ Nightly and alpha apps are ad-hoc signed, so Gatekeeper blocks them on first
 open; the release notes give the `xattr` step to run them anyway. Older
 `v0.1.0-preview.<sha>` prereleases came from a channel the alphas replaced.
 
+The Mac app checks this repository's releases when a window opens, every 6
+hours and on request (`crates/shell/src/update.rs`). It offers only a newer
+build of its own channel: a nightly the newest nightly by date, an alpha the
+newest alpha, a release the newest release that is not a prerelease or draft.
+A local build names no channel and does not check. Set
+`CLAST_BROWSER_UPDATE_FEED` to a URL serving the same JSON to test it.
+
 `<version>` is `[workspace.package] version` in `Cargo.toml`, the only version
 source. Bump it, and add its `CHANGELOG.md` section, by PR before a release
 run; the release notes include the section whose heading starts with
