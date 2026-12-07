@@ -30,6 +30,7 @@ mod import;
 mod passwords;
 mod updates;
 pub(super) use import::ImportProgress;
+pub(super) use updates::app_updates;
 
 /// How often an open view looks for hand edits to the files.
 const POLL: Duration = Duration::from_secs(1);

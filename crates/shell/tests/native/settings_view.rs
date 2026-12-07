@@ -349,25 +349,45 @@ async fn check_settings_view(
     update_button_follows_the_check(cx, window, &chrome, &shell).await;
 }
 
-/// Serves a releases list at `/releases`, 404 at `/missing`, and a page
-/// for every other path, until the test ends. Returns its origin.
-fn serve_release_feed() -> String {
+/// Serves a releases list at `/releases` whose alpha.2 has a Mac app (a
+/// signed fixture built in `dir`) and its `SHA256SUMS` under `/assets/`,
+/// 404 at `/missing`, and a page for every other path, until the test
+/// ends. Returns its origin.
+fn serve_release_feed(dir: &std::path::Path) -> String {
+    use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let release = |tag: &str, prerelease: bool| {
+    let name = clast_browser_shell::update::mac_asset("0.1.0-alpha.2");
+    let zip = clast_browser_shell::install::fixture_zip(dir, "0.1.0-alpha.2+abc1234", &name);
+    let sums = std::process::Command::new("/usr/bin/shasum")
+        .args(["-a", "256"])
+        .arg(&name)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(sums.status.success());
+    let mut files = HashMap::new();
+    files.insert(format!("/assets/{name}"), std::fs::read(&zip).unwrap());
+    files.insert("/assets/SHA256SUMS".to_owned(), sums.stdout);
+    let asset = |name: &str| {
+        format!(r#"{{"name":"{name}","browser_download_url":"{origin}/assets/{name}"}}"#)
+    };
+    let release = |tag: &str, assets: &[String]| {
         format!(
-            r#"{{"tag_name":"{tag}","draft":false,"prerelease":{prerelease},"html_url":"{origin}/release/{tag}"}}"#
+            r#"{{"tag_name":"{tag}","draft":false,"prerelease":true,"html_url":"{origin}/release/{tag}","assets":[{}]}}"#,
+            assets.join(",")
         )
     };
     let feed = format!(
         "[{},{},{}]",
-        release("v0.1.0-alpha.2", true),
-        release("v0.1.0-nightly.20261207.abc1234", true),
-        release("v0.1.0-alpha.1", true),
+        release("v0.1.0-alpha.2", &[asset(&name), asset("SHA256SUMS")]),
+        release("v0.1.0-nightly.20261207.abc1234", &[]),
+        release("v0.1.0-alpha.1", &[]),
     );
-    let answer = |mut stream: std::net::TcpStream, feed: &str| {
+    files.insert("/releases".to_owned(), feed.into_bytes());
+    let answer = |mut stream: std::net::TcpStream, files: &HashMap<String, Vec<u8>>| {
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut request = String::new();
         let _ = reader.read_line(&mut request);
@@ -376,31 +396,32 @@ fn serve_release_feed() -> String {
             line.clear();
         }
         let path = request.split(' ').nth(1).unwrap_or("/");
-        let (status, kind, body) = match path {
-            "/releases" => ("200 OK", "application/json", feed.to_owned()),
-            "/missing" => (
+        let page;
+        let (status, kind, body) = match (path, files.get(path)) {
+            ("/missing", _) => (
                 "404 Not Found",
                 "application/json",
-                r#"{"message":"Not Found"}"#.to_owned(),
+                &br#"{"message":"Not Found"}"#[..],
             ),
-            _ => (
-                "200 OK",
-                "text/html",
-                format!("<title>Release</title><h1>Release {path}</h1>"),
-            ),
+            (_, Some(file)) => ("200 OK", "application/octet-stream", &file[..]),
+            _ => {
+                page = format!("<title>Release</title><h1>Release {path}</h1>");
+                ("200 OK", "text/html", page.as_bytes())
+            }
         };
         let _ = write!(
             stream,
-            "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
             body.len()
         );
+        let _ = stream.write_all(body);
     };
-    let feed = std::sync::Arc::new(feed);
+    let files = std::sync::Arc::new(files);
     // A connection each: an engine's idle preconnect must not hold the rest.
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let feed = feed.clone();
-            std::thread::spawn(move || answer(stream, &feed));
+            let files = files.clone();
+            std::thread::spawn(move || answer(stream, &files));
         }
     });
     origin
@@ -420,13 +441,13 @@ async fn check_as(
         .update(cx, |_, _, cx| {
             shell.update(cx, |shell, cx| {
                 shell.check_for_updates_as(build, cx);
-                shell.update_button_state()
+                shell.update_button_state(cx)
             })
         })
         .unwrap();
     assert_eq!(started, Some(UpdateButton::Checking), "{build}");
     wait_for(cx, &format!("the check as {build}"), |cx| {
-        cx.read_entity(shell, |shell, _| shell.update_button_state())
+        cx.read_entity(shell, |shell, cx| shell.update_button_state(cx))
             .filter(|state| *state != UpdateButton::Checking)
     })
     .await
@@ -442,10 +463,11 @@ async fn update_button_follows_the_check(
     shell: &Entity<Shell>,
 ) {
     let native = chrome.window().unwrap();
-    let origin = serve_release_feed();
+    let fixtures = tempfile::tempdir().unwrap();
+    let origin = serve_release_feed(fixtures.path());
     let feed = format!("{origin}/releases");
     assert_eq!(
-        cx.read_entity(shell, |shell, _| shell.update_button_state()),
+        cx.read_entity(shell, |shell, cx| shell.update_button_state(cx)),
         None,
         "a local test build shows no update button"
     );
@@ -534,6 +556,53 @@ async fn update_button_follows_the_check(
     .await;
     capture(cx, &native, "update-release-page").await;
     println!("ok update_button_follows_the_check");
+
+    // Run from an app bundle, Update downloads, checks and unpacks the
+    // release, then offers Restart.
+    let installed = tempfile::tempdir().unwrap();
+    let bundle = installed.path().join(clast_browser_shell::install::APP);
+    std::fs::create_dir_all(&bundle).unwrap();
+    let cache = installed.path().join("cache");
+    cx.update_entity(shell, |shell, cx| {
+        shell.install_updates_into(bundle.clone(), cache.clone(), cx);
+    });
+    let x = NARROWEST - 18.;
+    mouse(chrome, NSEventType::MouseMoved, x, foot);
+    delay(cx, Duration::from_millis(300)).await;
+    click(chrome, x, foot);
+    let restart = wait_for(cx, "Update to download and unpack the release", |cx| {
+        cx.read_entity(shell, |shell, cx| shell.update_button_state(cx))
+            .filter(|state| !matches!(state, UpdateButton::Downloading { .. }))
+    })
+    .await;
+    assert_eq!(
+        restart,
+        UpdateButton::Restart {
+            tooltip: "Restart to update to 0.1.0-alpha.2".into()
+        }
+    );
+    let app = clast_browser_shell::install::download_dir(&cache, "0.1.0-alpha.2")
+        .join("Clast-Browser-0.1.0-alpha.2-macos-arm64/Clast Browser.app");
+    assert!(
+        app.join("Contents/MacOS/clast-browser").is_file(),
+        "the unpacked app waits in the cache"
+    );
+    capture(cx, &native, "update-restart-sidebar").await;
+    toggle_sidebar(&native);
+    wait_for(cx, "the rail", |cx| {
+        cx.read_entity(shell, |shell, _| shell.sidebar_is_collapsed())
+            .then_some(())
+    })
+    .await;
+    capture(cx, &native, "update-restart-rail").await;
+    toggle_sidebar(&native);
+    window
+        .update(cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.show_updates(window, cx))
+        })
+        .unwrap();
+    capture(cx, &native, "settings-updates-restart").await;
+    println!("ok update_downloads_and_waits_for_restart");
 }
 
 /// A stand-in `claude` keeping one entry in `$CLAST_STUB_DIR`, printing

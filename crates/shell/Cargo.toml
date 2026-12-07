@@ -13,6 +13,7 @@ clast-browser-cursor.workspace = true
 clast-browser-import.workspace = true
 clast-browser-sdk.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 ureq.workspace = true

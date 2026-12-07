@@ -16,7 +16,10 @@ pub const FEED_ENV: &str = "CLAST_BROWSER_UPDATE_FEED";
 /// How often a running window checks again.
 pub const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_FEED_BYTES: u64 = 4 << 20;
+const MAX_SUMS_BYTES: u64 = 64 << 10;
+const MAX_APP_BYTES: u64 = 2 << 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {
@@ -119,6 +122,37 @@ fn number(text: &str) -> Option<u64> {
 pub struct Release {
     pub build: Build,
     pub page: String,
+    /// Its Mac app and checksums, when it has both.
+    pub download: Option<Download>,
+}
+
+/// Where a release's Mac app and its `SHA256SUMS` download from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Download {
+    /// The zip's asset name, as `SHA256SUMS` lists it.
+    pub name: String,
+    pub zip: String,
+    pub sums: String,
+}
+
+/// The Mac app's asset name for a release label (`docs/releases.md`).
+pub fn mac_asset(label: &str) -> String {
+    format!("Clast-Browser-{label}-macos-arm64.zip")
+}
+
+fn download(release: &Value, label: &str) -> Option<Download> {
+    let name = mac_asset(label);
+    let url = |wanted: &str| {
+        release["assets"].as_array()?.iter().find_map(|asset| {
+            (asset["name"].as_str()? == wanted)
+                .then(|| asset["browser_download_url"].as_str().map(str::to_owned))?
+        })
+    };
+    Some(Download {
+        zip: url(&name)?,
+        sums: url("SHA256SUMS")?,
+        name,
+    })
 }
 
 /// The newest published release of `channel` in a GitHub releases list.
@@ -135,7 +169,12 @@ pub fn newest(feed: &str, channel: Channel) -> Result<Option<Release>, String> {
         .filter_map(|release| {
             let build = Build::from_tag(release["tag_name"].as_str()?)?;
             let page = release["html_url"].as_str()?.to_owned();
-            (build.channel == channel).then_some(Release { build, page })
+            let download = download(release, &build.label);
+            (build.channel == channel).then_some(Release {
+                build,
+                page,
+                download,
+            })
         })
         .max_by(|a, b| a.build.rank.cmp(&b.build.rank)))
 }
@@ -172,6 +211,107 @@ pub fn check(installed: &Build, url: &str) -> Result<Option<Release>, String> {
     Ok(newest(&feed, installed.channel)?.filter(|release| release.build.newer_than(installed)))
 }
 
+/// The SHA-256 that `sums` lists for `name`, in the format `shasum -a 256`
+/// writes: `<hex>  <name>`, or `<hex> *<name>` for binary mode.
+pub fn listed_sum(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (hash, file) = line.split_once(' ')?;
+        let file = file.strip_prefix([' ', '*'])?;
+        (file == name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// Downloads a release's Mac app into `dir` and checks it against the
+/// release's `SHA256SUMS`, reporting the bytes so far and the total, when
+/// known, to `progress`. Returns the zip's path. Blocks: run it off the UI
+/// thread.
+pub fn fetch_app(
+    download: &Download,
+    dir: &std::path::Path,
+    progress: &dyn Fn(u64, Option<u64>),
+) -> Result<std::path::PathBuf, String> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Read as _, Write as _};
+
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(TIMEOUT))
+        .timeout_recv_response(Some(TIMEOUT))
+        .timeout_global(Some(DOWNLOAD_TIMEOUT))
+        .build()
+        .into();
+    let get = |url: &str, what: &str| {
+        agent.get(url).call().map_err(|error| match error {
+            ureq::Error::StatusCode(code) => format!("{what} answered HTTP {code}"),
+            error => format!("{what}: {error}"),
+        })
+    };
+    let sums = get(&download.sums, "SHA256SUMS")?
+        .into_body()
+        .with_config()
+        .limit(MAX_SUMS_BYTES)
+        .read_to_string()
+        .map_err(|error| format!("SHA256SUMS: {error}"))?;
+    let want = listed_sum(&sums, &download.name)
+        .ok_or_else(|| format!("SHA256SUMS does not list {}", download.name))?;
+    let reply = get(&download.zip, &download.name)?;
+    let total = reply.body().content_length();
+    let mut body = reply
+        .into_body()
+        .into_with_config()
+        .limit(MAX_APP_BYTES)
+        .reader();
+    let io = |error: std::io::Error| format!("{}: {error}", download.name);
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let zip = dir.join(&download.name);
+    let part = dir.join(format!("{}.part", download.name));
+    let mut file = std::fs::File::create(&part).map_err(io)?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 << 10];
+    let mut done = 0;
+    loop {
+        let read = body.read(&mut buffer).map_err(io)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+        file.write_all(&buffer[..read]).map_err(io)?;
+        done += read as u64;
+        progress(done, total);
+    }
+    drop(file);
+    let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if got != want {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("{} does not match SHA256SUMS", download.name));
+    }
+    std::fs::rename(&part, &zip).map_err(io)?;
+    Ok(zip)
+}
+
+/// A download's progress in whole percent, when its size is known.
+pub fn percent(done: u64, total: Option<u64>) -> Option<u8> {
+    let total = total.filter(|&total| total > 0)?;
+    Some((done.min(total) * 100 / total) as u8)
+}
+
+/// The app bundle an install replaces, and where its download waits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub bundle: std::path::PathBuf,
+    pub cache: std::path::PathBuf,
+}
+
+/// Installing the update a check found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Install {
+    /// The bytes so far and the total, when the server sent it.
+    Downloading(u64, Option<u64>),
+    /// The new app, unpacked and checked, waiting for a restart.
+    Ready(std::path::PathBuf),
+    Failed(String),
+}
+
 /// The update check's state, which the sidebar and the settings show.
 #[derive(Clone, Debug, Default)]
 pub struct Updates {
@@ -182,6 +322,11 @@ pub struct Updates {
     pub last: Option<(SystemTime, Option<String>)>,
     /// The newer release the last successful check found.
     pub available: Option<Release>,
+    /// Where the app replaces itself; `None` when it does not run from its
+    /// bundle, and then Update opens the release page.
+    pub target: Option<Target>,
+    /// The release being installed, and how far it got.
+    installing: Option<(Build, Install)>,
 }
 
 /// What the sidebar's update button shows.
@@ -196,6 +341,14 @@ pub enum UpdateButton {
     Update {
         tooltip: String,
         release: Release,
+    },
+    Downloading {
+        tooltip: String,
+        percent: Option<u8>,
+    },
+    /// Quits, replaces the app and opens it again on click.
+    Restart {
+        tooltip: String,
     },
 }
 
@@ -219,11 +372,17 @@ impl Updates {
     }
 
     /// Records a check's result. A failure keeps the update an earlier
-    /// check found.
+    /// check found. A newer release drops an install of the older one,
+    /// unless it is downloading.
     pub fn finish(&mut self, result: Result<Option<Release>, String>, at: SystemTime) {
         self.checking = false;
         match result {
             Ok(available) => {
+                if available != self.available
+                    && !matches!(self.install(), Some(Install::Downloading(..)))
+                {
+                    self.installing = None;
+                }
                 self.available = available;
                 self.last = Some((at, None));
             }
@@ -231,11 +390,83 @@ impl Updates {
         }
     }
 
+    /// Marks the install of the available release as started and returns
+    /// where to download it from; `None` when the app cannot install it
+    /// (then Update opens its page) or an install is under way or done.
+    pub fn start_install(&mut self) -> Option<(Release, Download)> {
+        if self.target.is_none()
+            || matches!(
+                self.install(),
+                Some(Install::Downloading(..) | Install::Ready(_))
+            )
+        {
+            return None;
+        }
+        let release = self.available.clone()?;
+        let download = release.download.clone()?;
+        self.installing = Some((release.build.clone(), Install::Downloading(0, None)));
+        Some((release, download))
+    }
+
+    /// How far the install got; it is always for [`Updates::available`],
+    /// except while a download outlives a check that found a newer release.
+    pub fn install(&self) -> Option<&Install> {
+        self.installing.as_ref().map(|(_, install)| install)
+    }
+
+    /// The bytes downloaded so far, while downloading.
+    pub fn downloaded(&mut self, done: u64, total: Option<u64>) {
+        if let Some((_, install @ Install::Downloading(..))) = &mut self.installing {
+            *install = Install::Downloading(done, total);
+        }
+    }
+
+    /// The new app for `build`, or why it could not be downloaded or
+    /// checked. A result for a release that is no longer the available one
+    /// is dropped, so Restart never installs another release than it names.
+    pub fn finish_install(&mut self, build: &Build, result: Result<std::path::PathBuf, String>) {
+        if !self.installing.as_ref().is_some_and(|(b, _)| b == build) {
+            return;
+        }
+        if !self.available.as_ref().is_some_and(|r| r.build == *build) {
+            self.installing = None;
+            return;
+        }
+        let install = match result {
+            Ok(app) => Install::Ready(app),
+            Err(error) => Install::Failed(error),
+        };
+        self.installing = Some((build.clone(), install));
+    }
+
     /// The sidebar's button; none for a local build. A failed check shows
-    /// as never checked: errors belong in the settings.
+    /// as never checked, and a failed install as Update again: errors
+    /// belong in the settings.
     pub fn button(&self) -> Option<UpdateButton> {
         let installed = self.installed.as_ref()?;
-        Some(if self.checking {
+        let installing = self.installing.as_ref();
+        Some(
+            match installing.map(|(build, install)| (build.label.as_str(), install)) {
+                Some((label, Install::Ready(_))) => UpdateButton::Restart {
+                    tooltip: format!("Restart to update to {label}"),
+                },
+                Some((label, Install::Downloading(done, total))) => {
+                    let percent = percent(*done, *total);
+                    UpdateButton::Downloading {
+                        tooltip: match percent {
+                            Some(percent) => format!("Downloading {label}… {percent}%"),
+                            None => format!("Downloading {label}…"),
+                        },
+                        percent,
+                    }
+                }
+                _ => self.check_button(installed),
+            },
+        )
+    }
+
+    fn check_button(&self, installed: &Build) -> UpdateButton {
+        if self.checking {
             UpdateButton::Checking
         } else if let Some(release) = &self.available {
             UpdateButton::Update {
@@ -250,7 +481,7 @@ impl Updates {
             UpdateButton::Check {
                 tooltip: "Check for updates".to_owned(),
             }
-        })
+        }
     }
 }
 
@@ -400,26 +631,242 @@ mod tests {
         assert!(newest(r#"{"message":"Not Found"}"#, Channel::Release).is_err());
     }
 
-    /// Serves `body` with `status` to each request until dropped.
+    /// Serves `body` with `status` to each request.
     fn serve(status: &'static str, body: String) -> String {
+        let origin = serve_paths(vec![("/releases", status, body.into_bytes())]);
+        format!("{origin}/releases")
+    }
+
+    /// Serves each path's status and body, 404 for others; returns the origin.
+    fn serve_paths(paths: Vec<(&'static str, &'static str, Vec<u8>)>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/releases", listener.local_addr().unwrap());
+        let origin = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split(' ').nth(1).unwrap_or("/").to_owned();
                 while reader.read_line(&mut line).unwrap() > 2 {
                     line.clear();
                 }
+                let (status, body) = paths
+                    .iter()
+                    .find(|(p, ..)| *p == path)
+                    .map_or(("404 Not Found", &[][..]), |(_, s, b)| (*s, &b[..]));
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
+                let _ = stream.write_all(body);
             }
         });
-        url
+        origin
+    }
+
+    #[test]
+    fn a_release_offers_its_mac_app_with_checksums() {
+        let assets = |names: &[&str]| {
+            let assets: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    format!(
+                        r#"{{"name":"{name}","browser_download_url":"https://dl.test/{name}"}}"#
+                    )
+                })
+                .collect();
+            format!(
+                r#"[{{"tag_name":"v0.1.0-alpha.2","draft":false,"prerelease":true,"html_url":"https://x.test","assets":[{}]}}]"#,
+                assets.join(",")
+            )
+        };
+        let zip = "Clast-Browser-0.1.0-alpha.2-macos-arm64.zip";
+        let found = newest(
+            &assets(&[
+                "clast-browser-0.1.0-alpha.2-linux-x86_64.tar.gz",
+                zip,
+                "SHA256SUMS",
+            ]),
+            Channel::Alpha,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            found.download,
+            Some(Download {
+                name: zip.to_owned(),
+                zip: format!("https://dl.test/{zip}"),
+                sums: "https://dl.test/SHA256SUMS".to_owned(),
+            })
+        );
+        for partial in [&[zip][..], &["SHA256SUMS"][..], &[][..]] {
+            let found = newest(&assets(partial), Channel::Alpha).unwrap().unwrap();
+            assert_eq!(found.download, None, "{partial:?}");
+        }
+    }
+
+    #[test]
+    fn sums_list_each_file_once() {
+        let a = "a".repeat(64);
+        let b = "B".repeat(64);
+        let sums = format!("{a}  app.zip\n{b} *other.tar.gz\nnot a line\n");
+        assert_eq!(listed_sum(&sums, "app.zip"), Some(a));
+        assert_eq!(listed_sum(&sums, "other.tar.gz"), Some("b".repeat(64)));
+        assert_eq!(listed_sum(&sums, "missing.zip"), None);
+        assert_eq!(listed_sum("abc  app.zip", "app.zip"), None);
+    }
+
+    #[test]
+    fn a_download_must_match_its_listed_sum() {
+        use sha2::{Digest as _, Sha256};
+
+        let app = b"pretend this is a zip".to_vec();
+        let sum: String = Sha256::digest(&app)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let origin = serve_paths(vec![
+            ("/good.zip", "200 OK", app.clone()),
+            ("/bad.zip", "200 OK", b"tampered".to_vec()),
+            (
+                "/SHA256SUMS",
+                "200 OK",
+                format!("{sum}  good.zip\n{sum}  bad.zip\n").into_bytes(),
+            ),
+        ]);
+        let download = |name: &str| Download {
+            name: name.to_owned(),
+            zip: format!("{origin}/{name}"),
+            sums: format!("{origin}/SHA256SUMS"),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let progress = |done, total| seen.borrow_mut().push((done, total));
+        let zip = fetch_app(&download("good.zip"), dir.path(), &progress).unwrap();
+        assert_eq!(std::fs::read(&zip).unwrap(), app);
+        let len = app.len() as u64;
+        assert_eq!(seen.borrow().last(), Some(&(len, Some(len))));
+
+        assert_eq!(
+            fetch_app(&download("bad.zip"), dir.path(), &progress),
+            Err("bad.zip does not match SHA256SUMS".to_owned())
+        );
+        assert!(!dir.path().join("bad.zip").exists());
+        assert!(!dir.path().join("bad.zip.part").exists());
+        assert_eq!(
+            fetch_app(&download("other.zip"), dir.path(), &progress),
+            Err("SHA256SUMS does not list other.zip".to_owned())
+        );
+        let missing = Download {
+            sums: format!("{origin}/nothing"),
+            ..download("good.zip")
+        };
+        assert_eq!(
+            fetch_app(&missing, dir.path(), &progress),
+            Err("SHA256SUMS answered HTTP 404".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_button_follows_the_install() {
+        let now = SystemTime::now();
+        let found = Release {
+            build: tag("v0.1.0-alpha.2"),
+            page: "https://example.test/alpha.2".to_owned(),
+            download: Some(Download {
+                name: "a.zip".to_owned(),
+                zip: "https://example.test/a.zip".to_owned(),
+                sums: "https://example.test/SHA256SUMS".to_owned(),
+            }),
+        };
+        let mut updates = Updates::new(Build::installed("0.1.0-alpha.1+633078a"));
+        updates.start();
+        updates.finish(Ok(Some(found.clone())), now);
+        assert_eq!(updates.start_install(), None, "not from target/");
+
+        updates.target = Some(Target {
+            bundle: "/Applications/Clast Browser.app".into(),
+            cache: "/tmp/updates".into(),
+        });
+        assert!(updates.start_install().is_some());
+        assert_eq!(updates.start_install(), None, "one install at a time");
+        assert_eq!(
+            updates.button(),
+            Some(UpdateButton::Downloading {
+                tooltip: "Downloading 0.1.0-alpha.2…".to_owned(),
+                percent: None
+            })
+        );
+        updates.downloaded(42, Some(100));
+        assert_eq!(
+            updates.button(),
+            Some(UpdateButton::Downloading {
+                tooltip: "Downloading 0.1.0-alpha.2… 42%".to_owned(),
+                percent: Some(42)
+            })
+        );
+        let alpha2 = tag("v0.1.0-alpha.2");
+        updates.finish_install(&alpha2, Err("offline".to_owned()));
+        assert!(
+            matches!(updates.button(), Some(UpdateButton::Update { .. })),
+            "a failed install offers Update again"
+        );
+        assert!(updates.start_install().is_some(), "and tries again");
+        updates.finish_install(&alpha2, Ok("/tmp/new.app".into()));
+        let restart = UpdateButton::Restart {
+            tooltip: "Restart to update to 0.1.0-alpha.2".to_owned(),
+        };
+        assert_eq!(updates.button(), Some(restart.clone()));
+        assert_eq!(updates.start_install(), None);
+        updates.start();
+        assert_eq!(
+            updates.button(),
+            Some(restart.clone()),
+            "while checking again"
+        );
+        updates.finish(Ok(Some(found.clone())), now);
+        assert_eq!(updates.button(), Some(restart), "the same release keeps it");
+
+        let newer = Release {
+            build: tag("v0.1.0-alpha.3"),
+            ..found.clone()
+        };
+        updates.finish(Ok(Some(newer.clone())), now);
+        assert!(
+            matches!(updates.button(), Some(UpdateButton::Update { .. })),
+            "a newer release drops the older install"
+        );
+
+        // A check that finds alpha.3 while alpha.2 downloads: the button
+        // keeps naming alpha.2, and its finished download is dropped rather
+        // than offered as Restart to alpha.3.
+        let mut updates = Updates::new(Build::installed("0.1.0-alpha.1+633078a"));
+        updates.target = Some(Target {
+            bundle: "/Applications/Clast Browser.app".into(),
+            cache: "/tmp/updates".into(),
+        });
+        updates.start();
+        updates.finish(Ok(Some(found)), now);
+        assert!(updates.start_install().is_some());
+        updates.start();
+        updates.finish(Ok(Some(newer)), now);
+        assert_eq!(
+            updates.button(),
+            Some(UpdateButton::Downloading {
+                tooltip: "Downloading 0.1.0-alpha.2…".to_owned(),
+                percent: None
+            })
+        );
+        updates.finish_install(&alpha2, Ok("/tmp/alpha.2.app".into()));
+        assert_eq!(updates.install(), None);
+        assert_eq!(
+            updates.button().map(|b| matches!(b, UpdateButton::Update { tooltip, .. } if tooltip == "Update to 0.1.0-alpha.3")),
+            Some(true)
+        );
+        assert_eq!(percent(5, Some(0)), None);
+        assert_eq!(percent(150, Some(100)), Some(100));
     }
 
     #[test]
@@ -482,6 +929,7 @@ mod tests {
         let found = Release {
             build: tag("v0.1.0-alpha.2"),
             page: "https://example.test/alpha.2".to_owned(),
+            download: None,
         };
         updates.start();
         updates.finish(Ok(Some(found.clone())), now);

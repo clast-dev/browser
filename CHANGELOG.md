@@ -142,7 +142,9 @@ this repository existed; its full history is in `git log`.
 - The button beside the sidebar gear checks for a newer build of the installed
   channel (nightly, alpha or release) and turns into **Update** when one is
   out. Settings → Updates shows the installed build, the last check and the
-  newer release. A local build does not check.
+  newer release. A local build does not check. **Update** downloads the new
+  app, checks its SHA-256, signature and version, and **Restart to update**
+  replaces the app and opens it again.
 
 ### Benchmarks
 
