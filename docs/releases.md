@@ -44,8 +44,10 @@ Nightly and alpha apps are ad-hoc signed, so Gatekeeper blocks them on first
 open; the release notes give the `xattr` step to run them anyway. Older
 `v0.1.0-preview.<sha>` prereleases came from a channel the alphas replaced.
 
-The Mac app checks this repository's releases when a window opens, every 6
-hours and on request (`crates/shell/src/update.rs`). It offers only a newer
+The Mac app checks this repository's releases when it opens, every 6 hours
+and on request (`crates/shell/src/update.rs`). The state is the app's, not a
+window's: a download continues, and an update waits for Restart, across
+closing and reopening the window. It offers only a newer
 build of its own channel: a nightly the newest nightly by date, an alpha the
 newest alpha, a release the newest release that is not a prerelease or draft.
 A local build names no channel and does not check. Set
@@ -59,8 +61,9 @@ with `ditto -x -k`, and requires `codesign --verify --deep --strict` to pass
 and the new `clast-browser --version` to name the release. A new download
 removes only the folders of shells that ended, so another running shell keeps
 the update it waits to restart into. **Restart to update** then quits the
-app; a detached helper waits for it to exit, swaps the bundle (restoring the
-old one if the swap fails), restarts the Start at login agent if it is on,
+app; a detached helper, whose pid the download folder records so no cleanup
+removes it meanwhile, waits for the app to exit, swaps the bundle (restoring
+the old one if the swap fails), restarts the Start at login agent if it is on,
 and opens the app. It logs to `swap.log` beside the unpacked app. The next
 connection restarts an idle service of the old build. Otherwise **Update**
 opens the release page.

@@ -791,7 +791,7 @@ pub struct Shell {
     sidebar_resize: Option<(gpui::Pixels, f32)>,
     drag_window: bool,
     /// The update check beside the settings gear.
-    updates: crate::update::Updates,
+    updates: Entity<crate::update::Updates>,
     _address_events: Subscription,
     _address_blur: Subscription,
     _address_value: Subscription,
@@ -800,6 +800,7 @@ pub struct Shell {
     _window_activation: Subscription,
     _window_closed: Subscription,
     _backstage_hosts: Subscription,
+    _updates_changed: Subscription,
 }
 
 impl Shell {
@@ -900,7 +901,8 @@ impl Shell {
             }
         })
         .detach();
-        Self::schedule_update_checks(cx);
+        let updates = settings::app_updates(cx);
+        let updates_changed = cx.observe(&updates, |_, _, cx| cx.notify());
         let cursor_settings = preferences
             .as_deref()
             .map(|dir| dir.join(AGENT_CURSOR_FILE));
@@ -964,7 +966,7 @@ impl Shell {
             workspace: None,
             preferences,
             drag_window: false,
-            updates: Self::new_updates(),
+            updates,
             _address_events: address_events,
             _address_blur: address_blur,
             _address_value: address_value,
@@ -973,6 +975,7 @@ impl Shell {
             _window_activation: window_activation,
             _window_closed: window_closed,
             _backstage_hosts: backstage_hosts,
+            _updates_changed: updates_changed,
         }
     }
 

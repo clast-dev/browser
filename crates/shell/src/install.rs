@@ -52,10 +52,26 @@ pub fn remove_stale_downloads(cache: &Path) {
         else {
             continue;
         };
-        if pid == own || !running(pid) {
+        // A shell that quit to restart handed its folder to the swap helper.
+        let helper = std::fs::read_to_string(entry.path().join(HELPER_PID))
+            .ok()
+            .and_then(|pid| pid.trim().parse::<u32>().ok());
+        if (pid == own || !running(pid)) && !helper.is_some_and(running) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// In a download folder, the pid of the swap helper that copies from it.
+const HELPER_PID: &str = "helper.pid";
+
+/// Marks the download folder of `app` (`<folder>/<zip name>/Clast
+/// Browser.app`) as the swap helper's, so no cleanup removes it while the
+/// helper runs.
+fn hand_to_helper(app: &Path, helper: u32) -> Result<(), String> {
+    let dir = app.ancestors().nth(2).ok_or("The update has no folder")?;
+    std::fs::write(dir.join(HELPER_PID), helper.to_string())
+        .map_err(|error| format!("{}: {error}", dir.display()))
 }
 
 fn running(pid: u32) -> bool {
@@ -151,7 +167,9 @@ pub fn can_replace(bundle: &Path) -> Result<(), String> {
 
 /// Starts the helper that replaces `bundle` with `app` once process `pid`
 /// exits; it outlives this process and logs to `log`. With `relaunch`, it
-/// opens the replaced app.
+/// opens the replaced app. The download folder becomes the helper's
+/// ([`remove_stale_downloads`] keeps it while the helper runs); when that
+/// cannot be recorded, the helper is stopped again.
 pub fn swap_after_exit(
     pid: u32,
     app: &Path,
@@ -162,7 +180,7 @@ pub fn swap_after_exit(
     use std::os::unix::process::CommandExt as _;
 
     let log = std::fs::File::create(log).map_err(|error| format!("{}: {error}", log.display()))?;
-    Command::new("/bin/sh")
+    let mut helper = Command::new("/bin/sh")
         .arg("-c")
         .arg(SWAP)
         .arg("clast-browser-update")
@@ -177,8 +195,11 @@ pub fn swap_after_exit(
         // Its own process group: quitting the app does not end it.
         .process_group(0)
         .spawn()
-        .map(drop)
-        .map_err(|error| format!("Starting the update: {error}"))
+        .map_err(|error| format!("Starting the update: {error}"))?;
+    hand_to_helper(app, helper.id()).inspect_err(|_| {
+        let _ = helper.kill();
+        let _ = helper.wait();
+    })
 }
 
 /// Builds `<dir>/Clast Browser.app` whose `clast-browser --version` prints
@@ -280,15 +301,23 @@ mod tests {
         assert!(ours.ends_with(format!("0.1.0-alpha.2-{}", std::process::id())));
         let theirs = cache.path().join(format!("0.1.0-alpha.2-{}", other.id()));
         let gone = cache.path().join(format!("0.1.0-alpha.1-{ended_pid}"));
-        for dir in [&ours, &theirs, &gone] {
+        // A shell that quit to restart: its helper still copies from it.
+        let swapping = cache.path().join(format!("0.1.0-alpha.3-{ended_pid}"));
+        for dir in [&ours, &theirs, &gone, &swapping] {
             std::fs::create_dir_all(dir.join(APP)).unwrap();
         }
+        std::fs::write(swapping.join(HELPER_PID), other.id().to_string()).unwrap();
+        std::fs::write(gone.join(HELPER_PID), ended_pid.to_string()).unwrap();
         std::fs::write(cache.path().join("unrelated"), "").unwrap();
 
         remove_stale_downloads(cache.path());
         assert!(!ours.exists(), "this shell's earlier download");
-        assert!(!gone.exists(), "an ended shell's download");
+        assert!(!gone.exists(), "an ended shell's download, its helper done");
         assert!(theirs.join(APP).is_dir(), "a running shell keeps its own");
+        assert!(
+            swapping.join(APP).is_dir(),
+            "a running helper keeps its own"
+        );
         assert!(cache.path().join("unrelated").exists());
         other.kill().unwrap();
         other.wait().unwrap();
@@ -309,6 +338,11 @@ mod tests {
         let mut app = Command::new("/bin/sleep").arg("1").spawn().unwrap();
         let log = dir.path().join("swap.log");
         swap_after_exit(app.id(), &update.join(APP), &bundle, false, &log).unwrap();
+        let helper = std::fs::read_to_string(dir.path().join(HELPER_PID)).unwrap();
+        assert!(
+            running(helper.parse().unwrap()),
+            "the download folder names its running helper"
+        );
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(bundle.join("old").exists(), "it waits for the app to exit");
         app.wait().unwrap();

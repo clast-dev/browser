@@ -1,12 +1,14 @@
 //! The update check and install: its button beside the settings gear and
-//! the Updates section (`crate::update`, `crate::install`).
+//! the Updates section (`crate::update`, `crate::install`). The state is
+//! the app's, shared by its windows, so a download outlives the window
+//! that started it and a closed window reopens on Restart.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use gpui::{AnyElement, Context, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, AppContext as _, Context, Entity, Window, div, prelude::*, px};
 use gpui_component::{
     Disableable as _, Icon, Placement, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -24,52 +26,143 @@ use crate::update::{self, Build, Install, Release, Target, UpdateButton, Updates
 /// How often the button redraws a download's progress.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
-impl Shell {
-    /// The installed build's update state; it installs into the bundle this
-    /// app runs from, if any.
-    pub(in crate::macos) fn new_updates() -> Updates {
+/// The app's one update state.
+struct AppUpdates(Entity<Updates>);
+
+impl gpui::Global for AppUpdates {}
+
+/// The app's update state. The first window creates it, for the installed
+/// build and the bundle the app runs from, and starts its checks: now,
+/// then every [`update::CHECK_EVERY`].
+pub(in crate::macos) fn app_updates(cx: &mut App) -> Entity<Updates> {
+    if let Some(updates) = cx.try_global::<AppUpdates>() {
+        return updates.0.clone();
+    }
+    let updates = cx.new(|_| {
         let mut updates = Updates::new(Build::installed(clast_browser_sdk::BUILD_ID));
         updates.target = install::running_bundle()
             .zip(install::cache_dir())
             .map(|(bundle, cache)| Target { bundle, cache });
         updates
-    }
-
-    /// Checks now, then every [`update::CHECK_EVERY`] while the window lives.
-    pub(in crate::macos) fn schedule_update_checks(cx: &mut Context<Self>) {
-        cx.spawn(async move |shell, cx| {
-            loop {
-                if shell
-                    .update(cx, |shell, cx| shell.check_for_updates(cx))
-                    .is_err()
-                {
-                    break;
-                }
-                cx.background_executor().timer(update::CHECK_EVERY).await;
+    });
+    cx.set_global(AppUpdates(updates.clone()));
+    let schedule = updates.downgrade();
+    cx.spawn(async move |cx| {
+        loop {
+            if schedule.update(cx, check).is_err() {
+                break;
             }
-        })
-        .detach();
-    }
+            cx.background_executor().timer(update::CHECK_EVERY).await;
+        }
+    })
+    .detach();
+    updates
+}
 
-    /// Reads the release list on the background executor, unless a check
-    /// runs already or this is a local build.
-    pub(in crate::macos) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        let Some(build) = self.updates.start() else {
-            return;
-        };
-        cx.notify();
-        let url = update::feed_url();
-        cx.spawn(async move |shell, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { update::check(&build, &url) })
-                .await;
-            let _ = shell.update(cx, |shell, cx| {
-                shell.updates.finish(result, SystemTime::now());
+/// Reads the release list on the background executor, unless a check runs
+/// already or this is a local build.
+fn check(updates: &mut Updates, cx: &mut Context<Updates>) {
+    let Some(build) = updates.start() else {
+        return;
+    };
+    cx.notify();
+    let url = update::feed_url();
+    cx.spawn(async move |updates, cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move { update::check(&build, &url) })
+            .await;
+        let _ = updates.update(cx, |updates, cx| {
+            updates.finish(result, SystemTime::now());
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// Downloads, checks and unpacks the available release on the background
+/// executor, reporting progress, unless the app cannot install it or an
+/// install is under way or done.
+fn install(updates: &mut Updates, cx: &mut Context<Updates>) {
+    let (Some((release, download)), Some(target)) =
+        (updates.start_install(), updates.target.clone())
+    else {
+        return;
+    };
+    cx.notify();
+    // Bytes so far, and the total or `u64::MAX` while unknown.
+    let progress = Arc::new([AtomicU64::new(0), AtomicU64::new(u64::MAX)]);
+    let reported = progress.clone();
+    let build = release.build.clone();
+    let task = cx.background_executor().spawn(async move {
+        install::can_replace(&target.bundle)?;
+        install::remove_stale_downloads(&target.cache);
+        let dir = install::download_dir(&target.cache, &release.build.label);
+        let zip = update::fetch_app(&download, &dir, &|done, total| {
+            reported[0].store(done, Ordering::Relaxed);
+            reported[1].store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
+        })?;
+        install::unpack(&zip, &release.build)
+    });
+    cx.spawn(async move |updates, cx| {
+        loop {
+            cx.background_executor().timer(PROGRESS_EVERY).await;
+            let done = progress[0].load(Ordering::Relaxed);
+            let total = progress[1].load(Ordering::Relaxed);
+            let downloading = updates.update(cx, |updates, cx| {
+                updates.downloaded(done, (total != u64::MAX).then_some(total));
                 cx.notify();
+                matches!(updates.install(), Some(Install::Downloading(..)))
             });
+            if !downloading.unwrap_or(false) {
+                break;
+            }
+        }
+    })
+    .detach();
+    cx.spawn(async move |updates, cx| {
+        let result = task.await;
+        let _ = updates.update(cx, |updates, cx| {
+            updates.finish_install(&build, result);
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// Hands the checked app to a helper that replaces this one once it quits
+/// and opens it again, then quits.
+fn restart(updates: &mut Updates, cx: &mut Context<Updates>) {
+    let (Some(Install::Ready(app)), Some(target), Some(release)) =
+        (updates.install(), &updates.target, &updates.available)
+    else {
+        return;
+    };
+    let build = release.build.clone();
+    // Beside the app: `<download folder>/<zip name>/Clast Browser.app`.
+    let log = app
+        .parent()
+        .map_or_else(|| target.cache.clone(), |dir| dir.to_owned())
+        .join("swap.log");
+    let result = if app.join("Contents/MacOS/clast-browser").is_file() {
+        install::can_replace(&target.bundle).and_then(|()| {
+            install::swap_after_exit(std::process::id(), app, &target.bundle, true, &log)
         })
-        .detach();
+    } else {
+        Err("The downloaded update is gone. Update again.".to_owned())
+    };
+    match result {
+        Ok(()) => cx.quit(),
+        Err(error) => {
+            updates.finish_install(&build, Err(error));
+            cx.notify();
+        }
+    }
+}
+
+impl Shell {
+    pub(in crate::macos) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        self.updates.update(cx, check);
     }
 
     /// Shows the release's page in a new tab, leaving the settings.
@@ -79,116 +172,45 @@ impl Shell {
         }
     }
 
-    /// Downloads, checks and unpacks the release on the background
-    /// executor. An app not run from its bundle, or a release without a Mac
-    /// app, opens the release page instead.
+    /// Installs the release; an app not run from its bundle, or a release
+    /// without a Mac app, opens the release page instead.
     fn update_to(&mut self, release: &Release, cx: &mut Context<Self>) {
-        if self.updates.target.is_none() || release.download.is_none() {
+        if self.updates.read(cx).target.is_none() || release.download.is_none() {
             self.open_release(release, cx);
             return;
         }
-        let Some((release, download)) = self.updates.start_install() else {
-            return;
-        };
-        let Some(target) = self.updates.target.clone() else {
-            return;
-        };
-        cx.notify();
-        // Bytes so far, and the total or `u64::MAX` while unknown.
-        let progress = Arc::new([AtomicU64::new(0), AtomicU64::new(u64::MAX)]);
-        let reported = progress.clone();
-        let build = release.build.clone();
-        let task = cx.background_executor().spawn(async move {
-            install::can_replace(&target.bundle)?;
-            install::remove_stale_downloads(&target.cache);
-            let dir = install::download_dir(&target.cache, &release.build.label);
-            let zip = update::fetch_app(&download, &dir, &|done, total| {
-                reported[0].store(done, Ordering::Relaxed);
-                reported[1].store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
-            })?;
-            install::unpack(&zip, &release.build)
-        });
-        cx.spawn(async move |shell, cx| {
-            loop {
-                cx.background_executor().timer(PROGRESS_EVERY).await;
-                let done = progress[0].load(Ordering::Relaxed);
-                let total = progress[1].load(Ordering::Relaxed);
-                let downloading = shell.update(cx, |shell, cx| {
-                    shell
-                        .updates
-                        .downloaded(done, (total != u64::MAX).then_some(total));
-                    cx.notify();
-                    matches!(shell.updates.install(), Some(Install::Downloading(..)))
-                });
-                if !downloading.unwrap_or(false) {
-                    break;
-                }
-            }
-        })
-        .detach();
-        cx.spawn(async move |shell, cx| {
-            let result = task.await;
-            let _ = shell.update(cx, |shell, cx| {
-                shell.updates.finish_install(&build, result);
-                cx.notify();
-            });
-        })
-        .detach();
+        self.updates.update(cx, install);
     }
 
-    /// Hands the checked app to a helper that replaces this one once it
-    /// quits and opens it again, then quits.
     fn restart_to_update(&mut self, cx: &mut Context<Self>) {
-        let (Some(Install::Ready(app)), Some(target), Some(release)) = (
-            self.updates.install(),
-            &self.updates.target,
-            &self.updates.available,
-        ) else {
-            return;
-        };
-        let build = release.build.clone();
-        // Its download folder: `<dir>/<zip name>/Clast Browser.app`.
-        let log = app
-            .parent()
-            .map_or_else(|| target.cache.clone(), |dir| dir.to_owned())
-            .join("swap.log");
-        let result = if app.join("Contents/MacOS/clast-browser").is_file() {
-            install::can_replace(&target.bundle).and_then(|()| {
-                install::swap_after_exit(std::process::id(), app, &target.bundle, true, &log)
-            })
-        } else {
-            Err("The downloaded update is gone. Update again.".to_owned())
-        };
-        match result {
-            Ok(()) => cx.quit(),
-            Err(error) => {
-                self.updates.finish_install(&build, Err(error));
-                cx.notify();
-            }
-        }
+        self.updates.update(cx, restart);
     }
 
     /// Checks as though `build` were installed, for native checks: a test
     /// build names no channel.
     #[doc(hidden)]
     pub fn check_for_updates_as(&mut self, build: &str, cx: &mut Context<Self>) {
-        let target = self.updates.target.take();
-        self.updates = Updates::new(Build::installed(build));
-        self.updates.target = target;
-        self.check_for_updates(cx);
+        self.updates.update(cx, |updates, cx| {
+            let target = updates.target.take();
+            *updates = Updates::new(Build::installed(build));
+            updates.target = target;
+            check(updates, cx);
+        });
     }
 
     /// Installs updates over `bundle`, downloading into `cache`, for native
     /// checks: a test build does not run from its bundle.
     #[doc(hidden)]
-    pub fn install_updates_into(&mut self, bundle: PathBuf, cache: PathBuf) {
-        self.updates.target = Some(Target { bundle, cache });
+    pub fn install_updates_into(&mut self, bundle: PathBuf, cache: PathBuf, cx: &mut App) {
+        self.updates.update(cx, |updates, _| {
+            updates.target = Some(Target { bundle, cache });
+        });
     }
 
     /// What the update button beside the gear shows, for native checks.
     #[doc(hidden)]
-    pub fn update_button_state(&self) -> Option<UpdateButton> {
-        self.updates.button()
+    pub fn update_button_state(&self, cx: &App) -> Option<UpdateButton> {
+        self.updates.read(cx).button()
     }
 
     /// The button beside the settings gear; none for a local build.
@@ -197,7 +219,7 @@ impl Shell {
             .ghost()
             .small()
             .tooltip_placement(Placement::Right);
-        Some(match self.updates.button()? {
+        Some(match self.updates.read(cx).button()? {
             UpdateButton::Checking => button
                 .icon(IconName::RefreshCw)
                 .loading(true)
@@ -233,7 +255,7 @@ impl Shell {
     /// The Updates section: the installed build, the last check, and the
     /// newer release it found with its install.
     pub(super) fn updates_controls(&self, cx: &mut Context<Self>) -> AnyElement {
-        let updates = &self.updates;
+        let updates = self.updates.read(cx).clone();
         let Some(installed) = &updates.installed else {
             return card()
                 .child(setting_row(
@@ -271,7 +293,7 @@ impl Shell {
         let available = updates
             .available
             .clone()
-            .map(|release| self.available_row(release, cx));
+            .map(|release| self.available_row(&updates, release, cx));
         card()
             .child(setting_row(
                 "Installed",
@@ -299,7 +321,7 @@ impl Shell {
                     .text_size(theme::TEXT_XS)
                     .text_color(theme::FG_3)
                     .child(format!(
-                        "Checks the {} channel when the window opens and every 6 hours.",
+                        "Checks the {} channel when the browser opens and every 6 hours.",
                         installed.channel.label()
                     )),
             )
@@ -307,8 +329,12 @@ impl Shell {
     }
 
     /// The newer release: its notes, and Update, its progress or Restart.
-    fn available_row(&self, release: Release, cx: &mut Context<Self>) -> AnyElement {
-        let updates = &self.updates;
+    fn available_row(
+        &self,
+        updates: &Updates,
+        release: Release,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let title = format!("{} is available", release.build.label);
         let hint = if updates.target.is_none() {
             "Update opens its release page: this browser does not run from Clast Browser.app."
@@ -374,5 +400,29 @@ impl Shell {
         if self.show_settings(window, cx) {
             self.select_settings_section(Section::Updates, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A window opened again finds the update the closed one downloaded.
+    #[gpui::test]
+    fn every_window_shares_the_apps_update_state(cx: &mut gpui::TestAppContext) {
+        let first = cx.update(app_updates);
+        cx.update(|cx| {
+            first.update(cx, |updates, _| {
+                *updates = Updates::new(Build::installed("0.1.0-alpha.1+633078a"));
+            });
+        });
+        let again = cx.update(app_updates);
+        assert_eq!(first.entity_id(), again.entity_id());
+        cx.read(|cx| {
+            assert_eq!(
+                again.read(cx).installed.as_ref().map(|b| b.label.as_str()),
+                Some("0.1.0-alpha.1")
+            );
+        });
     }
 }

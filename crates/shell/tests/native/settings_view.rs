@@ -441,13 +441,13 @@ async fn check_as(
         .update(cx, |_, _, cx| {
             shell.update(cx, |shell, cx| {
                 shell.check_for_updates_as(build, cx);
-                shell.update_button_state()
+                shell.update_button_state(cx)
             })
         })
         .unwrap();
     assert_eq!(started, Some(UpdateButton::Checking), "{build}");
     wait_for(cx, &format!("the check as {build}"), |cx| {
-        cx.read_entity(shell, |shell, _| shell.update_button_state())
+        cx.read_entity(shell, |shell, cx| shell.update_button_state(cx))
             .filter(|state| *state != UpdateButton::Checking)
     })
     .await
@@ -467,7 +467,7 @@ async fn update_button_follows_the_check(
     let origin = serve_release_feed(fixtures.path());
     let feed = format!("{origin}/releases");
     assert_eq!(
-        cx.read_entity(shell, |shell, _| shell.update_button_state()),
+        cx.read_entity(shell, |shell, cx| shell.update_button_state(cx)),
         None,
         "a local test build shows no update button"
     );
@@ -563,15 +563,15 @@ async fn update_button_follows_the_check(
     let bundle = installed.path().join(clast_browser_shell::install::APP);
     std::fs::create_dir_all(&bundle).unwrap();
     let cache = installed.path().join("cache");
-    cx.update_entity(shell, |shell, _| {
-        shell.install_updates_into(bundle.clone(), cache.clone());
+    cx.update_entity(shell, |shell, cx| {
+        shell.install_updates_into(bundle.clone(), cache.clone(), cx);
     });
     let x = NARROWEST - 18.;
     mouse(chrome, NSEventType::MouseMoved, x, foot);
     delay(cx, Duration::from_millis(300)).await;
     click(chrome, x, foot);
     let restart = wait_for(cx, "Update to download and unpack the release", |cx| {
-        cx.read_entity(shell, |shell, _| shell.update_button_state())
+        cx.read_entity(shell, |shell, cx| shell.update_button_state(cx))
             .filter(|state| !matches!(state, UpdateButton::Downloading { .. }))
     })
     .await;
