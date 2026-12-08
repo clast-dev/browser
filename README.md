@@ -672,7 +672,9 @@ hidden input) shows in the next snapshot. Refs from an earlier revision fail wit
 `stale_ref`; an old ref is never matched to a similar element on the new page,
 and ref numbers are never reused within a tab. Snapshot text is
 page-controlled and comes back as `Untrusted`. The SDK's `marked()` method
-wraps it in boundary lines carrying a per-process nonce.
+wraps it in boundary lines carrying a per-process nonce. The CLI prints
+control characters other than tabs and line breaks as escapes such as `\u{1b}`,
+so page text cannot clear the terminal; `--json` output is unchanged.
 
 Iframe contents are not in snapshots yet.
 

@@ -105,6 +105,9 @@
 //! the person as `TAB:REASON` joined by commas, and `-` for no agent call
 //! yet or nothing reported.
 
+// First, so that its macros reach the other modules.
+#[macro_use]
+mod terminal;
 mod join;
 mod watch;
 
@@ -874,7 +877,7 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     if args[1] == "list" {
         let days = owner.journal_list().await?;
         if json {
-            println!(
+            std::println!(
                 "{}",
                 serde_json::to_string(&days).expect("journal days serialize")
             );
@@ -896,7 +899,7 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         for e in events {
             if json {
                 let separator = if first { "" } else { "," };
-                println!(
+                std::println!(
                     "{separator}{}",
                     serde_json::to_string(&e).expect("journal event serializes")
                 );
