@@ -605,7 +605,10 @@ fail and the third holds. `clast_browser_engine_webkit::Backstage` is that
 window: alpha 0, never key or main, above normal windows so they cannot
 occlude it, and on every Space. Each parked view keeps its own frame, so the
 page lays out at its real size inside the 1-point window. Mounting a parked
-view anywhere else takes it out; nothing reloads.
+view anywhere else takes it out; nothing reloads. Each parked view has a window
+of its own: in a shared one, two agents typing at once took the first
+responder from each other, WebKit cleared the other page's caret, and its
+typing failed.
 
 The backstage alone does not keep full speed. WebKit marks a page visually
 idle when WindowServer reports that the app's windows stopped changing, or

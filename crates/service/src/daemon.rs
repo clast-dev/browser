@@ -62,13 +62,14 @@
 //! `--session-keep-settled` ends a session the MCP server made for itself
 //! (`mcp_auto`) once it has been settled that long (default `24h`, `1h` to
 //! `30d`); explicit sessions end only by `clast-browser sessions end`. A
-//! restart of the service ends every session.
+//! restart of the service ends every session but a project's own space,
+//! which the next service lists again (`spaces.rs`).
 //! Started by launchd or systemd with its socket (`clast-browser
 //! install-service`, #933), it serves that socket and never unlinks it; see
 //! `activation.rs`.
 //! `--service-exit-idle-after` stops the daemon itself once it has had no
 //! session and no connected client for that long (default `30m`, `off`
-//! never). Settled sessions keep it running. A client that finds no daemon
+//! never). Settled sessions keep it running, settled own spaces do not. A client that finds no daemon
 //! starts one again (`Endpoint::ensure_service`).
 //!
 //! The owner token is written to `DIR/owner-token` (mode 0600) before the
@@ -496,6 +497,7 @@ async fn run(
             service.set_webkit_host(app, args.socket.clone(), Some(args.state_dir.clone()));
         }
         service.set_firefox_host(exe, args.socket.clone(), args.cache_dir.clone());
+        service.restore_spaces().await;
     }
     // Read now: an update may replace the file while this daemon runs.
     if let Some(build) = std::env::current_exe()
@@ -589,6 +591,7 @@ async fn run(
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = term.recv() => Ok(()),
     };
+    service.save_spaces().await;
     service.flush_journal().await;
     result
 }

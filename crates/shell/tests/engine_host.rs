@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Client, Tab};
+use clast_browser_sdk::host::Host;
+use clast_browser_sdk::{Client, Endpoint, Tab};
 use tokio::time::{sleep, timeout};
 
 #[path = "support/daemon.rs"]
@@ -239,6 +240,168 @@ async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
 
     owner.end_session(&grant.workspace).await.unwrap();
     store_deleted(&ours).await;
+}
+
+/// Stops the daemon and starts another on the same state directory, as an
+/// update or a reboot does.
+async fn restart(daemon: &mut daemon::Daemon, endpoint: &Endpoint) {
+    let state = endpoint.state_dir.as_ref().unwrap();
+    std::process::Command::new("kill")
+        .arg(daemon.0.id().to_string())
+        .status()
+        .unwrap();
+    daemon.0.wait().unwrap();
+    daemon.0 = std::process::Command::new(daemon::build_daemon())
+        .arg("--socket")
+        .arg(&endpoint.socket)
+        .arg("--state-dir")
+        .arg(state)
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(60), async {
+        while tokio::net::UnixStream::connect(&endpoint.socket)
+            .await
+            .is_err()
+        {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the new daemon serves");
+}
+
+async fn owner(endpoint: &Endpoint) -> Client {
+    let file = endpoint.state_dir.as_ref().unwrap().join("owner-token");
+    let token = std::fs::read_to_string(file).unwrap();
+    Client::connect(&endpoint.socket, &token).await.unwrap()
+}
+
+/// Agents of `projects` in their own spaces, let in by a stand-in for the
+/// person's window: outside the profile, joins are allowed at once.
+async fn own_spaces(endpoint: &Endpoint, projects: [&str; 2]) -> [(String, Client); 2] {
+    let window = owner(endpoint).await.create_hosted_workspace().await;
+    let window = window.unwrap();
+    let _views = Host::connect(&endpoint.socket, &window.host_token, "webkit", &["open"])
+        .await
+        .unwrap();
+    let mut host = Client::connect(&endpoint.socket, &window.host_token)
+        .await
+        .unwrap();
+    let _events = Client::connect(&endpoint.socket, &window.host_token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
+    host.set_joinable(Some("Window")).await.unwrap();
+    let mut joined = Vec::new();
+    for project in projects {
+        let mut pairing = Client::pair(&endpoint.socket).await.unwrap();
+        let grant = pairing
+            .request_own_space(&window.workspace, "agent", project)
+            .await
+            .unwrap();
+        let agent = Client::connect(&endpoint.socket, &grant.token)
+            .await
+            .unwrap();
+        joined.push((grant.workspace, agent));
+    }
+    joined.try_into().ok().unwrap()
+}
+
+/// Clicks the page's button and types in its field, `times` each; the
+/// page's count and text after it.
+async fn click_and_type(agent: &mut Client, tab: &Tab, times: usize) -> String {
+    let text = agent.snapshot(tab).await.unwrap().content.text;
+    let of = |role: &str| {
+        let line = text.lines().find(|l| l.contains(role)).expect(role);
+        let at = line.find("[ref=").expect("a ref") + "[ref=".len();
+        line[at..].split(']').next().unwrap().to_owned()
+    };
+    let (button, field) = (of("button"), of("textbox"));
+    for _ in 0..times {
+        agent.click(tab, &button).await.unwrap();
+        agent.type_text(tab, &field, "x").await.unwrap();
+    }
+    agent.snapshot(tab).await.unwrap().content.text
+}
+
+/// #21: two projects' own spaces in the real app. Their cookies are apart,
+/// both agents click and type at once, and a login and the open tabs are
+/// still there after the app and the service both went away. Deleting a
+/// space deletes its store.
+#[tokio::test]
+async fn own_spaces_are_apart_and_outlive_the_app_and_the_service() {
+    if !persistent_stores() {
+        eprintln!("skipped: WebKit has persistent stores from macOS 14");
+        return;
+    }
+    let _one = STORES.lock().await;
+    let (mut daemon, endpoint) = daemon::start().await;
+    let instance = endpoint.socket.with_extension("shell.sock");
+    let _host = EngineHost(instance.clone());
+    let base = cookie_server().await;
+    let read = format!("{base}/read");
+    let before = stores();
+
+    let [(_, mut a), (_, mut b)] = own_spaces(&endpoint, ["/a", "/b"]).await;
+    let login = a.open_tab(Some(&format!("{base}/set"))).await.unwrap();
+    a.navigate(&login, &read).await.unwrap();
+    let text = a.snapshot(&login).await.unwrap().content.text;
+    assert!(text.contains("cookie login=kept"), "{text}");
+    let other = b.open_tab(Some(&read)).await.unwrap();
+    let text = b.snapshot(&other).await.unwrap().content.text;
+    assert!(text.contains("cookie none"), "{text}");
+    b.close_tab(&other).await.unwrap();
+
+    let page = "data:text/html,<title>Input</title>\
+                <button onclick='n.textContent=++c'>Add</button><input aria-label=Field>\
+                <p id=n>0</p><script>let c=0</script>";
+    let (on_a, on_b) = (
+        a.open_tab(Some(page)).await.unwrap(),
+        b.open_tab(Some(page)).await.unwrap(),
+    );
+    let (in_a, in_b) = tokio::join!(
+        click_and_type(&mut a, &on_a, 5),
+        click_and_type(&mut b, &on_b, 5)
+    );
+    for text in [in_a, in_b] {
+        assert!(text.contains("xxxxx") && text.contains('5'), "{text}");
+    }
+    a.close_tab(&on_a).await.unwrap();
+    let ours: Vec<_> = stores().difference(&before).cloned().collect();
+    assert_eq!(ours.len(), 2, "a store each: {ours:?}");
+    drop((a, b));
+
+    let app = app_pid(&instance).await.expect("the app runs");
+    std::process::Command::new("kill")
+        .arg(app.to_string())
+        .status()
+        .unwrap();
+    restart(&mut daemon, &endpoint).await;
+    let [(space_a, mut a), (space_b, _b)] = own_spaces(&endpoint, ["/a", "/b"]).await;
+    let tabs = timeout(Duration::from_secs(60), async {
+        loop {
+            if let Ok(tabs) = a.list_tabs().await {
+                return tabs;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("a new app hosts the space");
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].url, read);
+    let text = a.snapshot(&tabs[0].tab).await.unwrap().content.text;
+    assert!(text.contains("cookie login=kept"), "{text}");
+
+    let mut owner = owner(&endpoint).await;
+    assert!(owner.end_session(&space_a).await.is_err(), "not by End");
+    owner.delete_space(&space_a).await.unwrap();
+    owner.delete_space(&space_b).await.unwrap();
+    for store in &ours {
+        store_deleted(store).await;
+    }
 }
 
 /// The page's timer ticks and animation frames, read from its paragraph.

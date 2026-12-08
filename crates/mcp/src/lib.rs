@@ -80,6 +80,9 @@ impl From<String> for WorkspaceToken {
 enum WorkspaceChoice {
     Default(Option<WorkspaceEngine>),
     Visible,
+    /// The project's own space in the visible browser, not the person's
+    /// window.
+    OwnSpace,
 }
 
 enum VisibleJoin {
@@ -153,8 +156,13 @@ fn selected_workspace(
     match mode.or(mode_env.filter(|v| !v.is_empty())) {
         None => selected_engine(engine, engine_env).map(WorkspaceChoice::Default),
         Some("visible") if engine.is_none() => Ok(WorkspaceChoice::Visible),
-        Some("visible") => Err("visible mode cannot be combined with --engine".into()),
-        Some(value) => Err(format!("unknown MCP mode {value:?}; expected visible")),
+        Some("own-space") if engine.is_none() => Ok(WorkspaceChoice::OwnSpace),
+        Some(value @ ("visible" | "own-space")) => {
+            Err(format!("{value} mode cannot be combined with --engine"))
+        }
+        Some(value) => Err(format!(
+            "unknown MCP mode {value:?}; expected visible or own-space"
+        )),
     }
 }
 
@@ -1106,7 +1114,10 @@ impl Session {
         }
 
         let (engine, fallback) = match self.workspace_choice {
-            WorkspaceChoice::Visible => match self.join_visible().await? {
+            WorkspaceChoice::Visible | WorkspaceChoice::OwnSpace => match self
+                .join_visible()
+                .await?
+            {
                 VisibleJoin::Joined(token) => {
                     *slot = Some(token.clone().into());
                     return Ok(token);
@@ -1165,10 +1176,18 @@ impl Session {
         })?;
         // The project is where the harness started this server.
         let project = Client::working_project();
-        Ok(pairing
-            .request_join_from(&workspace.workspace, &self.requester, project.as_deref())
-            .await?
-            .token)
+        let window = &workspace.workspace;
+        let joined = if self.workspace_choice == WorkspaceChoice::OwnSpace {
+            let project = project.unwrap_or_default();
+            pairing
+                .request_own_space(window, &self.requester, &project)
+                .await
+        } else {
+            pairing
+                .request_join_from(window, &self.requester, project.as_deref())
+                .await
+        };
+        Ok(joined?.token)
     }
 
     async fn join_visible(&self) -> Result<VisibleJoin, Error> {
@@ -2290,9 +2309,14 @@ fn the_engine_flag_wins_over_the_variable_and_unknown_engines_fail() {
 }
 
 #[test]
-fn mcp_mode_flag_wins_and_visible_is_the_only_mode_value() {
-    use WorkspaceChoice::{Default, Visible};
+fn mcp_mode_flag_wins_and_takes_visible_or_own_space() {
+    use WorkspaceChoice::{Default, OwnSpace, Visible};
 
+    assert_eq!(
+        selected_workspace(None, None, Some("own-space"), Some("visible")),
+        Ok(OwnSpace)
+    );
+    assert!(selected_workspace(Some("auto"), None, None, Some("own-space")).is_err());
     assert_eq!(
         selected_workspace(None, None, None, None),
         Ok(Default(None))

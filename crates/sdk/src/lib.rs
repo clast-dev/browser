@@ -268,6 +268,8 @@ pub struct JoinableList {
     /// Whether any host app is connected to the service.
     pub host_connected: bool,
     pub workspaces: Vec<Joinable>,
+    /// Whether the service knows [`Client::request_own_space`].
+    pub own_spaces: bool,
 }
 
 /// What [`Client::request_site_signin`] copied: `copied` cookies the
@@ -785,7 +787,22 @@ impl Client {
     /// close and its tokens and connections end, unless
     /// [`Client::cancel_end`] comes first.
     pub async fn end_session(&mut self, id: &str) -> Result<()> {
-        self.done(Op::EndSession { id: id.to_owned() }).await
+        self.done(Op::EndSession {
+            id: id.to_owned(),
+            delete_space: false,
+        })
+        .await
+    }
+
+    /// Owner only: [`Self::end_session`] for a project's own space
+    /// ([`SessionInfo::space`]), which deletes its logins and tabs. Ask the
+    /// person first.
+    pub async fn delete_space(&mut self, id: &str) -> Result<()> {
+        self.done(Op::EndSession {
+            id: id.to_owned(),
+            delete_space: true,
+        })
+        .await
     }
 
     /// Owner only: restores a session that is `ending`.
@@ -799,16 +816,18 @@ impl Client {
         self.done(Op::ReviveSession { id: id.to_owned() }).await
     }
 
-    /// Pairing only: workspaces open to join requests, most recently
+    /// Pairing or host: workspaces open to join requests, most recently
     /// focused first.
     pub async fn list_joinable(&mut self) -> Result<JoinableList> {
         match self.request(Op::ListJoinable).await? {
             Reply::Joinable {
                 host_connected,
                 workspaces,
+                own_spaces,
             } => Ok(JoinableList {
                 host_connected,
                 workspaces,
+                own_spaces,
             }),
             other => Err(unexpected(other)),
         }
@@ -836,10 +855,52 @@ impl Client {
         name: &str,
         project: Option<&str>,
     ) -> Result<JoinGrant> {
+        self.join(workspace, name, project, false).await
+    }
+
+    /// Pairing only: asks, through the window `workspace`, for `project`'s
+    /// own space: a workspace the Mac app hosts, with its own tabs and
+    /// logins, which the project's agents get back whenever they ask. The
+    /// person approves it as they do a join. [`JoinGrant::workspace`] is the
+    /// space, or the window when the person chose that instead. A service
+    /// too old to know spaces would offer the window, so it is not asked:
+    /// [`ErrorCode::Unsupported`].
+    pub async fn request_own_space(
+        &mut self,
+        workspace: &str,
+        name: &str,
+        project: &str,
+    ) -> Result<JoinGrant> {
+        self.knows_own_spaces().await?;
+        self.join(workspace, name, Some(project), true).await
+    }
+
+    /// Fails with [`ErrorCode::Unsupported`] on a service that would ignore
+    /// `own_space`. One that old also refuses a host's `list_joinable`.
+    async fn knows_own_spaces(&mut self) -> Result<()> {
+        match self.list_joinable().await {
+            Ok(list) if list.own_spaces => Ok(()),
+            Err(e) if e.code() != Some(ErrorCode::Forbidden) => Err(e),
+            _ => Err(Error::Service(ErrorBody {
+                code: ErrorCode::Unsupported,
+                message: "the running browser service is too old to give a project its own space"
+                    .into(),
+            })),
+        }
+    }
+
+    async fn join(
+        &mut self,
+        workspace: &str,
+        name: &str,
+        project: Option<&str>,
+        own_space: bool,
+    ) -> Result<JoinGrant> {
         let op = Op::RequestJoin {
             workspace: workspace.to_owned(),
             name: name.to_owned(),
             project: project.map(str::to_owned),
+            own_space,
         };
         match self.request(op).await? {
             Reply::Joined {
@@ -899,11 +960,11 @@ impl Client {
 
     /// Host only: approves or denies an [`Event::JoinRequested`].
     pub async fn answer_join(&mut self, request: u64, allow: bool) -> Result<()> {
-        let scope = None;
         self.done(Op::AnswerJoin {
             request,
             allow,
-            scope,
+            scope: None,
+            own_space: None,
         })
         .await
     }
@@ -911,11 +972,34 @@ impl Client {
     /// Host only: approves an [`Event::JoinRequested`] for `scope`.
     /// [`JoinScope::Project`] needs a request that reported a project.
     pub async fn allow_join(&mut self, request: u64, scope: JoinScope) -> Result<()> {
-        let scope = Some(scope);
+        self.done(Op::AnswerJoin {
+            request,
+            allow: true,
+            scope: Some(scope),
+            own_space: None,
+        })
+        .await
+    }
+
+    /// Host only: approves an [`Event::JoinRequested`], choosing where the
+    /// agent works: its project's own space, or this window. With no
+    /// `scope` the approval lasts as [`Self::answer_join`]'s does. A service
+    /// too old to know spaces would let the agent into the window, so the
+    /// request stays unanswered there: [`ErrorCode::Unsupported`].
+    pub async fn allow_join_in(
+        &mut self,
+        request: u64,
+        scope: Option<JoinScope>,
+        own_space: bool,
+    ) -> Result<()> {
+        if own_space {
+            self.knows_own_spaces().await?;
+        }
         self.done(Op::AnswerJoin {
             request,
             allow: true,
             scope,
+            own_space: Some(own_space),
         })
         .await
     }
@@ -2760,6 +2844,57 @@ mod tests {
             .await
             .unwrap();
         assert!(client.list_sessions().await.unwrap().is_empty());
+    }
+
+    /// #21: a service from before own spaces ignores `own_space` and would
+    /// let the agent into the person's window, so no request reaches it.
+    #[tokio::test]
+    async fn an_old_service_is_not_asked_for_an_own_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("old.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let asked = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let _hello = lines.next_line().await.unwrap();
+            let welcome = ServerMessage::Welcome {
+                role: Role::Pairing,
+            };
+            let welcome = serde_json::to_string(&welcome).unwrap();
+            let mut reply = format!("{welcome}\n");
+            let mut asked = Vec::new();
+            loop {
+                write.write_all(reply.as_bytes()).await.unwrap();
+                let Ok(Some(line)) = lines.next_line().await else {
+                    return asked;
+                };
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                asked.push(request["op"]["op"].as_str().unwrap().to_owned());
+                let response = ServerMessage::Response {
+                    id: request["id"].as_u64().unwrap(),
+                    result: Outcome::Ok(Reply::Joinable {
+                        host_connected: true,
+                        workspaces: vec![],
+                        own_spaces: false,
+                    }),
+                    identity: None,
+                    close_reason: None,
+                    notice: None,
+                };
+                let response = serde_json::to_string(&response).unwrap();
+                assert!(!response.contains("own_spaces"), "as the old one answers");
+                reply = format!("{response}\n");
+            }
+        });
+        let mut client = Client::pair(&socket).await.unwrap();
+        let refused = client.request_own_space("w1", "agent", "/a").await;
+        assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
+        // Nor does the person's window put an agent in one there.
+        let refused = client.allow_join_in(1, None, true).await;
+        assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
+        drop(client);
+        assert_eq!(asked.await.unwrap(), ["list_joinable", "list_joinable"]);
     }
 
     /// #820: only a regular file is read, and never past the limit.

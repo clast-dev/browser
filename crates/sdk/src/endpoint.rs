@@ -300,6 +300,12 @@ impl Endpoint {
         self.owner().await?.end_session(id).await
     }
 
+    /// Deletes project space `id` ([`Client::delete_space`]), with the owner
+    /// token.
+    pub async fn delete_space(&self, id: &str) -> Result<()> {
+        self.owner().await?.delete_space(id).await
+    }
+
     /// Restores the ending session `id`, with the owner token.
     pub async fn cancel_end(&self, id: &str) -> Result<()> {
         self.owner().await?.cancel_end(id).await

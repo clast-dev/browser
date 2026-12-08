@@ -19,6 +19,8 @@ use clast_browser_protocol::settings::{Key, Parsed, Setting};
 use clast_browser_protocol::{ErrorBody, ErrorCode, Event, GrantEntry, JoinEnd, JoinScope};
 use tokio::sync::{oneshot, watch};
 
+use crate::spaces::Admission;
+
 /// How long a person has to answer a join request.
 pub(crate) const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -63,14 +65,24 @@ struct State {
 
 /// A waiting request: who asks, and the channel its answer goes to.
 struct Pending {
-    name: String,
-    project: Option<String>,
+    who: Requester,
     answer: oneshot::Sender<Answer>,
 }
 
+/// Who asks to join, and for what.
+#[derive(Clone)]
+pub(crate) struct Requester {
+    pub(crate) name: String,
+    pub(crate) project: Option<String>,
+    /// For its project's own space instead of the window.
+    pub(crate) own_space: bool,
+}
+
 struct Issued {
-    name: String,
-    project: Option<String>,
+    /// The request it answered. An "always for this project" approval
+    /// covers later requests for the same thing only: one for the
+    /// project's own space never opens the window, nor the reverse.
+    who: Requester,
     /// `None`: until revoked.
     scope: Option<JoinScope>,
     /// Issued under the profile rule: in a profile window, by the person.
@@ -89,17 +101,10 @@ struct Issued {
 }
 
 impl Issued {
-    fn new(
-        name: String,
-        project: Option<String>,
-        scope: Option<JoinScope>,
-        profile: bool,
-        digest: [u8; 32],
-    ) -> Self {
+    fn new(who: Requester, scope: Option<JoinScope>, profile: bool, digest: [u8; 32]) -> Self {
         let now = SystemTime::now();
         Self {
-            name,
-            project,
+            who,
             scope,
             profile,
             digest,
@@ -110,6 +115,14 @@ impl Issued {
             changed: watch::channel(()).0,
         }
     }
+
+    /// Whether it is an "always" approval that covers `who`'s request.
+    fn always(&self, who: &Requester) -> bool {
+        self.scope == Some(JoinScope::Project)
+            && who.project.is_some()
+            && self.who.project == who.project
+            && self.who.own_space == who.own_space
+    }
 }
 
 pub(crate) enum Answer {
@@ -117,6 +130,12 @@ pub(crate) enum Answer {
     Allow {
         grant: String,
         token: String,
+    },
+    /// Approved for the project's own space, for `scope`: the requester's
+    /// side opens the space and issues the grant there
+    /// ([`Pairing::issue`]).
+    OwnSpace {
+        scope: Option<JoinScope>,
     },
     Deny,
     HostGone,
@@ -256,11 +275,10 @@ impl Pairing {
     /// no host connection would see the request.
     pub(crate) fn ask<'a>(
         &'a self,
-        name: String,
-        project: Option<String>,
+        who: Requester,
         send: &'a (dyn Fn(Event) + Sync),
     ) -> Result<Waiting<'a>, ErrorBody> {
-        check_request(&name, project.as_deref())?;
+        check_request(&who)?;
         let mut st = self.state();
         check_listening(&st)?;
         if st.pending.len() >= MAX_PENDING {
@@ -270,15 +288,15 @@ impl Pairing {
         let request = st.next_request;
         let (answer, waiting) = oneshot::channel();
         let entry = Pending {
-            name: name.clone(),
-            project: project.clone(),
+            who: who.clone(),
             answer,
         };
         st.pending.insert(request, entry);
         send(Event::JoinRequested {
             request,
-            name,
-            project,
+            name: who.name,
+            project: who.project,
+            own_space: who.own_space,
         });
         Ok(Waiting {
             pairing: self,
@@ -288,8 +306,14 @@ impl Pairing {
         })
     }
 
+    /// Whether `who`'s request could reach the person here now.
+    pub(crate) fn check(&self, who: &Requester) -> Result<(), ErrorBody> {
+        check_request(who)?;
+        check_listening(&self.state())
+    }
+
     /// Grants a join with no prompt when nobody needs to be asked: a
-    /// `project` the person approved "always" here, or `auto_allow`
+    /// project the person approved "always" here, or `auto_allow`
     /// (`sessions.auto_allow_join`) outside a profile window. Checks the
     /// same conditions as [`Pairing::ask`] and tells the host who joined.
     /// `None` when the person must be asked. Admitted under a project, it
@@ -298,67 +322,65 @@ impl Pairing {
     /// for the caller to forget.
     pub(crate) fn admit(
         &self,
-        name: String,
-        project: Option<String>,
+        who: Requester,
         auto_allow: bool,
         approval: Approval,
         send: &dyn Fn(Event),
     ) -> Result<Option<Vec<[u8; 32]>>, ErrorBody> {
-        check_request(&name, project.as_deref())?;
+        check_request(&who)?;
         let mut st = self.state();
         check_listening(&st)?;
         let profile = st.profile;
-        let matched = project.as_ref().filter(|p| {
-            st.grants.values().any(|g| {
-                g.scope == Some(JoinScope::Project)
-                    && g.profile == profile
-                    && g.project.as_ref() == Some(*p)
-            })
-        });
-        let scope = match matched {
-            Some(_) => Some(JoinScope::Project),
-            None if auto_allow && !profile => None,
-            None => return Ok(None),
+        let always = st
+            .grants
+            .values()
+            .any(|g| g.always(&who) && g.profile == profile);
+        let scope = match always {
+            true => Some(JoinScope::Project),
+            false if auto_allow && !profile => None,
+            false => return Ok(None),
         };
-        let unheld: Vec<String> = match matched {
-            Some(p) => st
-                .grants
-                .iter()
-                .filter(|(_, g)| g.scope == scope && g.project.as_ref() == Some(p) && g.held == 0)
-                .map(|(id, _)| id.clone())
-                .collect(),
-            None => Vec::new(),
-        };
-        // Nobody approves these one by one, so a looping client could
-        // otherwise grow the grant list without bound. Checked before any
-        // grant is replaced, so a refusal keeps the project's approval.
-        if st.grants.len() - unheld.len() >= MAX_AUTO_GRANTS {
-            let e = "too many agents have joined; revoke some in Manage Approved Agents";
-            return Err(body(ErrorCode::Busy, e));
-        }
-        let replaced: Vec<[u8; 32]> = unheld
-            .iter()
-            .filter_map(|id| st.grants.remove(id))
-            .map(|g| {
-                g.revoked.send_replace(true);
-                g.digest
-            })
-            .collect();
-        let issued = Issued::new(
-            name.clone(),
-            project.clone(),
-            scope,
-            profile,
-            approval.digest,
-        );
-        st.grants.insert(approval.grant.clone(), issued);
+        let grant = approval.grant.clone();
+        let replaced = issue_unprompted(&mut st, who.clone(), scope, approval)?;
         drop(st);
         send(Event::Joined {
-            grant: approval.grant,
-            name,
-            project,
+            grant,
+            name: who.name,
+            project: who.project,
+            own_space: false,
         });
         Ok(Some(replaced))
+    }
+
+    /// For a project's own space: whether an "always" approval covers
+    /// `who`'s request.
+    pub(crate) fn always(&self, who: &Requester) -> bool {
+        self.state().grants.values().any(|g| g.always(who))
+    }
+
+    /// For a project's own space: records the grant of a request a window
+    /// let in. One nobody was asked for replaces unheld ones and is capped
+    /// as [`Pairing::admit`] does; the digests it replaced are the caller's
+    /// to forget. `None` when the "always" approval it rests on is gone,
+    /// checked under the lock that revokes it.
+    pub(crate) fn issue(
+        &self,
+        who: Requester,
+        how: Admission,
+        approval: Approval,
+    ) -> Result<Option<Vec<[u8; 32]>>, ErrorBody> {
+        let mut st = self.state();
+        let scope = match how {
+            Admission::Approved(scope) => {
+                let issued = Issued::new(who, scope, false, approval.digest);
+                st.grants.insert(approval.grant, issued);
+                return Ok(Some(Vec::new()));
+            }
+            Admission::Always if !st.grants.values().any(|g| g.always(&who)) => return Ok(None),
+            Admission::Always => Some(JoinScope::Project),
+            Admission::Auto => None,
+        };
+        issue_unprompted(&mut st, who, scope, approval).map(Some)
     }
 
     /// Ends a request that ran out of time. False when an answer won the
@@ -378,11 +400,14 @@ impl Pairing {
     /// to the requester, `None` denies. On approval, true when the grant
     /// was recorded, false when the requester had already left. `scope`
     /// absent means until revoked, or "this time" in a profile window.
+    /// `own_space` absent means what the agent asked for; an approval for
+    /// the project's own space records nothing here and is false.
     pub(crate) fn answer(
         &self,
         request: u64,
         approval: Option<Approval>,
         scope: Option<JoinScope>,
+        own_space: Option<bool>,
         send: &dyn Fn(Event),
     ) -> Result<bool, ErrorBody> {
         let mut st = self.state();
@@ -398,15 +423,18 @@ impl Pairing {
             Some(JoinScope::Unknown) => {
                 return Err(body(ErrorCode::BadRequest, "unknown join scope"));
             }
-            Some(JoinScope::Project) if asked.project.is_none() => {
+            Some(JoinScope::Project) if asked.who.project.is_none() => {
                 let e = "the request reported no project; allow it this time instead";
                 return Err(body(ErrorCode::BadRequest, e));
             }
             _ => {}
         }
+        let own_space = own_space.unwrap_or(asked.who.own_space);
+        if approval.is_some() && own_space && asked.who.project.is_none() {
+            return Err(no_project());
+        }
         let Some(Pending {
-            name,
-            project,
+            who,
             answer: pending,
         }) = st.pending.remove(&request)
         else {
@@ -432,17 +460,22 @@ impl Pairing {
         };
         let profile = st.profile;
         let scope = scope.or(profile.then_some(JoinScope::ThisTime));
-        let issued = Issued::new(name, project, scope, profile, digest);
-        let answer = Answer::Allow {
-            grant: grant.clone(),
-            token,
+        let answer = if own_space {
+            Answer::OwnSpace { scope }
+        } else {
+            Answer::Allow {
+                grant: grant.clone(),
+                token,
+            }
         };
-        let recorded = pending.send(answer).is_ok();
+        let taken = pending.send(answer).is_ok();
+        let recorded = taken && !own_space;
         if recorded {
+            let issued = Issued::new(who, scope, profile, digest);
             st.grants.insert(grant, issued);
         }
         drop(st);
-        let reason = if recorded {
+        let reason = if taken {
             JoinEnd::Allowed
         } else {
             JoinEnd::RequesterGone
@@ -496,7 +529,7 @@ impl Pairing {
     pub(crate) fn agent(&self, id: &str) -> Option<(String, Option<String>)> {
         let st = self.state();
         let g = st.grants.get(id)?;
-        Some((g.name.clone(), g.project.clone()))
+        Some((g.who.name.clone(), g.who.project.clone()))
     }
 
     /// Whether grant `id` exists and is not past its "this time" end,
@@ -509,7 +542,7 @@ impl Pairing {
     }
 
     pub(crate) fn name(&self, id: &str) -> Option<String> {
-        self.state().grants.get(id).map(|g| g.name.clone())
+        self.state().grants.get(id).map(|g| g.who.name.clone())
     }
 
     pub(crate) fn grants(&self) -> Vec<GrantEntry> {
@@ -519,9 +552,10 @@ impl Pairing {
             .iter()
             .map(|(id, g)| GrantEntry {
                 grant: id.clone(),
-                name: g.name.clone(),
+                name: g.who.name.clone(),
                 scope: g.scope,
-                project: g.project.clone(),
+                project: g.who.project.clone(),
+                own_space: false,
             })
             .collect();
         grants.sort_by(|a, b| a.grant.cmp(&b.grant));
@@ -552,11 +586,11 @@ impl Pairing {
         };
         let mut ended = vec![issued];
         if ended[0].scope == Some(JoinScope::Project) {
-            let project = ended[0].project.clone();
+            let project = ended[0].who.project.clone();
             let same: Vec<String> = st
                 .grants
                 .iter()
-                .filter(|(_, g)| g.scope == Some(JoinScope::Project) && g.project == project)
+                .filter(|(_, g)| g.scope == Some(JoinScope::Project) && g.who.project == project)
                 .map(|(id, _)| id.clone())
                 .collect();
             ended.extend(same.iter().filter_map(|id| st.grants.remove(id)));
@@ -622,10 +656,53 @@ fn check_listening(st: &State) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-fn check_request(name: &str, project: Option<&str>) -> Result<(), ErrorBody> {
-    check_label("a join name", name)?;
-    let Some(project) = project else {
-        return Ok(());
+/// Records a grant nobody was asked for. With "always", it replaces the
+/// grants of the same approval no connection holds.
+fn issue_unprompted(
+    st: &mut State,
+    who: Requester,
+    scope: Option<JoinScope>,
+    approval: Approval,
+) -> Result<Vec<[u8; 32]>, ErrorBody> {
+    let unheld: Vec<String> = st
+        .grants
+        .iter()
+        .filter(|(_, g)| scope == g.scope && g.always(&who) && g.held == 0)
+        .map(|(id, _)| id.clone())
+        .collect();
+    // Nobody approves these one by one, so a looping client could
+    // otherwise grow the grant list without bound. Checked before any
+    // grant is replaced, so a refusal keeps the project's approval.
+    if st.grants.len() - unheld.len() >= MAX_AUTO_GRANTS {
+        let e = "too many agents have joined; revoke some in Manage Approved Agents";
+        return Err(body(ErrorCode::Busy, e));
+    }
+    let replaced = unheld
+        .iter()
+        .filter_map(|id| st.grants.remove(id))
+        .map(|g| {
+            g.revoked.send_replace(true);
+            g.digest
+        })
+        .collect();
+    let issued = Issued::new(who, scope, st.profile, approval.digest);
+    st.grants.insert(approval.grant, issued);
+    Ok(replaced)
+}
+
+fn no_project() -> ErrorBody {
+    let e = "a space of its own belongs to a project, and the request reported none";
+    body(ErrorCode::BadRequest, e)
+}
+
+fn check_request(who: &Requester) -> Result<(), ErrorBody> {
+    check_label("a join name", &who.name)?;
+    let Some(project) = &who.project else {
+        return if who.own_space {
+            Err(no_project())
+        } else {
+            Ok(())
+        };
     };
     let count = project.chars().count();
     if count == 0 || count > MAX_PROJECT || project.chars().any(char::is_control) {
@@ -680,6 +757,78 @@ mod tests {
         }
     }
 
+    fn who(name: &str, project: Option<&str>, own_space: bool) -> Requester {
+        Requester {
+            name: name.into(),
+            project: project.map(str::to_owned),
+            own_space,
+        }
+    }
+
+    fn agent() -> Requester {
+        who("agent", None, false)
+    }
+
+    /// "Always" covers the request it answered: one for the window never
+    /// opens the project's space, nor the reverse.
+    #[test]
+    fn an_always_approval_covers_only_what_was_asked_for() {
+        let pairing = Pairing::default();
+        let always = Some(JoinScope::Project);
+        let window = who("a", Some("/p"), false);
+        let space = who("a", Some("/p"), true);
+        pairing
+            .issue(space.clone(), Admission::Approved(always), approval("g1"))
+            .unwrap();
+        assert!(pairing.always(&space));
+        assert!(!pairing.always(&window));
+        assert!(!pairing.always(&who("a", Some("/q"), true)));
+        // A second agent of the project replaces the unheld grant.
+        let again = |grant| {
+            let issued = pairing.issue(space.clone(), Admission::Always, approval(grant));
+            issued.unwrap()
+        };
+        assert_eq!(again("g2").unwrap().len(), 1);
+        assert_eq!(pairing.grants().len(), 1);
+        // Revoked while a third was on its way in: it must ask.
+        pairing.revoke("g2").unwrap();
+        assert!(again("g3").is_none());
+        assert!(pairing.grants().is_empty());
+    }
+
+    /// The person may put any request that names a project in its own
+    /// space; nothing is then recorded for the window.
+    #[test]
+    fn the_person_chooses_between_the_window_and_the_space() {
+        let pairing = Pairing::default();
+        let send = |_| {};
+        pairing.set_advert(1, Some("w".into()), true, &send);
+        let _host = pairing.host_subscribed(&send);
+
+        let plain = pairing.ask(agent(), &send).unwrap();
+        let ok = Some(approval("g1"));
+        let refused = pairing.answer(plain.request, ok, None, Some(true), &send);
+        assert_eq!(refused.unwrap_err().code, ErrorCode::BadRequest);
+
+        let mut moved = pairing.ask(who("a", Some("/p"), false), &send).unwrap();
+        let ok = Some(approval("g2"));
+        let recorded = pairing.answer(moved.request, ok, None, Some(true), &send);
+        assert!(!recorded.unwrap());
+        let this_time = Some(JoinScope::ThisTime);
+        let answer = moved.answer.try_recv().unwrap();
+        assert!(matches!(answer, Answer::OwnSpace { scope } if scope == this_time));
+        assert!(pairing.grants().is_empty());
+
+        let mut kept = pairing.ask(who("a", Some("/p"), true), &send).unwrap();
+        let ok = Some(approval("g3"));
+        let recorded = pairing.answer(kept.request, ok, None, Some(false), &send);
+        assert!(recorded.unwrap());
+        assert!(matches!(
+            kept.answer.try_recv().unwrap(),
+            Answer::Allow { .. }
+        ));
+    }
+
     #[test]
     fn auto_allow_join_is_on_unless_set_off() {
         let set = |value: &str| Setting {
@@ -699,21 +848,15 @@ mod tests {
         pairing.set_advert(1, Some("w".into()), false, &send);
         let _host = pairing.host_subscribed(&send);
         for n in 0..MAX_AUTO_GRANTS {
-            let admitted = pairing.admit(
-                "agent".into(),
-                None,
-                true,
-                approval(&format!("g{n}")),
-                &send,
-            );
+            let admitted = pairing.admit(agent(), true, approval(&format!("g{n}")), &send);
             assert!(admitted.unwrap().is_some());
         }
-        let full = pairing.admit("agent".into(), None, true, approval("gx"), &send);
+        let full = pairing.admit(agent(), true, approval("gx"), &send);
         assert_eq!(full.unwrap_err().code, ErrorCode::Busy);
         pairing.revoke("g0").unwrap();
         assert!(
             pairing
-                .admit("agent".into(), None, true, approval("g0"), &send)
+                .admit(agent(), true, approval("g0"), &send)
                 .unwrap()
                 .is_some()
         );
@@ -728,8 +871,8 @@ mod tests {
         let send = |e| events.lock().unwrap().push(e);
         pairing.set_advert(1, Some("w".into()), false, &send);
         let _host = pairing.host_subscribed(&send);
-        let mut waiting = pairing.ask("agent".into(), None, &send).unwrap();
-        let answered = pairing.answer(waiting.request, Some(approval("g1")), None, &send);
+        let mut waiting = pairing.ask(agent(), &send).unwrap();
+        let answered = pairing.answer(waiting.request, Some(approval("g1")), None, None, &send);
         assert!(answered.unwrap());
         assert!(!pairing.expire(waiting.request, &send));
         let kept = waiting.answer.try_recv();
@@ -745,8 +888,8 @@ mod tests {
         let send = |_| {};
         pairing.set_advert(1, Some("w".into()), false, &send);
         let _host = pairing.host_subscribed(&send);
-        let waiting = pairing.ask("agent".into(), None, &send).unwrap();
-        let answered = pairing.answer(waiting.request, Some(approval("g1")), None, &send);
+        let waiting = pairing.ask(agent(), &send).unwrap();
+        let answered = pairing.answer(waiting.request, Some(approval("g1")), None, None, &send);
         assert!(answered.unwrap());
         drop(waiting);
         assert!(pairing.grants().is_empty());
@@ -761,8 +904,8 @@ mod tests {
         let send = |_| {};
         pairing.set_advert(1, Some("w".into()), true, &send);
         let _host = pairing.host_subscribed(&send);
-        let waiting = pairing.ask("agent".into(), None, &send).unwrap();
-        let answered = pairing.answer(waiting.request, Some(approval("g1")), None, &send);
+        let waiting = pairing.ask(agent(), &send).unwrap();
+        let answered = pairing.answer(waiting.request, Some(approval("g1")), None, None, &send);
         assert!(answered.unwrap());
         assert!(pairing.hold("g1", Duration::ZERO, THIS_TIME_MAX).is_none());
         assert!(pairing.hold("g1", Duration::ZERO, Duration::ZERO).is_none());
@@ -796,18 +939,19 @@ mod tests {
         pairing.set_advert(1, Some("w".into()), false, &send);
         let _host = pairing.host_subscribed(&send);
         for n in 0..MAX_AUTO_GRANTS {
-            let admitted = pairing.admit("a".into(), None, true, approval(&format!("g{n}")), &send);
+            let admitted = pairing.admit(agent(), true, approval(&format!("g{n}")), &send);
             assert!(admitted.unwrap().is_some());
         }
         // A prompted approval is not capped.
-        let waiting = pairing.ask("p".into(), Some("/p".into()), &send).unwrap();
+        let project = who("p", Some("/p"), false);
+        let waiting = pairing.ask(project.clone(), &send).unwrap();
         let scope = Some(JoinScope::Project);
         assert!(
             pairing
-                .answer(waiting.request, Some(approval("gp")), scope, &send)
+                .answer(waiting.request, Some(approval("gp")), scope, None, &send)
                 .unwrap()
         );
-        let refused = pairing.admit("p".into(), Some("/p".into()), true, approval("gq"), &send);
+        let refused = pairing.admit(project, true, approval("gq"), &send);
         assert_eq!(refused.unwrap_err().code, ErrorCode::Busy);
         assert!(pairing.grants().iter().any(|g| g.grant == "gp"));
     }
@@ -819,8 +963,8 @@ mod tests {
         let send = |_| {};
         pairing.set_advert(1, Some("w".into()), false, &send);
         let _host = pairing.host_subscribed(&send);
-        let mut waiting = pairing.ask("agent".into(), None, &send).unwrap();
-        let denied = pairing.answer(waiting.request, None, Some(JoinScope::Unknown), &send);
+        let mut waiting = pairing.ask(agent(), &send).unwrap();
+        let denied = pairing.answer(waiting.request, None, Some(JoinScope::Unknown), None, &send);
         assert!(!denied.unwrap());
         assert!(matches!(waiting.answer.try_recv(), Ok(Answer::Deny)));
     }
@@ -833,10 +977,10 @@ mod tests {
         let send = |_| {};
         pairing.set_advert(1, Some("w".into()), true, &send);
         let _host = pairing.host_subscribed(&send);
-        let waiting = pairing.ask("agent".into(), None, &send).unwrap();
+        let waiting = pairing.ask(agent(), &send).unwrap();
         assert!(
             pairing
-                .answer(waiting.request, Some(approval("g1")), None, &send)
+                .answer(waiting.request, Some(approval("g1")), None, None, &send)
                 .unwrap()
         );
         let (idle, max) = (Duration::from_secs(120), Duration::from_secs(86_400));
