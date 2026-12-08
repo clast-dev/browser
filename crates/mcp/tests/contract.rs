@@ -834,6 +834,7 @@ async fn lists_the_tools() {
             "close",
             "console",
             "network",
+            "network_messages",
             "request",
             "response_body",
             "scripts",
@@ -1838,8 +1839,12 @@ async fn console_network_and_a_response_body() {
         &["missing.json"],
     )
     .await;
+    let (failed, cursor) = failed.split_once("\ncursor: ").unwrap();
     assert_eq!(failed.lines().count(), 1, "{failed}");
     assert!(failed.contains(" GET 404 "), "{failed}");
+    let since = json!({ "tab": "t1", "since": cursor, "type": "document", "method": "GET" });
+    let since = mcp.ok("network", since).await;
+    assert!(since.starts_with("no requests\ncursor: "), "{since}");
 
     let page = mcp
         .ok(
@@ -2021,6 +2026,7 @@ async fn evidence_arguments_are_checked_before_the_service() {
         ("screenshot", json!({ "tab": "t1", "full_page": "yes" })),
         ("console", json!({ "tab": "t1", "min_level": "loud" })),
         ("network", json!({ "tab": "t1", "failed_only": 1 })),
+        ("network_messages", json!({ "tab": "t1" })),
         ("request", json!({ "tab": "t1" })),
         ("response_body", json!({ "tab": "t1" })),
         ("scripts", json!({ "tab": "t1", "line": -1 })),

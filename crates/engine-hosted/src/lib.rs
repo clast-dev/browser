@@ -2062,6 +2062,8 @@ impl Context for HostedContext {
                         status: r.status,
                         mime_type: r.mime_type,
                         failure: r.failure,
+                        script: None,
+                        messages: None,
                     })
                     .collect(),
                 missed_events,

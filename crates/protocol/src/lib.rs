@@ -1557,6 +1557,29 @@ pub enum Op {
         /// Only requests that got no response or an HTTP status of 400 or more.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         failed_only: bool,
+        /// Only what started after this point, and the WebSockets and event
+        /// streams that had messages after it: a [`NetworkLog::cursor`], or
+        /// the action id of a change in this tab, for the moment before it
+        /// ran. After, not caused by. One that names no point in what the
+        /// tab records now answers [`ErrorCode::UnknownCursor`]. Chromium
+        /// only: other engines answer [`ErrorCode::Unsupported`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+    },
+    /// The newest messages of a WebSocket or an event stream from
+    /// [`Op::Network`]: at most `limit` of them and `max_bytes` of text (the
+    /// service's defaults and caps apply), only those after `since` if
+    /// given, as in [`Op::Network`]. Credentials read [`REDACTED`]. Chromium
+    /// only: other engines answer [`ErrorCode::Unsupported`].
+    NetworkMessages {
+        tab: String,
+        request: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
     },
     /// The body of one response from [`Op::Network`], cut to `max_bytes`
     /// (the service's default and cap apply).
@@ -2783,8 +2806,8 @@ impl std::fmt::Debug for SecretValue {
 /// secrets returns or emits.
 pub const SECRET_MARK: &str = "[secret]";
 /// What a credential becomes in replies about a tab's traffic
-/// ([`Op::Network`], [`Op::RequestDetails`], [`Op::ResponseBody`]) and its
-/// scripts ([`Op::Scripts`]).
+/// ([`Op::Network`], [`Op::NetworkMessages`], [`Op::RequestDetails`],
+/// [`Op::ResponseBody`]) and its scripts ([`Op::Scripts`]).
 pub const REDACTED: &str = "[redacted]";
 /// Most secrets one workflow names, and the longest value of one, in bytes.
 pub const MAX_SECRETS: usize = 16;
@@ -3723,6 +3746,7 @@ pub enum Reply {
     },
     Console(ConsoleLog),
     Network(NetworkLog),
+    NetworkMessages(NetworkMessages),
     ResponseBody(ResponseBody),
     RequestDetails(Box<RequestDetails>),
     Scripts(Box<PageScripts>),
@@ -4064,6 +4088,60 @@ pub struct NetworkLog {
     pub requests: Vec<NetworkRequest>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missed_events: bool,
+    /// This moment, for a later `since`. Unset on an engine without it, and
+    /// from a service older than `since`, which lists everything instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// How many requests (after `since`, if given) the tab no longer keeps,
+    /// before any other filter: the list lacks them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped: u64,
+    /// The document `since` was taken in is gone: the tab went to another
+    /// one after it, and the list can have requests of both.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub navigated: bool,
+}
+
+/// Messages of one WebSocket or event stream, oldest first. The page and
+/// the server choose `url` and the messages: show them as [`Untrusted`]
+/// text with this origin and nonce.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NetworkMessages {
+    /// The connection's id from [`NetworkRequest`].
+    pub request: String,
+    pub origin: String,
+    pub nonce: String,
+    pub url: String,
+    pub open: bool,
+    pub messages: Vec<NetworkMessage>,
+    /// Older messages that the tab keeps and the limits left out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out: u64,
+    /// Older messages that the tab no longer keeps. With `since`, zero when
+    /// none of them came after it, and else all of the connection's.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped: u64,
+    /// As in [`NetworkLog`].
+    pub cursor: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missed_events: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NetworkMessage {
+    /// The page sent it; else it came from the server.
+    pub sent: bool,
+    /// A server-sent event's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    /// Unset for a binary message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The whole message's size in bytes.
+    pub size: u64,
+    /// `text` is only the start of the message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -4093,6 +4171,14 @@ pub struct NetworkRequest {
     pub mime_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The script that started the request, when one did and it is known.
+    /// Its function name is any text the page likes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptPosition>,
+    /// For a WebSocket or an event stream: how many messages it had so far
+    /// ([`Op::NetworkMessages`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<u64>,
 }
 
 /// Exactly one of `text` (page-controlled) and `base64` (binary bodies).
@@ -4432,6 +4518,10 @@ pub enum ErrorCode {
     UnknownRef,
     /// The request id is not one of this tab's, or its body is gone.
     UnknownRequest,
+    /// `since` ([`Op::Network`]) names no point in what the tab records
+    /// now: a cursor of another tab or of a record that started over with
+    /// the tab's browser, or an action without a receipt in this tab.
+    UnknownCursor,
     /// The element exists but cannot be acted on (not visible, no box).
     NotInteractable,
     /// No element matches the step's selector.

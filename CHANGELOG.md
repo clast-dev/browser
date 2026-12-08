@@ -46,6 +46,9 @@ this repository existed; its full history is in `git log`.
 - `request` shows what one request sent and got back (Chromium): query, headers,
   body, redirects, timing and the script that started it. `network`, `request`
   and `response_body` replace credentials with `[redacted]`.
+- `network` filters by type and method and, on Chromium, lists what came after an
+  action or a cursor, with the script that started each request.
+  `network_messages` reads WebSocket and server-sent event messages (Chromium).
 - `scripts` lists a page's scripts, searches them and reads part of one
   (Chromium), with credentials as `[redacted]`.
 - A smaller MCP tool set that costs agents less context. Sessions survive an

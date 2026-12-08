@@ -30,11 +30,12 @@ use clast_browser_engine::passwords;
 use clast_browser_engine::{
     Area, BodyContent, Capability, Carried, Chord, CloseReason, ConsoleMessage, Context, Cookie,
     CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine,
-    EngineError, FrameStream, HeldKey, Located, NetworkRequest, PageScripts, PageSnapshot,
-    PickedRefs, PointFrame, Pointer, Recorded, Recording, RequestDetails, ResponseBody, Result,
-    Screenshot, ScriptQuery, SelectedOption, SiteData, StreamFrame, TabEvent, TabEventKind, TabId,
-    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, TraceSummary, UploadFile,
-    Usage, anchor_expression, describe_expression, from_page_json,
+    EngineError, FrameStream, HeldKey, Located, Messages, NetworkRequest, PageScripts,
+    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, RequestDetails,
+    ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption, SiteData, StreamFrame, TabEvent,
+    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
+    TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, anchor_expression, describe_expression,
+    from_page_json,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -68,6 +69,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Console,
     Capability::Network,
     Capability::RequestDetails,
+    Capability::Traffic,
     Capability::Scripts,
     Capability::ChromiumTrace,
     Capability::ChromiumRecord,
@@ -3886,8 +3888,34 @@ impl Context for ChromiumContext {
     }
 
     async fn network(&self, tab: &TabId) -> Result<Recorded<NetworkRequest>> {
+        Ok(self.network_since(tab, None).await?.recorded)
+    }
+
+    async fn traffic_point(&self, tab: &TabId) -> Result<TrafficPoint> {
         let log = self.log(tab).await?;
-        Ok(log.lock().unwrap_or_else(|e| e.into_inner()).requests())
+        Ok(log.lock().unwrap_or_else(|e| e.into_inner()).now())
+    }
+
+    async fn network_since(&self, tab: &TabId, since: Option<TrafficPoint>) -> Result<Traffic> {
+        let log = self.log(tab).await?;
+        Ok(log.lock().unwrap_or_else(|e| e.into_inner()).traffic(since))
+    }
+
+    async fn network_messages(
+        &self,
+        tab: &TabId,
+        request: &str,
+        since: Option<TrafficPoint>,
+    ) -> Result<Messages> {
+        let log = self.log(tab).await?;
+        let log = log.lock().unwrap_or_else(|e| e.into_inner());
+        match (log.messages(request, since), log.url_of(request)) {
+            (Some(messages), _) => Ok(messages),
+            (None, Some(_)) => Err(EngineError::Engine(format!(
+                "{request} has no messages: it is neither a WebSocket nor an event stream"
+            ))),
+            (None, None) => Err(EngineError::UnknownRequest(request.to_owned())),
+        }
     }
 
     async fn response_body(

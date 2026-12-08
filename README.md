@@ -594,12 +594,12 @@ person](#asking-for-the-person)). `request_site_signin{site}` asks for their
 sign-in to one site (see [Site sign-in for a headless
 workspace](#site-sign-in-for-a-headless-workspace)). The evidence
 tools are `console`,
-`network`, `request` and `response_body` (see [Requests](#requests)),
-`scripts` (see [Scripts](#scripts)), plus
+`network`, `network_messages`, `request` and `response_body` (see
+[Requests](#requests)), `scripts` (see [Scripts](#scripts)), plus
 `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start` and
 `chromium_record_stop` for the `chromium.*` operations below. MCP clients such
 as Claude Code accept only letters, digits, `_` and `-` in tool names, hence
-the underscore. Console text, request details, response bodies, scripts and traced function names arrive
+the underscore. Console text, request details, messages, response bodies, scripts and traced function names arrive
 between untrusted-page-content markers.
 
 - Claude Code: `claude mcp add browser -- clast-browser mcp`
@@ -1051,7 +1051,8 @@ request and stops at the first that fails, unless that step has
   and in the workspace's events (URLs, titles, dialog messages) while it runs
   and for 2 s after. It captures no screenshot. Conditions still check the
   page itself, so `wait` and `assert` can test for an echoed value.
-- The tab's `console`, `network`, `request`, `response_body` and `scripts` replies redact the
+- The tab's `console`, `network`, `network_messages`, `request`, `response_body`
+  and `scripts` replies redact the
   values until the tab closes, as its logs keep them. A workflow with
   secrets on a tab being recorded answers `busy`, and so does
   `chromium_record_start` while one runs there. Direct calls such as
@@ -1315,6 +1316,53 @@ Chromium only; other engines answer `unsupported`. Requests of out-of-process
 iframes and workers are not recorded. A tab keeps 8 MiB of details: older
 requests stay in the list without them.
 
+### Requests since an action
+
+`network` takes these filters, on every engine that lists requests except for
+`since`:
+
+- `since` (Chromium): only what started after a point, plus older WebSockets and
+  event streams that had messages after it. The point is the `cursor` of an
+  earlier `network` or `network_messages` reply, or the
+  [action id](#action-receipts) of a change in the same tab, which stands for
+  the moment before the change ran.
+- `resource_type` (MCP and CLI: `type`), such as `document`, `fetch`, `xhr` or
+  `websocket`, and `method`, in any case. The SDK applies these two to the reply;
+  the protocol has no field for them.
+
+`since` means "after", not "caused by": a page's polling and analytics show up
+next to what a click sent. On Chromium each entry names the script position that
+started it, when known, which helps to tell them apart. A request can also start
+some time after the click returns, so ask again if it is not there yet.
+
+The list never leaves something out silently:
+
+- `navigated`: the document the point was taken in is gone. The list then has
+  what came after the point from both documents.
+- `dropped`: how many requests after the point are no longer kept. A tab keeps
+  its last 1000, and open connections before others. When an older connection
+  with messages after the point is gone, the count is at least 1.
+- A cursor of another tab, or from before the tab's browser slept or restarted,
+  answers `unknown_cursor`. So does an action that has no receipt any more or ran
+  in another tab.
+
+### WebSocket and event stream messages
+
+WebSockets are entries in `network`, and they and event streams show how many
+messages they had. `network_messages` (SDK: `Client::network_messages`, CLI:
+`clast-browser network-messages TAB ID`) returns the newest ones, oldest first:
+for a WebSocket in both directions, for server-sent events with the event's name.
+`limit` (default 50, at most 500) and `max_bytes` for all texts together (default
+64 KiB, at most 1 MiB) bound the reply, and `left_out` counts what did not fit.
+`since` works as above. To read what a connection in a `since` list sent and got,
+pass the same `since` again: the list's own `cursor` is the moment of that reply,
+after those messages.
+
+A tab keeps 4 MiB of messages, and the first 64 KiB of each; the oldest go first,
+and `dropped` counts them. Binary messages show only their size. Chromium only;
+other engines answer `unsupported`. An event stream that a page reads with
+`fetch` instead of `EventSource` has no messages here.
+
 ## Scripts
 
 `scripts` (SDK: `Client::scripts`, CLI: `clast-browser scripts TAB`) shows the
@@ -1350,8 +1398,9 @@ answer `unsupported`. The list leaves out:
 
 ## Credentials in replies
 
-`network`, `request`, `response_body` and `scripts` never show the credentials they
-recognise, and no option turns that off. Names stay, values read `[redacted]`:
+`network`, `network_messages`, `request`, `response_body` and `scripts` never show
+the credentials they recognise, and no option turns that off. Names stay, values
+read `[redacted]`:
 
 - `Authorization`, `Cookie`, `Set-Cookie` and proxy credentials, and every
   header, query parameter, form field and JSON, JavaScript or GraphQL member
@@ -1370,7 +1419,7 @@ what the tab's password fields held (the last 256 values), also URL- or
 JSON-encoded. While one was being typed, it is hidden from its fourth character
 on. A password of 1 to 3 characters is hidden only where it is a whole string or
 parameter.
-`url_contains` matches the URL as shown, and `search` skips a match that touches a
+`network`'s filters match what is shown, and `search` skips a match that touches a
 hidden value, so neither can be used to guess one. Sizes and positions stay those
 of the original, so they can tell how long a hidden value is.
 
@@ -1382,6 +1431,7 @@ It cannot recognise:
   quote it, such as YAML;
 - anything in a binary body, or that the page encrypted, hashed or
   base64-encoded;
+- one that is split over several messages;
 - a password in a closed shadow root or an out-of-process iframe, or one a
   script sets and sends without any input to the page.
 
