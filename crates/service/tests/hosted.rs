@@ -1892,6 +1892,114 @@ async fn selector_steps_reach_a_host_that_declares_locate() {
     serve.abort();
 }
 
+/// Serves `#field` on a page that is replaced as each of the first `moves`
+/// fills arrives; `refusal` is what the host answers those with.
+async fn fill_on_a_moving_page(
+    moves: u64,
+    refusal: ErrorCode,
+    step: impl Fn(&str) -> serde_json::Value,
+) -> (clast_browser_sdk::WorkflowReport, Vec<HostOp>) {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "fill", "locate"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    let log: Arc<Mutex<Vec<HostOp>>> = Arc::default();
+    let seen = log.clone();
+    let serve = tokio::spawn(async move {
+        let mut revision = 1;
+        // A new document has no field yet when it is first looked at.
+        let mut loading = false;
+        while let Ok(Some(call)) = calls.next_call().await {
+            seen.lock().unwrap().push(call.call.clone());
+            let result = match &call.call {
+                HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                    url: "http://fixture.test/a".into(),
+                    content: "- textbox \"Name\" [ref=e1]".into(),
+                }),
+                HostOp::Locate { .. } => Ok(HostResult::Found {
+                    r#ref: (!std::mem::take(&mut loading)).then(|| format!("e{revision}")),
+                    more: false,
+                }),
+                HostOp::Fill { .. } if revision <= moves => {
+                    revision += 1;
+                    loading = true;
+                    let url = "http://fixture.test/b".into();
+                    let committed = HostEvent::Committed {
+                        url,
+                        revision_hint: revision,
+                        can_go_back: true,
+                        can_go_forward: false,
+                        initiator: None,
+                    };
+                    sender.event(&call.tab, committed).await.unwrap();
+                    Err(error(refusal, "the page changed"))
+                }
+                HostOp::Fill { text, .. } => Ok(HostResult::Filled {
+                    value: text.clone(),
+                }),
+                _ => Ok(HostResult::Done),
+            };
+            sender.reply(call.id, revision, result).await.unwrap();
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let snapshot = agent.snapshot(&tab).await.unwrap();
+    let given = ref_of(&snapshot.content.text);
+    let steps: Vec<Step> = serde_json::from_value(serde_json::json!([step(&given)])).unwrap();
+    let report = agent.workflow(&tab, steps).await.unwrap();
+    serve.abort();
+    let fills = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|op| matches!(op, HostOp::Fill { .. }))
+        .cloned()
+        .collect();
+    (report, fills)
+}
+
+fn fill_op(r: &str) -> HostOp {
+    HostOp::Fill {
+        r#ref: r.into(),
+        text: "abc".into(),
+    }
+}
+
+/// A step's selector is resolved again when the document changed before the
+/// host ran the step, also while the new document is still loading.
+#[tokio::test]
+async fn a_selector_step_refused_by_a_new_document_runs_there_once() {
+    let by_selector =
+        |_: &str| serde_json::json!({ "step": "fill", "selector": "#field", "text": "abc" });
+    let (report, fills) = fill_on_a_moving_page(2, ErrorCode::StaleRevision, by_selector).await;
+    assert_eq!(report.failed, None, "{report:?}");
+    assert_eq!(report.passed, 1);
+    // The first two were refused unrun; the third is the only one that ran.
+    assert_eq!(fills, [fill_op("e1"), fill_op("e2"), fill_op("e3")]);
+}
+
+/// A host's own `stale_ref` can follow input that ran (a fill whose page
+/// navigated before its read-back), so the step is not repeated.
+#[tokio::test]
+async fn a_selector_step_that_may_have_run_is_not_repeated() {
+    let by_selector =
+        |_: &str| serde_json::json!({ "step": "fill", "selector": "#field", "text": "abc" });
+    let (report, fills) = fill_on_a_moving_page(1, ErrorCode::StaleRef, by_selector).await;
+    assert_eq!(report.failed.unwrap().error.code, ErrorCode::StaleRef);
+    assert_eq!(fills, [fill_op("e1")]);
+}
+
+#[tokio::test]
+async fn a_given_ref_refused_by_a_new_document_stays_stale() {
+    let by_ref = |r: &str| serde_json::json!({ "step": "fill", "ref": r, "text": "abc" });
+    let (report, fills) = fill_on_a_moving_page(1, ErrorCode::StaleRevision, by_ref).await;
+    assert_eq!(report.failed.unwrap().error.code, ErrorCode::StaleRef);
+    assert_eq!(fills, [fill_op("e1")]);
+}
+
 #[tokio::test]
 async fn press_and_fill_reach_a_host_that_declares_them() {
     let env = start().await;

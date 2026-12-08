@@ -780,7 +780,7 @@ impl HostedContext {
             | wire::HostOp::Screenshot {
                 area: wire::Area::Element(r#ref),
             } => {
-                let own = resolve_ref(r#ref, &suffix)?;
+                let own = resolve_ref(r#ref, &suffix).map_err(|e| unrun(e, capability))?;
                 Some(std::mem::replace(r#ref, own))
             }
             _ => None,
@@ -1163,6 +1163,19 @@ fn needed(op: &wire::HostOp) -> Capability {
     }
 }
 
+/// `e`, for a call the host did not run. One of these calls is a whole
+/// input; a pointer gesture is several, and knows itself which came first.
+fn unrun(e: EngineError, capability: Capability) -> EngineError {
+    match capability {
+        Capability::Input
+        | Capability::Press
+        | Capability::Fill
+        | Capability::SelectOption
+        | Capability::Paste => e.before_input(),
+        _ => e,
+    }
+}
+
 /// A host's failure as the engine error the service maps back to the same
 /// code. `subject` is the ref or tab the call named; `capability` is what
 /// the call needed, for a host that cannot do it.
@@ -1184,7 +1197,9 @@ fn host_error(
         C::Timeout => EngineError::Timeout(e.message),
         C::Busy => EngineError::Busy(e.message),
         C::UnknownRequest => EngineError::UnknownRequest(e.message),
-        C::StaleRevision if reference.is_some() => EngineError::StaleRef(subject),
+        C::StaleRevision if reference.is_some() => {
+            unrun(EngineError::StaleRef(subject), capability)
+        }
         C::StaleRevision => EngineError::StaleRevision(e.message),
         // Only a selector the page could not parse; the service answers its
         // client with the same code.

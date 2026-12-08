@@ -1027,6 +1027,10 @@ request and stops at the first that fails, unless that step has
   stale ref or a document that changed mid-check) counts as "not yet", so a
   wait can span a navigation. `assert` checks once and fails with
   `assertion_failed`.
+- A step that names its element by selector looks it up again, for up to 5 s,
+  when the page changed documents before the step sent it any input. Once
+  input may have reached the page the step fails with `stale_ref` and is not
+  repeated, and so does a step given a ref of the old document.
 - Conditions: `text` is part of a name or value in the tab's snapshot (what a
   person reads, not the roles and attributes around it), or the element named
   by `visible` is attached, has a size and is not hidden by CSS, or `url` is

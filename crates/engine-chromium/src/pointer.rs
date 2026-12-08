@@ -71,7 +71,10 @@ impl Shared {
         pointer: &Pointer,
         frame: PointFrame,
     ) -> Result<()> {
-        let node = self.element(tab, r).await?;
+        let node = self
+            .element(tab, r)
+            .await
+            .map_err(EngineError::before_input)?;
         // First, before any scroll or mapping: points read off an image of
         // another frame shape are refused as that, not as whatever they now
         // miss (outside the box, covered).
@@ -137,7 +140,9 @@ impl Shared {
         // read the frame they rest on in that same run.
         let placed = self.run(tab, r, node, GEOMETRY, geometry(true)).await?;
         // A navigation since the ref was resolved makes it stale here.
-        self.element(tab, r).await?;
+        self.element(tab, r)
+            .await
+            .map_err(EngineError::before_input)?;
         if placed.frame.as_ref().is_some_and(&stale) {
             return Err(unobserved("only the scroll ran, no pointer event was sent"));
         }

@@ -199,6 +199,12 @@ pub(crate) async fn run_planned<C: Context>(
                 Action::Step(WorkflowStep { step, .. }) => Some(step),
                 Action::History(_) => None,
             };
+            // A ref the client gave names one document; only a selector or a
+            // saved candidate can be resolved in another.
+            let resolves = !item.candidates.is_empty()
+                || step.is_some_and(|s| {
+                    matches!(target_mut(&mut s.clone()), Some(Target::Selector(_)))
+                });
             // A key that does not parse fails in its step, as it always did.
             let chord = match step {
                 Some(Step::Press { key, .. }) => crate::chord(key).ok(),
@@ -226,30 +232,53 @@ pub(crate) async fn run_planned<C: Context>(
                 }
                 .into());
             }
-            // An input step checks and dispatches, its target's resolution
-            // included, under the tab's gate: no hold is claimed between.
-            let gate_guard = if input { Some(gate.lock().await) } else { None };
-            held(input, chord.as_ref())?;
-            // A click, hover or drag would press or move the button the
-            // caller holds down from a direct `down`.
-            if matches!(
-                step,
-                Some(
-                    Step::Click { .. }
-                        | Step::Pointer {
-                            gesture: Gesture::Click { .. }
-                                | Gesture::Hover { .. }
-                                | Gesture::Drag { .. },
-                            ..
-                        }
-                )
-            ) {
-                holds.check_button_up(client)?;
-            }
-            let (read, acted) = runner
-                .planned(item.action.clone(), &item.candidates)
-                .await?;
-            drop(gate_guard);
+            // When to stop looking for the step's element in a new document;
+            // set once the page changed documents before any input was sent.
+            let mut retry_until = None;
+            let (read, acted) = loop {
+                // An input step checks and dispatches, its target's resolution
+                // included, under the tab's gate: no hold is claimed between.
+                let gate_guard = if input { Some(gate.lock().await) } else { None };
+                held(input, chord.as_ref())?;
+                // A click, hover or drag would press or move the button the
+                // caller holds down from a direct `down`.
+                if matches!(
+                    step,
+                    Some(
+                        Step::Click { .. }
+                            | Step::Pointer {
+                                gesture: Gesture::Click { .. }
+                                    | Gesture::Hover { .. }
+                                    | Gesture::Drag { .. },
+                                ..
+                            }
+                    )
+                ) {
+                    holds.check_button_up(client)?;
+                }
+                let ran = runner.planned(item.action.clone(), &item.candidates).await;
+                drop(gate_guard);
+                let e = match ran {
+                    Err(Failure::Moved(e)) if resolves => {
+                        retry_until.get_or_insert_with(|| {
+                            runner.deadline.min(Instant::now() + DEFAULT_WAIT)
+                        });
+                        e
+                    }
+                    // The new document may not have the element yet.
+                    Err(Failure::Error(e))
+                        if retry_until.is_some() && e.code == ErrorCode::NoMatch =>
+                    {
+                        e
+                    }
+                    Err(Failure::Moved(e)) => return Err(e.into()),
+                    ran => break ran?,
+                };
+                if retry_until.is_some_and(|until| Instant::now() + POLL >= until) {
+                    return Err(e.into());
+                }
+                tokio::time::sleep(POLL).await;
+            };
             if let Some(post) = &item.post {
                 runner.post(post, acted.as_deref()).await?;
             }
@@ -362,7 +391,7 @@ impl<C: Context> Runner<'_, C> {
                     .ctx
                     .snapshot_root(self.tab, &r)
                     .await
-                    .map_err(crate::fail)?;
+                    .map_err(|e| crate::fail(e.before_input()))?;
                 let text: Vec<String> = quoted(&snap.text).collect();
                 Ok(Some((snap.url, text.join("\n"))))
             }
@@ -526,7 +555,7 @@ impl<C: Context> Runner<'_, C> {
                 .into())
             }
             mut step => {
-                let r = self.resolve(candidates).await?;
+                let r = self.resolve(candidates).await.map_err(moved)?;
                 *target_mut(&mut step).expect("candidates belong to a step with a target") =
                     Target::Ref(r.clone());
                 Ok((self.step(step).await?, Some(r)))
@@ -760,8 +789,8 @@ impl<C: Context> Runner<'_, C> {
             Target::Selector(s) => s,
         };
         self.needs(Capability::Locate)?;
-        let found = self.ctx.locate(self.tab, s).await.map_err(crate::fail)?;
-        match found {
+        let found = self.ctx.locate(self.tab, s).await;
+        match found.map_err(|e| moved(crate::fail(e)))? {
             Some(found) if !found.more => Ok(found.r#ref),
             Some(_) => Err(ErrorBody {
                 code: ErrorCode::AmbiguousMatch,
@@ -828,6 +857,17 @@ impl<C: Context> Runner<'_, C> {
                 }
             }
         }
+    }
+}
+
+/// A failed lookup of the element a step acts on, before the step sent
+/// anything: one that saw two documents can be repeated.
+fn moved(failure: Failure) -> Failure {
+    match failure {
+        Failure::Error(e) if e.code == ErrorCode::Engine && e.message.contains("navigated") => {
+            Failure::Moved(e)
+        }
+        other => other,
     }
 }
 

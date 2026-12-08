@@ -3192,7 +3192,10 @@ impl Context for ChromiumContext {
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
-        let node = self.element(&tab, r).await?;
+        let node = self
+            .element(&tab, r)
+            .await
+            .map_err(EngineError::before_input)?;
         tab.mark_input();
         let target = json!({ "backendNodeId": node });
         self.on_element(&tab, r, "DOM.scrollIntoViewIfNeeded", target.clone())
@@ -3373,7 +3376,10 @@ impl Context for ChromiumContext {
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
-        let node = self.element(&tab, r).await?;
+        let node = self
+            .element(&tab, r)
+            .await
+            .map_err(EngineError::before_input)?;
         tab.mark_input();
         self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
             .await?;
@@ -3391,7 +3397,10 @@ impl Context for ChromiumContext {
         key.check_held(keys::modifiers(&lock_held(&tab)))
             .map_err(EngineError::Engine)?;
         if let Some(r) = r {
-            let node = self.element(&tab, r).await?;
+            let node = self
+                .element(&tab, r)
+                .await
+                .map_err(EngineError::before_input)?;
             self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
                 .await?;
             self.element(&tab, r).await?;
@@ -3496,7 +3505,10 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
-        let node = self.element(&tab, r).await?;
+        let node = self
+            .element(&tab, r)
+            .await
+            .map_err(EngineError::before_input)?;
         tab.mark_input();
         let group = "clast-fill";
         let value = async {
@@ -3550,7 +3562,10 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
-        let node = self.element(&tab, r).await?;
+        let node = self
+            .element(&tab, r)
+            .await
+            .map_err(EngineError::before_input)?;
         tab.mark_input();
         self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
             .await?;
@@ -3588,7 +3603,10 @@ impl Context for ChromiumContext {
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
         if let Some(r) = r {
-            let node = self.element(&tab, r).await?;
+            let node = self
+                .element(&tab, r)
+                .await
+                .map_err(EngineError::before_input)?;
             self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
                 .await?;
             self.element(&tab, r).await?;

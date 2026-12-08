@@ -145,10 +145,20 @@ impl HostedContext {
                 INPUT,
             )
         };
-        if observed.is_some() && stale(&self.place(tab, r, &[], frame, false).await?) {
+        if observed.is_some()
+            && stale(
+                &self
+                    .place(tab, r, &[], frame, false)
+                    .await
+                    .map_err(EngineError::before_input)?,
+            )
+        {
             return Err(unobserved("no event was sent"));
         }
-        let placed = self.place(tab, r, &points, frame, true).await?;
+        let placed = self
+            .place(tab, r, &points, frame, true)
+            .await
+            .map_err(EngineError::before_input)?;
         if stale(&placed) {
             return Err(unobserved("only the scroll ran, no pointer event was sent"));
         }
