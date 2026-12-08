@@ -2501,6 +2501,10 @@ impl<E: Engine> Service<E> {
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
         let (ws, access, mut op) = match (grant, op) {
             (Grant::Pairing, op) => return (self.pair(op).await, None),
+            // A host learns here whether its answer may name an own space.
+            (Grant::Workspace(_, Access::Host), Op::ListJoinable) => {
+                return (self.pair(Op::ListJoinable).await, None);
+            }
             (_, Op::ListJoinable | Op::OpenBrowser | Op::RequestJoin { .. }) => {
                 let denied =
                     forbidden("only a connection that sent pair can use pairing operations");

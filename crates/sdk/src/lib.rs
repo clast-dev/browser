@@ -816,7 +816,7 @@ impl Client {
         self.done(Op::ReviveSession { id: id.to_owned() }).await
     }
 
-    /// Pairing only: workspaces open to join requests, most recently
+    /// Pairing or host: workspaces open to join requests, most recently
     /// focused first.
     pub async fn list_joinable(&mut self) -> Result<JoinableList> {
         match self.request(Op::ListJoinable).await? {
@@ -871,14 +871,22 @@ impl Client {
         name: &str,
         project: &str,
     ) -> Result<JoinGrant> {
-        if !self.list_joinable().await?.own_spaces {
-            return Err(Error::Service(ErrorBody {
+        self.knows_own_spaces().await?;
+        self.join(workspace, name, Some(project), true).await
+    }
+
+    /// Fails with [`ErrorCode::Unsupported`] on a service that would ignore
+    /// `own_space`. One that old also refuses a host's `list_joinable`.
+    async fn knows_own_spaces(&mut self) -> Result<()> {
+        match self.list_joinable().await {
+            Ok(list) if list.own_spaces => Ok(()),
+            Err(e) if e.code() != Some(ErrorCode::Forbidden) => Err(e),
+            _ => Err(Error::Service(ErrorBody {
                 code: ErrorCode::Unsupported,
                 message: "the running browser service is too old to give a project its own space"
                     .into(),
-            }));
+            })),
         }
-        self.join(workspace, name, Some(project), true).await
     }
 
     async fn join(
@@ -975,13 +983,18 @@ impl Client {
 
     /// Host only: approves an [`Event::JoinRequested`], choosing where the
     /// agent works: its project's own space, or this window. With no
-    /// `scope` the approval lasts as [`Self::answer_join`]'s does.
+    /// `scope` the approval lasts as [`Self::answer_join`]'s does. A service
+    /// too old to know spaces would let the agent into the window, so the
+    /// request stays unanswered there: [`ErrorCode::Unsupported`].
     pub async fn allow_join_in(
         &mut self,
         request: u64,
         scope: Option<JoinScope>,
         own_space: bool,
     ) -> Result<()> {
+        if own_space {
+            self.knows_own_spaces().await?;
+        }
         self.done(Op::AnswerJoin {
             request,
             allow: true,
@@ -2877,8 +2890,11 @@ mod tests {
         let mut client = Client::pair(&socket).await.unwrap();
         let refused = client.request_own_space("w1", "agent", "/a").await;
         assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
+        // Nor does the person's window put an agent in one there.
+        let refused = client.allow_join_in(1, None, true).await;
+        assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
         drop(client);
-        assert_eq!(asked.await.unwrap(), ["list_joinable"]);
+        assert_eq!(asked.await.unwrap(), ["list_joinable", "list_joinable"]);
     }
 
     /// #820: only a regular file is read, and never past the limit.

@@ -1034,12 +1034,10 @@ impl HostedContext {
                     _ => (url, false),
                 };
                 let open = wire::HostOp::OpenTab { url: Some(url) };
+                // The answer marks the tab as opened.
                 let opened = self.call(tab, open).await?;
-                let mut st = self.shared.lock();
-                let t = st.tab(tab)?;
-                (t.asleep, t.unopened) = (false, false);
                 if opens {
-                    t.reload_owed = false;
+                    self.shared.lock().tab(tab)?.reload_owed = false;
                     return Ok(opened);
                 }
             } else {
@@ -1397,14 +1395,21 @@ impl HostSession {
                 t.revision
             };
         }
-        // A kept tab the host could not load has no view: it is tried again
-        // instead of closed, whatever the host says of it meanwhile.
-        let unloaded = st.keeps_tabs
-            && matches!(p.waiter, Waiter::Reopen)
-            && matches!(&outcome, wire::HostOutcome::Error(e)
-                if e.code == wire::ErrorCode::NavigationFailed);
+        // A kept tab the host could not open again has no view: it is tried
+        // again instead of closed, whatever the host says of it meanwhile.
+        // A dialog the page opened while loading is on a view.
+        let (keeps, reopened) = (st.keeps_tabs, matches!(p.waiter, Waiter::Reopen));
         let retried = st.tab(&tab).is_ok_and(|t| {
-            if unloaded {
+            let viewed = match &outcome {
+                wire::HostOutcome::Result(_) => true,
+                wire::HostOutcome::Error(e) => match e.code {
+                    wire::ErrorCode::DialogOpen => t.dialog.is_some(),
+                    code => code == wire::ErrorCode::OutcomeUnknown,
+                },
+            };
+            if viewed && p.opens && t.unopened {
+                (t.asleep, t.unopened) = (false, false);
+            } else if !viewed && reopened && keeps {
                 (t.asleep, t.unopened) = (true, true);
             }
             t.unopened
@@ -2489,26 +2494,27 @@ mod tests {
     /// listed with its URL, and the next call that needs it tries again.
     #[tokio::test]
     async fn a_kept_tab_that_cannot_load_is_tried_again() {
-        let failed = || {
+        let error = |code| {
             wire::HostOutcome::Error(wire::ErrorBody {
-                code: wire::ErrorCode::NavigationFailed,
+                code,
                 message: "offline".into(),
             })
         };
+        let failed = || error(wire::ErrorCode::NavigationFailed);
         let ctx = Arc::new(HostedContext::new(Timing::default()));
         let saved = ("https://a.test/".to_owned(), "A".to_owned());
-        ctx.restore([saved.clone(), saved]);
+        ctx.restore([saved.clone(), saved.clone(), saved]);
         let mut host = ctx
             .attach("webkit", &["open".into(), "navigate".into()])
             .unwrap();
-        for _ in 0..2 {
+        for outcome in [failed(), failed(), error(wire::ErrorCode::Timeout)] {
             let reopen = host.next_call().await.unwrap();
-            host.reply(reopen.id, 0, failed());
+            host.reply(reopen.id, 0, outcome);
         }
         let tabs = ctx.list_tabs().await.unwrap();
-        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs.len(), 3);
         assert_eq!(tabs[0].1.url, "https://a.test/");
-        let (first, second) = (tabs[0].0.clone(), tabs[1].0.clone());
+        let [first, second, third] = [0, 1, 2].map(|i| tabs[i].0.clone());
 
         // Still offline, then back.
         for (outcome, works) in [(failed(), false), (done(), true)] {
@@ -2530,9 +2536,36 @@ mod tests {
                 host.reply(reloads.id, 1, done());
             }
             assert_eq!(reload.await.unwrap().is_ok(), works);
-            assert_eq!(ctx.list_tabs().await.unwrap().len(), 2);
+            assert_eq!(ctx.list_tabs().await.unwrap().len(), 3);
         }
+        // The host has no view of it to close.
         ctx.close_tab(&second).await.unwrap();
+
+        // A page that opens a dialog as it loads has one.
+        let reload = tokio::spawn({
+            let (ctx, tab) = (ctx.clone(), third.clone());
+            async move { ctx.reload(&tab).await }
+        });
+        let open = host.next_call().await.unwrap();
+        assert!(open.begin().is_some());
+        let dialog = wire::HostDialog {
+            kind: wire::DialogKind::Alert,
+            message: "hi".into(),
+            default_prompt: None,
+            url: None,
+        };
+        host.event(&third.0, wire::HostEvent::DialogOpened { dialog });
+        host.reply(open.id, 1, error(wire::ErrorCode::DialogOpen));
+        assert!(reload.await.unwrap().is_err());
+        let closing = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { ctx.close_tab(&third).await }
+        });
+        let close = host.next_call().await.unwrap();
+        assert_eq!(close.call, wire::HostOp::CloseTab);
+        assert!(close.begin().is_some());
+        host.reply(close.id, 1, done());
+        closing.await.unwrap().unwrap();
         assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
     }
 

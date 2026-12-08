@@ -602,6 +602,49 @@ async fn a_store_deleted_with_no_app_running_is_removed_by_the_next_app() {
     .await;
 }
 
+/// While the state directory cannot be written, a space the person approved
+/// from their profile lets nobody in, since the next service would not know
+/// to ask; and a deleted one keeps its store until the delete is written,
+/// also when it was the last space.
+#[tokio::test]
+async fn nothing_is_granted_or_removed_that_the_next_service_would_not_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(dir.path()).await;
+    daemon.service.set_auto_allow_join(true);
+    let app = App::start(dir.path());
+    let plain = daemon.window(false).await;
+    let joined = daemon.ask(&plain, "/a", true).await.unwrap().unwrap();
+    let blocked = dir.path().join("files/spaces.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+
+    let mut profile = daemon.window(true).await;
+    let asked = daemon.ask(&profile, "/a", true);
+    let (request, _) = profile.requested().await;
+    profile.host.answer_join(request, true).await.unwrap();
+    assert_eq!(code(asked.await.unwrap()), ErrorCode::Engine);
+
+    let mut owner = daemon.client(&daemon.owner).await;
+    owner.delete_space(&joined.workspace).await.unwrap();
+    eventually("the space is gone", || async {
+        daemon.space("/a").await.is_none()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(app.forgot().is_empty());
+
+    std::fs::remove_dir(&blocked).unwrap();
+    daemon.service.save_spaces().await;
+    drop((owner, plain, profile, daemon));
+    let daemon = start(dir.path()).await;
+    assert!(daemon.space("/a").await.is_none());
+    let owner = daemon.client(&daemon.owner).await;
+    let _profile = owner.attach_profile().await.unwrap();
+    eventually("the app removed the store", || async {
+        app.forgot().len() == 1
+    })
+    .await;
+}
+
 /// An own space belongs to a project and needs the app.
 #[tokio::test]
 async fn a_space_needs_a_project_and_the_app() {

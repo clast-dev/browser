@@ -81,6 +81,9 @@ pub(crate) struct Spaces {
     /// Held from reading a space's tabs until they are written, so an older
     /// list never replaces a newer one.
     saving: tokio::sync::Mutex<()>,
+    /// Held while an app is told of deleted spaces, so no two calls tell the
+    /// same app of one store and count it as two apps.
+    telling: tokio::sync::Mutex<()>,
 }
 
 impl Spaces {
@@ -93,9 +96,13 @@ impl Spaces {
             Ok(kept) => state.kept = kept,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
-                let aside = path.with_extension(format!("{}.unreadable", sessions::unix_ms()));
+                let now = sessions::unix_ms();
+                let aside = path.with_extension(format!("{now}.unreadable"));
                 let moved = std::fs::rename(&path, &aside);
                 state.unreadable = moved.is_err();
+                // Past every id the lost file could name.
+                state.kept.last_id = now;
+                state.unwritten = true;
                 let path = path.display();
                 match moved {
                     Ok(()) => {
@@ -105,11 +112,19 @@ impl Spaces {
                 }
             }
         }
-        Self {
+        let spaces = Self {
             path,
             state: Mutex::new(state),
             saving: tokio::sync::Mutex::default(),
-        }
+            telling: tokio::sync::Mutex::default(),
+        };
+        let _ = spaces.flush();
+        spaces
+    }
+
+    /// Writes what an earlier write could not.
+    fn flush(&self) -> io::Result<()> {
+        self.change(|_| {})
     }
 
     pub(crate) fn all(&self) -> Vec<Space> {
@@ -248,6 +263,11 @@ fn written(typed: &secrets::Redactor, url: String, mut title: String) -> (String
     (url, title)
 }
 
+fn not_kept(e: &io::Error) -> ErrorBody {
+    let e = format!("the project's space cannot be kept: {e}");
+    err(ErrorCode::Engine, &e)
+}
+
 type Entry<E> = Arc<WorkspaceEntry<Ctx<<E as Engine>::Context>>>;
 type Grants<E> = HashMap<[u8; 32], Grant<Ctx<<E as Engine>::Context>>>;
 
@@ -314,16 +334,15 @@ impl<E: Engine> Service<E> {
         let space = self.open_space(&mut grants, &project)?;
         let store = space.webkit_store.as_deref().unwrap_or_default();
         let name = who.name.clone();
+        let prompted = matches!(how, Admission::Approved(_));
+        // Before the grant: the next service must know that this space asks.
+        if prompted && window.pairing.is_profile() {
+            let kept = self.spaces.update(store, |space| space.asks = true);
+            kept.map_err(|e| not_kept(&e))?;
+        }
         let Some(replaced) = space.pairing.issue(who, how, approval)? else {
             return Ok(None);
         };
-        let prompted = matches!(how, Admission::Approved(_));
-        if prompted
-            && window.pairing.is_profile()
-            && let Err(e) = self.spaces.update(store, |space| space.asks = true)
-        {
-            eprintln!("clast-browserd: {project}'s space was not saved: {e}");
-        }
         let paired = Access::Paired(grant.clone());
         grants.insert(d, Grant::Workspace(space.clone(), paired));
         drop(grants);
@@ -366,10 +385,7 @@ impl<E: Engine> Service<E> {
         };
         // Kept first: a space whose store no file names loses its logins
         // with this service.
-        self.spaces.add(space.clone()).map_err(|e| {
-            let e = format!("the project's space cannot be kept: {e}");
-            err(ErrorCode::Engine, &e)
-        })?;
+        self.spaces.add(space.clone()).map_err(|e| not_kept(&e))?;
         Ok(self.list_space(grants, space))
     }
 
@@ -425,6 +441,10 @@ impl<E: Engine> Service<E> {
         for ws in workspaces(&*self.grants.read().await) {
             self.save_space(&ws).await;
         }
+        // A delete is owed even when no space is left.
+        if let Err(e) = self.spaces.flush() {
+            eprintln!("clast-browserd: the spaces were not saved: {e}");
+        }
     }
 
     /// Writes what the next service needs of `ws`; nothing unless it is a
@@ -470,6 +490,12 @@ impl<E: Engine> Service<E> {
     pub(crate) async fn forget_deleted(&self, new_app: bool) {
         let launcher = lock(&self.webkit).clone();
         let Some(launcher) = launcher else { return };
+        let _one = self.spaces.telling.lock().await;
+        // A delete the disk does not have yet could come undone: its store
+        // stays until it is written.
+        if self.spaces.flush().is_err() {
+            return;
+        }
         for store in self.spaces.to_forget(new_app) {
             if launcher.forget(&store).await
                 && let Err(e) = self.spaces.told(&store)
@@ -571,7 +597,7 @@ mod tests {
         assert!(spaces.add(space("/b", "2")).is_err());
         assert!(spaces.all().is_empty());
         std::fs::remove_dir(&blocked).unwrap();
-        spaces.update("2", |_| {}).unwrap();
+        spaces.flush().unwrap();
         let again = Spaces::load(dir.path());
         assert!(again.all().is_empty());
         assert_eq!(again.to_forget(false), ["1"]);
@@ -582,7 +608,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(FILE);
         std::fs::write(&file, "{\"spaces\": [oops").unwrap();
+        // No id the lost file could name comes back, in no later service.
+        let past = Spaces::load(dir.path()).last_workspace();
+        assert!(past > 1_000_000_000_000, "{past}");
         let spaces = Spaces::load(dir.path());
+        assert_eq!(spaces.last_workspace(), past);
         spaces.add(space("/a", "1")).unwrap();
         let aside = std::fs::read_dir(dir.path())
             .unwrap()
@@ -597,7 +627,7 @@ mod tests {
         let stuck = Spaces::load(dir.path());
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         // Root writes to a read-only directory.
-        if file.exists() {
+        if lock(&stuck.state).unreadable {
             assert!(stuck.add(space("/b", "2")).is_err());
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "oops");
         }
