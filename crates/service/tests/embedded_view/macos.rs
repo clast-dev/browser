@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use clast_browser_sdk::{
-    Area, Client, ErrorCode, Event, Gesture, InputPath, Level, LoadState, Notice, Origin, Snapshot,
-    Step, Subscription, Tab, Unit, UploadSource, WorkspaceGrant,
+    Area, Client, ErrorCode, Event, FindBy, Gesture, InputPath, Level, LoadState, Notice, Origin,
+    Snapshot, SnapshotScope, Step, Subscription, Tab, Target, Unit, UploadSource, WorkspaceGrant,
 };
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
 use objc2::rc::{Retained, autoreleasepool};
@@ -219,6 +219,17 @@ pub(super) fn run() {
     println!("sdk_select_option_reaches_the_hosted_view passed");
     let tab = drive(
         &runtime,
+        clients.app.open_tab(Some(&fixture_page("inspect.html"))),
+    )
+    .unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(
+        &runtime,
+        sdk_inspect_reads_the_hosted_view(&mut clients, &tab),
+    );
+    println!("sdk_inspect_reads_the_hosted_view passed");
+    let tab = drive(
+        &runtime,
         clients.app.open_tab(Some(&fixture_page("dialogs.html"))),
     )
     .unwrap();
@@ -265,6 +276,17 @@ pub(super) fn run() {
         clients.app.close_tab(&tab).await.unwrap();
     });
     println!("sdk_console_reads_the_hosted_view passed");
+    let tab = drive(
+        &runtime,
+        clients.app.open_tab(Some(&fixture_page("dialogs.html"))),
+    )
+    .unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(
+        &runtime,
+        a_dialog_before_the_input_refuses_the_click(&mut clients, &tab),
+    );
+    println!("a_dialog_before_the_input_refuses_the_click passed");
     drive(
         &runtime,
         a_hosted_open_onto_a_dialog_keeps_the_tab(&mut clients),
@@ -684,6 +706,48 @@ async fn sdk_fill_never_returns_a_password(clients: &mut Clients, tab: &Tab) {
     clients.app.close_tab(tab).await.unwrap();
 }
 
+/// #201: an element by ref and by selector, with the service's role
+/// candidate and redaction, and a selector of the reply in a workflow.
+async fn sdk_inspect_reads_the_hosted_view(clients: &mut Clients, tab: &Tab) {
+    let agent = &mut clients.agent;
+    let snapshot = agent.snapshot(tab).await.unwrap().content.text;
+    let buy = snapshot
+        .lines()
+        .find(|line| line.contains("\"Buy now\""))
+        .and_then(|line| line.split_once("[ref="))
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap_or_else(|| panic!("no Buy now button: {snapshot}"));
+    let by_ref = agent.inspect(tab, Target::Ref(buy), None, None).await;
+    let by_selector = Target::Selector("button".into());
+    let by_selector = agent.inspect(tab, by_selector, None, None).await;
+    let (by_ref, by_selector) = (by_ref.unwrap(), by_selector.unwrap());
+    assert_eq!(by_ref.candidates, by_selector.candidates);
+    assert_eq!(by_ref.html, by_selector.html);
+    let role = FindBy::Role {
+        role: "button".into(),
+        name: "Buy now".into(),
+    };
+    assert!(by_ref.candidates.iter().any(|c| c.by == role));
+    let FindBy::TestId { selector } = &by_ref.candidates[0].by else {
+        panic!("{:?}", by_ref.candidates)
+    };
+    let click = Step::Click {
+        target: Target::Selector(selector.clone()),
+    };
+    assert_eq!(agent.workflow(tab, [click]).await.unwrap().failed, None);
+
+    let page = Target::Selector("html".into());
+    let page = agent.inspect(tab, page, Some(20), Some(1 << 18)).await;
+    let page = page.unwrap().html;
+    assert!(!page.contains("fixture-"), "{page}");
+    assert!(page.contains("/p/2?token=[redacted]"), "{page}");
+    let invalid = Target::Selector("a[".into());
+    let invalid = agent.inspect(tab, invalid, None, None).await.unwrap_err();
+    assert_eq!(invalid.code(), Some(ErrorCode::BadRequest));
+    clients.app.close_tab(tab).await.unwrap();
+}
+
 /// #947: the real host declares `select_option` and `paste`, so they reach
 /// the view instead of failing as unsupported.
 async fn sdk_select_option_reaches_the_hosted_view(clients: &mut Clients, tab: &Tab) {
@@ -836,6 +900,59 @@ async fn sdk_console_reads_the_hosted_view(clients: &mut Clients, tab: &Tab, see
     let last = &warnings[warnings.len() - 1];
     assert_eq!(last.level, Level::Error);
     assert!(last.text.text.contains("Error: rejected"), "{last:?}");
+}
+
+/// The page's timer opens a dialog while the agent cursor moves to the
+/// button: the click never runs, and is not reported as done.
+async fn a_dialog_before_the_input_refuses_the_click(clients: &mut Clients, tab: &Tab) {
+    let agent = &mut clients.agent;
+    let snapshot = agent.snapshot(tab).await.unwrap().content.text;
+    let button = |name: &str| {
+        snapshot
+            .lines()
+            .find(|line| line.contains(&format!("button \"{name}\"")))
+            .and_then(|line| line.split_once("[ref="))
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(r, _)| r.to_owned())
+            .unwrap_or_else(|| panic!("no {name} button: {snapshot}"))
+    };
+    // On a busy machine the timer can fire before the click reaches the app,
+    // or after it ran: neither tells, so the race is run again.
+    let mut ran = 0;
+    for _ in 0..10 {
+        agent.click(tab, &button("Later")).await.unwrap();
+        let action = clast_browser_sdk::new_action_id();
+        agent.set_action(action.clone());
+        let clicked = agent.click(tab, &button("Count")).await;
+        let receipt = agent.receipt(&action).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Err(e) = agent.answer_dialog(tab, true, None).await {
+            assert_eq!(e.code(), Some(ErrorCode::NoDialog), "{e}");
+            assert!(tokio::time::Instant::now() < deadline, "no dialog");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let Err(refused) = clicked else {
+            ran += 1;
+            continue;
+        };
+        assert!(
+            matches!(refused, clast_browser_sdk::Error::Service(_)),
+            "the click never ran: {refused:?}"
+        );
+        assert_eq!(refused.code(), Some(ErrorCode::DialogOpen), "{refused}");
+        assert_eq!(
+            receipt.state,
+            clast_browser_sdk::ReceiptState::Failed,
+            "{receipt:?}"
+        );
+        let after = agent.snapshot(tab).await.unwrap().content.text;
+        assert!(!after.contains(&format!("count {}", ran + 1)), "{after}");
+        if !receipt.before_dispatch {
+            clients.app.close_tab(tab).await.unwrap();
+            return;
+        }
+    }
+    panic!("no dialog opened between the click's arrival and its input");
 }
 
 /// #957: a page that alerts while it loads opens, as on Chromium: the tab
@@ -1130,6 +1247,19 @@ async fn sdk_html_drag_drops_or_stops(clients: &mut Clients, tab: &Tab) {
         ]))
         .unwrap()
     };
+    let scope = SnapshotScope {
+        interactive: true,
+        ..Default::default()
+    };
+    let cards = clients.agent.snapshot_scoped(tab, scope).await.unwrap();
+    let cards = cards.content.text;
+    for card in [
+        "- group \"A\" [draggable] [ref=",
+        "- group \"B\" [draggable] [ref=",
+    ] {
+        assert!(cards.contains(card), "{card} in\n{cards}");
+    }
+
     let over_b = [315.0, 115.0];
     let steps = drag(vec![[95.0, 115.0], over_b]);
     let report = clients.agent.workflow(tab, steps).await.unwrap();

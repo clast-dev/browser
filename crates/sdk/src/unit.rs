@@ -181,7 +181,12 @@ async fn free(socket: &Path, state_dir: &Path, units: &Units) -> Result<()> {
 /// Until the units are unloaded the manager may start another service on a
 /// new connection. The service's own one-instance lock, `<state dir>/lock`,
 /// is held meanwhile, so such a service exits before it accepts any.
+///
+/// The lock also tells a live service that answers too late from one that
+/// cannot start. The manager starts the latter again and again while a
+/// connection waits, so it often reports it as running.
 async fn stop_installed(socket: &Path, state_dir: &Path, units: &Units) -> Result<()> {
+    let mut unanswered = None;
     for _ in 0..3 {
         // Wake it first: a service the manager starts on this connection
         // writes a new owner token, and the stop must carry that one.
@@ -189,12 +194,9 @@ async fn stop_installed(socket: &Path, state_dir: &Path, units: &Units) -> Resul
         let token = match start::request_stop(socket, state_dir, None).await {
             Ok(Ok(token)) => Some(token),
             Ok(Err(refused)) => return Err(busy(refused)),
-            // No answer: go on only when the manager runs no service for
-            // the units (one that cannot start, or none yet).
+            // No answer: go on only when no live service holds the lock.
             Err(e) => {
-                if blocking(units, |u| Ok(u.running())).await? {
-                    return Err(e);
-                }
+                unanswered = Some(e);
                 None
             }
         };
@@ -207,16 +209,18 @@ async fn stop_installed(socket: &Path, state_dir: &Path, units: &Units) -> Resul
             })
             .await;
         }
-        // A new service took the lock first: stop that one, with its check.
+        // A service has the lock, a new one or one that was slow to answer:
+        // stop that one, with its check.
     }
-    Err(Error::Protocol(
-        "the service kept starting again while it was being stopped".into(),
-    ))
+    Err(unanswered.unwrap_or_else(|| {
+        Error::Protocol("the service kept starting again while it was being stopped".into())
+    }))
 }
 
-/// Takes the service's instance lock once the stopped service has exited.
-/// `None` when a new service took it first, which it shows by writing an
-/// owner token other than `token`.
+/// Takes the service's instance lock once the service that agreed to stop, as
+/// the owner of `token`, has exited. `None` when a new service took it first,
+/// which it shows by writing another owner token. Without a `token` no service
+/// agreed to stop, and `None` means one still holds the lock.
 async fn instance_lock(state_dir: &Path, token: Option<&str>) -> Result<Option<std::fs::File>> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = std::fs::OpenOptions::new()
@@ -225,7 +229,11 @@ async fn instance_lock(state_dir: &Path, token: Option<&str>) -> Result<Option<s
         .write(true)
         .mode(0o600)
         .open(state_dir.join("lock"))?;
-    let deadline = std::time::Instant::now() + start::START_TIMEOUT;
+    let wait = match token {
+        Some(_) => start::START_TIMEOUT,
+        None => start::PROBE_TIMEOUT,
+    };
+    let deadline = std::time::Instant::now() + wait;
     loop {
         // SAFETY: flock on a descriptor this function owns.
         let rc = unsafe {
@@ -383,14 +391,6 @@ impl Units {
         format!("{}/{}", Self::domain(), self.label)
     }
 
-    /// Whether launchd runs the service now.
-    fn running(&self) -> bool {
-        std::process::Command::new("launchctl")
-            .args(["print", &self.target()])
-            .output()
-            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("state = running"))
-    }
-
     /// Stops the service it started, if running, and closes the socket. A
     /// failure counts only while the job is still loaded.
     fn unload(&self) -> Result<()> {
@@ -472,12 +472,6 @@ impl Units {
                 &format!("{}.socket", self.name),
             ],
         )
-    }
-
-    /// Whether systemd runs the service now.
-    fn running(&self) -> bool {
-        let service = format!("{}.service", self.name);
-        run("systemctl", &["--user", "is-active", "--quiet", &service]).is_ok()
     }
 
     /// A failure is ignored only once systemd reports both units neither
@@ -644,9 +638,6 @@ impl Units {
     }
     fn load(&self) -> Result<()> {
         unreachable!()
-    }
-    fn running(&self) -> bool {
-        false
     }
     fn unload(&self) -> Result<()> {
         Ok(())

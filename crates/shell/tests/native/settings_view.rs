@@ -18,7 +18,10 @@ use objc2::{
     rc::Retained,
     runtime::{AnyClass, NSObjectProtocol as _},
 };
-use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSView,
+    NSWindow,
+};
 use objc2_foundation::{NSPoint, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -261,7 +264,9 @@ async fn check_settings_view(
         .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
         .unwrap();
     let native = chrome.window().unwrap();
-    // An occluded GPUI window does not draw.
+    // An occluded GPUI window does not draw. The active app can raise its
+    // windows at any time, so stay above normal ones.
+    native.setLevel(NSFloatingWindowLevel);
     native.orderFrontRegardless();
     native.setContentSize(NSSize::new(WINDOW.0, WINDOW.1));
     let token = wait_for(cx, "the shell to connect to a hosted workspace", |cx| {

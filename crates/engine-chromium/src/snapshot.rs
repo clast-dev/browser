@@ -2,7 +2,7 @@
 //! compact indented lines, `- role "name" [ref=eN]`. Only elements an agent can
 //! act on get a ref. Single frame for now: iframe contents are not walked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -39,11 +39,16 @@ const TRANSPARENT: &[&str] = &[
     "LineBreak",
 ];
 
+/// Where the name a draggable element gets from its text is cut, as in
+/// WebKit's `page_dom.js`.
+const MAX_TEXT_NAME: usize = 256;
+
 struct Node<'a> {
     role: &'a str,
     name: &'a str,
     value: Option<String>,
     ignored: bool,
+    draggable: bool,
     backend: Option<i64>,
     children: Vec<&'a str>,
     props: Vec<(&'a str, &'a Value)>,
@@ -51,12 +56,14 @@ struct Node<'a> {
 
 /// Renders `nodes` (the `nodes` array of `getFullAXTree`), calling `assign`
 /// with the backend DOM node id of every actionable element to get its ref.
-/// With `root`, from the node of that DOM element down instead of the
-/// document. `None` when no node of the tree belongs to the element, or the
-/// tree is empty.
+/// An element in `draggable`, by backend DOM node id, is actionable whatever
+/// its role, and named by its text if by nothing else. With `root`, from the
+/// node of that DOM element down instead of the document. `None` when no node
+/// of the tree belongs to the element, or the tree is empty.
 pub fn render_from(
     nodes: &[Value],
     root: Option<i64>,
+    draggable: &HashSet<i64>,
     mut assign: impl FnMut(i64) -> String,
 ) -> Option<String> {
     let mut by_id: HashMap<&str, Node> = HashMap::new();
@@ -66,6 +73,7 @@ pub fn render_from(
             continue;
         };
         first.get_or_insert(id);
+        let backend = n.get("backendDOMNodeId").and_then(Value::as_i64);
         by_id.insert(
             id,
             Node {
@@ -77,7 +85,13 @@ pub fn render_from(
                     _ => None,
                 }),
                 ignored: n.get("ignored").and_then(Value::as_bool).unwrap_or(false),
-                backend: n.get("backendDOMNodeId").and_then(Value::as_i64),
+                // A hidden or inert element can have an ignored node too, such
+                // as a hidden label; a plain <span> is only uninteresting.
+                draggable: backend.is_some_and(|b| draggable.contains(&b))
+                    && n.get("ignoredReasons")
+                        .and_then(Value::as_array)
+                        .is_none_or(|reasons| reasons.iter().all(|r| r["name"] == "uninteresting")),
+                backend,
                 children: n
                     .get("childIds")
                     .and_then(Value::as_array)
@@ -110,6 +124,33 @@ pub fn render_from(
     Some(out)
 }
 
+/// Adds the text inside the node to `text`, up to [`MAX_TEXT_NAME`]
+/// characters, without what its fields hold.
+fn add_text(nodes: &HashMap<&str, Node>, id: &str, text: &mut String) {
+    let Some(node) = nodes.get(id) else { return };
+    if node.role == "StaticText" {
+        for word in node.name.split_whitespace() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(word);
+        }
+        if let Some((end, _)) = text.char_indices().nth(MAX_TEXT_NAME) {
+            text.truncate(end);
+        }
+        return;
+    }
+    if node.value.is_some() {
+        return;
+    }
+    for c in &node.children {
+        if text.chars().count() >= MAX_TEXT_NAME {
+            return;
+        }
+        add_text(nodes, c, text);
+    }
+}
+
 fn walk(
     nodes: &HashMap<&str, Node>,
     id: &str,
@@ -120,7 +161,7 @@ fn walk(
 ) {
     let Some(node) = nodes.get(id) else { return };
     let lifted = node.ignored || TRANSPARENT.contains(&node.role);
-    if lifted {
+    if lifted && !node.draggable {
         for c in &node.children {
             walk(nodes, c, depth, parent_name, assign, out);
         }
@@ -135,6 +176,8 @@ fn walk(
     }
 
     let role = match node.role {
+        // What Chromium itself calls a draggable <div>; a <span> has no role.
+        _ if lifted => "group",
         "RootWebArea" => "document",
         // A <summary>: it toggles its <details> when clicked, and the WebKit
         // engine shows it as a button too (#920).
@@ -152,7 +195,10 @@ fn walk(
             _ => {}
         }
     }
-    if INTERACTIVE.contains(&role)
+    if node.draggable {
+        attrs.push_str(" [draggable]");
+    }
+    if (INTERACTIVE.contains(&role) || node.draggable)
         && let Some(backend) = node.backend
     {
         attrs.push_str(&format!(" [ref={}]", assign(backend)));
@@ -160,9 +206,18 @@ fn walk(
     if let Some(v) = node.value.as_deref().filter(|v| !v.is_empty()) {
         attrs.push_str(&format!(": {}", quote(v)));
     }
-    line(out, depth, role, node.name, &attrs);
+    let mut text = String::new();
+    let name = if node.draggable && node.name.is_empty() && node.value.is_none() {
+        for c in &node.children {
+            add_text(nodes, c, &mut text);
+        }
+        &text
+    } else {
+        node.name
+    };
+    line(out, depth, role, name, &attrs);
     for c in &node.children {
-        walk(nodes, c, depth + 1, node.name, assign, out);
+        walk(nodes, c, depth + 1, name, assign, out);
     }
 }
 
@@ -198,7 +253,7 @@ mod tests {
     use serde_json::json;
 
     fn render(nodes: &[Value], assign: impl FnMut(i64) -> String) -> String {
-        render_from(nodes, None, assign).unwrap()
+        render_from(nodes, None, &HashSet::new(), assign).unwrap()
     }
 
     #[test]
@@ -209,11 +264,12 @@ mod tests {
             json!({"nodeId":"3","role":{"value":"button"},"name":{"value":"Send"},"backendDOMNodeId":30}),
             json!({"nodeId":"4","role":{"value":"link"},"name":{"value":"Away"},"backendDOMNodeId":40}),
         ];
+        let from = |root| render_from(&nodes, Some(root), &HashSet::new(), |b| format!("e{b}"));
         assert_eq!(
-            render_from(&nodes, Some(20), |b| format!("e{b}")).unwrap(),
+            from(20).unwrap(),
             "- form \"Order\"\n  - button \"Send\" [ref=e30]\n"
         );
-        assert_eq!(render_from(&nodes, Some(99), |b| format!("e{b}")), None);
+        assert_eq!(from(99), None);
     }
 
     #[test]
@@ -247,6 +303,54 @@ mod tests {
         assert_eq!(
             render(&nodes, |b| format!("e{b}")),
             "- document\n  - button \"More\" [expanded=false] [ref=e7]\n"
+        );
+    }
+
+    #[test]
+    fn a_draggable_element_gets_a_line_and_a_ref_whatever_its_role() {
+        let draggable = HashSet::from([2, 3, 6]);
+        let nodes = vec![
+            json!({"nodeId":"1","role":{"value":"RootWebArea"},"name":{"value":""},"childIds":["2","3","4","6"]}),
+            json!({"nodeId":"2","role":{"value":"group"},"name":{"value":""},"childIds":["5","7","8"],"backendDOMNodeId":2}),
+            json!({"nodeId":"5","role":{"value":"StaticText"},"name":{"value":"A "}}),
+            json!({"nodeId":"7","role":{"value":"textbox"},"name":{"value":"Note"},"value":{"value":"typed"},"childIds":["9"],"backendDOMNodeId":7}),
+            json!({"nodeId":"9","role":{"value":"StaticText"},"name":{"value":"typed"}}),
+            json!({"nodeId":"8","role":{"value":"StaticText"},"name":{"value":"card"}}),
+            json!({"nodeId":"3","role":{"value":"none"},"ignored":true,"backendDOMNodeId":3}),
+            json!({"nodeId":"4","role":{"value":"group"},"name":{"value":""},"backendDOMNodeId":4}),
+            json!({"nodeId":"6","role":{"value":"link"},"name":{"value":"Card"},"backendDOMNodeId":6}),
+        ];
+        let text = render_from(&nodes, None, &draggable, |b| format!("e{b}")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "- document",
+                "  - group \"A card\" [draggable] [ref=e2]",
+                "    - text \"A \"",
+                "    - textbox \"Note\" [ref=e7]: \"typed\"",
+                "      - text \"typed\"",
+                "    - text \"card\"",
+                "  - group [draggable] [ref=e3]",
+                "  - group",
+                "  - link \"Card\" [draggable] [ref=e6]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_draggable_elements_text_name_is_cut() {
+        let nodes = vec![
+            json!({"nodeId":"1","role":{"value":"group"},"name":{"value":""},"childIds":["2"],"backendDOMNodeId":1}),
+            json!({"nodeId":"2","role":{"value":"paragraph"},"name":{"value":""},"childIds":["3","4"]}),
+            json!({"nodeId":"3","role":{"value":"StaticText"},"name":{"value":"é".repeat(200)}}),
+            json!({"nodeId":"4","role":{"value":"StaticText"},"name":{"value":"é".repeat(200)}}),
+        ];
+        let text = render_from(&nodes, None, &HashSet::from([1]), |_| "e1".into()).unwrap();
+        let name = format!("{} {}", "é".repeat(200), "é".repeat(MAX_TEXT_NAME - 201));
+        assert!(
+            text.starts_with(&format!("- group \"{name}\" [draggable]")),
+            "{text}"
         );
     }
 

@@ -11,7 +11,14 @@ mod macos;
 #[path = "../../../tests/support/native_focus.rs"]
 mod native_focus;
 
+#[cfg(target_os = "macos")]
+#[path = "../../../tests/support/window_lock.rs"]
+mod window_lock;
+
 fn main() {
     #[cfg(target_os = "macos")]
-    macos::shell_mounts_the_default_workspace();
+    {
+        let _desktop = window_lock::acquire();
+        macos::shell_mounts_the_default_workspace();
+    }
 }

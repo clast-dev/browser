@@ -57,17 +57,21 @@ impl<'a> Line<'a> {
         self.element().is_some()
     }
 
-    fn element(&self) -> Option<(&'a str, Option<&'a str>, &'a str)> {
+    /// Its role, its name as JSON, and what follows them.
+    fn parts(&self) -> Option<(&'a str, Option<&'a str>, &'a str)> {
         let rest = self.body.strip_prefix("- ").unwrap_or(self.body);
         let (role, rest) = rest.split_once(' ')?;
-        let (name, attrs) = match rest.strip_prefix('"') {
+        Some(match rest.strip_prefix('"') {
             Some(quoted) => {
                 let attrs = after_quote(quoted);
-                let name = rest.get(..rest.len() - attrs.len());
-                (name, attrs)
+                (role, rest.get(..rest.len() - attrs.len()), attrs)
             }
-            None => (None, rest),
-        };
+            None => (role, None, rest),
+        })
+    }
+
+    fn element(&self) -> Option<(&'a str, Option<&'a str>, &'a str)> {
+        let (role, name, attrs) = self.parts()?;
         let attrs = attrs.split(": \"").next()?;
         let (_, tail) = attrs.split_once("[ref=")?;
         let (reference, _) = tail.split_once(']')?;
@@ -83,6 +87,14 @@ pub(crate) fn refs(text: &str) -> impl Iterator<Item = (&str, Option<String>, &s
             name.and_then(|json| serde_json::from_str(json).ok()),
             reference,
         ))
+    })
+}
+
+/// The role and name of every line that has a name, with or without a ref.
+pub(crate) fn named(text: &str) -> impl Iterator<Item = (&str, String)> {
+    text.lines().filter_map(|raw| {
+        let (role, name, _) = Line::parse(raw).parts()?;
+        Some((role, serde_json::from_str(name?).ok()?))
     })
 }
 

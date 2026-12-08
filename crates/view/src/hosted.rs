@@ -8,8 +8,9 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, LoginField as EngineField,
-    MarkerPlacement, Refusal, SameSite, TabEvent, TabEventKind, TabId, TabInfo,
+    Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, InspectOptions,
+    InspectTarget, LoginField as EngineField, MarkerPlacement, Refusal, SameSite, TabEvent,
+    TabEventKind, TabId, TabInfo,
 };
 use clast_browser_engine_webkit::{
     CONSOLE_KEPT, LoadPhase, LoadStatus, Mouse, StoreId, TabMetadata, UploadMeta, WebKitContext,
@@ -22,7 +23,7 @@ use clast_browser_sdk::host::{
 use clast_browser_sdk::settings::{File, Key};
 use clast_browser_sdk::{
     Area, Bounds, CookieSameSite, ErrorBody, ErrorCode, Initiator, Level, LoadState, SiteCookie,
-    Tab,
+    Tab, Target,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -724,6 +725,7 @@ impl HostedViews {
         }
         let mut delivery = self.delivery.lock().await;
         self.drain_updates(&mut delivery.updates, sender).await?;
+        let refused = matches!(result, Err(EngineError::DialogOpen(_)));
         let (revision, outcome) = match result {
             Ok(answer) => {
                 let mut revision = answer.revision;
@@ -767,7 +769,10 @@ impl HostedViews {
             self.actions.record(&call.tab, &call.call, failure);
         }
         drop(delivery);
-        sender.reply(call.id, revision, outcome).await
+        match outcome {
+            Err(error) if refused => sender.refuse(call.id, revision, error).await,
+            outcome => sender.reply(call.id, revision, outcome).await,
+        }
     }
 
     async fn flush_updates(&self, sender: &HostSender) -> clast_browser_sdk::Result<()> {
@@ -1110,6 +1115,24 @@ impl HostedViews {
                     label: described.label,
                     text: described.text,
                     test_id: described.test_id,
+                }
+            }
+            HostOp::Inspect {
+                target,
+                depth,
+                name,
+            } => {
+                let target = match target {
+                    Target::Ref(r) => InspectTarget::Ref(r.clone()),
+                    Target::Selector(s) => InspectTarget::Selector(s.clone()),
+                };
+                let options = InspectOptions {
+                    depth: *depth,
+                    name: name.clone(),
+                };
+                let inspected = ctx.inspect(page, &target, &options).await?;
+                HostResult::Inspected {
+                    inspected: inspected.map(|i| i.to_json()),
                 }
             }
             HostOp::SelectTab => {

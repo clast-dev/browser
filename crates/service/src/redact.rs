@@ -171,7 +171,7 @@ fn hides(value: &str) -> bool {
     )
 }
 
-fn is_secret(name: &str) -> bool {
+pub(crate) fn is_secret(name: &str) -> bool {
     let words = words(name);
     if words.last().is_some_and(|w| ABOUT.contains(&w.as_str())) {
         return false;
@@ -519,8 +519,7 @@ fn tokens(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secrets::percent_decode;
-    use std::time::{Duration, Instant};
+    use crate::secrets::{cost_ratio, percent_decode};
 
     fn shown(s: &str) -> String {
         let mut out = s.to_owned();
@@ -790,7 +789,9 @@ mod tests {
     /// A page chooses this text, so no shape of it may take long.
     #[test]
     fn hostile_text_is_matched_quickly() {
-        let mib = 1 << 20;
+        let size = 1 << 18;
+        let line = "- link \"Next page\" /url: \"/next?a=1+2\"\n";
+        let plain = line.repeat(size / line.len());
         let units = [
             "\"token\":{",
             "\"tokens\":{",
@@ -819,11 +820,9 @@ mod tests {
             ("?token=", "'a"),
         ];
         for (start, unit) in units.map(|unit| ("", unit)).into_iter().chain(after) {
-            let mut s = format!("{start}{}", unit.repeat(mib / unit.len()));
-            let started = Instant::now();
-            text(&mut s);
-            let took = started.elapsed();
-            assert!(took < Duration::from_secs(8), "{start}{unit}: {took:?}");
+            let s = format!("{start}{}", unit.repeat(size / unit.len()));
+            let ratio = cost_ratio(|| text(&mut s.clone()), || text(&mut plain.clone()));
+            assert!(ratio < 20.0, "{start}{unit}: {ratio:.1} times the cost");
         }
     }
 }

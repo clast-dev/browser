@@ -22,6 +22,8 @@ use tokio::runtime::Runtime;
 mod console;
 #[path = "drag.rs"]
 mod drag;
+#[path = "../../../../tests/support/inspect.rs"]
+mod inspect;
 #[path = "keys.rs"]
 mod keys;
 #[path = "../../../../tests/support/parity.rs"]
@@ -77,6 +79,9 @@ pub(super) fn run() {
             dialogs_block_the_page_until_answered(&engine).await;
             console::the_console_is_recorded_as_on_chromium(&engine).await;
             snapshots_read_and_act_like_every_other_engine(&engine).await;
+            let context = engine.create_context().await.unwrap();
+            inspect::assert_inspects(&context, &fixture_url("inspect.html")).await;
+            println!("an_inspected_element_reads_like_in_every_other_engine passed");
         });
         run_on_worker(
             &runtime,
@@ -916,6 +921,7 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         Capability::Anchor,
         Capability::Locate,
         Capability::Describe,
+        Capability::Inspect,
         Capability::Dialogs,
         Capability::Console,
     ];

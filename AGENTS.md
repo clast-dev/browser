@@ -30,7 +30,10 @@ Run before a PR; CI (`.github/workflows/ci.yml`) runs the same:
 
 `crates/shell`, `crates/engine-webkit` and `crates/view` are macOS code behind
 `cfg(target_os = "macos")`. CI runs on Linux, so run their native tests on a
-Mac before a PR that changes them.
+Mac before a PR that changes them. Each native test waits for the desktop
+itself (`tests/support/window_lock.rs`), so checkouts can run plain
+`cargo test` at the same time. Never wrap a build or the whole suite in
+`lockf`: everyone else's native tests wait for it.
 
 ## Scheduled queue
 

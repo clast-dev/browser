@@ -210,8 +210,7 @@ preservation, and the localhost, note and media exemptions. Run it on a
 logged-in Mac from `browser/`:
 
 ```sh
-lockf -t 2400 "$HOME/.cache/clast-native-window.lock" env BROWSER_GATE_WAIT_SECONDS=2400 \
-  browser-gate run -- cargo test --locked -p clast-browser-shell --test tab_sleep
+cargo test --locked -p clast-browser-shell --test tab_sleep
 ```
 
 ### Measuring 20 tabs
@@ -385,7 +384,7 @@ operation to exercise.
   a tab's revision only grows. `HostCall.revision` uses the host's numbering.
   The service sends it with `click`, `type`, `fill`, `select_option`,
   `upload_chunk`, `upload`,
-  `is_visible`, `describe`, and `press` and `paste` with a ref,
+  `is_visible`, `describe`, and `inspect`, `press` and `paste` with a ref,
   rooted snapshots, element screenshots and `set_markers` with anchors.
 - `engine-hosted` depends on `protocol` as well as `engine` (the host call and
   event types are its interface); it does no I/O. The service owns the host
@@ -405,7 +404,12 @@ operation to exercise.
   host that declares `describe` answers `describe` with the label, text
   and test id of the element behind a ref (as `described`), which the
   service puts in an agent change's audit event; without it, the event
-  names the element by role and name only. A host whose cookie store is the
+  names the element by role and name only. A host that declares `inspect`
+  answers `inspect` with what `crates/engine/src/inspect.js` read of the
+  element, as JSON (as `inspected`, without it when nothing matches); the
+  service hides credentials in it. With the element's accessible `name`, the
+  script also answers whether that name holds a password field's value, which
+  the service is not told. A host whose cookie store is the
   workspace's alone declares `site_cookies` and answers `copy_cookies` (as
   `cookies_copied`) and `delete_cookies`. Both name no tab, and the host
   finishes them before it starts a later call. A newly attached host that
@@ -485,6 +489,10 @@ service tab IDs to the in-process WebKit views.
   it" (the call ran, and the agent gets a `dialog_open` result) only when the
   `dialog_opened` event arrived while the call was in flight; if a dialog was
   already open before the call, the same error is a refusal and nothing ran.
+  A dialog the page opens on its own can also come between the call and its
+  input: the host then answers with `refused: true` (`HostSender::refuse`),
+  and the service takes it as a refusal. A service from before `refused`
+  ignores it; a host from before it is read by the event's timing alone.
   A page that opens a dialog while it loads, in answer to `open_tab` or to
   the reopen on a replacement host, is the same: the host reports
   `dialog_opened`, then answers the open with `dialog_open`; the open

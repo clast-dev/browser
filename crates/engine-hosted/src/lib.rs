@@ -21,10 +21,10 @@ use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
     Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Cookie, CookieCopy,
     CookieKey, Described, Dialog, DialogKind, EVENT_BUFFER, ElementShot, Engine, EngineError,
-    Level, LoadState, Located, LoginBinding, LoginField, NetworkRequest, PageSnapshot, PickedRefs,
-    PointFrame, Pointer, Recorded, Refusal, Result, Screenshot, SelectedOption, TabEvent,
-    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
-    UploadFile, Usage,
+    InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding, LoginField,
+    NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal, Result,
+    Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TabStats, UploadFile, Usage, from_page_json,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -60,6 +60,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Anchor,
     Capability::Locate,
     Capability::Describe,
+    Capability::Inspect,
     Capability::SelectTab,
     Capability::SiteCookies,
     Capability::Budget,
@@ -97,6 +98,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::Anchor,
     Capability::Locate,
     Capability::Describe,
+    Capability::Inspect,
     Capability::SelectTab,
     Capability::SiteCookies,
 ];
@@ -825,6 +827,7 @@ impl Shared {
             capability,
             Capability::Anchor
                 | Capability::Describe
+                | Capability::Inspect
                 | Capability::Locate
                 | Capability::Press
                 | Capability::Fill
@@ -856,6 +859,10 @@ impl Shared {
             wire::HostOp::Click { r#ref }
             | wire::HostOp::IsVisible { r#ref }
             | wire::HostOp::Describe { r#ref }
+            | wire::HostOp::Inspect {
+                target: wire::Target::Ref(r#ref),
+                ..
+            }
             | wire::HostOp::Type { r#ref, .. }
             | wire::HostOp::Fill { r#ref, .. }
             | wire::HostOp::BindLogin { r#ref }
@@ -1284,6 +1291,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::FindAnchor { .. } => Capability::Anchor,
         O::Locate { .. } | O::IsVisible { .. } => Capability::Locate,
         O::Describe { .. } => Capability::Describe,
+        O::Inspect { .. } => Capability::Inspect,
         O::SelectTab => Capability::SelectTab,
         O::Place { .. } | O::Mouse { .. } | O::ReleasePointer => Capability::Pointer,
         O::CopyCookies { .. } | O::DeleteCookies { .. } => Capability::SiteCookies,
@@ -1429,6 +1437,12 @@ impl HostSession {
     /// is taken in before the caller wakes, so it is ordered before any
     /// later result.
     pub fn reply(&self, id: u64, revision: u64, outcome: wire::HostOutcome) {
+        self.answer(id, revision, false, outcome);
+    }
+
+    /// [`Self::reply`], with the host's word that a dialog `refused` the
+    /// call. Hosts from before it never say so.
+    pub fn answer(&self, id: u64, revision: u64, refused: bool, outcome: wire::HostOutcome) {
         let mut st = self.shared.lock();
         let Some(h) = st.host.as_mut().filter(|h| h.generation == self.generation) else {
             return;
@@ -1463,6 +1477,26 @@ impl HostSession {
                 t.revision
             };
         }
+        // `dialog_open` is the call's own dialog only if the host reported
+        // one open while the call ran; a dialog that was open before it
+        // refused the call, and so did one the host says did. Decided here,
+        // under the lock, from the dialogs the host reported before this
+        // answer.
+        let dialog = match &outcome {
+            wire::HostOutcome::Error(e) if e.code == wire::ErrorCode::DialogOpen => {
+                st.tab(&tab).ok().and_then(|t| {
+                    let newer = t.dialogs_opened > p.dialogs_opened;
+                    let closed = t.latest_dialog.as_ref().filter(|_| newer);
+                    let dialog = t.dialog.as_ref().or(closed)?.clone();
+                    Some(if newer && !refused {
+                        EngineError::DialogOpened(dialog)
+                    } else {
+                        EngineError::DialogOpen(dialog)
+                    })
+                })
+            }
+            _ => None,
+        };
         // A kept tab the host could not open again has no view: it is tried
         // again instead of closed, whatever the host says of it meanwhile.
         // A dialog the page opened while loading is on a view.
@@ -1471,7 +1505,7 @@ impl HostSession {
             let viewed = match &outcome {
                 wire::HostOutcome::Result(_) => true,
                 wire::HostOutcome::Error(e) => match e.code {
-                    wire::ErrorCode::DialogOpen => t.dialog.is_some(),
+                    wire::ErrorCode::DialogOpen => dialog.is_some(),
                     code => code == wire::ErrorCode::OutcomeUnknown,
                 },
             };
@@ -1487,13 +1521,6 @@ impl HostSession {
         // A caller's open that failed outright goes too, under this lock,
         // before a replacement host could be told to reopen it. So does a
         // tab the host closed.
-        let dialog_open = |e: &wire::ErrorBody| {
-            e.code == wire::ErrorCode::DialogOpen
-                && st
-                    .tabs
-                    .iter()
-                    .any(|(id, t)| *id == tab && t.dialog.is_some())
-        };
         let missing = match (&p.waiter, &outcome) {
             (_, wire::HostOutcome::Error(_)) if retried => false,
             (_, wire::HostOutcome::Result(_)) => p.closes,
@@ -1503,7 +1530,7 @@ impl HostSession {
             (waiter, wire::HostOutcome::Error(e))
                 if p.opens || matches!(waiter, Waiter::Reopen) =>
             {
-                e.code != wire::ErrorCode::OutcomeUnknown && !dialog_open(e)
+                e.code != wire::ErrorCode::OutcomeUnknown && dialog.is_none()
             }
             (_, wire::HostOutcome::Error(e)) => e.code == wire::ErrorCode::UnknownTab,
         };
@@ -1515,23 +1542,6 @@ impl HostSession {
             };
             self.shared.remove_tab(&mut st, &tab, reason);
         }
-        // `dialog_open` is the call's own dialog only if the host reported
-        // one open while the call ran; a dialog that was open before it
-        // refused the call. Decided here, under the lock, from the dialog
-        // the host reported before this answer.
-        let dialog = match &outcome {
-            wire::HostOutcome::Error(e) if e.code == wire::ErrorCode::DialogOpen => {
-                st.tab(&tab).ok().and_then(|t| {
-                    if t.dialogs_opened > p.dialogs_opened {
-                        // Also one the person closed before this answer.
-                        t.latest_dialog.clone().map(EngineError::DialogOpened)
-                    } else {
-                        t.dialog.clone().map(EngineError::DialogOpen)
-                    }
-                })
-            }
-            _ => None,
-        };
         // A host with no dialog open makes the one cached when the call was
         // queued stale. One the host reported after that is newer: it stays.
         if let wire::HostOutcome::Error(e) = &outcome
@@ -1870,6 +1880,36 @@ impl Context for HostedContext {
                 text,
                 test_id,
             }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn inspect(
+        &self,
+        tab: &TabId,
+        target: &InspectTarget,
+        options: &InspectOptions,
+    ) -> Result<Option<Inspected>> {
+        self.lacks(Capability::Inspect)?;
+        let op = wire::HostOp::Inspect {
+            target: match target {
+                InspectTarget::Ref(r) => wire::Target::Ref(r.clone()),
+                InspectTarget::Selector(s) => wire::Target::Selector(s.clone()),
+            },
+            depth: options.depth,
+            name: options.name.clone(),
+        };
+        let answer = match (self.page_call(tab, op).await, target) {
+            (Err(EngineError::InvalidSelector(_)), InspectTarget::Selector(s)) => {
+                return Err(EngineError::InvalidSelector(s.clone()));
+            }
+            (answer, _) => answer?,
+        };
+        match answer.result {
+            wire::HostResult::Inspected { inspected } => inspected
+                .map(|json| from_page_json(&json))
+                .transpose()
+                .map_err(|e| EngineError::Engine(format!("invalid inspect result: {e}"))),
             other => Err(unexpected(&other)),
         }
     }
@@ -2667,6 +2707,54 @@ mod tests {
         host.reply(close.id, 1, done());
         closing.await.unwrap().unwrap();
         assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
+    }
+
+    /// A person can answer a dialog before the host answers the call it
+    /// ended: the call still ran or was refused, as the host says.
+    #[tokio::test]
+    async fn a_dialog_closed_before_the_answer_still_decides_it() {
+        for refused in [false, true] {
+            let ctx = Arc::new(HostedContext::new(Timing::default()));
+            let mut host = ctx
+                .attach("webkit", &["open".into(), "navigate".into()])
+                .unwrap();
+            let opening = tokio::spawn({
+                let ctx = ctx.clone();
+                async move { ctx.open_tab(Some("http://a/")).await }
+            });
+            let open = host.next_call().await.unwrap();
+            assert!(open.begin().is_some());
+            host.reply(open.id, 1, done());
+            let tab = opening.await.unwrap().unwrap();
+            let reload = tokio::spawn({
+                let (ctx, tab) = (ctx.clone(), tab.clone());
+                async move { ctx.reload(&tab).await }
+            });
+            let call = host.next_call().await.unwrap();
+            assert!(call.begin().is_some());
+            let dialog = wire::HostDialog {
+                kind: wire::DialogKind::Alert,
+                message: "hi".into(),
+                default_prompt: None,
+                url: None,
+            };
+            host.event(&tab.0, wire::HostEvent::DialogOpened { dialog });
+            host.event(&tab.0, wire::HostEvent::DialogClosed);
+            let open = wire::HostOutcome::Error(wire::ErrorBody {
+                code: wire::ErrorCode::DialogOpen,
+                message: "open".into(),
+            });
+            host.answer(call.id, 1, refused, open);
+            let ended = reload.await.unwrap();
+            assert!(
+                match &ended {
+                    Err(EngineError::DialogOpen(d)) => refused && d.message == "hi",
+                    Err(EngineError::DialogOpened(d)) => !refused && d.message == "hi",
+                    _ => false,
+                },
+                "refused {refused}: {ended:?}"
+            );
+        }
     }
 
     /// A tab the host closed is gone when the answer arrives: a host that

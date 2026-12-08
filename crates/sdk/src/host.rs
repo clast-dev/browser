@@ -226,7 +226,22 @@ impl HostSender {
         self.send(&ClientMessage::HostReply {
             id,
             revision,
+            refused: false,
             outcome,
+        })
+        .await
+    }
+
+    /// Answers call `id` that did not run because the tab has a dialog
+    /// open, also one that opened after the call came. `error`'s code is
+    /// `dialog_open`; [`Self::reply`] with it says that the call ran and
+    /// opened the dialog.
+    pub async fn refuse(&self, id: u64, revision: u64, error: ErrorBody) -> Result<()> {
+        self.send(&ClientMessage::HostReply {
+            id,
+            revision,
+            refused: true,
+            outcome: HostOutcome::Error(error),
         })
         .await
     }

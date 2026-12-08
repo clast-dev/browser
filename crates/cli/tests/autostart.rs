@@ -13,16 +13,15 @@ use tokio::time::{Instant, sleep};
 
 #[path = "../../../tests/support/build_daemon.rs"]
 mod build;
+#[path = "../../../tests/support/service_state.rs"]
+mod service_state;
+use service_state::StateDir;
 
 /// Exits on its own soon after the test stops using it.
 const SETTINGS: &str = "[service]\nexit_idle_after = \"2s\"\n";
 
-fn state_dir() -> tempfile::TempDir {
-    // Unix socket paths are short; keep the temp dir out of long TMPDIRs.
-    let dir = tempfile::Builder::new()
-        .prefix("cb925")
-        .tempdir_in("/tmp")
-        .unwrap();
+fn state_dir() -> StateDir {
+    let dir = StateDir::new("cb925");
     std::fs::write(dir.path().join("settings.toml"), SETTINGS).unwrap();
     dir
 }
@@ -59,6 +58,19 @@ async fn wait_for(what: &str, mut done: impl AsyncFnMut() -> bool) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         sleep(Duration::from_millis(25)).await;
     }
+}
+
+/// Waits for the service to exit for want of use. Reads its log until then:
+/// a connection counts as use, so polling the socket can keep it up (#235).
+async fn exits_unused(state: &Path) {
+    wait_for("the idle service to exit", async || {
+        std::fs::read_to_string(state.join("service.log"))
+            .unwrap()
+            .contains("no session or client, exiting")
+    })
+    .await;
+    let socket = state.join("browser.sock");
+    wait_for("the socket to close", async || !answers(&socket).await).await;
 }
 
 /// Stops any daemon serving `state`, for tests whose sessions keep it up.
@@ -98,7 +110,7 @@ async fn a_cli_call_starts_the_service_over_a_stale_socket_and_it_exits_when_unu
     assert_eq!(starts(state, ""), 1, "the running service is reused");
 
     // No session and no client: it exits after `service.exit_idle_after`.
-    wait_for("the idle service to exit", async || !answers(&socket).await).await;
+    exits_unused(state).await;
 }
 
 /// #928: with no `CLAST_BROWSERD`, the client starts its own binary as
@@ -119,7 +131,7 @@ async fn a_cli_call_starts_its_own_binary_as_the_service() {
     assert!(answers(&socket).await, "the service keeps running");
     let ours = format!("started {}", env!("CARGO_BIN_EXE_clast-browser"));
     assert_eq!(starts(state, &ours), 1);
-    wait_for("the idle service to exit", async || !answers(&socket).await).await;
+    exits_unused(state).await;
 }
 
 #[tokio::test]
@@ -238,7 +250,7 @@ async fn an_old_service_without_sessions_is_replaced() {
         .expect("asked the old service to stop");
     assert_eq!(stop["token"], "old-owner");
     assert_eq!(starts(state, ""), 1, "started its own");
-    wait_for("the idle service to exit", async || !answers(&socket).await).await;
+    exits_unused(state).await;
 }
 
 /// The agent that starts the service runs in a transient scope with
