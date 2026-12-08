@@ -10,7 +10,14 @@ mod hidden_app;
 #[path = "native/profile_store.rs"]
 mod macos;
 
+#[cfg(target_os = "macos")]
+#[path = "../../../tests/support/window_lock.rs"]
+mod window_lock;
+
 fn main() {
     #[cfg(target_os = "macos")]
-    macos::run();
+    {
+        let _desktop = window_lock::acquire();
+        macos::run();
+    }
 }

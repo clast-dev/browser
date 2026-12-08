@@ -35,11 +35,9 @@ def main():
         pid, label = args.sample
         print(json.dumps(sample(int(pid), label)))
         return
-    lock = Path.home() / ".cache" / "clast-native-window.lock"
     for trial in range(1, args.trials + 1):
         result = subprocess.run(
             [
-                "lockf", "-t", "2400", str(lock),
                 "env", "BROWSER_GATE_WAIT_SECONDS=2400", "browser-gate", "run", "--",
                 "cargo", "test", "--locked", "-p", "clast-browser-shell", "--test",
                 "tab_sleep", "--", "--memory",
