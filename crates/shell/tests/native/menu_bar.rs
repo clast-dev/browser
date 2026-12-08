@@ -365,6 +365,16 @@ pub(crate) fn run() {
                 Request::Background,
                 Some(launches),
             );
+            // Registered after the app's own, so it runs after it.
+            cx.on_app_quit(|_| {
+                if policy() != NSApplicationActivationPolicy::Accessory {
+                    eprintln!("the app quit with a Dock icon, which macOS may keep");
+                    std::process::exit(1);
+                }
+                println!("ok SIGTERM quits the app without a Dock icon");
+                async {}
+            })
+            .detach();
             cx.spawn(async move |cx| {
                 let result = {
                     let mut test = std::pin::pin!(async {
@@ -394,7 +404,12 @@ pub(crate) fn run() {
                     std::process::exit(1);
                 }
                 finished.set(true);
-                cx.update(|cx| cx.quit());
+                // The last window is still open, so the app is regular here.
+                assert_eq!(policy(), NSApplicationActivationPolicy::Regular);
+                std::process::Command::new("kill")
+                    .arg(std::process::id().to_string())
+                    .status()
+                    .unwrap();
             })
             .detach();
         });

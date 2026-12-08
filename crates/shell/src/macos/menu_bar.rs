@@ -19,6 +19,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::NSString;
 use tokio::runtime::Handle;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use super::notify::{Notifier, NotifyEvent};
@@ -207,6 +208,27 @@ pub fn run_app(
         }
     })
     .detach();
+    // The service this app started outlives it, and macOS then keeps the
+    // Dock icon of an app that was regular when it ended, until it is clicked.
+    cx.on_app_quit(|cx| {
+        cx.set_activation_policy(ActivationPolicy::Accessory);
+        async {}
+    })
+    .detach();
+    // A plain `kill` quits the same way instead of ending the app at once.
+    {
+        let events = events.clone();
+        let _entered = runtime.enter();
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                runtime.spawn(async move {
+                    term.recv().await;
+                    let _ = events.send(Event::Quit);
+                });
+            }
+            Err(error) => eprintln!("could not handle SIGTERM: {error}"),
+        }
+    }
     cx.set_global(Shared {
         runtime: runtime.clone(),
         endpoint: endpoint.clone(),
