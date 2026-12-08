@@ -4,7 +4,7 @@
 mod graphql;
 mod shape;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{borrow::Cow, cmp::Reverse};
@@ -27,7 +27,6 @@ use crate::{
 use shape::{Fields, MAX_BODY, MAX_CREDENTIAL_TEXT, MAX_FIELDS, Names, Payload, Values};
 
 const TABS_HELD: usize = 64;
-const MAX_WORKFLOW_EVIDENCE: usize = 64;
 const MAX_TABS: usize = 8;
 const MAX_TAB_PAGES: usize = 24;
 const MAX_REQUESTS: usize = 96;
@@ -265,32 +264,19 @@ impl Observations {
         }
     }
 
-    pub(super) fn secret_workflow<T>(
-        &mut self,
-        access: &Access,
-        client: &str,
-        redactor: &Redactor,
-        start: impl FnOnce() -> Result<T, ErrorBody>,
-    ) -> Result<T, ErrorBody> {
+    /// Kept like the tab's own redactor in [`crate::secrets::Tabs`]: one per
+    /// open tab and caller. It never keeps a workflow from running.
+    pub(super) fn secret_workflow(&mut self, access: &Access, client: &str, redactor: &Redactor) {
         let Some(actor) = brief_actor(access) else {
-            return start();
+            return;
         };
-        let full = self.workflows.len() >= MAX_WORKFLOW_EVIDENCE;
-        let entry = self
+        let evidence = self
             .workflows
-            .entry((client.into(), actor.map(str::to_owned)));
-        if full && matches!(&entry, Entry::Vacant(_)) {
-            return Err(err(
-                ErrorCode::Busy,
-                "site brief workflow evidence is full; close a tab with a secret workflow first",
-            ));
-        }
-        let running = start()?;
-        let evidence = entry.or_insert(Ok(None));
+            .entry((client.into(), actor.map(str::to_owned)))
+            .or_insert(Ok(None));
         if let Ok(known) = evidence {
             *evidence = Redactor::for_brief(known.iter().map(Arc::as_ref).chain([redactor]));
         }
-        Ok(running)
     }
 
     fn redact_workflows(&self, access: &Access, read: &mut Read<'_>) {
@@ -2382,14 +2368,10 @@ mod tests {
         let large = "x".repeat((2 << 20) + 1);
         let redactor = Redactor::from_values([large.as_str()].into_iter()).unwrap();
         observed.opened(&Access::Agent, "t1".into(), None);
-        observed
-            .secret_workflow(&Access::Host, "t1", &redactor, || Ok(()))
-            .unwrap();
+        observed.secret_workflow(&Access::Host, "t1", &redactor);
         assert!(observed.workflows.is_empty());
 
-        observed
-            .secret_workflow(&Access::Agent, "t1", &redactor, || Ok(()))
-            .unwrap();
+        observed.secret_workflow(&Access::Agent, "t1", &redactor);
         let mut read = Read::new(&[]);
         observed.redact_workflows(&Access::Agent, &mut read);
         assert!(read.values.redaction_incomplete);
@@ -2402,31 +2384,27 @@ mod tests {
     }
 
     #[test]
-    fn site_brief_workflow_evidence_capacity_releases_on_close_and_exit() {
+    fn site_brief_workflow_evidence_is_per_caller_and_released_on_close_and_exit() {
         let mut observed = Observations::default();
         let caller = Access::Paired("fixture-grant".into());
         let redactor = Redactor::from_values(["fixturesecret"].into_iter()).unwrap();
-        for index in 0..MAX_WORKFLOW_EVIDENCE {
-            observed
-                .secret_workflow(&caller, &format!("t{index}"), &redactor, || Ok(()))
-                .unwrap();
+        let known = |observed: &Observations, access: &Access| {
+            let mut read = Read::new(&[]);
+            observed.redact_workflows(access, &mut read);
+            assert!(!read.values.redaction_incomplete);
+            read.known.len()
+        };
+        // More tabs than the brief observes.
+        for index in 0..=TABS_HELD {
+            observed.secret_workflow(&caller, &format!("t{index}"), &redactor);
         }
-        let error = observed
-            .secret_workflow::<()>(&Access::Agent, "t0", &redactor, || {
-                panic!("workflow started")
-            })
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::Busy);
-        let mut read = Read::new(&[]);
-        observed.redact_workflows(&Access::Agent, &mut read);
-        assert!(read.known.is_empty() && !read.values.redaction_incomplete);
+        assert_eq!(known(&observed, &caller), TABS_HELD + 1);
+        assert_eq!(known(&observed, &Access::Agent), 0);
 
         observed.closed("t0");
-        observed
-            .secret_workflow(&Access::Agent, "t0", &redactor, || Ok(()))
-            .unwrap();
+        assert_eq!(known(&observed, &caller), TABS_HELD);
         observed.browser_ended();
-        assert!(observed.workflows.is_empty());
+        assert_eq!(known(&observed, &caller), 0);
     }
 
     #[test]

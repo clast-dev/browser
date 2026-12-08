@@ -1522,9 +1522,7 @@ Redaction uses retained traffic across the session's sites, typed passwords
 from its open tabs, and workflow secrets that the asking caller supplied in
 any open tab. This includes tabs outside the eight-tab sample. A mixed tab
 contributes password evidence captured before handover. Closing a tab or
-ending the browser releases that evidence. If workflow evidence storage is
-full, a workflow that needs a new entry returns `busy` before it enters any
-secrets.
+ending the browser releases that evidence.
 
 The brief learns copies of credentials from retained traffic. A recognized
 credential name qualifies a value unless it is all lowercase ASCII letters

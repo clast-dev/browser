@@ -3283,18 +3283,15 @@ impl<E: Engine> Service<E> {
             None => None,
             Some(r) => {
                 let _ordered = entry.events.tab_secrets.recording.lock().await;
-                let start = || entry.events.tab_secrets.run(&client, r);
-                let running = if caps.contains(&Capability::Traffic) {
+                let running = entry.events.tab_secrets.run(&client, r)?;
+                if caps.contains(&Capability::Traffic) {
+                    // A close takes the brief's lock after the tab is no
+                    // longer open, so it releases what is kept here.
                     let mut brief = lock(&entry.events.brief);
-                    if !lock(&entry.tabs).is_open(&client) {
-                        return Err(
-                            err(ErrorCode::UnknownTab, "workflow tab is no longer open").into()
-                        );
+                    if lock(&entry.tabs).is_open(&client) {
+                        brief.secret_workflow(access, &client, r);
                     }
-                    brief.secret_workflow(access, &client, r, start)?
-                } else {
-                    start()?
-                };
+                }
                 Some(running)
             }
         };
