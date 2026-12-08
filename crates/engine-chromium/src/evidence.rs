@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    ConsoleMessage, Level, NetworkRequest, Recorded, RequestDetails, RequestStep, ScriptPosition,
-    SentBody, passwords::Passwords,
+    ConsoleMessage, Level, Message, Messages, NetworkRequest, Recorded, RequestDetails,
+    RequestStep, ScriptPosition, SentBody, Traffic, TrafficPoint, passwords::Passwords,
 };
 use serde_json::Value;
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -27,11 +27,26 @@ const KEPT_SENT_BODY: usize = 64 << 10;
 const MAX_HEADERS: usize = 100;
 /// Request details kept per tab, in bytes; the oldest go first.
 const MAX_DETAILS: usize = 8 << 20;
+/// How much of a WebSocket message or a server-sent event is kept.
+const KEPT_MESSAGE: usize = 64 << 10;
+/// Messages kept per tab, in bytes with [`MESSAGE_COST`] for each; the
+/// oldest go first.
+const MAX_MESSAGES: usize = 4 << 20;
+const MESSAGE_COST: usize = 128;
 
 #[derive(Default)]
 pub struct Log {
+    id: LogId,
     console: VecDeque<ConsoleMessage>,
-    requests: VecDeque<NetworkRequest>,
+    requests: VecDeque<Entry>,
+    /// Documents, requests and messages seen so far.
+    documents: u64,
+    started: u64,
+    messages: u64,
+    /// Bytes of messages kept, and the number of the newest message whose
+    /// request is no longer listed.
+    message_bytes: usize,
+    unlisted: u64,
     /// What [`Log::requests`] leaves out, one entry per id, oldest first.
     exchanges: VecDeque<Exchange>,
     /// Filled by the pipe reader ([`crate::cdp`]), which never falls behind.
@@ -39,6 +54,48 @@ pub struct Log {
     /// The recorder fell behind the browser's event stream at least once,
     /// so some entries may be missing or never see their outcome.
     missed: bool,
+}
+
+/// Random, so that no point of an earlier record, also of an earlier run of
+/// the service, is taken for one of this record.
+struct LogId(u32);
+
+impl Default for LogId {
+    fn default() -> Self {
+        use std::hash::{BuildHasher, RandomState};
+        Self(RandomState::new().hash_one(0) as u32)
+    }
+}
+
+/// A listed request and its number, counted from 1.
+struct Entry {
+    number: u64,
+    request: NetworkRequest,
+    stream: Option<Stream>,
+}
+
+/// The messages of a WebSocket or an event stream, each with its number
+/// among all the tab's messages, counted from 1.
+struct Stream {
+    open: bool,
+    kept: VecDeque<(u64, Message)>,
+    total: u64,
+    last: u64,
+    dropped: u64,
+    last_dropped: u64,
+}
+
+impl Stream {
+    fn new() -> Self {
+        Self {
+            open: true,
+            kept: VecDeque::new(),
+            total: 0,
+            last: 0,
+            dropped: 0,
+            last_dropped: 0,
+        }
+    }
 }
 
 impl Log {
@@ -49,10 +106,117 @@ impl Log {
         }
     }
 
-    pub fn requests(&self) -> Recorded<NetworkRequest> {
-        Recorded {
-            entries: self.requests.iter().cloned().collect(),
+    pub fn now(&self) -> TrafficPoint {
+        TrafficPoint {
+            log: self.id.0,
+            documents: self.documents,
+            requests: self.started,
+            messages: self.messages,
+        }
+    }
+
+    /// The requests that started after `since`, and the connections from
+    /// before it that had messages after it.
+    pub fn traffic(&self, since: Option<TrafficPoint>) -> Traffic {
+        let (requests, messages) = since.map_or((0, 0), |s| (s.requests, s.messages));
+        let mut started = 0;
+        let mut entries = Vec::new();
+        for e in &self.requests {
+            let after = e.number > requests;
+            started += u64::from(after);
+            if after || e.stream.as_ref().is_some_and(|s| s.last > messages) {
+                entries.push(NetworkRequest {
+                    messages: e.stream.as_ref().map(|s| s.total),
+                    ..e.request.clone()
+                });
+            }
+        }
+        let dropped = self.started.saturating_sub(requests + started);
+        Traffic {
+            recorded: Recorded {
+                entries,
+                missed_events: self.missed,
+            },
+            now: Some(self.now()),
+            // A connection from before `since` can be gone as well.
+            dropped: dropped.max(u64::from(self.unlisted > messages)),
+            navigated: since.is_some_and(|s| s.documents != self.documents),
+        }
+    }
+
+    /// The messages of the latest request with this id; `None` when it has
+    /// no messages to read or is not listed.
+    pub fn messages(&self, id: &str, since: Option<TrafficPoint>) -> Option<Messages> {
+        let entry = self.requests.iter().rev().find(|e| e.request.id == id)?;
+        let stream = entry.stream.as_ref()?;
+        let after = since.map_or(0, |s| s.messages);
+        let kept = stream.kept.iter().filter(|(number, _)| *number > after);
+        Some(Messages {
+            url: entry.request.url.clone(),
+            entries: kept.map(|(_, m)| m.clone()).collect(),
+            dropped: if stream.last_dropped > after {
+                stream.dropped
+            } else {
+                0
+            },
+            open: stream.open,
+            now: self.now(),
             missed_events: self.missed,
+        })
+    }
+
+    /// Lists a request. The oldest makes room, but not an open connection
+    /// as long as there is another.
+    fn push_request(&mut self, request: NetworkRequest, stream: Option<Stream>) {
+        if self.requests.len() == MAX_ENTRIES {
+            let open = |e: &Entry| e.stream.as_ref().is_some_and(|s| s.open);
+            let at = self.requests.iter().position(|e| !open(e)).unwrap_or(0);
+            if let Some(gone) = self.requests.remove(at).and_then(|e| e.stream) {
+                self.unlisted = self.unlisted.max(gone.last);
+                self.message_bytes -= gone.kept.iter().map(|(_, m)| cost(m)).sum::<usize>();
+            }
+        }
+        self.started += 1;
+        self.requests.push_back(Entry {
+            number: self.started,
+            request,
+            stream,
+        });
+    }
+
+    fn push_message(&mut self, id: &str, message: Message) {
+        self.messages += 1;
+        let number = self.messages;
+        let Some(entry) = self.requests.iter_mut().rev().find(|e| e.request.id == id) else {
+            self.unlisted = number;
+            return;
+        };
+        let stream = entry.stream.get_or_insert_with(Stream::new);
+        self.message_bytes += cost(&message);
+        stream.kept.push_back((number, message));
+        stream.total += 1;
+        stream.last = number;
+        while self.message_bytes > MAX_MESSAGES {
+            let streams = self.requests.iter_mut().filter_map(|e| e.stream.as_mut());
+            let oldest = streams
+                .filter(|s| !s.kept.is_empty())
+                .min_by_key(|s| s.kept[0].0);
+            let Some((stream, (number, gone))) =
+                oldest.and_then(|s| s.kept.pop_front().map(|m| (s, m)))
+            else {
+                return;
+            };
+            stream.dropped += 1;
+            stream.last_dropped = number;
+            self.message_bytes -= cost(&gone);
+        }
+    }
+
+    fn close_stream(&mut self, id: &str) {
+        if let Some(entry) = self.latest(id)
+            && let Some(stream) = &mut entry.stream
+        {
+            stream.open = false;
         }
     }
 
@@ -61,13 +225,14 @@ impl Log {
         self.requests
             .iter()
             .rev()
-            .find(|r| r.id == id)
-            .map(|r| r.url.clone())
+            .find(|e| e.request.id == id)
+            .map(|e| e.request.url.clone())
     }
 
     /// The latest request to `url`.
     pub fn latest_to(&self, url: &str) -> Option<&NetworkRequest> {
-        self.requests.iter().rev().find(|r| r.url == url)
+        let mut requests = self.requests.iter().rev().map(|e| &e.request);
+        requests.find(|r| r.url == url)
     }
 
     /// No request the tab made is missing from the list.
@@ -87,7 +252,10 @@ impl Log {
             return;
         };
         // Only a redirect continues an id that has sent a request already.
-        let sent = method == "Network.requestWillBeSent";
+        let sent = matches!(
+            method,
+            "Network.requestWillBeSent" | "Network.webSocketCreated"
+        );
         let starts = sent && p.get("redirectResponse").is_none();
         let at = self.exchanges.iter().rposition(|e| e.id == id);
         let at = at.filter(|&i| !(starts && !self.exchanges[i].steps.is_empty()));
@@ -114,11 +282,26 @@ impl Log {
     }
 
     pub fn record(&mut self, method: &str, p: &Value) {
-        // Data chunks are the frequent ones, and say nothing kept here.
-        if method.starts_with("Network.") && method != "Network.dataReceived" {
+        // Data chunks and messages are the frequent ones, and say nothing
+        // kept in the details.
+        let frequent = matches!(
+            method,
+            "Network.dataReceived"
+                | "Network.webSocketFrameSent"
+                | "Network.webSocketFrameReceived"
+                | "Network.eventSourceMessageReceived"
+        );
+        if method.starts_with("Network.") && !frequent {
             self.record_exchange(method, p);
         }
         match method {
+            "Page.frameNavigated" if p.pointer("/frame/parentId").is_none() => {
+                self.documents += 1;
+                // Chromium need not report the end of a connection whose
+                // document is gone.
+                let streams = self.requests.iter_mut().filter_map(|e| e.stream.as_mut());
+                streams.for_each(|s| s.open = false);
+            }
             "Runtime.consoleAPICalled" => {
                 let kind = str_at(p, "/type").unwrap_or("log");
                 let text = p
@@ -147,25 +330,105 @@ impl Log {
                     .and_then(Value::as_f64)
                     && let Some(prev) = self.latest(id)
                 {
-                    prev.status = Some(status as u16);
+                    prev.request.status = Some(status as u16);
                 }
-                push_bounded(
-                    &mut self.requests,
-                    NetworkRequest {
-                        id: id.to_owned(),
-                        method: bounded(str_at(p, "/request/method").unwrap_or("GET")),
-                        url: bounded(str_at(p, "/request/url").unwrap_or_default()),
-                        resource_type: bounded(str_at(p, "/type").unwrap_or("Other")),
-                        status: None,
-                        mime_type: None,
-                        failure: None,
-                    },
-                );
+                let resource_type = bounded(str_at(p, "/type").unwrap_or("Other"));
+                let stream = (resource_type == "EventSource").then(Stream::new);
+                let request = NetworkRequest {
+                    id: id.to_owned(),
+                    method: bounded(str_at(p, "/request/method").unwrap_or("GET")),
+                    url: bounded(str_at(p, "/request/url").unwrap_or_default()),
+                    resource_type,
+                    status: None,
+                    mime_type: None,
+                    failure: None,
+                    script: script(p),
+                    messages: None,
+                };
+                self.push_request(request, stream);
             }
-            "Network.responseReceived" => {
-                let Some(r) = str_at(p, "/requestId").and_then(|id| self.latest(id)) else {
+            "Network.webSocketCreated" => {
+                let Some(id) = str_at(p, "/requestId") else {
                     return;
                 };
+                let request = NetworkRequest {
+                    id: id.to_owned(),
+                    method: "GET".into(),
+                    url: bounded(str_at(p, "/url").unwrap_or_default()),
+                    resource_type: "WebSocket".into(),
+                    status: None,
+                    mime_type: None,
+                    failure: None,
+                    script: script(p),
+                    messages: None,
+                };
+                self.push_request(request, Some(Stream::new()));
+            }
+            "Network.webSocketHandshakeResponseReceived" => {
+                if let Some(e) = str_at(p, "/requestId").and_then(|id| self.latest(id)) {
+                    let status = p.pointer("/response/status").and_then(Value::as_f64);
+                    e.request.status = status.map(|s| s as u16);
+                }
+            }
+            // The reason can quote the server, so only the details have it.
+            "Network.webSocketFrameError" => {
+                if let Some(e) = str_at(p, "/requestId").and_then(|id| self.latest(id)) {
+                    e.request.failure = Some("WebSocket error".into());
+                }
+            }
+            "Network.webSocketClosed" => {
+                let Some(id) = str_at(p, "/requestId") else {
+                    return;
+                };
+                self.close_stream(id);
+                if let Some(e) = self.latest(id)
+                    && e.request.status.is_none()
+                    && e.request.failure.is_none()
+                {
+                    e.request.failure = Some("closed before it was open".into());
+                }
+            }
+            "Network.webSocketFrameSent" | "Network.webSocketFrameReceived" => {
+                let Some(id) = str_at(p, "/requestId") else {
+                    return;
+                };
+                let data = str_at(p, "/response/payloadData").unwrap_or_default();
+                let (text, size) = match p.pointer("/response/opcode").and_then(Value::as_f64) {
+                    Some(1.0) => (Some(cut(data, KEPT_MESSAGE).to_owned()), data.len()),
+                    // Chromium gives a binary message as base64.
+                    _ => (None, base64_size(data)),
+                };
+                let message = Message {
+                    sent: method == "Network.webSocketFrameSent",
+                    event: None,
+                    text,
+                    size: size as u64,
+                };
+                self.push_message(id, message);
+            }
+            "Network.eventSourceMessageReceived" => {
+                let Some(id) = str_at(p, "/requestId") else {
+                    return;
+                };
+                let data = str_at(p, "/data").unwrap_or_default();
+                let message = Message {
+                    sent: false,
+                    event: str_at(p, "/eventName").map(bounded),
+                    text: Some(cut(data, KEPT_MESSAGE).to_owned()),
+                    size: data.len() as u64,
+                };
+                self.push_message(id, message);
+            }
+            "Network.loadingFinished" => {
+                if let Some(id) = str_at(p, "/requestId") {
+                    self.close_stream(id);
+                }
+            }
+            "Network.responseReceived" => {
+                let Some(e) = str_at(p, "/requestId").and_then(|id| self.latest(id)) else {
+                    return;
+                };
+                let r = &mut e.request;
                 r.status = p
                     .pointer("/response/status")
                     .and_then(Value::as_f64)
@@ -173,20 +436,23 @@ impl Log {
                 r.mime_type = str_at(p, "/response/mimeType").map(bounded);
             }
             "Network.loadingFailed" => {
-                let Some(r) = str_at(p, "/requestId").and_then(|id| self.latest(id)) else {
+                let Some(id) = str_at(p, "/requestId") else {
                     return;
                 };
+                self.close_stream(id);
                 let reason = str_at(p, "/blockedReason")
                     .or_else(|| str_at(p, "/errorText"))
                     .unwrap_or("failed");
-                r.failure = Some(bounded(reason));
+                if let Some(e) = self.latest(id) {
+                    e.request.failure = Some(bounded(reason));
+                }
             }
             _ => {}
         }
     }
 
-    fn latest(&mut self, id: &str) -> Option<&mut NetworkRequest> {
-        self.requests.iter_mut().rev().find(|r| r.id == id)
+    fn latest(&mut self, id: &str) -> Option<&mut Entry> {
+        self.requests.iter_mut().rev().find(|e| e.request.id == id)
     }
 
     fn push_console(&mut self, level: Level, text: &str, url: Option<&str>) {
@@ -282,13 +548,52 @@ impl Exchange {
                     self.response(response, p.get("hasExtraInfo"));
                 }
             }
-            "Network.loadingFinished" => self.finished = time,
+            // A WebSocket's handshake. Its answer names the headers that
+            // were on the wire, so no others come for it.
+            "Network.webSocketCreated" => {
+                self.resource_type = "WebSocket".into();
+                self.script = script(p);
+                let step = RequestStep {
+                    method: "GET".into(),
+                    url: bounded(str_at(p, "/url").unwrap_or_default()),
+                    ..Default::default()
+                };
+                let script = self.script.as_ref();
+                self.size += step.url.len() + script.map_or(0, |s| s.url.len() + s.function.len());
+                self.steps.push(step);
+            }
+            "Network.webSocketWillSendHandshakeRequest" => {
+                self.started = time;
+                self.wall_time = p.get("wallTime").and_then(Value::as_f64);
+                self.handshake_headers(p.pointer("/request/headers"));
+            }
+            "Network.webSocketHandshakeResponseReceived" => {
+                self.responded = time;
+                if let Some(response) = p.get("response") {
+                    if response.get("requestHeaders").is_some() {
+                        self.handshake_headers(response.get("requestHeaders"));
+                    }
+                    self.response(response, Some(&Value::Bool(false)));
+                }
+            }
+            "Network.webSocketFrameError" => {
+                let reason = str_at(p, "/errorMessage").unwrap_or("failed");
+                self.failure = Some(bounded(reason));
+            }
+            "Network.loadingFinished" | "Network.webSocketClosed" => self.finished = time,
             "Network.loadingFailed" => {
                 self.finished = time;
                 let reason = str_at(p, "/blockedReason").or_else(|| str_at(p, "/errorText"));
                 self.failure = Some(bounded(reason.unwrap_or("failed")));
             }
             _ => {}
+        }
+    }
+
+    fn handshake_headers(&mut self, sent: Option<&Value>) {
+        if let Some(step) = self.steps.last_mut() {
+            step.request_headers = headers(sent);
+            self.size += size_of(&step.request_headers);
         }
     }
 
@@ -435,11 +740,27 @@ pub(crate) fn bounded(s: &str) -> String {
     if s.len() <= MAX_TEXT {
         return s.to_owned();
     }
-    let mut cut = MAX_TEXT;
-    while !s.is_char_boundary(cut) {
-        cut -= 1;
+    format!("{} …", cut(s, MAX_TEXT))
+}
+
+/// The start of `s`, at most `max` bytes of whole characters.
+fn cut(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
     }
-    format!("{} …", &s[..cut])
+    &s[..end]
+}
+
+/// How many bytes `data` encodes.
+fn base64_size(data: &str) -> usize {
+    data.trim_end_matches('=').len() * 3 / 4
+}
+
+/// What a kept message counts against [`MAX_MESSAGES`].
+fn cost(m: &Message) -> usize {
+    let len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+    MESSAGE_COST + len(&m.text) + len(&m.event)
 }
 
 fn push_bounded<T>(list: &mut VecDeque<T>, item: T) {
@@ -523,7 +844,7 @@ mod tests {
             "Network.loadingFailed",
             &json!({"requestId": "2", "errorText": "net::ERR_CONNECTION_REFUSED"}),
         );
-        let r = log.requests().entries;
+        let r = log.traffic(None).recorded.entries;
         assert_eq!(
             (r[0].url.as_str(), r[0].status),
             ("http://a/old", Some(301))
@@ -706,6 +1027,122 @@ mod tests {
             "URLs are cut too"
         );
         assert!(!log.console().missed_events);
+    }
+
+    fn request(log: &mut Log, id: &str) {
+        log.record(
+            "Network.requestWillBeSent",
+            &json!({"requestId": id, "request": {"url": "http://a/"}}),
+        );
+    }
+
+    fn socket(log: &mut Log, id: &str) {
+        log.record(
+            "Network.webSocketCreated",
+            &json!({"requestId": id, "url": "ws://a/"}),
+        );
+    }
+
+    fn message(log: &mut Log, id: &str, text: &str) {
+        log.record(
+            "Network.webSocketFrameReceived",
+            &json!({"requestId": id, "response": {"opcode": 1, "payloadData": text}}),
+        );
+    }
+
+    fn ids(traffic: &Traffic) -> Vec<&str> {
+        let entries = traffic.recorded.entries.iter();
+        entries.map(|r| r.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_point_lists_what_came_after_it_and_says_what_is_gone() {
+        let mut log = Log::default();
+        request(&mut log, "old");
+        socket(&mut log, "ws");
+        let point = log.now();
+        assert_eq!(ids(&log.traffic(Some(point))), [""; 0]);
+        request(&mut log, "new");
+        assert_eq!(ids(&log.traffic(Some(point))), ["new"]);
+        message(&mut log, "ws", "hi");
+        let traffic = log.traffic(Some(point));
+        assert_eq!(ids(&traffic), ["ws", "new"], "it had a message since");
+        assert_eq!((traffic.dropped, traffic.navigated), (0, false));
+        log.record("Page.frameNavigated", &json!({"frame": {"parentId": "f"}}));
+        assert!(!log.traffic(Some(point)).navigated, "only a frame");
+
+        // An open connection outlives the requests around it.
+        for _ in 0..MAX_ENTRIES {
+            request(&mut log, "more");
+        }
+        let traffic = log.traffic(Some(point));
+        assert_eq!(ids(&traffic)[0], "ws");
+        assert_eq!(traffic.dropped, 2, "new, and one of the others");
+        assert_eq!(log.traffic(None).dropped, 3);
+        let late = log.now();
+
+        // Its document's end makes it go like any other; `late` has no
+        // message after it, `point` has one that can no longer be listed.
+        log.record("Page.frameNavigated", &json!({"frame": {"loaderId": "B"}}));
+        request(&mut log, "next");
+        let traffic = log.traffic(Some(late));
+        assert_eq!(ids(&traffic), ["next"]);
+        assert_eq!((traffic.dropped, traffic.navigated), (0, true));
+        assert!(log.messages("ws", None).is_none());
+        assert_eq!(log.message_bytes, 0);
+        assert_ne!(Log::default().now().log, log.now().log);
+    }
+
+    /// A connection from before the point can be gone with messages from
+    /// after it, when no request from after it is.
+    #[test]
+    fn a_connection_that_is_gone_leaves_no_silent_gap() {
+        let mut log = Log::default();
+        socket(&mut log, "ws");
+        for _ in 1..MAX_ENTRIES {
+            request(&mut log, "old");
+        }
+        let point = log.now();
+        message(&mut log, "ws", "hi");
+        log.record("Network.webSocketClosed", &json!({"requestId": "ws"}));
+        request(&mut log, "new");
+        let traffic = log.traffic(Some(point));
+        assert_eq!((ids(&traffic), traffic.dropped), (vec!["new"], 1));
+    }
+
+    #[test]
+    fn messages_are_cut_and_the_oldest_make_room_and_are_counted() {
+        let mut log = Log::default();
+        socket(&mut log, "quiet");
+        socket(&mut log, "busy");
+        message(&mut log, "quiet", "first");
+        let long = "x".repeat(KEPT_MESSAGE + 1);
+        let fit = MAX_MESSAGES / (KEPT_MESSAGE + MESSAGE_COST);
+        for _ in 0..fit + 2 {
+            message(&mut log, "busy", &long);
+        }
+        let point = log.now();
+        message(&mut log, "busy", "last");
+        assert!(log.message_bytes <= MAX_MESSAGES);
+
+        let quiet = log.messages("quiet", None).unwrap();
+        assert_eq!((quiet.entries.len(), quiet.dropped), (0, 1));
+        let busy = log.messages("busy", None).unwrap();
+        assert_eq!(busy.entries.len() as u64 + busy.dropped, fit as u64 + 3);
+        assert!(busy.dropped >= 2);
+        let cut = &busy.entries[0];
+        assert_eq!(cut.text.as_ref().unwrap().len(), KEPT_MESSAGE);
+        assert_eq!(cut.size, KEPT_MESSAGE as u64 + 1);
+        let since = log.messages("busy", Some(point)).unwrap();
+        assert_eq!((since.entries.len(), since.dropped), (1, 0));
+        let listed = log.traffic(None).recorded.entries;
+        assert_eq!(listed[1].messages, Some(fit as u64 + 3), "all of them");
+
+        // Empty messages cost memory too.
+        for _ in 0..MAX_MESSAGES / MESSAGE_COST + 1 {
+            message(&mut log, "busy", "");
+        }
+        assert!(log.message_bytes <= MAX_MESSAGES);
     }
 
     #[tokio::test]
