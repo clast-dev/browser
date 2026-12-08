@@ -139,7 +139,7 @@ fn add_text(nodes: &HashMap<&str, Node>, id: &str, text: &mut String) {
         return;
     }
     for c in &node.children {
-        if text.len() >= MAX_TEXT_NAME {
+        if text.chars().count() >= MAX_TEXT_NAME {
             return;
         }
         add_text(nodes, c, text);
@@ -202,7 +202,7 @@ fn walk(
         attrs.push_str(&format!(": {}", quote(v)));
     }
     let mut text = String::new();
-    let name = if node.draggable && node.name.is_empty() {
+    let name = if node.draggable && node.name.is_empty() && node.value.is_none() {
         for c in &node.children {
             add_text(nodes, c, &mut text);
         }
@@ -336,12 +336,13 @@ mod tests {
     #[test]
     fn a_draggable_elements_text_name_is_cut() {
         let nodes = vec![
-            json!({"nodeId":"1","role":{"value":"group"},"name":{"value":""},"childIds":["2","3"],"backendDOMNodeId":1}),
-            json!({"nodeId":"2","role":{"value":"StaticText"},"name":{"value":"é".repeat(300)}}),
-            json!({"nodeId":"3","role":{"value":"StaticText"},"name":{"value":"more"}}),
+            json!({"nodeId":"1","role":{"value":"group"},"name":{"value":""},"childIds":["2"],"backendDOMNodeId":1}),
+            json!({"nodeId":"2","role":{"value":"paragraph"},"name":{"value":""},"childIds":["3","4"]}),
+            json!({"nodeId":"3","role":{"value":"StaticText"},"name":{"value":"é".repeat(200)}}),
+            json!({"nodeId":"4","role":{"value":"StaticText"},"name":{"value":"é".repeat(200)}}),
         ];
         let text = render_from(&nodes, None, &HashSet::from([1]), |_| "e1".into()).unwrap();
-        let name = "é".repeat(MAX_TEXT_NAME);
+        let name = format!("{} {}", "é".repeat(200), "é".repeat(MAX_TEXT_NAME - 201));
         assert!(
             text.starts_with(&format!("- group \"{name}\" [draggable]")),
             "{text}"

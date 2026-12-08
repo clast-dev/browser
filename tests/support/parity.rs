@@ -160,6 +160,9 @@ const FIXTURES: &[Fixture] = &[
             act("group", "Inline", "inline"),
             // Dragged, not clicked.
             listed("group", "Disabled card"),
+            // Its text as rendered, without what is folded away.
+            listed("group", "Folded card More"),
+            act("button", "More", "more"),
             act("listitem", "Item", "item"),
             act("link", "Moved link", "moved"),
             act("group", "Shadow card", "shadow"),
@@ -174,6 +177,8 @@ const FIXTURES: &[Fixture] = &[
         ],
         hidden: &[
             r#""Default image" [draggable]"#,
+            "Closed details",
+            "Skipped content",
             "Hidden card",
             "Aria hidden card",
         ],

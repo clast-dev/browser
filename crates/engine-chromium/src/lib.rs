@@ -2597,10 +2597,11 @@ impl Shared {
         let nodes = objects.into_iter().flatten().filter_map(|property| {
             let value = property.get("value")?;
             (value.get("subtype")? == "node").then(|| {
+                // DOM.describeNode would send an inline image's whole source.
                 self.call(
                     tab,
-                    "DOM.describeNode",
-                    json!({ "objectId": value["objectId"] }),
+                    "Accessibility.getPartialAXTree",
+                    json!({ "objectId": value["objectId"], "fetchRelatives": false }),
                 )
             })
         });
@@ -2608,7 +2609,7 @@ impl Shared {
         let ids = join_all(nodes)
             .await
             .into_iter()
-            .filter_map(|node| node.ok()?.pointer("/node/backendNodeId")?.as_i64())
+            .filter_map(|tree| tree.ok()?.pointer("/nodes/0/backendDOMNodeId")?.as_i64())
             .collect();
         let _ = self
             .call(
