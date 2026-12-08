@@ -628,10 +628,35 @@ impl Drop for Hold<'_> {
     }
 }
 
+/// The processor time of `a` as a multiple of that of `b`. They run in turns,
+/// and the best of three counts: a busy machine slows both, and on a virtual
+/// one even a thread's own time includes what other guests took.
+#[cfg(test)]
+pub(crate) fn cost_ratio(mut a: impl FnMut(), mut b: impl FnMut()) -> f64 {
+    let used = || {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is valid for the write.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        assert_eq!(rc, 0);
+        t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+    };
+    let mut best = [f64::INFINITY; 2];
+    for _ in 0..3 {
+        for (best, f) in best.iter_mut().zip([&mut a as &mut dyn FnMut(), &mut b]) {
+            let started = used();
+            f();
+            *best = best.min(used() - started);
+        }
+    }
+    best[0] / best[1]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cost_ratio;
 
     fn redactor(values: &[&str]) -> Arc<Redactor> {
         let secrets = values

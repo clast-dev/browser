@@ -519,7 +519,7 @@ fn tokens(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secrets::percent_decode;
+    use crate::secrets::{cost_ratio, percent_decode};
 
     fn shown(s: &str) -> String {
         let mut out = s.to_owned();
@@ -821,7 +821,7 @@ mod tests {
         ];
         for (start, unit) in units.map(|unit| ("", unit)).into_iter().chain(after) {
             let s = format!("{start}{}", unit.repeat(size / unit.len()));
-            let ratio = crate::cost_ratio(|| text(&mut s.clone()), || text(&mut plain.clone()));
+            let ratio = cost_ratio(|| text(&mut s.clone()), || text(&mut plain.clone()));
             assert!(ratio < 20.0, "{start}{unit}: {ratio:.1} times the cost");
         }
     }
