@@ -692,9 +692,8 @@ async fn sdk_select_option_reaches_the_hosted_view(clients: &mut Clients, tab: &
     clients.app.close_tab(tab).await.unwrap();
 }
 
-/// #190: a 50 MB file, larger in base64 than the host connection's message,
-/// reaches a file input whole, with its name; two files for an input that
-/// takes one are refused.
+/// #190: a file at the 50 MB limit reaches a file input whole, with its name
+/// and type; two files for an input that takes one are refused.
 async fn sdk_upload_at_the_size_limit_reaches_the_hosted_view(clients: &mut Clients, tab: &Tab) {
     let snapshot = clients.agent.snapshot(tab).await.unwrap().content.text;
     let doc = snapshot

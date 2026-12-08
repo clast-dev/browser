@@ -104,7 +104,7 @@ async fn sets_files_with_their_names_and_types(context: &WebKitContext) {
     println!("upload sets_files_with_their_names_and_types passed");
 }
 
-/// Missing chunks, or ones freed behind a dialog, never become a file.
+/// Missing chunks, ones of a document the tab left, or ones freed behind a dialog, never become a file.
 async fn an_interrupted_upload_sets_nothing(context: &WebKitContext) {
     let tab = context.open_tab(Some(ALERTING)).await.unwrap();
     let snap = context.snapshot(&tab).await.unwrap().text;
@@ -143,7 +143,20 @@ async fn an_interrupted_upload_sets_nothing(context: &WebKitContext) {
     let page = context.snapshot(&tab).await.unwrap().text;
     assert!(!page.contains("got"), "{page}");
 
+    // Back in the document, which WebKit may have kept with its globals.
+    chunk(4).await.unwrap();
+    context
+        .navigate(&tab, &fixture_url("other.html"))
+        .await
+        .unwrap();
+    context.back(&tab).await.unwrap();
+    let snap = context.snapshot(&tab).await.unwrap().text;
+    let doc = named(&snap, "\"Doc\"");
+    let left = context.upload_commit(&tab, &doc, 4, meta(3)).await;
+    assert!(matches!(left, Err(EngineError::Engine(_))), "{left:?}");
+
     // The same chunk, left alone, is the whole file.
+    let chunk = |upload| context.upload_chunk(&tab, &doc, upload, (1, 0), "YWJj".into());
     chunk(3).await.unwrap();
     context.upload_commit(&tab, &doc, 3, meta(3)).await.unwrap();
     wait_for(context, &tab, "got 1").await;

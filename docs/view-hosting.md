@@ -394,8 +394,8 @@ operation to exercise.
   `forward`, `reload`, `stop`, `snapshot`, `click`, `type`, `press`, `fill`,
   `select_option`, `paste`, `place` and `mouse` (for `pointer`), `answer_dialog`, `screenshot`, `console`, `network`, `pick_start`, `pick_cancel`, `find_anchor`,
   `set_markers` and `wake`. A host that declares `upload` gets a file input's
-  files as `upload_chunk` calls of at most 1 MiB before base64, since a 50 MB
-  file in one call would exceed the 64 MiB message, then one `upload` that
+  files as `upload_chunk` calls of at most 1 MiB before base64, since one
+  `upload` may carry 100 MB and a message holds 64 MiB, then one `upload` that
   names each file, its type and size and sets the input. `upload_discard`
   frees the chunks of an upload that failed or whose client went away. The
   host gets contents, never a path. A host that declares `locate` also answers
