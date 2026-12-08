@@ -834,8 +834,10 @@ async fn lists_the_tools() {
             "close",
             "console",
             "network",
+            "network_messages",
             "request",
             "response_body",
+            "scripts",
             "workflow",
             "run_saved",
             "evidence",
@@ -1837,8 +1839,12 @@ async fn console_network_and_a_response_body() {
         &["missing.json"],
     )
     .await;
+    let (failed, cursor) = failed.split_once("\ncursor: ").unwrap();
     assert_eq!(failed.lines().count(), 1, "{failed}");
     assert!(failed.contains(" GET 404 "), "{failed}");
+    let since = json!({ "tab": "t1", "since": cursor, "type": "document", "method": "GET" });
+    let since = mcp.ok("network", since).await;
+    assert!(since.starts_with("no requests\ncursor: "), "{since}");
 
     let page = mcp
         .ok(
@@ -1877,6 +1883,42 @@ async fn console_network_and_a_response_body() {
         cut.ends_with("truncated: the body is longer than max_bytes"),
         "{cut}"
     );
+
+    let scripts = mcp.ok("scripts", json!({ "tab": "t1" })).await;
+    let (head, rest) = scripts.split_once('\n').unwrap();
+    assert!(head.ends_with(" scripts"), "{scripts}");
+    assert!(
+        rest.starts_with("<<<untrusted-page-content nonce=") && rest.contains(" inline at "),
+        "{scripts}"
+    );
+    let found = mcp
+        .ok(
+            "scripts",
+            json!({ "tab": "t1", "search": "boom from evidence" }),
+        )
+        .await;
+    assert!(
+        found.starts_with("1 matches\n<<<untrusted-page-content nonce=")
+            && found.contains(&format!("{base}/evidence.html:"))
+            && found.contains("\n  | "),
+        "{found}"
+    );
+    // What it printed is enough to read the source there, and to read on.
+    let place = found.lines().nth(2).unwrap();
+    let id = place.split(' ').next().unwrap();
+    let mut numbers = place.rsplit(':').map(|n| n.parse::<u32>().unwrap());
+    let (column, line) = (numbers.next().unwrap(), numbers.next().unwrap());
+    let at = |line: u32, column: u32| json!({ "tab": "t1", "script": id, "line": line, "column": column, "max_bytes": 4 });
+    let source = mcp.ok("scripts", at(line, column)).await;
+    assert!(
+        source.starts_with(&format!("script {id} from {line}:{column}\n"))
+            && source.contains("\nboom\n"),
+        "{source}"
+    );
+    let next = format!("truncated: read on from line {line}, column {}", column + 4);
+    assert!(source.ends_with(&next), "{source}");
+    let source = mcp.ok("scripts", at(line, column + 4)).await;
+    assert!(source.contains("\n fro\n"), "{source}");
 }
 
 /// Width and height from a PNG's header.
@@ -1984,8 +2026,11 @@ async fn evidence_arguments_are_checked_before_the_service() {
         ("screenshot", json!({ "tab": "t1", "full_page": "yes" })),
         ("console", json!({ "tab": "t1", "min_level": "loud" })),
         ("network", json!({ "tab": "t1", "failed_only": 1 })),
+        ("network_messages", json!({ "tab": "t1" })),
         ("request", json!({ "tab": "t1" })),
         ("response_body", json!({ "tab": "t1" })),
+        ("scripts", json!({ "tab": "t1", "line": -1 })),
+        ("scripts", json!({ "tab": "t1", "search": 1 })),
         (
             "response_body",
             json!({ "tab": "t1", "request": "r1", "max_bytes": -1 }),

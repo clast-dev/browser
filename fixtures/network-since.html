@@ -1,0 +1,32 @@
+<!doctype html>
+<title>Network since</title>
+<p>Polls all the time, sends one request per click, and talks over a WebSocket and an event stream.</p>
+<button id="save" onclick="save()">Save</button>
+<button id="say" onclick="say()">Say</button>
+<input type="password" aria-label="Code word" />
+<script>
+	const socket = new WebSocket('ws://' + new URLSearchParams(location.search).get('ws') + '/chat?token=fixture-ws-token');
+	const events = new EventSource('/events');
+	let heard = 0;
+	const hear = () => {
+		heard += 1;
+		document.title = 'Heard ' + heard;
+	};
+	socket.onmessage = hear;
+	events.addEventListener('price', hear);
+
+	function poll() {
+		fetch('/poll');
+	}
+	setInterval(poll, 200);
+
+	function save() {
+		fetch('/api/save', { method: 'POST', body: '{}' });
+	}
+
+	function say() {
+		const word = document.querySelector('[type=password]').value;
+		socket.send(JSON.stringify({ say: 'hello', access_token: 'fixture-sent-token', word }));
+		socket.send(new Uint8Array([0, 255, 1]));
+	}
+</script>

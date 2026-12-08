@@ -139,6 +139,12 @@ fn is_secret_parameter(name: &str, oauth: bool) -> bool {
 
 /// Any text: a URL, a body, a script.
 pub(crate) fn text(s: &mut String) {
+    let spans = spans(s);
+    replace(s, spans);
+}
+
+/// What [`text`] replaces in `s`, in no order; spans can overlap.
+pub(crate) fn spans(s: &str) -> Vec<Span> {
     let views = View::all(s);
     let oauth = (views.iter()).any(|v| is_oauth(v.text.split(['?', '&', '#', '='])));
     // `state` and `client_id` are ordinary members, and so is an error's
@@ -153,7 +159,7 @@ pub(crate) fn text(s: &mut String) {
         let found = found.chain(logins(text)).chain(tokens(text));
         spans.extend(found.map(|at| Span::new(view.original(at))));
     }
-    replace(s, spans);
+    spans
 }
 
 /// Whether a value has anything to hide: a flag or an empty value has not,
@@ -202,9 +208,9 @@ fn words(name: &str) -> Vec<String> {
 }
 
 /// A part of the text and what replaces it.
-struct Span {
-    at: Range<usize>,
-    with: String,
+pub(crate) struct Span {
+    pub at: Range<usize>,
+    pub with: String,
 }
 
 impl Span {
@@ -513,8 +519,7 @@ fn tokens(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secrets::percent_decode;
-    use std::time::{Duration, Instant};
+    use crate::secrets::{cost_ratio, percent_decode};
 
     fn shown(s: &str) -> String {
         let mut out = s.to_owned();
@@ -784,7 +789,9 @@ mod tests {
     /// A page chooses this text, so no shape of it may take long.
     #[test]
     fn hostile_text_is_matched_quickly() {
-        let mib = 1 << 20;
+        let size = 1 << 18;
+        let line = "- link \"Next page\" /url: \"/next?a=1+2\"\n";
+        let plain = line.repeat(size / line.len());
         let units = [
             "\"token\":{",
             "\"tokens\":{",
@@ -813,11 +820,9 @@ mod tests {
             ("?token=", "'a"),
         ];
         for (start, unit) in units.map(|unit| ("", unit)).into_iter().chain(after) {
-            let mut s = format!("{start}{}", unit.repeat(mib / unit.len()));
-            let started = Instant::now();
-            text(&mut s);
-            let took = started.elapsed();
-            assert!(took < Duration::from_secs(8), "{start}{unit}: {took:?}");
+            let s = format!("{start}{}", unit.repeat(size / unit.len()));
+            let ratio = cost_ratio(|| text(&mut s.clone()), || text(&mut plain.clone()));
+            assert!(ratio < 20.0, "{start}{unit}: {ratio:.1} times the cost");
         }
     }
 }

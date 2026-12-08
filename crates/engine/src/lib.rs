@@ -16,6 +16,7 @@ pub mod fake;
 pub mod geometry;
 mod keys;
 mod page_json;
+pub mod passwords;
 
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 pub use page_json::{from_page_json, replace_lone_surrogates};
@@ -145,6 +146,13 @@ pub enum Capability {
     /// Read what one request sent and got back besides the response body
     /// ([`Context::request_details`]).
     RequestDetails,
+    /// Read a tab's requests since a point ([`Context::network_since`]) and
+    /// the messages of its WebSockets and event streams
+    /// ([`Context::network_messages`]).
+    Traffic,
+    /// List a page's scripts and read their source ([`Context::scripts`]),
+    /// with the same limit as [`Capability::Console`].
+    Scripts,
     /// `chromium.*`: a performance trace of one tab, started and stopped
     /// around an action. Chromium only.
     ChromiumTrace,
@@ -208,6 +216,8 @@ impl Capability {
             Capability::Console => "console",
             Capability::Network => "network",
             Capability::RequestDetails => "request_details",
+            Capability::Traffic => "traffic",
+            Capability::Scripts => "scripts",
             Capability::ChromiumTrace => "chromium_trace",
             Capability::ChromiumRecord => "chromium_record",
             Capability::Budget => "budget",
@@ -860,6 +870,63 @@ pub struct NetworkRequest {
     pub status: Option<u16>,
     pub mime_type: Option<String>,
     pub failure: Option<String>,
+    /// The script that started it, when one did and the engine knows which.
+    pub script: Option<ScriptPosition>,
+    /// For a WebSocket or an event stream: how many messages it had so far
+    /// ([`Context::network_messages`]).
+    pub messages: Option<u64>,
+}
+
+/// A point in what a tab recorded of its traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrafficPoint {
+    /// Which record it is in. A tab whose record started over, and every
+    /// other tab, has another.
+    pub log: u32,
+    /// Documents, requests and messages the record had seen by then.
+    pub documents: u64,
+    pub requests: u64,
+    pub messages: u64,
+}
+
+/// [`Context::network_since`].
+#[derive(Debug, Clone)]
+pub struct Traffic {
+    pub recorded: Recorded<NetworkRequest>,
+    /// Where the record stands now; `None` on an engine that has no
+    /// [`Capability::Traffic`].
+    pub now: Option<TrafficPoint>,
+    /// How many requests that belong in the list are no longer kept.
+    pub dropped: u64,
+    /// The tab's document changed since the point asked for.
+    pub navigated: bool,
+}
+
+/// The messages of one WebSocket or event stream, oldest first. Nothing in
+/// it is redacted, as in [`RequestDetails`].
+#[derive(Clone)]
+pub struct Messages {
+    pub url: String,
+    pub entries: Vec<Message>,
+    /// Messages no longer kept. With a point, zero when none of them came
+    /// after it, and else all of the connection's.
+    pub dropped: u64,
+    pub open: bool,
+    pub now: TrafficPoint,
+    /// As [`Recorded::missed_events`].
+    pub missed_events: bool,
+}
+
+#[derive(Clone)]
+pub struct Message {
+    /// The page sent it; else it came from the server.
+    pub sent: bool,
+    /// A server-sent event's name.
+    pub event: Option<String>,
+    /// The start of its text; `None` for a binary message.
+    pub text: Option<String>,
+    /// The whole message's size in bytes.
+    pub size: u64,
 }
 
 /// What a tab recorded, oldest first.
@@ -922,6 +989,47 @@ pub struct ScriptPosition {
     pub function: String,
     pub line: u32,
     pub column: u32,
+}
+
+/// Which scripts [`Context::scripts`] returns, and whether with their source:
+/// every script without it when neither field is set.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptQuery {
+    /// Only the script with this id.
+    pub id: Option<String>,
+    /// Only scripts whose source contains this text.
+    pub contains: Option<String>,
+}
+
+/// The scripts of a tab's current page. Nothing in it is redacted, so only
+/// the service may read it, and it has no `Debug`.
+#[derive(Clone)]
+pub struct PageScripts {
+    /// The page's URL.
+    pub url: String,
+    pub scripts: Vec<Script>,
+    /// Scripts the query asked for and the engine could not read: there was
+    /// no time left, or their source is no longer kept.
+    pub unread: usize,
+}
+
+#[derive(Clone)]
+pub struct Script {
+    /// The same on every read of the document, and never another script's.
+    pub id: String,
+    /// The document's for an inline script.
+    pub url: String,
+    pub inline: bool,
+    pub module: bool,
+    /// Where the source starts in what `url` names, from 1. 1:1 for an
+    /// inline script whose place is not known.
+    pub line: u32,
+    pub column: u32,
+    /// In UTF-16 units. `None` when the source is no longer kept.
+    pub size: Option<u64>,
+    /// The source map the script names. It is never loaded.
+    pub source_map: Option<String>,
+    pub source: Option<String>,
 }
 
 /// A response body, cut to the requested size.
@@ -1728,6 +1836,58 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<RequestDetails>> + Send {
         let _ = (tab, request);
         async { Err(EngineError::Unsupported(Capability::RequestDetails)) }
+    }
+
+    /// The scripts of the tab's page that `query` asks for. It neither
+    /// pauses the page nor sends a request, and stops reading at `until`.
+    fn scripts(
+        &self,
+        tab: &TabId,
+        query: &ScriptQuery,
+        until: std::time::Instant,
+    ) -> impl Future<Output = Result<PageScripts>> + Send {
+        let _ = (tab, query, until);
+        async { Err(EngineError::Unsupported(Capability::Scripts)) }
+    }
+
+    /// Where the tab's record of its traffic stands now. Needs no page, as
+    /// the next two.
+    fn traffic_point(&self, tab: &TabId) -> impl Future<Output = Result<TrafficPoint>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Traffic)) }
+    }
+
+    /// [`Context::network`], only what started after `since` and the
+    /// WebSockets and event streams that had messages after it. A point of
+    /// another record ([`TrafficPoint::log`]) is the caller's to refuse.
+    fn network_since(
+        &self,
+        tab: &TabId,
+        since: Option<TrafficPoint>,
+    ) -> impl Future<Output = Result<Traffic>> + Send {
+        async move {
+            if since.is_some() {
+                return Err(EngineError::Unsupported(Capability::Traffic));
+            }
+            Ok(Traffic {
+                recorded: self.network(tab).await?,
+                now: None,
+                dropped: 0,
+                navigated: false,
+            })
+        }
+    }
+
+    /// The messages of the WebSocket or event stream `request` (an id from
+    /// [`Context::network`]), only those after `since` if given.
+    fn network_messages(
+        &self,
+        tab: &TabId,
+        request: &str,
+        since: Option<TrafficPoint>,
+    ) -> impl Future<Output = Result<Messages>> + Send {
+        let _ = (tab, request, since);
+        async { Err(EngineError::Unsupported(Capability::Traffic)) }
     }
 
     /// The values the tab's password fields held since it opened, for the

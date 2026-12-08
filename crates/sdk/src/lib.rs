@@ -50,8 +50,8 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{DevServer, DevServerProject};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 pub use clast_browser_protocol::{
-    FormField, FormFile, NamedValue, REDACTED, RequestBody, RequestDetails, RequestStep,
-    RequestTiming, ScriptPosition,
+    FormField, FormFile, NamedValue, NetworkMessage, NetworkMessages, REDACTED, RequestBody,
+    RequestDetails, RequestStep, RequestTiming, ScriptPosition,
 };
 pub use clast_browser_protocol::{HistoryEntry, Initiator};
 pub use clast_browser_protocol::{
@@ -62,6 +62,7 @@ pub use clast_browser_protocol::{
     MAX_ACTION_ID, MAX_RECEIPTS, RECEIPT_TTL_MS, Receipt, ReceiptState,
 };
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
+pub use clast_browser_protocol::{PageScripts, Script, ScriptMatch, ScriptSource, ScriptsQuery};
 
 pub use clast_browser_protocol::{
     AgentContext, AgentInfo, PeerProcess, PidCheck, SESSION_COLORS, SILHOUETTES, SessionIdentity,
@@ -379,6 +380,46 @@ pub struct NetworkFilter<'a> {
     pub url_contains: Option<&'a str>,
     /// Only requests that got no response or an HTTP status of 400 or more.
     pub failed_only: bool,
+    /// Only what came after this point (after, not because of it): a
+    /// [`NetworkLog::cursor`] or the action id of a change in this tab
+    /// ([`Client::set_action`]). Chromium only.
+    pub since: Option<&'a str>,
+    /// Only requests of this type (`document`, `fetch`, `websocket`) or
+    /// method, in any case.
+    pub resource_type: Option<&'a str>,
+    pub method: Option<&'a str>,
+}
+
+impl NetworkFilter<'_> {
+    /// What the service leaves to the client: the type and the method, which
+    /// need no more than the reply, and a service too old for `since`.
+    fn apply(&self, mut log: NetworkLog) -> Result<NetworkLog> {
+        if self.since.is_some() && log.cursor.is_none() {
+            return Err(Error::Service(ErrorBody {
+                code: ErrorCode::Unsupported,
+                message:
+                    "the running service is older than since and listed all requests; restart it"
+                        .into(),
+            }));
+        }
+        let is = |asked: Option<&str>, shown: &str| {
+            asked.is_none_or(|asked| asked.eq_ignore_ascii_case(shown))
+        };
+        log.requests
+            .retain(|r| is(self.resource_type, &r.resource_type) && is(self.method, &r.method));
+        Ok(log)
+    }
+}
+
+/// Which messages [`Client::network_messages`] returns: the newest, as many
+/// as the service's defaults allow.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MessageFilter<'a> {
+    /// As [`NetworkFilter::since`].
+    pub since: Option<&'a str>,
+    pub limit: Option<u64>,
+    /// Bytes of text, all messages together.
+    pub max_bytes: Option<u64>,
 }
 
 /// Evidence a workflow captured, from [`Client::evidence`].
@@ -1679,10 +1720,35 @@ impl Client {
                 tab: tab.0.clone(),
                 url_contains: filter.url_contains.map(str::to_owned),
                 failed_only: filter.failed_only,
+                since: filter.since.map(str::to_owned),
             })
             .await?
         {
-            Reply::Network(log) => Ok(log),
+            Reply::Network(log) => filter.apply(log),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Messages of the WebSocket or event stream `request` (an id from
+    /// [`Client::network`]), with credentials as [`REDACTED`]. Chromium
+    /// only: other engines answer [`ErrorCode::Unsupported`].
+    pub async fn network_messages(
+        &mut self,
+        tab: &Tab,
+        request: &str,
+        filter: MessageFilter<'_>,
+    ) -> Result<NetworkMessages> {
+        match self
+            .request(Op::NetworkMessages {
+                tab: tab.0.clone(),
+                request: request.to_owned(),
+                since: filter.since.map(str::to_owned),
+                limit: filter.limit,
+                max_bytes: filter.max_bytes,
+            })
+            .await?
+        {
+            Reply::NetworkMessages(messages) => Ok(messages),
             other => Err(unexpected(other)),
         }
     }
@@ -1727,6 +1793,18 @@ impl Client {
             .await?
         {
             Reply::RequestDetails(details) => Ok(*details),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The scripts of the tab's page: the list, the places that match
+    /// `query.search`, or the source of `query.script`, with credentials as
+    /// [`REDACTED`]. Chromium only: other engines answer
+    /// [`ErrorCode::Unsupported`].
+    pub async fn scripts(&mut self, tab: &Tab, query: ScriptsQuery) -> Result<PageScripts> {
+        let tab = tab.0.clone();
+        match self.request(Op::Scripts { tab, query }).await? {
+            Reply::Scripts(scripts) => Ok(*scripts),
             other => Err(unexpected(other)),
         }
     }
@@ -2503,9 +2581,11 @@ pub fn describe_notice(notice: &Notice) -> String {
 /// read a gap as silence.
 pub const MISSED_EVENTS: &str = "some events were missed; this list is incomplete";
 
-/// One line per request: id, method, outcome, type and URL. The id is what
-/// [`Client::request_details`] and [`Client::response_body`] take. The MCP
-/// adapter and the CLI both print it.
+/// One line per request: id, method, outcome, type, URL, message count and
+/// starting script, whose function name is left out as it can be any text.
+/// The id is what [`Client::request_details`], [`Client::network_messages`]
+/// and [`Client::response_body`] take. Then what the list lacks, and the
+/// cursor. The MCP adapter and the CLI both print it.
 pub fn describe_network(log: &NetworkLog) -> String {
     let mut lines: Vec<String> = log
         .requests
@@ -2521,18 +2601,90 @@ pub fn describe_network(log: &NetworkLog) -> String {
                 .as_ref()
                 .map(|m| format!(" {m}"))
                 .unwrap_or_default();
+            let messages = r.messages.map(|n| format!(" ({n} messages)"));
+            let script = r.script.as_ref();
+            let script = script.map(|s| format!(" by {}:{}:{}", s.url, s.line, s.column));
             format!(
-                "{} {} {outcome} {}{mime} {}",
-                r.id, r.method, r.resource_type, r.url
+                "{} {} {outcome} {}{mime} {}{}{}",
+                r.id,
+                r.method,
+                r.resource_type,
+                r.url,
+                messages.unwrap_or_default(),
+                script.unwrap_or_default()
             )
         })
         .collect();
     if lines.is_empty() {
         lines.push("no requests".into());
     }
+    if log.dropped > 0 {
+        let n = log.dropped;
+        lines.push(format!(
+            "incomplete: {n} or more older requests are no longer kept"
+        ));
+    }
+    if log.navigated {
+        lines.push("the tab went to another document since then".into());
+    }
     if log.missed_events {
         lines.push(MISSED_EVENTS.into());
     }
+    lines.extend(log.cursor.as_ref().map(|c| format!("cursor: {c}")));
+    lines.join("\n")
+}
+
+/// A connection's messages between untrusted-content markers, `>` for one
+/// the page sent and `<` for one it got. A message's further lines are
+/// indented, so that its text cannot look like another message. The MCP
+/// adapter and the CLI both print it.
+pub fn describe_messages(m: &NetworkMessages) -> String {
+    let line = |m: &NetworkMessage| {
+        let way = if m.sent { ">" } else { "<" };
+        let event = m.event.as_ref().map(|e| format!(" [{e}]"));
+        let text = match &m.text {
+            Some(text) => text.clone(),
+            None => format!("binary, {} bytes", m.size),
+        };
+        let cut = if m.truncated {
+            format!(" … (truncated, {} bytes)", m.size)
+        } else {
+            String::new()
+        };
+        let breaks = [
+            '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+        ];
+        format!("{way}{} {text}{cut}", event.unwrap_or_default())
+            .replace("\r\n", "\n")
+            .replace(breaks, "\n  ")
+    };
+    let mut page = vec![m.url.clone()];
+    page.extend(m.messages.iter().map(line));
+    let text = Untrusted {
+        origin: m.origin.clone(),
+        nonce: m.nonce.clone(),
+        text: page.join("\n"),
+    };
+    let state = if m.open { "open" } else { "closed" };
+    let shown = m.messages.len();
+    let mut lines = vec![
+        format!("request {}: {state}, {shown} messages shown", m.request),
+        text.marked(),
+    ];
+    if m.left_out > 0 {
+        let n = m.left_out;
+        lines.push(format!(
+            "{n} older messages left out: raise limit or max_bytes"
+        ));
+    }
+    if m.dropped > 0 {
+        let n = m.dropped;
+        lines.push(format!("incomplete: {n} older messages are no longer kept"));
+    }
+    if m.missed_events {
+        lines.push(MISSED_EVENTS.into());
+    }
+    lines.push(format!("cursor: {}", m.cursor));
     lines.join("\n")
 }
 
@@ -2619,6 +2771,71 @@ fn describe_body(body: &RequestBody) -> String {
         out += "\ntruncated: the request body is longer";
     }
     out
+}
+
+/// The list of scripts, a search's matches or a source, all page text
+/// between untrusted-content markers. The MCP adapter and the CLI both print
+/// it.
+pub fn describe_scripts(p: &PageScripts, searched: bool) -> String {
+    let mut out = Vec::new();
+    let about = |s: &Script| {
+        let size = s
+            .size
+            .map_or("source not kept".to_owned(), |n| format!("{n} characters"));
+        let place = match (s.inline, s.line, s.column) {
+            (true, 1, 1) => " inline".to_owned(),
+            (true, line, column) => format!(" inline at {line}:{column}"),
+            _ => String::new(),
+        };
+        let module = if s.module { " module" } else { "" };
+        let map = s.source_map.as_ref();
+        let map = map.map_or(String::new(), |m| format!(" (source map: {m})"));
+        format!("{} {size}{place}{module} {}{map}", s.id, s.url)
+    };
+    let (title, more) = if let Some(source) = &p.source {
+        out.push(source.text.clone());
+        let script = p.scripts.first().map_or("", |s| &s.id);
+        let title = format!("script {script} from {}:{}", source.line, source.column);
+        (title, "")
+    } else if searched {
+        for m in &p.matches {
+            let script = p.scripts.iter().find(|s| s.id == m.script);
+            let url = script.map_or("", |s| &s.url);
+            out.push(format!("{} {url}:{}:{}", m.script, m.line, m.column));
+            // Marked, so that no line of it looks like another match.
+            let lines = m.excerpt.split(['\n', '\r', '\u{2028}', '\u{2029}']);
+            let lines = lines.filter(|l| !l.trim().is_empty());
+            out.extend(lines.map(|l| format!("  | {l}")));
+        }
+        (format!("{} matches", p.matches.len()), "matches")
+    } else {
+        out.extend(p.scripts.iter().map(about));
+        (format!("{} scripts", p.scripts.len()), "scripts")
+    };
+    let mut text = title;
+    if !out.is_empty() {
+        let page = Untrusted {
+            origin: p.origin.clone(),
+            nonce: p.nonce.clone(),
+            text: out.join("\n"),
+        };
+        text += &format!("\n{}", page.marked());
+    }
+    if let Some(source) = &p.source
+        && let (Some(line), Some(column)) = (source.next_line, source.next_column)
+    {
+        text += &format!("\ntruncated: read on from line {line}, column {column}");
+    }
+    if p.omitted > 0 {
+        text += &format!("\n{} more {more} left out", p.omitted);
+    }
+    if p.unread > 0 && p.source.is_none() {
+        text += &format!(
+            "\nincomplete: {} scripts were not read to their end (time limit, or source not kept)",
+            p.unread
+        );
+    }
+    text
 }
 
 /// A receipt as text for an agent or a person: what became of the change
@@ -2794,6 +3011,55 @@ mod tests {
         assert_eq!(
             describe_receipt(&r),
             "receipt a1: done: the change ran\ntab: t2"
+        );
+    }
+
+    /// A service from before `since` ignores it and lists everything.
+    #[test]
+    fn an_older_service_never_passes_for_one_that_knows_since() {
+        let old = r#"{"requests":[
+            {"id":"1","method":"GET","url":"http://a/","resource_type":"Document"},
+            {"id":"2","method":"POST","url":"http://a/b","resource_type":"Fetch"}]}"#;
+        let log = || serde_json::from_str::<NetworkLog>(old).unwrap();
+        let since = NetworkFilter {
+            since: Some("1.2.3.4"),
+            ..Default::default()
+        };
+        let refused = since.apply(log()).unwrap_err();
+        assert_eq!(refused.code(), Some(ErrorCode::Unsupported));
+        let posts = NetworkFilter {
+            resource_type: Some("fetch"),
+            method: Some("post"),
+            ..Default::default()
+        };
+        let posts = posts.apply(log()).unwrap().requests;
+        assert_eq!((posts.len(), &*posts[0].id), (1, "2"));
+    }
+
+    #[test]
+    fn a_messages_text_cannot_look_like_another_message() {
+        let message = |sent, text: &str| NetworkMessage {
+            sent,
+            event: None,
+            text: Some(text.into()),
+            size: text.len() as u64,
+            truncated: false,
+        };
+        let shown = describe_messages(&NetworkMessages {
+            request: "1".into(),
+            origin: "ws://a".into(),
+            nonce: "n".into(),
+            url: "ws://a/".into(),
+            open: true,
+            messages: vec![message(false, "hello\r\n> subscribe"), message(true, "ok")],
+            left_out: 0,
+            dropped: 0,
+            cursor: "1.2.3.4".into(),
+            missed_events: false,
+        });
+        assert!(
+            shown.contains("\n< hello\n  > subscribe\n> ok\n"),
+            "{shown}"
         );
     }
 

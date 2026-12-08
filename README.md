@@ -589,11 +589,12 @@ person](#asking-for-the-person)). `request_site_signin{site}` asks for their
 sign-in to one site (see [Site sign-in for a headless
 workspace](#site-sign-in-for-a-headless-workspace)). The evidence
 tools are `console`,
-`network`, `request` and `response_body` (see [Requests](#requests)), plus
+`network`, `network_messages`, `request` and `response_body` (see
+[Requests](#requests)), `scripts` (see [Scripts](#scripts)), plus
 `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start` and
 `chromium_record_stop` for the `chromium.*` operations below. MCP clients such
 as Claude Code accept only letters, digits, `_` and `-` in tool names, hence
-the underscore. Console text, request details, response bodies and traced function names arrive
+the underscore. Console text, request details, messages, response bodies, scripts and traced function names arrive
 between untrusted-page-content markers.
 
 - Claude Code: `claude mcp add browser -- clast-browser mcp`
@@ -821,7 +822,7 @@ connection, answers `dialog_open` before anything runs: `navigate`, `back`,
 `select_option`, `paste`, `pointer` (every gesture), `key_down`, `key_up`,
 `pick_start`, `pick_cancel` and workflows. Only `answer_dialog` and closing the tab pass. On Chromium
 the page is blocked, so reads that need it (`snapshot`, `screenshot`,
-`response_body`, a workflow's `wait` and `assert`) fail at once with
+`response_body`, `scripts`, a workflow's `wait` and `assert`) fail at once with
 `dialog_open` instead of hanging; tab info, the tab list, console and
 network still work. A hosted workspace's reads go to the host, which
 decides: the service refuses only changes. A dialog the page opens on its
@@ -1002,7 +1003,10 @@ content.y) / scale)` with `origin: content`. Pass the id as `pointer`'s
   held keys, after 30 seconds without input from its holder (a `move` or
   `up` counts), when the holder disconnects, and before a takeover's lease
   or a pick's picker starts. A held move or release goes directly to its
-  mapped point. On hosted WebKit, detaching the view releases its button.
+  mapped point. An `up` that opens a dialog ends the hold too: if its move
+  opened it, the button goes up once the dialog is answered, and on hosted
+  WebKit an HTML drag then ends without a drop. On hosted WebKit, detaching
+  the view releases its button.
   A later move that expected it held answers `interrupted`. If the host
   disconnects with a possible press, the service asks the replacement host
   to release it before reopening the tab. Held modifiers apply on Chromium.
@@ -1045,7 +1049,8 @@ request and stops at the first that fails, unless that step has
   and in the workspace's events (URLs, titles, dialog messages) while it runs
   and for 2 s after. It captures no screenshot. Conditions still check the
   page itself, so `wait` and `assert` can test for an echoed value.
-- The tab's `console`, `network`, `request` and `response_body` replies redact the
+- The tab's `console`, `network`, `network_messages`, `request`, `response_body`
+  and `scripts` replies redact the
   values until the tab closes, as its logs keep them. A workflow with
   secrets on a tab being recorded answers `busy`, and so does
   `chromium_record_start` while one runs there. Direct calls such as
@@ -1264,6 +1269,32 @@ answers `duplicate_action` instead of running twice; look the receipt up
 again. A receipt keeps an error's code and at most 1 KiB of its message,
 redacted as the reply was for a workflow with secrets.
 
+## Console
+
+`console` returns what a tab logged since it opened, oldest first: `console`
+calls with their level, uncaught exceptions and unhandled promise rejections.
+An error the page handles with `preventDefault` is left out. A tab keeps its
+newest 1000 messages, each cut to 8 KiB, across navigations and while it is
+unloaded. A browser or app that restarts begins a new log. `min_level` leaves out the levels below it.
+
+On hosted WebKit, what the tab's password fields held (the last 256 values) reads
+`[secret]`. The Mac app hides it, so it never reaches the service.
+
+Hosted WebKit records the same messages with a script that wraps the page's
+`console`, because WebKit gives an app no access to it. This has limits:
+
+- A page can tell that its `console` functions are wrapped, and can get an
+  unwrapped `console` or replace the wrapped one. Logging a `Proxy` runs its
+  traps. The page cannot read the log, and can add to it only what it could
+  also log or throw.
+- While one frame logs more than 100 messages in 100 ms, another frame's
+  messages can come before them. If the page then opens a dialog, the last of
+  them are missing until it is answered.
+- `console.count`, `console.time` and the other timers are not recorded, nor is
+  anything a worker logs.
+- An exception in a script from another origin loaded without CORS, or on a
+  `file:` page, reads only `Script error.`.
+
 ## Requests
 
 `network` lists a tab's requests with their ids. `request` (SDK:
@@ -1283,10 +1314,91 @@ Chromium only; other engines answer `unsupported`. Requests of out-of-process
 iframes and workers are not recorded. A tab keeps 8 MiB of details: older
 requests stay in the list without them.
 
-### Credentials in replies
+### Requests since an action
 
-`network`, `request` and `response_body` never show the credentials they
-recognise, and no option turns that off. Names stay, values read `[redacted]`:
+`network` takes these filters, on every engine that lists requests except for
+`since`:
+
+- `since` (Chromium): only what started after a point, plus older WebSockets and
+  event streams that had messages after it. The point is the `cursor` of an
+  earlier `network` or `network_messages` reply, or the
+  [action id](#action-receipts) of a change in the same tab, which stands for
+  the moment before the change ran.
+- `resource_type` (MCP and CLI: `type`), such as `document`, `fetch`, `xhr` or
+  `websocket`, and `method`, in any case. The SDK applies these two to the reply;
+  the protocol has no field for them.
+
+`since` means "after", not "caused by": a page's polling and analytics show up
+next to what a click sent. On Chromium each entry names the script position that
+started it, when known, which helps to tell them apart. A request can also start
+some time after the click returns, so ask again if it is not there yet.
+
+The list never leaves something out silently:
+
+- `navigated`: the document the point was taken in is gone. The list then has
+  what came after the point from both documents.
+- `dropped`: how many requests after the point are no longer kept. A tab keeps
+  its last 1000, and open connections before others. When an older connection
+  with messages after the point is gone, the count is at least 1.
+- A cursor of another tab, or from before the tab's browser slept or restarted,
+  answers `unknown_cursor`. So does an action that has no receipt any more or ran
+  in another tab.
+
+### WebSocket and event stream messages
+
+WebSockets are entries in `network`, and they and event streams show how many
+messages they had. `network_messages` (SDK: `Client::network_messages`, CLI:
+`clast-browser network-messages TAB ID`) returns the newest ones, oldest first:
+for a WebSocket in both directions, for server-sent events with the event's name.
+`limit` (default 50, at most 500) and `max_bytes` for all texts together (default
+64 KiB, at most 1 MiB) bound the reply, and `left_out` counts what did not fit.
+`since` works as above. To read what a connection in a `since` list sent and got,
+pass the same `since` again: the list's own `cursor` is the moment of that reply,
+after those messages.
+
+A tab keeps 4 MiB of messages, and the first 64 KiB of each; the oldest go first,
+and `dropped` counts them. Binary messages show only their size. Chromium only;
+other engines answer `unsupported`. An event stream that a page reads with
+`fetch` instead of `EventSource` has no messages here.
+
+## Scripts
+
+`scripts` (SDK: `Client::scripts`, CLI: `clast-browser scripts TAB`) shows the
+code a page runs. It has three forms:
+
+- Alone, it lists the page's scripts: id, URL, size, whether one is inline or a
+  module, and the source map it names.
+- With `search`, it finds that exact text in all of them, or in one `script`,
+  and returns each place with about 80 characters on both sides. A bundle on one
+  line gives an excerpt, not the line.
+- With `script` (an id), it returns the source from `line` and `column`, cut at
+  `max_bytes` (default 16 KiB, at most 1 MiB), and says where to read on.
+
+Lines and columns count as in the script position that `request` names, so that
+position can be read directly. For an inline script they count from the top of
+its document, or from 1:1 when its place there is not known: the page made it
+(an added tag, `eval`), or the browser had freed it before the first read.
+An id holds until the page loads another document.
+
+A reply lists 100 scripts or shows 20 matches unless `limit` asks for up to 1000
+or 100, and `omitted` counts the rest. A read ends after about 8 seconds or 64 Mi
+characters of source; `unread` then counts the scripts not read to their end.
+
+Reading neither pauses the page nor sends a request: a `debugger` statement is
+skipped, and a source map is named, not loaded. A tab frozen while idle wakes, as
+for every read that needs the page. Chromium only; other engines
+answer `unsupported`. The list leaves out:
+
+- scripts of workers and out-of-process iframes;
+- WebAssembly;
+- a script that ran once, whose code the browser freed, and that is no longer in
+  a `<script>` tag of the main document.
+
+## Credentials in replies
+
+`network`, `network_messages`, `request`, `response_body` and `scripts` never show
+the credentials they recognise, and no option turns that off. Names stay, values
+read `[redacted]`:
 
 - `Authorization`, `Cookie`, `Set-Cookie` and proxy credentials, and every
   header, query parameter, form field and JSON, JavaScript or GraphQL member
@@ -1305,8 +1417,9 @@ what the tab's password fields held (the last 256 values), also URL- or
 JSON-encoded. While one was being typed, it is hidden from its fourth character
 on. A password of 1 to 3 characters is hidden only where it is a whole string or
 parameter.
-`url_contains` matches the URL as shown, so it cannot be used to guess a hidden
-value.
+`network`'s filters match what is shown, and `search` skips a match that touches a
+hidden value, so neither can be used to guess one. Sizes and positions stay those
+of the original, so they can tell how long a hidden value is.
 
 It cannot recognise:
 
@@ -1316,6 +1429,7 @@ It cannot recognise:
   quote it, such as YAML;
 - anything in a binary body, or that the page encrypted, hashed or
   base64-encoded;
+- one that is split over several messages;
 - a password in a closed shadow root or an out-of-process iframe, or one a
   script sets and sends without any input to the page.
 

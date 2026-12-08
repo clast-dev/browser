@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use block2::RcBlock;
+use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{Dialog, EVENT_BUFFER, EngineError, Result, TabEvent, TabId, TabInfo};
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
@@ -20,11 +21,14 @@ use objc2_web_kit::{
 use tokio::sync::{broadcast, oneshot};
 
 use crate::{
-    StoreId, WebKitContext,
+    StoreId, TabRecords, WebKitContext,
+    console::ConsoleHandler,
     dialog::{self, DialogDelegate, Shown},
     metadata::{Metadata, TabMetadata},
     navigation::{Navigation, NavigationDelegate},
+    passwords::PasswordHandler,
     picker::Picker,
+    records::RawRecords,
     sign_in::{LoginEvent, SignInHandler},
 };
 
@@ -58,6 +62,8 @@ struct Tab {
     view: Retained<WKWebView>,
     delegate: Retained<NavigationDelegate>,
     dialogs: Retained<DialogDelegate>,
+    console: Retained<ConsoleHandler>,
+    passwords: Retained<PasswordHandler>,
 }
 
 define_class!(
@@ -165,7 +171,7 @@ impl Tab {
         let frame = NSRect::new(NSPoint::ZERO, NSSize::new(1280.0, 720.0));
         // SAFETY: the marker proves main-thread access. Configure the
         // store before WebKit copies the configuration, and retain its weak delegate.
-        let (view, delegate) = unsafe {
+        let (view, delegate, console, passwords) = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
             config.setWebsiteDataStore(&context.store);
             crate::keys::install(&config);
@@ -173,6 +179,8 @@ impl Tab {
             let missing = crate::unthrottle::configure(&config);
             let picker = Picker::install(&config, id.clone(), context.events.downgrade());
             SignInHandler::install(&config, id.clone(), context.logins.downgrade());
+            let console = ConsoleHandler::install(&config);
+            let passwords = PasswordHandler::install(&config);
             let metadata = Metadata::new(id.clone(), context.metadata.downgrade());
             let delegate = NavigationDelegate::new(mtm, picker, metadata);
             let view: Retained<PageView> =
@@ -181,7 +189,7 @@ impl Tab {
             crate::unthrottle::finish(&view, missing);
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             delegate.observe(&view);
-            (view, delegate)
+            (view, delegate, console, passwords)
         };
         let dialogs = DialogDelegate::new(mtm, id.clone(), context.events.downgrade());
         // SAFETY: the view and its weak UI delegate, retained by this tab,
@@ -198,6 +206,17 @@ impl Tab {
             view,
             delegate,
             dialogs,
+            console,
+            passwords,
+        }
+    }
+
+    fn records(&self) -> RawRecords {
+        RawRecords {
+            records: TabRecords {
+                console: self.console.messages(),
+            },
+            passwords: self.passwords.held(),
         }
     }
 }
@@ -373,6 +392,23 @@ async fn with_native<T: Send + 'static>(
 pub(super) async fn dialog(id: u64, tab: &TabId) -> Result<Option<Dialog>> {
     with_native(id, tab, "read the dialog", |tab, reply| {
         let _ = reply.send(Ok(tab.dialogs.current()));
+    })
+    .await
+}
+
+/// What the tab recorded. Kept in this process, so an open dialog or a busy
+/// page does not hold it up.
+pub(super) async fn records(id: u64, tab: &TabId) -> Result<RawRecords> {
+    with_native(id, tab, "read the tab's records", |tab, reply| {
+        let _ = reply.send(Ok(tab.records()));
+    })
+    .await
+}
+
+pub(super) async fn restore_passwords(id: u64, tab: &TabId, earlier: Passwords) -> Result<()> {
+    with_native(id, tab, "restore what to hide", |tab, reply| {
+        tab.passwords.restore(earlier);
+        let _ = reply.send(Ok(()));
     })
     .await
 }
@@ -587,14 +623,23 @@ pub(super) async fn list_tabs(id: u64) -> Result<Vec<(TabId, TabInfo)>> {
     .await
 }
 
-pub(super) async fn close_tab(id: u64, tab: &TabId, cancel_pick: bool) -> Result<()> {
+pub(super) async fn close_tab(id: u64, tab: &TabId) -> Result<()> {
+    let tab = tab.clone();
+    with_context(id, "close tab", move |_, context, reply| {
+        let result = context.tab(&tab, false);
+        let _ = reply.send(result.and_then(|_| context.remove_tab(&tab)));
+    })
+    .await
+}
+
+pub(super) async fn close_for_sleep(id: u64, tab: &TabId) -> Result<RawRecords> {
     let tab = tab.clone();
     with_context(id, "close tab", move |_, context, reply| {
         let result = context.tab(&tab, false).and_then(|native| {
-            if cancel_pick {
-                native.delegate.picker().invalidate(&native.view);
-            }
-            context.remove_tab(&tab)
+            native.delegate.picker().invalidate(&native.view);
+            let records = native.records();
+            context.remove_tab(&tab)?;
+            Ok(records)
         });
         let _ = reply.send(result);
     })
@@ -606,7 +651,7 @@ pub(super) async fn close_idle_tab(
     tab: &TabId,
     revision: u64,
     eligible: impl FnOnce(&str) -> bool + Send + 'static,
-) -> Result<Option<TabMetadata>> {
+) -> Result<Option<(TabMetadata, RawRecords)>> {
     let tab = tab.clone();
     request("check media before sleeping", move |mtm, reply| {
         let native = context(id, mtm).and_then(|context| context.tab(&tab, false));
@@ -662,8 +707,9 @@ pub(super) async fn close_idle_tab(
                         return Ok(None);
                     }
                     native.delegate.picker().invalidate(view);
+                    let records = native.records();
                     context.remove_tab(&tab)?;
-                    Ok(Some(metadata))
+                    Ok(Some((metadata, records)))
                 })
             } else {
                 Ok(None)

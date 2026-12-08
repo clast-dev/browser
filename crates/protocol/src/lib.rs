@@ -1549,6 +1549,29 @@ pub enum Op {
         /// Only requests that got no response or an HTTP status of 400 or more.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         failed_only: bool,
+        /// Only what started after this point, and the WebSockets and event
+        /// streams that had messages after it: a [`NetworkLog::cursor`], or
+        /// the action id of a change in this tab, for the moment before it
+        /// ran. After, not caused by. One that names no point in what the
+        /// tab records now answers [`ErrorCode::UnknownCursor`]. Chromium
+        /// only: other engines answer [`ErrorCode::Unsupported`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+    },
+    /// The newest messages of a WebSocket or an event stream from
+    /// [`Op::Network`]: at most `limit` of them and `max_bytes` of text (the
+    /// service's defaults and caps apply), only those after `since` if
+    /// given, as in [`Op::Network`]. Credentials read [`REDACTED`]. Chromium
+    /// only: other engines answer [`ErrorCode::Unsupported`].
+    NetworkMessages {
+        tab: String,
+        request: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
     },
     /// The body of one response from [`Op::Network`], cut to `max_bytes`
     /// (the service's default and cap apply).
@@ -1567,6 +1590,15 @@ pub enum Op {
         request: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
+    },
+    /// The scripts of the tab's page: their list, places that match a
+    /// search, or part of one's source, as `query` asks. The page is not
+    /// paused and nothing is loaded for it. Credentials read [`REDACTED`].
+    /// Chromium only: other engines answer [`ErrorCode::Unsupported`].
+    Scripts {
+        tab: String,
+        #[serde(default)]
+        query: ScriptsQuery,
     },
     /// Starts a performance trace of the tab. One trace runs in the whole
     /// browser at a time; another start answers [`ErrorCode::Busy`] until it
@@ -2728,7 +2760,8 @@ impl std::fmt::Debug for SecretValue {
 /// secrets returns or emits.
 pub const SECRET_MARK: &str = "[secret]";
 /// What a credential becomes in replies about a tab's traffic
-/// ([`Op::Network`], [`Op::RequestDetails`], [`Op::ResponseBody`]).
+/// ([`Op::Network`], [`Op::NetworkMessages`], [`Op::RequestDetails`],
+/// [`Op::ResponseBody`]) and its scripts ([`Op::Scripts`]).
 pub const REDACTED: &str = "[redacted]";
 /// Most secrets one workflow names, and the longest value of one, in bytes.
 pub const MAX_SECRETS: usize = 16;
@@ -3667,8 +3700,10 @@ pub enum Reply {
     },
     Console(ConsoleLog),
     Network(NetworkLog),
+    NetworkMessages(NetworkMessages),
     ResponseBody(ResponseBody),
     RequestDetails(Box<RequestDetails>),
+    Scripts(Box<PageScripts>),
     Trace(TraceSummary),
     Recording(Recording),
     Usage(Usage),
@@ -4007,6 +4042,60 @@ pub struct NetworkLog {
     pub requests: Vec<NetworkRequest>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missed_events: bool,
+    /// This moment, for a later `since`. Unset on an engine without it, and
+    /// from a service older than `since`, which lists everything instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// How many requests (after `since`, if given) the tab no longer keeps,
+    /// before any other filter: the list lacks them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped: u64,
+    /// The document `since` was taken in is gone: the tab went to another
+    /// one after it, and the list can have requests of both.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub navigated: bool,
+}
+
+/// Messages of one WebSocket or event stream, oldest first. The page and
+/// the server choose `url` and the messages: show them as [`Untrusted`]
+/// text with this origin and nonce.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NetworkMessages {
+    /// The connection's id from [`NetworkRequest`].
+    pub request: String,
+    pub origin: String,
+    pub nonce: String,
+    pub url: String,
+    pub open: bool,
+    pub messages: Vec<NetworkMessage>,
+    /// Older messages that the tab keeps and the limits left out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out: u64,
+    /// Older messages that the tab no longer keeps. With `since`, zero when
+    /// none of them came after it, and else all of the connection's.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped: u64,
+    /// As in [`NetworkLog`].
+    pub cursor: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missed_events: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NetworkMessage {
+    /// The page sent it; else it came from the server.
+    pub sent: bool,
+    /// A server-sent event's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    /// Unset for a binary message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The whole message's size in bytes.
+    pub size: u64,
+    /// `text` is only the start of the message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -4036,6 +4125,14 @@ pub struct NetworkRequest {
     pub mime_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The script that started the request, when one did and it is known.
+    /// Its function name is any text the page likes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptPosition>,
+    /// For a WebSocket or an event stream: how many messages it had so far
+    /// ([`Op::NetworkMessages`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<u64>,
 }
 
 /// Exactly one of `text` (page-controlled) and `base64` (binary bodies).
@@ -4047,6 +4144,104 @@ pub struct ResponseBody {
     pub base64: Option<String>,
     /// The body was longer than the size asked for.
     pub truncated: bool,
+}
+
+/// What [`Op::Scripts`] returns: the list of scripts when neither `search`
+/// nor `script` is set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScriptsQuery {
+    /// Finds this exact text (1 to 256 bytes) in every script, or in
+    /// `script`. A redacted value cannot be searched for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+    /// A [`Script::id`]. Without `search`, the reply has its source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// Where the source starts, as [`ScriptMatch`] and [`ScriptPosition`]
+    /// name places; the script's start when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+    /// Most bytes of source (default 16 KiB, at most 1 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    /// Most scripts listed (default 100, at most 1000) or matches shown
+    /// (default 20, at most 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// The scripts of a page, as [`ScriptsQuery`] asked. The page chooses every
+/// string but ids, `origin` and `nonce`: show them as [`Untrusted`] text with
+/// that origin and nonce.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PageScripts {
+    pub origin: String,
+    pub nonce: String,
+    /// The list, the scripts `matches` are in, or the one `source` is of.
+    pub scripts: Vec<Script>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<ScriptMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ScriptSource>,
+    /// Scripts, or matches of a search, over the limit.
+    #[serde(default)]
+    pub omitted: u64,
+    /// Scripts that were not read, or not to their end: the time limit came
+    /// first, or the browser no longer keeps their source.
+    #[serde(default)]
+    pub unread: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Script {
+    /// Stays the same until the page loads another document, and never names
+    /// another script after that.
+    pub id: String,
+    /// The document's for an inline script.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module: bool,
+    /// Where the script starts in what `url` names, from 1. 1:1 also for an
+    /// inline script whose place is not known.
+    pub line: u32,
+    pub column: u32,
+    /// Characters of source, in UTF-16 units. Absent when the browser no
+    /// longer keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// The source map the script names, which is never loaded; for one
+    /// inside the script, only its type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_map: Option<String>,
+}
+
+/// A place a search found. Lines and columns (UTF-16 units) count from 1 in
+/// what the script's URL names, as in [`ScriptPosition`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScriptMatch {
+    /// A [`Script::id`].
+    pub script: String,
+    pub line: u32,
+    pub column: u32,
+    /// The match with a little source around it.
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScriptSource {
+    /// Where `text` starts.
+    pub line: u32,
+    pub column: u32,
+    pub text: String,
+    /// Where to read on; absent at the script's end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_column: Option<u32>,
 }
 
 /// One request, its redirects and their answers. The page and the server
@@ -4273,6 +4468,10 @@ pub enum ErrorCode {
     UnknownRef,
     /// The request id is not one of this tab's, or its body is gone.
     UnknownRequest,
+    /// `since` ([`Op::Network`]) names no point in what the tab records
+    /// now: a cursor of another tab or of a record that started over with
+    /// the tab's browser, or an action without a receipt in this tab.
+    UnknownCursor,
     /// The element exists but cannot be acted on (not visible, no box).
     NotInteractable,
     /// No element matches the step's selector.

@@ -234,6 +234,11 @@ async fn installed_units_start_the_service_on_the_first_connection() {
     wait_for("the unused service to exit", || !serving(state)).await;
     assert!(socket.exists());
 
+    // The next service stays while the test compares its owner token, also
+    // when a busy machine takes longer than 2 s between two commands.
+    let settings = state.join("settings.toml");
+    std::fs::write(&settings, SETTINGS.replace("2s", "10m")).unwrap();
+
     // A command connects, and the manager, not the client, starts it.
     let out = cli(state, &home, &["sessions", "list"]);
     assert!(out.status.success(), "{}", text(&out));
@@ -258,6 +263,7 @@ async fn installed_units_start_the_service_on_the_first_connection() {
 
     // The installed binary updated in place: a client stops the unused old
     // build, the manager starts the new one, and the client uses it.
+    std::fs::write(&settings, SETTINGS).unwrap();
     replace_installed();
     let out = cli(state, &home, &["sessions", "list"]);
     assert!(out.status.success(), "{}", text(&out));

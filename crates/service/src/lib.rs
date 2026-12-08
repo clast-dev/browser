@@ -23,15 +23,15 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     BodyContent, Capability, Carried, Chord, Context, Cookie, CookieKey, Engine, EngineError,
-    LoginBinding, PointFrame, Pointer, Refusal, TabId, TabInfo,
+    LoginBinding, PointFrame, Pointer, Refusal, TabId, TabInfo, TrafficPoint,
 };
 use clast_browser_protocol::settings::{self, Key, Setting};
 use clast_browser_protocol::{
     Area, BUILD_ID, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog,
-    DialogKind, ErrorBody, ErrorCode, Joinable, Level, LoginField, NetworkLog, NetworkRequest,
-    Notice, Op, Outcome, PROTOCOL_MIN, PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity,
-    ResponseBody, Role, ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted, Usage,
-    WorkspaceEngine, monotonic_now_ms,
+    DialogKind, ErrorBody, ErrorCode, Joinable, Level, LoginField, Notice, Op, Outcome,
+    PROTOCOL_MIN, PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity, ResponseBody, Role,
+    ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine,
+    monotonic_now_ms,
 };
 use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{
@@ -74,6 +74,7 @@ mod profile;
 mod receipts;
 mod redact;
 mod scope;
+mod scripts;
 mod secrets;
 mod sessions;
 mod signin;
@@ -110,6 +111,9 @@ const MAX_HANDSHAKES: usize = 64;
 /// times this, once JSON escapes control characters).
 const DEFAULT_BODY: u64 = 64 << 10;
 const MAX_BODY: u64 = 1 << 20;
+/// The same for how many messages `NetworkMessages` returns.
+const DEFAULT_MESSAGES: u64 = 50;
+const MAX_MESSAGES: u64 = 500;
 
 /// Longest a workflow spends capturing its evidence after its last step.
 const CAPTURE_TIME: Duration = Duration::from_secs(10);
@@ -2250,6 +2254,7 @@ impl<E: Engine> Service<E> {
             // to completion or timeout. Bytes it sends meanwhile are kept
             // for the next message, so the watch never stops.
             let tab = tab_of(&mut op).map(|t| canonical_tab(t));
+            let sent_as = action.clone();
             // The receipt starts before the call and, should the client hang
             // up, records it as unknown wherever it stood.
             let receipt = match (action.as_ref(), grant) {
@@ -2325,6 +2330,7 @@ impl<E: Engine> Service<E> {
                 _ => None,
             };
             let dispatched = Dispatch {
+                action: receipt.as_ref().ok().and(sent_as),
                 describe: audit.is_some(),
                 ..Dispatch::default()
             };
@@ -2986,11 +2992,34 @@ impl<E: Engine> Service<E> {
                     *lock(&dispatched.described) = Some(described);
                 }
             }
+            let action = dispatched.action.as_ref();
+            let action = action.filter(|_| caps.contains(&Capability::Traffic));
+            if let Some(action) = action
+                && let Some(tab) = tab_of(&mut op)
+                && let Ok(point) = context.traffic_point(&TabId(tab.clone())).await
+            {
+                ws.receipts
+                    .starts(action, client_tab(tab.clone(), epoch), point);
+            }
             let grant = match access {
                 Access::Paired(grant) => Some(grant.as_str()),
                 _ => None,
             };
-            self.executing(ws, &context, epoch, conn, grant, op).await
+            let result = self.executing(ws, &context, epoch, conn, grant, op).await;
+            // All the traffic of a tab came after the action that opened it.
+            if let Some(action) = action
+                && let Ok(Reply::Tab { tab }) = &result
+                && let Ok(now) = context.traffic_point(&TabId(tab.clone())).await
+            {
+                let start = TrafficPoint {
+                    requests: 0,
+                    messages: 0,
+                    ..now
+                };
+                ws.receipts
+                    .starts(action, client_tab(tab.clone(), epoch), start);
+            }
+            result
         })
         .await;
         let crashed = match &result {
@@ -3021,6 +3050,34 @@ impl<E: Engine> Service<E> {
             .zip(reload)
             .map(|(tab, url)| Notice::Reloaded { tab, url });
         (result, restarted.or(reloaded))
+    }
+
+    /// The point a request's `since` names in `tab`: a cursor's, or where an
+    /// action started. `None` for all of the tab's traffic. Refuses a point
+    /// that is not in the tab's record, which stays the same one for the
+    /// rest of the call: it lives as long as `ws`.
+    async fn since(
+        &self,
+        entry: &WorkspaceEntry<Ctx<E::Context>>,
+        ws: &Ctx<E::Context>,
+        (tab, client): (&TabId, &str),
+        since: Option<&str>,
+    ) -> Result<Option<TrafficPoint>, Failure> {
+        let Some(since) = since else {
+            return Ok(None);
+        };
+        let limits = *lock(&self.receipt_limits);
+        let point = match traffic::point(since) {
+            Some(point) => point,
+            None => entry.receipts.started(since, client, limits)?,
+        };
+        if ws.traffic_point(tab).await.map_err(fail)?.log != point.log {
+            let message = format!(
+                "since is not from what tab {client} records now: it is another tab's, or the tab's record started over with its browser; call network without since for a cursor"
+            );
+            return Err(err(ErrorCode::UnknownCursor, &message).into());
+        }
+        Ok(Some(point))
     }
 
     /// [`Service::execute`] with its dialog outcomes made replies: a call
@@ -3493,7 +3550,11 @@ impl<E: Engine> Service<E> {
                 match (&gesture, &pointed) {
                     // A refused or failed press left the button up.
                     (Gesture::Down { .. }, Err(_)) => entry.holds.forget_button(&client),
-                    (Gesture::Up { .. }, Ok(())) => entry.holds.forget_button(&client),
+                    // An up that opened a dialog ran: the engine released the
+                    // button, or does once the dialog is gone.
+                    (Gesture::Up { .. }, Ok(()) | Err(Failure::Opened(_))) => {
+                        entry.holds.forget_button(&client)
+                    }
                     (
                         Gesture::Move { .. } | Gesture::Up { .. } | Gesture::Wheel { .. },
                         Err(Failure::Error(ErrorBody {
@@ -3601,35 +3662,44 @@ impl<E: Engine> Service<E> {
                 tab,
                 url_contains,
                 failed_only,
+                since,
             } => {
+                let client = client_tab(tab.clone(), epoch);
                 let tab = TabId(tab);
-                let all = ws.network(&tab).await.map_err(fail)?;
-                let requests = all
-                    .entries
-                    .into_iter()
-                    .filter(|r| {
-                        !failed_only || r.failure.is_some() || r.status.is_some_and(|s| s >= 400)
-                    })
-                    .map(|r| NetworkRequest {
-                        id: r.id,
-                        method: r.method,
-                        url: r.url,
-                        resource_type: r.resource_type,
-                        status: r.status,
-                        mime_type: r.mime_type,
-                        failure: r.failure,
-                    })
-                    .collect();
-                let reply = Reply::Network(NetworkLog {
-                    requests,
-                    missed_events: all.missed_events,
-                });
+                let since = self.since(entry, ws, (&tab, &client), since.as_deref());
+                let since = since.await?;
+                let traffic = ws.network_since(&tab, since).await.map_err(fail)?;
+                let reply = Reply::Network(traffic::list(traffic, failed_only));
                 let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
-                let known = (&entry.events.tab_secrets, &*client_tab(tab.0, epoch));
                 let asked = traffic::Asked {
                     url_contains,
-                    max_bytes: usize::MAX,
+                    ..Default::default()
                 };
+                let known = (&entry.events.tab_secrets, &*client);
+                Ok(traffic::show(reply, known, passwords, &asked))
+            }
+            Op::NetworkMessages {
+                tab,
+                request,
+                since,
+                limit,
+                max_bytes,
+            } => {
+                let client = client_tab(tab.clone(), epoch);
+                let tab = TabId(tab);
+                let since = self.since(entry, ws, (&tab, &client), since.as_deref());
+                let since = since.await?;
+                let read = ws.network_messages(&tab, &request, since).await;
+                let read = read.map_err(fail)?;
+                let limit = limit.unwrap_or(DEFAULT_MESSAGES).min(MAX_MESSAGES) as usize;
+                let messages = traffic::messages(request, self.nonce.clone(), read, limit);
+                let reply = Reply::NetworkMessages(messages);
+                let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                let asked = traffic::Asked {
+                    max_bytes: max_bytes.unwrap_or(DEFAULT_BODY).min(MAX_BODY) as usize,
+                    ..Default::default()
+                };
+                let known = (&entry.events.tab_secrets, &*client);
                 Ok(traffic::show(reply, known, passwords, &asked))
             }
             Op::ResponseBody {
@@ -3668,8 +3738,8 @@ impl<E: Engine> Service<E> {
                 let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
                 let known = (&entry.events.tab_secrets, &*client_tab(tab.0, epoch));
                 let asked = traffic::Asked {
-                    url_contains: None,
                     max_bytes: max,
+                    ..Default::default()
                 };
                 Ok(traffic::show(reply, known, passwords, &asked))
             }
@@ -3685,10 +3755,33 @@ impl<E: Engine> Service<E> {
                 let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
                 let known = (&entry.events.tab_secrets, &*client_tab(tab.0, epoch));
                 let asked = traffic::Asked {
-                    url_contains: None,
                     max_bytes: max_bytes.unwrap_or(DEFAULT_BODY).min(MAX_BODY) as usize,
+                    ..Default::default()
                 };
                 Ok(traffic::show(reply, known, passwords, &asked))
+            }
+            Op::Scripts { tab, query } => {
+                let refuse = |message| {
+                    Failure::Error(ErrorBody {
+                        code: ErrorCode::BadRequest,
+                        message,
+                    })
+                };
+                let wanted = scripts::check(&query).map_err(refuse)?;
+                let tab = TabId(tab);
+                let until = Instant::now() + scripts::READ_TIME;
+                let found = ws.scripts(&tab, &wanted, until).await.map_err(fail)?;
+                let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                let tab = client_tab(tab.0, epoch);
+                let known = entry.events.tab_secrets.known(&tab, &passwords);
+                let nonce = self.nonce.clone();
+                let reply = tokio::task::spawn_blocking(move || {
+                    scripts::reply(&query, found, nonce, known.as_deref())
+                });
+                let reply = reply
+                    .await
+                    .map_err(|e| fail(EngineError::Engine(format!("reading the scripts: {e}"))))?;
+                Ok(Reply::Scripts(Box::new(reply.map_err(refuse)?)))
             }
             Op::PickStart { tab } => {
                 // The pick interrupts agent input like a takeover: the hold
@@ -7303,6 +7396,9 @@ pub(crate) struct Dispatch {
     /// Set once the call reaches the engine: a refusal before then ran
     /// nothing, whatever its code.
     reached: AtomicBool,
+    /// The id of a change with a receipt, which notes where the tab's
+    /// traffic was just before the change runs.
+    action: Option<String>,
     /// Set by the caller of a journaled change: read its target's label,
     /// text and test id just before the change runs (#967).
     describe: bool,
@@ -7349,8 +7445,10 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Screenshot { tab, .. }
         | Op::Console { tab, .. }
         | Op::Network { tab, .. }
+        | Op::NetworkMessages { tab, .. }
         | Op::ResponseBody { tab, .. }
         | Op::RequestDetails { tab, .. }
+        | Op::Scripts { tab, .. }
         | Op::ChromiumTraceStart { tab }
         | Op::ChromiumTraceStop { tab }
         | Op::ChromiumRecordStart { tab }
@@ -7490,8 +7588,10 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::AnswerDialog { .. }
         | Op::Console { .. }
         | Op::Network { .. }
+        | Op::NetworkMessages { .. }
         | Op::ResponseBody { .. }
         | Op::RequestDetails { .. }
+        | Op::Scripts { .. }
         | Op::Evidence { .. }
         | Op::Subscribe
         | Op::Takeover { .. }
@@ -7602,8 +7702,10 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::SelectTab { .. } => Capability::SelectTab,
         Op::Screenshot { .. } => Capability::Screenshot,
         Op::Console { .. } => Capability::Console,
+        Op::Network { since: Some(_), .. } | Op::NetworkMessages { .. } => Capability::Traffic,
         Op::Network { .. } | Op::ResponseBody { .. } => Capability::Network,
         Op::RequestDetails { .. } => Capability::RequestDetails,
+        Op::Scripts { .. } => Capability::Scripts,
         Op::ChromiumTraceStart { .. } | Op::ChromiumTraceStop { .. } => Capability::ChromiumTrace,
         Op::ChromiumRecordStart { .. } | Op::ChromiumRecordStop { .. } => {
             Capability::ChromiumRecord

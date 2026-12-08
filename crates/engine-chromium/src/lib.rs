@@ -8,11 +8,11 @@ mod evidence;
 mod keys;
 mod movie;
 mod navigation;
-mod passwords;
 mod pick;
 mod pointer;
 mod popup;
 mod release;
+mod scripts;
 mod site_data;
 mod snapshot;
 mod stats;
@@ -26,14 +26,16 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use clast_browser_engine::passwords;
 use clast_browser_engine::{
     Area, BodyContent, Capability, Carried, Chord, CloseReason, ConsoleMessage, Context, Cookie,
     CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine,
-    EngineError, FrameStream, HeldKey, Located, NetworkRequest, PageSnapshot, PickedRefs,
-    PointFrame, Pointer, Recorded, Recording, RequestDetails, ResponseBody, Result, Screenshot,
-    SelectedOption, SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TabStats, TraceSummary, UploadFile, Usage, anchor_expression,
-    describe_expression, from_page_json,
+    EngineError, FrameStream, HeldKey, Located, Messages, NetworkRequest, PageScripts,
+    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, RequestDetails,
+    ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption, SiteData, StreamFrame, TabEvent,
+    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
+    TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, anchor_expression, describe_expression,
+    from_page_json,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -67,6 +69,8 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Console,
     Capability::Network,
     Capability::RequestDetails,
+    Capability::Traffic,
+    Capability::Scripts,
     Capability::ChromiumTrace,
     Capability::ChromiumRecord,
     Capability::Budget,
@@ -724,18 +728,14 @@ impl Drop for Opening {
 /// a blocked page, so a release would leave a button down): it is then sent
 /// once the dialog is gone, as [`Shared::after_dialog`] does.
 struct Undo {
-    cdp: Arc<Cdp>,
-    session: String,
-    shown: tokio::sync::watch::Receiver<Option<cdp::Shown>>,
+    deferred: Deferred,
     command: Option<(&'static str, Value)>,
 }
 
 impl Undo {
     fn new(cdp: &Arc<Cdp>, tab: &Tab, method: &'static str, params: Value) -> Self {
         Self {
-            cdp: cdp.clone(),
-            session: tab.session.clone(),
-            shown: tab.revision.dialog(),
+            deferred: Deferred::new(cdp, tab),
             command: Some((method, params)),
         }
     }
@@ -747,24 +747,59 @@ impl Undo {
 
 impl Drop for Undo {
     fn drop(&mut self) {
-        let Some((method, params)) = self.command.take() else {
-            return;
-        };
-        if self.shown.borrow().is_none() {
-            self.cdp
-                .send_and_forget(Some(&self.session), method, params);
-            return;
+        if let Some(command) = self.command.take() {
+            self.deferred.send(vec![command]);
         }
-        let (cdp, session, mut shown) = (
-            self.cdp.clone(),
-            std::mem::take(&mut self.session),
-            self.shown.clone(),
-        );
+    }
+}
+
+/// Commands that wait for a tab's dialog to go. They leave in order, and
+/// before any later call on the page ([`Shared::unless_dialog`]): a release
+/// that came after the next press would end that one.
+#[derive(Clone)]
+struct Deferred {
+    cdp: Arc<Cdp>,
+    session: String,
+    shown: tokio::sync::watch::Receiver<Option<cdp::Shown>>,
+    waiting: Waiting,
+}
+
+type Waiting = Arc<std::sync::Mutex<Vec<(&'static str, Value)>>>;
+
+impl Deferred {
+    fn new(cdp: &Arc<Cdp>, tab: &Tab) -> Self {
+        Self {
+            cdp: cdp.clone(),
+            session: tab.session.clone(),
+            shown: tab.revision.dialog(),
+            waiting: tab.after_dialog.clone(),
+        }
+    }
+
+    /// Sends `commands` now, or once the open dialog is gone.
+    fn send(&self, commands: Vec<(&'static str, Value)>) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(commands);
+        if self.shown.borrow().is_none() {
+            return self.flush();
+        }
+        let mut this = self.clone();
         tokio::spawn(async move {
             // A tab that goes away clears it too.
-            let _ = shown.wait_for(Option::is_none).await;
-            cdp.send_and_forget(Some(&session), method, params);
+            let _ = this.shown.wait_for(Option::is_none).await;
+            this.flush();
         });
+    }
+
+    fn flush(&self) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the lock, so a second caller returns only once they left.
+        for (method, params) in waiting.drain(..) {
+            self.cdp
+                .send_and_forget(Some(&self.session), method, params);
+        }
     }
 }
 
@@ -850,10 +885,14 @@ struct Tab {
     picking: std::sync::Mutex<Option<pick::Picking>>,
     /// Starts and cancels of a pick take turns ([`pick`]).
     pick_gate: Mutex<()>,
+    /// What reads of the page's scripts found; they take turns ([`scripts`]).
+    scripts: Mutex<scripts::Seen>,
     /// Keys left down by `key_down`, in press order.
     held: std::sync::Mutex<Vec<HeldKey>>,
     /// The pointer button left down by `Pointer::Down`.
     button: std::sync::Mutex<pointer::Button>,
+    /// What the page gets once its dialog is gone ([`Deferred`]).
+    after_dialog: Waiting,
     /// The density a person's display asked for ([`DriveInput::Scale`]);
     /// `None` is the tab's own. While there is one, the frame stream takes
     /// screenshots.
@@ -1608,6 +1647,7 @@ impl Shared {
     ) -> Result<T> {
         let mut shown = tab.revision.dialog();
         refuse_open(&shown)?;
+        Deferred::new(&self.cdp, tab).flush();
         tokio::select! {
             biased;
             dialog = blocked(&mut shown) => Err(EngineError::DialogOpened(dialog)),
@@ -1706,8 +1746,10 @@ impl Shared {
             composing: AtomicBool::default(),
             picking: Default::default(),
             pick_gate: Mutex::default(),
+            scripts: Mutex::default(),
             held: Default::default(),
             button: Default::default(),
+            after_dialog: Default::default(),
             scaled: std::sync::Mutex::new(None),
             pressed: AtomicBool::default(),
             capture: Arc::default(),
@@ -1999,15 +2041,7 @@ impl Shared {
 
     /// [`Shared::after_dialog`] for several commands, sent in order.
     fn after_dialog_all(&self, tab: &Tab, commands: Vec<(&'static str, Value)>) {
-        let (cdp, session) = (self.cdp.clone(), tab.session.clone());
-        let mut shown = tab.revision.dialog();
-        tokio::spawn(async move {
-            // A tab that goes away clears it too.
-            let _ = shown.wait_for(Option::is_none).await;
-            for (method, params) in commands {
-                cdp.send_and_forget(Some(&session), method, params);
-            }
-        });
+        Deferred::new(&self.cdp, tab).send(commands);
     }
 
     /// A release of held input. Forgetting it under a dialog would leave
@@ -2021,6 +2055,21 @@ impl Shared {
             }
             released => released.map(drop),
         }
+    }
+
+    /// Releases a held pointer button where the pointer is.
+    async fn release_button(&self, tab: &Tab) -> Result<()> {
+        let button = {
+            let mut button = lock_button(tab);
+            std::mem::take(&mut button.down).then_some(button.at)
+        };
+        let Some([x, y]) = button else { return Ok(()) };
+        let release = json!({
+            "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0,
+            "clickCount": 1, "modifiers": keys::modifiers(&lock_held(tab)),
+        });
+        self.release_input(tab, "Input.dispatchMouseEvent", release)
+            .await
     }
 
     async fn release_key(&self, tab: &Tab, event: Value) -> Result<()> {
@@ -3266,7 +3315,13 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         tab.mark_input();
-        self.point(&tab, r, pointer, frame).await
+        let pointed = self.point(&tab, r, pointer, frame).await;
+        // A dialog opened before the release went out, if it is still down.
+        if matches!(pointer, Pointer::Up(_)) && matches!(pointed, Err(EngineError::DialogOpened(_)))
+        {
+            let _ = self.release_button(&tab).await;
+        }
+        pointed
     }
 
     async fn pick_start(&self, tab: &TabId) -> Result<()> {
@@ -3490,21 +3545,8 @@ impl Context for ChromiumContext {
         let mut failed = None;
         // The button went down after the keys, so it goes up first, where
         // the pointer is, with the modifiers still held.
-        let button = {
-            let mut button = lock_button(&tab);
-            std::mem::take(&mut button.down).then_some(button.at)
-        };
-        if let Some([x, y]) = button {
-            let release = json!({
-                "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0,
-                "clickCount": 1, "modifiers": keys::modifiers(&lock_held(&tab)),
-            });
-            if let Err(e) = self
-                .release_input(&tab, "Input.dispatchMouseEvent", release)
-                .await
-            {
-                failed.get_or_insert(e);
-            }
+        if let Err(e) = self.release_button(&tab).await {
+            failed.get_or_insert(e);
         }
         loop {
             // Each key leaves the record before its event, so a failure
@@ -3881,8 +3923,34 @@ impl Context for ChromiumContext {
     }
 
     async fn network(&self, tab: &TabId) -> Result<Recorded<NetworkRequest>> {
+        Ok(self.network_since(tab, None).await?.recorded)
+    }
+
+    async fn traffic_point(&self, tab: &TabId) -> Result<TrafficPoint> {
         let log = self.log(tab).await?;
-        Ok(log.lock().unwrap_or_else(|e| e.into_inner()).requests())
+        Ok(log.lock().unwrap_or_else(|e| e.into_inner()).now())
+    }
+
+    async fn network_since(&self, tab: &TabId, since: Option<TrafficPoint>) -> Result<Traffic> {
+        let log = self.log(tab).await?;
+        Ok(log.lock().unwrap_or_else(|e| e.into_inner()).traffic(since))
+    }
+
+    async fn network_messages(
+        &self,
+        tab: &TabId,
+        request: &str,
+        since: Option<TrafficPoint>,
+    ) -> Result<Messages> {
+        let log = self.log(tab).await?;
+        let log = log.lock().unwrap_or_else(|e| e.into_inner());
+        match (log.messages(request, since), log.url_of(request)) {
+            (Some(messages), _) => Ok(messages),
+            (None, Some(_)) => Err(EngineError::Engine(format!(
+                "{request} has no messages: it is neither a WebSocket nor an event stream"
+            ))),
+            (None, None) => Err(EngineError::UnknownRequest(request.to_owned())),
+        }
     }
 
     async fn response_body(
@@ -3977,6 +4045,20 @@ impl Context for ChromiumContext {
             ))),
             (None, None) => Err(EngineError::UnknownRequest(request.to_owned())),
         }
+    }
+
+    async fn scripts(
+        &self,
+        tab: &TabId,
+        query: &ScriptQuery,
+        until: Instant,
+    ) -> Result<PageScripts> {
+        let Some(tab) = self.live_tab(tab).await? else {
+            return Err(EngineError::Engine(
+                "the tab was unloaded while idle, and its scripts with it: reload it first".into(),
+            ));
+        };
+        scripts::read(self, &tab, query, until).await
     }
 
     async fn typed_passwords(&self, tab: &TabId) -> Result<Vec<String>> {
@@ -4580,6 +4662,7 @@ fn str_field(v: &Value, key: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clast_browser_engine::Script;
 
     /// #660: an installed engine far past its update window, with every
     /// network fetch failing, still starts: the start path hands back a
@@ -4714,6 +4797,66 @@ mod tests {
         let chromium = Chromium::launch(&exe, &opts).await.unwrap();
         let context = chromium.create_context().await.unwrap();
         (chromium, context)
+    }
+
+    /// V8 frees a script that ran once. It stays listed with its id and
+    /// place, from its tag, and a `debugger` statement never stops the page.
+    #[tokio::test]
+    async fn scripts_stay_listed_after_v8_freed_them() {
+        const PAGE: &str = "data:text/html,<title>0</title>\
+            <script>window.config = { api: '/once' }</script>\
+            <script>window.config = { api: '/once' }</script>\
+            <script>setInterval(() => { debugger; document.title++ }, 5)</script>";
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(Some(PAGE)).await.unwrap();
+        let until = || Instant::now() + Duration::from_secs(20);
+        let collect = async || {
+            let page = context.tab(&tab).await.unwrap();
+            for _ in 0..8 {
+                let gc = "HeapProfiler.collectGarbage";
+                context.call(&page, gc, json!({})).await.unwrap();
+            }
+        };
+        let places = |found: &PageScripts| {
+            let place = |s: &Script| (s.id.clone(), s.line, s.column);
+            found.scripts.iter().map(place).collect::<Vec<_>>()
+        };
+        let all = ScriptQuery::default();
+        let before = context.scripts(&tab, &all, until()).await.unwrap();
+        assert_eq!(before.scripts.len(), 3);
+        collect().await;
+        let after = context.scripts(&tab, &all, until()).await.unwrap();
+        assert_eq!(places(&before), places(&after));
+        let page = context.tab(&tab).await.unwrap();
+        let freed = async || page.scripts.lock().await.freed();
+        assert_eq!(
+            freed().await,
+            2,
+            "V8 still had them: the test shows nothing"
+        );
+        let once = ScriptQuery {
+            contains: Some("/once".into()),
+            ..Default::default()
+        };
+        let found = context.scripts(&tab, &once, until()).await.unwrap();
+        assert_eq!((found.scripts.len(), found.unread), (2, 0));
+
+        let ticks =
+            async || -> u32 { context.tab_info(&tab).await.unwrap().title.parse().unwrap() };
+        let seen = ticks().await;
+        let deadline = until();
+        while ticks().await <= seen {
+            assert!(Instant::now() < deadline, "the page is paused");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Freed before the first read, after a navigation: new ids.
+        context.navigate(&tab, PAGE).await.unwrap();
+        collect().await;
+        let again = context.scripts(&tab, &all, until()).await.unwrap();
+        assert_eq!(again.scripts.len(), 3);
+        let old: Vec<_> = before.scripts.iter().map(|s| &s.id).collect();
+        assert!(again.scripts.iter().all(|s| !old.contains(&&s.id)));
     }
 
     /// How many `Closed` events for `tab` arrive within `wait`.

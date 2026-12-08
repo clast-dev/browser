@@ -12,11 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use clast_browser_engine::passwords::{self, Passwords};
 use clast_browser_engine::{Dialog, DialogKind, replace_lone_surrogates};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-
-use crate::passwords::{self, Passwords};
 
 #[derive(Debug, Clone)]
 pub struct Event {
@@ -632,8 +631,11 @@ fn read_loop(
                     "Page.javascriptDialogClosed" => {
                         tracked.dialog.send_replace(None);
                     }
-                    "Runtime.bindingCalled" if passwords::is_report(&params) => {
-                        lock(&tracked.passwords).record(&params);
+                    // Taken off the stream here, so that no subscriber buffers
+                    // one and no lag loses it.
+                    "Runtime.bindingCalled" if params["name"] == passwords::BINDING => {
+                        let report = params["payload"].as_str().unwrap_or_default();
+                        lock(&tracked.passwords).record(report);
                         continue;
                     }
                     _ => {}

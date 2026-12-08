@@ -30,11 +30,13 @@ url.workspace = true
 
 [dev-dependencies]
 clast-browser-engine = { workspace = true, features = ["fake"] }
+futures-util.workspace = true
 png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 block2.workspace = true

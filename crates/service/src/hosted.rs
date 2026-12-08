@@ -5,14 +5,15 @@
 
 use std::future::Future;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clast_browser_engine::{
     Area, Carried, Chord, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described,
     Dialog, DriveInput, Driven, FrameStream, HeldKey, Located, LoginBinding, MarkerPlacement,
-    MarkerTarget, NetworkRequest, PageSnapshot, PointFrame, Pointer, Recorded, Recording,
-    RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo,
-    TabObserver, TabStats, TraceSummary, UploadFile, Usage,
+    MarkerTarget, Messages, NetworkRequest, PageScripts, PageSnapshot, PointFrame, Pointer,
+    Recorded, Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery,
+    SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TabStats, TraceSummary, Traffic,
+    TrafficPoint, UploadFile, Usage,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -107,6 +108,10 @@ impl<C: Context> Context for Ctx<C> {
         forget_refs(tab: &TabId) -> ();
         response_body(tab: &TabId, request: &str, max_bytes: usize) -> ResponseBody;
         request_details(tab: &TabId, request: &str) -> RequestDetails;
+        traffic_point(tab: &TabId) -> TrafficPoint;
+        network_since(tab: &TabId, since: Option<TrafficPoint>) -> Traffic;
+        network_messages(tab: &TabId, request: &str, since: Option<TrafficPoint>) -> Messages;
+        scripts(tab: &TabId, query: &ScriptQuery, until: Instant) -> PageScripts;
         typed_passwords(tab: &TabId) -> Vec<String>;
         trace_start(tab: &TabId) -> ();
         trace_stop(tab: &TabId, out: &Path) -> TraceSummary;
