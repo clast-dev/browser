@@ -623,6 +623,7 @@ impl Drop for Hold<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu_time;
 
     fn redactor(values: &[&str]) -> Arc<Redactor> {
         let secrets = values
@@ -723,14 +724,11 @@ mod tests {
             .collect();
         let r = redactor(&values.iter().map(String::as_str).collect::<Vec<_>>());
         let mut s = "a".repeat(64 << 10);
-        let started = Instant::now();
+        let started = cpu_time();
         r.str(&mut s);
+        let took = cpu_time() - started;
         assert_eq!(s, "[secret]");
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "{:?}",
-            started.elapsed()
-        );
+        assert!(took < Duration::from_secs(1), "{took:?}");
         // Ordinary text stays within it.
         let mut s = "- link \"Next page\" /url: \"/next?a=1+2\"\n".repeat(1 << 14);
         let before = s.clone();
@@ -860,9 +858,9 @@ mod tests {
             let r = Redactor::passwords(held).unwrap();
             for unit in ["\"\\/abcde\"", "%2525252541", "=25", "2525", "\"%2\""] {
                 let mut s = unit.repeat((1 << 20) / unit.len());
-                let started = Instant::now();
+                let started = cpu_time();
                 r.str(&mut s);
-                let took = started.elapsed();
+                let took = cpu_time() - started;
                 assert!(took < Duration::from_secs(5), "{unit}: {took:?}");
             }
         }

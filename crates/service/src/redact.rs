@@ -514,7 +514,7 @@ fn tokens(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 mod tests {
     use super::*;
     use crate::secrets::percent_decode;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn shown(s: &str) -> String {
         let mut out = s.to_owned();
@@ -814,9 +814,9 @@ mod tests {
         ];
         for (start, unit) in units.map(|unit| ("", unit)).into_iter().chain(after) {
             let mut s = format!("{start}{}", unit.repeat(mib / unit.len()));
-            let started = Instant::now();
+            let started = crate::cpu_time();
             text(&mut s);
-            let took = started.elapsed();
+            let took = crate::cpu_time() - started;
             assert!(took < Duration::from_secs(8), "{start}{unit}: {took:?}");
         }
     }
