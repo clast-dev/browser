@@ -8,11 +8,11 @@ mod evidence;
 mod keys;
 mod movie;
 mod navigation;
-mod passwords;
 mod pick;
 mod pointer;
 mod popup;
 mod release;
+mod scripts;
 mod site_data;
 mod snapshot;
 mod stats;
@@ -26,14 +26,15 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use clast_browser_engine::passwords;
 use clast_browser_engine::{
     Area, BodyContent, Capability, Carried, Chord, CloseReason, ConsoleMessage, Context, Cookie,
     CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine,
-    EngineError, FrameStream, HeldKey, Located, NetworkRequest, PageSnapshot, PickedRefs,
-    PointFrame, Pointer, Recorded, Recording, RequestDetails, ResponseBody, Result, Screenshot,
-    SelectedOption, SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TabStats, TraceSummary, UploadFile, Usage, anchor_expression,
-    describe_expression, from_page_json,
+    EngineError, FrameStream, HeldKey, Located, NetworkRequest, PageScripts, PageSnapshot,
+    PickedRefs, PointFrame, Pointer, Recorded, Recording, RequestDetails, ResponseBody, Result,
+    Screenshot, ScriptQuery, SelectedOption, SiteData, StreamFrame, TabEvent, TabEventKind, TabId,
+    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, TraceSummary, UploadFile,
+    Usage, anchor_expression, describe_expression, from_page_json,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -67,6 +68,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Console,
     Capability::Network,
     Capability::RequestDetails,
+    Capability::Scripts,
     Capability::ChromiumTrace,
     Capability::ChromiumRecord,
     Capability::Budget,
@@ -850,6 +852,8 @@ struct Tab {
     picking: std::sync::Mutex<Option<pick::Picking>>,
     /// Starts and cancels of a pick take turns ([`pick`]).
     pick_gate: Mutex<()>,
+    /// What reads of the page's scripts found; they take turns ([`scripts`]).
+    scripts: Mutex<scripts::Seen>,
     /// Keys left down by `key_down`, in press order.
     held: std::sync::Mutex<Vec<HeldKey>>,
     /// The pointer button left down by `Pointer::Down`.
@@ -1706,6 +1710,7 @@ impl Shared {
             composing: AtomicBool::default(),
             picking: Default::default(),
             pick_gate: Mutex::default(),
+            scripts: Mutex::default(),
             held: Default::default(),
             button: Default::default(),
             scaled: std::sync::Mutex::new(None),
@@ -3979,6 +3984,20 @@ impl Context for ChromiumContext {
         }
     }
 
+    async fn scripts(
+        &self,
+        tab: &TabId,
+        query: &ScriptQuery,
+        until: Instant,
+    ) -> Result<PageScripts> {
+        let Some(tab) = self.live_tab(tab).await? else {
+            return Err(EngineError::Engine(
+                "the tab was unloaded while idle, and its scripts with it: reload it first".into(),
+            ));
+        };
+        scripts::read(self, &tab, query, until).await
+    }
+
     async fn typed_passwords(&self, tab: &TabId) -> Result<Vec<String>> {
         let log = self.log(tab).await?;
         let passwords = log
@@ -4580,6 +4599,7 @@ fn str_field(v: &Value, key: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clast_browser_engine::Script;
 
     /// #660: an installed engine far past its update window, with every
     /// network fetch failing, still starts: the start path hands back a
@@ -4714,6 +4734,66 @@ mod tests {
         let chromium = Chromium::launch(&exe, &opts).await.unwrap();
         let context = chromium.create_context().await.unwrap();
         (chromium, context)
+    }
+
+    /// V8 frees a script that ran once. It stays listed with its id and
+    /// place, from its tag, and a `debugger` statement never stops the page.
+    #[tokio::test]
+    async fn scripts_stay_listed_after_v8_freed_them() {
+        const PAGE: &str = "data:text/html,<title>0</title>\
+            <script>window.config = { api: '/once' }</script>\
+            <script>window.config = { api: '/once' }</script>\
+            <script>setInterval(() => { debugger; document.title++ }, 5)</script>";
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(Some(PAGE)).await.unwrap();
+        let until = || Instant::now() + Duration::from_secs(20);
+        let collect = async || {
+            let page = context.tab(&tab).await.unwrap();
+            for _ in 0..8 {
+                let gc = "HeapProfiler.collectGarbage";
+                context.call(&page, gc, json!({})).await.unwrap();
+            }
+        };
+        let places = |found: &PageScripts| {
+            let place = |s: &Script| (s.id.clone(), s.line, s.column);
+            found.scripts.iter().map(place).collect::<Vec<_>>()
+        };
+        let all = ScriptQuery::default();
+        let before = context.scripts(&tab, &all, until()).await.unwrap();
+        assert_eq!(before.scripts.len(), 3);
+        collect().await;
+        let after = context.scripts(&tab, &all, until()).await.unwrap();
+        assert_eq!(places(&before), places(&after));
+        let page = context.tab(&tab).await.unwrap();
+        let freed = async || page.scripts.lock().await.freed();
+        assert_eq!(
+            freed().await,
+            2,
+            "V8 still had them: the test shows nothing"
+        );
+        let once = ScriptQuery {
+            contains: Some("/once".into()),
+            ..Default::default()
+        };
+        let found = context.scripts(&tab, &once, until()).await.unwrap();
+        assert_eq!((found.scripts.len(), found.unread), (2, 0));
+
+        let ticks =
+            async || -> u32 { context.tab_info(&tab).await.unwrap().title.parse().unwrap() };
+        let seen = ticks().await;
+        let deadline = until();
+        while ticks().await <= seen {
+            assert!(Instant::now() < deadline, "the page is paused");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Freed before the first read, after a navigation: new ids.
+        context.navigate(&tab, PAGE).await.unwrap();
+        collect().await;
+        let again = context.scripts(&tab, &all, until()).await.unwrap();
+        assert_eq!(again.scripts.len(), 3);
+        let old: Vec<_> = before.scripts.iter().map(|s| &s.id).collect();
+        assert!(again.scripts.iter().all(|s| !old.contains(&&s.id)));
     }
 
     /// How many `Closed` events for `tab` arrive within `wait`.

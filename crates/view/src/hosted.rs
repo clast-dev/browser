@@ -6,19 +6,20 @@ use std::task::Poll;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Capability, Context, EngineError, LoginField as EngineField, MarkerPlacement, Refusal,
-    TabEvent, TabEventKind, TabId, TabInfo,
+    Capability, ConsoleMessage, Context, EngineError, LoginField as EngineField, MarkerPlacement,
+    Refusal, TabEvent, TabEventKind, TabId, TabInfo,
 };
 use clast_browser_engine_webkit::{
-    LoadPhase, LoadStatus, Mouse, TabMetadata, UploadMeta, WebKitContext,
+    CONSOLE_KEPT, LoadPhase, LoadStatus, Mouse, TabMetadata, UploadMeta, WebKitContext,
 };
 use clast_browser_sdk::host::{
-    DialogKind, HostCall, HostCalls, HostDialog, HostElementShot, HostEvent, HostOp, HostResult,
-    HostSender, LoginField, MarkerTarget, MouseEvent, ViewState,
+    DialogKind, HostCall, HostCalls, HostConsoleMessage, HostDialog, HostElementShot, HostEvent,
+    HostOp, HostResult, HostSender, LoginField, MarkerTarget, MouseEvent, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
-use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, Initiator, LoadState, Tab};
+use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, Initiator, Level, LoadState, Tab};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
@@ -117,6 +118,10 @@ struct Delivery {
 struct HostedTab {
     page: Option<TabId>,
     still: Option<Arc<[u8]>>,
+    /// What the tab logged in views that went to sleep.
+    logged: Arc<[ConsoleMessage]>,
+    /// What its password fields held in them, which the next view hides too.
+    passwords: Arc<Passwords>,
     info: TabInfo,
     load: LoadStatus,
     sequence: u64,
@@ -186,6 +191,28 @@ impl HostedTab {
             .collect();
         let MarkerPlacement { drawn, hidden } = place(page, revision, markers).await?;
         Ok(HostResult::Markers { drawn, hidden })
+    }
+}
+
+/// What a tab recorded in `earlier` views and has `now`, as much as one
+/// view keeps.
+fn newest<T: Clone>(earlier: &[T], now: Vec<T>) -> Vec<T> {
+    let dropped = (earlier.len() + now.len()).saturating_sub(CONSOLE_KEPT);
+    let all = earlier.iter().cloned().chain(now);
+    all.skip(dropped).collect()
+}
+
+fn console_message(message: ConsoleMessage) -> HostConsoleMessage {
+    use clast_browser_engine::Level as Logged;
+    HostConsoleMessage {
+        level: match message.level {
+            Logged::Debug => Level::Debug,
+            Logged::Info => Level::Info,
+            Logged::Warning => Level::Warning,
+            Logged::Error => Level::Error,
+        },
+        text: message.text,
+        url: message.url,
     }
 }
 
@@ -809,9 +836,23 @@ impl HostedViews {
             if tab.page.is_some() {
                 return Ok(Answer::live(tab.clone(), HostResult::Done));
             }
-            let awake = self.open(Some(&tab.info.url), tab.info.revision).await?;
+            let mut awake = self.open(Some(&tab.info.url), tab.info.revision).await?;
+            awake.logged = tab.logged.clone();
+            awake.passwords = tab.passwords.clone();
+            if let Some(page) = &awake.page {
+                let earlier = Passwords::clone(&tab.passwords);
+                ctx.restore_passwords(page, earlier).await?;
+            }
             let url = awake.info.url.clone();
             return Ok(Answer::live(awake, HostResult::Reloaded { url }));
+        }
+        if matches!(&call.call, HostOp::Console) {
+            let messages = self.console(tab).await?;
+            let outcome = HostResult::Console {
+                messages: messages.into_iter().map(console_message).collect(),
+                missed_events: false,
+            };
+            return Ok(Answer::live(tab.clone(), outcome));
         }
         if let HostOp::SetMarkers { markers } = &call.call {
             let outcome = tab
@@ -971,7 +1012,6 @@ impl HostedViews {
                     }),
                 }
             }
-            HostOp::Console => return Err(EngineError::Unsupported(Capability::Console)),
             HostOp::Network => return Err(EngineError::Unsupported(Capability::Network)),
             HostOp::PickStart => ctx.pick_start(page).await.map(|()| HostResult::Done)?,
             HostOp::PickCancel => ctx.pick_cancel(page).await.map(|()| HostResult::Done)?,
@@ -1055,6 +1095,7 @@ impl HostedViews {
             | HostOp::ReleasePointer
             | HostOp::Wake
             | HostOp::Stop
+            | HostOp::Console
             | HostOp::SetMarkers { .. } => {
                 unreachable!()
             }
@@ -1123,11 +1164,22 @@ impl HostedViews {
         Ok(HostedTab {
             page: Some(page),
             still: None,
+            logged: Arc::default(),
+            passwords: Arc::default(),
             base,
             info,
             load,
             sequence,
         })
+    }
+
+    /// What the tab logged since it opened, asleep or not.
+    async fn console(&self, tab: &HostedTab) -> clast_browser_engine::Result<Vec<ConsoleMessage>> {
+        let now = match &tab.page {
+            Some(page) => self.context.console(page).await?.entries,
+            None => Vec::new(),
+        };
+        Ok(newest(&tab.logged, now))
     }
 
     async fn sleep(
@@ -1154,8 +1206,8 @@ impl HostedViews {
             if request.reply.is_closed() {
                 return Ok(None);
             }
-            let metadata = if let Some(eligible) = request.eligible {
-                let Some(metadata) = self
+            let (metadata, (records, passwords)) = if let Some(eligible) = request.eligible {
+                let Some(closed) = self
                     .context
                     .close_idle_tab(page, still.revision, eligible)
                     .await
@@ -1163,7 +1215,7 @@ impl HostedViews {
                 else {
                     return Ok(None);
                 };
-                metadata
+                closed
             } else {
                 let metadata = self
                     .context
@@ -1175,16 +1227,19 @@ impl HostedViews {
                         "page changed while capturing the still".into(),
                     )));
                 }
-                self.context
+                let records = self
+                    .context
                     .close_tab_for_sleep(page)
                     .await
                     .map_err(engine_error)?;
-                metadata
+                (metadata, records)
             };
             let png = Arc::<[u8]>::from(still.png);
             let mut asleep = HostedTab {
                 page: None,
                 still: Some(png.clone()),
+                logged: newest(&previous.logged, records.console).into(),
+                passwords: passwords.into(),
                 ..previous.with(metadata)
             };
             // Once the view is unmapped, its final load update cannot be delivered.
@@ -1564,10 +1619,20 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn a_woken_tab_keeps_as_much_as_one_view() {
+        let earlier: Vec<_> = (0..CONSOLE_KEPT).collect();
+        assert_eq!(newest(&earlier, Vec::new()), earlier);
+        let kept = newest(&earlier, vec![CONSOLE_KEPT, CONSOLE_KEPT + 1]);
+        assert_eq!(kept, (2..CONSOLE_KEPT + 2).collect::<Vec<_>>());
+    }
+
     fn hosted(page: Option<&str>, id: u64, phase: LoadPhase) -> HostedTab {
         HostedTab {
             page: page.map(|page| TabId(page.into())),
             still: None,
+            logged: Arc::default(),
+            passwords: Arc::default(),
             info: TabInfo {
                 url: "about:blank".into(),
                 title: "Before navigation".into(),

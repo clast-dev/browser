@@ -138,22 +138,11 @@ impl Redactor {
     /// never hides another's encoded form, and markers already there stay
     /// as they are: redacting twice changes nothing.
     pub(crate) fn str(&self, s: &mut String) {
-        let work = Work::for_text(s.len());
-        let mut spans = Vec::new();
-        for view in View::all(s) {
-            let found = self.find(&view.text, &work).into_iter();
-            spans.extend(
-                found
-                    .map(|at| view.original(at))
-                    .map(|at| (at.start, at.end)),
-            );
-        }
-        if work.exhausted() {
-            // Text that keeps repeating the start of a value: rather than
-            // match it for seconds, none of it is shown.
+        let Some(found) = self.spans(s) else {
             *s = SECRET_MARK.to_owned();
             return;
-        }
+        };
+        let mut spans: Vec<_> = found.into_iter().map(|at| (at.start, at.end)).collect();
         if spans.is_empty() {
             return;
         }
@@ -176,6 +165,19 @@ impl Redactor {
         }
         out += &s[done..];
         *s = out;
+    }
+
+    /// Where the values are in `s`, however they are escaped, in no order.
+    /// `None` for text that keeps repeating the start of a value: rather
+    /// than match it for seconds, none of it is to be shown.
+    pub(crate) fn spans(&self, s: &str) -> Option<Vec<Range<usize>>> {
+        let work = Work::for_text(s.len());
+        let mut spans = Vec::new();
+        for view in View::all(s) {
+            let found = self.find(&view.text, &work).into_iter();
+            spans.extend(found.map(|at| view.original(at)));
+        }
+        (!work.exhausted()).then_some(spans)
     }
 
     /// Where the values are in `s`, as they are and as starts that were cut
@@ -536,11 +538,16 @@ impl Tabs {
     /// Hides in a reply about `tab`'s traffic what workflows typed there and
     /// what its password fields held, `passwords`.
     pub(crate) fn hide(&self, tab: &str, passwords: &[String], reply: &mut Reply) {
-        let fields = Redactor::passwords(passwords);
-        let typed = self.typed(tab);
-        if let Some(r) = Redactor::combined(fields.iter().chain(&typed).map(|r| &**r)) {
+        if let Some(r) = self.known(tab, passwords) {
             r.diagnostics(reply);
         }
+    }
+
+    /// The values workflows typed in `tab`, and `passwords`.
+    pub(crate) fn known(&self, tab: &str, passwords: &[String]) -> Option<Arc<Redactor>> {
+        let fields = Redactor::passwords(passwords);
+        let typed = self.typed(tab);
+        Redactor::combined(fields.iter().chain(&typed).map(|r| &**r))
     }
 
     /// The values secret workflows typed in `tab`, for any answer about it

@@ -16,6 +16,7 @@ pub mod fake;
 pub mod geometry;
 mod keys;
 mod page_json;
+pub mod passwords;
 
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 pub use page_json::{from_page_json, replace_lone_surrogates};
@@ -145,6 +146,9 @@ pub enum Capability {
     /// Read what one request sent and got back besides the response body
     /// ([`Context::request_details`]).
     RequestDetails,
+    /// List a page's scripts and read their source ([`Context::scripts`]),
+    /// with the same limit as [`Capability::Console`].
+    Scripts,
     /// `chromium.*`: a performance trace of one tab, started and stopped
     /// around an action. Chromium only.
     ChromiumTrace,
@@ -208,6 +212,7 @@ impl Capability {
             Capability::Console => "console",
             Capability::Network => "network",
             Capability::RequestDetails => "request_details",
+            Capability::Scripts => "scripts",
             Capability::ChromiumTrace => "chromium_trace",
             Capability::ChromiumRecord => "chromium_record",
             Capability::Budget => "budget",
@@ -922,6 +927,47 @@ pub struct ScriptPosition {
     pub function: String,
     pub line: u32,
     pub column: u32,
+}
+
+/// Which scripts [`Context::scripts`] returns, and whether with their source:
+/// every script without it when neither field is set.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptQuery {
+    /// Only the script with this id.
+    pub id: Option<String>,
+    /// Only scripts whose source contains this text.
+    pub contains: Option<String>,
+}
+
+/// The scripts of a tab's current page. Nothing in it is redacted, so only
+/// the service may read it, and it has no `Debug`.
+#[derive(Clone)]
+pub struct PageScripts {
+    /// The page's URL.
+    pub url: String,
+    pub scripts: Vec<Script>,
+    /// Scripts the query asked for and the engine could not read: there was
+    /// no time left, or their source is no longer kept.
+    pub unread: usize,
+}
+
+#[derive(Clone)]
+pub struct Script {
+    /// The same on every read of the document, and never another script's.
+    pub id: String,
+    /// The document's for an inline script.
+    pub url: String,
+    pub inline: bool,
+    pub module: bool,
+    /// Where the source starts in what `url` names, from 1. 1:1 for an
+    /// inline script whose place is not known.
+    pub line: u32,
+    pub column: u32,
+    /// In UTF-16 units. `None` when the source is no longer kept.
+    pub size: Option<u64>,
+    /// The source map the script names. It is never loaded.
+    pub source_map: Option<String>,
+    pub source: Option<String>,
 }
 
 /// A response body, cut to the requested size.
@@ -1728,6 +1774,18 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<RequestDetails>> + Send {
         let _ = (tab, request);
         async { Err(EngineError::Unsupported(Capability::RequestDetails)) }
+    }
+
+    /// The scripts of the tab's page that `query` asks for. It neither
+    /// pauses the page nor sends a request, and stops reading at `until`.
+    fn scripts(
+        &self,
+        tab: &TabId,
+        query: &ScriptQuery,
+        until: std::time::Instant,
+    ) -> impl Future<Output = Result<PageScripts>> + Send {
+        let _ = (tab, query, until);
+        async { Err(EngineError::Unsupported(Capability::Scripts)) }
     }
 
     /// The values the tab's password fields held since it opened, for the

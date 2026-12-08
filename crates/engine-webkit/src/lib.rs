@@ -4,6 +4,7 @@
 #![cfg(target_os = "macos")]
 
 mod backstage;
+mod console;
 mod cookies;
 mod dialog;
 mod drag;
@@ -14,17 +15,20 @@ mod markers;
 mod metadata;
 mod navigation;
 mod page;
+mod passwords;
 mod picker;
 mod pointer;
+mod records;
 mod sign_in;
 mod unthrottle;
 mod upload;
 
 use base64::Engine as _;
+use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Area, Capability, Chord, Context, Described, Dialog, Engine, EngineError, Located,
-    LoginBinding, LoginField, MarkerPlacement, MarkerTarget, PageSnapshot, Result, Screenshot,
-    SelectedOption, TabEvent, TabId, TabInfo, UploadFile,
+    Area, Capability, Chord, ConsoleMessage, Context, Described, Dialog, Engine, EngineError,
+    Located, LoginBinding, LoginField, MarkerPlacement, MarkerTarget, PageSnapshot, Recorded,
+    Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo, UploadFile,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -38,10 +42,12 @@ use navigation::Navigation;
 use page::Action;
 
 pub use backstage::Backstage;
+pub use console::CONSOLE_KEPT;
 pub use cookies::{SameSite, StoreCookie, read_cookies, write_cookies};
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 pub use page::{CapturedElement, CapturedShot};
 pub use pointer::{Mouse, Placement};
+pub use records::TabRecords;
 pub use sign_in::{Filled, LoginEvent, LoginForm, Password, SavedLogins, SignIn, fill_login};
 pub use unthrottle::{HiddenThrottling, hidden_throttling};
 pub use upload::UploadMeta;
@@ -91,6 +97,7 @@ impl WebKitEngine {
         Capability::Locate,
         Capability::Describe,
         Capability::Dialogs,
+        Capability::Console,
     ];
 }
 
@@ -570,26 +577,37 @@ impl WebKitContext {
     }
 
     /// Disposes of a native view whose hosted tab still exists. Any active
-    /// pick emits its cancellation before the native view goes away.
-    pub async fn close_tab_for_sleep(&self, tab: &TabId) -> Result<()> {
+    /// pick emits its cancellation before the native view goes away. Returns
+    /// what the tab recorded until then, and the passwords to hide once it is
+    /// loaded again ([`Self::restore_passwords`]).
+    pub async fn close_tab_for_sleep(&self, tab: &TabId) -> Result<(TabRecords, Passwords)> {
         self.bindings.lock().unwrap().forget_tab(tab);
-        lifecycle::close_tab(self.id, tab, true).await
+        let closed = lifecycle::close_for_sleep(self.id, tab).await?;
+        let passwords = closed.passwords.clone();
+        Ok((closed.hidden(), passwords))
+    }
+
+    /// Hides `earlier` in what `tab` records, besides what its fields hold.
+    pub async fn restore_passwords(&self, tab: &TabId, earlier: Passwords) -> Result<()> {
+        lifecycle::restore_passwords(self.id, tab, earlier).await
     }
 
     /// Close an idle view only if it still shows the captured revision,
     /// is detached and has no playing media. The predicate runs on AppKit
-    /// immediately before closing, with the latest committed URL.
+    /// immediately before closing, with the latest committed URL. Returns the
+    /// closed tab's last metadata and what [`Self::close_tab_for_sleep`] does.
     pub async fn close_idle_tab(
         &self,
         tab: &TabId,
         revision: u64,
         eligible: impl FnOnce(&str) -> bool + Send + 'static,
-    ) -> Result<Option<TabMetadata>> {
-        let closed = lifecycle::close_idle_tab(self.id, tab, revision, eligible).await;
-        if matches!(closed, Ok(Some(_))) {
+    ) -> Result<Option<(TabMetadata, (TabRecords, Passwords))>> {
+        let closed = lifecycle::close_idle_tab(self.id, tab, revision, eligible).await?;
+        Ok(closed.map(|(metadata, records)| {
             self.bindings.lock().unwrap().forget_tab(tab);
-        }
-        closed
+            let passwords = records.passwords.clone();
+            (metadata, (records.hidden(), passwords))
+        }))
     }
 
     /// Gets an open tab's view on the AppKit thread so the host can size it,
@@ -623,7 +641,7 @@ impl Context for WebKitContext {
 
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
         self.bindings.lock().unwrap().forget_tab(tab);
-        lifecycle::close_tab(self.id, tab, false).await
+        lifecycle::close_tab(self.id, tab).await
     }
 
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
@@ -1130,6 +1148,14 @@ impl Context for WebKitContext {
             page::find_anchor(view, delegate.clone(), &anchor, reply);
         })
         .await
+    }
+
+    async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {
+        let records = lifecycle::records(self.id, tab).await?;
+        Ok(Recorded {
+            entries: records.hidden().console,
+            missed_events: false,
+        })
     }
 
     async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<Located>> {

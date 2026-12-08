@@ -8,13 +8,12 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use clast_browser_engine::{
     ConsoleMessage, Level, NetworkRequest, Recorded, RequestDetails, RequestStep, ScriptPosition,
-    SentBody,
+    SentBody, passwords::Passwords,
 };
 use serde_json::Value;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::cdp::Event;
-use crate::passwords::Passwords;
 
 /// Entries kept per list and tab.
 const MAX_ENTRIES: usize = 1000;
@@ -64,6 +63,16 @@ impl Log {
             .rev()
             .find(|r| r.id == id)
             .map(|r| r.url.clone())
+    }
+
+    /// The latest request to `url`.
+    pub fn latest_to(&self, url: &str) -> Option<&NetworkRequest> {
+        self.requests.iter().rev().find(|r| r.url == url)
+    }
+
+    /// No request the tab made is missing from the list.
+    pub fn has_all_requests(&self) -> bool {
+        self.requests.len() < MAX_ENTRIES && !self.missed
     }
 
     /// Everything kept about the request with this id.
