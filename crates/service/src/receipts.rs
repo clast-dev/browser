@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use clast_browser_engine::TrafficPoint;
 use clast_browser_protocol::{
     ErrorBody, ErrorCode, MAX_ACTION_ID, MAX_RECEIPTS, Op, RECEIPT_TTL_MS, Receipt, ReceiptState,
     Reply,
@@ -35,6 +36,8 @@ impl Default for Limits {
 struct Held {
     received: Instant,
     receipt: Receipt,
+    /// The tab the call ran in, and its traffic just before.
+    started: Option<(String, TrafficPoint)>,
 }
 
 /// One workspace's receipts. None is evicted before its time: a full
@@ -94,6 +97,7 @@ impl Receipts {
             Held {
                 received: now,
                 receipt,
+                started: None,
             },
         );
         Ok(Pending {
@@ -121,6 +125,39 @@ impl Receipts {
                 tab: None,
             });
         Ok(Reply::Receipt(receipt))
+    }
+
+    /// `action` runs in `tab`, whose traffic was at `point` just before.
+    pub(crate) fn starts(&self, action: &str, tab: String, point: TrafficPoint) {
+        if let Some(h) = lock(&self.held).get_mut(action) {
+            h.started = Some((tab, point));
+        }
+    }
+
+    /// Where `tab`'s traffic was before `action` ran there or opened it.
+    pub(crate) fn started(
+        &self,
+        action: &str,
+        tab: &str,
+        limits: Limits,
+    ) -> Result<TrafficPoint, ErrorBody> {
+        check_id(action)?;
+        let held = lock(&self.held);
+        let found = held.get(action).filter(|h| {
+            h.receipt.state == ReceiptState::Running || h.received.elapsed() < limits.ttl
+        });
+        let why = match found {
+            None => "has no receipt: it never ran, or is too long ago",
+            Some(h) => match &h.started {
+                Some((t, point)) if t == tab => return Ok(*point),
+                Some(_) => "ran in another tab",
+                None => "did not run in this tab",
+            },
+        };
+        Err(ErrorBody {
+            code: ErrorCode::UnknownCursor,
+            message: format!("action {action} {why}; call network without since for a cursor"),
+        })
     }
 }
 

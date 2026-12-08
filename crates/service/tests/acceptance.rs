@@ -3467,7 +3467,16 @@ async fn the_browser_sleeps_once_no_tab_is_loaded_and_keeps_its_tabs() {
     .await;
     let (mut ws, mut events) = service.subscribed().await;
     let url = format!("{base}/counter.html");
+    let opened = clast_browser_sdk::new_action_id();
+    ws.set_action(&opened);
     let tab = ws.open_tab(Some(&url)).await.unwrap();
+    let since = |point| NetworkFilter {
+        since: Some(point),
+        ..Default::default()
+    };
+    let log = ws.network(&tab, since(&opened)).await.unwrap();
+    assert!(log.requests.iter().any(|r| r.url == url), "{log:?}");
+    let cursor = log.cursor.unwrap();
     // A tab closed before the sleep keeps its id retired after it.
     let closed = ws.open_tab(None).await.unwrap();
     ws.close_tab(&closed).await.unwrap();
@@ -3498,6 +3507,11 @@ async fn the_browser_sleeps_once_no_tab_is_loaded_and_keeps_its_tabs() {
         })
     );
     assert_eq!(service.browsers().len(), 1);
+    // Its record of requests started over, so no earlier point is in it.
+    for point in [&opened, &cursor] {
+        let refused = ws.network(&tab, since(point)).await.unwrap_err();
+        assert_eq!(refused.code(), Some(ErrorCode::UnknownCursor), "{refused}");
+    }
 
     // A tab opened after the sleep never takes the adopted one's id, and
     // the stream never heard the tab end.

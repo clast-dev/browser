@@ -294,6 +294,7 @@ impl Redactor {
             Reply::Network(log) => log.requests.iter_mut().for_each(|r| {
                 crate::traffic::each_listed(r, &mut |s| self.str(s));
             }),
+            Reply::NetworkMessages(m) => crate::traffic::each_message(m, &mut |s| self.str(s)),
             Reply::ResponseBody(body) => body.text.iter_mut().for_each(|t| self.untrusted(t)),
             Reply::RequestDetails(d) => crate::traffic::each_string(d, &mut |s| self.str(s)),
             _ => {}
@@ -906,8 +907,13 @@ mod tests {
                     status: None,
                     mime_type: None,
                     failure: None,
+                    script: None,
+                    messages: None,
                 }],
                 missed_events: false,
+                cursor: None,
+                dropped: 0,
+                navigated: false,
             })
         };
         let url = |r: Result<Reply, ErrorBody>| match r {
