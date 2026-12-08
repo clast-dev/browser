@@ -1544,8 +1544,9 @@ the same credential redaction as cross-origin destinations.
   requests started before the next recorded action in that tab. Background
   requests can fall in the same interval.
 - Structural document selectors from `inspect` and workflows carry current
-  match counts, including zero. Word-like test IDs can appear. Attribute
-  values such as titles, link targets and input values are withheld.
+  match counts, including zero. A workflow selector belongs to the origin
+  where its step ran. Word-like test IDs can appear. Attribute values such as
+  titles, link targets and input values are withheld.
 
 The brief reads recent evidence from up to eight tabs opened by the asking
 session. Requesting a brief for a tab used by another caller returns

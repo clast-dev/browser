@@ -2711,6 +2711,49 @@ async fn site_brief_password_evidence_stops_at_tab_ownership_boundary() {
 }
 
 #[tokio::test]
+async fn site_brief_attributes_workflow_selectors_to_each_steps_origin() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let tab = sdk
+        .open_tab(Some(&shop.url("/workflow-departure")))
+        .await
+        .unwrap();
+    let steps: Vec<clast_browser_sdk::WorkflowStep> = serde_json::from_value(json!([
+        {"step":"assert","visible":{"selector":"#departure"}},
+        {"step":"click","selector":"#nextsite"},
+        {"step":"wait","visible":{"selector":"#arrival"}},
+        {"step":"wait","gone":{"selector":"#absent"}},
+        {"step":"assert","visible":{"selector":"#optional"},"optional":true}
+    ]))
+    .unwrap();
+    let report = sdk.workflow(&tab, steps).await.unwrap();
+    assert_eq!(report.passed, 4, "{report:?}");
+    assert_eq!(report.skipped.len(), 1, "{report:?}");
+    assert_eq!(
+        report.url.as_deref(),
+        Some(shop.peer_url("/workflow-arrival").as_str())
+    );
+
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let elements: Vec<_> = brief
+        .elements
+        .iter()
+        .map(|e| (e.selector.as_str(), e.matches))
+        .collect();
+    assert_eq!(elements, [("#arrival", 1), ("#absent", 0)]);
+    sdk.back(&tab).await.unwrap();
+    wait_for_brief_tab(&mut sdk, &tab, "/workflow-departure").await;
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let elements: Vec<_> = brief
+        .elements
+        .iter()
+        .map(|e| (e.selector.as_str(), e.matches))
+        .collect();
+    assert_eq!(elements, [("#departure", 1), ("#nextsite", 1)]);
+}
+
+#[tokio::test]
 async fn site_brief_keeps_actions_without_requests_after_a_redirected_open() {
     let browser = browser().await;
     let shop = shop::Shop::start().await;

@@ -15,8 +15,7 @@ use clast_browser_engine::{
 };
 use clast_browser_protocol::{
     BriefAction, BriefElement, BriefEndpoint, BriefGap as Gap, BriefSource, ElementPlace,
-    ErrorBody, ErrorCode, Event, FindBy, Inspected, Op, Reply, SiteBrief, Target, WorkflowReport,
-    WorkflowStep,
+    ErrorBody, ErrorCode, Event, FindBy, Inspected, Op, Reply, SiteBrief,
 };
 use url::{Origin, Url};
 
@@ -32,7 +31,7 @@ const MAX_TAB_PAGES: usize = 24;
 const MAX_REQUESTS: usize = 96;
 const MAX_ACTIONS: usize = 24;
 const MAX_SELECTORS: usize = 16;
-const MAX_SELECTOR_BYTES: usize = 80;
+pub(super) const MAX_SELECTOR_BYTES: usize = 80;
 const MAX_ENDPOINTS: usize = 48;
 const MAX_SCRIPT_PATHS: usize = 32;
 const MAX_SCRIPT_BYTES: usize = 256 << 10;
@@ -343,28 +342,15 @@ impl Observations {
         }
     }
 
-    pub(crate) fn workflow(
-        &mut self,
-        client: &str,
-        report: &WorkflowReport,
-        selectors: Vec<(u32, String)>,
-    ) {
+    pub(crate) fn workflow(&mut self, client: &str, selectors: Vec<crate::workflow::SelectorUse>) {
         let Some(tab) = self.unmixed_tab(client) else {
             return;
         };
-        let Some(url) = report.url.as_deref().and_then(parse_url) else {
-            return;
-        };
-        let origin = url.origin().ascii_serialization();
-        for (step, css) in selectors {
-            if !report.not_executed.contains(&step)
-                && !report.skipped.iter().any(|s| s.step == step)
-                && report
-                    .failed
-                    .as_ref()
-                    .is_none_or(|failed| failed.step != step)
-            {
-                tab.selector(&origin, &css);
+        for used in selectors {
+            if let Some(url) = used.url.as_deref().and_then(parse_url) {
+                tab.selector(&url.origin().ascii_serialization(), &used.css);
+            } else {
+                tab.selectors_omitted += 1;
             }
         }
     }
@@ -445,23 +431,6 @@ impl ObservedTab {
         }
         self.selectors.push((origin.to_owned(), css.to_owned()));
     }
-}
-
-pub(crate) fn workflow_selectors(steps: &mut [WorkflowStep]) -> Vec<(u32, String)> {
-    (1..)
-        .zip(steps)
-        .filter_map(|(i, step)| {
-            let Target::Selector(css) = crate::saved::target_mut(&mut step.step)? else {
-                return None;
-            };
-            let bounded = if css.len() <= MAX_SELECTOR_BYTES {
-                css.clone()
-            } else {
-                String::new()
-            };
-            Some((i, bounded))
-        })
-        .collect()
 }
 
 impl<E: Engine> Service<E> {

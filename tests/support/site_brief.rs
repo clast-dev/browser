@@ -242,6 +242,14 @@ fn answer(
             String::new(),
             "<title>Another caller's tab</title>".into(),
         ),
+        "/workflow-departure" => (
+            "200 OK", "text/html", String::new(),
+            format!("<p id='departure'>Departure</p><a id='nextsite' href='http://{peer}/workflow-arrival'>Go</a>"),
+        ),
+        "/workflow-arrival" => (
+            "200 OK", "text/html", String::new(),
+            "<p id='arrival'>Arrival</p>".into(),
+        ),
         _ => ("404 Not Found", "text/plain", String::new(), String::new()),
     }
 }
