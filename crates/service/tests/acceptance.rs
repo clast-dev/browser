@@ -5588,8 +5588,15 @@ async fn a_takeover_mid_drag_releases_the_button_and_interrupts_the_drag() {
         .unwrap()
         .expect_err("the takeover stopped the drag");
     assert_eq!(err.code(), Some(ErrorCode::Interrupted), "{err}");
-    // The button went up before the person's lease: the page drew the
-    // rectangle the drag got to, from a trusted release.
+    // The release went out before the person's lease, but the page may still
+    // have it queued behind the drag's last move, and a snapshot does not wait
+    // for queued input (#267). The person's own move does: it comes after it.
+    let hover = Gesture::Hover { x: 0.5, y: 0.9 };
+    person
+        .pointer(&tab, &board, hover, Origin::Content, Unit::Frac)
+        .await
+        .unwrap();
+    // The page drew the rectangle the drag got to, from a trusted release.
     let log = pointer_log(&mut person, &tab).await;
     assert!(
         log.starts_with("rect ") && log.contains(" trusted"),
@@ -6850,7 +6857,7 @@ async fn a_dialog_defers_the_hand_back_cancel_without_dropping_it() {
     let (mut agent, session) = agent_session(&mut owner, &service).await;
     let page = "data:text/html,<body style='margin:0'><input aria-label=Field \
                 style='position:absolute;left:20px;top:40px;width:200px;height:30px' \
-                oninput=\"if(this.value.endsWith('^'))setTimeout(()=>alert('hold'),50)\">";
+                onmousemove=\"if(this.value.endsWith('^'))alert('hold')\">";
     let tab = agent.open_tab(Some(page)).await.unwrap();
     let mut driver = Client::connect(&service.socket, &service.owner_token())
         .await
@@ -6869,8 +6876,15 @@ async fn a_dialog_defers_the_hand_back_cancel_without_dropping_it() {
     ] {
         driver.drive(&session, &tab, input).await.unwrap();
     }
-    // The alert opens while the composition shows; Hand back meanwhile.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A later pointer move opens the alert while the composition shows, so
+    // it never opens during the composing call (#266); Hand back meanwhile.
+    let hover = DriveInput::Move {
+        x: 130.0,
+        y: 55.0,
+        pressed: false,
+    };
+    let opened = driver.drive(&session, &tab, hover).await.unwrap_err();
+    assert_eq!(opened.code(), Some(ErrorCode::DialogOpen), "{opened:?}");
     driver.drive_end(&session, &tab).await.unwrap();
     // Answering proves the dialog was open through the hand back.
     agent.answer_dialog(&tab, true, None).await.unwrap();
