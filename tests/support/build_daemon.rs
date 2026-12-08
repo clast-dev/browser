@@ -1,10 +1,47 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
-/// Builds `clast-browserd` from this checkout and returns its path. Cargo
-/// does not expose `CARGO_BIN_EXE` for a sibling package, so a test of
-/// another crate (`cargo test -p clast-browser-cli`) builds it here.
+/// Builds `clast-browserd` from this checkout, once per test binary, and
+/// returns the path of a copy that later builds leave alone. Cargo does not
+/// expose `CARGO_BIN_EXE` for a sibling package, so a test of another crate
+/// (`cargo test -p clast-browser-cli`) builds it here.
+///
+/// On macOS every `cargo build` removes and recreates the binary, also when
+/// nothing changed. The copy is only ever replaced by a rename, so two test
+/// binaries that run at once in one checkout never find it missing.
 pub fn build_daemon() -> PathBuf {
+    static DAEMON: OnceLock<PathBuf> = OnceLock::new();
+    DAEMON
+        .get_or_init(|| {
+            // A build in another process can remove the binary before it is
+            // linked; building again brings it back.
+            for _ in 0..10 {
+                match keep(&cargo_build()) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    kept => return kept.unwrap(),
+                }
+            }
+            panic!("other builds kept removing the daemon binary");
+        })
+        .clone()
+}
+
+/// Links `built` to a name Cargo does not write, in the same directory: the
+/// daemon looks for the Mac app beside itself.
+fn keep(built: &Path) -> std::io::Result<PathBuf> {
+    let kept = built.with_file_name("clast-browserd-for-tests");
+    let new = built.with_file_name(format!("clast-browserd-for-tests.{}", std::process::id()));
+    let _ = std::fs::remove_file(&new);
+    std::fs::hard_link(built, &new)?;
+    std::fs::rename(&new, &kept)?;
+    // Renaming onto a link to the same file does nothing and leaves `new`.
+    let _ = std::fs::remove_file(&new);
+    Ok(kept)
+}
+
+/// Builds the daemon and returns the path Cargo reports.
+pub fn cargo_build() -> PathBuf {
     let output = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([

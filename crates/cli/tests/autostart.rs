@@ -90,6 +90,18 @@ fn starts(state: &Path, how: &str) -> usize {
         .count()
 }
 
+/// On macOS a build replaces the binary even when nothing changed.
+#[test]
+fn a_later_build_leaves_the_daemon_under_test_in_place() {
+    use std::os::unix::fs::MetadataExt;
+
+    let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
+    let daemon = build::build_daemon();
+    let before = inode(&daemon);
+    build::cargo_build();
+    assert_eq!(inode(&daemon), before);
+}
+
 #[tokio::test]
 async fn a_cli_call_starts_the_service_over_a_stale_socket_and_it_exits_when_unused() {
     let daemon = build::build_daemon();
