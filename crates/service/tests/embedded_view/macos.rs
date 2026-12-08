@@ -265,6 +265,17 @@ pub(super) fn run() {
         clients.app.close_tab(&tab).await.unwrap();
     });
     println!("sdk_console_reads_the_hosted_view passed");
+    let tab = drive(
+        &runtime,
+        clients.app.open_tab(Some(&fixture_page("dialogs.html"))),
+    )
+    .unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(
+        &runtime,
+        a_dialog_before_the_input_refuses_the_click(&mut clients, &tab),
+    );
+    println!("a_dialog_before_the_input_refuses_the_click passed");
     drive(
         &runtime,
         a_hosted_open_onto_a_dialog_keeps_the_tab(&mut clients),
@@ -836,6 +847,59 @@ async fn sdk_console_reads_the_hosted_view(clients: &mut Clients, tab: &Tab, see
     let last = &warnings[warnings.len() - 1];
     assert_eq!(last.level, Level::Error);
     assert!(last.text.text.contains("Error: rejected"), "{last:?}");
+}
+
+/// The page's timer opens a dialog while the agent cursor moves to the
+/// button: the click never runs, and is not reported as done.
+async fn a_dialog_before_the_input_refuses_the_click(clients: &mut Clients, tab: &Tab) {
+    let agent = &mut clients.agent;
+    let snapshot = agent.snapshot(tab).await.unwrap().content.text;
+    let button = |name: &str| {
+        snapshot
+            .lines()
+            .find(|line| line.contains(&format!("button \"{name}\"")))
+            .and_then(|line| line.split_once("[ref="))
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(r, _)| r.to_owned())
+            .unwrap_or_else(|| panic!("no {name} button: {snapshot}"))
+    };
+    // On a busy machine the timer can fire before the click reaches the app,
+    // or after it ran: neither tells, so the race is run again.
+    let mut ran = 0;
+    for _ in 0..10 {
+        agent.click(tab, &button("Later")).await.unwrap();
+        let action = clast_browser_sdk::new_action_id();
+        agent.set_action(action.clone());
+        let clicked = agent.click(tab, &button("Count")).await;
+        let receipt = agent.receipt(&action).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Err(e) = agent.answer_dialog(tab, true, None).await {
+            assert_eq!(e.code(), Some(ErrorCode::NoDialog), "{e}");
+            assert!(tokio::time::Instant::now() < deadline, "no dialog");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let Err(refused) = clicked else {
+            ran += 1;
+            continue;
+        };
+        assert!(
+            matches!(refused, clast_browser_sdk::Error::Service(_)),
+            "the click never ran: {refused:?}"
+        );
+        assert_eq!(refused.code(), Some(ErrorCode::DialogOpen), "{refused}");
+        assert_eq!(
+            receipt.state,
+            clast_browser_sdk::ReceiptState::Failed,
+            "{receipt:?}"
+        );
+        let after = agent.snapshot(tab).await.unwrap().content.text;
+        assert!(!after.contains(&format!("count {}", ran + 1)), "{after}");
+        if !receipt.before_dispatch {
+            clients.app.close_tab(tab).await.unwrap();
+            return;
+        }
+    }
+    panic!("no dialog opened between the click's arrival and its input");
 }
 
 /// #957: a page that alerts while it loads opens, as on Chromium: the tab

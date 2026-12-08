@@ -23,7 +23,7 @@ use tokio::sync::{broadcast, oneshot};
 use crate::{
     StoreId, TabRecords, WebKitContext,
     console::ConsoleHandler,
-    dialog::{self, DialogDelegate, Shown},
+    dialog::{self, DialogDelegate, Shown, Start},
     metadata::{Metadata, TabMetadata},
     navigation::{Navigation, NavigationDelegate},
     passwords::PasswordHandler,
@@ -346,11 +346,13 @@ pub(super) async fn with_tab<T: Send + 'static>(
 /// [`with_tab`] for work the tab's page must answer: while a dialog blocks
 /// the page it fails with [`EngineError::DialogOpen`], checked on AppKit
 /// right before `work` would run. `blocked` runs on the view instead, for
-/// state that must not outlive the refusal, such as a held button.
+/// state that must not outlive the refusal, such as a held button. `work`
+/// does not run once the caller took `start`.
 pub(super) async fn on_page<T: Send + 'static>(
     id: u64,
     tab: &TabId,
     operation: &'static str,
+    start: Start,
     blocked: impl FnOnce(&WKWebView) + Send + 'static,
     work: impl FnOnce(&WKWebView, &Retained<NavigationDelegate>, oneshot::Sender<Result<T>>)
     + Send
@@ -361,7 +363,9 @@ pub(super) async fn on_page<T: Send + 'static>(
         tab,
         operation,
         move |tab, reply| match dialog::refuse_open(tab.dialogs.current()) {
-            Ok(()) => work(&tab.view, &tab.delegate, reply),
+            Ok(()) if start.take() => work(&tab.view, &tab.delegate, reply),
+            // A dialog, answered by now, ended the call.
+            Ok(()) => {}
             Err(error) => {
                 blocked(&tab.view);
                 let _ = reply.send(Err(error));
@@ -744,8 +748,9 @@ impl Drop for CancelNavigation {
 }
 
 /// Fails with [`EngineError::DialogOpen`] while the tab's page has a
-/// dialog open, and with [`EngineError::DialogOpened`] when the page opens
-/// one before its load finishes; the load is left running then.
+/// dialog open or opens one before the load begins, and with
+/// [`EngineError::DialogOpened`] when the page opens one before its load
+/// finishes; the load is left running then.
 pub(super) async fn navigate(
     id: u64,
     tab: &TabId,
@@ -764,13 +769,17 @@ pub(super) async fn navigate(
     let probe_ticket = ticket.clone();
     let probe_tab = tab.clone();
     let tab = tab.clone();
+    let start = Start::default();
+    let begin = start.clone();
     let done = with_context(id, name, move |_, context, reply| {
         let started = context.tab(&tab, include_opening).and_then(|tab| {
             dialog::refuse_open(tab.dialogs.current())?;
             Ok(tab)
         });
         match started {
-            Ok(tab) => tab.delegate.start(&tab.view, operation, ticket, reply),
+            Ok(tab) if begin.take() => tab.delegate.start(&tab.view, operation, ticket, reply),
+            // A dialog, answered by now, ended the call.
+            Ok(_) => {}
             Err(error) => {
                 let _ = reply.send(Err(error));
             }
@@ -786,7 +795,7 @@ pub(super) async fn navigate(
             done.await
         }
     };
-    let result = dialog::unless_open(shown, done).await;
+    let result = dialog::unless_open(shown, start, done).await;
     if !matches!(result, Err(EngineError::Timeout(_))) {
         cancel.ticket = None;
     }

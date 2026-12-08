@@ -301,8 +301,9 @@ impl WebKitContext {
         self.dialogs.lock().unwrap().get(tab).cloned()
     }
 
-    /// [`lifecycle::on_page`], ending with [`EngineError::DialogOpened`]
-    /// as soon as the page opens a dialog while `work` runs.
+    /// [`lifecycle::on_page`], ending as soon as the page opens a dialog:
+    /// with [`EngineError::DialogOpened`] once `work` began, and with
+    /// [`EngineError::DialogOpen`] before it, when `work` never runs.
     async fn on_page<T: Send + 'static>(
         &self,
         tab: &TabId,
@@ -314,8 +315,9 @@ impl WebKitContext {
         ) + Send
         + 'static,
     ) -> Result<T> {
-        let page = lifecycle::on_page(self.id, tab, operation, |_| {}, work);
-        dialog::unless_open(self.shown(tab), page).await
+        let start = dialog::Start::default();
+        let page = lifecycle::on_page(self.id, tab, operation, start.clone(), |_| {}, work);
+        dialog::unless_open(self.shown(tab), start, page).await
     }
 
     /// [`Self::on_page`] for an agent's text input: the sign-in script marks
@@ -367,9 +369,14 @@ impl WebKitContext {
         ) + Send
         + 'static,
     ) -> Result<T> {
-        let page = lifecycle::on_page(self.id, tab, operation, pointer::forget, work);
-        let released = dialog::until_opened(self.shown(tab), page).await;
-        if matches!(released, Err(EngineError::DialogOpened(_))) {
+        let start = dialog::Start::default();
+        let forget = pointer::forget;
+        let page = lifecycle::on_page(self.id, tab, operation, start.clone(), forget, work);
+        let released = dialog::until_opened(self.shown(tab), start, page).await;
+        if matches!(
+            released,
+            Err(EngineError::DialogOpened(_) | EngineError::DialogOpen(_))
+        ) {
             // The release may not have reached AppKit before the dialog
             // ended it, so the hold goes on its own.
             lifecycle::on_view(self.id, tab, pointer::forget);

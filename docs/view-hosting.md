@@ -479,6 +479,10 @@ service tab IDs to the in-process WebKit views.
   it" (the call ran, and the agent gets a `dialog_open` result) only when the
   `dialog_opened` event arrived while the call was in flight; if a dialog was
   already open before the call, the same error is a refusal and nothing ran.
+  A dialog the page opens on its own can also come between the call and its
+  input: the host then answers with `refused: true` (`HostSender::refuse`),
+  and the service takes it as a refusal. A service from before `refused`
+  ignores it; a host from before it is read by the event's timing alone.
   A page that opens a dialog while it loads, in answer to `open_tab` or to
   the reopen on a replacement host, is the same: the host reports
   `dialog_opened`, then answers the open with `dialog_open`; the open

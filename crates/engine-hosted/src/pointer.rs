@@ -256,6 +256,8 @@ impl HostedContext {
             EngineError::HostUnavailable(why) => EngineError::OutcomeUnknown(format!(
                 "{why}; an earlier event of this gesture reached the page"
             )),
+            // The dialog refused this event, not the gesture.
+            EngineError::DialogOpen(dialog) => EngineError::DialogOpened(dialog),
             e => e,
         })
     }
@@ -800,6 +802,32 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The host refuses the second move for a dialog: the press and the
+    /// first move ran, so the drag as a whole was not refused.
+    #[tokio::test]
+    async fn a_dialog_that_refuses_a_later_event_ends_a_gesture_that_ran() {
+        let (ctx, mut session, tab, r) = with_tab().await;
+        let drag = drag_to_first_move(&ctx, &mut session, &tab, &r).await;
+        answer(&mut session, done()).await;
+        answer(&mut session, placed(vec![])).await;
+        let step = session.next_call().await.unwrap();
+        assert!(step.begin().is_some());
+        let dialog = wire::HostDialog {
+            kind: wire::DialogKind::Alert,
+            message: "hi".into(),
+            default_prompt: None,
+            url: None,
+        };
+        session.event(&tab.0, wire::HostEvent::DialogOpened { dialog });
+        let refused = error(wire::ErrorCode::DialogOpen, "open");
+        session.answer(step.id, 1, true, refused);
+        let ended = drag.await.unwrap();
+        assert!(
+            matches!(ended, Err(EngineError::DialogOpened(_))),
+            "{ended:?}"
+        );
     }
 
     #[tokio::test]

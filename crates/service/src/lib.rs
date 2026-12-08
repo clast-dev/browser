@@ -2032,8 +2032,9 @@ impl<E: Engine> Service<E> {
                             Ok(ClientMessage::HostReply {
                                 id,
                                 revision,
+                                refused,
                                 outcome,
-                            }) => session.reply(id, revision, outcome),
+                            }) => session.answer(id, revision, refused, outcome),
                             Ok(ClientMessage::HostEvent { tab, event }) => {
                                 session.event(&tab, event);
                             }
