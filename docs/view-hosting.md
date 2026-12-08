@@ -504,10 +504,14 @@ service tab IDs to the in-process WebKit views.
   prompt shows; `text` is ignored for other dialogs and when dismissing. A
   host with no dialog open answers `no_dialog`. `AppKitHost` declares
   `dialogs` and reports `alert`, `confirm` and `prompt`, not `beforeunload`.
-- `AppKitHost` declares `select_tab` (#813). Input (click, type, press,
-  fill, select_option, paste, upload) to a view in no window answers `view_not_mounted`, checked on
-  AppKit right before the input, and the service refuses input to a
-  sleeping tab the same way instead of waking it. An agent's `select_tab`
+- `AppKitHost` declares `select_tab` (#813). Input to a view in no window
+  first parks it in a backstage window of the engine's own
+  (`park_for_input`, #189), on AppKit right before the input. The view keeps
+  its size and stays there until the app mounts it, it sleeps or it closes.
+  A view no agent acts in stays detached, where WebKit throttles it. Call
+  `set_page_area` with the size you mount tabs at, so a tab opened in the
+  background starts at it. The service answers input to a sleeping tab with
+  `view_not_mounted` instead of waking it. An agent's `select_tab`
   arrives as `Select(tab)`: show the tab and mount its view without
   activating the app or moving keyboard focus. The call answers once the
   view is in a window and fails with `view_not_mounted` after 5 seconds; an

@@ -1004,7 +1004,25 @@ impl HostedViews {
                 "the call expired before it ran".into(),
             ));
         }
-        let aimed = self.aim_ref_cursor(call, page, mark).await;
+        // Agents also act in tabs the app does not show. Those leave the
+        // cursor, which the window has one of, to the tab on screen.
+        let cursor = matches!(
+            &call.call,
+            HostOp::Click { .. }
+                | HostOp::Type { .. }
+                | HostOp::Press { .. }
+                | HostOp::Fill { .. }
+                | HostOp::SelectOption { .. }
+                | HostOp::Paste { .. }
+                | HostOp::Upload { .. }
+                | HostOp::Place { .. }
+                | HostOp::Mouse { .. }
+        ) && ctx.in_window(page).await?;
+        let aimed = if cursor {
+            self.aim_ref_cursor(call, page, mark).await
+        } else {
+            None
+        };
         if call.expired() {
             return Err(EngineError::HostUnavailable(
                 "the call expired before it ran".into(),
@@ -1174,7 +1192,7 @@ impl HostedViews {
                     .place(page, r#ref, points.clone(), *border, *frac, *scroll)
                     .await?;
                 // The pointer goes to the first point next.
-                if let Some(first) = placed.points.first() {
+                if let Some(first) = placed.points.first().filter(|_| cursor) {
                     let aim = Pointer::Aim(*first, placed.frame.rect);
                     self.cursor.show(mark, &call.tab, page, aim);
                 }
@@ -1192,7 +1210,9 @@ impl HostedViews {
                 // the check above. A release carries no revision and always goes.
                 let revision = call.revision.and_then(|r| r.checked_sub(tab.base));
                 ctx.mouse_in(page, mouse(*event), revision).await?;
-                self.cursor.show(mark, &call.tab, page, pointer(*event));
+                if cursor {
+                    self.cursor.show(mark, &call.tab, page, pointer(*event));
+                }
                 HostResult::Done
             }
             HostOp::BindLogin { r#ref } => {

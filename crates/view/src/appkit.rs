@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use clast_browser_engine::{Capability, Engine, TabId};
 use clast_browser_engine_webkit::{
     Backstage, LoginEvent, LoginForm, SavedLogins, SignIn, StoreId, WebKitEngine, fill_login,
-    inspector, persistent_stores,
+    inspector, off_screen, persistent_stores,
 };
 use clast_browser_sdk::{Tab, host::Host};
 use objc2::rc::Retained;
@@ -159,9 +159,9 @@ impl AppKitHost {
                 None => engine.create_context().await,
             }
             .map_err(engine_error)?;
-            // The app shows one tab at a time; input to the others, which
-            // are detached, would change a page the person cannot see.
-            context.require_window_for_input();
+            // The app shows one tab at a time; the others are detached, and
+            // agents work in them while the person looks at another.
+            context.park_for_input();
             let declared = declared_capabilities(saved.is_some(), own.is_some());
             if let Some(saved) = saved {
                 context.lend_saved_logins(saved);
@@ -298,6 +298,21 @@ impl AppKitHost {
             }
         });
         Ok(())
+    }
+
+    /// The size of the app's page area, for tabs opened from now on: an
+    /// agent may work in one before the app first mounts it, and mounting
+    /// it then leaves its viewport as it was.
+    pub fn set_page_area(&self, width: f64, height: f64) -> Result<()> {
+        let mtm = MainThreadMarker::new().ok_or(Error::WrongThread)?;
+        let views = self.views.upgrade().ok_or(Error::Disconnected)?;
+        let size = NSSize::new(width, height);
+        views.context.set_page_size(mtm, size).map_err(engine_error)
+    }
+
+    /// When an agent last acted on `tab`; none after it closed.
+    pub fn agent_acted_at(&self, tab: &Tab) -> Option<std::time::Instant> {
+        self.views.upgrade()?.actions.last(&tab.0)
     }
 
     /// The compressed viewport PNG retained for a sleeping tab.
@@ -590,9 +605,12 @@ fn frame(bounds: Bounds) -> Result<NSRect> {
 
 fn require_mounted(view: &NSView, tab: &Tab) -> Result<()> {
     // SAFETY: AppKit owns the superview on the main thread.
-    unsafe { view.superview() }
-        .map(|_| ())
-        .ok_or_else(|| Error::NotMounted(tab.0.clone()))
+    let detached = unsafe { view.superview() }.is_none();
+    // A view parked for an agent's input is not where the app mounted it.
+    if detached || (view.window().is_some() && off_screen(view)) {
+        return Err(Error::NotMounted(tab.0.clone()));
+    }
+    Ok(())
 }
 
 fn set_inspectable(view: &WKWebView, enabled: bool) -> bool {

@@ -100,7 +100,7 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     let engine = WebKitEngine::new(mtm);
     let (context, tab) = run_on_worker(runtime, run_loop, async move {
         let context = engine.create_context().await.unwrap();
-        context.require_window_for_input();
+        context.park_for_input();
         let tab = context
             .open_tab(Some(&fixture_url("pointer.html")))
             .await
@@ -500,10 +500,7 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     let shared = context.clone();
     let tab_id = tab.clone();
     run_on_worker(runtime, run_loop, async move {
-        assert!(matches!(
-            shared.mouse(&tab_id, Mouse::Up(at)).await,
-            Err(EngineError::ViewNotMounted(_))
-        ));
+        shared.mouse(&tab_id, Mouse::Up(at)).await.unwrap();
     });
     parent.addSubview(&view);
     eval(run_loop, &view, "log.textContent = ''; ''");
@@ -511,6 +508,11 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     let tab_id = tab.clone();
     run_on_worker(runtime, run_loop, async move {
         let at = [at[0] + 10.0, at[1] + 10.0];
+        // Back in a window, the released drag does not go on unpressed.
+        assert!(matches!(
+            shared.mouse(&tab_id, Mouse::Move { at, held: true }).await,
+            Err(EngineError::Interrupted(_))
+        ));
         shared
             .mouse(&tab_id, Mouse::Move { at, held: false })
             .await

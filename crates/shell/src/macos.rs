@@ -700,6 +700,11 @@ async fn drive(
                         }
                     }
                     let now = Instant::now();
+                    for tab in session.frame().tabs() {
+                        if let Some(at) = host.agent_acted_at(&tab.tab) {
+                            idle.agent_acted(&tab.tab, at);
+                        }
+                    }
                     let candidates = idle.candidates(session.frame().tabs(), now, pressure);
                     idle.attempted(&candidates, now);
                     let person = endpoint.host_token.as_deref().unwrap_or_default();

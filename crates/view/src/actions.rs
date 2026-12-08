@@ -5,6 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use clast_browser_sdk::ErrorCode;
 use clast_browser_sdk::host::{HostOp, MouseEvent};
@@ -23,10 +24,17 @@ pub struct AgentAction {
     pub count: u32,
 }
 
-/// Each tab's recent agent actions, oldest first.
+/// A tab's recent agent actions, oldest first.
+#[derive(Default)]
+struct Log {
+    actions: VecDeque<AgentAction>,
+    last: Option<Instant>,
+}
+
+/// Each tab's recent agent actions.
 #[derive(Default)]
 pub(crate) struct ActionLog {
-    tabs: Mutex<HashMap<String, VecDeque<AgentAction>>>,
+    tabs: Mutex<HashMap<String, Log>>,
     recorded: AtomicU64,
 }
 
@@ -45,6 +53,8 @@ impl ActionLog {
         let mut tabs = self.tabs.lock().unwrap();
         self.recorded.fetch_add(1, Ordering::Relaxed);
         let log = tabs.entry(tab.to_owned()).or_default();
+        log.last = Some(Instant::now());
+        let log = &mut log.actions;
         if let Some(last) = log.back_mut()
             && last.action == action
             && last.failure == failure
@@ -69,8 +79,13 @@ impl ActionLog {
             .lock()
             .unwrap()
             .get(tab)
-            .map(|log| log.iter().rev().cloned().collect())
+            .map(|log| log.actions.iter().rev().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// When an agent last acted on `tab`.
+    pub(crate) fn last(&self, tab: &str) -> Option<Instant> {
+        self.tabs.lock().unwrap().get(tab)?.last
     }
 
     /// How many actions were recorded in any tab so far.
@@ -193,6 +208,20 @@ mod tests {
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].action, "Upload 2 files");
         assert_eq!(recent[0].failure.as_deref(), Some("not interactable"));
+    }
+
+    #[test]
+    fn a_repeated_action_moves_the_tabs_last_use() {
+        let log = ActionLog::default();
+        assert_eq!(log.last("t1"), None);
+        log.record("t1", &click(), None);
+        let first = log.last("t1").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        log.record("t1", &click(), None);
+        assert!(log.last("t1").unwrap() > first);
+        assert_eq!(log.last("t2"), None);
+        log.forget("t1");
+        assert_eq!(log.last("t1"), None);
     }
 
     #[test]

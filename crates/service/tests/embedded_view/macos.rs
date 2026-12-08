@@ -152,7 +152,7 @@ pub(super) fn run() {
         &runtime,
         embedded_tab_history_works_through_the_sdk(&mut clients),
     );
-    let tab = drive(&runtime, input_needs_a_mounted_view(&mut clients));
+    let tab = drive(&runtime, input_reaches_an_unmounted_view(&mut clients));
     host.mount(&tab, &parent, FRAME).unwrap();
     drive(
         &runtime,
@@ -631,9 +631,8 @@ fn sdk_pick_settles_when_hosted_view_sleeps(
     println!("sdk_pick_settles_when_hosted_view_sleeps passed");
 }
 
-/// #813: the real host refuses input to a view in no window, before
-/// anything reaches the page. Returns the unmounted tab.
-async fn input_needs_a_mounted_view(clients: &mut Clients) -> Tab {
+/// #189: agents act in a tab the app does not show. Returns that tab.
+async fn input_reaches_an_unmounted_view(clients: &mut Clients) -> Tab {
     let tab = clients.app.open_tab(Some(KEYS_PAGE)).await.unwrap();
     let snapshot = clients.agent.snapshot(&tab).await.unwrap().content.text;
     let field = snapshot
@@ -643,17 +642,11 @@ async fn input_needs_a_mounted_view(clients: &mut Clients) -> Tab {
         .and_then(|(_, rest)| rest.split_once(']'))
         .map(|(r, _)| r.to_owned())
         .unwrap_or_else(|| panic!("no Name field: {snapshot}"));
-    for refused in [
-        clients.agent.press(&tab, None, "a").await,
-        clients.agent.fill(&tab, &field, "x").await.map(drop),
-        clients.agent.click(&tab, &field).await,
-    ] {
-        let error = refused.unwrap_err();
-        assert_eq!(error.code(), Some(ErrorCode::ViewNotMounted), "{error}");
-    }
+    clients.agent.click(&tab, &field).await.unwrap();
+    clients.agent.press(&tab, None, "a").await.unwrap();
     let page = clients.agent.snapshot(&tab).await.unwrap().content.text;
-    assert!(!page.contains("true "), "no key reached the page: {page}");
-    println!("input_needs_a_mounted_view passed");
+    assert!(page.contains("true a"), "a trusted key arrived: {page}");
+    println!("input_reaches_an_unmounted_view passed");
     tab
 }
 

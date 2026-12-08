@@ -1316,9 +1316,9 @@ pub enum EngineError {
     /// The page is at another revision than the caller named; nothing ran.
     #[error("stale revision: {0}")]
     StaleRevision(String),
-    /// Input needs the tab's page view on screen and it is detached:
-    /// another tab is shown, or the tab sleeps. Nothing ran.
-    #[error("tab {0} has no view on screen; select it first")]
+    /// The tab sleeps and so has no page view to act in, or the app did not
+    /// show it when asked. Nothing ran.
+    #[error("tab {0} has no live view; take a snapshot to wake it, or select it")]
     ViewNotMounted(String),
     /// A [`Pointer`] on the element behind the ref was refused; the text
     /// says why and names the input path.
