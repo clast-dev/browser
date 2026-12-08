@@ -123,8 +123,8 @@
 				name ? entities[name.toLowerCase()] : character(parseInt(hex ?? decimal, hex ? 16 : 10))
 			)
 	];
-	// Whether `text` holds one of `sought` under up to three encodings.
-	const isEncoded = (text, sought) => {
+	// Whether `text`, with up to three encodings undone, holds a password.
+	const isEncoded = (text) => {
 		// Longer strings are not shown.
 		if (text.length > MAX_STRING || !/[%+\\&]/.test(text)) return false;
 		const views = new Set([text]);
@@ -133,7 +133,7 @@
 		}
 		views.delete(text);
 		return [...views].some(
-			(view) => passwords.includes(view.trim()) || sought.some((password) => view.includes(password))
+			(view) => passwords.includes(view.trim()) || long.some((password) => view.includes(password))
 		);
 	};
 	// What is left of `text` around the passwords in it. They are looked for in
@@ -160,12 +160,10 @@
 	const hide = (text) => {
 		if (!passwords.length) return text;
 		if (passwords.includes(text.trim())) return '[secret]';
-		const parts = around(text);
-		// Where an encoded password is in it is not worked out. It may begin
-		// inside one that is not encoded.
-		const absent = long.filter((password) => !text.includes(password));
-		if (isEncoded(text, absent) || isEncoded(parts.join(' '), long)) return '[secret]';
-		return parts.join('[secret]');
+		// Which part of it is encoded is not worked out: a password may begin
+		// inside another one that is not.
+		if (isEncoded(text)) return '[secret]';
+		return around(text).join('[secret]');
 	};
 
 	// The value of a field people fill in, and of a hidden one, is data or a
