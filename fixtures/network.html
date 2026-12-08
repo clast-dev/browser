@@ -1,0 +1,32 @@
+<!doctype html>
+<title>Loading</title>
+<link rel="stylesheet" href="/style.css" />
+<iframe src="/frame"></iframe>
+<!-- A sign-in that puts the password into the URL under a name that does not
+say so. -->
+<form action="/sign-in">
+	<input type="password" name="field7" aria-label="Password" />
+	<button>Sign in</button>
+</form>
+<script>
+	// The document, a subresource, fetch, XHR, a redirect, and three failures:
+	// a status, a refused cross-origin answer and a dropped connection.
+	const settled = (request) => request.catch(() => {});
+	(async () => {
+		await settled(fetch('/api', { method: 'POST', body: 'a=1' }));
+		await new Promise((done) => {
+			const xhr = new XMLHttpRequest();
+			xhr.open('PUT', '/xhr');
+			xhr.onloadend = done;
+			xhr.send('b');
+		});
+		await settled(fetch('/moved'));
+		await settled(fetch('/missing'));
+		await settled(fetch(`http://localhost:${location.port}/no-cors`));
+		await settled(fetch('/dropped', { method: 'POST', body: 'c' }));
+		const sync = new XMLHttpRequest();
+		sync.open('GET', '/missing', false);
+		sync.send();
+		document.title = 'Loaded';
+	})();
+</script>

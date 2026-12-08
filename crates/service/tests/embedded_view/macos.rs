@@ -264,6 +264,8 @@ pub(super) fn run() {
     drive(&runtime, async {
         let asleep = clients.agent.console(&tab, None).await.unwrap().messages;
         assert_eq!(asleep.last().unwrap().text.text, "kept [secret]");
+        let sent = sdk_requests(&mut clients, &tab).await;
+        assert_eq!(sent, [fixture_page("console.html")]);
         clients.agent.snapshot(&tab).await.unwrap();
         sdk_console_reads_the_hosted_view(&mut clients, &tab, asleep.len()).await;
         let awake = clients.agent.console(&tab, None).await.unwrap().messages;
@@ -273,6 +275,7 @@ pub(super) fn run() {
             again.iter().any(|m| m.text.text == "kept [secret]"),
             "{again:?}"
         );
+        assert_eq!(sdk_requests(&mut clients, &tab).await.len(), 2);
         clients.app.close_tab(&tab).await.unwrap();
     });
     println!("sdk_console_reads_the_hosted_view passed");
@@ -872,6 +875,12 @@ async fn sdk_answer_dialog_reaches_the_hosted_view(clients: &mut Clients, tab: &
         .unwrap_err();
     assert_eq!(none.code(), Some(ErrorCode::NoDialog), "{none}");
     clients.app.close_tab(tab).await.unwrap();
+}
+
+/// The addresses the tab asked for.
+async fn sdk_requests(clients: &mut Clients, tab: &Tab) -> Vec<String> {
+    let log = clients.agent.network(tab, Default::default()).await;
+    log.unwrap().requests.into_iter().map(|r| r.url).collect()
 }
 
 /// Waits for the page to finish logging after the first `seen` messages, then
