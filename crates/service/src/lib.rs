@@ -6946,7 +6946,7 @@ pub(crate) fn error(e: EngineError) -> ErrorBody {
         EngineError::NavigationFailed(_) => ErrorCode::NavigationFailed,
         EngineError::Timeout(_) => ErrorCode::Timeout,
         EngineError::OverBudget(_) => ErrorCode::OverBudget,
-        EngineError::Unsupported(_) => ErrorCode::Unsupported,
+        EngineError::Unsupported(_) | EngineError::CannotCapture(_) => ErrorCode::Unsupported,
         EngineError::Busy(_) => ErrorCode::Busy,
         EngineError::Crashed(_) => ErrorCode::BrowserCrashed,
         EngineError::HostUnavailable(_) => ErrorCode::HostUnavailable,
@@ -6967,10 +6967,12 @@ pub(crate) fn error(e: EngineError) -> ErrorBody {
         EngineError::InstallFailed(_) => ErrorCode::BrowserInstallFailed,
         EngineError::Engine(_) => ErrorCode::Engine,
     };
-    ErrorBody {
-        code,
-        message: e.to_string(),
-    }
+    let message = match e {
+        // Clients print the code in front of the message.
+        EngineError::Engine(message) => message,
+        e => e.to_string(),
+    };
+    ErrorBody { code, message }
 }
 
 fn check_text(text: &str) -> Result<(), ErrorBody> {

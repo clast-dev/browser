@@ -523,9 +523,11 @@
 			scrollX === 0 &&
 			scrollY === 0 &&
 			visualViewport?.scale === 1;
-		return fits
-			? JSON.stringify([performance.timeOrigin, location.href, innerWidth, innerHeight])
-			: 'overflow';
+		return JSON.stringify({
+			fits: fits ? [performance.timeOrigin, location.href, innerWidth, innerHeight] : null,
+			width: root?.scrollWidth ?? 0,
+			height: root?.scrollHeight ?? 0
+		});
 	}
 
 	const interactive = new Set([

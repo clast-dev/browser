@@ -1502,7 +1502,7 @@ fn error_body(error: EngineError) -> ErrorBody {
         EngineError::NotInteractable(..) => ErrorCode::NotInteractable,
         EngineError::NavigationFailed(_) => ErrorCode::NavigationFailed,
         EngineError::HostUnavailable(_) => ErrorCode::HostUnavailable,
-        EngineError::Unsupported(_) => ErrorCode::Unsupported,
+        EngineError::Unsupported(_) | EngineError::CannotCapture(_) => ErrorCode::Unsupported,
         EngineError::Busy(_) => ErrorCode::Busy,
         EngineError::Timeout(_) => ErrorCode::Timeout,
         EngineError::ViewNotMounted(_) => ErrorCode::ViewNotMounted,

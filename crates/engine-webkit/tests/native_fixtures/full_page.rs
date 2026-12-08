@@ -1,0 +1,112 @@
+//! Full-page screenshots of a document taller than its window: all of it
+//! once, while the page the person looks at stays where it is.
+
+use std::io::Cursor;
+use std::sync::Arc;
+
+use clast_browser_engine::{Area, Context, Engine, EngineError, Result, Screenshot};
+use clast_browser_engine_webkit::WebKitEngine;
+use objc2::MainThreadMarker;
+use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize};
+use tokio::runtime::Runtime;
+
+use super::picker::eval;
+use super::pointer::eval_until;
+use super::{fixture_url, run_on_worker, test_window, wait_for_occlusion};
+
+const STATE: &str = "JSON.stringify([scrollX, scrollY, innerWidth, innerHeight, moves])";
+
+pub(super) fn exercise_full_page(mtm: MainThreadMarker, runtime: &Runtime, run_loop: &NSRunLoop) {
+    let engine = WebKitEngine::new(mtm);
+    let (context, tab) = run_on_worker(runtime, run_loop, async move {
+        let context = engine.create_context().await.unwrap();
+        let url = fixture_url("full-page.html");
+        let tab = context.open_tab(Some(&url)).await.unwrap();
+        (Arc::new(context), tab)
+    });
+    let view = context.view(mtm, &tab).unwrap();
+    let window = test_window(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(480.0, 320.0)));
+    window.setContentView(Some(&view));
+    window.center();
+    window.orderFrontRegardless();
+    wait_for_occlusion(run_loop, &window, false);
+    let shoot = || -> Result<Screenshot> {
+        let (context, tab) = (context.clone(), tab.clone());
+        run_on_worker(runtime, run_loop, async move {
+            context.screenshot(&tab, &Area::FullPage).await
+        })
+    };
+
+    // SAFETY: the view belongs to this AppKit thread.
+    for zoom in [1.0, 1.5] {
+        unsafe { view.setPageZoom(zoom) };
+        eval(run_loop, &view, "scrollTo(0, 0); ''");
+        eval(run_loop, &view, "scrollTo(0, 500); ''");
+        eval_until(run_loop, &view, "String(moves.at(-1))", |v| v == "scroll");
+        eval(run_loop, &view, "moves.length = 0; ''");
+        let before = eval(run_loop, &view, STATE);
+        assert!(before.starts_with("[0,500,"), "{before}");
+        let shot = shoot().expect("capture a page taller than the window");
+        assert_eq!(eval(run_loop, &view, STATE), before, "the page moved");
+
+        let band = (700.0 * zoom) as usize;
+        let edge = (40.0 * zoom) as usize;
+        let colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+        assert_runs(
+            &column(&shot.png, (50.0 * zoom) as usize),
+            &[(colors[0], band), (colors[1], band), (colors[2], band)],
+        );
+        assert_runs(
+            &column(&shot.png, (125.0 * zoom) as usize),
+            &[
+                ([0, 0, 0], edge),
+                (colors[0], band - edge),
+                (colors[1], band),
+                (colors[2], band),
+            ],
+        );
+    }
+    // SAFETY: as above.
+    unsafe { view.setPageZoom(1.0) };
+
+    eval(
+        run_loop,
+        &view,
+        "document.querySelector('div').style.height = '20000px'; ''",
+    );
+    let refused = shoot();
+    assert!(
+        matches!(&refused, Err(EngineError::CannotCapture(why)) if why.contains("14400 pixels")),
+        "{:?}",
+        refused.map(|shot| shot.png.len())
+    );
+    window.close();
+    println!("full-page screenshots passed");
+}
+
+/// The colors of the image's pixels at `x`, top to bottom.
+fn column(png: &[u8], x: usize) -> Vec<[u8; 3]> {
+    let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    let samples = info.color_type.samples();
+    pixels[..info.buffer_size()]
+        .chunks_exact(info.line_size)
+        .map(|row| row[x * samples..][..3].try_into().unwrap())
+        .collect()
+}
+
+/// `column` is these colors, each for that many pixels, in this order. A
+/// color profile may shift a channel a little.
+#[track_caller]
+fn assert_runs(column: &[[u8; 3]], want: &[([u8; 3], usize)]) {
+    let mut runs: Vec<([u8; 3], usize)> = Vec::new();
+    for pixel in column {
+        let color = pixel.map(|channel| if channel > 127 { 255 } else { 0 });
+        match runs.last_mut() {
+            Some((last, count)) if *last == color => *count += 1,
+            _ => runs.push((color, 1)),
+        }
+    }
+    assert_eq!(runs, want);
+}

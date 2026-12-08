@@ -1,0 +1,32 @@
+<!doctype html>
+<title>Full page</title>
+<style>
+	body {
+		margin: 0;
+	}
+	div {
+		height: 700px;
+	}
+	header {
+		position: fixed;
+		top: 0;
+		left: 100px;
+		width: 50px;
+		height: 40px;
+		background: #000;
+	}
+	@media print {
+		body {
+			display: none;
+		}
+	}
+</style>
+<header></header>
+<div style="background: #f00"></div>
+<div style="background: #0f0"></div>
+<div style="background: #00f"></div>
+<script>
+	const moves = [];
+	for (const type of ['scroll', 'resize', 'beforeprint'])
+		addEventListener(type, () => moves.push(type));
+</script>

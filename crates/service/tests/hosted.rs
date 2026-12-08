@@ -1034,6 +1034,58 @@ async fn a_hosted_screenshot_the_host_cannot_take_stays_unsupported() {
     assert!(!note.screenshot);
 }
 
+/// A host's message is its engine error in full. The service keeps the
+/// reason and adds no second prefix, also for a host from before
+/// `cannot take this screenshot`.
+#[tokio::test]
+async fn a_hosted_screenshot_failure_says_why_once() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "screenshot"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    let cases = [
+        (
+            ErrorCode::Unsupported,
+            "cannot take this screenshot: the limit is 5 pixels",
+            "cannot take this screenshot: the limit is 5 pixels",
+        ),
+        (
+            ErrorCode::Unsupported,
+            "this engine does not support Screenshot",
+            "cannot take this screenshot: the area does not fit inside the view, \
+             or the page is zoomed",
+        ),
+        (
+            ErrorCode::Engine,
+            "engine: web view closed",
+            "web view closed",
+        ),
+    ];
+    tokio::spawn(async move {
+        let mut cases = cases.iter();
+        while let Ok(Some(call)) = calls.next_call().await {
+            let result = match &call.call {
+                HostOp::Screenshot { .. } => {
+                    let (code, message, _) = cases.next().unwrap();
+                    Err(error(*code, message))
+                }
+                _ => Ok(HostResult::Done),
+            };
+            sender.reply(call.id, 1, result).await.unwrap();
+        }
+    });
+    let mut client = env.client(&token).await;
+    let tab = client.open_tab(Some("http://fixture.test/")).await.unwrap();
+    for (code, _, want) in cases {
+        let Err(Error::Service(body)) = client.screenshot_of(&tab, Area::FullPage).await else {
+            panic!("the host refused: {want}");
+        };
+        assert_eq!((body.code, body.message.as_str()), (code, want));
+    }
+}
+
 #[tokio::test]
 async fn note_markers_are_unsupported_without_the_host_capability() {
     let env = start().await;

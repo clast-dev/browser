@@ -8,6 +8,7 @@ mod console;
 mod cookies;
 mod dialog;
 mod drag;
+mod full_page;
 pub mod inspector;
 mod keys;
 mod lifecycle;
@@ -39,7 +40,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{broadcast, oneshot};
 
 use navigation::Navigation;
-use page::Action;
+use page::{Action, Image};
 
 pub use backstage::Backstage;
 pub use console::CONSOLE_KEPT;
@@ -279,10 +280,22 @@ impl WebKitContext {
         area: Area,
         css_element: bool,
     ) -> Result<CapturedShot> {
-        self.on_page(tab, "screenshot", move |view, delegate, reply| {
-            page::screenshot(view, delegate.clone(), area, css_element, reply);
+        let shot = self
+            .on_page(tab, "screenshot", move |view, delegate, reply| {
+                page::screenshot(view, delegate.clone(), area, css_element, reply);
+            })
+            .await?;
+        let png = match shot.image {
+            Image::Png(png) => png,
+            Image::Pdf(pdf) => tokio::task::spawn_blocking(move || full_page::rasterize(&pdf))
+                .await
+                .map_err(|e| EngineError::Engine(format!("draw the page: {e}")))??,
+        };
+        Ok(CapturedShot {
+            png,
+            revision: shot.revision,
+            element: shot.element,
         })
-        .await
     }
 
     /// From now on, click, type, press and fill fail with

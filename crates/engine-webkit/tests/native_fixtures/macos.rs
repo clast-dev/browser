@@ -22,6 +22,8 @@ use tokio::runtime::Runtime;
 mod console;
 #[path = "drag.rs"]
 mod drag;
+#[path = "full_page.rs"]
+mod full_page;
 #[path = "keys.rs"]
 mod keys;
 #[path = "../../../../tests/support/parity.rs"]
@@ -88,6 +90,7 @@ pub(super) fn run() {
         drag::exercise_drag(mtm, &runtime, &run_loop);
         keys::exercise_keys(mtm, &runtime, &run_loop);
         sign_in::exercise_sign_in(mtm, &runtime, &run_loop);
+        full_page::exercise_full_page(mtm, &runtime, &run_loop);
         exercise_host(mtm, &runtime, &run_loop);
         a_crashed_page_takes_its_dialog_with_it(mtm, &runtime, &run_loop);
         run_on_worker(

@@ -1135,6 +1135,10 @@ pub enum EngineError {
     OverBudget(usize),
     #[error("this engine does not support {0:?}")]
     Unsupported(Capability),
+    /// The engine takes screenshots, but not this one: the page is too
+    /// large, say. The text says why and names the limit.
+    #[error("cannot take this screenshot: {0}")]
+    CannotCapture(String),
     /// A resource that allows one user is in use, such as the browser's
     /// tracer or a tab's recording. The message never names who holds it.
     #[error("busy: {0}")]
