@@ -5,8 +5,8 @@
 
 use clast_browser_engine as engine;
 use clast_browser_protocol::{
-    FormField, FormFile, NamedValue, Reply, RequestBody, RequestDetails, RequestStep,
-    RequestTiming, SECRET_MARK, ScriptPosition,
+    FormField, FormFile, NamedValue, NetworkRequest, Reply, RequestBody, RequestDetails,
+    RequestStep, RequestTiming, ScriptPosition,
 };
 
 use crate::{redact, secrets};
@@ -84,7 +84,9 @@ fn body(sent: engine::SentBody, headers: &[(String, String)]) -> RequestBody {
     let kind = content_type.as_deref().unwrap_or("").to_ascii_lowercase();
     let (mut text, mut fields) = (None, None);
     if let Some(bytes) = sent.bytes {
-        if kind.starts_with("application/x-www-form-urlencoded") {
+        // Some scripts send JSON under a form's type, which is their default.
+        let json = matches!(bytes.trim_ascii_start(), [b'{' | b'[', ..]);
+        if kind.starts_with("application/x-www-form-urlencoded") && !json {
             let field = |p: NamedValue| FormField {
                 name: p.name,
                 value: p.value,
@@ -177,7 +179,7 @@ fn form_part(head: &str, value: &[u8]) -> Option<FormField> {
     let content_type = header("content-type").map(str::to_owned);
     let text = plain_text(value.to_vec()).ok();
     match text {
-        Some(value) if !disposition.contains("filename") => Some(FormField {
+        Some(value) if !disposition.contains("; filename") => Some(FormField {
             name,
             value,
             file: None,
@@ -191,6 +193,14 @@ fn form_part(head: &str, value: &[u8]) -> Option<FormField> {
             }),
         }),
     }
+}
+
+/// Every string of a listed request the page or the server chose.
+pub(crate) fn each_listed(r: &mut NetworkRequest, f: &mut dyn FnMut(&mut String)) {
+    for s in [&mut r.method, &mut r.url, &mut r.resource_type] {
+        f(s);
+    }
+    r.mime_type.iter_mut().chain(&mut r.failure).for_each(f);
 }
 
 /// Every string of `d` the page or the server chose, names included.
@@ -239,20 +249,17 @@ pub(crate) fn show(
     passwords: Vec<String>,
     asked: &Asked,
 ) -> Reply {
-    let short = secrets.hide(tab, passwords, &mut reply);
-    finish(&mut reply, &short, asked);
+    secrets.hide(tab, &passwords, &mut reply);
+    finish(&mut reply, asked);
     reply
 }
 
 /// Hides credentials in a traffic reply, then applies what was asked of it.
-/// `short` are password field values too short to look for in any text:
-/// those hide only where they are a whole value.
-fn finish(reply: &mut Reply, short: &[String], asked: &Asked) {
+fn finish(reply: &mut Reply, asked: &Asked) {
     match reply {
         Reply::Network(log) => {
             for r in &mut log.requests {
-                hide(&mut r.url, short);
-                r.failure.iter_mut().for_each(redact::text);
+                each_listed(r, &mut redact::text);
             }
             if let Some(text) = &asked.url_contains {
                 log.requests.retain(|r| r.url.contains(text));
@@ -260,13 +267,13 @@ fn finish(reply: &mut Reply, short: &[String], asked: &Asked) {
         }
         Reply::ResponseBody(body) => {
             if let Some(text) = &mut body.text {
-                hide(&mut text.text, short);
+                redact::text(&mut text.text);
                 redact::text(&mut text.origin);
                 body.truncated |= cut_text(&mut text.text, asked.max_bytes);
             }
         }
         Reply::RequestDetails(d) => {
-            hide_details(d, short);
+            hide_details(d);
             d.origin = crate::origin(&d.steps[0].url);
             let bodies = d.steps.iter_mut().filter_map(|s| s.body.as_mut());
             bodies.for_each(|b| cut(b, asked.max_bytes));
@@ -275,70 +282,25 @@ fn finish(reply: &mut Reply, short: &[String], asked: &Asked) {
     }
 }
 
-fn hide(text: &mut String, short: &[String]) {
-    for value in short {
-        let quoted = serde_json::Value::from(value.as_str()).to_string();
-        if text.contains(&quoted) {
-            *text = text.replace(&quoted, &format!("\"{SECRET_MARK}\""));
-        }
-        let escaped = quoted.replace('"', "\\\"");
-        if text.contains(&escaped) {
-            *text = text.replace(&escaped, &format!("\\\"{SECRET_MARK}\\\""));
-        }
-        let sent: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
-        let parameter = format!("={sent}");
-        if text.contains(&parameter) {
-            let mut pieces = text.split(&parameter);
-            let mut out = pieces.next().unwrap_or_default().to_owned();
-            for after in pieces {
-                let whole = after.is_empty() || after.starts_with(['&', '#', '"', '\'']);
-                out += if whole { "=[secret]" } else { &parameter };
-                out += after;
-            }
-            *text = out;
-        }
-    }
-    redact::text(text);
-}
-
-fn hide_details(d: &mut RequestDetails, short: &[String]) {
-    let value = |name: &str, value: &mut String, parameter: bool, oauth: bool| {
-        if short.contains(value) {
-            *value = SECRET_MARK.to_owned();
-        } else if parameter {
-            redact::parameter(name, value, oauth);
-        } else {
-            redact::header(name, value);
-        }
-    };
+/// Values split off from their names hide by them first; then every string
+/// goes through the rules for text.
+fn hide_details(d: &mut RequestDetails) {
     for step in &mut d.steps {
-        hide(&mut step.url, short);
-        redact::text(&mut step.path);
-        let headers = step.request_headers.iter_mut();
-        headers
-            .chain(&mut step.response_headers)
-            .for_each(|h| value(&h.name, &mut h.value, false, false));
+        for h in (step.request_headers.iter_mut()).chain(&mut step.response_headers) {
+            redact::header(&h.name, &mut h.value);
+        }
         let oauth = redact::is_oauth(step.query.iter().map(|q| q.name.as_str()));
         for q in &mut step.query {
-            value(&q.name, &mut q.value, true, oauth);
+            redact::parameter(&q.name, &mut q.value, oauth);
         }
-        let Some(body) = &mut step.body else {
-            continue;
-        };
-        if let Some(text) = &mut body.text {
-            hide(text, short);
-        }
-        if let Some(fields) = &mut body.fields {
+        if let Some(fields) = step.body.as_mut().and_then(|b| b.fields.as_mut()) {
             let oauth = redact::is_oauth(fields.iter().map(|f| f.name.as_str()));
             for f in fields {
-                value(&f.name, &mut f.value, true, oauth);
+                redact::parameter(&f.name, &mut f.value, oauth);
             }
         }
     }
-    d.failure.iter_mut().for_each(redact::text);
-    if let Some(s) = &mut d.script {
-        redact::text(&mut s.url);
-    }
+    each_string(d, &mut redact::text);
 }
 
 /// Cuts a body's text, or its fields' names and values together, to `max`.
@@ -396,7 +358,11 @@ mod tests {
         }
     }
 
-    fn reply(step: engine::RequestStep, short: &[String], max_bytes: Option<usize>) -> RequestStep {
+    fn reply(
+        step: engine::RequestStep,
+        passwords: &[String],
+        max_bytes: Option<usize>,
+    ) -> RequestStep {
         let d = engine::RequestDetails {
             steps: vec![step],
             resource_type: "Fetch".into(),
@@ -408,12 +374,13 @@ mod tests {
             finished_ms: None,
             missed_events: false,
         };
-        let mut reply = Reply::RequestDetails(Box::new(details("1".into(), "n".into(), d)));
+        let reply = Reply::RequestDetails(Box::new(details("1".into(), "n".into(), d)));
         let asked = Asked {
             url_contains: None,
             max_bytes: max_bytes.unwrap_or(usize::MAX),
         };
-        finish(&mut reply, short, &asked);
+        let tabs = secrets::Tabs::default();
+        let reply = show(reply, (&tabs, "t1"), passwords.to_vec(), &asked);
         match reply {
             Reply::RequestDetails(mut d) => {
                 assert_eq!(d.origin, "http://a.example");
@@ -511,11 +478,38 @@ mod tests {
     }
 
     #[test]
+    fn json_under_a_forms_type_and_names_hide_like_the_rest() {
+        let form = "application/x-www-form-urlencoded; x=https://a:b@c/?token=t1";
+        let json = br#"{"user":"ada","password":"pw1"}"#;
+        let s = step("http://a.example/?%7B%22token%22%3A%22t1%22%7D", form, json);
+        let s = reply(s, &[], None);
+        assert_eq!(
+            s.url,
+            "http://a.example/?%7B%22token%22%3A%22[redacted]%22%7D"
+        );
+        assert_eq!(s.query[0].name, r#"{"token":"[redacted]"}"#);
+        let body = s.body.unwrap();
+        let hidden = r#"{"user":"ada","password":"[redacted]"}"#;
+        assert_eq!(body.text.as_deref(), Some(hidden));
+        assert!(!body.content_type.unwrap().contains("t1"));
+
+        let multi = "multipart/form-data; boundary=b";
+        let sent =
+            b"--b\r\nContent-Disposition: form-data; name=\"filename\"\r\n\r\nreport\r\n--b--";
+        let s = reply(step("http://a.example/", multi, sent), &[], None);
+        assert_eq!(fields(&s), [("filename", "report")]);
+    }
+
+    #[test]
     fn a_short_password_hides_where_it_is_a_whole_value() {
         let short = ["123".to_owned()];
         let json = br#"{"x":"123","y":"1234","in":"{\"z\":\"123\"}"}"#;
         let s = step("http://a.example/?a=123&b=1234", "application/json", json);
+        let mut s = s;
+        let referer = ("Referer".to_owned(), "http://a/?a=123&b=1".to_owned());
+        s.request_headers.push(referer);
         let s = reply(s, &short, None);
+        assert_eq!(s.request_headers[1].value, "http://a/?a=[secret]&b=1");
         assert_eq!(s.url, "http://a.example/?a=[secret]&b=1234");
         assert_eq!(s.query[0].value, "[secret]");
         assert_eq!(

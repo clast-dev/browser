@@ -230,6 +230,8 @@ impl Exchange {
                     self.started = time;
                     self.wall_time = p.get("wallTime").and_then(Value::as_f64);
                     self.script = script(p);
+                    let script = self.script.as_ref();
+                    self.size += script.map_or(0, |s| s.url.len() + s.function.len());
                 }
                 self.resource_type = bounded(str_at(p, "/type").unwrap_or("Other"));
                 let r = p.get("request").unwrap_or(&Value::Null);
@@ -241,7 +243,7 @@ impl Exchange {
                     ..Default::default()
                 };
                 let body = step.body.as_ref().and_then(|b| b.bytes.as_ref());
-                self.size += step.url.len() + size_of(&step.request_headers);
+                self.size += step.method.len() + step.url.len() + size_of(&step.request_headers);
                 self.size += body.map_or(0, Vec::len);
                 self.steps.push(step);
             }
@@ -256,9 +258,16 @@ impl Exchange {
                 self.wire_received.push(headers);
             }
             "Network.responseReceived" => {
-                self.responded = time;
+                // When the headers came; the event itself can be later than
+                // the end of a short body.
+                let timing = |key| p.pointer("/response/timing")?.get(key)?.as_f64();
+                let headers_at = timing("requestTime")
+                    .zip(timing("receiveHeadersEnd"))
+                    .map(|(sent, ms)| sent + ms / 1000.0);
+                self.responded = headers_at.or(time);
                 if let Some(response) = p.get("response") {
                     self.mime_type = str_at(response, "/mimeType").map(bounded);
+                    self.size += self.mime_type.as_ref().map_or(0, String::len);
                     self.response(response, p.get("hasExtraInfo"));
                 }
             }

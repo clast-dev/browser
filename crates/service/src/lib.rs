@@ -54,6 +54,7 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 mod activation;
 mod claims;
 pub mod daemon;
+mod decoded;
 mod dev_servers;
 mod firefox_host;
 mod history;

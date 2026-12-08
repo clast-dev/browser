@@ -1010,7 +1010,7 @@ request and stops at the first that fails, unless that step has
 - A value is found as typed, with whitespace runs collapsed, JSON-escaped
   (as snapshots quote it), percent- or form-encoded (as a GET form puts it
   in a URL), and where a snapshot or the engine cuts it off: a start of it,
-  4 characters or more, that ends a quoted string or a line, or that the
+  4 characters or more, that ends a quoted string, a parameter or a line, or that the
   engine's ` …` clip mark follows. Text that keeps repeating a value's start,
   past a fixed amount of matching, is replaced whole by `[secret]`. Collapsed
   whitespace is JavaScript's `\s`, as WebKit's snapshots use it. A start of 1
@@ -1248,16 +1248,18 @@ recognise, and no option turns that off. Names stay, values read `[redacted]`:
   header, query parameter, form field and JSON, JavaScript or GraphQL member
   whose name says it is a credential, such as `access_token`, `apiKey`,
   `client_secret`, `password`, `session` or `sig`. Under such a name, every
-  value in an object or list is hidden. JSON inside a string and a URL inside a
-  parameter are covered too.
+  value in an object or list is hidden. JSON inside a string, a URL inside a
+  parameter, and text with JSON, percent or HTML quote escapes are covered too,
+  up to six encodings inside each other.
 - The login in `https://user:password@host`, and an OAuth `code`.
 - JSON Web Tokens, what follows `Bearer` and `Basic`, and tokens with a known
   prefix (GitHub, GitLab, Slack, Stripe, AWS, Google, npm and others), under any
   name.
 
 Values the service knows read `[secret]`: workflow secrets, and on Chromium
-what the tab's password fields held, also URL- or JSON-encoded. A password
-shorter than 4 characters is hidden only where it is a whole value.
+what the tab's password fields held (the last 256 values), also URL- or
+JSON-encoded, and also while it was being typed. What is shorter than 4
+characters is hidden only where it is a whole value.
 `url_contains` matches the URL as shown, so it cannot be used to guess a hidden
 value.
 
@@ -1265,8 +1267,8 @@ It cannot recognise:
 
 - a credential with no known shape under a name that does not say so, in a URL
   path, or in a `{"name": ..., "value": ...}` pair;
-- one in HTML attributes or other text without quotes, such as a hidden form
-  field or YAML, and JSON written with HTML entities;
+- one in a hidden form field or another HTML attribute, or in text that does not
+  quote it, such as YAML;
 - anything in a binary body, or that the page encrypted, hashed or
   base64-encoded;
 - a password in a closed shadow root or an out-of-process iframe, or one a

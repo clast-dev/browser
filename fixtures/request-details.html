@@ -7,6 +7,8 @@
 	<input name="field7" type="password" aria-label="Code word" />
 	<button>Send form</button>
 </form>
+<!-- Sent on every key, as a strength meter does. -->
+<input id="rated" type="password" aria-label="New code word" oninput="rate(this.value)" />
 <input id="note" aria-label="Note" />
 <button type="button" onclick="sendFields()">Send fields</button>
 <script>
@@ -40,6 +42,8 @@
 		await post('/api/long', 'x'.repeat(70000));
 		document.title = 'Sent';
 	}
+
+	const rate = (word) => fetch('/api/rate?w=' + encodeURIComponent(word) + '&v=1');
 
 	async function sendFields() {
 		const word = document.querySelector('[type=password]').value;

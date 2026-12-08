@@ -319,7 +319,7 @@ async fn typed_passwords_and_workflow_secrets_never_show() {
             &tab,
             [
                 fill("#note", Text::Secret("s".into())),
-                fill("[type=password]", Text::Plain(PASSWORD.into())),
+                fill("form [type=password]", Text::Plain(PASSWORD.into())),
                 click("button[onclick]"),
             ],
             [("s".into(), SecretValue(SECRET.into()))].into(),
@@ -338,6 +338,29 @@ async fn typed_passwords_and_workflow_secrets_never_show() {
     let answered = c.response_body(&tab, &echo.id, None).await.unwrap();
     let answered = answered.text.unwrap().text;
     assert!(answered.contains("kept-echo"), "{answered}");
+
+    // Typed key by key into a field the page sends on every key: no start of
+    // the value shows either.
+    c.workflow(&tab, [click("#rated")]).await.unwrap();
+    for key in ["q", "z", "x", "j", "k", "v"] {
+        c.press(&tab, None, key).await.unwrap();
+    }
+    let filter = NetworkFilter {
+        url_contains: Some("/api/rate"),
+        ..Default::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let rated = loop {
+        let log = c.network(&tab, filter).await.unwrap();
+        if log.requests.len() == 6 {
+            break log.requests;
+        }
+        assert!(Instant::now() < deadline, "{log:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    for r in rated {
+        assert_eq!(r.url, format!("{base}/api/rate?w=[secret]&v=1"));
+    }
     let before = everything(c, &tab).await;
 
     // The form leaves the page, and the POST is answered with a redirect:
