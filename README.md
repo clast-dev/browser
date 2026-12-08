@@ -1032,7 +1032,13 @@ points inside an element, named in the element's own frame:
   A host also declares `pointer_hold` to support `down` across calls.
   Hosted WebKit needs unit page zoom for pointer input and element
   screenshots. Its screenshots can capture elements that fit inside the
-  view after scrolling. Wheel turns scroll at the placed point, including
+  view after scrolling, and full pages up to 14,400 pixels a side and about
+  33.5 million in all. A page that overflows the view is captured without
+  scrolling or resizing it, at one pixel per view point, so on a Retina
+  display its image is half the scale of a viewport screenshot. No image
+  may be larger than 44 MiB. A screenshot WebKit cannot take answers
+  `unsupported` with the reason or limit.
+  Wheel turns scroll at the placed point, including
   inside an `overflow` scroller, with deltas rounded to whole CSS pixels.
   Placement scrolls the element into view as the browser would, keeping
   `scroll-padding` and `scroll-margin`, then each scrollport, innermost

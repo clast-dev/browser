@@ -384,6 +384,17 @@ pub(super) fn run() {
     shot_window.close();
     let tab = drive(
         &runtime,
+        clients.app.open_tab(Some(&fixture_page("full-page.html"))),
+    )
+    .unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(
+        &runtime,
+        sdk_full_page_screenshot_reaches_below_the_view(&mut clients, &tab),
+    );
+    println!("sdk_full_page_screenshot_reaches_below_the_view passed");
+    let tab = drive(
+        &runtime,
         clients.app.open_tab(Some(&fixture_page("drag.html"))),
     )
     .unwrap();
@@ -1249,6 +1260,22 @@ async fn stale_screenshot_refuses_pointer(
         .unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::GeometryChanged), "{error}");
     assert!(error.to_string().contains("no event was sent"), "{error}");
+    clients.app.close_tab(tab).await.unwrap();
+}
+
+/// All of a page taller than the view, and the limit for one too tall.
+async fn sdk_full_page_screenshot_reaches_below_the_view(clients: &mut Clients, tab: &Tab) {
+    let shot = clients.agent.screenshot_of(tab, Area::FullPage).await;
+    let reader = png::Decoder::new(std::io::Cursor::new(shot.unwrap().png))
+        .read_info()
+        .unwrap();
+    assert_eq!(reader.info().height, 2100);
+    let tall = fixture_page("tall.html");
+    clients.agent.navigate(tab, &tall).await.unwrap();
+    let error = clients.agent.screenshot_of(tab, Area::FullPage).await;
+    let error = error.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
+    assert!(error.to_string().contains("14400 pixels"), "{error}");
     clients.app.close_tab(tab).await.unwrap();
 }
 
