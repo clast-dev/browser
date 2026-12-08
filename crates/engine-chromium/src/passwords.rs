@@ -74,11 +74,9 @@ impl Passwords {
             return;
         };
         let last = self.0.iter_mut().rev().find(|h| h.field == field);
-        // The service finds a longer value's starts by itself, but takes
-        // those of 1 to 3 letters only where the field held them.
-        let long = |v: &str| v.chars().nth(3).is_some();
+        // The service finds a value's starts by itself.
         match last {
-            Some(h) if !h.settled && value.starts_with(&h.value) && long(&h.value) => {
+            Some(h) if !h.settled && value.starts_with(&h.value) => {
                 h.value = value;
                 h.settled = settled;
             }
@@ -116,12 +114,11 @@ mod tests {
             p.values()
         };
         report("f1", "h", false);
-        report("f1", "hunt", false);
         report("f1", "hunter", false);
-        assert_eq!(report("f1", "hunter", true), ["h", "hunter"]);
-        assert_eq!(report("f1", "hunter2", false), ["h", "hunter", "hunter2"]);
+        assert_eq!(report("f1", "hunter", true), ["hunter"]);
+        assert_eq!(report("f1", "hunter2", false), ["hunter", "hunter2"]);
         // Another field with the same start does not extend the first one.
-        assert_eq!(report("f2", "hunter23", false).len(), 4);
+        assert_eq!(report("f2", "hunter23", false).len(), 3);
         for i in 0..MAX_VALUES {
             report("f3", &format!("{i}-value"), true);
         }

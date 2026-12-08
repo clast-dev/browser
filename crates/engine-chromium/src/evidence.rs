@@ -259,11 +259,13 @@ impl Exchange {
             }
             "Network.responseReceived" => {
                 // When the headers came; the event itself can be later than
-                // the end of a short body.
+                // the end of a short body. A cached response repeats the
+                // timing of the one that filled the cache.
                 let timing = |key| p.pointer("/response/timing")?.get(key)?.as_f64();
                 let headers_at = timing("requestTime")
                     .zip(timing("receiveHeadersEnd"))
-                    .map(|(sent, ms)| sent + ms / 1000.0);
+                    .map(|(sent, ms)| sent + ms / 1000.0)
+                    .filter(|at| self.started.is_some_and(|started| *at >= started));
                 self.responded = headers_at.or(time);
                 if let Some(response) = p.get("response") {
                     self.mime_type = str_at(response, "/mimeType").map(bounded);
@@ -330,7 +332,10 @@ impl Exchange {
             failure: self.failure.clone(),
             script: self.script.clone(),
             started_at_ms: self.wall_time.map(|s| s * 1000.0),
-            response_ms: since(self.responded),
+            response_ms: since(match (self.responded, self.finished) {
+                (Some(responded), Some(finished)) => Some(responded.min(finished)),
+                (responded, _) => responded,
+            }),
             finished_ms: since(self.finished),
             missed_events,
         })

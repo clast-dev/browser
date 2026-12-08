@@ -1250,7 +1250,7 @@ recognise, and no option turns that off. Names stay, values read `[redacted]`:
   `client_secret`, `password`, `session` or `sig`. Under such a name, every
   value in an object or list is hidden. JSON inside a string, a URL inside a
   parameter, and text with JSON, percent or HTML quote escapes are covered too,
-  up to six encodings inside each other.
+  also inside each other, up to a fixed amount of decoding.
 - The login in `https://user:password@host`, and an OAuth `code`.
 - JSON Web Tokens, what follows `Bearer` and `Basic`, and tokens with a known
   prefix (GitHub, GitLab, Slack, Stripe, AWS, Google, npm and others), under any
@@ -1258,8 +1258,9 @@ recognise, and no option turns that off. Names stay, values read `[redacted]`:
 
 Values the service knows read `[secret]`: workflow secrets, and on Chromium
 what the tab's password fields held (the last 256 values), also URL- or
-JSON-encoded, and also while it was being typed. What is shorter than 4
-characters is hidden only where it is a whole value.
+JSON-encoded. While one was being typed, it is hidden from its fourth character
+on. A password of 1 to 3 characters is hidden only where it is a whole string or
+parameter.
 `url_contains` matches the URL as shown, so it cannot be used to guess a hidden
 value.
 

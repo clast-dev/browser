@@ -6,7 +6,15 @@
 use std::ops::Range;
 
 /// How many encodings inside each other are decoded.
-const MAX_LEVELS: usize = 6;
+const MAX_LEVELS: usize = 8;
+/// Most views of one text, however many orders there are to decode it in.
+const MAX_VIEWS: usize = 12;
+
+/// What the escapes of strings and of markup start with. Either can be
+/// inside the other, so both orders are tried. Percent-encoding starts with
+/// `%` and comes after them: both hold URLs, and a value's own
+/// percent-encoding has to hold its delimiters until they are read.
+const AROUND_URLS: &[u8; 2] = b"\\&";
 
 /// A text after some rounds of decoding.
 pub(crate) struct View {
@@ -15,45 +23,54 @@ pub(crate) struct View {
     /// original, with their ends last. Empty for the original itself.
     before: Vec<u32>,
     original: Vec<u32>,
+    rounds: usize,
 }
 
 impl View {
-    /// `s` itself, then after each round that changed something.
+    /// `s` itself, then what each round of decoding makes of it, the most
+    /// decoded last.
     pub(crate) fn all(s: &str) -> Vec<View> {
         let mut views = vec![View {
             text: s.to_owned(),
+            rounds: 0,
             before: Vec::new(),
             original: Vec::new(),
         }];
-        while views.len() <= MAX_LEVELS
-            && let Some(next) = views.last().and_then(View::decode)
-        {
-            views.push(next);
+        let mut at = 0;
+        while at < views.len() && views[at].rounds < MAX_LEVELS {
+            let view = &views[at];
+            let mut next: Vec<_> = AROUND_URLS.iter().flat_map(|&c| view.decode(c)).collect();
+            if next.is_empty() {
+                next.extend(view.decode(b'%'));
+            }
+            for view in next {
+                if views.len() < MAX_VIEWS && views.iter().all(|v| v.text != view.text) {
+                    views.push(view);
+                }
+            }
+            at += 1;
         }
         views
     }
 
-    fn decode(&self) -> Option<View> {
+    /// The escapes that start with `start`, decoded once.
+    fn decode(&self, start: u8) -> Option<View> {
         let from = self.text.as_bytes();
         // Offsets are 32 bits; no reply comes near that size.
         u32::try_from(from.len()).ok()?;
-        if !from.iter().any(|b| matches!(b, b'\\' | b'%' | b'&')) {
-            return None;
-        }
+        let escape = |i: usize| (from[i] == start).then(|| unit(&from[i..])).flatten();
+        (0..from.len()).find(|&i| escape(i).is_some())?;
         let mut text = Vec::with_capacity(from.len());
         let mut before = Vec::with_capacity(from.len() + 1);
         let mut i = 0;
         while i < from.len() {
-            let (decoded, len) = unit(&from[i..]).unwrap_or((Unit::Byte(from[i]), 1));
+            let (decoded, len) = escape(i).unwrap_or((Unit::Byte(from[i]), 1));
             match decoded {
                 Unit::Byte(b) => text.push(b),
                 Unit::Char(c) => text.extend(c.encode_utf8(&mut [0; 4]).bytes()),
             }
             before.resize(text.len(), i as u32);
             i += len;
-        }
-        if text.len() == from.len() {
-            return None;
         }
         before.push(from.len() as u32);
         let original = match self.original.as_slice() {
@@ -62,6 +79,7 @@ impl View {
         };
         Some(View {
             text: valid(text),
+            rounds: self.rounds + 1,
             before,
             original,
         })
@@ -197,6 +215,29 @@ mod tests {
         );
         assert_eq!(find(r#"{\\\"k\\\":1}"#, "\"k\":"), [(2, r#"\\\"k\\\":"#)]);
         assert_eq!(find("a=1&amp;b=2", "&b"), [(1, "&amp;b")]);
+    }
+
+    /// Two strings around a URL are read before the URL's values are.
+    #[test]
+    fn percent_encoding_is_decoded_last() {
+        let s = "~~u0026a=1%262~~u0026b".replace('~', "\\");
+        let views = View::all(&s);
+        let texts: Vec<_> = views.iter().skip(2).map(|v| v.text.as_str()).collect();
+        assert_eq!(texts, ["&a=1%262&b", "&a=1&2&b"]);
+    }
+
+    /// JSON in an attribute, and an attribute in JSON.
+    #[test]
+    fn strings_and_markup_are_decoded_in_both_orders() {
+        for s in [
+            "~&quot;a~~~&quot;b~&quot;",
+            "~~&quot;a~~~~~~&quot;b~~&quot;",
+        ] {
+            let views = View::all(&s.replace('~', "\\"));
+            let expected = "\"a\\\"b\"";
+            assert!(views.iter().any(|v| v.text == expected), "{s}");
+        }
+        assert!(View::all(&"~&amp;quot;%25".repeat(9).replace('~', "\\\\")).len() <= MAX_VIEWS);
     }
 
     #[test]

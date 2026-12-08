@@ -1808,7 +1808,8 @@ async fn console_network_and_a_response_body() {
     assert!(
         rest.starts_with("<<<untrusted-page-content nonce=")
             && rest.contains(&format!("\nGET {base}/evidence.html -> 200\n"))
-            && rest.contains("\nresponse headers:\n  content-type: text/html"),
+            && rest.contains("\nresponse headers:\n")
+            && rest.contains("\n  content-type: text/html"),
         "{request}"
     );
     let body = mcp

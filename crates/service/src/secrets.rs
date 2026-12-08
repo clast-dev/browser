@@ -24,7 +24,7 @@ const EVENT_GRACE: Duration = Duration::from_secs(2);
 const MIN_CUT: usize = 4;
 
 /// The shortest password field value that is redacted in any text. Shorter,
-/// it would take letters off ordinary text: see [`Value::whole`].
+/// it would take letters off ordinary text: see [`Redactor::whole`].
 const MIN_PASSWORD: usize = 4;
 
 /// The values one workflow's results must not show. Each value is also
@@ -38,19 +38,33 @@ const MIN_PASSWORD: usize = 4;
 pub(crate) struct Redactor {
     values: Vec<Value>,
     /// Values by their first bytes, [`HEAD`] or all of a shorter one, so that
-    /// a text is searched once however many values there are.
+    /// a text is searched once however many values there are. Pages choose
+    /// password values, up to 256 of them.
     heads: HashMap<Vec<u8>, Vec<usize>>,
+    /// Which hashes of [`HEAD`] bytes start a value: most text ends here.
+    filter: Vec<u64>,
+    /// Lengths of `heads` under [`HEAD`], and of `whole`.
+    short: Vec<usize>,
+    /// Password values too short to look for in any text: hidden only where
+    /// one is all of a parameter or a string.
+    whole: HashSet<String>,
+    whole_lengths: Vec<usize>,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Value {
     text: String,
-    /// Too short to look for in any text: hidden only where it is all of a
-    /// parameter, a string or a member.
-    whole: bool,
+    /// A password field's, which the page may have sent on every key.
+    password: bool,
 }
 
 const HEAD: usize = 4;
+
+/// The bit of [`Redactor::filter`] for a text's next bytes.
+fn filter_bit(head: [u8; HEAD]) -> (usize, u64) {
+    let hash = u32::from_le_bytes(head).wrapping_mul(0x9E37_79B1) >> 16;
+    (hash as usize / 64, 1 << (hash % 64))
+}
 
 impl Redactor {
     /// `None` for a workflow that names no secrets.
@@ -59,19 +73,19 @@ impl Redactor {
     }
 
     pub(crate) fn from_values<'a>(values: impl Iterator<Item = &'a str>) -> Option<Arc<Self>> {
+        let password = false;
         Self::of(
             values
                 .flat_map(written)
-                .map(|text| Value { text, whole: false }),
+                .map(|text| Value { text, password }),
         )
     }
 
-    /// For what password fields held, down to the first letter typed.
+    /// For what password fields held.
     fn passwords(values: &[String]) -> Option<Arc<Self>> {
-        Self::of(values.iter().flat_map(|v| {
-            let whole = v.chars().nth(MIN_PASSWORD - 1).is_none();
-            written(v).map(move |text| Value { text, whole })
-        }))
+        let password = true;
+        let values = values.iter().flat_map(|v| written(v));
+        Self::of(values.map(|text| Value { text, password }))
     }
 
     /// One redactor for the values of several, so their matches are found
@@ -85,13 +99,38 @@ impl Redactor {
         let mut values: Vec<_> = values.filter(|v| !v.text.is_empty()).collect();
         values.sort();
         values.dedup();
-        let mut heads: HashMap<_, Vec<_>> = HashMap::new();
-        for (i, value) in values.iter().enumerate() {
-            let text = value.text.as_bytes();
-            let head = text[..text.len().min(HEAD)].to_vec();
-            heads.entry(head).or_default().push(i);
+        let mut heads: HashMap<Vec<u8>, Vec<_>> = HashMap::new();
+        let mut filter = vec![0; (1 << 16) / 64];
+        let mut whole = HashSet::new();
+        for (i, Value { text, password }) in values.iter().enumerate() {
+            if *password && text.chars().nth(MIN_PASSWORD - 1).is_none() {
+                whole.insert(text.clone());
+                continue;
+            }
+            let head = &text.as_bytes()[..text.len().min(HEAD)];
+            if let Ok(head) = head.try_into() {
+                let (word, bit) = filter_bit(head);
+                filter[word] |= bit;
+            }
+            heads.entry(head.to_vec()).or_default().push(i);
         }
-        (!values.is_empty()).then(|| Arc::new(Self { values, heads }))
+        let lengths = |all: &mut dyn Iterator<Item = usize>| {
+            all.collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let short = lengths(&mut heads.keys().map(Vec::len).filter(|n| *n < HEAD));
+        let whole_lengths = lengths(&mut whole.iter().map(String::len));
+        (!values.is_empty()).then(|| {
+            Arc::new(Self {
+                values,
+                heads,
+                filter,
+                short,
+                whole,
+                whole_lengths,
+            })
+        })
     }
 
     /// Every match is found in the text as it is, then each run of
@@ -143,34 +182,44 @@ impl Redactor {
     /// off.
     fn find(&self, s: &str, work: &Work) -> Vec<Range<usize>> {
         let b = s.as_bytes();
-        let mut first = [false; 256];
-        let mut lengths = [false; HEAD + 1];
-        for head in self.heads.keys() {
-            first[usize::from(head[0])] = true;
-            lengths[head.len()] = true;
-        }
         let mut found = Vec::new();
-        for at in (0..b.len()).filter(|&at| first[usize::from(b[at])]) {
-            for length in (1..=HEAD).filter(|&n| lengths[n] && at + n <= b.len()) {
+        for at in 0..b.len() {
+            let head = b[at..].first_chunk::<HEAD>().is_some_and(|head| {
+                let (word, bit) = filter_bit(*head);
+                self.filter[word] & bit != 0
+            });
+            let lengths = head.then_some(HEAD).into_iter();
+            let lengths = lengths.chain(self.short.iter().copied());
+            for length in lengths.filter(|n| at + n <= b.len()) {
                 for &i in self.heads.get(&b[at..at + length]).into_iter().flatten() {
-                    let Value { text, whole } = &self.values[i];
+                    let Value { text, password } = &self.values[i];
                     let same = text.bytes().zip(&b[at..]).take_while(|(v, t)| v == *t);
                     let mut end = at + same.count();
-                    if !work.spend(end - at) {
+                    if !work.spend(LOOKUP + end - at) {
                         return found;
                     }
-                    let matches = if end - at == text.len() {
-                        !whole || is_whole(s, at..end)
-                    } else {
+                    if end - at < text.len() {
                         while !s.is_char_boundary(end) {
                             end -= 1;
                         }
                         let long = s[at..end].chars().nth(MIN_CUT - 1).is_some();
-                        !whole && long && is_cut(&s[end..])
-                    };
-                    if matches {
-                        found.push(at..end);
+                        if !long || !is_cut(&s[end..], *password) {
+                            continue;
+                        }
                     }
+                    found.push(at..end);
+                }
+            }
+            if self.whole.is_empty() || (at > 0 && !b"=\"'".contains(&b[at - 1])) {
+                continue;
+            }
+            for end in self.whole_lengths.iter().map(|n| at + n) {
+                if !work.spend(LOOKUP) {
+                    return found;
+                }
+                let value = s.get(at..end);
+                if value.is_some_and(|v| self.whole.contains(v)) && ends_value(&s[end..]) {
+                    found.push(at..end);
                 }
             }
         }
@@ -294,23 +343,24 @@ fn written(v: &str) -> impl Iterator<Item = String> + use<> {
 }
 
 /// Whether a value's start that `after` follows was cut off there, by a
-/// snapshot or an engine, or sent before the rest was typed: a string, a
-/// line, a parameter or the text ends, or the ` …` an engine puts where it
-/// clipped text follows.
-fn is_cut(after: &str) -> bool {
+/// snapshot or an engine: a string, a parameter, a line or the text ends, or
+/// the ` …` an engine puts where it clipped text follows. A `password` may
+/// also have been sent before the rest was typed, as any part of a URL or a
+/// body.
+fn is_cut(after: &str, password: bool) -> bool {
     after.is_empty()
-        || after.starts_with(['"', '\n', '&', '#', '\'', '<', '\\'])
+        || after.starts_with(['"', '\n', '&'])
         || after.starts_with(" …")
+        || (password && after.starts_with(|c: char| !c.is_alphanumeric()))
 }
 
-/// Whether `at` is all of a parameter, a string, a member's value or `s`.
-fn is_whole(s: &str, at: Range<usize>) -> bool {
-    let (before, after) = (&s[..at.start], &s[at.end..]);
-    let starts =
-        before.is_empty() || before.ends_with(['=', '"', '\'', ':']) || before.ends_with(": ");
-    let ends = |c: char| c.is_whitespace() || "&#\"',;}])<\\".contains(c);
-    starts && (after.is_empty() || after.starts_with(ends))
+/// Whether a parameter or a string ends before `after`.
+fn ends_value(after: &str) -> bool {
+    after.is_empty() || after.starts_with(['"', '\'', '&', '#', ';', ' ', '\n'])
 }
+
+/// What one look into the index costs, in the bytes [`Work`] counts.
+const LOOKUP: usize = 8;
 
 /// How many bytes one redaction may compare against the values: enough for
 /// any page that does not keep repeating a value's start, and bounded so a
@@ -735,37 +785,73 @@ mod tests {
         assert_eq!(s, "/s?next=%2Flogin%3Fp%3D[secret]&v=/[secret]/x");
     }
 
-    /// A page may send a password field on every key.
+    /// A page may send a password field on every key, anywhere.
     #[test]
-    fn a_password_is_hidden_from_its_first_letter() {
-        let held = ["h", "hu", "hun", "hunter2"].map(str::to_owned);
-        let r = Redactor::passwords(&held).unwrap();
-        for typed in ["h", "hu", "hun", "hunt", "hunte", "hunter", "hunter2"] {
-            let mut s = format!("/s?p={typed}&v=1 {{\"p\":\"{typed}\",\"q\":\"hub\"}}");
+    fn a_password_is_hidden_from_its_fourth_letter() {
+        let r = Redactor::passwords(&["hunter2".to_owned(), "123456".to_owned()]).unwrap();
+        for typed in ["hunt", "hunte", "hunter", "hunter2", "1234", "12345"] {
+            let of = |v: &str| {
+                format!(
+                    "/s/{v}/x?p={v}&v=1;q={v};z=1 {{\"p\":\"{v}\",\"n\":{v}}} [{v}] /r/{v}?l=en"
+                )
+            };
+            let mut s = of(typed);
             r.str(&mut s);
-            assert_eq!(s, "/s?p=[secret]&v=1 {\"p\":\"[secret]\",\"q\":\"hub\"}");
+            assert_eq!(s, of("[secret]"));
         }
-        let r = Redactor::passwords(&["123".to_owned()]).unwrap();
-        let mut s = r#"http://a/?a=123&b=1234 {"x":123,"y":"1234","z": "123"}"#.to_owned();
+        let mut s = r#"{"id":1,"qty":12,"q":"hun","w":"hunting","n":12340}"#.to_owned();
+        let before = s.clone();
+        r.str(&mut s);
+        assert_eq!(s, before, "ordinary text stays");
+    }
+
+    #[test]
+    fn a_short_password_is_hidden_where_it_is_a_whole_value() {
+        let r = Redactor::passwords(&["123".to_owned(), "a&b".to_owned()]).unwrap();
+        let mut s = r#"/?a=123&b=1234&c=a%26b {"x":123,"y":"1234","z": "123"}"#.to_owned();
         r.str(&mut s);
         assert_eq!(
             s,
-            r#"http://a/?a=[secret]&b=1234 {"x":[secret],"y":"1234","z": "[secret]"}"#
+            r#"/?a=[secret]&b=1234&c=[secret] {"x":123,"y":"1234","z": "[secret]"}"#
         );
     }
 
-    /// A page can fill 256 password fields by itself.
+    /// What ends in `%41` or holds an escape is a value as well.
+    #[test]
+    fn a_value_that_looks_escaped_is_found_where_it_is_escaped_itself() {
+        let value = "x&y%41~n/z".replace('~', "\\");
+        let r = redactor(&[&value]);
+        let json = serde_json::to_string(&value).unwrap();
+        let url: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+        let and = format!("{}u0026", '\\');
+        for written in [json.replace('/', "\\/"), json.replace('&', &and), url, json] {
+            let mut s = format!("a={written}");
+            r.str(&mut s);
+            assert!(s == "a=[secret]" || s == "a=\"[secret]\"", "{written}: {s}");
+        }
+    }
+
+    /// A page can fill 256 password fields by itself, with what its traffic
+    /// is made of.
     #[test]
     fn many_values_cost_no_more_than_a_few() {
-        let held: Vec<_> = (0..256).map(|i| format!("abc{i:03}-{i}")).collect();
-        let r = Redactor::passwords(&held).unwrap();
-        let started = Instant::now();
-        for _ in 0..4 {
-            let mut s = "\"\\/abcde\"".repeat(1 << 17);
-            r.str(&mut s);
+        let letters = ["%", "2", "5", "4", "1", "a", "\\", "\"", "=", ":"];
+        let pairs = letters
+            .iter()
+            .flat_map(|a| letters.map(|b| format!("{a}{b}")));
+        let short: Vec<_> = pairs.collect();
+        let twice: Vec<_> = short.iter().map(|v| v.repeat(3)).collect();
+        let long: Vec<_> = (0..256).map(|i| format!("abc{i:03}-{i}")).collect();
+        for held in [&short, &twice, &long] {
+            let r = Redactor::passwords(held).unwrap();
+            for unit in ["\"\\/abcde\"", "%2525252541", "=25", "2525", "\"%2\""] {
+                let mut s = unit.repeat((1 << 20) / unit.len());
+                let started = Instant::now();
+                r.str(&mut s);
+                let took = started.elapsed();
+                assert!(took < Duration::from_secs(5), "{unit}: {took:?}");
+            }
         }
-        let took = started.elapsed();
-        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 
     /// A recorded tab refuses secret workflows, and a running one refuses

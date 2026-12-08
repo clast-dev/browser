@@ -2104,9 +2104,10 @@ const HELP_TOPICS: &[&str] = &["workflow", "saved", "pointer", "keys", "notes", 
 
 /// Most `tools/list` may weigh, as the compact JSON this server sends.
 /// `tools_list_stays_within_its_budget` holds it there. 12.5 KiB since
-/// `request_site_signin` (#162), 13 KiB since `fill_login`.
+/// `request_site_signin` (#162), 13 KiB since `fill_login`, 13.5 KiB since
+/// `request` (#200).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 13 * 1024;
+const TOOLS_BUDGET: usize = 13 * 1024 + 512;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2188,7 +2189,7 @@ fn tools() -> Value {
         { "name": "close", "description": "Close a tab.", "inputSchema": on_tab.clone() },
         { "name": "console", "description": "The tab's console messages and uncaught exceptions, oldest first.", "inputSchema": schema(json!({ "tab": tab, "min_level": { "enum": LEVELS } }), &["tab"]) },
         { "name": "network", "description": "The tab's requests in order: id, method, status, type, MIME type, URL.", "inputSchema": schema(json!({ "tab": tab, "url_contains": string, "failed_only": { "type": "boolean" } }), &["tab"]) },
-        { "name": "request", "description": "What a request sent and got back, by its network id: query, headers, request body, redirects, timing, the script that started it. Credentials read [redacted]. Chromium only.", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
+        { "name": "request", "description": "What a request sent and got back, by its network id: query, headers, body sent, redirects, timing, starting script. Chromium only.", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
         { "name": "response_body", "description": "A request's body by its network id, cut at max_bytes (default 64 KiB, at most 1 MiB).", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
         {
             "name": "workflow",

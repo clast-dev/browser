@@ -8,6 +8,7 @@
 //! it is covered the same way. They look at the text with its escapes decoded
 //! too ([`View`]): JSON in a string, a URL in a parameter.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use base64::Engine as _;
@@ -121,7 +122,7 @@ pub(crate) fn header(name: &str, value: &mut String) {
 /// The same for the decoded query parameter or form field `name`. `oauth`:
 /// [`is_oauth`] of all the names it came with.
 pub(crate) fn parameter(name: &str, value: &mut String, oauth: bool) {
-    if is_secret_parameter(name, oauth) && hides(value) {
+    if is_secret_parameter(&decoded(name), oauth) && hides(value) {
         *value = REDACTED.to_owned();
     }
 }
@@ -139,16 +140,14 @@ fn is_secret_parameter(name: &str, oauth: bool) -> bool {
 /// Any text: a URL, a body, a script.
 pub(crate) fn text(s: &mut String) {
     let views = View::all(s);
-    // `state` is an ordinary member, so JSON needs a name only OAuth has.
-    let oauth = views.iter().any(|v| {
-        is_oauth(v.text.split(['?', '&', '#', '=']))
-            || ["\"grant_type\"", "\"code_verifier\"", "\"client_id\""]
-                .iter()
-                .any(|name| v.text.contains(name))
-    });
+    let oauth = (views.iter()).any(|v| is_oauth(v.text.split(['?', '&', '#', '='])));
+    // `state` and `client_id` are ordinary members, and so is an error's
+    // `code`: JSON needs a name that only a token request has.
+    let token_request = ["\"grant_type\"", "\"code_verifier\""];
+    let token_request = (views.iter()).any(|v| token_request.iter().any(|n| v.text.contains(n)));
     let mut spans = Vec::new();
     for view in &views {
-        members(view, s, oauth, &mut spans);
+        members(view, s, token_request, &mut spans);
         let text = view.text.as_str();
         let found = parameters(text, oauth).into_iter();
         let found = found.chain(logins(text)).chain(tokens(text));
@@ -241,6 +240,8 @@ fn replace(s: &mut String, mut spans: Vec<Span>) {
 fn members(view: &View, original: &str, oauth: bool, spans: &mut Vec<Span>) {
     let s = view.text.as_str();
     let mut from = 0;
+    // Where the last container of token counts ends.
+    let mut counted = 0;
     while let Some(colon) = s[from..].find(':').map(|at| from + at) {
         from = colon + 1;
         let Some((name_at, quote)) = name_before(s, colon) else {
@@ -257,14 +258,18 @@ fn members(view: &View, original: &str, oauth: bool, spans: &mut Vec<Span>) {
             continue;
         }
         let mut found = Vec::new();
-        from = match s.as_bytes().get(at) {
-            Some(b'{' | b'[') => inside(s, at, &mut found),
-            _ => scalar(s, at, &mut found).unwrap_or(from),
-        };
+        // A count of tokens is no token; other numbers beside it may be
+        // secret by their own names.
+        let counts = !is_secret(&name) || words(&name).iter().any(|w| w == "tokens");
+        match s.as_bytes().get(at) {
+            // Its strings were found with the container's around it.
+            Some(b'{' | b'[') if counts && at < counted => continue,
+            Some(b'{' | b'[') if counts => counted = inside(s, at, &mut found),
+            Some(b'{' | b'[') => from = inside(s, at, &mut found),
+            _ => from = scalar(s, at, &mut found).unwrap_or(from),
+        }
         // A number becomes a string, so that JSON stays JSON.
         let quote = quote.map_or("", |at| &original[view.original(at)]);
-        // A count of tokens is no token.
-        let counts = words(&name).last().is_some_and(|w| w == "tokens");
         for (at, kind) in found {
             let at = view.original(at);
             spans.extend(match kind {
@@ -285,8 +290,12 @@ enum Kind {
 }
 
 /// `name` with every escape in it decoded.
-fn decoded(name: &str) -> String {
-    View::all(name).pop().map(|v| v.text).unwrap_or_default()
+fn decoded(name: &str) -> Cow<'_, str> {
+    if !name.contains(['\\', '&', '%']) {
+        return Cow::Borrowed(name);
+    }
+    let decoded = View::all(name).pop().map(|v| v.text);
+    Cow::Owned(decoded.unwrap_or_default())
 }
 
 /// The name that ends at `colon`, and its closing `"` if it has one.
@@ -410,24 +419,29 @@ fn parameters(s: &str, oauth: bool) -> Vec<Range<usize>> {
     while let Some(eq) = s[from..].find('=').map(|at| from + at) {
         from = eq + 1;
         let first = eq.saturating_sub(MAX_NAME);
-        let part = |c: u8| c.is_ascii_alphanumeric() || b"_-.:$%+[]~*".contains(&c);
+        let part = |c: u8| !c.is_ascii_whitespace() && !b"?&#;=\"'<>\\`".contains(&c);
         let start = (first..eq)
             .rev()
             .find(|&i| !part(b[i]))
             .map_or(first, |i| i + 1);
-        let follows = start == 0 || b"?&#;".contains(&b[start - 1]);
-        if !follows || start == eq {
+        if start == eq || !s.is_char_boundary(start) {
+            continue;
+        }
+        let name = decoded(&s[start..eq]);
+        let secret = match start.checked_sub(1).map(|i| b[i]) {
+            None | Some(b'?' | b'&' | b'#') => is_secret_parameter(&name, oauth),
+            // `/page;jsessionid=1`. In a script, a statement ends there.
+            Some(b';') => words(&name).concat().ends_with("sessionid"),
+            _ => false,
+        };
+        if !secret {
             continue;
         }
         if end <= eq {
-            let stops = |&i: &usize| match b[i] {
-                // Part of the value, unless it closes a string around it.
-                b'\'' => !b.get(i + 1).is_some_and(u8::is_ascii_alphanumeric),
-                c => c.is_ascii_whitespace() || b"&#\"<>\\`".contains(&c),
-            };
+            let stops = |&i: &usize| b[i].is_ascii_whitespace() || is_around(b, i, b"&#\"<>");
             end = (eq + 1..b.len()).find(stops).unwrap_or(b.len());
         }
-        if is_secret_parameter(&decoded(&s[start..eq]), oauth) && hides(&s[eq + 1..end]) {
+        if hides(&s[eq + 1..end]) {
             found.push(eq + 1..end);
             from = end;
         }
@@ -435,14 +449,28 @@ fn parameters(s: &str, oauth: bool) -> Vec<Range<usize>> {
     found
 }
 
+/// Whether the byte at `i` is one of `delimiters`, or belongs to the string
+/// around a URL: a quote that may be part of a URL as well ends one before
+/// what follows a string in a script or markup, and a backslash where it is
+/// an escape.
+fn is_around(b: &[u8], i: usize, delimiters: &[u8]) -> bool {
+    let next = b.get(i + 1);
+    match b[i] {
+        b'\'' | b'`' => next.is_none_or(|c| c.is_ascii_whitespace() || b"),;:+]}>".contains(c)),
+        b'\\' => next.is_none_or(|c| b"\"'`\\/nrtbfux".contains(c)),
+        c => delimiters.contains(&c),
+    }
+}
+
 /// `user:password` in `scheme://user:password@host`.
 fn logins(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    s.match_indices("://").filter_map(|(at, sep)| {
+    let b = s.as_bytes();
+    s.match_indices("://").filter_map(move |(at, sep)| {
         let start = at + sep.len();
-        let ends = |c: char| c.is_whitespace() || "/?#\"'<>\\`".contains(c);
-        let len = s[start..].find(ends).unwrap_or(s.len() - start);
-        let login = s[start..start + len].rfind('@')?;
-        hides(&s[start..start + login]).then_some(start..start + login)
+        let ends = |&i: &usize| b[i].is_ascii_whitespace() || is_around(b, i, b"/?#\"<>");
+        let end = (start..b.len()).find(ends).unwrap_or(b.len());
+        let login = start + s[start..end].rfind('@')?;
+        hides(&s[start..login]).then_some(start..login)
     })
 }
 
@@ -565,8 +593,8 @@ mod tests {
                 r#"{"grant_type":"authorization_code","code":"[redacted]"}"#,
             ),
             (
-                r#"{"code":"DE","state":"BY"}"#,
-                r#"{"code":"DE","state":"BY"}"#,
+                r#"{"tokens":{"pin":123,"total":5},"tokens_used":7,"input_tokens_details":{"cached":2}}"#,
+                r#"{"tokens":{"pin":"[redacted]","total":5},"tokens_used":7,"input_tokens_details":{"cached":2}}"#,
             ),
             (
                 "{auth: {v: `hunter2`}, q: `stays`}",
@@ -574,6 +602,14 @@ mod tests {
             ),
         ] {
             assert_eq!(shown(sent), expected);
+        }
+        for harmless in [
+            r#"{"code":"DE","state":"BY"}"#,
+            r#"{"client_id":"app","error":{"code":401,"type":"x"},"code":"invalid_request"}"#,
+            r#"{"grant_type":"x","code":401}"#,
+            ";key=f(e);x=y;token=e.data;g(function(){return a})",
+        ] {
+            assert_eq!(shown(harmless), harmless);
         }
     }
 
@@ -643,6 +679,20 @@ mod tests {
                 r#"{"n":"/cb?token=ab~/cd","u":"https:~/~/ada:pw@db~/x"}"#,
                 r#"{"n":"/cb?token=[redacted]","u":"https:~/~/[redacted]@db~/x"}"#,
             ),
+            // The value's own percent-encoding is part of it.
+            (
+                r#"{"s":"{~"auth~":~"%7B%22a%22%3A%22abc%22%7D~"}","q":"stays"}"#,
+                r#"{"s":"{~"auth~":~"[redacted]~"}","q":"stays"}"#,
+            ),
+            (
+                r#"{"dsn":"postgres:~/~/ada:pa%2Fs%23s9@db~/x"}"#,
+                r#"{"dsn":"postgres:~/~/[redacted]@db~/x"}"#,
+            ),
+            (
+                "/x?a=1~u0026password=ab%26cd%20ef~u0026b=2",
+                "/x?a=1~u0026password=[redacted]~u0026b=2",
+            ),
+            ("?token=ab~cd&b=2", "?token=[redacted]&b=2"),
             (
                 r#"{"log":"got:~nBearer abc123~nghp_a1a1a1a1a1a1a1a1a1a1"}"#,
                 r#"{"log":"got:~nBearer [redacted]~n[redacted]"}"#,
@@ -667,6 +717,12 @@ mod tests {
             ("a=1&password=o'brien1&b=2", "a=1&password=[redacted]&b=2"),
             ("f('/a?token=b1')", "f('/a?token=[redacted]')"),
             ("?form:password=pw", "?form:password=[redacted]"),
+            (
+                "?my/token=a1&user{password}=b`c&a@token=d1",
+                "?my/token=[redacted]&user{password}=[redacted]&a@token=[redacted]",
+            ),
+            ("/p;jsessionid=A1?q=1", "/p;jsessionid=[redacted]"),
+            ("https://ada:o'b9@db/x", "https://[redacted]@db/x"),
             (
                 "?%7B%22token%22%3A%22t1%22%7D",
                 "?%7B%22token%22%3A%22[redacted]%22%7D",
@@ -728,6 +784,8 @@ mod tests {
         let mib = 1 << 20;
         let units = [
             "\"token\":{",
+            "\"tokens\":{",
+            "\"tokens\":{\"pin\":[",
             "\"token\":[\"",
             "\"token\":\"\"\"",
             ":",
