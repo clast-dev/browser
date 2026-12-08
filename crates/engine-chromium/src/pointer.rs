@@ -180,19 +180,23 @@ impl Shared {
             // element that follows the pointer moves under it by design, so
             // it is never chased like a hover (that would drag it again).
             Pointer::Up(_) => {
-                // Still down in the record until the release went out.
-                self.call(
-                    tab,
-                    "Input.dispatchMouseEvent",
-                    at(
-                        "mouseReleased",
-                        first,
-                        json!({ "button": "left", "buttons": 0, "clickCount": 1 }),
-                    ),
-                )
-                .await?;
-                lock_button(tab).down = false;
-                return Ok(());
+                // Still down in the record until the release went out, as
+                // it did when its handler opened a dialog.
+                let released = self
+                    .call(
+                        tab,
+                        "Input.dispatchMouseEvent",
+                        at(
+                            "mouseReleased",
+                            first,
+                            json!({ "button": "left", "buttons": 0, "clickCount": 1 }),
+                        ),
+                    )
+                    .await;
+                if matches!(released, Ok(_) | Err(EngineError::DialogOpened(_))) {
+                    lock_button(tab).down = false;
+                }
+                return released.map(drop);
             }
             _ => {}
         }

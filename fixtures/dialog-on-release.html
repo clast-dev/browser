@@ -1,0 +1,21 @@
+<!doctype html>
+<title>Dialog on release</title>
+<button id="drop">Drop</button>
+<button id="slide">Slide</button>
+<button id="count">Count</button>
+<p id="log"></p>
+<script>
+	let clicks = 0;
+	const record = (line) => (log.textContent += ' ' + line);
+	// The release opens a dialog.
+	drop.onmouseup = () => (alert('Dropped'), record('drop up'));
+	// The held move before the release does.
+	slide.onmousemove = (e) => {
+		if (e.buttons === 1 && e.offsetX > 10) {
+			slide.onmousemove = null;
+			alert('Slid');
+		}
+	};
+	slide.onmouseup = (e) => record('slide up ' + e.buttons);
+	count.onclick = () => record('count ' + ++clicks);
+</script>

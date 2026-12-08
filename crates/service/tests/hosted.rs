@@ -1560,6 +1560,99 @@ async fn dialogs_reach_only_a_host_that_declares_them() {
     assert_eq!(error.code(), Some(ErrorCode::NoDialog), "{error}");
 }
 
+/// An `up` is a held move and a release. When the release opens a dialog, the
+/// button is up. When the move does, the host is told to release it once the
+/// dialog is gone, before any later input. Either way the next click runs.
+#[tokio::test]
+async fn an_up_that_opens_a_dialog_ends_the_hold() {
+    use clast_browser_sdk::host::MouseEvent;
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    for release_opens_it in [true, false] {
+        let env = start().await;
+        let token = env.hosted_workspace().await;
+        let caps = ["open", "snapshot", "pointer", "pointer_hold", "dialogs"];
+        let (mut calls, sender) =
+            Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+                .await
+                .unwrap();
+        let log: Arc<Mutex<Vec<HostOp>>> = Arc::default();
+        let seen = log.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(call)) = calls.next_call().await {
+                seen.lock().unwrap().push(call.call.clone());
+                let opens = match &call.call {
+                    HostOp::Mouse {
+                        event: MouseEvent::Up { x, .. },
+                    } => release_opens_it && *x == 50.0,
+                    HostOp::Mouse {
+                        event: MouseEvent::Move { held, .. },
+                    } => !release_opens_it && *held,
+                    _ => false,
+                };
+                let result = match &call.call {
+                    _ if opens => {
+                        let dialog = HostDialog {
+                            kind: DialogKind::Alert,
+                            message: "Dropped".into(),
+                            default_prompt: None,
+                            url: None,
+                        };
+                        let event = HostEvent::DialogOpened { dialog };
+                        sender.event(&call.tab, event).await.unwrap();
+                        Err(ErrorBody {
+                            code: ErrorCode::DialogOpen,
+                            message: "an alert dialog is open".into(),
+                        })
+                    }
+                    HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                        url: "http://fixture.test/a".into(),
+                        content: "- button \"Box\" [ref=e1]".into(),
+                    }),
+                    HostOp::Place { points, .. } => Ok(HostResult::Placed {
+                        points: points.clone(),
+                        rect: [0.0, 0.0, 100.0, 20.0],
+                        style: "0px".into(),
+                    }),
+                    HostOp::AnswerDialog { .. } => {
+                        let event = HostEvent::DialogClosed;
+                        sender.event(&call.tab, event).await.unwrap();
+                        Ok(HostResult::Done)
+                    }
+                    _ => Ok(HostResult::Done),
+                };
+                sender.reply(call.id, 1, result).await.unwrap();
+            }
+        });
+        let mut agent = env.client(&token).await;
+        let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+        let held = ref_of(&agent.snapshot(&tab).await.unwrap().content.text);
+        let point = async |agent: &mut Client, gesture| {
+            let pointed = agent.pointer(&tab, &held, gesture, Origin::Content, Unit::Px);
+            within("the gesture", pointed).await
+        };
+        point(&mut agent, Gesture::Down { x: 10.0, y: 10.0 })
+            .await
+            .unwrap();
+        let up = point(&mut agent, Gesture::Up { x: 50.0, y: 10.0 }).await;
+        assert!(matches!(up, Err(Error::DialogOpened(_))), "{up:?}");
+        let released = |op: &HostOp| matches!(op, HostOp::ReleasePointer);
+        assert!(
+            !log.lock().unwrap().iter().any(released),
+            "a page blocked by its dialog would miss the release"
+        );
+
+        agent.answer_dialog(&tab, true, None).await.unwrap();
+        log.lock().unwrap().retain(released);
+        point(&mut agent, Gesture::Click { x: 10.0, y: 10.0 })
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        let releases = log.iter().filter(|op| released(op)).count();
+        assert_eq!(releases, usize::from(!release_opens_it), "{log:?}");
+        assert_eq!(released(&log[0]), !release_opens_it, "before the click");
+    }
+}
+
 /// A dialog belongs to the host view that showed it: when that host goes
 /// and another reopens the tab, the old dialog no longer blocks changes.
 #[tokio::test]

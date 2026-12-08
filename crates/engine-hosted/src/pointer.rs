@@ -85,6 +85,21 @@ impl HostedContext {
         Ok(())
     }
 
+    /// An `up` opened a dialog. One that opened before the release went out
+    /// left the button down on a page that cannot see it go up yet.
+    pub(crate) fn finish_up(&self, tab: &TabId) {
+        let mut st = self.shared.lock();
+        let Ok(t) = st.tab(tab) else { return };
+        if !std::mem::take(&mut t.pointer_held) {
+            return;
+        }
+        t.release_owed = true;
+        // Answered already, perhaps by the person.
+        if t.dialog.is_none() {
+            self.shared.dialog_gone(&mut st, tab);
+        }
+    }
+
     /// [`clast_browser_engine::Context::pointer`] for a hosted tab.
     pub(crate) async fn point(
         &self,
@@ -181,7 +196,11 @@ impl HostedContext {
                 Pointer::Up(_) => {
                     let [x, y] = first;
                     let up = self.input_call(tab, mouse(MouseEvent::Up { x, y })).await;
-                    if matches!(up, Ok(_) | Err(EngineError::Interrupted(_))) {
+                    // A release whose handler opened a dialog ran too.
+                    if matches!(
+                        up,
+                        Ok(_) | Err(EngineError::Interrupted(_) | EngineError::DialogOpened(_))
+                    ) {
                         self.shared.lock().tab(tab)?.pointer_held = false;
                     }
                     return up.map(drop);

@@ -2030,6 +2030,21 @@ impl Shared {
         }
     }
 
+    /// Releases a held pointer button where the pointer is.
+    async fn release_button(&self, tab: &Tab) -> Result<()> {
+        let button = {
+            let mut button = lock_button(tab);
+            std::mem::take(&mut button.down).then_some(button.at)
+        };
+        let Some([x, y]) = button else { return Ok(()) };
+        let release = json!({
+            "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0,
+            "clickCount": 1, "modifiers": keys::modifiers(&lock_held(tab)),
+        });
+        self.release_input(tab, "Input.dispatchMouseEvent", release)
+            .await
+    }
+
     async fn release_key(&self, tab: &Tab, event: Value) -> Result<()> {
         self.release_input(tab, "Input.dispatchKeyEvent", event)
             .await
@@ -3273,7 +3288,13 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         tab.mark_input();
-        self.point(&tab, r, pointer, frame).await
+        let pointed = self.point(&tab, r, pointer, frame).await;
+        // Its move opened the dialog, and the release never went out.
+        if matches!(pointer, Pointer::Up(_)) && matches!(pointed, Err(EngineError::DialogOpened(_)))
+        {
+            let _ = self.release_button(&tab).await;
+        }
+        pointed
     }
 
     async fn pick_start(&self, tab: &TabId) -> Result<()> {
@@ -3497,21 +3518,8 @@ impl Context for ChromiumContext {
         let mut failed = None;
         // The button went down after the keys, so it goes up first, where
         // the pointer is, with the modifiers still held.
-        let button = {
-            let mut button = lock_button(&tab);
-            std::mem::take(&mut button.down).then_some(button.at)
-        };
-        if let Some([x, y]) = button {
-            let release = json!({
-                "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0,
-                "clickCount": 1, "modifiers": keys::modifiers(&lock_held(&tab)),
-            });
-            if let Err(e) = self
-                .release_input(&tab, "Input.dispatchMouseEvent", release)
-                .await
-            {
-                failed.get_or_insert(e);
-            }
+        if let Err(e) = self.release_button(&tab).await {
+            failed.get_or_insert(e);
         }
         loop {
             // Each key leaves the record before its event, so a failure
