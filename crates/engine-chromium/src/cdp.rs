@@ -16,6 +16,8 @@ use clast_browser_engine::{Dialog, DialogKind, replace_lone_surrogates};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::passwords::{self, Passwords};
+
 #[derive(Debug, Clone)]
 pub struct Event {
     pub session: Option<String>,
@@ -87,6 +89,7 @@ type Revisions = Arc<Mutex<HashMap<String, Tracked>>>;
 struct Tracked {
     revision: Arc<AtomicU64>,
     dialog: watch::Sender<Option<Shown>>,
+    passwords: Arc<Mutex<Passwords>>,
 }
 
 /// A dialog a page has open. `id` tells it from the next one, even an
@@ -230,12 +233,19 @@ impl Cdp {
     /// Count commits in the pipe reader before later replies are delivered.
     /// A lagging broadcast subscriber must never miss a revision.
     /// Follows the session's open dialog the same way: [`Revision::dialog`].
-    pub fn track_revision(&self, session: &str, initial: u64) -> Revision {
+    /// Values typed into password fields go to `passwords`, and only there.
+    pub fn track_revision(
+        &self,
+        session: &str,
+        initial: u64,
+        passwords: Arc<Mutex<Passwords>>,
+    ) -> Revision {
         let value = Arc::new(AtomicU64::new(initial));
         let (dialog, shown) = watch::channel(None);
         let tracked = Tracked {
             revision: value.clone(),
             dialog,
+            passwords,
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
         Revision {
@@ -622,6 +632,10 @@ fn read_loop(
                     "Page.javascriptDialogClosed" => {
                         tracked.dialog.send_replace(None);
                     }
+                    "Runtime.bindingCalled" if passwords::is_report(&params) => {
+                        lock(&tracked.passwords).record(&params);
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -961,8 +975,8 @@ mod tests {
     #[test]
     fn revisions_follow_main_frame_commits_even_when_a_loader_repeats() {
         let (cdp, _sent, events) = detached_cdp(Duration::from_secs(1));
-        let tab = cdp.track_revision("S1", 1);
-        let other = cdp.track_revision("S2", 1);
+        let tab = cdp.track_revision("S1", 1, Arc::default());
+        let other = cdp.track_revision("S2", 1, Arc::default());
         let events_from_browser = [
             ("Page.frameNavigated", json!({"frame": {"loaderId": "A"}})),
             (
@@ -1004,8 +1018,8 @@ mod tests {
     #[test]
     fn a_dialog_is_open_from_its_opening_to_its_close_or_the_next_document() {
         let (cdp, _sent, events) = detached_cdp(Duration::from_secs(1));
-        let tab = cdp.track_revision("S1", 1);
-        let other = cdp.track_revision("S2", 1);
+        let tab = cdp.track_revision("S1", 1, Arc::default());
+        let other = cdp.track_revision("S2", 1, Arc::default());
         let (shown, elsewhere) = (tab.dialog(), other.dialog());
         let read = |incoming: &[(&str, Value)]| {
             let mut wire = Vec::new();

@@ -555,11 +555,11 @@ person](#asking-for-the-person)). `request_site_signin{site}` asks for their
 sign-in to one site (see [Site sign-in for a headless
 workspace](#site-sign-in-for-a-headless-workspace)). The evidence
 tools are `console`,
-`network` and `response_body`, plus
+`network`, `request` and `response_body` (see [Requests](#requests)), plus
 `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start` and
 `chromium_record_stop` for the `chromium.*` operations below. MCP clients such
 as Claude Code accept only letters, digits, `_` and `-` in tool names, hence
-the underscore. Console text, response bodies and traced function names arrive
+the underscore. Console text, request details, response bodies and traced function names arrive
 between untrusted-page-content markers.
 
 - Claude Code: `claude mcp add browser -- clast-browser mcp`
@@ -1001,7 +1001,7 @@ request and stops at the first that fails, unless that step has
   and in the workspace's events (URLs, titles, dialog messages) while it runs
   and for 2 s after. It captures no screenshot. Conditions still check the
   page itself, so `wait` and `assert` can test for an echoed value.
-- The tab's `console`, `network` and `response_body` replies redact the
+- The tab's `console`, `network`, `request` and `response_body` replies redact the
   values until the tab closes, as its logs keep them. A workflow with
   secrets on a tab being recorded answers `busy`, and so does
   `chromium_record_start` while one runs there. Direct calls such as
@@ -1010,7 +1010,7 @@ request and stops at the first that fails, unless that step has
 - A value is found as typed, with whitespace runs collapsed, JSON-escaped
   (as snapshots quote it), percent- or form-encoded (as a GET form puts it
   in a URL), and where a snapshot or the engine cuts it off: a start of it,
-  4 characters or more, that ends a quoted string or a line, or that the
+  4 characters or more, that ends a quoted string, a parameter or a line, or that the
   engine's ` …` clip mark follows. Text that keeps repeating a value's start,
   past a fixed amount of matching, is replaced whole by `[secret]`. Collapsed
   whitespace is JavaScript's `\s`, as WebKit's snapshots use it. A start of 1
@@ -1219,6 +1219,63 @@ same action id: if the first request was only slow to arrive, the repeat
 answers `duplicate_action` instead of running twice; look the receipt up
 again. A receipt keeps an error's code and at most 1 KiB of its message,
 redacted as the reply was for a workflow with secrets.
+
+## Requests
+
+`network` lists a tab's requests with their ids. `request` (SDK:
+`Client::request_details`, CLI: `clast-browser request TAB ID`) takes one and
+returns what it sent and got back:
+
+- the request and each redirect it followed as `steps`, each with its URL, path,
+  decoded query parameters, request and response headers, and status;
+- each step's request body: a form as fields, JSON and other text as text. The
+  service keeps the first 64 KiB, `max_bytes` cuts further, and a cut body says
+  `truncated`. A binary body, a body with a file in it and one over 1 MiB show
+  only their type and size;
+- the response and finish times, and the script position that started the
+  request, when known.
+
+Chromium only; other engines answer `unsupported`. Requests of out-of-process
+iframes and workers are not recorded. A tab keeps 8 MiB of details: older
+requests stay in the list without them.
+
+### Credentials in replies
+
+`network`, `request` and `response_body` never show the credentials they
+recognise, and no option turns that off. Names stay, values read `[redacted]`:
+
+- `Authorization`, `Cookie`, `Set-Cookie` and proxy credentials, and every
+  header, query parameter, form field and JSON, JavaScript or GraphQL member
+  whose name says it is a credential, such as `access_token`, `apiKey`,
+  `client_secret`, `password`, `session` or `sig`. Under such a name, every
+  value in an object or list is hidden. JSON inside a string, a URL inside a
+  parameter, and text with JSON, percent or HTML quote escapes are covered too,
+  also inside each other, up to a fixed amount of decoding.
+- The login in `https://user:password@host`, and an OAuth `code`.
+- JSON Web Tokens, what follows `Bearer` and `Basic`, and tokens with a known
+  prefix (GitHub, GitLab, Slack, Stripe, AWS, Google, npm and others), under any
+  name.
+
+Values the service knows read `[secret]`: workflow secrets, and on Chromium
+what the tab's password fields held (the last 256 values), also URL- or
+JSON-encoded. While one was being typed, it is hidden from its fourth character
+on. A password of 1 to 3 characters is hidden only where it is a whole string or
+parameter.
+`url_contains` matches the URL as shown, so it cannot be used to guess a hidden
+value.
+
+It cannot recognise:
+
+- a credential with no known shape under a name that does not say so, in a URL
+  path, or in a `{"name": ..., "value": ...}` pair;
+- one in a hidden form field or another HTML attribute, or in text that does not
+  quote it, such as YAML;
+- anything in a binary body, or that the page encrypted, hashed or
+  base64-encoded;
+- a password in a closed shadow root or an out-of-process iframe, or one a
+  script sets and sends without any input to the page.
+
+It also hides some harmless values, such as a paging token.
 
 ## Performance traces
 

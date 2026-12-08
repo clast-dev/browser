@@ -8,6 +8,7 @@ mod evidence;
 mod keys;
 mod movie;
 mod navigation;
+mod passwords;
 mod pick;
 mod pointer;
 mod popup;
@@ -29,10 +30,10 @@ use clast_browser_engine::{
     Area, BodyContent, Capability, Carried, Chord, CloseReason, ConsoleMessage, Context, Cookie,
     CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine,
     EngineError, FrameStream, HeldKey, Located, NetworkRequest, PageSnapshot, PickedRefs,
-    PointFrame, Pointer, Recorded, Recording, ResponseBody, Result, Screenshot, SelectedOption,
-    SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver, TabStats, TraceSummary, UploadFile, Usage, anchor_expression, describe_expression,
-    from_page_json,
+    PointFrame, Pointer, Recorded, Recording, RequestDetails, ResponseBody, Result, Screenshot,
+    SelectedOption, SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TabStats, TraceSummary, UploadFile, Usage, anchor_expression,
+    describe_expression, from_page_json,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -65,6 +66,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Screenshot,
     Capability::Console,
     Capability::Network,
+    Capability::RequestDetails,
     Capability::ChromiumTrace,
     Capability::ChromiumRecord,
     Capability::Budget,
@@ -1640,7 +1642,14 @@ impl Shared {
             .await
             .map_err(engine)?;
         let session = str_field(&attached, "sessionId")?;
-        let revision = self.cdp.track_revision(&session, initial_revision);
+        let passwords = log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .passwords
+            .clone();
+        let revision = self
+            .cdp
+            .track_revision(&session, initial_revision, passwords);
         // Subscribed before the domains are enabled, so no early event is lost.
         let recorder = tokio::spawn(evidence::record(
             self.cdp.subscribe(),
@@ -1719,6 +1728,19 @@ impl Shared {
             json!({ "source": events::TITLE_WATCH, "worldName": events::TITLE_WORLD }),
         )
         .await?;
+        // Password field values, so that replies about traffic can hide them.
+        self.call(
+            &tab,
+            "Runtime.addBinding",
+            json!({ "name": passwords::BINDING, "executionContextName": passwords::WORLD }),
+        )
+        .await?;
+        self.call(
+            &tab,
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": passwords::WATCH, "worldName": passwords::WORLD }),
+        )
+        .await?;
         // The element picker's report, from its own isolated world only.
         self.call(
             &tab,
@@ -1731,7 +1753,11 @@ impl Shared {
         self.call(
             &tab,
             "Network.enable",
-            json!({ "maxResourceBufferSize": MAX_KEPT_BODY, "maxTotalBufferSize": 4 * MAX_KEPT_BODY }),
+            json!({
+                "maxResourceBufferSize": MAX_KEPT_BODY,
+                "maxTotalBufferSize": 4 * MAX_KEPT_BODY,
+                "maxPostDataSize": evidence::MAX_SENT_BODY,
+            }),
         )
         .await?;
         self.call(
@@ -3939,6 +3965,29 @@ impl Context for ChromiumContext {
                 truncated,
             })
         }
+    }
+
+    async fn request_details(&self, tab: &TabId, request: &str) -> Result<RequestDetails> {
+        let log = self.log(tab).await?;
+        let log = log.lock().unwrap_or_else(|e| e.into_inner());
+        match (log.details(request), log.url_of(request)) {
+            (Some(details), _) => Ok(details),
+            (None, Some(_)) => Err(EngineError::Engine(format!(
+                "details of {request} are no longer kept: later requests replaced them"
+            ))),
+            (None, None) => Err(EngineError::UnknownRequest(request.to_owned())),
+        }
+    }
+
+    async fn typed_passwords(&self, tab: &TabId) -> Result<Vec<String>> {
+        let log = self.log(tab).await?;
+        let passwords = log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .passwords
+            .clone();
+        let values = passwords.lock().unwrap_or_else(|e| e.into_inner()).values();
+        Ok(values)
     }
 
     async fn trace_start(&self, tab: &TabId) -> Result<()> {

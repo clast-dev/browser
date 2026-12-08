@@ -1,0 +1,56 @@
+<!doctype html>
+<title>Request details</title>
+<p>Sends one request of each kind on load, and the fields' values on demand.</p>
+<form method="post" action="/api/form?step=1">
+	<input name="user" value="ada" aria-label="User" />
+	<!-- A name that says nothing about what it holds. -->
+	<input name="field7" type="password" aria-label="Code word" />
+	<button>Send form</button>
+</form>
+<!-- Sent on every key, as a strength meter does. -->
+<input id="rated" type="password" aria-label="New code word" oninput="rate(this.value)" />
+<input id="note" aria-label="Note" />
+<button type="button" onclick="sendFields()">Send fields</button>
+<script>
+	const post = (url, body, headers = {}) => fetch(url, { method: 'POST', body, headers });
+	const json = { 'content-type': 'application/json' };
+
+	async function sendAll() {
+		await post(
+			'/api/json?page=2&api_key=fixture-query-key',
+			JSON.stringify({
+				search: 'shoes',
+				user: { accessToken: 'fixture-nested-token', list: [{ pin: 47114711 }] },
+				inner: JSON.stringify({ secret: 'fixture-inner-secret', kept: 'kept-inner' }),
+			}),
+			{ ...json, authorization: 'Bearer fixture-bearer-1', 'x-session-token': 'fixture-header-token' },
+		);
+		await post(
+			'/api/graphql',
+			JSON.stringify({
+				operationName: 'FindShoes',
+				query: 'query FindShoes($size: Int) { shoes(size: $size) { id } }',
+				variables: { size: 42 },
+			}),
+			json,
+		);
+		await fetch('/api/old');
+		await post('/api/binary', new Uint8Array([0, 255, 1]), { 'content-type': 'image/png' });
+		const form = new FormData();
+		form.append('up', new File(['file content'], 'a.txt', { type: 'text/plain' }));
+		await post('/api/upload', form);
+		await post('/api/long', 'x'.repeat(70000));
+		document.title = 'Sent';
+	}
+
+	const rate = (word) => fetch('/api/rate?w=' + encodeURIComponent(word) + '&v=1');
+
+	async function sendFields() {
+		const word = document.querySelector('[type=password]').value;
+		const note = document.querySelector('#note').value;
+		await post('/api/echo?w=' + encodeURIComponent(word), JSON.stringify({ word, note }), json);
+		document.title = 'Fields sent';
+	}
+
+	sendAll();
+</script>

@@ -787,6 +787,7 @@ async fn lists_the_tools() {
             "close",
             "console",
             "network",
+            "request",
             "response_body",
             "workflow",
             "run_saved",
@@ -1799,6 +1800,18 @@ async fn console_network_and_a_response_body() {
         )
         .await;
     let id = page.split_whitespace().next().unwrap();
+    let request = mcp
+        .ok("request", json!({ "tab": "t1", "request": id }))
+        .await;
+    let (head, rest) = request.split_once('\n').unwrap();
+    assert_eq!(head, format!("request {id}"));
+    assert!(
+        rest.starts_with("<<<untrusted-page-content nonce=")
+            && rest.contains(&format!("\nGET {base}/evidence.html -> 200\n"))
+            && rest.contains("\nresponse headers:\n")
+            && rest.contains("\n  content-type: text/html"),
+        "{request}"
+    );
     let body = mcp
         .ok("response_body", json!({ "tab": "t1", "request": id }))
         .await;
@@ -1924,6 +1937,7 @@ async fn evidence_arguments_are_checked_before_the_service() {
         ("screenshot", json!({ "tab": "t1", "full_page": "yes" })),
         ("console", json!({ "tab": "t1", "min_level": "loud" })),
         ("network", json!({ "tab": "t1", "failed_only": 1 })),
+        ("request", json!({ "tab": "t1" })),
         ("response_body", json!({ "tab": "t1" })),
         (
             "response_body",

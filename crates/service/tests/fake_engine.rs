@@ -131,6 +131,8 @@ async fn operations_the_engine_lacks_are_unsupported() {
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     let err = ws.console(&tab, None).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+    let err = ws.request_details(&tab, "r1", None).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     // An engine-specific (`chromium.*`) operation on another engine.
     let err = ws.chromium_trace_start(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");

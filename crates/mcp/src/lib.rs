@@ -22,7 +22,7 @@ use base64::Engine as _;
 use clast_browser_sdk::{
     Area, Client, CloseReason, ConsoleLog, Dialog, ElementShot, Endpoint, Error, ErrorBody,
     ErrorCode, Event, Evidence, EvidenceKind, Gesture, JoinableList, Level, MAX_SLEEP_MS,
-    NetworkFilter, NetworkLog, Note, NoteClaims, NoteImage, Notice, Origin, ReplyIdentity,
+    MISSED_EVENTS, NetworkFilter, Note, NoteClaims, NoteImage, Notice, Origin, ReplyIdentity,
     ResponseBody, Role, SnapshotScope, Tab, Target, TraceSummary, Unit, WORKFLOW_DEADLINE_MS,
     WorkflowReport, WorkflowStep, WorkspaceEngine, describe_notice, describe_receipt,
     parse_workspace_engine, session_key,
@@ -32,6 +32,7 @@ use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
+use clast_browser_sdk::{describe_network, describe_request};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -549,7 +550,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("url_contains", Kind::Str, false),
             ("failed_only", Kind::Bool, false),
         ],
-        "response_body" => &[
+        "request" | "response_body" => &[
             TAB,
             ("request", Kind::Str, true),
             ("max_bytes", Kind::Count, false),
@@ -1500,7 +1501,13 @@ impl Session {
                 };
                 let log = c.network(&tab, filter).await;
                 main.capture(c);
-                vec![text_item(network_text(&log?))]
+                vec![text_item(describe_network(&log?))]
+            }
+            "request" => {
+                let max = args.get("max_bytes").and_then(Value::as_u64);
+                let details = c.request_details(&tab, arg("request"), max).await;
+                main.capture(c);
+                vec![text_item(describe_request(&details?))]
             }
             "response_body" => {
                 let max = args.get("max_bytes").and_then(Value::as_u64);
@@ -1777,10 +1784,6 @@ fn describe(e: &Error) -> String {
     }
 }
 
-/// Said when the service's event buffer overflowed, so the agent does not
-/// read a gap as silence.
-const MISSED: &str = "some events were missed; this list is incomplete";
-
 /// One message per entry: level, the script's URL when known, then the
 /// page's text between untrusted markers.
 fn console_text(log: &ConsoleLog) -> String {
@@ -1802,39 +1805,7 @@ fn console_text(log: &ConsoleLog) -> String {
         lines.push("no console messages".into());
     }
     if log.missed_events {
-        lines.push(MISSED.into());
-    }
-    lines.join("\n")
-}
-
-/// One line per request: id, method, outcome, type and URL. The id is what
-/// response_body takes.
-fn network_text(log: &NetworkLog) -> String {
-    let mut lines: Vec<String> = log
-        .requests
-        .iter()
-        .map(|r| {
-            let outcome = match (r.status, &r.failure) {
-                (_, Some(failure)) => format!("failed ({failure})"),
-                (Some(status), None) => status.to_string(),
-                (None, None) => "pending".into(),
-            };
-            let mime = r
-                .mime_type
-                .as_ref()
-                .map(|m| format!(" {m}"))
-                .unwrap_or_default();
-            format!(
-                "{} {} {outcome} {}{mime} {}",
-                r.id, r.method, r.resource_type, r.url
-            )
-        })
-        .collect();
-    if lines.is_empty() {
-        lines.push("no requests".into());
-    }
-    if log.missed_events {
-        lines.push(MISSED.into());
+        lines.push(MISSED_EVENTS.into());
     }
     lines.join("\n")
 }
@@ -2133,9 +2104,10 @@ const HELP_TOPICS: &[&str] = &["workflow", "saved", "pointer", "keys", "notes", 
 
 /// Most `tools/list` may weigh, as the compact JSON this server sends.
 /// `tools_list_stays_within_its_budget` holds it there. 12.5 KiB since
-/// `request_site_signin` (#162), 13 KiB since `fill_login`.
+/// `request_site_signin` (#162), 13 KiB since `fill_login`, 13.5 KiB since
+/// `request` (#200).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 13 * 1024;
+const TOOLS_BUDGET: usize = 13 * 1024 + 512;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2217,6 +2189,7 @@ fn tools() -> Value {
         { "name": "close", "description": "Close a tab.", "inputSchema": on_tab.clone() },
         { "name": "console", "description": "The tab's console messages and uncaught exceptions, oldest first.", "inputSchema": schema(json!({ "tab": tab, "min_level": { "enum": LEVELS } }), &["tab"]) },
         { "name": "network", "description": "The tab's requests in order: id, method, status, type, MIME type, URL.", "inputSchema": schema(json!({ "tab": tab, "url_contains": string, "failed_only": { "type": "boolean" } }), &["tab"]) },
+        { "name": "request", "description": "What a request sent and got back, by its network id: query, headers, body sent, redirects, timing, starting script. Chromium only.", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
         { "name": "response_body", "description": "A request's body by its network id, cut at max_bytes (default 64 KiB, at most 1 MiB).", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
         {
             "name": "workflow",

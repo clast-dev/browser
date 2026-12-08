@@ -142,6 +142,9 @@ pub enum Capability {
     /// Read a tab's network requests and their response bodies, with the
     /// same limit as [`Capability::Console`].
     Network,
+    /// Read what one request sent and got back besides the response body
+    /// ([`Context::request_details`]).
+    RequestDetails,
     /// `chromium.*`: a performance trace of one tab, started and stopped
     /// around an action. Chromium only.
     ChromiumTrace,
@@ -204,6 +207,7 @@ impl Capability {
             Capability::Screenshot => "screenshot",
             Capability::Console => "console",
             Capability::Network => "network",
+            Capability::RequestDetails => "request_details",
             Capability::ChromiumTrace => "chromium_trace",
             Capability::ChromiumRecord => "chromium_record",
             Capability::Budget => "budget",
@@ -865,6 +869,59 @@ pub struct Recorded<T> {
     /// The engine dropped events at least once (it fell behind the browser),
     /// so entries may be missing or show a request as still in flight.
     pub missed_events: bool,
+}
+
+/// One request as the browser sent it and was answered, redirects included.
+/// Nothing in it is redacted: it holds cookies, tokens and passwords, so
+/// only the service may read it, and it has no `Debug`.
+#[derive(Clone)]
+pub struct RequestDetails {
+    /// The request and each redirect it followed, oldest first.
+    pub steps: Vec<RequestStep>,
+    pub resource_type: String,
+    pub mime_type: Option<String>,
+    pub failure: Option<String>,
+    /// The script that started it, when one did and the engine knows which.
+    pub script: Option<ScriptPosition>,
+    /// When it started, in Unix milliseconds.
+    pub started_at_ms: Option<f64>,
+    /// From the start to the last step's response headers.
+    pub response_ms: Option<f64>,
+    /// From the start to the end of the response body, or to the failure.
+    pub finished_ms: Option<f64>,
+    /// As [`Recorded::missed_events`].
+    pub missed_events: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct RequestStep {
+    pub method: String,
+    pub url: String,
+    pub request_headers: Vec<(String, String)>,
+    pub body: Option<SentBody>,
+    pub status: Option<u16>,
+    pub response_headers: Vec<(String, String)>,
+}
+
+/// What a request sent as its body.
+#[derive(Clone)]
+pub struct SentBody {
+    /// The start of the body. `None` when the engine has no bytes of it: it
+    /// contains a file or a blob, or is too large to keep.
+    pub bytes: Option<Vec<u8>>,
+    /// The whole body's size, when known.
+    pub size: Option<u64>,
+    /// `bytes` is only the start.
+    pub truncated: bool,
+}
+
+/// A place in a page's script. Line and column count from 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptPosition {
+    pub url: String,
+    pub function: String,
+    pub line: u32,
+    pub column: u32,
 }
 
 /// A response body, cut to the requested size.
@@ -1660,6 +1717,25 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<ResponseBody>> + Send {
         let _ = (tab, request, max_bytes);
         async { Err(EngineError::Unsupported(Capability::Network)) }
+    }
+
+    /// What request `request` (an id from [`Context::network`]) sent and got
+    /// back. Needs no page: it answers for an unloaded tab as well.
+    fn request_details(
+        &self,
+        tab: &TabId,
+        request: &str,
+    ) -> impl Future<Output = Result<RequestDetails>> + Send {
+        let _ = (tab, request);
+        async { Err(EngineError::Unsupported(Capability::RequestDetails)) }
+    }
+
+    /// The values the tab's password fields held since it opened, for the
+    /// service to hide in what it shows of the tab's traffic. Empty for an
+    /// engine that does not follow them.
+    fn typed_passwords(&self, tab: &TabId) -> impl Future<Output = Result<Vec<String>>> + Send {
+        let _ = tab;
+        async { Ok(Vec::new()) }
     }
 
     /// Starts a performance trace of the tab. An engine may run only one

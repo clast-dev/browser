@@ -3,6 +3,7 @@
 //! the evidence it keeps, and in its workspace's events while it runs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use clast_browser_protocol::{
     WorkflowReport,
 };
 
+use crate::decoded::View;
 use crate::lock;
 
 /// How long a finished workflow's values stay redacted in events: the
@@ -21,14 +23,48 @@ const EVENT_GRACE: Duration = Duration::from_secs(2);
 /// ends. Shorter, it would take letters off ordinary text.
 const MIN_CUT: usize = 4;
 
-/// The values one workflow's results must not show, longest first, so a
-/// value containing another is replaced whole. Each value is also matched
-/// as snapshots render it: with whitespace runs collapsed and trimmed, and
-/// JSON-escaped, as they quote names and values. Snapshots cut long names
-/// and values (WebKit's `page_dom.js` at 256 UTF-16 units, surrounding text
-/// included), so a start of a value of [`MIN_CUT`] characters or more that
-/// ends a quoted string, a line (extracts) or the text, is redacted too.
-pub(crate) struct Redactor(Vec<String>);
+/// The shortest password field value that is redacted in any text. Shorter,
+/// it would take letters off ordinary text: see [`Redactor::whole`].
+const MIN_PASSWORD: usize = 4;
+
+/// The values one workflow's results must not show. Each value is also
+/// matched as snapshots render it: with whitespace runs collapsed and
+/// trimmed, and JSON-escaped, as they quote names and values; as a form
+/// writes it, with `+` for a space; and however its characters are escaped
+/// ([`View`]). Snapshots cut long names and values (WebKit's `page_dom.js`
+/// at 256 UTF-16 units, surrounding text included), so a start of a value of
+/// [`MIN_CUT`] characters or more that ends a quoted string, a parameter, a
+/// line (extracts) or the text, is redacted too.
+pub(crate) struct Redactor {
+    values: Vec<Value>,
+    /// Values by their first bytes, [`HEAD`] or all of a shorter one, so that
+    /// a text is searched once however many values there are. Pages choose
+    /// password values, up to 256 of them.
+    heads: HashMap<Vec<u8>, Vec<usize>>,
+    /// Which hashes of [`HEAD`] bytes start a value: most text ends here.
+    filter: Vec<u64>,
+    /// Lengths of `heads` under [`HEAD`], and of `whole`.
+    short: Vec<usize>,
+    /// Password values too short to look for in any text: hidden only where
+    /// one is all of a parameter or a string.
+    whole: HashSet<String>,
+    whole_lengths: Vec<usize>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Value {
+    text: String,
+    /// A password field's, which the page may have sent on every key.
+    password: bool,
+}
+
+const HEAD: usize = 4;
+
+/// The bit of [`Redactor::filter`] for a text's next bytes.
+fn filter_bit(head: [u8; HEAD]) -> (usize, u64) {
+    let hash = u32::from_le_bytes(head).wrapping_mul(0x9E37_79B1) >> 16;
+    (hash as usize / 64, 1 << (hash % 64))
+}
 
 impl Redactor {
     /// `None` for a workflow that names no secrets.
@@ -37,30 +73,64 @@ impl Redactor {
     }
 
     pub(crate) fn from_values<'a>(values: impl Iterator<Item = &'a str>) -> Option<Arc<Self>> {
-        let values = values
-            .flat_map(|v| [norm(v), v.to_owned()])
-            .flat_map(|v| {
-                // A string always serializes, quoted.
-                let quoted = serde_json::to_string(&v).unwrap_or_else(|_| "\"\"".into());
-                [quoted[1..quoted.len() - 1].to_owned(), v]
-            })
-            .filter(|v| !v.is_empty());
-        Self::of(values)
+        let password = false;
+        Self::of(
+            values
+                .flat_map(written)
+                .map(|text| Value { text, password }),
+        )
+    }
+
+    /// For what password fields held.
+    fn passwords(values: &[String]) -> Option<Arc<Self>> {
+        let password = true;
+        let values = values.iter().flat_map(|v| written(v));
+        Self::of(values.map(|text| Value { text, password }))
     }
 
     /// One redactor for the values of several, so their matches are found
     /// together: applied one after another, a shorter value's replacement
     /// would leave the rest of a longer one.
     pub(crate) fn combined<'a>(redactors: impl IntoIterator<Item = &'a Self>) -> Option<Arc<Self>> {
-        Self::of(redactors.into_iter().flat_map(|r| r.0.iter().cloned()))
+        Self::of(redactors.into_iter().flat_map(|r| r.values.iter().cloned()))
     }
 
-    fn of(values: impl Iterator<Item = String>) -> Option<Arc<Self>> {
-        let mut values: Vec<String> = values.collect();
+    fn of(values: impl Iterator<Item = Value>) -> Option<Arc<Self>> {
+        let mut values: Vec<_> = values.filter(|v| !v.text.is_empty()).collect();
         values.sort();
-        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
         values.dedup();
-        (!values.is_empty()).then(|| Arc::new(Self(values)))
+        let mut heads: HashMap<Vec<u8>, Vec<_>> = HashMap::new();
+        let mut filter = vec![0; (1 << 16) / 64];
+        let mut whole = HashSet::new();
+        for (i, Value { text, password }) in values.iter().enumerate() {
+            if *password && text.chars().nth(MIN_PASSWORD - 1).is_none() {
+                whole.insert(text.clone());
+                continue;
+            }
+            let head = &text.as_bytes()[..text.len().min(HEAD)];
+            if let Ok(head) = head.try_into() {
+                let (word, bit) = filter_bit(head);
+                filter[word] |= bit;
+            }
+            heads.entry(head.to_vec()).or_default().push(i);
+        }
+        let lengths = |all: &mut dyn Iterator<Item = usize>| {
+            all.collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let short = lengths(&mut heads.keys().map(Vec::len).filter(|n| *n < HEAD));
+        let whole_lengths = lengths(&mut whole.iter().map(String::len));
+        (!values.is_empty()).then(|| {
+            Arc::new(Self {
+                values,
+                heads,
+                filter,
+                short,
+                whole,
+                whole_lengths,
+            })
+        })
     }
 
     /// Every match is found in the text as it is, then each run of
@@ -69,8 +139,15 @@ impl Redactor {
     /// as they are: redacting twice changes nothing.
     pub(crate) fn str(&self, s: &mut String) {
         let work = Work::for_text(s.len());
-        let mut spans = self.plain(s, &work);
-        spans.extend(self.encoded(s, &work));
+        let mut spans = Vec::new();
+        for view in View::all(s) {
+            let found = self.find(&view.text, &work).into_iter();
+            spans.extend(
+                found
+                    .map(|at| view.original(at))
+                    .map(|at| (at.start, at.end)),
+            );
+        }
         if work.exhausted() {
             // Text that keeps repeating the start of a value: rather than
             // match it for seconds, none of it is shown.
@@ -101,46 +178,54 @@ impl Redactor {
         *s = out;
     }
 
-    /// Where the values are, as they are and as starts a snapshot cut off.
-    fn plain(&self, s: &str, work: &Work) -> Vec<(usize, usize)> {
-        let mut spans = Vec::new();
-        for value in &self.0 {
-            for at in occurrences(s, value) {
-                if !work.spend(value.len()) {
-                    return spans;
+    /// Where the values are in `s`, as they are and as starts that were cut
+    /// off.
+    fn find(&self, s: &str, work: &Work) -> Vec<Range<usize>> {
+        let b = s.as_bytes();
+        let mut found = Vec::new();
+        for at in 0..b.len() {
+            let head = b[at..].first_chunk::<HEAD>().is_some_and(|head| {
+                let (word, bit) = filter_bit(*head);
+                self.filter[word] & bit != 0
+            });
+            let lengths = head.then_some(HEAD).into_iter();
+            let lengths = lengths.chain(self.short.iter().copied());
+            for length in lengths.filter(|n| at + n <= b.len()) {
+                for &i in self.heads.get(&b[at..at + length]).into_iter().flatten() {
+                    let Value { text, password } = &self.values[i];
+                    let same = text.bytes().zip(&b[at..]).take_while(|(v, t)| v == *t);
+                    let mut end = at + same.count();
+                    if !work.spend(LOOKUP + end - at) {
+                        return found;
+                    }
+                    if end - at < text.len() {
+                        while !s.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        let long = s[at..end].chars().nth(MIN_CUT - 1).is_some();
+                        if !long || !is_cut(&s[end..], *password) {
+                            continue;
+                        }
+                    }
+                    found.push(at..end);
                 }
-                spans.push((at, at + value.len()));
             }
-            cut_starts(s, value, &mut spans, work);
-        }
-        spans
-    }
-
-    /// The values percent- or form-encoded, as a GET form puts them in a
-    /// URL: each piece between URL delimiters, quotes and whitespace that
-    /// has a `%` or `+` is decoded, and is replaced whole if it shows one.
-    fn encoded(&self, s: &str, work: &Work) -> Vec<(usize, usize)> {
-        if !s.contains(['%', '+']) {
-            return Vec::new();
-        }
-        let shows = |piece: &str| {
-            let found = |p: &str| !self.plain(&percent_decode(p), work).is_empty();
-            found(piece) || (piece.contains('+') && found(&piece.replace('+', " ")))
-        };
-        let mut spans = Vec::new();
-        let mut at = 0;
-        for piece in s.split(is_url_delimiter) {
-            if piece.contains(['%', '+']) && shows(piece) {
-                spans.push((at, at + piece.len()));
+            if self.whole.is_empty() || (at > 0 && !b"=\"'".contains(&b[at - 1])) {
+                continue;
             }
-            // The delimiter is one character; the last piece has none.
-            at += piece.len()
-                + s[at + piece.len()..]
-                    .chars()
-                    .next()
-                    .map_or(0, char::len_utf8);
+            // Once for all lengths, of which there are a few: ordinary JSON
+            // has a quote every few bytes.
+            if !work.spend(LOOKUP) {
+                return found;
+            }
+            for end in self.whole_lengths.iter().map(|n| at + n) {
+                let value = s.get(at..end);
+                if value.is_some_and(|v| self.whole.contains(v)) && ends_value(&s[end..]) {
+                    found.push(at..end);
+                }
+            }
         }
-        spans
+        found
     }
 
     fn untrusted(&self, u: &mut Untrusted) {
@@ -196,8 +281,8 @@ impl Redactor {
         }
     }
 
-    /// A console, network or response body reply: the tab keeps what a
-    /// workflow typed in it there, after the workflow.
+    /// A console, network, request or response body reply: the tab keeps
+    /// what a workflow typed in it there, after the workflow.
     fn diagnostics(&self, reply: &mut Reply) {
         match reply {
             Reply::Console(log) => log.messages.iter_mut().for_each(|m| {
@@ -205,10 +290,10 @@ impl Redactor {
                 m.url.iter_mut().for_each(|u| self.str(u));
             }),
             Reply::Network(log) => log.requests.iter_mut().for_each(|r| {
-                self.str(&mut r.url);
-                r.failure.iter_mut().for_each(|f| self.str(f));
+                crate::traffic::each_listed(r, &mut |s| self.str(s));
             }),
             Reply::ResponseBody(body) => body.text.iter_mut().for_each(|t| self.untrusted(t)),
+            Reply::RequestDetails(d) => crate::traffic::each_string(d, &mut |s| self.str(s)),
             _ => {}
         }
     }
@@ -249,31 +334,35 @@ pub(crate) fn occurrences<'a>(s: &'a str, needle: &'a str) -> impl Iterator<Item
     })
 }
 
-/// Where a start of `value`, of [`MIN_CUT`] characters or more and short of
-/// all of it, ends a string: a `"`, a line's end, the end of `s`, or the
-/// ` …` an engine puts where it clipped text follows. That is where a
-/// snapshot or an engine cut the value off.
-fn cut_starts(s: &str, value: &str, spans: &mut Vec<(usize, usize)>, work: &Work) {
-    let Some((head, _)) = value.char_indices().nth(MIN_CUT) else {
-        return;
-    };
-    for at in occurrences(s, &value[..head]) {
-        let matched: usize = s[at..]
-            .chars()
-            .zip(value.chars())
-            .take_while(|(a, b)| a == b)
-            .map(|(a, _)| a.len_utf8())
-            .sum();
-        if !work.spend(matched) {
-            return;
-        }
-        let after = &s[at + matched..];
-        let ends = after.is_empty() || after.starts_with(['"', '\n']) || after.starts_with(" …");
-        if ends && matched < value.len() {
-            spans.push((at, at + matched));
-        }
-    }
+/// `v` in the forms a page or a snapshot writes it, escapes aside.
+fn written(v: &str) -> impl Iterator<Item = String> + use<> {
+    let forms = [norm(v), v.replace(' ', "+"), v.to_owned()];
+    forms.into_iter().flat_map(|v| {
+        // A string always serializes, quoted.
+        let quoted = serde_json::to_string(&v).unwrap_or_else(|_| "\"\"".into());
+        [quoted[1..quoted.len() - 1].to_owned(), v]
+    })
 }
+
+/// Whether a value's start that `after` follows was cut off there, by a
+/// snapshot or an engine: a string, a parameter, a line or the text ends, or
+/// the ` …` an engine puts where it clipped text follows. A `password` may
+/// also have been sent before the rest was typed, as any part of a URL or a
+/// body.
+fn is_cut(after: &str, password: bool) -> bool {
+    after.is_empty()
+        || after.starts_with(['"', '\n', '&'])
+        || after.starts_with(" …")
+        || (password && after.starts_with(|c: char| !c.is_alphanumeric()))
+}
+
+/// Whether a parameter or a string ends before `after`.
+fn ends_value(after: &str) -> bool {
+    after.is_empty() || after.starts_with(['"', '\'', '&', '#', ';', ' ', '\n'])
+}
+
+/// What one look into the index costs, in the bytes [`Work`] counts.
+const LOOKUP: usize = 8;
 
 /// How many bytes one redaction may compare against the values: enough for
 /// any page that does not keep repeating a value's start, and bounded so a
@@ -286,7 +375,7 @@ struct Work {
 impl Work {
     fn for_text(len: usize) -> Self {
         Self {
-            left: std::cell::Cell::new((len * 16 + (1 << 20)).min(64 << 20)),
+            left: std::cell::Cell::new((len * 16 + (64 << 10)).min(64 << 20)),
             out: std::cell::Cell::new(false),
         }
     }
@@ -308,10 +397,6 @@ impl Work {
     fn exhausted(&self) -> bool {
         self.out.get()
     }
-}
-
-fn is_url_delimiter(c: char) -> bool {
-    c.is_whitespace() || "\"'<>/?#&;=".contains(c)
 }
 
 /// `s` with each `%XX` made its byte; invalid UTF-8 is replaced.
@@ -446,6 +531,16 @@ impl Tabs {
         let mut state = lock(&self.state);
         state.typed.clear();
         state.recording.clear();
+    }
+
+    /// Hides in a reply about `tab`'s traffic what workflows typed there and
+    /// what its password fields held, `passwords`.
+    pub(crate) fn hide(&self, tab: &str, passwords: &[String], reply: &mut Reply) {
+        let fields = Redactor::passwords(passwords);
+        let typed = self.typed(tab);
+        if let Some(r) = Redactor::combined(fields.iter().chain(&typed).map(|r| &**r)) {
+            r.diagnostics(reply);
+        }
     }
 
     /// The values secret workflows typed in `tab`, for any answer about it
@@ -660,6 +755,117 @@ mod tests {
         r.str(&mut s);
         assert_eq!(s, before, "other encoded text stays");
         assert_eq!(percent_decode("%zz%4"), "%zz%4");
+    }
+
+    /// PHP and others escape `/` and non-ASCII letters, which JSON leaves
+    /// open; a body can be JSON in a JSON string.
+    #[test]
+    fn a_value_is_replaced_with_optional_json_escapes() {
+        let r = redactor(&["pä/ss😀1"]);
+        // `~` stands for a backslash.
+        let inner = r#"{"a":"p~u00e4~/ss~ud83d~ude001","b":"stays"}"#.replace('~', "\\");
+        let mut s = inner.clone();
+        r.str(&mut s);
+        assert_eq!(s, r#"{"a":"[secret]","b":"stays"}"#);
+        let mut s = serde_json::json!({ "body": inner, "c": "stays" }).to_string();
+        r.str(&mut s);
+        assert_eq!(
+            s,
+            r#"{"body":"{\"a\":\"[secret]\",\"b\":\"stays\"}","c":"stays"}"#
+        );
+        let mut s = r#"{"u":"http:\/\/a\/","v":"ä \x"}"#.to_owned();
+        let before = s.clone();
+        r.str(&mut s);
+        assert_eq!(s, before, "other escaped text stays");
+    }
+
+    #[test]
+    fn a_value_is_replaced_encoded_twice_and_next_to_url_delimiters() {
+        let r = redactor(&["s3cr@t", "Käse/Brot1"]);
+        let mut s = "/s?next=%2Flogin%3Fp%3Ds3cr%2540t&v=/K%C3%A4se/Brot1/x".to_owned();
+        r.str(&mut s);
+        assert_eq!(s, "/s?next=%2Flogin%3Fp%3D[secret]&v=/[secret]/x");
+    }
+
+    /// A page may send a password field on every key, anywhere.
+    #[test]
+    fn a_password_is_hidden_from_its_fourth_letter() {
+        let r = Redactor::passwords(&["hunter2".to_owned(), "123456".to_owned()]).unwrap();
+        for typed in ["hunt", "hunte", "hunter", "hunter2", "1234", "12345"] {
+            let of = |v: &str| {
+                format!(
+                    "/s/{v}/x?p={v}&v=1;q={v};z=1 {{\"p\":\"{v}\",\"n\":{v}}} [{v}] /r/{v}?l=en"
+                )
+            };
+            let mut s = of(typed);
+            r.str(&mut s);
+            assert_eq!(s, of("[secret]"));
+        }
+        let mut s = r#"{"id":1,"qty":12,"q":"hun","w":"hunting","n":12340}"#.to_owned();
+        let before = s.clone();
+        r.str(&mut s);
+        assert_eq!(s, before, "ordinary text stays");
+    }
+
+    #[test]
+    fn a_short_password_is_hidden_where_it_is_a_whole_value() {
+        let r = Redactor::passwords(&["123".to_owned(), "a&b".to_owned()]).unwrap();
+        let mut s = r#"/?a=123&b=1234&c=a%26b {"x":123,"y":"1234","z": "123"}"#.to_owned();
+        r.str(&mut s);
+        assert_eq!(
+            s,
+            r#"/?a=[secret]&b=1234&c=[secret] {"x":123,"y":"1234","z": "[secret]"}"#
+        );
+    }
+
+    /// Typing, deleting and retyping leaves short values of several lengths.
+    #[test]
+    fn ordinary_json_stays_within_the_budget_of_short_values() {
+        let held = ["h", "hu", "hun", "hü", "hunter2"].map(str::to_owned);
+        let r = Redactor::passwords(&held).unwrap();
+        let item = r#"{"id":"1","sku":"A0","size":"S","c":"b","url":"~/p~/1?r=%20x","d":"A &amp; B <a href=~"x~">"},"#;
+        let mut s = item.replace('~', "\\").repeat(4000);
+        let before = s.clone();
+        r.str(&mut s);
+        assert!(s == before, "{} bytes left of {}", s.len(), before.len());
+    }
+
+    /// What ends in `%41` or holds an escape is a value as well.
+    #[test]
+    fn a_value_that_looks_escaped_is_found_where_it_is_escaped_itself() {
+        let value = "x&y%41~n/z".replace('~', "\\");
+        let r = redactor(&[&value]);
+        let json = serde_json::to_string(&value).unwrap();
+        let url: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+        let and = format!("{}u0026", '\\');
+        for written in [json.replace('/', "\\/"), json.replace('&', &and), url, json] {
+            let mut s = format!("a={written}");
+            r.str(&mut s);
+            assert!(s == "a=[secret]" || s == "a=\"[secret]\"", "{written}: {s}");
+        }
+    }
+
+    /// A page can fill 256 password fields by itself, with what its traffic
+    /// is made of.
+    #[test]
+    fn many_values_cost_no_more_than_a_few() {
+        let letters = ["%", "2", "5", "4", "1", "a", "\\", "\"", "=", ":"];
+        let pairs = letters
+            .iter()
+            .flat_map(|a| letters.map(|b| format!("{a}{b}")));
+        let short: Vec<_> = pairs.collect();
+        let twice: Vec<_> = short.iter().map(|v| v.repeat(3)).collect();
+        let long: Vec<_> = (0..256).map(|i| format!("abc{i:03}-{i}")).collect();
+        for held in [&short, &twice, &long] {
+            let r = Redactor::passwords(held).unwrap();
+            for unit in ["\"\\/abcde\"", "%2525252541", "=25", "2525", "\"%2\""] {
+                let mut s = unit.repeat((1 << 20) / unit.len());
+                let started = Instant::now();
+                r.str(&mut s);
+                let took = started.elapsed();
+                assert!(took < Duration::from_secs(5), "{unit}: {took:?}");
+            }
+        }
     }
 
     /// A recorded tab refuses secret workflows, and a running one refuses

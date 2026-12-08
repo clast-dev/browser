@@ -5,21 +5,38 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use clast_browser_engine::{ConsoleMessage, Level, NetworkRequest, Recorded};
+use base64::Engine as _;
+use clast_browser_engine::{
+    ConsoleMessage, Level, NetworkRequest, Recorded, RequestDetails, RequestStep, ScriptPosition,
+    SentBody,
+};
 use serde_json::Value;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::cdp::Event;
+use crate::passwords::Passwords;
 
 /// Entries kept per list and tab.
 const MAX_ENTRIES: usize = 1000;
 /// Longest string kept (console text, URLs), in bytes; longer ones are cut.
 const MAX_TEXT: usize = 8 << 10;
+/// Largest request body Chromium reports; it leaves out a larger one whole.
+pub const MAX_SENT_BODY: usize = 1 << 20;
+/// How much of a request body is kept.
+const KEPT_SENT_BODY: usize = 64 << 10;
+/// Headers kept per message.
+const MAX_HEADERS: usize = 100;
+/// Request details kept per tab, in bytes; the oldest go first.
+const MAX_DETAILS: usize = 8 << 20;
 
 #[derive(Default)]
 pub struct Log {
     console: VecDeque<ConsoleMessage>,
     requests: VecDeque<NetworkRequest>,
+    /// What [`Log::requests`] leaves out, one entry per id, oldest first.
+    exchanges: VecDeque<Exchange>,
+    /// Filled by the pipe reader ([`crate::cdp`]), which never falls behind.
+    pub passwords: Arc<Mutex<Passwords>>,
     /// The recorder fell behind the browser's event stream at least once,
     /// so some entries may be missing or never see their outcome.
     missed: bool,
@@ -49,7 +66,49 @@ impl Log {
             .map(|r| r.url.clone())
     }
 
+    /// Everything kept about the request with this id.
+    pub fn details(&self, id: &str) -> Option<RequestDetails> {
+        let exchange = self.exchanges.iter().rev().find(|e| e.id == id)?;
+        exchange.details(self.missed)
+    }
+
+    /// Adds an event to its request's details.
+    fn record_exchange(&mut self, method: &str, p: &Value) {
+        let Some(id) = str_at(p, "/requestId") else {
+            return;
+        };
+        // Only a redirect continues an id that has sent a request already.
+        let sent = method == "Network.requestWillBeSent";
+        let starts = sent && p.get("redirectResponse").is_none();
+        let at = self.exchanges.iter().rposition(|e| e.id == id);
+        let at = at.filter(|&i| !(starts && !self.exchanges[i].steps.is_empty()));
+        let at = match at {
+            Some(at) => at,
+            // Chromium may report the headers on the wire before the request.
+            None if sent || method.ends_with("ExtraInfo") => {
+                push_bounded(
+                    &mut self.exchanges,
+                    Exchange {
+                        id: id.to_owned(),
+                        ..Default::default()
+                    },
+                );
+                self.exchanges.len() - 1
+            }
+            None => return,
+        };
+        self.exchanges[at].record(method, p);
+        let mut kept: usize = self.exchanges.iter().map(|e| e.size).sum();
+        while kept > MAX_DETAILS && self.exchanges.len() > 1 {
+            kept -= self.exchanges.pop_front().map_or(0, |e| e.size);
+        }
+    }
+
     pub fn record(&mut self, method: &str, p: &Value) {
+        // Data chunks are the frequent ones, and say nothing kept here.
+        if method.starts_with("Network.") && method != "Network.dataReceived" {
+            self.record_exchange(method, p);
+        }
         match method {
             "Runtime.consoleAPICalled" => {
                 let kind = str_at(p, "/type").unwrap_or("log");
@@ -131,6 +190,216 @@ impl Log {
             },
         );
     }
+}
+
+type Headers = Vec<(String, String)>;
+
+/// A request with its redirects, which share its id.
+#[derive(Default)]
+struct Exchange {
+    id: String,
+    steps: Vec<RequestStep>,
+    /// Headers as they were on the wire, cookies included. They come in step
+    /// order, but before or after the steps they belong to.
+    wire_sent: Vec<Headers>,
+    wire_received: Vec<Headers>,
+    /// Steps the network did not serve (a cache): they have no wire headers.
+    off_wire: Vec<usize>,
+    resource_type: String,
+    mime_type: Option<String>,
+    failure: Option<String>,
+    script: Option<ScriptPosition>,
+    wall_time: Option<f64>,
+    /// Browser clock, in seconds.
+    started: Option<f64>,
+    responded: Option<f64>,
+    finished: Option<f64>,
+    /// Bytes of text and body kept.
+    size: usize,
+}
+
+impl Exchange {
+    fn record(&mut self, method: &str, p: &Value) {
+        let time = p.get("timestamp").and_then(Value::as_f64);
+        match method {
+            "Network.requestWillBeSent" => {
+                if let Some(response) = p.get("redirectResponse") {
+                    self.response(response, p.get("redirectHasExtraInfo"));
+                }
+                if self.steps.is_empty() {
+                    self.started = time;
+                    self.wall_time = p.get("wallTime").and_then(Value::as_f64);
+                    self.script = script(p);
+                    let script = self.script.as_ref();
+                    self.size += script.map_or(0, |s| s.url.len() + s.function.len());
+                }
+                self.resource_type = bounded(str_at(p, "/type").unwrap_or("Other"));
+                let r = p.get("request").unwrap_or(&Value::Null);
+                let step = RequestStep {
+                    method: bounded(str_at(r, "/method").unwrap_or("GET")),
+                    url: bounded(str_at(r, "/url").unwrap_or_default()),
+                    request_headers: headers(r.get("headers")),
+                    body: sent_body(r),
+                    ..Default::default()
+                };
+                let body = step.body.as_ref().and_then(|b| b.bytes.as_ref());
+                self.size += step.method.len() + step.url.len() + size_of(&step.request_headers);
+                self.size += body.map_or(0, Vec::len);
+                self.steps.push(step);
+            }
+            "Network.requestWillBeSentExtraInfo" => {
+                let headers = headers(p.get("headers"));
+                self.size += size_of(&headers);
+                self.wire_sent.push(headers);
+            }
+            "Network.responseReceivedExtraInfo" => {
+                let headers = headers(p.get("headers"));
+                self.size += size_of(&headers);
+                self.wire_received.push(headers);
+            }
+            "Network.responseReceived" => {
+                // When the headers came; the event itself can be later than
+                // the end of a short body. A cached response repeats the
+                // timing of the one that filled the cache.
+                let timing = |key| p.pointer("/response/timing")?.get(key)?.as_f64();
+                let headers_at = timing("requestTime")
+                    .zip(timing("receiveHeadersEnd"))
+                    .map(|(sent, ms)| sent + ms / 1000.0)
+                    .filter(|at| self.started.is_some_and(|started| *at >= started));
+                self.responded = headers_at.or(time);
+                if let Some(response) = p.get("response") {
+                    self.mime_type = str_at(response, "/mimeType").map(bounded);
+                    self.size += self.mime_type.as_ref().map_or(0, String::len);
+                    self.response(response, p.get("hasExtraInfo"));
+                }
+            }
+            "Network.loadingFinished" => self.finished = time,
+            "Network.loadingFailed" => {
+                self.finished = time;
+                let reason = str_at(p, "/blockedReason").or_else(|| str_at(p, "/errorText"));
+                self.failure = Some(bounded(reason.unwrap_or("failed")));
+            }
+            _ => {}
+        }
+    }
+
+    /// The last step's response. `on_wire` is false when no wire headers
+    /// come for that step.
+    fn response(&mut self, response: &Value, on_wire: Option<&Value>) {
+        let Some(last) = self.steps.len().checked_sub(1) else {
+            return;
+        };
+        let step = &mut self.steps[last];
+        let status = response.get("status").and_then(Value::as_f64);
+        step.status = status.map(|s| s as u16);
+        step.response_headers = headers(response.get("headers"));
+        self.size += size_of(&step.response_headers);
+        if on_wire == Some(&Value::Bool(false)) {
+            self.off_wire.push(last);
+        }
+    }
+
+    fn details(&self, missed_events: bool) -> Option<RequestDetails> {
+        if self.steps.is_empty() {
+            return None;
+        }
+        let mut steps = self.steps.clone();
+        let (mut sent, mut received) = (self.wire_sent.iter(), self.wire_received.iter());
+        for (i, step) in steps.iter_mut().enumerate() {
+            if !self.off_wire.contains(&i) {
+                if let Some(headers) = sent.next() {
+                    step.request_headers.clone_from(headers);
+                }
+                if let Some(headers) = received.next() {
+                    step.response_headers.clone_from(headers);
+                }
+            }
+            if let Some(body) = &mut step.body
+                && body.size.is_none()
+            {
+                let length = step
+                    .request_headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+                body.size = length.and_then(|(_, value)| value.parse().ok());
+            }
+        }
+        let since = |at: Option<f64>| Some((at? - self.started?) * 1000.0);
+        Some(RequestDetails {
+            steps,
+            resource_type: self.resource_type.clone(),
+            mime_type: self.mime_type.clone(),
+            failure: self.failure.clone(),
+            script: self.script.clone(),
+            started_at_ms: self.wall_time.map(|s| s * 1000.0),
+            response_ms: since(match (self.responded, self.finished) {
+                (Some(responded), Some(finished)) => Some(responded.min(finished)),
+                (responded, _) => responded,
+            }),
+            finished_ms: since(self.finished),
+            missed_events,
+        })
+    }
+}
+
+/// CDP's header object. It joins a repeated header's values with newlines.
+fn headers(v: Option<&Value>) -> Headers {
+    let all = v.and_then(Value::as_object).into_iter().flatten();
+    all.filter_map(|(name, value)| Some((name, value.as_str()?)))
+        .flat_map(|(name, value)| value.split('\n').map(move |v| (bounded(name), bounded(v))))
+        .take(MAX_HEADERS)
+        .collect()
+}
+
+fn size_of(headers: &Headers) -> usize {
+    headers.iter().map(|(n, v)| n.len() + v.len()).sum()
+}
+
+/// The body of a CDP `Request`. Chromium gives no bytes of one that has a
+/// file or blob in it, or is over [`MAX_SENT_BODY`].
+fn sent_body(request: &Value) -> Option<SentBody> {
+    let entries = request.get("postDataEntries").and_then(Value::as_array);
+    let Some(entries) = entries.filter(|e| !e.is_empty()) else {
+        let has_body = request.get("hasPostData") == Some(&Value::Bool(true));
+        return has_body.then_some(SentBody {
+            bytes: None,
+            size: None,
+            truncated: false,
+        });
+    };
+    let part = |e: &Value| {
+        let data = str_at(e, "/bytes")?;
+        base64::engine::general_purpose::STANDARD.decode(data).ok()
+    };
+    let Some(parts) = entries.iter().map(part).collect::<Option<Vec<_>>>() else {
+        return Some(SentBody {
+            bytes: None,
+            size: None,
+            truncated: false,
+        });
+    };
+    let whole = parts.concat();
+    let kept = &whole[..whole.len().min(KEPT_SENT_BODY)];
+    Some(SentBody {
+        bytes: Some(kept.to_vec()),
+        size: Some(whole.len() as u64),
+        truncated: kept.len() < whole.len(),
+    })
+}
+
+/// The innermost script frame that started a request.
+fn script(p: &Value) -> Option<ScriptPosition> {
+    let frames = p.pointer("/initiator/stack/callFrames")?.as_array()?;
+    let frame = frames
+        .iter()
+        .find(|f| str_at(f, "/url").is_some_and(|u| !u.is_empty()))?;
+    let place = |key| Some(frame.get(key)?.as_u64()? as u32 + 1);
+    Some(ScriptPosition {
+        url: bounded(str_at(frame, "/url")?),
+        function: bounded(str_at(frame, "/functionName").unwrap_or_default()),
+        line: place("lineNumber")?,
+        column: place("columnNumber")?,
+    })
 }
 
 /// Records `session`'s events into `log` until the browser exits. The
@@ -258,6 +527,150 @@ mod tests {
         assert_eq!(r[2].failure.as_deref(), Some("net::ERR_CONNECTION_REFUSED"));
         assert_eq!(log.url_of("1").as_deref(), Some("http://a/new"));
         assert_eq!(log.url_of("3"), None);
+    }
+
+    /// Wire headers come before or after the request they belong to, and a
+    /// step served without the network has none.
+    #[test]
+    fn details_keep_every_redirect_step_with_its_own_headers_and_body() {
+        let mut log = Log::default();
+        let wire = |cookie: &str| json!({"requestId": "1", "headers": {"Cookie": cookie}});
+        let body = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        log.record("Network.requestWillBeSentExtraInfo", &wire("a=1"));
+        log.record(
+            "Network.requestWillBeSent",
+            &json!({"requestId": "1", "type": "Fetch", "timestamp": 10.0, "wallTime": 1000.5,
+                "initiator": {"type": "script", "stack": {"callFrames": [
+                    {"url": "", "functionName": "eval", "lineNumber": 0, "columnNumber": 0},
+                    {"url": "http://a/app.js", "functionName": "save", "lineNumber": 4, "columnNumber": 1}]}},
+                "request": {"method": "POST", "url": "http://a/one", "headers": {"X-A": "1"},
+                    "hasPostData": true, "postDataEntries": [{"bytes": body("he")}, {"bytes": body("llo")}]}}),
+        );
+        for (url, on_wire) in [("http://a/two", true), ("http://a/three", false)] {
+            log.record(
+                "Network.requestWillBeSent",
+                &json!({"requestId": "1", "type": "Fetch", "timestamp": 10.1, "initiator": {"type": "other"},
+                    "redirectHasExtraInfo": on_wire,
+                    "redirectResponse": {"status": 303, "headers": {"Location": url}},
+                    "request": {"method": "GET", "url": url, "headers": {"X-B": "2"}}}),
+            );
+        }
+        log.record("Network.requestWillBeSentExtraInfo", &wire("c=3"));
+        log.record(
+            "Network.responseReceived",
+            &json!({"requestId": "1", "timestamp": 10.25, "hasExtraInfo": true,
+                "response": {"status": 200, "mimeType": "text/plain", "headers": {}}}),
+        );
+        // Both answers on the wire come last, after the step without one.
+        for cookies in ["hop=1", "x=1\ny=2"] {
+            log.record(
+                "Network.responseReceivedExtraInfo",
+                &json!({"requestId": "1", "headers": {"Set-Cookie": cookies}}),
+            );
+        }
+        log.record(
+            "Network.loadingFinished",
+            &json!({"requestId": "1", "timestamp": 10.5}),
+        );
+
+        let d = log.details("1").unwrap();
+        let line = |s: &RequestStep| (s.method.clone(), s.url.clone(), s.status);
+        assert_eq!(
+            d.steps.iter().map(line).collect::<Vec<_>>(),
+            [
+                ("POST".to_owned(), "http://a/one".to_owned(), Some(303)),
+                ("GET".to_owned(), "http://a/two".to_owned(), Some(303)),
+                ("GET".to_owned(), "http://a/three".to_owned(), Some(200)),
+            ]
+        );
+        let pair = |n: &str, v: &str| (n.to_owned(), v.to_owned());
+        assert_eq!(d.steps[0].request_headers, [pair("Cookie", "a=1")]);
+        assert_eq!(
+            d.steps[1].request_headers,
+            [pair("X-B", "2")],
+            "not on the wire"
+        );
+        assert_eq!(d.steps[2].request_headers, [pair("Cookie", "c=3")]);
+        let received = d.steps.iter().map(|s| s.response_headers.clone());
+        assert_eq!(
+            received.collect::<Vec<_>>(),
+            [
+                vec![pair("Set-Cookie", "hop=1")],
+                vec![pair("Location", "http://a/three")],
+                vec![pair("Set-Cookie", "x=1"), pair("Set-Cookie", "y=2")],
+            ]
+        );
+        let sent = d.steps[0].body.as_ref().unwrap();
+        assert_eq!(sent.bytes.as_deref(), Some(&b"hello"[..]));
+        assert!(d.steps[1].body.is_none());
+        let script = d.script.unwrap();
+        assert_eq!((script.url.as_str(), script.line), ("http://a/app.js", 5));
+        assert_eq!((d.response_ms, d.finished_ms), (Some(250.0), Some(500.0)));
+
+        // The id again without a redirect is another request.
+        log.record(
+            "Network.requestWillBeSent",
+            &json!({"requestId": "1", "request": {"method": "GET", "url": "http://a/new"}}),
+        );
+        assert_eq!(log.details("1").unwrap().steps.len(), 1);
+        assert!(log.details("2").is_none());
+    }
+
+    /// The headers' own time counts, not the event's, which can come after
+    /// the body. A cached response repeats the timing of an earlier one.
+    #[test]
+    fn the_response_time_is_between_the_start_and_the_end() {
+        for (headers_at, event_at, expected) in [(10.0, 10.5, 100.0), (2.0, 10.15, 150.0)] {
+            let mut log = Log::default();
+            for (method, params) in [
+                (
+                    "Network.requestWillBeSent",
+                    json!({"timestamp": 10.0, "request": {"url": "http://a/"}}),
+                ),
+                (
+                    "Network.responseReceived",
+                    json!({"timestamp": event_at, "response": {"status": 200,
+                        "timing": {"requestTime": headers_at, "receiveHeadersEnd": 100.0}}}),
+                ),
+                ("Network.loadingFinished", json!({"timestamp": 10.2})),
+            ] {
+                let mut params = params;
+                params["requestId"] = "1".into();
+                log.record(method, &params);
+            }
+            let response_ms = log.details("1").unwrap().response_ms.unwrap();
+            assert!((response_ms - expected).abs() < 0.01, "{response_ms}");
+        }
+    }
+
+    #[test]
+    fn bodies_are_cut_and_old_details_make_room() {
+        let mut log = Log::default();
+        let bytes =
+            base64::engine::general_purpose::STANDARD.encode("x".repeat(KEPT_SENT_BODY + 1));
+        for i in 0..=MAX_DETAILS / KEPT_SENT_BODY {
+            log.record(
+                "Network.requestWillBeSent",
+                &json!({"requestId": i.to_string(), "request": {"url": "http://a/",
+                    "hasPostData": true, "postDataEntries": [{"bytes": bytes}]}}),
+            );
+        }
+        assert!(log.details("0").is_none() && log.url_of("0").is_some());
+        let last = (MAX_DETAILS / KEPT_SENT_BODY).to_string();
+        let body = log.details(&last).unwrap().steps.remove(0).body.unwrap();
+        assert_eq!(body.bytes.unwrap().len(), KEPT_SENT_BODY);
+        assert_eq!(body.size, Some(KEPT_SENT_BODY as u64 + 1));
+        assert!(body.truncated);
+
+        // A file or an oversized body has no bytes, only the header's size.
+        log.record(
+            "Network.requestWillBeSent",
+            &json!({"requestId": "f", "request": {"url": "http://a/", "hasPostData": true,
+                "headers": {"Content-Length": "369"}}}),
+        );
+        let body = log.details("f").unwrap().steps.remove(0).body.unwrap();
+        assert!(body.bytes.is_none() && !body.truncated);
+        assert_eq!(body.size, Some(369));
     }
 
     #[test]

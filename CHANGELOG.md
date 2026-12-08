@@ -42,6 +42,9 @@ this repository existed; its full history is in `git log`.
   `[secret]`, refusal of ambiguous selectors, and action receipts.
 - Evidence: console and network logs per tab, performance traces and video
   recording under `chromium.*`.
+- `request` shows what one request sent and got back (Chromium): query, headers,
+  body, redirects, timing and the script that started it. `network`, `request`
+  and `response_body` replace credentials with `[redacted]`.
 - A smaller MCP tool set that costs agents less context. Sessions survive an
   MCP server restart and can be listed, ended and revived; each gets its own
   color and glyph.

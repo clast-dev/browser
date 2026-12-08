@@ -11,8 +11,8 @@ use clast_browser_engine::{
     Area, Carried, Chord, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described,
     Dialog, DriveInput, Driven, FrameStream, HeldKey, Located, LoginBinding, MarkerPlacement,
     MarkerTarget, NetworkRequest, PageSnapshot, PointFrame, Pointer, Recorded, Recording,
-    ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo, TabObserver,
-    TabStats, TraceSummary, UploadFile, Usage,
+    RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo,
+    TabObserver, TabStats, TraceSummary, UploadFile, Usage,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -106,6 +106,8 @@ impl<C: Context> Context for Ctx<C> {
         describe(tab: &TabId, r: &str) -> Described;
         forget_refs(tab: &TabId) -> ();
         response_body(tab: &TabId, request: &str, max_bytes: usize) -> ResponseBody;
+        request_details(tab: &TabId, request: &str) -> RequestDetails;
+        typed_passwords(tab: &TabId) -> Vec<String>;
         trace_start(tab: &TabId) -> ();
         trace_stop(tab: &TabId, out: &Path) -> TraceSummary;
         record_start(tab: &TabId, out: &Path) -> ();
