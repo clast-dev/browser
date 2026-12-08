@@ -230,41 +230,37 @@ impl Log {
         }
     }
 
+    /// WebKit can use an id again, so only the hops that led to the newest
+    /// entry with it belong to the same request.
     fn details(&self, id: &str) -> Result<RequestDetails> {
-        let mut matching = self.requests.iter().filter(|entry| entry.request.id == id);
-        let last = matching
-            .next_back()
-            .ok_or_else(|| EngineError::UnknownRequest(id.into()))?;
-        let detail = |entry: &Entry| entry.details.as_ref().is_some_and(|d| d.incomplete);
-        let last_detail = last
-            .details
-            .as_ref()
-            .ok_or_else(|| EngineError::UnknownRequest(id.into()))?;
-        let first = matching.clone().next().unwrap_or(last);
-        let started_at_ms = first.details.as_ref().and_then(|detail| detail.started);
+        let unknown = || EngineError::UnknownRequest(id.into());
+        let mut hops = Vec::new();
+        for entry in self.requests.iter().rev().filter(|e| e.request.id == id) {
+            hops.push((entry, entry.details.as_ref().ok_or_else(unknown)?));
+            if !entry.redirected {
+                break;
+            }
+        }
+        hops.reverse();
+        let (&(first, first_detail), &(last, last_detail)) =
+            hops.first().zip(hops.last()).ok_or_else(unknown)?;
+        let started_at_ms = first_detail.started;
         let elapsed = |at: Option<f64>| {
             at.zip(started_at_ms)
                 .map(|(at, start)| (at - start).max(0.0))
         };
-        let mut incomplete = detail(last) || first.redirected;
-        let steps = matching
-            .chain([last])
-            .map(|entry| {
-                let details = entry
-                    .details
-                    .as_ref()
-                    .ok_or_else(|| EngineError::UnknownRequest(id.into()))?;
-                incomplete |= details.incomplete;
-                Ok(RequestStep {
-                    method: entry.request.method.clone(),
-                    url: entry.request.url.clone(),
-                    request_headers: details.request_headers.clone(),
-                    response_headers: details.response_headers.clone(),
-                    body: details.body.clone(),
-                    status: entry.request.status,
-                })
+        let missed_events = first.redirected || hops.iter().any(|(_, detail)| detail.incomplete);
+        let steps = hops
+            .iter()
+            .map(|(entry, detail)| RequestStep {
+                method: entry.request.method.clone(),
+                url: entry.request.url.clone(),
+                request_headers: detail.request_headers.clone(),
+                response_headers: detail.response_headers.clone(),
+                body: detail.body.clone(),
+                status: entry.request.status,
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
         Ok(RequestDetails {
             steps,
             resource_type: last.request.resource_type.clone(),
@@ -274,7 +270,7 @@ impl Log {
             started_at_ms,
             response_ms: elapsed(last_detail.response),
             finished_ms: elapsed(last_detail.finished),
-            missed_events: incomplete,
+            missed_events,
         })
     }
 }
@@ -711,6 +707,19 @@ mod tests {
             log.sent(load(id, "http://a/cancelled"));
         }
         assert_eq!(log.running.len(), MAX_RUNNING);
+    }
+
+    #[test]
+    fn request_details_leave_out_an_earlier_load_with_the_same_id() {
+        let mut log = Log::default();
+        log.sent(load(1, "http://a/earlier"));
+        log.ended(load(1, "http://a/earlier"), Some(answer(200)), None);
+        log.sent(load(1, "http://b/old"));
+        log.redirected(load(1, "http://b/new"), answer(302));
+        let details = log.details("1").unwrap();
+        let urls: Vec<_> = details.steps.iter().map(|step| &*step.url).collect();
+        assert_eq!(urls, ["http://b/old", "http://b/new"]);
+        assert!(!details.missed_events);
     }
 
     #[test]
