@@ -6,20 +6,43 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
-use objc2_foundation::{NSArray, NSBundle, NSError, NSString};
+use objc2_foundation::{NSArray, NSBundle, NSError, NSSet, NSString};
 use objc2_user_notifications::{
-    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
-    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
-    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
+    UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
+    UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions,
+    UNNotificationRequest, UNNotificationResponse, UNUserNotificationCenter,
+    UNUserNotificationCenterDelegate,
 };
 use tokio::sync::mpsc;
 
-use crate::alerts::{Alert, Permission};
+use crate::alerts::{About, Alert, Permission};
+
+/// The category of a join request's notification, and its actions.
+const JOIN: &str = "join";
+const ALLOW: &str = "allow";
+const DENY: &str = "deny";
 
 pub(super) enum NotifyEvent {
     Permission(Permission),
     /// The person clicked the notification with this [`Alert::id`].
     Clicked(String),
+    /// The person chose Allow or Deny in the join request's notification.
+    Answered {
+        id: String,
+        allow: bool,
+    },
+}
+
+/// What choosing `action` in notification `id` asks for; dismissing it
+/// answers nothing.
+fn response(id: String, action: &str, default: &str) -> Option<NotifyEvent> {
+    match action {
+        ALLOW => Some(NotifyEvent::Answered { id, allow: true }),
+        DENY => Some(NotifyEvent::Answered { id, allow: false }),
+        _ if action == default => Some(NotifyEvent::Clicked(id)),
+        _ => None,
+    }
 }
 
 struct Ivars {
@@ -58,7 +81,12 @@ define_class!(
             completion: &block2::DynBlock<dyn Fn()>,
         ) {
             let id = response.notification().request().identifier().to_string();
-            let _ = self.ivars().events.send(NotifyEvent::Clicked(id));
+            let action = response.actionIdentifier().to_string();
+            // SAFETY: the framework's constant string.
+            let default = unsafe { UNNotificationDefaultActionIdentifier }.to_string();
+            if let Some(event) = self::response(id, &action, &default) {
+                let _ = self.ivars().events.send(event);
+            }
             completion.call(());
         }
     }
@@ -70,6 +98,31 @@ impl Delegate {
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
     }
+}
+
+/// Allow and Deny, neither of which brings the app forward. A locked Mac
+/// asks for its password before Allow.
+fn join_category() -> Retained<UNNotificationCategory> {
+    let action = |id, title, options| {
+        UNNotificationAction::actionWithIdentifier_title_options(
+            &NSString::from_str(id),
+            &NSString::from_str(title),
+            options,
+        )
+    };
+    UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+        &NSString::from_str(JOIN),
+        &NSArray::from_retained_slice(&[
+            action(
+                ALLOW,
+                "Allow",
+                UNNotificationActionOptions::AuthenticationRequired,
+            ),
+            action(DENY, "Deny", UNNotificationActionOptions::empty()),
+        ]),
+        &NSArray::new(),
+        UNNotificationCategoryOptions::empty(),
+    )
 }
 
 /// The app's notification center and the delegate it holds weakly.
@@ -92,6 +145,7 @@ impl Notifier {
         // every request still open again.
         center.removeAllDeliveredNotifications();
         center.removeAllPendingNotificationRequests();
+        center.setNotificationCategories(&NSSet::from_retained_slice(&[join_category()]));
         let delegate = Delegate::new(events.clone());
         center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         Ok(Self {
@@ -128,6 +182,12 @@ impl Notifier {
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str("Clast Browser"));
         content.setBody(&NSString::from_str(&alert.text));
+        if let About::Join { project, .. } = &alert.about {
+            content.setCategoryIdentifier(&NSString::from_str(JOIN));
+            if let Some(project) = project {
+                content.setSubtitle(&NSString::from_str(&format!("Project: {project}")));
+            }
+        }
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
             &NSString::from_str(&alert.id()),
             &content,
@@ -154,5 +214,32 @@ impl Notifier {
             .removeDeliveredNotificationsWithIdentifiers(&ids);
         self.center
             .removePendingNotificationRequestsWithIdentifiers(&ids);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_allow_and_deny_answer_a_join() {
+        let category = join_category();
+        let offered: Vec<_> = category
+            .actions()
+            .iter()
+            .map(|action| action.title().to_string())
+            .collect();
+        assert_eq!(offered, ["Allow", "Deny"]);
+        let chosen = |action| response("join/w1/1".into(), action, "default");
+        assert!(matches!(
+            chosen(ALLOW),
+            Some(NotifyEvent::Answered { id, allow: true }) if id == "join/w1/1"
+        ));
+        assert!(matches!(
+            chosen(DENY),
+            Some(NotifyEvent::Answered { allow: false, .. })
+        ));
+        assert!(matches!(chosen("default"), Some(NotifyEvent::Clicked(_))));
+        assert!(chosen("dismiss").is_none());
     }
 }

@@ -8,13 +8,13 @@
 use std::rc::Rc;
 
 use clast_browser_sdk::{Endpoint, Error, SessionInfo};
-use gpui::{ActivationPolicy, App, QuitMode};
+use gpui::{ActivationPolicy, App, Context, QuitMode};
 use gpui_component::Root;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSCellImagePosition, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
     NSVariableStatusItemLength,
 };
 use objc2_foundation::NSString;
@@ -23,8 +23,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use super::notify::{Notifier, NotifyEvent};
-use super::{Shell, open_shell, page_slot::chrome_view};
-use crate::alerts::{self, Alert, Alerts, Permission, Step};
+use super::{Shell, open_shell, open_shell_hidden, page_slot::chrome_view, show_inactive};
+use crate::alerts::{self, About, AgentOpen, Alert, Alerts, Permission, Step};
 use crate::instance::Request;
 use crate::sessions::POLL_EVERY;
 use crate::status::menu_lines;
@@ -42,6 +42,13 @@ enum Event {
     Poll,
     Sessions(Option<Vec<SessionInfo>>),
     Alert(Alert),
+    /// The join requests that wait for an answer outside the window.
+    Joins(Vec<Alert>),
+    /// Allow or Deny in the menu, for the join with this [`Alert::id`].
+    AnswerJoin {
+        id: String,
+        allow: bool,
+    },
     Notify(NotifyEvent),
 }
 
@@ -78,6 +85,16 @@ define_class!(
             let _ = self.ivars().events.send(Event::Settings);
         }
 
+        #[unsafe(method(allowJoin:))]
+        fn allow_join(&self, sender: Option<&NSMenuItem>) {
+            self.answer_join(sender, true);
+        }
+
+        #[unsafe(method(denyJoin:))]
+        fn deny_join(&self, sender: Option<&NSMenuItem>) {
+            self.answer_join(sender, false);
+        }
+
         #[unsafe(method(quit:))]
         fn quit(&self, _sender: Option<&AnyObject>) {
             let _ = self.ivars().events.send(Event::Quit);
@@ -91,12 +108,22 @@ impl Target {
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
     }
+
+    fn answer_join(&self, sender: Option<&NSMenuItem>, allow: bool) {
+        let id = sender
+            .and_then(|item| item.representedObject())
+            .and_then(|id| id.downcast::<NSString>().ok());
+        if let Some(id) = id {
+            let id = id.to_string();
+            let _ = self.ivars().events.send(Event::AnswerJoin { id, allow });
+        }
+    }
 }
 
 /// The status item and what it needs alive: AppKit holds menu targets and
 /// delegates weakly.
 struct MenuBar {
-    _item: Retained<NSStatusItem>,
+    item: Retained<NSStatusItem>,
     menu: Retained<NSMenu>,
     target: Retained<Target>,
 }
@@ -124,18 +151,45 @@ impl MenuBar {
         menu.setAutoenablesItems(false);
         menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
         item.setMenu(Some(&menu));
-        let bar = Self {
-            _item: item,
-            menu,
-            target,
-        };
-        bar.fill(mtm, &menu_lines(Some(&[])));
+        let bar = Self { item, menu, target };
+        bar.fill(mtm, &menu_lines(Some(&[])), &[]);
         bar
     }
 
-    /// Replaces the menu's items: `lines` as plain text, then the actions.
-    fn fill(&self, mtm: MainThreadMarker, lines: &[String]) {
+    /// Replaces the menu's items: each of `joins` with Allow and Deny,
+    /// `lines` as plain text, then the actions. The number of joins stands
+    /// beside the icon while they wait: without notifications, only that
+    /// tells the person.
+    fn fill(&self, mtm: MainThreadMarker, lines: &[String], joins: &[Alert]) {
+        if let Some(button) = self.item.button(mtm) {
+            let waiting = match joins.len() {
+                0 => String::new(),
+                n => n.to_string(),
+            };
+            button.setTitle(&NSString::from_str(&waiting));
+            button.setImagePosition(NSCellImagePosition::ImageLeft);
+        }
         self.menu.removeAllItems();
+        for join in joins {
+            let title = match &join.about {
+                About::Join {
+                    project: Some(project),
+                    ..
+                } => format!("{} ({project})", join.text),
+                _ => join.text.clone(),
+            };
+            let line = self.item(mtm, &title, None);
+            line.setEnabled(false);
+            self.menu.addItem(&line);
+            for (label, action) in [("Allow", sel!(allowJoin:)), ("Deny", sel!(denyJoin:))] {
+                let answer = self.item(mtm, label, Some(action));
+                answer.setIndentationLevel(1);
+                // SAFETY: the target reads it back as the string it is.
+                unsafe { answer.setRepresentedObject(Some(&NSString::from_str(&join.id()))) };
+                self.menu.addItem(&answer);
+            }
+            self.menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
         for line in lines {
             let item = self.item(mtm, line, None);
             item.setEnabled(false);
@@ -204,7 +258,9 @@ pub fn run_app(
             cx.set_activation_policy(ActivationPolicy::Accessory);
             cx.global_mut::<Banners>()
                 .0
-                .retain(|alert| alert.request.is_some());
+                .retain(|alert| !alert.one_off());
+            // Its workspace went with it, and the joins that waited there.
+            set_joins(cx, Vec::new());
         }
     })
     .detach();
@@ -235,6 +291,7 @@ pub fn run_app(
         events: events.clone(),
     });
     cx.set_global(Banners::default());
+    cx.set_global(StatusMenu(bar.menu.clone()));
     let (notify_events, mut notified) = mpsc::unbounded_channel();
     let notifier = Notifier::new(notify_events);
     let mut alerts = Alerts::new(match &notifier {
@@ -273,6 +330,8 @@ pub fn run_app(
     // One read at a time, so an older list never answers after a newer
     // one and brings back a request that ended.
     let mut polling = false;
+    let mut lines = menu_lines(Some(&[]));
+    let mut joins: Vec<Alert> = Vec::new();
 
     let runtime = runtime.clone();
     cx.spawn(async move |cx| {
@@ -306,7 +365,8 @@ pub fn run_app(
                 }
                 Event::Sessions(sessions) => {
                     polling = false;
-                    bar.fill(mtm, &menu_lines(sessions.as_deref()));
+                    lines = menu_lines(sessions.as_deref());
+                    bar.fill(mtm, &lines, &joins);
                     // A service that did not answer ends nothing.
                     if let Some(sessions) = sessions {
                         let steps = alerts.update(&sessions);
@@ -323,6 +383,28 @@ pub fn run_app(
                 Event::Alert(alert) => {
                     let steps = alerts.deliver(alert);
                     cx.update(|cx| apply(cx, steps, notifier.as_ref().ok()));
+                }
+                Event::Joins(waiting) => {
+                    let ended = joins.iter().filter(|join| !waiting.contains(join));
+                    let mut steps: Vec<_> = ended.map(|join| alerts.withdraw(join.id())).collect();
+                    for join in waiting.iter().filter(|join| !joins.contains(join)) {
+                        steps.extend(alerts.deliver(join.clone()));
+                    }
+                    joins = waiting;
+                    bar.fill(mtm, &lines, &joins);
+                    cx.update(|cx| apply(cx, steps, notifier.as_ref().ok()));
+                }
+                Event::AnswerJoin { id, allow }
+                | Event::Notify(NotifyEvent::Answered { id, allow }) => {
+                    if let Some((session, alerts::Target::Join { id, own_space })) =
+                        alerts::notification_target(&id)
+                    {
+                        cx.update(|cx| {
+                            with_shell(cx, |shell, cx| {
+                                shell.answer_join_outside(session, (id, own_space), allow, cx);
+                            });
+                        });
+                    }
                 }
                 Event::Notify(NotifyEvent::Clicked(id)) => {
                     if let Some((session, target)) = alerts::notification_target(&id) {
@@ -355,15 +437,20 @@ fn apply(cx: &mut App, steps: Vec<Step>, notifier: Option<&Notifier>) {
                     notifier.post(&alert);
                 }
             }
+            // The menu and the window's own prompt show a join.
+            Step::Banner(Alert {
+                about: About::Join { .. },
+                ..
+            }) => {}
             Step::Banner(alert) => {
-                if alert.request.is_none() && cx.windows().is_empty() {
+                if alert.one_off() && cx.windows().is_empty() {
                     continue;
                 }
                 let banners = &mut cx.global_mut::<Banners>().0;
-                if alert.request.is_none() {
+                if alert.one_off() {
                     // A one-off tab alert stays until Show or the next one
                     // in this workspace.
-                    banners.retain(|old| old.request.is_some() || old.session != alert.session);
+                    banners.retain(|old| !old.one_off() || old.session != alert.session);
                 }
                 banners.push(alert);
                 banners_changed = true;
@@ -389,20 +476,31 @@ fn apply(cx: &mut App, steps: Vec<Step>, notifier: Option<&Notifier>) {
 /// click allows, and show what the request is about.
 fn open_request(cx: &mut App, session: String, target: alerts::Target) {
     handle(cx, Request::Open { activate: true });
-    let Some(window) = cx
-        .windows()
-        .into_iter()
-        .next()
-        .and_then(|window| window.downcast::<Root>())
-    else {
+    // The window that just came forward shows the join prompt.
+    if matches!(target, alerts::Target::Join { .. }) {
+        return;
+    }
+    with_shell(cx, |shell, cx| shell.reveal_request(session, target, cx));
+}
+
+/// Runs `act` on the open window's shell, if there is one.
+fn with_shell(cx: &mut App, act: impl FnOnce(&mut Shell, &mut Context<Shell>)) {
+    let window = cx.windows().into_iter().next();
+    let Some(window) = window.and_then(|window| window.downcast::<Root>()) else {
         return;
     };
     let _ = window.update(cx, |root, _, cx| {
         if let Ok(shell) = root.view().clone().downcast::<Shell>() {
-            shell.update(cx, |shell, cx| shell.reveal_request(session, target, cx));
+            shell.update(cx, act);
         }
     });
 }
+
+/// The menu-bar item's menu, for native checks.
+#[doc(hidden)]
+pub struct StatusMenu(pub Retained<NSMenu>);
+
+impl gpui::Global for StatusMenu {}
 
 /// What opening a window needs, kept for the app's lifetime.
 struct Shared {
@@ -416,6 +514,33 @@ impl gpui::Global for Shared {}
 pub(super) fn post_alert(cx: &App, alert: Alert) {
     if let Some(shared) = cx.try_global::<Shared>() {
         let _ = shared.events.send(Event::Alert(alert));
+    }
+}
+
+/// The join requests that wait for an answer outside the window, all of
+/// them: one left out has ended.
+pub(super) fn set_joins(cx: &App, joins: Vec<Alert>) {
+    if let Some(shared) = cx.try_global::<Shared>() {
+        let _ = shared.events.send(Event::Joins(joins));
+    }
+}
+
+/// Opens the window an agent asked for. Unless `view.agent_open` shows it,
+/// the window stays off screen and the app in the menu bar, until the
+/// person opens the browser.
+fn open_for_agent(cx: &mut App) {
+    let Some(shared) = cx.try_global::<Shared>() else {
+        return;
+    };
+    if !cx.windows().is_empty() {
+        return;
+    }
+    let (runtime, endpoint) = (shared.runtime.clone(), (shared.endpoint)());
+    let state_dir = endpoint.as_ref().ok().and_then(|e| e.state_dir.as_deref());
+    if AgentOpen::read(state_dir) == AgentOpen::ShowInactive {
+        handle(cx, Request::Open { activate: false });
+    } else {
+        open_shell_hidden(cx, &runtime, endpoint);
     }
 }
 
@@ -458,6 +583,7 @@ fn handle(cx: &mut App, request: Request) {
     let (runtime, endpoint) = (runtime.clone(), endpoint.clone());
     let activate = match request {
         Request::Open { activate } => activate,
+        Request::OpenForAgent => return open_for_agent(cx),
         Request::Background => return,
         Request::Host { token, store } => {
             return super::engine_host::host(cx, &runtime, endpoint(), &token, store.as_deref());
@@ -476,7 +602,17 @@ fn handle(cx: &mut App, request: Request) {
                 window.activate_window();
             });
         }
-        Some(_) => {}
+        // A window opened for an agent may still be off screen.
+        Some(window) => {
+            let _ = window.update(cx, |_, window, _| {
+                if let Some(native) = chrome_view(window).and_then(|view| view.window())
+                    && !native.isVisible()
+                    && !native.isMiniaturized()
+                {
+                    show_inactive(&native);
+                }
+            });
+        }
         None => {
             open_shell(cx, &runtime, endpoint(), activate);
         }

@@ -41,6 +41,7 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
          newtab.scan_ports\ton\tdefault\n\
          newtab.port_range\t3000-9999\tdefault\n\
          service.exit_idle_after\t30m\tdefault\n\
+         view.agent_open\tshow_inactive\tdefault\n\
          view.cursor_ref_actions\ton\tdefault\n\
          view.watch_fps\t5\tdefault\n\
          view.drive_fps\t60\tdefault\n\
@@ -159,6 +160,7 @@ async fn list_asks_a_running_service_for_its_effective_values() {
          tabs.max_loaded\t2\tflag\n\
          sessions.settle_after\t60m\tdefault\n\
          sessions.keep_settled\t24h\tdefault\n\
+         view.agent_open\tshow_inactive\tdefault\n\
          view.cursor_ref_actions\ton\tdefault\n\
          view.watch_fps\t5\tdefault\n\
          view.drive_fps\t60\tdefault\n\

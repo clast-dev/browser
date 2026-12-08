@@ -2,7 +2,9 @@
 //! notifications, or as banners when notifications are unavailable.
 
 use std::collections::HashSet;
+use std::path::Path;
 
+use clast_browser_sdk::settings::{self, Key};
 use clast_browser_sdk::{BrowserMode, SessionInfo, SessionState};
 
 use crate::sessions::{self, Row};
@@ -12,25 +14,68 @@ use crate::status::reason;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
     pub session: String,
-    pub tab: String,
-    /// A request id, or none for an agent's first visible tab.
-    pub request: Option<String>,
+    pub about: About,
     pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum About {
+    /// An agent asks for the person in `tab`.
+    Request { tab: String, request: String },
+    /// An agent's first visible tab.
+    VisibleTab(String),
+    /// An agent asks to join, in the window or in its project's own space:
+    /// Allow or Deny join request `id`.
+    Join {
+        id: u64,
+        own_space: bool,
+        project: Option<String>,
+    },
 }
 
 impl Alert {
     pub fn id(&self) -> String {
-        match &self.request {
-            Some(request) => format!("{}/{request}", self.session),
-            None => format!("visible/{}/{}", self.session, self.tab),
+        match &self.about {
+            About::Request { request, .. } => format!("{}/{request}", self.session),
+            About::VisibleTab(tab) => format!("visible/{}/{tab}", self.session),
+            About::Join { id, own_space, .. } => {
+                let kind = if *own_space { "space" } else { "join" };
+                format!("{kind}/{}/{id}", self.session)
+            }
+        }
+    }
+
+    /// Nothing ends this alert but the person or a newer one.
+    pub fn one_off(&self) -> bool {
+        matches!(self.about, About::VisibleTab(_))
+    }
+
+    pub fn join(
+        session: String,
+        (id, own_space): (u64, bool),
+        name: &str,
+        project: Option<String>,
+    ) -> Self {
+        let wants = if own_space {
+            "wants its own space in this browser"
+        } else {
+            "wants to use this browser"
+        };
+        Self {
+            session,
+            about: About::Join {
+                id,
+                own_space,
+                project,
+            },
+            text: format!("{name} {wants}"),
         }
     }
 
     pub fn visible_tab(session: String, tab: String, name: &str) -> Self {
         Self {
             session,
-            tab,
-            request: None,
+            about: About::VisibleTab(tab),
             text: format!("{name} opened a visible tab"),
         }
     }
@@ -46,8 +91,32 @@ pub enum WindowVisibility {
     Hidden,
 }
 
+/// `view.agent_open`: what the person sees of an agent's first visible tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentOpen {
+    /// The window, without taking focus, and a notification.
+    ShowInactive,
+    Notify,
+    None,
+}
+
+impl AgentOpen {
+    /// The setting as `settings.toml` in `state_dir` has it now; the default
+    /// without a readable, valid file.
+    pub fn read(state_dir: Option<&Path>) -> Self {
+        let file = state_dir.and_then(|dir| settings::File::read(dir).ok());
+        match file.as_ref().and_then(|file| file.get(Key::AgentOpen)) {
+            Some("notify") => Self::Notify,
+            Some("none") => Self::None,
+            _ => Self::ShowInactive,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstTab {
+    /// Only list it.
+    Quiet,
     Notify,
     Select,
     ShowAndSelect,
@@ -59,11 +128,17 @@ pub enum FirstTab {
 pub struct AgentTabs(HashSet<String>);
 
 impl AgentTabs {
-    pub fn opened(&mut self, grant: String, window: WindowVisibility) -> Option<FirstTab> {
-        self.0.insert(grant).then_some(match window {
-            WindowVisibility::Unavailable => FirstTab::Notify,
-            WindowVisibility::Visible => FirstTab::Select,
-            WindowVisibility::Hidden => FirstTab::ShowAndSelect,
+    pub fn opened(
+        &mut self,
+        grant: String,
+        setting: AgentOpen,
+        window: WindowVisibility,
+    ) -> Option<FirstTab> {
+        self.0.insert(grant).then_some(match (setting, window) {
+            (AgentOpen::None, _) => FirstTab::Quiet,
+            (AgentOpen::Notify, _) | (_, WindowVisibility::Unavailable) => FirstTab::Notify,
+            (AgentOpen::ShowInactive, WindowVisibility::Visible) => FirstTab::Select,
+            (AgentOpen::ShowInactive, WindowVisibility::Hidden) => FirstTab::ShowAndSelect,
         })
     }
 }
@@ -137,13 +212,19 @@ impl Alerts {
         let mut steps: Vec<Step> = ended.into_iter().map(Step::Withdraw).collect();
         self.told.retain(|id| open.iter().any(|a| a.id() == *id));
         self.held
-            .retain(|held| held.request.is_none() || open.iter().any(|a| a.id() == held.id()));
+            .retain(|held| !matches!(held.about, About::Request { .. }) || open.contains(held));
         for alert in open {
             if self.told.insert(alert.id()) {
                 steps.extend(self.deliver(alert));
             }
         }
         steps
+    }
+
+    /// What `id` was about ended: its alert goes, shown or still held.
+    pub fn withdraw(&mut self, id: String) -> Step {
+        self.held.retain(|held| held.id() != id);
+        Step::Withdraw(id)
     }
 
     /// The system answered: alerts held for the answer go out now.
@@ -180,8 +261,10 @@ fn open_requests(sessions: &[SessionInfo]) -> Vec<Alert> {
             let name = name(&row);
             session.human_requests.iter().map(move |request| Alert {
                 session: session.id.clone(),
-                tab: request.tab.clone(),
-                request: Some(request.request.clone()),
+                about: About::Request {
+                    tab: request.tab.clone(),
+                    request: request.request.clone(),
+                },
                 text: format!("{name} needs you: {}", reason(request.reason)),
             })
         })
@@ -203,6 +286,11 @@ pub enum Target {
     /// A request id, whose tab the session list names. A notification
     /// clicked after the app restarted knows only that.
     Request(String),
+    /// A join request, which the window's own prompt shows.
+    Join {
+        id: u64,
+        own_space: bool,
+    },
 }
 
 /// Convert a notification's identifier to the session and tab or request
@@ -211,16 +299,27 @@ pub fn notification_target(id: &str) -> Option<(&str, Target)> {
     if let Some(visible) = id.strip_prefix("visible/") {
         let (session, tab) = visible.rsplit_once('/')?;
         Some((session, Target::Tab(tab.to_owned())))
+    } else if let Some(join) = id.strip_prefix("join/") {
+        join_target(join, false)
+    } else if let Some(space) = id.strip_prefix("space/") {
+        join_target(space, true)
     } else {
         let (session, request) = id.rsplit_once('/')?;
         Some((session, Target::Request(request.to_owned())))
     }
 }
 
+fn join_target(join: &str, own_space: bool) -> Option<(&str, Target)> {
+    let (session, id) = join.rsplit_once('/')?;
+    let id = id.parse().ok()?;
+    Some((session, Target::Join { id, own_space }))
+}
+
 /// The tab `target` names in `session`; none when its request ended.
 pub fn tab_of(sessions: &[SessionInfo], session: &str, target: &Target) -> Option<String> {
     match target {
         Target::Tab(tab) => Some(tab.clone()),
+        Target::Join { .. } => None,
         Target::Request(request) => sessions
             .iter()
             .find(|s| s.id == session)?
@@ -318,8 +417,10 @@ mod tests {
             steps,
             [Step::Notify(Alert {
                 session: "w1".into(),
-                tab: "t1".into(),
-                request: Some("h1".into()),
+                about: About::Request {
+                    tab: "t1".into(),
+                    request: "h1".into(),
+                },
                 text: "Ab w1 needs you: sign in".into(),
             })]
         );
@@ -390,13 +491,59 @@ mod tests {
             ("g2", WindowVisibility::Visible, FirstTab::Select),
             ("g3", WindowVisibility::Unavailable, FirstTab::Notify),
         ] {
-            assert_eq!(tabs.opened(grant.into(), visibility), Some(expected));
-            assert_eq!(tabs.opened(grant.into(), WindowVisibility::Hidden), None);
+            let show = AgentOpen::ShowInactive;
+            assert_eq!(tabs.opened(grant.into(), show, visibility), Some(expected));
+            assert_eq!(
+                tabs.opened(grant.into(), show, WindowVisibility::Hidden),
+                None
+            );
         }
+    }
+
+    #[test]
+    fn agent_open_decides_what_the_first_tab_shows() {
+        use WindowVisibility::{Hidden, Unavailable, Visible};
+        let dir = tempfile::tempdir().unwrap();
+        let first = |window| {
+            let setting = AgentOpen::read(Some(dir.path()));
+            AgentTabs::default().opened("g".into(), setting, window)
+        };
+        assert_eq!(first(Hidden), Some(FirstTab::ShowAndSelect), "the default");
+        for (value, expected) in [("notify", FirstTab::Notify), ("none", FirstTab::Quiet)] {
+            settings::set(dir.path(), "view.agent_open", value).unwrap();
+            for window in [Hidden, Visible, Unavailable] {
+                assert_eq!(first(window), Some(expected), "{value} {window:?}");
+            }
+        }
+        settings::set(dir.path(), "view.agent_open", "show_inactive").unwrap();
+        assert_eq!(first(Visible), Some(FirstTab::Select));
+        assert_eq!(AgentOpen::read(None), AgentOpen::ShowInactive);
+    }
+
+    #[test]
+    fn a_join_that_ends_before_the_permission_answer_is_never_shown() {
+        let mut alerts = Alerts::default();
+        let join = |id| Alert::join("w1".into(), (id, false), "Example agent", None);
+        assert_eq!(alerts.deliver(join(1)), [Step::Ask]);
+        assert_eq!(alerts.deliver(join(2)), []);
+        assert_eq!(alerts.update(&[]), [], "no session lists a join");
         assert_eq!(
-            AgentTabs::default().opened("g1".into(), WindowVisibility::Hidden),
-            Some(FirstTab::ShowAndSelect)
+            alerts.withdraw(join(1).id()),
+            Step::Withdraw("join/w1/1".into())
         );
+        assert_eq!(
+            alerts.set_permission(Permission::Granted),
+            [Step::Notify(join(2))]
+        );
+        let space = Alert::join("w1".into(), (2, true), "Example agent", None);
+        assert_eq!(
+            space.text,
+            "Example agent wants its own space in this browser"
+        );
+        for (alert, own_space) in [(join(2), false), (space, true)] {
+            let target = Target::Join { id: 2, own_space };
+            assert_eq!(notification_target(&alert.id()), Some(("w1", target)));
+        }
     }
 
     #[test]

@@ -828,7 +828,11 @@ async fn agent_cursor_follows_the_view(
         size(cx).filter(|&size| size == written)
     })
     .await;
-    assert!(!overlay.isHidden(), "the cursor is back over its page");
+    // The overlay reads the size before it shows over the uncovered page.
+    wait_for(cx, "the cursor to be back over its page", |_| {
+        (!overlay.isHidden()).then_some(())
+    })
+    .await;
     capture(cx, &native, "agent-cursor-after").await;
     println!("ok cursor_value_from_the_view_reaches_the_next_cursor ({before} to {written})");
 }

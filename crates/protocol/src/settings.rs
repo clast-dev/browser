@@ -2,6 +2,8 @@
 //! `clast-browser config` edits. The daemon reads its settings at start.
 //! The hosted view reads `view.cursor_ref_actions` for each ref action, and
 //! the service reads `view.watch_fps` and `view.drive_fps` for each `watch`.
+//! The shell reads `view.agent_open` whenever an agent asks to join or opens
+//! its first tab.
 //!
 //! ```toml
 //! [tabs]
@@ -28,6 +30,7 @@
 //! cursor_ref_actions = "on"  # or "off": show the cursor only for pointer input
 //! watch_fps = 5              # frames a second a watched tab sends at most; 1 to 30
 //! drive_fps = 60             # the same while the person drives it; 1 to 60
+//! agent_open = "show_inactive" # or "notify", "none": an agent's first visible tab
 //!
 //! [search]
 //! engine = "google"           # duckduckgo, bing, brave, kagi, ecosia, or a URL with %s
@@ -76,6 +79,7 @@ pub enum Key {
     CursorRefActions,
     WatchFps,
     DriveFps,
+    AgentOpen,
     JournalRecord,
     JournalRetention,
     JournalMaxSize,
@@ -88,7 +92,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 21] = [
+    pub const ALL: [Key; 22] = [
         Key::FreezeAfter,
         Key::UnloadIdleAfter,
         Key::EngineSleepAfter,
@@ -98,6 +102,7 @@ impl Key {
         Key::ScanPorts,
         Key::PortRange,
         Key::ServiceExitIdleAfter,
+        Key::AgentOpen,
         Key::CursorRefActions,
         Key::WatchFps,
         Key::DriveFps,
@@ -127,6 +132,7 @@ impl Key {
             Key::CursorRefActions => "view.cursor_ref_actions",
             Key::WatchFps => "view.watch_fps",
             Key::DriveFps => "view.drive_fps",
+            Key::AgentOpen => "view.agent_open",
             Key::JournalRecord => "journal.record",
             Key::JournalRetention => "journal.retention",
             Key::JournalMaxSize => "journal.max_size",
@@ -154,6 +160,7 @@ impl Key {
             Key::CursorRefActions
             | Key::WatchFps
             | Key::DriveFps
+            | Key::AgentOpen
             | Key::SearchEngine
             | Key::SearchSuggest
             | Key::HistoryRecordAgents
@@ -181,6 +188,7 @@ impl Key {
             Key::CursorRefActions
             | Key::WatchFps
             | Key::DriveFps
+            | Key::AgentOpen
             | Key::SearchEngine
             | Key::SearchSuggest
             | Key::HistoryRecordAgents
@@ -208,6 +216,7 @@ impl Key {
             Key::ServiceExitIdleAfter => "30m",
             Key::WatchFps => "5",
             Key::DriveFps => "60",
+            Key::AgentOpen => AGENT_OPEN[0],
             Key::JournalRecord => "all",
             Key::JournalRetention => "7d",
             Key::JournalMaxSize => "512MiB",
@@ -263,9 +272,16 @@ impl Key {
             },
             Key::JournalMaxSize => parse_bytes(text).map(Parsed::Bytes),
             Key::SearchEngine => parse_search_engine(text).map(|()| Parsed::Text),
+            Key::AgentOpen if AGENT_OPEN.contains(&text) => Ok(Parsed::Text),
+            Key::AgentOpen => Err(format!("wants {}; got {text:?}", AGENT_OPEN.join(", "))),
         }
     }
 }
+
+/// What `view.agent_open` takes, the default first: what the person sees
+/// when an agent opens its first tab in the visible browser. The window
+/// without focus and a notification, the notification only, or neither.
+pub const AGENT_OPEN: [&str; 3] = ["show_inactive", "notify", "none"];
 
 /// The search engines `search.engine` names; any other value is a URL
 /// template.
@@ -338,6 +354,21 @@ fn parse_bytes(text: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod journal_tests {
     use super::*;
+
+    #[test]
+    fn agent_open_takes_three_values() {
+        for value in AGENT_OPEN {
+            let file = File::parse(&format!("[view]\nagent_open = '{value}'\n")).unwrap();
+            let (setting, _) = resolve(Key::AgentOpen, None, None, &file).unwrap();
+            assert_eq!(
+                (setting.value.as_str(), setting.source),
+                (value, Source::File)
+            );
+        }
+        let bad = File::parse("[view]\nagent_open = 'show'\n").unwrap_err();
+        assert_eq!(bad.key, "view.agent_open");
+        assert_eq!(Key::AgentOpen.default_text(), "show_inactive");
+    }
 
     #[test]
     fn journal_settings_validate_and_follow_precedence() {

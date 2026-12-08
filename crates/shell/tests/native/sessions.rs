@@ -15,7 +15,7 @@ use block2::RcBlock;
 use clast_browser_sdk::{
     Client, Endpoint, HumanReason, JoinGrant, SessionInfo, SessionState, Tab, WorkspaceEngine,
 };
-use clast_browser_shell::alerts::{Alerts, Permission, Step, Target, notification_target};
+use clast_browser_shell::alerts::{About, Alerts, Permission, Step, Target, notification_target};
 use clast_browser_shell::instance::{Claim, Request, claim};
 use clast_browser_shell::{Shell, host_workspace, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
@@ -1144,9 +1144,10 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     let [Step::Notify(alert)] = &steps[..] else {
         panic!("one notification for the request: {steps:?}");
     };
-    assert_eq!(
-        (alert.session.as_str(), &alert.tab),
-        (first.as_str(), &tab.0)
+    assert_eq!(alert.session, first,);
+    assert!(
+        matches!(&alert.about, About::Request { tab: asked, .. } if *asked == tab.0),
+        "{alert:?}"
     );
     assert!(alert.text.ends_with("needs you: sign in"), "{}", alert.text);
     assert_eq!(alerts.update(&env.sessions().await), []);

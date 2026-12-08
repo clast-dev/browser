@@ -28,6 +28,9 @@ const MAX_LINE: usize = 128;
 pub enum Request {
     /// Show a browser window, and bring the app forward when `activate`.
     Open { activate: bool },
+    /// Open a window an agent can join, shown as `view.agent_open` says.
+    /// Only the service sends it.
+    OpenForAgent,
     /// Run without a window, from the menu bar.
     Background,
     /// Host the WebKit workspace whose host token is `token`, with no
@@ -49,6 +52,7 @@ impl std::fmt::Debug for Request {
             Request::Open { activate } => {
                 f.debug_struct("Open").field("activate", activate).finish()
             }
+            Request::OpenForAgent => f.write_str("OpenForAgent"),
             Request::Background => f.write_str("Background"),
             Request::Host { .. } => f.write_str("Host"),
             Request::Forget { .. } => f.write_str("Forget"),
@@ -90,8 +94,10 @@ impl Request {
 
     fn line(&self) -> String {
         match self {
-            Request::Open { activate: false } => "open".into(),
+            Request::Open { activate: false } => "open window".into(),
             Request::Open { activate: true } => "open activate".into(),
+            // The line every version of the service sends.
+            Request::OpenForAgent => "open".into(),
             Request::Background => "background".into(),
             Request::Host { token, store: None } => format!("host {token}"),
             Request::Host {
@@ -106,8 +112,9 @@ impl Request {
         let word = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric());
         let store = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
         match line.trim_end() {
-            "open" => Some(Request::Open { activate: false }),
+            "open window" => Some(Request::Open { activate: false }),
             "open activate" => Some(Request::Open { activate: true }),
+            "open" => Some(Request::OpenForAgent),
             "background" => Some(Request::Background),
             line => {
                 if let Some(s) = line.strip_prefix("forget ") {
@@ -306,6 +313,7 @@ mod tests {
         for request in [
             Request::Open { activate: false },
             Request::Open { activate: true },
+            Request::OpenForAgent,
             Request::Background,
             Request::Host {
                 token: "ab".repeat(32),
@@ -323,6 +331,8 @@ mod tests {
             assert!(line.len() <= MAX_LINE, "{} bytes", line.len());
             assert_eq!(Request::parse(&line), Some(request));
         }
+        // What the service sends for an agent.
+        assert_eq!(Request::parse("open\n"), Some(Request::OpenForAgent));
         assert_eq!(Request::parse("quit\n"), None);
         assert_eq!(Request::parse("host \n"), None);
         assert_eq!(Request::parse("host a b\n"), None);

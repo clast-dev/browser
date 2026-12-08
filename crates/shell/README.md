@@ -48,6 +48,16 @@ options indicate fullscreen or hide both the Dock and menu bar. Those flags
 are a heuristic for fullscreen, so an app with a custom fullscreen mode may
 be detected only by the Space check.
 
+With `view.agent_open` at `notify` or `none`, a window the service asks for is
+opened off screen and the app stays in the menu bar. Agents work in its tabs
+all the same. Their join requests are asked in a notification with **Allow**
+and **Deny** and in the menu-bar item, with the window's own default scope
+(“this time” on your profile). So is a request that arrives while the window
+is closed to the Dock or hidden, whatever the setting. Allow on a locked Mac
+asks for your password. Without notifications, the number beside the menu-bar
+icon is the only sign of a waiting agent. Site sign-in and saved-login
+requests are still asked only in the window.
+
 If the token is not a hosted workspace's host token, or the workspace has a
 live host, the shell explains the refusal. Choose **Open Fresh Hosted Workspace**
 to start over in the same window when the service's state directory is
@@ -92,7 +102,8 @@ quit it from the menu bar item or with **⌘Q**.
 
 One shell runs per service. A second launch for the same service socket hands
 its request to the running shell and exits. Without `--background` it opens a
-window there when none is open, and `--activate` brings the window forward.
+window there when none is open, or shows the one an agent opened off screen,
+and `--activate` brings the window forward.
 For the socket `browser.sock`, the shell holds `browser.shell.lock` and
 listens on `browser.shell.sock` beside it. A launch with
 `CLAST_BROWSER_HOST_TOKEN` set reopens that workspace in its own shell.
@@ -381,7 +392,9 @@ the key-window and menu checks on an idle desktop.
 The `menu_bar` suite checks that the first approved agent tab selects itself
 in an ordered-out or minimized window without making the window key or
 changing the frontmost app. Reconnecting under the same grant and opening
-another tab leaves the window hidden.
+another tab leaves the window hidden. With `view.agent_open` at `notify` and
+`none`, it denies and allows joins from the menu-bar menu and has the agent
+click in its tab while no window is on screen.
 
 The test launches the shell's GPUI window with no workspace token. A second
 SDK client navigates and clicks in the visible tab, and the test checks the

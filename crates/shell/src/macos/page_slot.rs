@@ -21,6 +21,9 @@ use super::theme;
 pub(super) struct PageSlot {
     parent: Option<Retained<NSView>>,
     pub(super) host: Option<Arc<AppKitHost>>,
+    /// The page area's size at the last layout: a window off screen is laid
+    /// out once, before its host connects.
+    area: NSSize,
     mounted: Option<Tab>,
     /// The native view last mounted. A woken tab gets a new one.
     mounted_view: Option<Retained<NSView>>,
@@ -42,6 +45,13 @@ impl PageSlot {
             cursor_settings,
             ..Self::default()
         }
+    }
+
+    pub(super) fn attach(&mut self, host: Arc<AppKitHost>) {
+        if self.area.width > 0. && self.area.height > 0. {
+            let _ = host.set_page_area(self.area.width, self.area.height);
+        }
+        self.host = Some(host);
     }
 
     pub(super) fn is_mounted(&self) -> bool {
@@ -67,13 +77,14 @@ impl PageSlot {
         active: Option<&Tab>,
         covered: bool,
     ) -> clast_browser_view::Result<()> {
-        let Some((host, tab)) = self.host.clone().zip(active) else {
-            return Ok(());
-        };
         let Some(chrome) = chrome_view(window) else {
             return Ok(());
         };
         let frame = slot_frame(slot, chrome.bounds(), chrome.isFlipped());
+        self.area = frame.size;
+        let Some((host, tab)) = self.host.clone().zip(active) else {
+            return Ok(());
+        };
         let parent = self
             .parent
             .get_or_insert_with(|| {
