@@ -327,6 +327,10 @@ struct Tab {
     /// The host tore the view down; the next call that needs the page
     /// wakes it.
     asleep: bool,
+    /// The host could not load the tab again, so it has no view of it
+    /// ([`HostedContext::restore`]): the next call that needs the page opens
+    /// it again. Also `asleep`.
+    unopened: bool,
     /// A reattached host was told to load the tab again: the next call that
     /// needs the page reports it as reloaded.
     reload_owed: bool,
@@ -362,6 +366,7 @@ impl Tab {
             can_go_back: false,
             can_go_forward: false,
             asleep: false,
+            unopened: false,
             reload_owed: false,
             picking: false,
             picked: PickedRefs::default(),
@@ -442,6 +447,8 @@ struct Host {
 #[derive(Default)]
 struct State {
     tabs: Vec<(TabId, Tab)>,
+    /// A tab a new host cannot load stays, to be tried again.
+    keeps_tabs: bool,
     next_tab: u64,
     next_call: u64,
     next_generation: u64,
@@ -528,7 +535,8 @@ impl Shared {
             // An open that never left has no view behind it, whether this
             // cancelled it or its caller already had.
             p.claim.cancel();
-            if p.opens && !p.claim.written() {
+            let retried = st.tab(&p.tab).is_ok_and(|t| t.unopened);
+            if p.opens && !p.claim.written() && !retried {
                 self.remove_tab(st, &p.tab, CloseReason::Unknown);
             }
         }
@@ -567,8 +575,12 @@ impl HostedContext {
 
     /// Lists `tabs` (URL and title) as a context an earlier process had
     /// them, before any host attaches: the first one opens each by its URL.
+    /// From then on a tab a new host cannot load (its site is down, the Mac
+    /// is offline) stays listed with its URL, and the next call that needs
+    /// its page tries again.
     pub fn restore(&self, tabs: impl IntoIterator<Item = (String, String)>) {
         let mut st = self.shared.lock();
+        st.keeps_tabs = true;
         for (url, title) in tabs {
             st.next_tab += 1;
             let id = TabId(format!("t{}", st.next_tab));
@@ -636,6 +648,7 @@ impl HostedContext {
             tab.host_revision = 0;
             tab.ref_epoch = ref_epoch;
             tab.asleep = false;
+            tab.unopened = false;
             tab.can_go_back = false;
             tab.can_go_forward = false;
             // Owed from now, not from the host's reply: a call queued behind
@@ -1009,11 +1022,33 @@ impl HostedContext {
             None
         };
         if wake_turn.is_some() && self.shared.lock().tab(tab)?.asleep {
-            let woke = self.call(tab, wire::HostOp::Wake).await?;
-            if let wire::HostResult::Reloaded { url } = woke.result {
-                clast_browser_engine::report_reload(url);
+            let unopened = {
+                let mut st = self.shared.lock();
+                let t = st.tab(tab)?;
+                t.unopened.then(|| t.url.clone())
+            };
+            if let Some(url) = unopened {
+                // A navigation opens its own page instead of the lost one.
+                let (url, opens) = match &op {
+                    wire::HostOp::Navigate { url } => (url.clone(), true),
+                    _ => (url, false),
+                };
+                let open = wire::HostOp::OpenTab { url: Some(url) };
+                let opened = self.call(tab, open).await?;
+                let mut st = self.shared.lock();
+                let t = st.tab(tab)?;
+                (t.asleep, t.unopened) = (false, false);
+                if opens {
+                    t.reload_owed = false;
+                    return Ok(opened);
+                }
+            } else {
+                let woke = self.call(tab, wire::HostOp::Wake).await?;
+                if let wire::HostResult::Reloaded { url } = woke.result {
+                    clast_browser_engine::report_reload(url);
+                }
+                self.shared.lock().tab(tab)?.asleep = false;
             }
-            self.shared.lock().tab(tab)?.asleep = false;
         }
         self.reported_call(tab, op).await
     }
@@ -1362,6 +1397,18 @@ impl HostSession {
                 t.revision
             };
         }
+        // A kept tab the host could not load has no view: it is tried again
+        // instead of closed, whatever the host says of it meanwhile.
+        let unloaded = st.keeps_tabs
+            && matches!(p.waiter, Waiter::Reopen)
+            && matches!(&outcome, wire::HostOutcome::Error(e)
+                if e.code == wire::ErrorCode::NavigationFailed);
+        let retried = st.tab(&tab).is_ok_and(|t| {
+            if unloaded {
+                (t.asleep, t.unopened) = (true, true);
+            }
+            t.unopened
+        });
         // A tab the host cannot open, or says it does not have, is not a tab:
         // it closes, instead of staying listed to answer `unknown_tab`.
         // A caller's open that failed outright goes too, under this lock,
@@ -1375,6 +1422,7 @@ impl HostSession {
                     .any(|(id, t)| *id == tab && t.dialog.is_some())
         };
         let missing = match (&p.waiter, &outcome) {
+            (_, wire::HostOutcome::Error(_)) if retried => false,
             (_, wire::HostOutcome::Result(_)) => p.closes,
             // Any open, a caller's or a reopen: only an unknown outcome
             // keeps it, and a dialog the page opened while loading: the
@@ -1622,6 +1670,14 @@ impl Context for HostedContext {
     }
 
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
+        {
+            // The host has no view of it to close.
+            let mut st = self.shared.lock();
+            if st.tab(tab)?.unopened {
+                self.shared.remove_tab(&mut st, tab, CloseReason::Client);
+                return Ok(());
+            }
+        }
         // The answer removes the tab under the reply's lock, before another
         // host could attach and be told to reopen it.
         self.done(tab, wire::HostOp::CloseTab).await
@@ -2426,6 +2482,57 @@ mod tests {
             message: "lost".into(),
         };
         second.reply(reopen.id, 0, wire::HostOutcome::Error(unknown));
+        assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
+    }
+
+    /// #21: a kept tab whose site is down when a new host attaches stays
+    /// listed with its URL, and the next call that needs it tries again.
+    #[tokio::test]
+    async fn a_kept_tab_that_cannot_load_is_tried_again() {
+        let failed = || {
+            wire::HostOutcome::Error(wire::ErrorBody {
+                code: wire::ErrorCode::NavigationFailed,
+                message: "offline".into(),
+            })
+        };
+        let ctx = Arc::new(HostedContext::new(Timing::default()));
+        let saved = ("https://a.test/".to_owned(), "A".to_owned());
+        ctx.restore([saved.clone(), saved]);
+        let mut host = ctx
+            .attach("webkit", &["open".into(), "navigate".into()])
+            .unwrap();
+        for _ in 0..2 {
+            let reopen = host.next_call().await.unwrap();
+            host.reply(reopen.id, 0, failed());
+        }
+        let tabs = ctx.list_tabs().await.unwrap();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].1.url, "https://a.test/");
+        let (first, second) = (tabs[0].0.clone(), tabs[1].0.clone());
+
+        // Still offline, then back.
+        for (outcome, works) in [(failed(), false), (done(), true)] {
+            let reload = tokio::spawn({
+                let (ctx, tab) = (ctx.clone(), first.clone());
+                async move { ctx.reload(&tab).await }
+            });
+            let open = host.next_call().await.unwrap();
+            assert!(
+                matches!(open.call, wire::HostOp::OpenTab { url: Some(ref u) }
+                if u == "https://a.test/")
+            );
+            assert!(open.begin().is_some());
+            host.reply(open.id, 1, outcome);
+            if works {
+                let reloads = host.next_call().await.unwrap();
+                assert_eq!(reloads.call, wire::HostOp::Reload);
+                assert!(reloads.begin().is_some());
+                host.reply(reloads.id, 1, done());
+            }
+            assert_eq!(reload.await.unwrap().is_ok(), works);
+            assert_eq!(ctx.list_tabs().await.unwrap().len(), 2);
+        }
+        ctx.close_tab(&second).await.unwrap();
         assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
     }
 

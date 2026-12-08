@@ -19,6 +19,8 @@ use clast_browser_protocol::settings::{Key, Parsed, Setting};
 use clast_browser_protocol::{ErrorBody, ErrorCode, Event, GrantEntry, JoinEnd, JoinScope};
 use tokio::sync::{oneshot, watch};
 
+use crate::spaces::Admission;
+
 /// How long a person has to answer a join request.
 pub(crate) const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -357,23 +359,28 @@ impl Pairing {
     }
 
     /// For a project's own space: records the grant of a request a window
-    /// admitted for `scope`. One nobody was asked for (not `prompted`)
-    /// replaces unheld ones and is capped as [`Pairing::admit`] does; the
-    /// digests it replaced are the caller's to forget.
+    /// let in. One nobody was asked for replaces unheld ones and is capped
+    /// as [`Pairing::admit`] does; the digests it replaced are the caller's
+    /// to forget. `None` when the "always" approval it rests on is gone,
+    /// checked under the lock that revokes it.
     pub(crate) fn issue(
         &self,
         who: Requester,
-        scope: Option<JoinScope>,
-        prompted: bool,
+        how: Admission,
         approval: Approval,
-    ) -> Result<Vec<[u8; 32]>, ErrorBody> {
+    ) -> Result<Option<Vec<[u8; 32]>>, ErrorBody> {
         let mut st = self.state();
-        if !prompted {
-            return issue_unprompted(&mut st, who, scope, approval);
-        }
-        let issued = Issued::new(who, scope, false, approval.digest);
-        st.grants.insert(approval.grant, issued);
-        Ok(Vec::new())
+        let scope = match how {
+            Admission::Approved(scope) => {
+                let issued = Issued::new(who, scope, false, approval.digest);
+                st.grants.insert(approval.grant, issued);
+                return Ok(Some(Vec::new()));
+            }
+            Admission::Always if !st.grants.values().any(|g| g.always(&who)) => return Ok(None),
+            Admission::Always => Some(JoinScope::Project),
+            Admission::Auto => None,
+        };
+        issue_unprompted(&mut st, who, scope, approval).map(Some)
     }
 
     /// Ends a request that ran out of time. False when an answer won the
@@ -771,14 +778,22 @@ mod tests {
         let window = who("a", Some("/p"), false);
         let space = who("a", Some("/p"), true);
         pairing
-            .issue(space.clone(), always, true, approval("g1"))
+            .issue(space.clone(), Admission::Approved(always), approval("g1"))
             .unwrap();
         assert!(pairing.always(&space));
         assert!(!pairing.always(&window));
         assert!(!pairing.always(&who("a", Some("/q"), true)));
         // A second agent of the project replaces the unheld grant.
-        let replaced = pairing.issue(space, always, false, approval("g2")).unwrap();
-        assert_eq!((replaced.len(), pairing.grants().len()), (1, 1));
+        let again = |grant| {
+            let issued = pairing.issue(space.clone(), Admission::Always, approval(grant));
+            issued.unwrap()
+        };
+        assert_eq!(again("g2").unwrap().len(), 1);
+        assert_eq!(pairing.grants().len(), 1);
+        // Revoked while a third was on its way in: it must ask.
+        pairing.revoke("g2").unwrap();
+        assert!(again("g3").is_none());
+        assert!(pairing.grants().is_empty());
     }
 
     /// The person may put any request that names a project in its own

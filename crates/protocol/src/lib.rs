@@ -3552,6 +3552,10 @@ pub enum Reply {
     Joinable {
         host_connected: bool,
         workspaces: Vec<Joinable>,
+        /// The service knows [`Op::RequestJoin`]'s `own_space`; an older one
+        /// would let the agent into the window instead.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        own_spaces: bool,
     },
     /// The person approved: connect with `token`, which works until the
     /// grant is revoked or the workspace ends.

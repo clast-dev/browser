@@ -134,6 +134,42 @@ impl Launcher {
     }
 }
 
+/// Whether the app's WebKit keeps a store across runs: from macOS 14. Before
+/// it the app hosts a workspace with a store that goes when it quits.
+#[cfg(target_os = "macos")]
+pub(crate) fn persistent_stores() -> bool {
+    let mut version = [0u8; 32];
+    let mut len = version.len();
+    // SAFETY: `version` is valid for `len` bytes, the name is
+    // NUL-terminated, and nothing is set.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            version.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let text = String::from_utf8_lossy(&version);
+    read == 0 && keeps_stores(&text)
+}
+
+/// The app runs on macOS only; a stand-in for it elsewhere is a test's.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn persistent_stores() -> bool {
+    true
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn keeps_stores(version: &str) -> bool {
+    let major = version.split('.').next().unwrap_or_default();
+    major
+        .trim_end_matches('\0')
+        .parse()
+        .is_ok_and(|m: u32| m >= 14)
+}
+
 /// A daemon outside a user's graphical login may still be able to spawn
 /// the binary, but the app cannot host views without a GUI session.
 #[cfg(target_os = "macos")]
@@ -195,6 +231,18 @@ async fn send_to(instance: &Path, line: &str, uid: u32) -> Result<(), &'static s
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
+
+    #[test]
+    fn stores_are_kept_from_macos_14() {
+        for (version, keeps) in [
+            ("13.7.1\0\0", false),
+            ("14\0", true),
+            ("26.1\0", true),
+            ("\0", false),
+        ] {
+            assert_eq!(keeps_stores(version), keeps, "{version}");
+        }
+    }
 
     #[tokio::test]
     async fn the_instance_socket_is_the_shells() {

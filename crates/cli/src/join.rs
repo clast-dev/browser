@@ -7,9 +7,9 @@
 //! and the next run asks again.
 //!
 //! With `CLAST_BROWSER_MODE=own-space` it asks for its project's own space
-//! instead (#21) and keeps that grant apart, in `cli-space-grant`. A grant
-//! to a space names its project on a second line: a run from another
-//! project does not use it. It needs no open window.
+//! instead (#21) and keeps that grant apart, in `cli-space-grant`, with the
+//! project on a second line: a run from another project does not use it. A
+//! grant to a space needs no open window.
 
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -33,10 +33,11 @@ pub(crate) async fn shell_token(endpoint: &Endpoint, name: &str) -> Result<Optio
             GRANT_FILE
         })
     });
-    let kept = match file.as_deref().and_then(kept) {
-        Some((token, space)) => match Client::connect(&endpoint.socket, &token).await {
+    let kept = file.as_deref().and_then(kept);
+    let kept = match kept.filter(|k| k.project.is_none() || k.project == project) {
+        Some(kept) => match Client::connect(&endpoint.socket, &kept.token).await {
             Ok(client) => match client.role() {
-                Role::Workspace { workspace } => Some((workspace.clone(), token, space)),
+                Role::Workspace { workspace } => Some((workspace.clone(), kept)),
                 _ => None,
             },
             Err(e) if e.code() == Some(ErrorCode::Unauthorized) => None,
@@ -44,23 +45,23 @@ pub(crate) async fn shell_token(endpoint: &Endpoint, name: &str) -> Result<Optio
         },
         None => None,
     };
-    if let Some((_, token, Some(space))) = &kept
-        && project.as_ref() == Some(space)
+    if let Some((_, kept)) = &kept
+        && !kept.window
     {
-        return Ok(Some(token.clone()));
+        return Ok(Some(kept.token.clone()));
     }
     let mut pairing = Client::pair(&endpoint.socket).await?;
     let discovery = pairing.list_joinable().await?;
     // A window's workspace stays joinable only while that window is
     // connected: a grant of a window that quit (or that stopped taking
     // agents) still authorizes, but no longer reaches the window.
-    if let Some((workspace, token, None)) = kept
+    if let Some((workspace, kept)) = kept
         && discovery
             .workspaces
             .iter()
             .any(|w| w.workspace == workspace)
     {
-        return Ok(Some(token));
+        return Ok(Some(kept.token));
     }
     if let Some(file) = &file {
         let _ = std::fs::remove_file(file);
@@ -86,9 +87,14 @@ pub(crate) async fn shell_token(endpoint: &Endpoint, name: &str) -> Result<Optio
             .await?
     };
     // The person may have chosen the other place than the one asked for.
-    let space = project.filter(|_| grant.workspace != shell.workspace);
+    let window = grant.workspace == shell.workspace;
+    let grant = Kept {
+        token: grant.token,
+        project: project.filter(|_| own_space || !window),
+        window,
+    };
     if let Some(file) = &file
-        && let Err(e) = keep(file, &grant.token, space.as_deref())
+        && let Err(e) = keep(file, &grant)
     {
         eprintln!(
             "clast-browser: could not keep the grant in {}: {e}",
@@ -98,16 +104,31 @@ pub(crate) async fn shell_token(endpoint: &Endpoint, name: &str) -> Result<Optio
     Ok(Some(grant.token))
 }
 
-/// The kept token and, for a grant to a project's own space, that project.
-fn kept(file: &Path) -> Option<(String, Option<String>)> {
+/// A grant file: the token, the project on a second line, and `window` on a
+/// third. A token alone is a window's, for every project.
+struct Kept {
+    token: String,
+    /// The only project whose runs use it.
+    project: Option<String>,
+    /// It reaches the person's window, not a project's own space.
+    window: bool,
+}
+
+fn kept(file: &Path) -> Option<Kept> {
     let text = std::fs::read_to_string(file).ok()?;
     let mut lines = text.lines();
-    let token = lines.next()?.trim();
-    (!token.is_empty()).then(|| (token.to_owned(), lines.next().map(str::to_owned)))
+    let token = lines.next()?.trim().to_owned();
+    let project = lines.next().map(str::to_owned);
+    let window = project.is_none() || lines.next() == Some("window");
+    (!token.is_empty()).then_some(Kept {
+        token,
+        project,
+        window,
+    })
 }
 
 /// Writes the grant readable by this user only, in one rename.
-fn keep(file: &Path, token: &str, space: Option<&str>) -> std::io::Result<()> {
+fn keep(file: &Path, grant: &Kept) -> std::io::Result<()> {
     let mut partial = PathBuf::from(file);
     partial.set_extension(format!("{}.tmp", std::process::id()));
     let mut out = std::fs::OpenOptions::new()
@@ -115,9 +136,10 @@ fn keep(file: &Path, token: &str, space: Option<&str>) -> std::io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&partial)?;
-    out.write_all(token.as_bytes())?;
-    if let Some(project) = space {
-        out.write_all(format!("\n{project}").as_bytes())?;
+    out.write_all(grant.token.as_bytes())?;
+    if let Some(project) = &grant.project {
+        let window = if grant.window { "\nwindow" } else { "" };
+        out.write_all(format!("\n{project}{window}").as_bytes())?;
     }
     out.sync_all()?;
     std::fs::rename(&partial, file)

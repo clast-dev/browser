@@ -888,10 +888,12 @@ impl<E: Engine> Service<E> {
             })),
             grants: RwLock::new(HashMap::from([(digest(&owner), Grant::Owner)])),
             nonce: random_hex()[..16].to_owned(),
-            // Past the ids retained journal and history entries still name.
+            // Past the ids of kept spaces, and those retained journal and
+            // history entries still name.
             next_workspace: journal
                 .next_workspace()
                 .max(history.last_workspace() + 1)
+                .max(spaces.last_workspace() + 1)
                 .into(),
             recent_colors: std::sync::Mutex::default(),
             peers: std::sync::Mutex::default(),
@@ -2213,7 +2215,7 @@ impl<E: Engine> Service<E> {
                 };
                 // An app runs now: it removes what was deleted without one.
                 if let Some(service) = self.me.upgrade() {
-                    tokio::spawn(async move { service.forget_deleted().await });
+                    tokio::spawn(async move { service.forget_deleted(true).await });
                 }
                 // Registered until the app hangs up.
                 let (to_host, events) = tokio::sync::mpsc::unbounded_channel();
@@ -4719,7 +4721,7 @@ impl<E: Engine> Service<E> {
                 _ => Some(Ok(())),
             })
             .0,
-            ..self.new_entry(events, tabs, binding, session)
+            ..self.new_entry(self.next_id(), events, tabs, binding, session)
         });
         let id = entry.id.clone();
         let (token, mut host_token) = (random_hex(), random_hex());
@@ -4810,19 +4812,23 @@ impl<E: Engine> Service<E> {
         (binding, context)
     }
 
-    /// A workspace under the next id, hosted by no app and started, for the
-    /// caller to fill in and put in the grants.
+    /// The number in the next workspace's id.
+    fn next_id(&self) -> u64 {
+        self.next_workspace
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Workspace `w<n>`, hosted by no app and started, for the caller to
+    /// fill in and put in the grants.
     fn new_entry(
         &self,
+        n: u64,
         events: Arc<Stream>,
         tabs: Arc<std::sync::Mutex<tab_lifecycle::Tabs>>,
         binding: Binding<Ctx<E::Context>>,
         session: Arc<sessions::Session>,
     ) -> WorkspaceEntry<Ctx<E::Context>> {
         let _ = events.identity.set(session.identity.clone());
-        let n = self
-            .next_workspace
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = format!("w{n}");
         events.history.start(self.history.clone(), id.clone());
         WorkspaceEntry {
@@ -4998,7 +5004,7 @@ impl<E: Engine> Service<E> {
         };
         let _handoffs = ws.rehosting.lock().await;
         if ws.space.is_some() {
-            return self.forget_deleted().await;
+            return self.forget_deleted(false).await;
         }
         let launcher = lock(&self.webkit).clone();
         if let Some(launcher) = launcher {
@@ -5861,6 +5867,7 @@ impl<E: Engine> Service<E> {
                 Ok(Reply::Joinable {
                     host_connected,
                     workspaces,
+                    own_spaces: true,
                 })
             }
             Op::RequestJoin {
@@ -5889,8 +5896,10 @@ impl<E: Engine> Service<E> {
                     .load(std::sync::atomic::Ordering::Relaxed);
                 if space.is_some_and(|s| s.pairing.always(&who)) {
                     w.pairing.check(&who)?;
-                    let scope = Some(clast_browser_protocol::JoinScope::Project);
-                    return self.join_space(&w, who, scope, false).await;
+                    let how = spaces::Admission::Always;
+                    if let Some(joined) = self.join_space(&w, who.clone(), how).await? {
+                        return Ok(joined);
+                    }
                 }
                 let approval = self.mint_grant();
                 let (grant, token, d) = (
@@ -5919,7 +5928,10 @@ impl<E: Engine> Service<E> {
                 }
                 drop(grants);
                 if own_space && auto_allow && !w.pairing.is_profile() {
-                    return self.join_space(&w, who, None, false).await;
+                    let how = spaces::Admission::Auto;
+                    if let Some(joined) = self.join_space(&w, who.clone(), how).await? {
+                        return Ok(joined);
+                    }
                 }
                 let mut waiting = w.pairing.ask(who.clone(), &announce)?;
                 let timeout = *lock(&self.join_timeout);
@@ -5943,7 +5955,9 @@ impl<E: Engine> Service<E> {
                         token,
                     }),
                     pairing::Answer::OwnSpace { scope } => {
-                        self.join_space(&w, who, scope, true).await
+                        let how = spaces::Admission::Approved(scope);
+                        let joined = self.join_space(&w, who, how).await?;
+                        joined.ok_or_else(pairing::not_joinable)
                     }
                     pairing::Answer::Deny => {
                         Err(err(ErrorCode::JoinDenied, "the person denied the request"))

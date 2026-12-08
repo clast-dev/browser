@@ -338,7 +338,7 @@ last URLs on their next use, still signed in; unsaved form input is lost.
 
 ### A project's own space
 
-On macOS an agent can work in its project's own space instead of the person's
+On macOS 14 or later an agent can work in its project's own space instead of the person's
 window: a WebKit workspace the Mac app hosts, with its own tabs, cookies and
 logins. The agent asks for it (`--mode own-space` for MCP,
 `CLAST_BROWSER_MODE=own-space` for MCP and the CLI), or the app answers a join
@@ -348,15 +348,17 @@ protocol names the project in `space`.
 - One space per project path. Every agent of that project the person lets in
   shares it. It cannot list or act on the window's tabs or another project's
   space, and they cannot act on its tabs.
-- It settles like any session, but nothing ends it on its own. Its store's
-  name and its tabs' URLs and titles are kept in `spaces.json` in the state
-  directory (mode 0600), so it is still there after its agents leave, the app
-  quits or the service restarts. Its tabs then load again by URL on their next
-  use. Cookies without an expiry date last only as long as the app runs, as in
-  any browser. A URL that holds a value a secret workflow typed is kept as its
-  origin only.
+- It settles like any session, but nothing ends it on its own. Its session
+  id, its store's name and its tabs' URLs and titles are kept in `spaces.json`
+  in the state directory (mode 0600), so it is still there after its agents
+  leave, the app quits or the service restarts. Its tabs then load again by
+  URL on their next use; one that fails to load stays and is tried again.
+  Cookies without an expiry date last only as long as the app runs, as in any
+  browser. A URL that holds a value a secret workflow typed is kept as its
+  origin only, or as `about:blank` when the origin holds it too.
 - The join grants to it do not survive a service restart: the next agent needs
-  the person's approval again.
+  the person's approval again. `sessions.auto_allow_join` opens a space only
+  until the person let an agent into it from a window on their profile.
 - A settled space does not keep the service running, so an update can replace
   the service under it.
 - `revive_session` also hands it to the app when the app that hosted it quit.
@@ -1902,7 +1904,10 @@ these calls:
 - `request_join{…, project, own_space: true}` (SDK:
   `Client::request_own_space`): asks the same window for the
   [project's own space](#a-projects-own-space), with the same approval. The
-  reply's `workspace` is the space. Without the Mac app it is `unsupported`.
+  reply's `workspace` is the space. Without the Mac app, or before macOS 14, it
+  is `unsupported`. A service that knows the field says `own_spaces: true` in
+  `list_joinable`; an older one would offer the window, so check first (the
+  SDK does).
 
 The person's app holds the host token. It makes the workspace joinable with
 `set_joinable{title}` for as long as that connection lasts, reports focus with

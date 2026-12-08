@@ -401,6 +401,17 @@ async fn a_space_needs_the_same_approval_as_the_window() {
     let (request, _) = profile.requested().await;
     profile.host.answer_join(request, true).await.unwrap();
     assert_eq!(asked.await.unwrap().unwrap().workspace, joined.workspace);
+
+    // From then on the space asks in every window, also in the next service.
+    drop((plain, profile, daemon));
+    let daemon = start(dir.path()).await;
+    daemon.service.set_auto_allow_join(true);
+    let mut plain = daemon.window(false).await;
+    let asked = daemon.ask(&plain, "/a", true);
+    let (request, _) = plain.requested().await;
+    plain.host.answer_join(request, false).await.unwrap();
+    assert_eq!(code(asked.await.unwrap()), ErrorCode::JoinDenied);
+    daemon.ask(&plain, "/b", true).await.unwrap().unwrap();
 }
 
 /// The project's next agent finds the same store and tabs after the first
@@ -466,6 +477,7 @@ async fn a_space_survives_the_service() {
     let app = App::start(dir.path());
     let after = daemon.space("/a").await.unwrap();
     assert_eq!(after.state, SessionState::Settled);
+    assert_eq!(after.id, before.id, "a delete reaches the same space");
     assert_eq!(after.identity, before.identity);
     assert_eq!(after.created_ms, before.created_ms);
     assert_eq!(after.tabs, 2);

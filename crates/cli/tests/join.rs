@@ -63,8 +63,17 @@ async fn an_own_space_grant_is_kept_for_its_project() {
     finished(again).await;
     let other = tabs(&two);
     let asked = request(&mut requests).await.expect("another project asks");
+    // The person lets that one into the window: the grant is its own too.
+    person.allow_join_in(asked, None, false).await.unwrap();
+    let (code, _, err) = finished(other).await;
+    assert_eq!(code, 0, "{err}");
+    let again = tabs(&two);
+    assert_eq!(request(&mut requests).await, None, "no second request");
+    assert_eq!(finished(again).await.0, 0);
+    let first = tabs(&one);
+    let asked = request(&mut requests).await.expect("not the other's grant");
     person.answer_join(asked, false).await.unwrap();
-    finished(other).await;
+    finished(first).await;
 
     let sessions = owner.list_sessions().await.unwrap();
     let space = sessions.iter().find(|s| s.space.is_some()).unwrap();
