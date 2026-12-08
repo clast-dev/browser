@@ -920,6 +920,7 @@ dependencies = [
  "base64 0.23.1",
  "clast-browser-engine",
  "ed25519-dalek",
+ "futures-util",
  "libc",
  "png 0.18.1",
  "serde",
