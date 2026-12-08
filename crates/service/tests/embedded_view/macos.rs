@@ -1077,13 +1077,18 @@ async fn sdk_html_drag_drops_or_stops(clients: &mut Clients, tab: &Tab) {
         .navigate(tab, &fixture_page("drag.html"))
         .await
         .unwrap();
-    // About 15 s over B, at some 15 ms a step: the takeover comes after the
-    // drag got there and before its end.
+    // As many moves as a drag sends, nearly all of them over B: the takeover
+    // comes once the page saw the drag get there, long before its end.
     let mut path = vec![[95.0, 115.0], over_b];
     path.extend([[285.0, 115.0], over_b].repeat(120));
     let (agent, app) = (&mut clients.agent, &mut clients.app);
     let (report, taken) = tokio::join!(agent.workflow(tab, drag(path)), async {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let over: Vec<Step> = serde_json::from_value(serde_json::json!([
+            { "step": "wait", "text": "dragenter:b" },
+        ]))
+        .unwrap();
+        let reached = app.workflow(tab, over).await.unwrap();
+        assert_eq!(reached.failed, None, "{reached:?}");
         app.take_over(tab).await
     });
     taken.unwrap();
