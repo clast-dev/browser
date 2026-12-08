@@ -16,6 +16,8 @@ mod daemon;
 #[path = "support/hidden_app.rs"]
 mod hidden_app;
 use hidden_app::{EngineHost, stores};
+#[path = "../../../tests/support/window_lock.rs"]
+mod window_lock;
 
 /// The page's tick count, read from its paragraph.
 async fn ticks(agent: &mut Client, tab: &Tab) -> Option<u64> {
@@ -31,7 +33,7 @@ async fn ticks(agent: &mut Client, tab: &Tab) -> Option<u64> {
 
 #[tokio::test]
 async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() {
-    let _one = STORES.lock().await;
+    let _one = only_store_user().await;
     let shell = env!("CARGO_BIN_EXE_clast-browser-shell");
     let (_daemon, endpoint) = daemon::start().await;
     // The daemon looks for the app beside itself.
@@ -157,8 +159,14 @@ async fn store_deleted(ours: &str) {
 }
 
 /// Held by each test that creates a WebKit workspace, so one test's new
-/// store is the only one that appears while it runs.
-static STORES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// store is the only one that appears while it runs, also from tests in
+/// other checkouts.
+async fn only_store_user() -> (Option<std::fs::File>, tokio::sync::MutexGuard<'static, ()>) {
+    static STORES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let here = STORES.lock().await;
+    let everywhere = tokio::task::spawn_blocking(window_lock::acquire);
+    (everywhere.await.unwrap(), here)
+}
 
 /// WebKit has persistent stores by identifier from macOS 14; before, a
 /// workspace keeps an ephemeral store.
@@ -186,7 +194,7 @@ async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
         eprintln!("skipped: WebKit has persistent stores from macOS 14");
         return;
     }
-    let _one = STORES.lock().await;
+    let _one = only_store_user().await;
     let (_daemon, endpoint) = daemon::start().await;
     let instance = endpoint.socket.with_extension("shell.sock");
     let _host = EngineHost(instance.clone());
@@ -336,7 +344,7 @@ async fn own_spaces_are_apart_and_outlive_the_app_and_the_service() {
         eprintln!("skipped: WebKit has persistent stores from macOS 14");
         return;
     }
-    let _one = STORES.lock().await;
+    let _one = only_store_user().await;
     let (mut daemon, endpoint) = daemon::start().await;
     let instance = endpoint.socket.with_extension("shell.sock");
     let _host = EngineHost(instance.clone());

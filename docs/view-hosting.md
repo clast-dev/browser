@@ -210,8 +210,7 @@ preservation, and the localhost, note and media exemptions. Run it on a
 logged-in Mac from `browser/`:
 
 ```sh
-lockf -t 2400 "$HOME/.cache/clast-native-window.lock" env BROWSER_GATE_WAIT_SECONDS=2400 \
-  browser-gate run -- cargo test --locked -p clast-browser-shell --test tab_sleep
+cargo test --locked -p clast-browser-shell --test tab_sleep
 ```
 
 ### Measuring 20 tabs
