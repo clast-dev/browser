@@ -18,6 +18,8 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop, NSSize, NSURL};
 use tokio::runtime::Runtime;
 
+#[path = "drag.rs"]
+mod drag;
 #[path = "keys.rs"]
 mod keys;
 #[path = "../../../../tests/support/parity.rs"]
@@ -48,6 +50,7 @@ pub(super) fn run() {
             MainThreadMarker::new().expect("WKWebView test must run on the process main thread");
         let app = NSApplication::sharedApplication(mtm);
         app.finishLaunching();
+        pointer::stand_in_for_the_persons_mouse();
         let run_loop = NSRunLoop::currentRunLoop();
         let engine = WebKitEngine::new(mtm);
         let counter = fixture_url("counter.html");
@@ -76,6 +79,7 @@ pub(super) fn run() {
         );
         picker::exercise_picks(mtm, &runtime, &run_loop);
         pointer::exercise_pointer(mtm, &runtime, &run_loop);
+        drag::exercise_drag(mtm, &runtime, &run_loop);
         keys::exercise_keys(mtm, &runtime, &run_loop);
         sign_in::exercise_sign_in(mtm, &runtime, &run_loop);
         exercise_host(mtm, &runtime, &run_loop);

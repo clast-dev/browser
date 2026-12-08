@@ -126,6 +126,7 @@ define_class!(
             }
             let revision = &self.ivars().revision;
             revision.set(revision.get() + 1);
+            crate::pointer::document_gone(view);
             self.picker().clear_markers();
             self.ivars().metadata.refresh(view, revision.get(), true);
             self.picker().invalidate(view);
@@ -152,6 +153,7 @@ define_class!(
         fn did_terminate(&self, view: &WKWebView) {
             // Its dialog went with the page; a reload must not be refused.
             crate::dialog::content_terminated(view);
+            crate::pointer::document_gone(view);
             self.abandon_load();
             self.picker().clear_markers();
             self.picker().invalidate(view);

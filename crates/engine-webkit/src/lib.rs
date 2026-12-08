@@ -6,6 +6,7 @@
 mod backstage;
 mod cookies;
 mod dialog;
+mod drag;
 pub mod inspector;
 mod keys;
 mod lifecycle;
@@ -449,17 +450,14 @@ impl WebKitContext {
     }
 
     /// Releases the synthetic left button at the last point sent to the
-    /// view. A detached view has already released it; so has one whose
-    /// page a dialog blocks, without the page seeing the release.
+    /// view; an HTML drag in progress ends without a drop. A detached view
+    /// has already released it; so has one whose page a dialog blocks,
+    /// without the page seeing the release.
     pub async fn release_pointer(&self, tab: &TabId) -> Result<()> {
         self.on_page_releasing(tab, "release pointer", |view, _, reply| {
-            if let Some(at) = pointer::held_at(view) {
-                pointer::send(view.retain(), Mouse::Up(at), move |r| {
-                    let _ = reply.send(r);
-                });
-            } else {
-                let _ = reply.send(Ok(()));
-            }
+            pointer::release(view.retain(), move |r| {
+                let _ = reply.send(r);
+            });
         })
         .await
     }

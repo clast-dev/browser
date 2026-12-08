@@ -4,19 +4,37 @@
 //! and cursor stay as they were.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use clast_browser_engine::geometry::interpolate;
 use clast_browser_engine::{Context, Engine, EngineError, Refusal, TabId};
 use clast_browser_engine_webkit::{Mouse, WebKitContext, WebKitEngine};
-use objc2::MainThreadMarker;
-use objc2::MainThreadOnly;
-use objc2_app_kit::NSView;
+use objc2::runtime::{AnyClass, Imp, Sel};
+use objc2::{ClassType, MainThreadMarker, MainThreadOnly, sel};
+use objc2_app_kit::{NSEvent, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize};
 use tokio::runtime::Runtime;
 
 use super::keys::{assert_no_desktop_input_apis, desktop};
 use super::picker::eval;
 use super::{fixture_url, ref_of, run_on_worker, test_window, wait_for_occlusion};
+
+/// The buttons [`stand_in_for_the_persons_mouse`] reports pressed.
+pub(super) static PERSON_BUTTONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Makes the hardware's buttons [`PERSON_BUTTONS`] for this process. Runs
+/// before the engine's first mouse event, which wraps the same method.
+pub(super) fn stand_in_for_the_persons_mouse() {
+    type Pressed = extern "C-unwind" fn(&AnyClass, Sel) -> usize;
+    extern "C-unwind" fn pressed(_: &AnyClass, _: Sel) -> usize {
+        PERSON_BUTTONS.load(Ordering::SeqCst)
+    }
+    let method = NSEvent::class()
+        .class_method(sel!(pressedMouseButtons))
+        .unwrap();
+    // SAFETY: the stand-in has the method's signature.
+    unsafe { method.set_implementation(std::mem::transmute::<Pressed, Imp>(pressed)) };
+}
 
 fn line_ref(text: &str, needle: &str) -> String {
     let line = text
@@ -28,7 +46,7 @@ fn line_ref(text: &str, needle: &str) -> String {
 
 /// `expr` once it satisfies `done`, or its last value after 5 s. A reply to
 /// a mouse event can come back while WebKit still holds a coalesced move.
-fn eval_until(
+pub(super) fn eval_until(
     run_loop: &NSRunLoop,
     view: &objc2_web_kit::WKWebView,
     expr: &str,
@@ -102,14 +120,33 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     assert!(!window.isKeyWindow());
     let log = "log.textContent";
 
-    // A box dragged at content-box fractions reads back from the canvas.
+    // A box dragged at content-box fractions reads back from the canvas,
+    // also while the person holds their own button down somewhere.
     let shared = context.clone();
     let tab_id = tab.clone();
+    PERSON_BUTTONS.store(1, Ordering::SeqCst);
+    // With an editable focused, WebKit asks the input method about each
+    // event first. The press would take the focus.
+    eval(
+        run_loop,
+        &view,
+        "const i = document.createElement('input'); i.id = 'field'; document.body.append(i); \
+         i.focus({ preventScroll: true }); \
+         board.addEventListener('mousedown', (e) => e.preventDefault(), { once: true }); ''",
+    );
     run_on_worker(runtime, run_loop, async move {
         let text = shared.snapshot(&tab_id).await.unwrap().text;
         let board = line_ref(&text, "canvas \"Board\"");
         drag(&shared, &tab_id, &board, vec![[0.1, 0.2], [0.3, 0.7]]).await;
     });
+    // Outside the agent's events, the hardware's buttons still count.
+    assert_eq!(NSEvent::pressedMouseButtons(), 1);
+    PERSON_BUTTONS.store(0, Ordering::SeqCst);
+    assert_eq!(
+        eval(run_loop, &view, "document.activeElement.id"),
+        "field",
+        "the field kept the focus"
+    );
     // A press and release on the same element ends in a click, as a
     // person's drag does.
     let want = "rect 30,40,90,140 trusted | click 90,140";

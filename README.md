@@ -909,7 +909,14 @@ points inside an element, named in the element's own frame:
   server: the person's cursor, frontmost app and key window stay put. The
   service drives the gesture one host call per event, so a takeover stops
   it between two events. A hover reaches the page while the shell's window
-  is not key, and the page sees `buttons` 0 for it and 1 during a press.
+  is not key, and the page sees `buttons` 0 for it and 1 during a press,
+  whatever the person's own mouse does. An HTML drag (`draggable`) runs in
+  the page view alone, from `dragstart` to `drop` and `dragend`, with its data
+  off the person's drag pasteboard. A new document ends it. While the person
+  holds their button in a page, where they may start a drag, an agent's move
+  with the button down waits up to 3 s. A drag that cannot go on fails with
+  `interrupted`, with the button released; a drop the page does not confirm
+  within 5 s answers `outcome_unknown`.
   A host also declares `pointer_hold` to support `down` across calls.
   Hosted WebKit needs unit page zoom for pointer input and element
   screenshots. Its screenshots can capture elements that fit inside the
@@ -928,7 +935,7 @@ points inside an element, named in the element's own frame:
   partial effects; take a new look before retrying. A disconnect drops the
   drag the same way. Click, hover, wheel and scroll are single actions and
   still finish. On hosted WebKit the release is queued to the shell ahead
-  of any later call.
+  of any later call, and an HTML drag stopped this way ends without a drop.
 - Points read off an element screenshot: on Chromium and hosted WebKit,
   `screenshot` of a ref (SDK `screenshot_of(tab, Area::Element(ref))`, MCP `screenshot` with
   `ref`, CLI `screenshot TAB FILE --ref REF`) captures the border box at

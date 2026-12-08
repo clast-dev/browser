@@ -9,9 +9,9 @@ use block2::RcBlock;
 use clast_browser_engine::{Dialog, EVENT_BUFFER, EngineError, Result, TabEvent, TabId, TabInfo};
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSView, NSWindow};
+use objc2_app_kit::{NSDragOperation, NSEvent, NSImage, NSPasteboard, NSView, NSWindow};
 use objc2_foundation::{NSDate, NSError, NSPoint, NSRect, NSSize};
 use objc2_web_kit::{
     WKMediaCaptureState, WKMediaPlaybackState, WKWebView, WKWebViewConfiguration,
@@ -81,6 +81,82 @@ define_class!(
             // SAFETY: forward AppKit's lifecycle callback to WebKit.
             unsafe { msg_send![super(self), viewWillMoveToWindow: window] }
         }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            crate::pointer::note_button(event, true);
+            // SAFETY: forward the press to WebKit.
+            unsafe { msg_send![super(self), mouseDown: event] }
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            crate::pointer::note_button(event, false);
+            // SAFETY: forward the release to WebKit.
+            unsafe { msg_send![super(self), mouseUp: event] }
+        }
+
+        /// A person's drag ends here, without a `mouseUp:`. The engine's own
+        /// have no session.
+        #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+        fn drag_ended(&self, session: Option<&AnyObject>, at: NSPoint, operation: NSDragOperation) {
+            if session.is_some() {
+                crate::pointer::person_released();
+            }
+            // SAFETY: forward AppKit's call to the dragging source.
+            unsafe {
+                msg_send![super(self), draggingSession: session, endedAtPoint: at,
+                    operation: operation]
+            }
+        }
+
+        /// How WebKit on older macOS starts a page's drag.
+        #[unsafe(method(dragImage:at:offset:event:pasteboard:source:slideBack:))]
+        fn drag_image(
+            &self,
+            image: &NSImage,
+            at: NSPoint,
+            offset: NSSize,
+            event: Option<&NSEvent>,
+            pasteboard: &NSPasteboard,
+            source: &AnyObject,
+            slide_back: bool,
+        ) {
+            if crate::pointer::begin_drag(self, event) {
+                return;
+            }
+            // SAFETY: a person's drag, forwarded to AppKit as WebKit asked.
+            unsafe {
+                msg_send![super(self), dragImage: image, at: at, offset: offset, event: event,
+                    pasteboard: pasteboard, source: source, slideBack: slide_back]
+            }
+        }
+
+        /// How newer WebKit does. Its items are placeholders: the data is on
+        /// the drag pasteboard. WebKit takes no session for an answer.
+        #[unsafe(method(beginDraggingSessionWithItems:event:source:))]
+        fn begin_dragging(
+            &self,
+            items: &AnyObject,
+            event: Option<&NSEvent>,
+            source: &AnyObject,
+        ) -> *mut AnyObject {
+            if crate::pointer::begin_drag(self, event) {
+                return std::ptr::null_mut();
+            }
+            // SAFETY: a person's drag, forwarded to AppKit as WebKit asked.
+            unsafe {
+                msg_send![super(self), beginDraggingSessionWithItems: items, event: event,
+                    source: source]
+            }
+        }
+
+        #[unsafe(method(_web_didPerformDragOperation:))]
+        fn did_perform_drag(&self, handled: bool) {
+            crate::drag::performed(self);
+            // SAFETY: forward WebKit's own callback, which it just called.
+            unsafe { msg_send![super(self), _web_didPerformDragOperation: handled] }
+        }
     }
 );
 
@@ -142,6 +218,7 @@ impl Drop for Tab {
         }
         // A button held down in it goes with it.
         crate::pointer::forget(&self.view);
+        crate::drag::pressed(&self.view);
         // A docked inspector would stay behind in the superview.
         crate::inspector::close(&self.view);
         self.view.removeFromSuperview();

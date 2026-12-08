@@ -5,7 +5,7 @@
 //! app and key window stay as they are.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use clast_browser_engine::geometry::{Answer, Frame, GEOMETRY, answer_error, script};
@@ -18,12 +18,18 @@ use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{NSPoint, NSProcessInfo};
 use objc2_web_kit::WKWebView;
 
+use crate::drag;
 use crate::page::{
     engine as page_error, evaluate_async_script, evaluate_script, ref_number, was_issued,
 };
 
 /// The input path every refusal names.
 const INPUT: &str = "native";
+
+/// Marks this module's mouse events. WebKit hands the press back when the
+/// page starts a drag, which tells an agent's drag from a person's: the
+/// window server counts its events up from 0.
+const EVENT_NUMBER: isize = -4207;
 
 /// One native mouse event, at a viewport point in CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -165,20 +171,26 @@ pub(crate) fn place(
     });
 }
 
-/// Keeps the latest trusted mouse event the document saw. Installed at
-/// document start, its window capture listener runs before any of the
-/// page's, so a page that stops the event cannot hide it.
+/// Keeps the latest trusted mouse event the document saw, and the drag its
+/// latest press became. Installed at document start, its window capture
+/// listener runs before any of the page's, so a page that stops the event
+/// cannot hide it.
 const LISTEN: &str = "(() => { const s = (globalThis.__clastMouse ??= {}); \
     if (!s.listening) { s.listening = true; \
     s.doc = `${performance.timeOrigin}-${Math.random()}`; \
-    for (const t of ['mousemove', 'mousedown', 'mouseup']) addEventListener(t, (e) => { \
-    if (e.isTrusted) { s.seq = (s.seq ?? 0) + 1; s.last = [e.type, e.clientX, e.clientY]; } \
-    }, true); } return 'listening'; })()";
-/// The latest event [`LISTEN`] saw, as JSON `[type, x, y, seq, document]`
-/// (`null` for none). The document id tells a new document's count from
-/// the old one's; it needs no secure context, so plain-HTTP pages work.
+    const on = (t, f) => addEventListener(t, (e) => { if (e.isTrusted) f(e); }, true); \
+    for (const t of ['mousemove', 'mousedown', 'mouseup']) on(t, (e) => { \
+    s.seq = (s.seq ?? 0) + 1; s.last = [e.type, e.clientX, e.clientY]; }); \
+    on('dragstart', (e) => { s.drag = e; }); \
+    for (const t of ['mousedown', 'dragend']) on(t, () => { s.drag = null; }); \
+    } return 'listening'; })()";
+/// The latest event [`LISTEN`] saw, as JSON `[type, x, y, seq, document,
+/// dragging]` (`null` for none). The document id tells a new document's
+/// count from the old one's; it needs no secure context, so plain-HTTP pages
+/// work. `dragging`: the page let a drag start, and it has not ended.
 const SEEN: &str = "(() => { const s = globalThis.__clastMouse; if (!s?.last) return 'null'; \
-    return JSON.stringify([...s.last, s.seq, s.doc]); })()";
+    const dragging = !!s.drag && !s.drag.defaultPrevented; \
+    return JSON.stringify([...s.last, s.seq, s.doc, dragging]); })()";
 
 thread_local! {
     /// Per view (its address), the document and count of the last event
@@ -188,11 +200,15 @@ thread_local! {
 }
 /// A round trip through the page's process, for an event the page may not
 /// report (a wheel).
-const SETTLE: &str = "'settled'";
+pub(crate) const SETTLE: &str = "'settled'";
 /// How long [`send`] waits for the page to report the event. WebKit
 /// coalesces mouse moves, so a script round trip can return before the
-/// move is delivered; past this, the call returns as after a round trip.
+/// move is delivered. Past this, the call returns as after a round trip:
+/// the document never reports what a frame or a scrollbar takes.
 const DELIVERY: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a held move waits for the person's button ([`after_person`]). A
+/// takeover waits for the move.
+const PERSON: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Adds the mouse listener to every main-frame document of views made
 /// with `config`, in the native client's isolated world.
@@ -221,15 +237,38 @@ pub(crate) fn send(
     mouse: Mouse,
     done: impl FnOnce(Result<()>) + 'static,
 ) {
-    match (mouse, held_at(&view)) {
-        (Mouse::Up(_), None) => return done(Ok(())),
-        (Mouse::Move { held: true, .. }, None) => {
-            return done(Err(EngineError::Interrupted(
-                "the view released the pointer when it detached (input: native)".into(),
-            )));
-        }
-        _ => {}
+    let held_move = matches!(mouse, Mouse::Move { held: true, .. });
+    if (held_move || matches!(mouse, Mouse::Up(_))) && held_at(&view).is_none() {
+        let stopped = held().iter().any(|h| h.view == address(&view));
+        clear_held(&view);
+        // A release with nothing held has nothing to do, unless the drag it
+        // was to drop is gone.
+        return done(if held_move || stopped {
+            Err(let_go())
+        } else {
+            Ok(())
+        });
     }
+    if drag::active(&view) {
+        match mouse {
+            Mouse::Move { at, .. } => {
+                track(&view, at);
+                return drag::step(&view, at, done);
+            }
+            Mouse::Up(at) => {
+                clear_held(&view);
+                return drag::release(view, at, done);
+            }
+            Mouse::Down(_) | Mouse::Wheel(..) => {}
+        }
+    }
+    if held_move && person_presses() {
+        let deadline = std::time::Instant::now() + PERSON;
+        return after_person(view, mouse, deadline, done);
+    }
+    let press_seen = press_seen(&view);
+    // The page may start a drag with a held move.
+    let starting = held_move.then(drag::Starting::new);
     if let Err(e) = dispatch(&view, mouse) {
         if matches!(mouse, Mouse::Up(_)) {
             clear_held(&view);
@@ -246,15 +285,55 @@ pub(crate) fn send(
             return;
         }
     };
-    delivered(view, expected, std::time::Instant::now() + DELIVERY, done);
+    let deadline = std::time::Instant::now() + DELIVERY;
+    delivered(view, expected, held_move, press_seen, deadline, move |r| {
+        drop(starting);
+        done(r);
+    });
+}
+
+/// Sends the held move `mouse` once the person let go of the button they
+/// hold in a page: both could start a drag, and there is one drag
+/// pasteboard, which is theirs. Past `deadline` the gesture stops.
+fn after_person(
+    view: Retained<WKWebView>,
+    mouse: Mouse,
+    deadline: std::time::Instant,
+    done: impl FnOnce(Result<()>) + 'static,
+) {
+    const PAUSE: &str = "return await new Promise((r) => setTimeout(() => r('waited'), 20));";
+    if !person_presses() {
+        return send(view, mouse, done);
+    }
+    if std::time::Instant::now() >= deadline {
+        release_now(&view);
+        return done(Err(EngineError::Interrupted(format!(
+            "the person kept the mouse button down in a page; the agent's was released \
+             (input: {INPUT})"
+        ))));
+    }
+    evaluate_async_script(&view.clone(), PAUSE, move |waited| match waited {
+        Ok(_) => after_person(view, mouse, deadline, done),
+        Err(e) => done(Err(e)),
+    });
+}
+
+fn let_go() -> EngineError {
+    EngineError::Interrupted(format!(
+        "the view released the pointer when it detached or its drag ended (input: {INPUT})"
+    ))
 }
 
 /// Answers once the page reports `expected` (the event type and its point,
 /// to a pixel) as an event newer than the last one acknowledged for the
-/// view, or at `deadline`.
+/// view, or at `deadline`. A `held` move may instead become the first step
+/// of the drag it started. After a `press_seen` by the document, a drag only
+/// the page knows of is lost: the button goes up, and the call fails.
 fn delivered(
     view: Retained<WKWebView>,
     expected: (&'static str, [f64; 2]),
+    held: bool,
+    press_seen: bool,
     deadline: std::time::Instant,
     done: impl FnOnce(Result<()>) + 'static,
 ) {
@@ -265,28 +344,46 @@ fn delivered(
             Ok(json) => json,
             Err(e) => return done(Err(e)),
         };
-        let fresh = from_page_json::<Option<(String, f64, f64, u64, String)>>(&seen)
+        let (want, at) = expected;
+        if held && drag::active(&view) {
+            return drag::step(&view, at, done);
+        }
+        if held && held_at(&view).is_none() {
+            clear_held(&view);
+            return done(Err(let_go()));
+        }
+        let last = from_page_json::<Option<(String, f64, f64, u64, String, bool)>>(&seen)
             .ok()
-            .flatten()
-            .filter(|(kind, x, y, seq, doc)| {
-                let (want, [wx, wy]) = expected;
-                let newer = acked.as_ref().is_none_or(|(d, s)| d != doc || seq > s);
-                newer && kind == want && (x - wx).abs() <= 1.0 && (y - wy).abs() <= 1.0
-            });
-        if let Some((.., seq, doc)) = fresh {
+            .flatten();
+        let lost_drag = press_seen && last.as_ref().is_some_and(|(.., dragging)| *dragging);
+        let fresh = last.filter(|(kind, x, y, seq, doc, _)| {
+            let newer = acked.as_ref().is_none_or(|(d, s)| d != doc || seq > s);
+            let here = (x - at[0]).abs() <= 1.0 && (y - at[1]).abs() <= 1.0;
+            newer && kind == want && here && !lost_drag
+        });
+        if let Some((.., seq, doc, _)) = fresh {
             ACKED.with(|a| a.borrow_mut().insert(key, (doc, seq)));
+            if want == "mousedown" {
+                mark_press_seen(&view);
+            }
             done(Ok(()));
-        } else if std::time::Instant::now() >= deadline {
-            done(Ok(()));
+        } else if std::time::Instant::now() < deadline {
+            delivered(view, expected, held, press_seen, deadline, done);
+        } else if lost_drag {
+            release_now(&view);
+            done(Err(EngineError::Interrupted(format!(
+                "the page started an HTML drag that WebKit did not hand over; nothing was \
+                 dropped and the button was released (input: {INPUT})"
+            ))));
         } else {
-            delivered(view, expected, deadline, done);
+            done(Ok(()));
         }
     });
 }
 
 /// The view's point for viewport point `[x, y]`, in its window's
 /// coordinates. CSS pixels are view points at unit page zoom.
-fn in_window(view: &WKWebView, [x, y]: [f64; 2]) -> Result<NSPoint> {
+pub(crate) fn in_window(view: &WKWebView, [x, y]: [f64; 2]) -> Result<NSPoint> {
     // SAFETY: on the AppKit main thread, which owns the view.
     if unsafe { view.pageZoom() } != 1.0 {
         return Err(page_error("pointer input needs unit page zoom"));
@@ -299,65 +396,160 @@ fn in_window(view: &WKWebView, [x, y]: [f64; 2]) -> Result<NSPoint> {
     Ok(view.convertPoint_toView(NSPoint::new(x, local_y), None))
 }
 
-/// The views this module holds the left button down in (their addresses):
-/// a press adds its view, a release or the view going removes it.
-static HELD: Mutex<Vec<(usize, [f64; 2])>> = Mutex::new(Vec::new());
+/// A left button this module holds down.
+struct Hold {
+    /// The view's address.
+    view: usize,
+    at: [f64; 2],
+    /// The main frame's document reported the press.
+    seen: bool,
+    /// The button is up: its drag ended without the caller, whose next held
+    /// move or release must fail.
+    stopped: bool,
+}
+
+/// One per view: a press adds its view, a release or the view going removes
+/// it.
+static HELD: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 /// The view an event is being dispatched to (its address), 0 between
 /// events: WebKit reads the buttons while it takes the event, so an event
 /// to one tab never shows another tab's hold.
 static RECEIVING: AtomicUsize = AtomicUsize::new(0);
 
-fn held() -> std::sync::MutexGuard<'static, Vec<(usize, [f64; 2])>> {
+fn held() -> std::sync::MutexGuard<'static, Vec<Hold>> {
     HELD.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(crate) fn held_at(view: &WKWebView) -> Option<[f64; 2]> {
+fn held_at(view: &WKWebView) -> Option<[f64; 2]> {
     held()
         .iter()
-        .find(|(id, _)| *id == address(view))
-        .map(|(_, at)| *at)
+        .find(|h| h.view == address(view) && !h.stopped)
+        .map(|h| h.at)
+}
+
+/// The drag held in `view` ended without the caller.
+fn stop_held(view: &WKWebView) {
+    if let Some(hold) = held().iter_mut().find(|h| h.view == address(view)) {
+        hold.stopped = true;
+    }
+}
+
+fn press_seen(view: &WKWebView) -> bool {
+    held().iter().any(|h| h.view == address(view) && h.seen)
+}
+
+fn mark_press_seen(view: &WKWebView) {
+    if let Some(hold) = held().iter_mut().find(|h| h.view == address(view)) {
+        hold.seen = true;
+    }
 }
 
 fn clear_held(view: &WKWebView) {
-    held().retain(|(id, _)| *id != address(view));
+    held().retain(|h| h.view != address(view));
+}
+
+/// Lets go of a button held in `view` at the last point sent to it, for a
+/// gesture that stopped: a drag in progress ends without a drop.
+pub(crate) fn release(view: Retained<WKWebView>, done: impl FnOnce(Result<()>) + 'static) {
+    if drag::cancel(&view) {
+        clear_held(&view);
+        evaluate_script(&view, SETTLE, move |r| done(r.map(drop)));
+    } else if let Some(at) = held_at(&view) {
+        send(view, Mouse::Up(at), done);
+    } else {
+        clear_held(&view);
+        done(Ok(()));
+    }
 }
 
 /// AppKit is about to detach the view. Send the release while its old
 /// window still supplies the coordinate transform.
 pub(crate) fn release_now(view: &WKWebView) {
-    if let Some(at) = held_at(view) {
+    if drag::cancel(view) {
+        stop_held(view);
+    } else if let Some(at) = held_at(view) {
         let _ = dispatch(view, Mouse::Up(at));
         clear_held(view);
     }
 }
+
+/// The view's document is gone, and a drag that began in it with it.
+pub(crate) fn document_gone(view: &WKWebView) {
+    if drag::cancel(view) {
+        stop_held(view);
+    }
+}
+
+/// The person pressed the left button in a page and has not released it.
+static PERSON_PRESSED: AtomicBool = AtomicBool::new(false);
+
+/// A page's view got the press (`down`) or release `event`, from this module
+/// or the person.
+pub(crate) fn note_button(event: &NSEvent, down: bool) {
+    if event.eventNumber() != EVENT_NUMBER {
+        PERSON_PRESSED.store(down, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn person_released() {
+    PERSON_PRESSED.store(false, Ordering::SeqCst);
+}
+
+/// Whether the person holds the left button they pressed in a page. The
+/// hardware has the last word: a view that goes away gets no release.
+pub(crate) fn person_presses() -> bool {
+    report_held();
+    if hardware_buttons(NSEvent::class(), sel!(pressedMouseButtons)) & 1 == 0 {
+        person_released();
+    }
+    PERSON_PRESSED.load(Ordering::SeqCst)
+}
+
+/// Takes the drag WebKit starts in `view` from a press this module sent as
+/// `event`; `false` for a person's press, whose drag is AppKit's. WebKit
+/// forgets the press on its release, so a drag that comes later has none.
+pub(crate) fn begin_drag(view: &WKWebView, event: Option<&NSEvent>) -> bool {
+    let ours = event.is_none_or(|e| e.eventNumber() == EVENT_NUMBER);
+    if ours && !drag::begin(view, held_at(view)) {
+        stop_held(view);
+    }
+    ours
+}
+
 /// `+[NSEvent pressedMouseButtons]` before [`report_held`] replaced it.
 static PRESSED: OnceLock<Imp> = OnceLock::new();
+
+/// The buttons the hardware reports pressed, without this module's.
+fn hardware_buttons(class: &AnyClass, sel: Sel) -> usize {
+    let original = PRESSED.get().expect("installed before use");
+    // SAFETY: the method's own implementation, called with its own signature.
+    unsafe {
+        let original: unsafe extern "C-unwind" fn(&AnyClass, Sel) -> usize =
+            std::mem::transmute(*original);
+        original(class, sel)
+    }
+}
 
 /// WebKit reads the `buttons` of every mouse event from
 /// `+[NSEvent pressedMouseButtons]`, the hardware's state, so a synthesized
 /// press would look unpressed to the page. From the first event on, that
-/// method also reports the left button while this module holds it, as
-/// WebKit's own test harness does.
+/// method answers for this module's events with the button it holds, as
+/// WebKit's own test harness does. A button the person holds meanwhile is
+/// not the agent's: with it, the page would get no `pointerup`.
 fn report_held() {
     unsafe extern "C-unwind" fn pressed(class: &AnyClass, sel: Sel) -> usize {
-        let original = PRESSED.get().expect("installed before use");
-        // SAFETY: the method's own implementation, with its own signature.
-        let original: unsafe extern "C-unwind" fn(&AnyClass, Sel) -> usize =
-            unsafe { std::mem::transmute(*original) };
-        // Only native events sent by this engine get the synthetic button.
-        let receiving = RECEIVING.load(Ordering::SeqCst);
-        let held = usize::from(held().iter().any(|(id, _)| *id == receiving));
-        // SAFETY: called as the method it replaced.
-        unsafe { original(class, sel) | held }
+        match RECEIVING.load(Ordering::SeqCst) {
+            0 => hardware_buttons(class, sel),
+            receiving => usize::from(held().iter().any(|h| h.view == receiving && !h.stopped)),
+        }
     }
     PRESSED.get_or_init(|| {
         let method = NSEvent::class()
             .class_method(sel!(pressedMouseButtons))
             .expect("NSEvent has pressedMouseButtons");
         // SAFETY: the replacement has the method's signature and returns
-        // what it did, with one more bit only while this module holds the
-        // button.
+        // what it did, except while this module sends an event.
         unsafe {
             let replacement: unsafe extern "C-unwind" fn(&AnyClass, Sel) -> usize = pressed;
             method.set_implementation(std::mem::transmute::<
@@ -368,13 +560,14 @@ fn report_held() {
     });
 }
 
-fn address(view: &WKWebView) -> usize {
+pub(crate) fn address(view: &WKWebView) -> usize {
     std::ptr::from_ref(view).addr()
 }
 
 /// Forgets a button held down in `view`, which is going away or cannot take
 /// its release: no other view's page may see it pressed.
 pub(crate) fn forget(view: &WKWebView) {
+    drag::cancel(view);
     clear_held(view);
     let view = address(view);
     // A view going away takes its acknowledged events with it; a later
@@ -384,6 +577,7 @@ pub(crate) fn forget(view: &WKWebView) {
 
 fn dispatch(view: &WKWebView, mouse: Mouse) -> Result<()> {
     report_held();
+    drag::keep_pasteboard();
     struct Receiving;
     impl Drop for Receiving {
         fn drop(&mut self) {
@@ -396,6 +590,11 @@ fn dispatch(view: &WKWebView, mouse: Mouse) -> Result<()> {
         // WebKit passes a buttonless move in a page whose window is not key
         // only to its scrollbars, so a hover goes as a left-button move
         // while no button is reported held: the page sees `buttons` 0.
+        // After an HTML drag, WebKit takes a left-button move for more of it
+        // until the next press: it drops the move or selects text with it.
+        Mouse::Move { at, held: false } if drag::unpressed_since(view) => {
+            (NSEventType::RightMouseDragged, at)
+        }
         Mouse::Move { at, .. } => (NSEventType::LeftMouseDragged, at),
         Mouse::Down(at) => (NSEventType::LeftMouseDown, at),
         Mouse::Up(at) => (NSEventType::LeftMouseUp, at),
@@ -421,7 +620,7 @@ fn dispatch(view: &WKWebView, mouse: Mouse) -> Result<()> {
         NSProcessInfo::processInfo().systemUptime(),
         window,
         None,
-        0,
+        EVENT_NUMBER,
         click_count,
         pressure,
     )
@@ -429,8 +628,14 @@ fn dispatch(view: &WKWebView, mouse: Mouse) -> Result<()> {
     // A press is down in its own event; a release is up in its own.
     match kind {
         NSEventType::LeftMouseDown => {
+            drag::pressed(view);
             clear_held(view);
-            held().push((address(view), at));
+            held().push(Hold {
+                view: address(view),
+                at,
+                seen: false,
+                stopped: false,
+            });
         }
         NSEventType::LeftMouseUp => clear_held(view),
         _ => track(view, at),
@@ -438,14 +643,15 @@ fn dispatch(view: &WKWebView, mouse: Mouse) -> Result<()> {
     match kind {
         NSEventType::LeftMouseDown => view.mouseDown(&event),
         NSEventType::LeftMouseUp => view.mouseUp(&event),
+        NSEventType::RightMouseDragged => view.rightMouseDragged(&event),
         _ => view.mouseDragged(&event),
     }
     Ok(())
 }
 
 fn track(view: &WKWebView, at: [f64; 2]) {
-    if let Some((_, last)) = held().iter_mut().find(|(id, _)| *id == address(view)) {
-        *last = at;
+    if let Some(hold) = held().iter_mut().find(|h| h.view == address(view)) {
+        hold.at = at;
     }
 }
 
