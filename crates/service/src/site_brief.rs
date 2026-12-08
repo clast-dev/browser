@@ -69,8 +69,10 @@ struct ObservedTab {
 
 struct TabScope {
     actor: Option<String>,
-    /// Once mixed, only evidence captured before the transition may be used.
-    before_mix: Option<Result<Vec<Arc<Redactor>>, ()>>,
+    /// Once mixed, only password evidence from before the transition may be used.
+    before_mix: Option<Result<Option<Arc<Redactor>>, ()>>,
+    /// Workflow secrets supplied by this tab's owner, even after handover.
+    workflows: Result<Option<Arc<Redactor>>, ()>,
 }
 
 #[derive(Clone)]
@@ -136,7 +138,8 @@ impl Observations {
             client.clone(),
             TabScope {
                 actor,
-                before_mix: mixed.then(|| Ok(Vec::new())),
+                before_mix: mixed.then_some(Ok(None)),
+                workflows: Ok(None),
             },
         );
         if self.tabs.len() == TABS_HELD {
@@ -192,7 +195,7 @@ impl Observations {
         &mut self,
         access: &Access,
         client: &str,
-        before_mix: Result<Vec<Arc<Redactor>>, ()>,
+        before_mix: Result<Option<Arc<Redactor>>, ()>,
     ) {
         if let Some(scope) = self.scopes.get_mut(client) {
             if scope.before_mix.is_none() && !scope.belongs_to(access) {
@@ -258,6 +261,14 @@ impl Observations {
         if let Some(at) = self.tabs.iter().position(|tab| tab.client == client) {
             self.tabs.remove(at);
             self.dropped += 1;
+        }
+    }
+
+    pub(super) fn secret_workflow(&mut self, access: &Access, client: &str, redactor: &Redactor) {
+        if let Some(scope) = self.scopes.get_mut(client).filter(|s| s.belongs_to(access))
+            && let Ok(known) = &scope.workflows
+        {
+            scope.workflows = Redactor::for_brief(known.iter().map(Arc::as_ref).chain([redactor]));
         }
     }
 
@@ -340,12 +351,7 @@ pub(super) async fn before_action(
         .ok()
         .and_then(Result::ok)
         .ok_or(())
-        .map(|passwords| {
-            Redactor::passwords(&passwords)
-                .into_iter()
-                .chain(events.tab_secrets.typed(client))
-                .collect()
-        });
+        .map(|passwords| Redactor::passwords(&passwords));
     lock(&events.brief).changed(access, client, known);
 }
 
@@ -461,10 +467,7 @@ impl<E: Engine> Service<E> {
         let epoch = entry.binding.lock().await.epoch;
         for (client, before_mix) in &password_tabs {
             if let Some(known) = before_mix {
-                match known {
-                    Ok(known) => read.known.extend(known.iter().cloned()),
-                    Err(()) => read.redaction_unavailable(),
-                }
+                read.redact_with(known);
                 continue;
             }
             let Some(id) = engine_tab(client, epoch) else {
@@ -556,9 +559,10 @@ impl<E: Engine> Service<E> {
                 read.current(&*ws, &tab, &observed, &origin).await;
             }
         }
-        for (client, before_mix) in password_tabs {
-            if before_mix.is_none() {
-                read.known.extend(entry.events.tab_secrets.typed(&client));
+        {
+            let observed = lock(&entry.events.brief);
+            for scope in observed.scopes.values().filter(|s| s.belongs_to(access)) {
+                read.redact_with(&scope.workflows);
             }
         }
         let scope_changed = || lock(&entry.events.brief).scope_changed != scope;
@@ -671,6 +675,13 @@ impl<'a> Read<'a> {
             self.pages.push(url);
         } else {
             self.gap(Gap::PagesOmitted, 1);
+        }
+    }
+
+    fn redact_with(&mut self, evidence: &Result<Option<Arc<Redactor>>, ()>) {
+        match evidence {
+            Ok(known) => self.known.extend(known.iter().cloned()),
+            Err(()) => self.redaction_unavailable(),
         }
     }
 
@@ -1440,6 +1451,124 @@ mod tests {
     }
 
     #[test]
+    fn site_brief_review_preserves_a_record_with_one_matching_key() {
+        let mut read = Read::new(&[]);
+        push(
+            &mut read,
+            "GET",
+            "https://shop.test/api/account",
+            None,
+            Some(json!({"user": {"role": "user"}, "account": {}})),
+        );
+        let brief = read.finish("fixture".into());
+        let fields = &brief.endpoints[0].response;
+        assert!(fields.iter().any(|field| field.field == "user.role"));
+        assert!(fields.iter().any(|field| field.field == "account"));
+    }
+
+    #[test]
+    fn site_brief_review_masks_a_map_with_two_matching_keys_after_repeated_fetches() {
+        let mut read = Read::new(&[]);
+        for _ in 0..2 {
+            push(
+                &mut read,
+                "GET",
+                "https://shop.test/api/balances",
+                None,
+                Some(json!({
+                    "members": ["blueboat", "redkite"],
+                    "balances": {"blueboat": 5, "redkite": 7, "greenleaf": 9},
+                })),
+            );
+        }
+        let brief = read.finish("fixture".into());
+        let fields = &brief.endpoints[0].response;
+        assert!(fields.iter().any(|field| field.field == "balances.{key}"));
+        assert!(
+            !fields.iter().any(
+                |field| field.field.starts_with("balances.") && field.field != "balances.{key}"
+            )
+        );
+    }
+
+    #[test]
+    fn site_brief_review_separates_unnamed_persisted_document_ids() {
+        for field in ["documentId", "doc_id", "id"] {
+            for in_url in [false, true] {
+                for companion in ["variables", "extensions"] {
+                    let mut read = Read::new(&[]);
+                    let hashes = ["a".repeat(32), "b".repeat(32)];
+                    for hash in &hashes {
+                        let mut url = Url::parse("https://shop.test/graphql").unwrap();
+                        let body = if in_url {
+                            url.query_pairs_mut()
+                                .append_pair(field, hash)
+                                .append_pair(companion, "{}");
+                            None
+                        } else {
+                            Some(json!({field: hash, companion: {}}))
+                        };
+                        push(
+                            &mut read,
+                            if in_url { "GET" } else { "POST" },
+                            url.as_str(),
+                            body,
+                            None,
+                        );
+                        push(
+                            &mut read,
+                            "POST",
+                            "https://shop.test/api/echo",
+                            None,
+                            Some(json!({format!("key{hash}"): 1})),
+                        );
+                    }
+                    let brief = read.finish("fixture".into());
+                    let operations: Vec<_> = brief
+                        .endpoints
+                        .iter()
+                        .filter(|e| e.path == "/graphql")
+                        .collect();
+                    assert_eq!(
+                        operations.iter().map(|e| e.operation).collect::<Vec<_>>(),
+                        [Some(1), Some(2)],
+                        "{field} with {companion}, in query string: {in_url}"
+                    );
+                    assert!(operations.iter().all(|e| e.operation_name.is_none()));
+                    let json = serde_json::to_string(&brief).unwrap();
+                    let text = describe_site_brief(&brief);
+                    for hash in &hashes {
+                        assert!(!json.contains(hash) && !text.contains(hash));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn site_brief_review_learns_a_basic_key_with_an_empty_password() {
+        let mut read = Read::new(&[]);
+        // Base64 of "quietapikeyvalue:".
+        read.values
+            .header("Authorization", "Basic cXVpZXRhcGlrZXl2YWx1ZTo=");
+        push(
+            &mut read,
+            "GET",
+            "https://shop.test/api/keys/quietapikeyvalue",
+            None,
+            Some(json!({"quietapikeyvalue": 1})),
+        );
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.endpoints[0].path, "/api/keys/{id}");
+        assert!(
+            !serde_json::to_string(&brief)
+                .unwrap()
+                .contains("quietapikeyvalue")
+        );
+        assert!(!describe_site_brief(&brief).contains("quietapikeyvalue"));
+    }
+
+    #[test]
     fn site_brief_keeps_preference_words_and_never_uses_credential_prefixes() {
         let mut read = Read::new(&[]);
         read.values
@@ -1805,8 +1934,8 @@ mod tests {
             "https://shop.test/api/balances",
             None,
             Some(json!({
-                "me": "blueboat",
-                "balances": {"blueboat": 5, "redkite": 7},
+                "members": ["blueboat", "redkite"],
+                "balances": {"blueboat": 5, "redkite": 7, "greenleaf": 9},
                 "item": {"name": "name", "price": "sale"},
                 "record": {"name": "label", "quantity": 3},
             })),
@@ -1814,7 +1943,7 @@ mod tests {
         let brief = read.finish("fixture".into());
         let json = serde_json::to_string(&brief).unwrap();
         let text = describe_site_brief(&brief);
-        for value in ["fixtureperson", "blueboat", "redkite"] {
+        for value in ["fixtureperson", "blueboat", "redkite", "greenleaf"] {
             assert!(
                 !json.contains(value) && !text.contains(value),
                 "{value}: {text}"
@@ -2088,10 +2217,28 @@ mod tests {
         let mut observed = Observations::default();
         observed.changed(&Access::Host, "t1", Err(()));
         observed.opened(&Access::Agent, "t1".into(), None);
-        assert!(matches!(&observed.scopes["t1"].before_mix, Some(Ok(known)) if known.is_empty()));
+        assert!(matches!(&observed.scopes["t1"].before_mix, Some(Ok(None))));
         observed.closed("t1");
         assert!(observed.tabs.is_empty());
         assert_eq!(observed.dropped, 1);
+    }
+
+    #[test]
+    fn site_brief_workflow_secret_overflow_hides_names_until_close() {
+        let mut observed = Observations::default();
+        let large = "x".repeat((2 << 20) + 1);
+        let redactor = Redactor::from_values([large.as_str()].into_iter()).unwrap();
+        observed.opened(&Access::Agent, "t1".into(), None);
+        observed.secret_workflow(&Access::Host, "t1", &redactor);
+        assert!(matches!(observed.scopes["t1"].workflows, Ok(None)));
+
+        observed.secret_workflow(&Access::Agent, "t1", &redactor);
+        let mut read = Read::new(&[]);
+        read.redact_with(&observed.scopes["t1"].workflows);
+        assert!(read.values.redaction_incomplete);
+
+        observed.closed("t1");
+        assert!(!observed.scopes.contains_key("t1"));
     }
 
     #[test]

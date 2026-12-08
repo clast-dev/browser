@@ -2396,6 +2396,80 @@ async fn site_brief_uses_secrets_from_open_tabs_outside_the_sample_until_they_cl
 }
 
 #[tokio::test]
+async fn site_brief_review_uses_own_workflow_secrets_after_hand_back_until_close() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let socket = browser.state.path().join("browser.sock");
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
+    let shared = sdk
+        .open_tab(Some(&shop.url("/redaction-fixture")))
+        .await
+        .unwrap();
+    host.take_over(&shared).await.unwrap();
+    let report = host
+        .workflow_with_secrets(
+            &shared,
+            serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
+                {"step":"fill","selector":"#private-input","secret":"key"}
+            ]))
+            .unwrap(),
+            serde_json::from_value(json!({"key":"fixturehost"})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    host.hand_back(&shared).await.unwrap();
+
+    let report = sdk
+        .workflow_with_secrets(
+            &shared,
+            serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
+                {"step":"fill","selector":"#private-input","secret":"key"},
+                {"step":"fill","selector":"#password","secret":"password"},
+                {"step":"click","selector":"#password["},
+            ]))
+            .unwrap(),
+            serde_json::from_value(json!({"key":"quietsecret","password":"quietpass"})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.passed, 2, "{report:?}");
+    assert_eq!(report.failed.unwrap().step, 3);
+
+    let tab = sdk
+        .open_tab(Some(
+            &shop.url("/item/7/feed/quietsecret/quietpass/fixturehost"),
+        ))
+        .await
+        .unwrap();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .pages
+            .iter()
+            .any(|page| page == "/item/{id}/feed/{id}/{id}/fixturehost")
+    );
+    let json = serde_json::to_string(&brief).unwrap();
+    let text = clast_browser_sdk::describe_site_brief(&brief);
+    for value in ["quietsecret", "quietpass"] {
+        assert!(!json.contains(value) && !text.contains(value));
+    }
+
+    sdk.close_tab(&shared).await.unwrap();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .pages
+            .iter()
+            .any(|page| page == "/item/{id}/feed/quietsecret/quietpass/fixturehost")
+    );
+}
+
+#[tokio::test]
 async fn site_brief_password_evidence_stops_at_tab_ownership_boundary() {
     let browser = browser().await;
     let shop = shop::Shop::start().await;

@@ -158,9 +158,13 @@ pub(crate) fn header_values<'a>(name: &str, value: &'a str) -> Vec<(Cow<'a, str>
                 .or_else(|_| STANDARD_NO_PAD.decode(credential))
                 && let Some(colon) = decoded.iter().position(|&b| b == b':')
             {
-                values.push(Cow::Owned(
-                    String::from_utf8_lossy(&decoded[colon + 1..]).into_owned(),
-                ));
+                let password = &decoded[colon + 1..];
+                let secret = if password.is_empty() {
+                    &decoded[..colon]
+                } else {
+                    password
+                };
+                values.push(Cow::Owned(String::from_utf8_lossy(secret).into_owned()));
             }
         } else {
             values.extend(auth_parameters(credential).map(Cow::Borrowed));

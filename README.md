@@ -1493,10 +1493,11 @@ and save its structured evidence to a file.
   name. JSON and form bodies contribute field paths and types, and
   `{key}` marks withheld names. The brief checks a JSON object's full key set
   for copies of observed response strings, including strings from arrays.
-  A same-type map can be masked from one matching key that has not appeared
-  as a field elsewhere. GraphQL operations and batches have brief-local
-  numbers. A single operation shows its name when safe. Persisted query
-  hashes stay private.
+  The brief masks the keys when they all match observed response strings,
+  or when the object's values share a type and at least two keys match.
+  Repeated fetches use the same rule. GraphQL operations and batches have
+  brief-local numbers. A single operation shows its name when safe.
+  Persisted query hashes and document IDs stay private.
 - Traffic endpoints include documents, Fetch, XHR, event streams, WebSocket
   handshakes and form posts. Cross-origin calls from the selected origin's
   pages show their destination origin. Same-site endpoints come first.
@@ -1514,8 +1515,9 @@ The brief reads recent evidence from up to eight tabs opened by the asking
 session. A tab used by another caller is excluded. Redaction uses retained
 traffic across the session's sites, plus workflow secrets and typed passwords
 from its open tabs, including tabs outside the eight-tab sample. A mixed tab
-contributes only the workflow secrets and typed passwords held before handover.
-Closing a tab releases that evidence.
+contributes password evidence captured before handover and any workflow
+secrets supplied by the session that opened it. Closing the tab or ending
+the browser releases that evidence.
 
 The brief learns copies of credentials from retained traffic. A recognized
 credential name qualifies a value unless it is all lowercase ASCII letters
@@ -1523,11 +1525,11 @@ and shorter than eight bytes. A cookie with an ordinary name also qualifies
 if its value has eight bytes or more and mixes letters and digits, or mixes
 upper and lowercase letters and punctuation with at least eight distinct
 bytes. Full URLs and paths starting with `/`,
-`./` or `../` are ignored. Basic and Digest usernames are ignored, and only
-secret Digest parameters qualify. Learned values under eight bytes match
-whole tokens. Longer values also match inside names if they fit in the
-rendered text. Workflow secrets and typed passwords use their usual stricter
-matching.
+`./` or `../` are ignored. Basic uses the password when present and the
+username when the password is empty. Only secret Digest parameters qualify.
+Learned values under eight bytes match whole tokens. Longer values also match
+inside names if they fit in the rendered text. Workflow secrets and typed
+passwords use their usual stricter matching.
 
 The brief sends no requests to the site and leaves frozen or unloaded tabs
 asleep. Gaps count missing and omitted evidence, including expired recordings,

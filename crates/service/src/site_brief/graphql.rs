@@ -2,7 +2,14 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
-const ENVELOPE_FIELDS: [&str; 5] = ["query", "variables", "extensions", "documentId", "id"];
+const ENVELOPE_FIELDS: [&str; 6] = [
+    "query",
+    "variables",
+    "extensions",
+    "documentId",
+    "doc_id",
+    "id",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Operation {
@@ -12,7 +19,7 @@ pub(super) struct Operation {
 
 pub(super) fn from_url(url: &Url) -> Option<Operation> {
     let pairs: Vec<_> = url.query_pairs().collect();
-    let field = |key| {
+    let field = |key: &str| {
         pairs
             .iter()
             .find(|(name, _)| name == key)
@@ -22,18 +29,25 @@ pub(super) fn from_url(url: &Url) -> Option<Operation> {
     envelope(
         field("query"),
         field("operationName"),
-        extensions.as_ref().and_then(persisted_hash),
+        extensions
+            .as_ref()
+            .and_then(persisted_hash)
+            .or_else(|| document_ids(field).next()),
         ENVELOPE_FIELDS.iter().any(|key| field(key).is_some()),
     )
 }
 
 pub(super) fn from_json(value: &Value) -> Option<Operation> {
     let single = |value: &Value| {
+        let field = |key: &str| value.get(key).map(|v| v.as_str().unwrap_or_default());
         envelope(
-            value.get("query").and_then(Value::as_str),
-            value.get("operationName").and_then(Value::as_str),
-            value.get("extensions").and_then(persisted_hash),
-            ENVELOPE_FIELDS.iter().any(|key| value.get(key).is_some()),
+            field("query"),
+            field("operationName"),
+            value
+                .get("extensions")
+                .and_then(persisted_hash)
+                .or_else(|| document_ids(field).next()),
+            ENVELOPE_FIELDS.iter().any(|key| field(key).is_some()),
         )
     };
     let Some(batch) = value.as_array() else {
@@ -57,6 +71,17 @@ pub(super) fn persisted_hash(extensions: &Value) -> Option<&str> {
         .pointer("/persistedQuery/sha256Hash")?
         .as_str()
         .filter(|v| !v.is_empty())
+}
+
+pub(super) fn document_ids<'a>(
+    field: impl Fn(&str) -> Option<&'a str>,
+) -> impl Iterator<Item = &'a str> {
+    let has_companion = field("variables").is_some() || field("extensions").is_some();
+    ["documentId", "doc_id", "id"]
+        .into_iter()
+        .filter(move |_| has_companion)
+        .filter_map(field)
+        .filter(|value| hash_like(value))
 }
 
 pub(super) fn operation(source: &str, named: Option<&str>) -> Option<Operation> {

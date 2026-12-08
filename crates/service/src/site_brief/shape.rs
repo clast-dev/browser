@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
@@ -30,8 +30,6 @@ const MAX_CREDENTIAL_BYTES: usize = 512 << 10;
 pub(super) struct Values {
     plain: HashSet<String>,
     response_strings: HashSet<String>,
-    /// True once a key appeared in more than one object in the parsed bodies.
-    field_names: HashMap<String, bool>,
     path_values: HashSet<String>,
     credentials: HashSet<String>,
     credential_bytes: usize,
@@ -160,6 +158,15 @@ impl Values {
             self.learn(value, true);
         }
         let pairs: Vec<_> = url.query_pairs().collect();
+        let field = |key: &str| {
+            pairs
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, v)| v.as_ref())
+        };
+        for id in graphql::document_ids(field) {
+            self.learn(id, true);
+        }
         let oauth = redact::is_oauth(pairs.iter().map(|(name, _)| name.as_ref()));
         for (name, value) in pairs {
             self.parameter_credential(&name, &value, oauth);
@@ -187,15 +194,16 @@ impl Values {
             Value::Number(value) => self.add(&value.to_string()),
             Value::Array(values) => values.iter().for_each(|v| self.json(v, response)),
             Value::Object(values) => {
+                if !response {
+                    for id in graphql::document_ids(|key| {
+                        values.get(key).map(|v| v.as_str().unwrap_or_default())
+                    }) {
+                        self.learn(id, true);
+                    }
+                }
                 let oauth =
                     values.contains_key("grant_type") || values.contains_key("code_verifier");
                 for (key, value) in values {
-                    if identifier(key) {
-                        self.field_names
-                            .entry(key.clone())
-                            .and_modify(|repeated| *repeated = true)
-                            .or_insert(false);
-                    }
                     if let Some(value) = value.as_str()
                         && (redact::is_secret(key)
                             || (oauth && key == "code")
@@ -739,9 +747,10 @@ fn dynamic_map(
     let all_keys = fields.iter().map(|(key, _)| key).chain(extra_keys);
     if all_keys.clone().all(|key| names.body_value(key))
         || (homogeneous
-            && all_keys.clone().any(|key| {
-                names.values.field_names.get(key) == Some(&false) && names.body_value(key)
-            }))
+            && all_keys
+                .filter(|key| names.body_value(key))
+                .nth(1)
+                .is_some())
         || (!extra_keys.is_empty() && fields.iter().all(|(key, _)| names.body_value(key)))
     {
         return true;

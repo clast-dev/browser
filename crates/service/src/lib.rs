@@ -3063,12 +3063,8 @@ impl<E: Engine> Service<E> {
                     }
                 }
             }
-            let grant = match access {
-                Access::Paired(grant) => Some(grant.as_str()),
-                _ => None,
-            };
             let inspected = matches!(op, Op::Inspect { .. });
-            let result = self.executing(ws, &context, epoch, conn, grant, op).await;
+            let result = self.executing(ws, &context, epoch, conn, access, op).await;
             if inspected && let (Some(tab), Ok(Reply::Inspected(found))) = (&page, &result) {
                 lock(&ws.events.brief).inspected(access, tab, found);
             }
@@ -3174,11 +3170,11 @@ impl<E: Engine> Service<E> {
         ws: &Arc<Ctx<E::Context>>,
         epoch: u32,
         conn: u64,
-        grant: Option<&str>,
+        access: &Access,
         op: Op,
     ) -> Result<Reply, ErrorBody> {
         // Boxed: its future is large, and a workflow nests more under it.
-        match Box::pin(self.execute(entry, ws, epoch, conn, grant, op)).await {
+        match Box::pin(self.execute(entry, ws, epoch, conn, access, op)).await {
             Ok(reply) => Ok(reply),
             Err(Failure::Opened(dialog)) => Ok(Reply::DialogOpen {
                 dialog: wire_dialog(dialog, &self.nonce),
@@ -3267,6 +3263,7 @@ impl<E: Engine> Service<E> {
         ws: &Arc<Ctx<E::Context>>,
         epoch: u32,
         conn: u64,
+        access: &Access,
         tab: String,
         items: Vec<saved::Planned>,
         secrets: BTreeMap<String, SecretValue>,
@@ -3285,7 +3282,9 @@ impl<E: Engine> Service<E> {
             None => None,
             Some(r) => {
                 let _ordered = entry.events.tab_secrets.recording.lock().await;
-                Some(entry.events.tab_secrets.run(&client, r)?)
+                let running = entry.events.tab_secrets.run(&client, r)?;
+                lock(&entry.events.brief).secret_workflow(access, &client, r);
+                Some(running)
             }
         };
         let mark = entry.leases.mark(&client);
@@ -3363,7 +3362,7 @@ impl<E: Engine> Service<E> {
         ws: &Arc<Ctx<E::Context>>,
         epoch: u32,
         conn: u64,
-        grant: Option<&str>,
+        access: &Access,
         op: Op,
     ) -> Result<Reply, Failure> {
         let workspace = entry.id.as_str();
@@ -3576,7 +3575,9 @@ impl<E: Engine> Service<E> {
                 })
             }
             Op::FillLogin { tab, r#ref } => {
-                let grant = grant.ok_or_else(|| forbidden("only a join grant fills logins"))?;
+                let Access::Paired(grant) = access else {
+                    return Err(forbidden("only a join grant fills logins").into());
+                };
                 let client = client_tab(tab.clone(), epoch);
                 self.fill_login(entry, ws, conn, grant, (TabId(tab), &client), &r#ref)
                     .await
@@ -4031,7 +4032,7 @@ impl<E: Engine> Service<E> {
                 let items = steps.into_iter().map(saved::Planned::from).collect();
                 let client = client_tab(tab.clone(), epoch);
                 let reply = self
-                    .run_steps(entry, ws, epoch, conn, tab, items, secrets)
+                    .run_steps(entry, ws, epoch, conn, access, tab, items, secrets)
                     .await?;
                 if let Reply::Workflow(report) = &reply {
                     lock(&entry.events.brief).workflow(&client, report, selectors);
@@ -4053,7 +4054,7 @@ impl<E: Engine> Service<E> {
                 };
                 let shown = client_tab(tab.clone(), epoch);
                 let ran = self
-                    .run_steps(entry, ws, epoch, conn, tab, items, secrets)
+                    .run_steps(entry, ws, epoch, conn, access, tab, items, secrets)
                     .await?;
                 Ok(match ran {
                     Reply::Workflow(mut report) => {
