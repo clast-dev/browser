@@ -645,9 +645,9 @@ options, `clast-browser snapshot TAB --ref|--selector|--depth|--interactive|--ma
 
 - `root`: only one element and what it contains, its line at depth 0. A ref
   may name any element the tab's refs cover, also one from a pick or a
-  workflow selector; a CSS selector names the first match (Chromium only for
-  now: hosted WebKit answers `unsupported`). Engines and hosts declare it as
-  the `snapshot_root` capability.
+  workflow selector; a CSS selector names the first match. Engines and hosts
+  declare it as the `snapshot_root` capability, and a selector also needs
+  `locate`. Chromium and hosted WebKit have both; Firefox takes only a ref.
 - `depth`: only lines that many levels below the top one. A kept line whose
   children were cut ends in `[+N]`; snapshot it as a root to see them.
 - `interactive`: only elements with a ref, indented under the nearest such
@@ -799,8 +799,10 @@ handler and had a click, as in a browser. A host declares `dialogs`: it
 reports `dialog_opened` and `dialog_closed` events, answers the call that
 opened a dialog with the error `dialog_open` after the `dialog_opened`
 event, and runs `answer_dialog`. A host that doesn't declare it answers
-`unsupported`, and hosted WebKit doesn't yet. Frames other than the main
-one are not distinguished: a dialog from an iframe counts for the tab.
+`unsupported`. Hosted WebKit declares it for `alert`, `confirm` and `prompt`;
+it leaves a page with a `beforeunload` handler without asking. Frames other
+than the main one are not distinguished: a dialog from an iframe counts for
+the tab.
 
 ### Holding keys
 
