@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 /// Bounded, untrusted structural evidence for the current origin of an agent's
-/// tab. Paths are relative to that origin. There are no headers or body values.
+/// tab. Cross-origin endpoints carry their origin separately from their path.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SiteBrief {
     pub untrusted: bool,
@@ -20,8 +20,12 @@ pub struct BriefEndpoint {
     /// Unknown for a script reference whose method was not seen.
     pub method: Option<String>,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     /// A brief-local number that distinguishes GraphQL operations on this path.
     pub operation: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_name: Option<String>,
     pub source: BriefSource,
     pub parameters: Vec<String>,
     pub statuses: Vec<u16>,
@@ -58,7 +62,9 @@ pub enum BriefType {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BriefAction {
-    pub id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Zero-based endpoint indexes, one entry per recorded request that
     /// started after this action and before the next recorded one in its tab.
     pub requests: Vec<u32>,
@@ -79,6 +85,9 @@ pub enum BriefGap {
     PagesOmitted,
     RequestsDropped,
     RequestsOmitted,
+    StaticResourcesExcluded,
+    OtherResourcesExcluded,
+    RequestOriginUnavailable,
     StatusUnavailable,
     TrafficMissed,
     RequestBodyUnavailable,
@@ -92,6 +101,8 @@ pub enum BriefGap {
     EndpointsOmitted,
     FieldsOmitted,
     NamesWithheld,
+    ValueSampleFull,
+    CredentialLimitReached,
     ActionsOmitted,
     NoRecordedActions,
     UnattributedRequests,

@@ -159,32 +159,6 @@ impl Receipts {
             message: format!("action {action} {why}; call network without since for a cursor"),
         })
     }
-
-    /// Points still held for a tab's recorded actions, earliest first.
-    pub(crate) fn points(
-        &self,
-        tab: &str,
-        log: u32,
-        limits: Limits,
-    ) -> Vec<(String, TrafficPoint)> {
-        let held = lock(&self.held);
-        let mut points: Vec<_> = held
-            .values()
-            .filter(|h| {
-                h.receipt.state == ReceiptState::Running || h.received.elapsed() < limits.ttl
-            })
-            .filter_map(|h| {
-                let (t, point) = h.started.as_ref()?;
-                (t == tab && point.log == log)
-                    .then(|| (h.received, h.receipt.action.clone(), *point))
-            })
-            .collect();
-        points.sort_by_key(|(received, _, point)| (point.requests, *received));
-        points
-            .into_iter()
-            .map(|(_, id, point)| (id, point))
-            .collect()
-    }
 }
 
 /// A running call's receipt. Dropped unfinished (the client hung up and

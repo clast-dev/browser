@@ -1932,11 +1932,6 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         sdk.site_brief(&hosted).await.unwrap_err().code(),
         Some(ErrorCode::Forbidden)
     );
-    let elsewhere = shop::Shop::start().await;
-    sdk.open_tab(Some(&elsewhere.url("/elsewhere")))
-        .await
-        .unwrap();
-
     // The session has seen two detail pages in another tab, which is on
     // the same origin. Numeric and opaque item IDs become one path.
     let detail = sdk
@@ -1946,6 +1941,16 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
     sdk.navigate(&detail, &shop.url("/item/saffron-teapot"))
         .await
         .unwrap();
+    sdk.navigate(&detail, &shop.peer_url("/elsewhere"))
+        .await
+        .unwrap();
+    until(
+        &mut mcp,
+        "network",
+        json!({"tab": &detail.0, "url_contains": "/api/foreigncanary"}),
+        &["/api/foreigncanary"],
+    )
+    .await;
     replies.push(
         mcp.ok(
             "workflow",
@@ -1965,6 +1970,12 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         mcp.ok("inspect", json!({"tab": &tab.0, "selector": "#results"}))
             .await,
     );
+    for selector in ["#results > li", r#"[data-testid="refresh2"]"#] {
+        replies.push(
+            mcp.ok("inspect", json!({"tab": &tab.0, "selector": selector}))
+                .await,
+        );
+    }
     replies.push(
         mcp.ok(
             "inspect",
@@ -1986,6 +1997,12 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
             .await,
     );
     replies.push(traffic);
+
+    let snapshot = mcp.ok("snapshot", args.clone()).await;
+    let refresh = ref_of(&snapshot, "Refresh availability");
+    mcp.ok("click", json!({"tab": &tab.0, "ref": refresh}))
+        .await;
+    until(&mut mcp, "snapshot", args.clone(), &["Refreshed"]).await;
 
     let n = shop.request_count();
     let brief = sdk.site_brief(&tab).await.unwrap();
@@ -2011,9 +2028,52 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
             .any(|f| f.field == "description" && f.types == [BriefType::String])
     );
     assert_eq!(items("/api/item/{id}").count(), 1);
+    let owners = items("/api/item/{id}/owners").next().unwrap();
+    assert!(
+        owners
+            .response
+            .iter()
+            .any(|field| field.field == "owners.{key}.active")
+    );
+    let downloads = items("/api/item/{id}/downloads").next().unwrap();
+    assert!(
+        downloads
+            .response
+            .iter()
+            .any(|field| field.field == "count")
+    );
+    let external = items("/api/external").next().unwrap();
+    assert_eq!(external.origin.as_deref(), Some(shop.peer_url("").as_str()));
+    assert_eq!(external.source, BriefSource::Traffic);
+    assert!(
+        external
+            .response
+            .iter()
+            .any(|field| field.field == "availability")
+    );
+    assert_eq!(brief.gaps[&BriefGap::StaticResourcesExcluded], 110);
+    assert!(
+        !brief.gaps.contains_key(&BriefGap::RequestsOmitted),
+        "{brief:?}"
+    );
+    for (selector, matches) in [("#results > li", 2), (r#"[data-testid="refresh2"]"#, 1)] {
+        assert!(
+            brief
+                .elements
+                .iter()
+                .any(|element| element.selector == selector && element.matches == matches)
+        );
+    }
     let graphql: Vec<_> = items("/api/graphql").collect();
     assert_eq!(graphql.len(), 2, "{brief:?}");
     assert_ne!(graphql[0].operation.unwrap(), graphql[1].operation.unwrap());
+    for name in ["Prices", "Stock"] {
+        assert!(
+            graphql
+                .iter()
+                .any(|endpoint| endpoint.operation_name.as_deref() == Some(name))
+        );
+    }
     assert!(graphql.iter().any(|e| {
         e.request
             .iter()
@@ -2026,6 +2086,10 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
     }));
     assert_eq!(
         items("/api/recommendations").next().unwrap().source,
+        BriefSource::Script
+    );
+    assert_eq!(
+        items("/api/suggestions/{id}").next().unwrap().source,
         BriefSource::Script
     );
     assert_eq!(
@@ -2042,18 +2106,38 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         .iter()
         .position(|e| e.path == "/api/search")
         .unwrap();
+    assert!(
+        search
+            < brief
+                .endpoints
+                .iter()
+                .position(|e| e.path == "/api/external")
+                .unwrap()
+    );
     let action = brief
         .actions
         .iter()
-        .find(|action| action.id == "shop-search")
+        .find(|action| action.id.as_deref() == Some("shop-search"))
         .unwrap();
+    assert_eq!(action.kind, "workflow");
     assert!(action.requests.contains(&(search as u32)), "{action:?}");
     assert!(
         brief
             .actions
             .iter()
-            .find(|action| action.id == "open-shop")
+            .find(|action| action.id.as_deref() == Some("open-shop"))
             .is_none_or(|action| { !action.requests.contains(&(search as u32)) })
+    );
+    let refresh = brief
+        .endpoints
+        .iter()
+        .position(|e| e.path == "/api/refresh")
+        .unwrap();
+    assert!(
+        brief.actions.iter().any(|action| {
+            action.kind == "click" && action.id.is_none() && action.requests == [refresh as u32]
+        }),
+        "{brief:?}"
     );
 
     // Use only MCP's text to learn the path, parameter and field names, and
@@ -2069,12 +2153,15 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         .trim()
         .strip_prefix("Query: ")
         .unwrap();
-    let (limit, query) = names.split_once(", ").unwrap();
+    let [limit, query, sort]: [&str; 3] = names.split(", ").collect::<Vec<_>>().try_into().unwrap();
     let response = lines
         .find(|line| line.trim_start().starts_with("Response:"))
         .unwrap();
     assert!(
-        response.contains("items (array)") && response.contains("items[].name (string)"),
+        response.contains("items (array)")
+            && response.contains("items[].name (string)")
+            && response.contains("items[].price (number)")
+            && response.contains("utf8 (boolean)"),
         "{response}"
     );
     let selector = text
@@ -2091,7 +2178,7 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
             }),
         )
         .await;
-    let replayed = shop.search(path, query, limit).await;
+    let replayed = shop.search(path, query, limit, sort).await;
     assert_eq!(replayed["total"], 2, "{replayed}");
     let first_extract = page
         .lines()
@@ -2128,9 +2215,11 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         "selector-canary",
         "fragment-canary",
         "value-canary",
+        "static-shop-cookie-canary",
         "saffron-teapot",
         "reader@example.test",
         "reader%40example.test",
+        "buyer@example.test",
         "Private fixture title",
         "Hidden detail title",
         "Desk lamp",
@@ -2138,6 +2227,7 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         "joinedprivate",
         "otherprivate",
         "elsewhere",
+        "foreigncanary",
     ] {
         assert!(
             !text.contains(value) && !serialized.contains(value),

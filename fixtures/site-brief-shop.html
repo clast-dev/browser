@@ -3,6 +3,7 @@
 <title>Private fixture title</title>
 <h1>Fixture shop</h1>
 <button id="search">Search the fixture shop</button>
+<button id="refresh" data-testid="refresh2">Refresh availability</button>
 <button id="hide">Hide the result list</button>
 <input id="private-input" aria-label="Private input">
 <div data-example="selector-canary" hidden></div>
@@ -14,8 +15,15 @@ const list = document.querySelector('#results');
 const state = document.querySelector('#state');
 const input = document.querySelector('#private-input');
 
+for (let index = 0; index < 110; index++) {
+  const image = new Image();
+  image.hidden = true;
+  document.body.append(image);
+  image.src = '/assets/dot?index=' + index;
+}
+
 document.querySelector('#search').onclick = async () => {
-  const search = await fetch('/api/search?q=lamp&limit=2', {headers});
+  const search = await fetch('/api/search?q=lamp&limit=2&sort=price', {headers});
   const {items} = await search.json();
   for (const {id, name} of items) {
     const row = document.createElement('li');
@@ -23,6 +31,9 @@ document.querySelector('#search').onclick = async () => {
     list.append(row);
     await fetch('/api/item/' + id + '?currency=USD', {headers});
   }
+  await fetch('/api/item/7/owners', {headers});
+  await fetch('/api/item/7/downloads', {headers});
+  await fetch('http://__PEER__/api/external');
   for (const [operationName, query] of [
     ['Prices', 'query Prices { prices(filter: "graphql-literal-canary") }'],
     ['Stock', 'query Stock { stock }'],
@@ -52,6 +63,10 @@ document.querySelector('#search').onclick = async () => {
   state.textContent = 'Search finished';
 };
 
+document.querySelector('#refresh').onclick = async () => {
+  await fetch('/api/refresh');
+  state.textContent = 'Refreshed';
+};
 document.querySelector('#hide').onclick = () => list.remove();
 
 // Script-only hints. No request should reach these paths.
@@ -60,5 +75,11 @@ function unused() {
 }
 function copiedCredential() {
   return fetch('/fixture-shop-cookie?fixture-shop-bearer=value-canary');
+}
+function copiedAssetCredential() {
+  return fetch('/static-shop-cookie-canary/status');
+}
+function unusedTemplate(id) {
+  return fetch(`/api/suggestions/${id}`);
 }
 </script>

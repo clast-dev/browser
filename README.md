@@ -1487,27 +1487,33 @@ summarizes the current HTTP or HTTPS origin of a tab opened by this session.
 Use `clast-browser site-brief TAB --json brief.json` to print the same summary
 and save its structured evidence to a file.
 
-- Pages and endpoints use relative path patterns, such as `/item/{id}`.
-  The brief keeps a short route prefix and generalizes later segments,
-  including opaque slugs. Query parameters appear by name. JSON and form
-  bodies contribute field paths and types. `{key}` marks withheld names.
-  GraphQL operations have brief-local numbers.
-- Endpoints say whether they appeared in traffic or only as literal
-  `fetch` URLs in a script. Script hints come from current pages and have no
-  observed method, status or body. Computed URLs need traffic evidence.
-- Action IDs refer to requests that started after a retained receipt's
-  starting point and before the next recorded action in that tab.
-  Background requests can fall in the same interval.
-- Simple document selectors from `inspect` and workflows carry current
-  match counts, including zero. Attribute values, page titles, body values,
-  headers and script source stay outside the brief.
+- Paths keep route words and replace IDs with `{id}` when their shape,
+  observed values or repeated requests provide evidence. A word-like slug
+  seen once with no other evidence can remain. Query parameters appear by
+  name. JSON and form bodies contribute field paths and types, and
+  `{key}` marks withheld names. GraphQL operations have brief-local numbers
+  and show safe operation names when available.
+- Traffic endpoints include documents, Fetch, XHR, event streams, WebSocket
+  handshakes and form posts. Cross-origin calls from the selected origin's
+  pages show their destination origin. Same-site endpoints come first.
+  Static assets and requests with unknown provenance count toward gaps.
+- Script hints come from relative `fetch` strings and simple URL templates
+  in current pages. They carry no observed method, status or body.
+- Actions report the call kind and any safe caller-supplied ID. They list
+  requests started before the next recorded action in that tab. Background
+  requests can fall in the same interval.
+- Structural document selectors from `inspect` and workflows carry current
+  match counts, including zero. Word-like test IDs can appear. Attribute
+  values such as titles, link targets and input values are withheld.
 
 The brief reads recent evidence from up to eight tabs opened by the asking
 session. A tab used by another caller is excluded. It sends no requests to
 the site and leaves frozen or unloaded tabs asleep. Gaps count missing and omitted evidence,
 including expired recordings and unavailable documents. The service caps
-the brief at 96 requests and 48 endpoints. The text is an excerpt when
-it reaches 8 KiB. Treat both forms as untrusted page evidence.
+the brief at 96 endpoint requests, 48 endpoints and 64 fields per schema.
+Page titles, body values, headers and script source stay outside the brief.
+The text is an excerpt when it reaches 8 KiB. Treat both forms as untrusted
+page evidence.
 Chromium only. Other engines answer `unsupported` when they lack traffic
 recording.
 

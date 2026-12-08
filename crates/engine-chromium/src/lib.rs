@@ -4102,6 +4102,18 @@ impl Context for ChromiumContext {
         Ok(log.lock().unwrap_or_else(|e| e.into_inner()).traffic(since))
     }
 
+    async fn brief_traffic(
+        &self,
+        tab: &TabId,
+        credential_header: fn(&str) -> bool,
+    ) -> Result<clast_browser_engine::BriefTraffic> {
+        let log = self.log(tab).await?;
+        Ok(log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .brief_traffic(credential_header))
+    }
+
     async fn network_messages(
         &self,
         tab: &TabId,

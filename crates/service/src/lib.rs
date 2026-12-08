@@ -3032,23 +3032,32 @@ impl<E: Engine> Service<E> {
                     *lock(&dispatched.described) = Some(described);
                 }
             }
-            let action = dispatched.action.as_ref();
             let tracks_brief = caps.contains(&Capability::Traffic);
-            if tracks_brief
-                && let Some(tab) = tab_of(&mut op).map(|id| client_tab(id.clone(), epoch))
-                && (receipts::takes_action(&op)
-                    || matches!(op, Op::Takeover { .. } | Op::Drive { .. }))
+            let action = dispatched.action.as_deref().filter(|_| tracks_brief);
+            let kind = tracks_brief.then(|| site_brief::action_kind(&op)).flatten();
+            let agent = matches!(access, Access::Agent | Access::Resumed | Access::Paired(_));
+            let open_origin = match &op {
+                Op::OpenTab { url } if tracks_brief => url
+                    .as_deref()
+                    .and_then(site_brief::parse_url)
+                    .map(|url| url.origin()),
+                _ => None,
+            };
+            if let Some(kind) = kind
+                && let Some(raw) = tab_of(&mut op)
             {
+                let tab = client_tab(raw.clone(), epoch);
                 let registered = lock(&ws.tabs).is_open(&tab);
                 lock(&ws.events.brief).changed(access, &tab, registered);
-            }
-            let action = action.filter(|_| tracks_brief);
-            if let Some(action) = action
-                && let Some(tab) = tab_of(&mut op)
-                && let Ok(point) = context.traffic_point(&TabId(tab.clone())).await
-            {
-                ws.receipts
-                    .starts(action, client_tab(tab.clone(), epoch), point);
+                if agent || action.is_some() {
+                    let point = context.traffic_point(&TabId(raw.clone())).await.ok();
+                    if let (Some(action), Some(point)) = (action, point) {
+                        ws.receipts.starts(action, tab.clone(), point);
+                    }
+                    if agent {
+                        lock(&ws.events.brief).action(&tab, kind, action, point);
+                    }
+                }
             }
             let grant = match access {
                 Access::Paired(grant) => Some(grant.as_str()),
@@ -3056,24 +3065,29 @@ impl<E: Engine> Service<E> {
             };
             let inspected = matches!(op, Op::Inspect { .. });
             let result = self.executing(ws, &context, epoch, conn, grant, op).await;
-            if tracks_brief && let Ok(Reply::Tab { tab }) = &result {
-                lock(&ws.events.brief).opened(access, client_tab(tab.clone(), epoch));
-            }
             if inspected && let (Some(tab), Ok(Reply::Inspected(found))) = (&page, &result) {
                 lock(&ws.events.brief).inspected(access, tab, found);
             }
             // All the traffic of a tab came after the action that opened it.
-            if let Some(action) = action
-                && let Ok(Reply::Tab { tab }) = &result
-                && let Ok(now) = context.traffic_point(&TabId(tab.clone())).await
-            {
-                let start = TrafficPoint {
+            if tracks_brief && let Ok(Reply::Tab { tab }) = &result {
+                let tab_id = client_tab(tab.clone(), epoch);
+                lock(&ws.events.brief).opened(access, tab_id.clone(), open_origin);
+                let now = if agent || action.is_some() {
+                    context.traffic_point(&TabId(tab.clone())).await.ok()
+                } else {
+                    None
+                };
+                let start = now.map(|now| TrafficPoint {
                     requests: 0,
                     messages: 0,
                     ..now
-                };
-                ws.receipts
-                    .starts(action, client_tab(tab.clone(), epoch), start);
+                });
+                if let (Some(action), Some(start)) = (action, start) {
+                    ws.receipts.starts(action, tab_id.clone(), start);
+                }
+                if agent {
+                    lock(&ws.events.brief).action(&tab_id, "open", action, start);
+                }
             }
             result
         })

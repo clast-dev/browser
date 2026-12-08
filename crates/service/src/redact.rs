@@ -162,7 +162,7 @@ pub(crate) fn is_oauth<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
     names.any(|n| matches!(n, "state" | "grant_type" | "code_verifier" | "client_id"))
 }
 
-fn is_secret_parameter(name: &str, oauth: bool) -> bool {
+pub(crate) fn is_secret_parameter(name: &str, oauth: bool) -> bool {
     is_secret(name) || name == "key" || (oauth && name == "code")
 }
 

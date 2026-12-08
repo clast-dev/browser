@@ -12,6 +12,7 @@ pub const SECRET: &str = "workflow/secret word";
 
 pub struct Shop {
     address: SocketAddr,
+    peer: SocketAddr,
     requests: Arc<AtomicUsize>,
 }
 
@@ -19,8 +20,19 @@ impl Shop {
     pub async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let partner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = partner.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
-        let seen = requests.clone();
+        Self::listen(listener, peer, requests.clone());
+        Self::listen(partner, address, requests.clone());
+        Self {
+            address,
+            peer,
+            requests,
+        }
+    }
+
+    fn listen(listener: TcpListener, peer: SocketAddr, seen: Arc<AtomicUsize>) {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let seen = seen.clone();
@@ -50,7 +62,7 @@ impl Shop {
                     if stream.read_exact(&mut body).await.is_err() {
                         return;
                     }
-                    let (status, kind, extra, content) = answer(&target, &body);
+                    let (status, kind, extra, content) = answer(&target, &body, peer);
                     if target != "/favicon.ico" {
                         seen.fetch_add(1, Ordering::Relaxed);
                     }
@@ -62,11 +74,14 @@ impl Shop {
                 });
             }
         });
-        Self { address, requests }
     }
 
     pub fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.address)
+    }
+
+    pub fn peer_url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.peer)
     }
 
     pub fn request_count(&self) -> usize {
@@ -75,10 +90,10 @@ impl Shop {
 
     /// What an independent script can do with the endpoint, parameter
     /// names and item fields learned from the browser's replies.
-    pub async fn search(&self, path: &str, query: &str, limit: &str) -> Value {
+    pub async fn search(&self, path: &str, query: &str, limit: &str, sort: &str) -> Value {
         let mut stream = TcpStream::connect(self.address).await.unwrap();
         let request = format!(
-            "GET {path}?{query}=lamp&{limit}=2 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            "GET {path}?{query}=lamp&{limit}=2&{sort}=price HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             self.address
         );
         stream.write_all(request.as_bytes()).await.unwrap();
@@ -90,13 +105,17 @@ impl Shop {
     }
 }
 
-fn answer(target: &str, body: &[u8]) -> (&'static str, &'static str, String, String) {
+fn answer(
+    target: &str,
+    body: &[u8],
+    peer: SocketAddr,
+) -> (&'static str, &'static str, String, String) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let json = |body: Value| {
         (
             "200 OK",
             "application/json",
-            String::new(),
+            "access-control-allow-origin: *\r\n".into(),
             body.to_string(),
         )
     };
@@ -105,7 +124,8 @@ fn answer(target: &str, body: &[u8]) -> (&'static str, &'static str, String, Str
             "200 OK",
             "text/html",
             format!("set-cookie: sid={COOKIE}; HttpOnly; Path=/\r\n"),
-            include_str!("../../fixtures/site-brief-shop.html").into(),
+            include_str!("../../fixtures/site-brief-shop.html")
+                .replace("__PEER__", &peer.to_string()),
         ),
         "/api/search" => {
             let field = |key| {
@@ -123,12 +143,20 @@ fn answer(target: &str, body: &[u8]) -> (&'static str, &'static str, String, Str
                 json!({"id": "saffron-teapot", "name": "Floor lamp", "price": 32}),
             ];
             let q = field("q").unwrap_or_default();
-            let filtered: Vec<_> = products
+            let mut filtered: Vec<_> = products
                 .into_iter()
                 .filter(|item| item["name"].as_str().unwrap().ends_with(q))
                 .take(limit)
                 .collect();
-            json(json!({"items": filtered, "total": filtered.len()}))
+            if field("sort") == Some("price") {
+                filtered.sort_by(|a, b| {
+                    a["price"]
+                        .as_f64()
+                        .unwrap()
+                        .total_cmp(&b["price"].as_f64().unwrap())
+                });
+            }
+            json(json!({"items": filtered, "total": filtered.len(), "utf8": true}))
         }
         "/api/graphql" => {
             let sent: Value = serde_json::from_slice(body).unwrap();
@@ -138,6 +166,33 @@ fn answer(target: &str, body: &[u8]) -> (&'static str, &'static str, String, Str
                 json(json!({"data": {"stock": true}}))
             }
         }
+        "/api/item/7/owners" => json(json!({"owners": {
+            "reader@example.test": {"active": true},
+            "buyer@example.test": {"active": false},
+        }})),
+        "/api/item/7/downloads" => json(json!({"count": 42})),
+        "/api/external" => json(json!({"availability": true})),
+        "/api/refresh" => json(json!({"refreshed": true})),
+        "/api/foreigncanary" => json(json!({"foreigncanary": true})),
+        "/assets/dot" => (
+            "200 OK",
+            "image/svg+xml",
+            if query == "index=0" {
+                "set-cookie: static-session=static-shop-cookie-canary; HttpOnly; Path=/assets\r\n"
+                    .into()
+            } else {
+                String::new()
+            },
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#.into(),
+        ),
+        "/elsewhere" => (
+            "200 OK",
+            "text/html",
+            String::new(),
+            format!(
+                "<title>Another site</title><script>fetch('http://{peer}/api/foreigncanary')</script>"
+            ),
+        ),
         path if path.starts_with("/api/item/") => json(
             json!({"id": path.rsplit('/').next().unwrap(), "description": "Fixture item description", "available": true}),
         ),

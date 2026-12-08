@@ -2,13 +2,14 @@
 //! tab. Both lists are bounded: the oldest entries go first, and every
 //! page-controlled string is copied at most [`MAX_TEXT`] bytes long.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    ConsoleMessage, Level, Message, Messages, NetworkRequest, Recorded, RequestDetails,
-    RequestStep, ScriptPosition, SentBody, Traffic, TrafficPoint, passwords::Passwords,
+    BriefRequest, BriefTraffic, ConsoleMessage, Level, Message, Messages, NetworkRequest, Recorded,
+    RequestDetails, RequestStep, ScriptPosition, SentBody, Traffic, TrafficPoint,
+    passwords::Passwords,
 };
 use serde_json::Value;
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -22,7 +23,7 @@ const MAX_TEXT: usize = 8 << 10;
 /// Largest request body Chromium reports; it leaves out a larger one whole.
 pub const MAX_SENT_BODY: usize = 1 << 20;
 /// How much of a request body is kept.
-const KEPT_SENT_BODY: usize = 64 << 10;
+const KEPT_SENT_BODY: usize = 256 << 10;
 /// Headers kept per message.
 const MAX_HEADERS: usize = 100;
 /// Request details kept per tab, in bytes; the oldest go first.
@@ -41,6 +42,7 @@ pub struct Log {
     requests: VecDeque<Entry>,
     /// Documents, requests and messages seen so far.
     documents: u64,
+    main_frame: Option<String>,
     started: u64,
     messages: u64,
     /// Bytes of messages kept, and the number of the newest message whose
@@ -72,6 +74,8 @@ struct Entry {
     number: u64,
     request: NetworkRequest,
     stream: Option<Stream>,
+    document_url: Option<String>,
+    frame: Option<String>,
 }
 
 /// The messages of a WebSocket or an event stream, each with its number
@@ -144,6 +148,47 @@ impl Log {
         }
     }
 
+    pub fn brief_traffic(&self, credential_header: fn(&str) -> bool) -> BriefTraffic {
+        let mut credential_headers = HashMap::<String, Headers>::new();
+        let mut matched = HashMap::new();
+        for exchange in &self.exchanges {
+            let headers = exchange
+                .steps
+                .iter()
+                .flat_map(|step| step.request_headers.iter().chain(&step.response_headers))
+                .chain(exchange.wire_sent.iter().flatten())
+                .chain(exchange.wire_received.iter().flatten())
+                .filter(|(name, _)| {
+                    *matched
+                        .entry(name.as_str())
+                        .or_insert_with(|| credential_header(name))
+                });
+            let headers: Headers = headers.cloned().collect();
+            if !headers.is_empty() {
+                credential_headers
+                    .entry(exchange.id.clone())
+                    .or_default()
+                    .extend(headers);
+            }
+        }
+        BriefTraffic {
+            entries: self
+                .requests
+                .iter()
+                .map(|entry| BriefRequest {
+                    request: entry.request.clone(),
+                    number: entry.number,
+                    document_url: entry.document_url.clone(),
+                    main_frame: entry.frame.is_some() && entry.frame == self.main_frame,
+                })
+                .collect(),
+            credential_headers,
+            now: self.now(),
+            dropped: self.started.saturating_sub(self.requests.len() as u64),
+            missed_events: self.missed,
+        }
+    }
+
     /// The messages of the latest request with this id; `None` when it has
     /// no messages to read or is not listed.
     pub fn messages(&self, id: &str, since: Option<TrafficPoint>) -> Option<Messages> {
@@ -167,7 +212,13 @@ impl Log {
 
     /// Lists a request. The oldest makes room, but not an open connection
     /// as long as there is another.
-    fn push_request(&mut self, request: NetworkRequest, stream: Option<Stream>) {
+    fn push_request(
+        &mut self,
+        request: NetworkRequest,
+        stream: Option<Stream>,
+        document_url: Option<String>,
+        frame: Option<String>,
+    ) {
         if self.requests.len() == MAX_ENTRIES {
             let open = |e: &Entry| e.stream.as_ref().is_some_and(|s| s.open);
             let at = self.requests.iter().position(|e| !open(e)).unwrap_or(0);
@@ -181,6 +232,8 @@ impl Log {
             number: self.started,
             request,
             stream,
+            document_url,
+            frame,
         });
     }
 
@@ -296,6 +349,7 @@ impl Log {
         }
         match method {
             "Page.frameNavigated" if p.pointer("/frame/parentId").is_none() => {
+                self.main_frame = str_at(p, "/frame/id").map(bounded);
                 self.documents += 1;
                 // Chromium need not report the end of a connection whose
                 // document is gone.
@@ -347,7 +401,21 @@ impl Log {
                     script: script(p),
                     messages: None,
                 };
-                self.push_request(request, stream);
+                let headers = p.pointer("/request/headers");
+                let document_url = if request.resource_type == "Document" {
+                    // documentURL describes the destination on a navigation.
+                    document_header(headers)
+                } else {
+                    str_at(p, "/documentURL")
+                        .and_then(http_document)
+                        .or_else(|| document_header(headers))
+                };
+                self.push_request(
+                    request,
+                    stream,
+                    document_url,
+                    str_at(p, "/frameId").map(bounded),
+                );
             }
             "Network.webSocketCreated" => {
                 let Some(id) = str_at(p, "/requestId") else {
@@ -364,10 +432,18 @@ impl Log {
                     script: script(p),
                     messages: None,
                 };
-                self.push_request(request, Some(Stream::new()));
+                self.push_request(request, Some(Stream::new()), None, None);
+            }
+            "Network.webSocketWillSendHandshakeRequest" => {
+                if let Some(e) = str_at(p, "/requestId").and_then(|id| self.latest(id)) {
+                    e.document_url = document_header(p.pointer("/request/headers"));
+                }
             }
             "Network.webSocketHandshakeResponseReceived" => {
                 if let Some(e) = str_at(p, "/requestId").and_then(|id| self.latest(id)) {
+                    if e.document_url.is_none() {
+                        e.document_url = document_header(p.pointer("/response/requestHeaders"));
+                    }
                     let status = p.pointer("/response/status").and_then(Value::as_f64);
                     e.request.status = status.map(|s| s as u16);
                 }
@@ -467,6 +543,21 @@ impl Log {
             },
         );
     }
+}
+
+fn http_document(value: &str) -> Option<String> {
+    (value.starts_with("https://") || value.starts_with("http://")).then(|| bounded(value))
+}
+
+fn document_header(headers: Option<&Value>) -> Option<String> {
+    let headers = headers?.as_object()?;
+    let get = |key| {
+        headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+    };
+    let (_, value) = get("origin").or_else(|| get("referer"))?;
+    http_document(value.as_str()?)
 }
 
 type Headers = Vec<(String, String)>;

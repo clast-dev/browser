@@ -113,6 +113,7 @@ impl<C: Context> Context for Ctx<C> {
         request_details(tab: &TabId, request: &str) -> RequestDetails;
         traffic_point(tab: &TabId) -> TrafficPoint;
         network_since(tab: &TabId, since: Option<TrafficPoint>) -> Traffic;
+        brief_traffic(tab: &TabId, credential_header: fn(&str) -> bool) -> clast_browser_engine::BriefTraffic;
         network_messages(tab: &TabId, request: &str, since: Option<TrafficPoint>) -> Messages;
         scripts(tab: &TabId, query: &ScriptQuery, until: Instant) -> PageScripts;
         typed_passwords(tab: &TabId) -> Vec<String>;

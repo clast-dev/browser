@@ -132,11 +132,21 @@ pub(crate) fn details(id: String, nonce: String, d: engine::RequestDetails) -> R
                 Ok(url) => (url.path().to_owned(), named(url.query_pairs())),
                 Err(_) => (s.url.clone(), Vec::new()),
             };
+            let body = s.body.map(|mut sent| {
+                const REQUEST_BODY_LIMIT: usize = 64 << 10;
+                if let Some(bytes) = &mut sent.bytes
+                    && bytes.len() > REQUEST_BODY_LIMIT
+                {
+                    bytes.truncate(REQUEST_BODY_LIMIT);
+                    sent.truncated = true;
+                }
+                body(sent, &s.request_headers)
+            });
             RequestStep {
                 method: s.method,
                 path,
                 query,
-                body: s.body.map(|b| body(b, &s.request_headers)),
+                body,
                 request_headers: pairs(s.request_headers),
                 status: s.status,
                 response_headers: pairs(s.response_headers),

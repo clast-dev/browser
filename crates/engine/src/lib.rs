@@ -1065,6 +1065,27 @@ pub struct Traffic {
     pub navigated: bool,
 }
 
+/// Traffic with the provenance and sequence needed for a site brief.
+pub struct BriefTraffic {
+    pub entries: Vec<BriefRequest>,
+    /// Matched headers from retained exchanges, by request ID. The service
+    /// uses these for redaction only, including for excluded resources.
+    pub credential_headers: std::collections::HashMap<String, Vec<(String, String)>>,
+    pub now: TrafficPoint,
+    pub dropped: u64,
+    pub missed_events: bool,
+}
+
+pub struct BriefRequest {
+    pub request: NetworkRequest,
+    /// The request's position in this tab's traffic log.
+    pub number: u64,
+    /// The document URL or HTTP Origin/Referer that identifies its sender.
+    pub document_url: Option<String>,
+    /// Whether a Document request navigated the tab's main frame.
+    pub main_frame: bool,
+}
+
 /// The messages of one WebSocket or event stream, oldest first. Nothing in
 /// it is redacted, as in [`RequestDetails`].
 #[derive(Clone)]
@@ -2074,6 +2095,15 @@ pub trait Context: Send + Sync + 'static {
                 navigated: false,
             })
         }
+    }
+
+    fn brief_traffic(
+        &self,
+        tab: &TabId,
+        credential_header: fn(&str) -> bool,
+    ) -> impl Future<Output = Result<BriefTraffic>> + Send {
+        let _ = (tab, credential_header);
+        async { Err(EngineError::Unsupported(Capability::Traffic)) }
     }
 
     /// The messages of the WebSocket or event stream `request` (an id from
