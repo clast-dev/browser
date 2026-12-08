@@ -10,13 +10,13 @@ use std::ptr;
 use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::{
-    Area, Capability, Described, EngineError, InspectOptions, InspectTarget, Inspected, Located,
-    LoginField, PageSnapshot, Result, SelectedOption, describe_expression, inspect_expression,
-    parse_inspected,
+    Area, Described, EngineError, InspectOptions, InspectTarget, Inspected, Located, LoginField,
+    PageSnapshot, Result, SelectedOption, describe_expression, inspect_expression, parse_inspected,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly, Message as _};
 
+use crate::full_page;
 use crate::navigation::NavigationDelegate;
 use crate::sign_in;
 use objc2::runtime::AnyObject;
@@ -158,26 +158,39 @@ pub struct CapturedShot {
     pub element: Option<CapturedElement>,
 }
 
+/// A capture as it leaves the AppKit thread.
+pub(crate) enum Image {
+    Png(Vec<u8>),
+    /// A full page still to be drawn ([`full_page::png`]).
+    Pdf(Vec<u8>),
+}
+
+pub(crate) struct Shot {
+    pub image: Image,
+    pub revision: u64,
+    pub element: Option<CapturedElement>,
+}
+
 pub struct CapturedElement {
     pub frame: Frame,
     pub content: [f64; 4],
 }
 
 /// Fails with a retryable error when a new document commits during the
-/// capture, so the PNG never claims the wrong revision.
+/// capture, so the image never claims the wrong revision.
 pub(crate) fn screenshot(
     view: &WKWebView,
     delegate: Retained<NavigationDelegate>,
     area: Area,
     css_element: bool,
-    reply: Sender<Result<CapturedShot>>,
+    reply: Sender<Result<Shot>>,
 ) {
     let revision = delegate.revision();
-    let finish = move |result: Result<(Vec<u8>, Option<CapturedElement>)>| {
-        let result = result.and_then(|(png, element)| {
+    let finish = move |result: Result<(Image, Option<CapturedElement>)>| {
+        let result = result.and_then(|(image, element)| {
             if delegate.revision() == revision {
-                Ok(CapturedShot {
-                    png,
+                Ok(Shot {
+                    image,
                     revision,
                     element,
                 })
@@ -189,47 +202,17 @@ pub(crate) fn screenshot(
     };
     match area {
         Area::Viewport => capture(view, None, false, move |result| {
-            finish(result.map(|png| (png, None)))
+            finish(result.map(|png| (Image::Png(png), None)))
         }),
-        Area::FullPage => {
-            full_screenshot(view, move |result| finish(result.map(|png| (png, None))))
+        Area::FullPage => full_page::screenshot(view, move |result| {
+            finish(result.map(|image| (image, None)))
+        }),
+        Area::Element(reference) => {
+            element_screenshot(view, reference, css_element, move |result| {
+                finish(result.map(|(png, element)| (Image::Png(png), element)))
+            })
         }
-        Area::Element(reference) => element_screenshot(view, reference, css_element, finish),
     }
-}
-
-fn full_screenshot(view: &WKWebView, finish: impl FnOnce(Result<Vec<u8>>) + 'static) {
-    let weak_view = Weak::new(view);
-    evaluate(view, "full", "0".into(), move |result| {
-        // A fitting document is entirely visible. Do not substitute a
-        // viewport capture for a document with overflowing content.
-        let document = match result {
-            Ok(status) if status != "overflow" => status,
-            Ok(_) => return finish(Err(unsupported())),
-            Err(error) => return finish(Err(error)),
-        };
-        let Some(view) = weak_view.load() else {
-            return finish(Err(engine("web view closed")));
-        };
-        capture(&view, None, false, move |result| {
-            let png = match result {
-                Ok(png) => png,
-                Err(error) => return finish(Err(error)),
-            };
-            let Some(view) = weak_view.load() else {
-                return finish(Err(engine("web view closed")));
-            };
-            evaluate(&view, "full", "0".into(), move |result| {
-                finish(result.and_then(|current| {
-                    if current == document {
-                        Ok(png)
-                    } else {
-                        Err(engine("page changed during screenshot; retry"))
-                    }
-                }));
-            });
-        });
-    });
 }
 
 #[derive(Deserialize)]
@@ -290,7 +273,7 @@ fn element_screenshot(
                     "element has no visible box".into(),
                 )));
             }
-            Ok(ElementBox::Unsupported) => return finish(Err(unsupported())),
+            Ok(ElementBox::Unsupported) => return finish(Err(zoomed())),
             Err(error) => return finish(Err(error)),
         };
         let Some(view) = weak_view.load() else {
@@ -299,7 +282,7 @@ fn element_screenshot(
         // CSS viewport coordinates match WebKit snapshot coordinates at unit page zoom.
         // SAFETY: This view is owned by the AppKit main thread.
         if unsafe { view.pageZoom() } != 1.0 {
-            return finish(Err(unsupported()));
+            return finish(Err(zoomed()));
         }
         let [x, y, width, height] = frame.rect;
         let crop = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
@@ -603,7 +586,11 @@ pub(super) fn script_callback(
     })
 }
 
-fn capture(
+/// The largest capture of the view, in points.
+const MAX_SIDE: f64 = 4096.0;
+const MAX_AREA: f64 = 8_388_608.0;
+
+pub(crate) fn capture(
     view: &WKWebView,
     crop: Option<NSRect>,
     css: bool,
@@ -625,12 +612,16 @@ fn capture(
         && rect.origin.y >= bounds.origin.y
         && rect.origin.x + width <= bounds.origin.x + bounds.size.width
         && rect.origin.y + height <= bounds.origin.y + bounds.size.height;
-    if !(width > 0.0 && height > 0.0 && inside)
-        || width.max(height) > 4096.0
-        || width * height > 8_388_608.0
-    {
-        finish(Err(unsupported()));
-        return;
+    if !(width > 0.0 && height > 0.0 && inside) {
+        return finish(Err(EngineError::CannotCapture(match crop {
+            Some(_) => "the element does not fit inside the view".into(),
+            None => "the view has no size".into(),
+        })));
+    }
+    if width.max(height) > MAX_SIDE || width * height > MAX_AREA {
+        return finish(Err(EngineError::CannotCapture(format!(
+            "the area is too large; the limit is {MAX_SIDE} points a side and {MAX_AREA} in all"
+        ))));
     }
 
     let finish = Cell::new(Some(finish));
@@ -664,6 +655,10 @@ fn encode_png(image: &NSImage, css: Option<(NSRect, NSRect)>) -> Result<Vec<u8>>
                 .ok_or_else(|| engine("invalid WebKit bitmap"))?
         }
     };
+    encode(&bitmap)
+}
+
+pub(crate) fn encode(bitmap: &NSBitmapImageRep) -> Result<Vec<u8>> {
     // SAFETY: The properties dictionary is empty and is typed to the API.
     let png = unsafe {
         bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
@@ -680,32 +675,39 @@ fn css_bitmap(
     crop: NSRect,
     captured: NSRect,
 ) -> Result<Retained<NSBitmapImageRep>> {
-    let (width, height) = (crop.size.width.ceil(), crop.size.height.ceil());
-    // SAFETY: Null planes let AppKit allocate storage for this RGBA bitmap.
-    let bitmap = unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(), ptr::null_mut(), width as isize, height as isize,
-            8, 4, true, false, NSDeviceRGBColorSpace, 0, 0,
-        )
-    }
-    .ok_or_else(|| engine("could not allocate CSS screenshot bitmap"))?;
-    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap)
-        .ok_or_else(|| engine("could not draw CSS screenshot bitmap"))?;
+    let size = NSSize::new(crop.size.width.ceil(), crop.size.height.ceil());
     // Snapshot coordinates start at the top, AppKit drawing at the bottom.
     let destination = NSRect::new(
         NSPoint::new(
             captured.origin.x - crop.origin.x,
-            height - captured.size.height + crop.origin.y - captured.origin.y,
+            size.height - captured.size.height + crop.origin.y - captured.origin.y,
         ),
         captured.size,
     );
+    bitmap(size, || {
+        NSRectFillUsingOperation(
+            NSRect::new(NSPoint::ZERO, size),
+            NSCompositingOperation::Clear,
+        );
+        image.drawInRect(destination);
+    })
+}
+
+/// An RGBA bitmap of `size` whole pixels, with `draw` as its content.
+pub(crate) fn bitmap(size: NSSize, draw: impl FnOnce()) -> Result<Retained<NSBitmapImageRep>> {
+    // SAFETY: Null planes let AppKit allocate storage for this RGBA bitmap.
+    let bitmap = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(), ptr::null_mut(), size.width as isize, size.height as isize,
+            8, 4, true, false, NSDeviceRGBColorSpace, 0, 0,
+        )
+    }
+    .ok_or_else(|| engine("could not allocate screenshot bitmap"))?;
+    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap)
+        .ok_or_else(|| engine("could not draw screenshot bitmap"))?;
     NSGraphicsContext::saveGraphicsState_class();
     NSGraphicsContext::setCurrentContext(Some(&context));
-    NSRectFillUsingOperation(
-        NSRect::new(NSPoint::ZERO, NSSize::new(width, height)),
-        NSCompositingOperation::Clear,
-    );
-    image.drawInRect(destination);
+    draw();
     NSGraphicsContext::restoreGraphicsState_class();
     Ok(bitmap)
 }
@@ -928,13 +930,13 @@ pub(crate) fn inspect(
     });
 }
 
-fn parse<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T> {
+pub(crate) fn parse<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T> {
     clast_browser_engine::from_page_json(json)
         .map_err(|error| engine(format!("invalid WebKit page script result: {error}")))
 }
 
-fn unsupported() -> EngineError {
-    EngineError::Unsupported(Capability::Screenshot)
+fn zoomed() -> EngineError {
+    EngineError::CannotCapture("element screenshots need the page at 100% zoom".into())
 }
 
 pub(crate) fn engine(message: impl Into<String>) -> EngineError {

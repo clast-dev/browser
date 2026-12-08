@@ -8,6 +8,7 @@ mod console;
 mod cookies;
 mod dialog;
 mod drag;
+mod full_page;
 pub mod inspector;
 mod keys;
 mod lifecycle;
@@ -41,7 +42,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{broadcast, oneshot};
 
 use navigation::Navigation;
-use page::Action;
+use page::{Action, Image};
 
 pub use backstage::{Backstage, off_screen};
 pub use cookies::{
@@ -241,6 +242,10 @@ impl Bindings {
     }
 }
 
+/// The largest screenshot: in base64, it fits in the 64 MiB a host's message
+/// may hold. A longer message would end the host's connection.
+const MAX_PNG: usize = 44 << 20;
+
 /// Bytes of a file sent to the page per call, before base64.
 const UPLOAD_CHUNK: usize = 1 << 20;
 
@@ -289,10 +294,27 @@ impl WebKitContext {
         area: Area,
         css_element: bool,
     ) -> Result<CapturedShot> {
-        self.on_page(tab, "screenshot", move |view, delegate, reply| {
-            page::screenshot(view, delegate.clone(), area, css_element, reply);
+        let by = tokio::time::Instant::now() + lifecycle::TIMEOUT;
+        let shot = self
+            .on_page(tab, "screenshot", move |view, delegate, reply| {
+                page::screenshot(view, delegate.clone(), area, css_element, reply);
+            })
+            .await?;
+        let png = match shot.image {
+            Image::Png(png) => png,
+            Image::Pdf(pdf) => full_page::png(pdf, by).await?,
+        };
+        if png.len() > MAX_PNG {
+            return Err(EngineError::CannotCapture(format!(
+                "its image is larger than {} MiB; capture a smaller area",
+                MAX_PNG >> 20
+            )));
+        }
+        Ok(CapturedShot {
+            png,
+            revision: shot.revision,
+            element: shot.element,
         })
-        .await
     }
 
     /// From now on, input to a view that is in no window first parks it in
