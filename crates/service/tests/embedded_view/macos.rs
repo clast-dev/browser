@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use clast_browser_sdk::{
-    Area, Client, ErrorCode, Event, Gesture, InputPath, LoadState, Notice, Origin, Snapshot, Step,
-    Subscription, Tab, Unit, UploadSource, WorkspaceGrant,
+    Area, Client, ErrorCode, Event, Gesture, InputPath, Level, LoadState, Notice, Origin, Snapshot,
+    Step, Subscription, Tab, Unit, UploadSource, WorkspaceGrant,
 };
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
 use objc2::rc::{Retained, autoreleasepool};
@@ -228,6 +228,27 @@ pub(super) fn run() {
         sdk_answer_dialog_reaches_the_hosted_view(&mut clients, &tab),
     );
     println!("sdk_answer_dialog_reaches_the_hosted_view passed");
+    let tab = drive(
+        &runtime,
+        clients.app.open_tab(Some(&fixture_page("console.html"))),
+    )
+    .unwrap();
+    drive(
+        &runtime,
+        sdk_console_reads_the_hosted_view(&mut clients, &tab, 0),
+    );
+    // Sleep keeps what the tab logged, and waking the page adds to it.
+    drive(&runtime, host.sleep(&tab)).unwrap();
+    drive(&runtime, async {
+        let asleep = clients.agent.console(&tab, None).await.unwrap().messages;
+        assert_eq!(asleep.last().unwrap().text.text, "done");
+        clients.agent.snapshot(&tab).await.unwrap();
+        sdk_console_reads_the_hosted_view(&mut clients, &tab, asleep.len()).await;
+        let awake = clients.agent.console(&tab, None).await.unwrap().messages;
+        assert_eq!(awake[..asleep.len()], asleep);
+        clients.app.close_tab(&tab).await.unwrap();
+    });
+    println!("sdk_console_reads_the_hosted_view passed");
     drive(
         &runtime,
         a_hosted_open_onto_a_dialog_keeps_the_tab(&mut clients),
@@ -771,6 +792,34 @@ async fn sdk_answer_dialog_reaches_the_hosted_view(clients: &mut Clients, tab: &
         .unwrap_err();
     assert_eq!(none.code(), Some(ErrorCode::NoDialog), "{none}");
     clients.app.close_tab(tab).await.unwrap();
+}
+
+/// Waits for the page to finish logging after the first `seen` messages, then
+/// reads its errors and warnings.
+async fn sdk_console_reads_the_hosted_view(clients: &mut Clients, tab: &Tab, seen: usize) {
+    let done = async {
+        loop {
+            let log = clients.agent.console(tab, None).await.unwrap();
+            if log.messages.len() > seen
+                && log.messages.last().is_some_and(|m| m.text.text == "done")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    eventually(done).await;
+    let warnings = clients.agent.console(tab, Some(Level::Warning)).await;
+    let warnings = warnings.unwrap().messages;
+    let first = &warnings[0];
+    assert_eq!(
+        (first.level, first.text.text.as_str()),
+        (Level::Warning, "warn")
+    );
+    assert_eq!(first.url.as_deref(), Some(&*fixture_page("console.html")));
+    let last = &warnings[warnings.len() - 1];
+    assert_eq!(last.level, Level::Error);
+    assert!(last.text.text.contains("Error: rejected"), "{last:?}");
 }
 
 /// #957: a page that alerts while it loads opens, as on Chromium: the tab

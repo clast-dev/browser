@@ -333,7 +333,7 @@ async fn opened(shown: &mut Shown, before: u64) -> Dialog {
 }
 
 /// A copy of at most [`MAX_TEXT`] bytes of page text.
-fn bounded(s: &str) -> String {
+pub(crate) fn bounded(s: &str) -> String {
     if s.len() <= MAX_TEXT {
         return s.to_owned();
     }

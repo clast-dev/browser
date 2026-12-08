@@ -16,6 +16,7 @@ pub mod fake;
 pub mod geometry;
 mod keys;
 mod page_json;
+pub mod passwords;
 
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 pub use page_json::{from_page_json, replace_lone_surrogates};

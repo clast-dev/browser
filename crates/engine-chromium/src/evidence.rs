@@ -8,13 +8,12 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use clast_browser_engine::{
     ConsoleMessage, Level, NetworkRequest, Recorded, RequestDetails, RequestStep, ScriptPosition,
-    SentBody,
+    SentBody, passwords::Passwords,
 };
 use serde_json::Value;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::cdp::Event;
-use crate::passwords::Passwords;
 
 /// Entries kept per list and tab.
 const MAX_ENTRIES: usize = 1000;
