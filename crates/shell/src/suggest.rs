@@ -322,6 +322,7 @@ mod tests {
             loading: false,
             held_by_you: false,
             notes_holder: None,
+            agent: None,
             browser_loading: false,
             navigation_error: None,
         }

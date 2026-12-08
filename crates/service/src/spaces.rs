@@ -21,8 +21,9 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 use crate::hosted::Ctx;
 use crate::{
-    Access, Grant, Service, Stream, WorkspaceEntry, digest, err, identity, lock, pairing,
-    random_hex, secrets, sessions, tab_lifecycle, webkit_host, webkit_unavailable, workspaces,
+    Access, Grant, Service, Stream, WorkspaceEntry, digest, drop_ended_marks, err, identity, lock,
+    pairing, random_hex, secrets, sessions, tab_lifecycle, webkit_host, webkit_unavailable,
+    workspaces,
 };
 
 /// The least time between two saves of one space's tabs: a page that keeps
@@ -352,7 +353,7 @@ impl<E: Engine> Service<E> {
         let paired = Access::Paired(grant.clone());
         grants.insert(d, Grant::Workspace(space.clone(), paired));
         drop(grants);
-        self.forget_grants(&replaced).await;
+        self.forget_grants(&space, &replaced).await;
         self.end_this_time(space.clone(), grant.clone());
         if !prompted {
             window.events.send(Event::Joined {
@@ -573,6 +574,8 @@ impl<E: Engine> Service<E> {
             .flat_map(|w| w.pairing.grants())
             .map(|g| GrantEntry {
                 own_space: true,
+                // Unique in its space only, whose tabs no window lists.
+                mark: None,
                 ..g
             })
             .collect();
@@ -585,7 +588,11 @@ impl<E: Engine> Service<E> {
         let all = workspaces(&*self.grants.read().await);
         all.iter()
             .filter(|w| w.space.is_some())
-            .find_map(|w| w.pairing.revoke(grant).ok())
+            .find_map(|w| {
+                let ended = w.pairing.revoke(grant).ok()?;
+                drop_ended_marks(w);
+                Some(ended)
+            })
             .ok_or_else(|| err(ErrorCode::UnknownJoin, "no grant has that id"))
     }
 }

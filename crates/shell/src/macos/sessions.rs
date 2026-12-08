@@ -4,7 +4,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clast_browser_avatar::{GRID, Ink, Shape};
-use clast_browser_sdk::{SessionInfo, Stats, Tab};
+use clast_browser_sdk::{AgentMark, SessionInfo, Stats, Tab};
 use gpui::{Context, SharedString, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
@@ -748,6 +748,17 @@ impl Shell {
                     })),
             )
     }
+}
+
+/// The width of [`agent_chip`].
+pub(super) const AGENT_CHIP: f32 = 20.;
+
+/// A joined agent's color with its glyph, as tab rows and the list of
+/// approved agents show it.
+pub(super) fn agent_chip(mark: &AgentMark) -> gpui::Div {
+    glyph_chip(sessions::chip_color(mark.color), &mark.glyph)
+        .w(px(AGENT_CHIP))
+        .h(px(14.))
 }
 
 /// The session's color with its glyph, sized by the caller.

@@ -12,6 +12,7 @@ use gpui_component::{
 
 use super::{
     Shell,
+    sessions::{AGENT_CHIP, agent_chip},
     site_signin::{self, LoginFillAsk, SigninRequest},
 };
 
@@ -638,11 +639,13 @@ impl Shell {
                 (Some([]), Some([])) => (Some("No agents have been approved."), &[][..], &[][..]),
                 (Some(grants), Some(signins)) => (None, grants, signins),
             };
+        let marked = grants.iter().any(|entry| entry.mark.is_some());
         let rows = grants
             .iter()
             .map(|entry| {
                 (
                     format!("revoke-{}", entry.grant),
+                    entry.mark.as_ref(),
                     entry.name.clone(),
                     grant_lasts(entry),
                     PairingCommand::Revoke(entry.grant.clone()),
@@ -651,6 +654,7 @@ impl Shell {
             .chain(signins.iter().map(|entry| {
                 (
                     format!("revoke-signin-{}", entry.approval),
+                    None,
                     signin_title(entry),
                     signin_lasts(entry),
                     PairingCommand::RevokeSignin(entry.approval.clone()),
@@ -687,12 +691,17 @@ impl Shell {
                         .id("approved-agent-list")
                         .max_h(px(144.))
                         .overflow_y_scroll()
-                        .children(rows.map(|(id, title, lasts, revoke)| {
+                        .children(rows.map(|(id, mark, title, lasts, revoke)| {
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
                                 .py_1()
+                                // Every row keeps the chip's place, so names align.
+                                .when(marked, |row| {
+                                    let place = || div().w(px(AGENT_CHIP)).flex_shrink_0();
+                                    row.child(mark.map_or_else(place, agent_chip))
+                                })
                                 .child(
                                     div()
                                         .flex_1()
@@ -857,6 +866,7 @@ mod tests {
             scope,
             project: project.map(str::to_owned),
             own_space: false,
+            mark: None,
         };
         let project = Some(JoinScope::Project);
         let this_time = Some(JoinScope::ThisTime);
@@ -884,6 +894,7 @@ mod tests {
             scope: None,
             project: None,
             own_space: false,
+            mark: None,
         }]));
         ui.show_grants();
         assert!(ui.grants.is_none());

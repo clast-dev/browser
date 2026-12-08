@@ -16,9 +16,12 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use clast_browser_protocol::settings::{Key, Parsed, Setting};
-use clast_browser_protocol::{ErrorBody, ErrorCode, Event, GrantEntry, JoinEnd, JoinScope};
+use clast_browser_protocol::{
+    AgentMark, ErrorBody, ErrorCode, Event, GrantEntry, JoinEnd, JoinScope, JournalAgent, TabAgent,
+};
 use tokio::sync::{oneshot, watch};
 
+use crate::identity;
 use crate::spaces::Admission;
 
 /// How long a person has to answer a join request.
@@ -83,6 +86,7 @@ struct Issued {
     /// covers later requests for the same thing only: one for the
     /// project's own space never opens the window, nor the reverse.
     who: Requester,
+    mark: AgentMark,
     /// `None`: until revoked.
     scope: Option<JoinScope>,
     /// Issued under the profile rule: in a profile window, by the person.
@@ -101,9 +105,17 @@ struct Issued {
 }
 
 impl Issued {
-    fn new(who: Requester, scope: Option<JoinScope>, profile: bool, digest: [u8; 32]) -> Self {
+    /// `others`: the workspace's grants, whose marks it differs from.
+    fn new(
+        others: &HashMap<String, Issued>,
+        who: Requester,
+        scope: Option<JoinScope>,
+        profile: bool,
+        digest: [u8; 32],
+    ) -> Self {
         let now = SystemTime::now();
         Self {
+            mark: identity::mark(others.values().map(|g| &g.mark), &who.name),
             who,
             scope,
             profile,
@@ -180,14 +192,15 @@ impl Drop for Waiting<'_> {
 /// A connection holding a grant; dropping it lets go.
 pub(crate) struct Held<'a> {
     pairing: &'a Pairing,
-    grant: String,
+    /// Who the journal says acts on the connection, also as its grant ends.
+    pub(crate) agent: JournalAgent,
     pub(crate) revoked: watch::Receiver<bool>,
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         let mut st = self.pairing.state();
-        if let Some(issued) = st.grants.get_mut(&self.grant) {
+        if let Some(issued) = st.grants.get_mut(&self.agent.grant) {
             issued.held -= 1;
             if issued.held == 0 {
                 issued.idle_since = Some(SystemTime::now());
@@ -372,7 +385,7 @@ impl Pairing {
         let mut st = self.state();
         let scope = match how {
             Admission::Approved(scope) => {
-                let issued = Issued::new(who, scope, false, approval.digest);
+                let issued = Issued::new(&st.grants, who, scope, false, approval.digest);
                 st.grants.insert(approval.grant, issued);
                 return Ok(Some(Vec::new()));
             }
@@ -471,7 +484,7 @@ impl Pairing {
         let taken = pending.send(answer).is_ok();
         let recorded = taken && !own_space;
         if recorded {
-            let issued = Issued::new(who, scope, profile, digest);
+            let issued = Issued::new(&st.grants, who, scope, profile, digest);
             st.grants.insert(grant, issued);
         }
         drop(st);
@@ -499,7 +512,10 @@ impl Pairing {
         issued.changed.send_replace(());
         Some(Held {
             pairing: self,
-            grant: id.to_owned(),
+            agent: JournalAgent {
+                grant: id.to_owned(),
+                name: issued.who.name.clone(),
+            },
             revoked: issued.revoked.subscribe(),
         })
     }
@@ -545,6 +561,15 @@ impl Pairing {
         self.state().grants.get(id).map(|g| g.who.name.clone())
     }
 
+    /// How a tab shows the agent of grant `id`, while it exists.
+    pub(crate) fn tab_agent(&self, id: &str) -> Option<TabAgent> {
+        self.state().grants.get(id).map(|g| TabAgent {
+            grant: id.to_owned(),
+            name: g.who.name.clone(),
+            mark: g.mark.clone(),
+        })
+    }
+
     pub(crate) fn grants(&self) -> Vec<GrantEntry> {
         let st = self.state();
         let mut grants: Vec<GrantEntry> = st
@@ -556,6 +581,7 @@ impl Pairing {
                 scope: g.scope,
                 project: g.who.project.clone(),
                 own_space: false,
+                mark: Some(g.mark.clone()),
             })
             .collect();
         grants.sort_by(|a, b| a.grant.cmp(&b.grant));
@@ -685,7 +711,7 @@ fn issue_unprompted(
             g.digest
         })
         .collect();
-    let issued = Issued::new(who, scope, st.profile, approval.digest);
+    let issued = Issued::new(&st.grants, who, scope, st.profile, approval.digest);
     st.grants.insert(approval.grant, issued);
     Ok(replaced)
 }

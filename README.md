@@ -399,6 +399,11 @@ agent change produces one event, even without an action ID. A workflow
 produces one event with the steps that passed. A change that opens a dialog
 is complete. Host actions, failures and reads have no entries.
 
+An event from an agent that joined the session has `agent`, with the `name` it
+asked under and its `grant` id. Agents with the same name have different
+grants. The id is not the grant's token, and it stays in the journal after the
+grant ends. Events of the session's own agent, and older ones, have no `agent`.
+
 Events use Unix milliseconds for `at`. A ref resolved from a full or scoped
 snapshot adds its target role, name, page URL and snapshot revision when
 available. Workflow steps can include a CSS selector or navigation URL.
@@ -1358,9 +1363,20 @@ Hosted WebKit records the same messages with a script that wraps the page's
 
 ## Requests
 
-`network` lists a tab's requests with their ids. `request` (SDK:
-`Client::request_details`, CLI: `clast-browser request TAB ID`) takes one and
-returns what it sent and got back:
+`network` lists the requests a tab made since it opened, in the order they
+started: method, URL, type, status and, when no answer came, the failure. A
+redirect is a request of its own. A tab keeps its newest 1000 requests across
+navigations and while it is unloaded. A browser or app that restarts begins a
+new list.
+
+Hosted WebKit lists them too. The page cannot see or change that record. WebKit
+does not report WebSockets, `data:` URLs, what a page takes from its memory
+cache, or a request it blocks before sending. A load from its disk cache can be
+missing, lack its status or leave out its redirects, and a request the page
+cancels before an answer came stays without a status.
+
+`request` (SDK: `Client::request_details`, CLI: `clast-browser request TAB ID`)
+takes an id from `network` and returns what that request sent and got back:
 
 - the request and each redirect it followed as `steps`, each with its URL, path,
   decoded query parameters, request and response headers, and status;
@@ -1473,9 +1489,10 @@ read `[redacted]`:
   prefix (GitHub, GitLab, Slack, Stripe, AWS, Google, npm and others), under any
   name.
 
-Values the service knows read `[secret]`: workflow secrets, and on Chromium
-what the tab's password fields held (the last 256 values), also URL- or
-JSON-encoded. While one was being typed, it is hidden from its fourth character
+Values the service knows read `[secret]`: workflow secrets, and on Chromium and
+hosted WebKit what the tab's password fields held (the last 256 values), also
+URL- or JSON-encoded. The Mac app hides the latter itself: they never reach the
+service. While one was being typed, it is hidden from its fourth character
 on. A password of 1 to 3 characters is hidden only where it is a whole string or
 parameter.
 `network`'s filters match what is shown, and `search` skips a match that touches a
@@ -2111,7 +2128,11 @@ agent in its project's own space or in this window, whatever it asked for
 ends `host_gone` when no host subscription is left or the advertising
 connection closes, and ends when its asker hangs up. `list_grants` and
 `revoke_grant` manage approved agents; revoking closes the grant's connections
-and its token stops working. A grant reaches the workspace like the workspace
+and its token stops working. Each grant to the window has a `mark`, a color and
+a two-character glyph the service assigns. For the host token, `list_tabs`
+gives each tab the `agent` that opened it or last acted in it (grant id, name
+and mark), and its subscription gets `tab_agent` when that changes. When a
+grant ends, its tabs lose their `agent`. A grant reaches the workspace like the workspace
 token and survives reconnects until revoked, unless its scope ends it first:
 
 - `this_time`: ends when no connection has held the grant for 2 minutes

@@ -40,8 +40,8 @@ this repository existed; its full history is in `git log`.
   element-local points, held across calls, plus answers to JavaScript dialogs.
 - Workflows run many steps in one call, with secret parameters redacted as
   `[secret]`, refusal of ambiguous selectors, and action receipts.
-- Evidence: console and network logs per tab (the console also in the Mac
-  app's WebKit tabs), performance traces and video
+- Evidence: console and network logs per tab (also in the Mac app's WebKit
+  tabs), performance traces and video
   recording under `chromium.*`.
 - `request` shows what one request sent and got back (Chromium): query, headers,
   body, redirects, timing and the script that started it. `network`, `request`
@@ -91,6 +91,9 @@ this repository existed; its full history is in `git log`.
   `agent-cursor.json` without a restart.
 - Agents join the visible shell by approval; the default now needs no click.
   A host token controls who may join.
+- Agents that share a window each get a color and glyph. The sidebar shows them
+  on the tabs an agent opened or last acted in, and the journal names the agent
+  of each event.
 - Join approvals can last "this time" (until no connection has held the grant
   for 2 minutes, or 24 hours) or "always for this project", and MCP and the
   CLI report their working directory as the project. A window on the

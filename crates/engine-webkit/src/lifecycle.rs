@@ -26,6 +26,7 @@ use crate::{
     dialog::{self, DialogDelegate, Shown, Start},
     metadata::{Metadata, TabMetadata},
     navigation::{Navigation, NavigationDelegate},
+    network::NetworkDelegate,
     passwords::PasswordHandler,
     picker::Picker,
     records::RawRecords,
@@ -63,6 +64,7 @@ struct Tab {
     delegate: Retained<NavigationDelegate>,
     dialogs: Retained<DialogDelegate>,
     console: Retained<ConsoleHandler>,
+    network: Option<Retained<NetworkDelegate>>,
     passwords: Retained<PasswordHandler>,
 }
 
@@ -191,6 +193,7 @@ impl Tab {
             delegate.observe(&view);
             (view, delegate, console, passwords)
         };
+        let network = NetworkDelegate::install(mtm, &view);
         let dialogs = DialogDelegate::new(mtm, id.clone(), context.events.downgrade());
         // SAFETY: the view and its weak UI delegate, retained by this tab,
         // stay on the AppKit thread.
@@ -207,6 +210,7 @@ impl Tab {
             delegate,
             dialogs,
             console,
+            network,
             passwords,
         }
     }
@@ -215,6 +219,7 @@ impl Tab {
         RawRecords {
             records: TabRecords {
                 console: self.console.messages(),
+                network: self.network.as_ref().map(|network| network.requests()),
             },
             passwords: self.passwords.held(),
         }
