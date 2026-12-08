@@ -20,10 +20,11 @@ use base64::Engine as _;
 use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
     Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Described, Dialog,
-    DialogKind, EVENT_BUFFER, ElementShot, Engine, EngineError, Level, LoadState, Located,
-    LoginBinding, LoginField, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer,
-    Recorded, Refusal, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo,
-    TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, UploadFile, Usage,
+    DialogKind, EVENT_BUFFER, ElementShot, Engine, EngineError, InspectOptions, InspectTarget,
+    Inspected, Level, LoadState, Located, LoginBinding, LoginField, NetworkRequest, PageSnapshot,
+    PickedRefs, PointFrame, Pointer, Recorded, Refusal, Result, Screenshot, SelectedOption,
+    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
+    UploadFile, Usage, from_page_json,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -56,6 +57,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Anchor,
     Capability::Locate,
     Capability::Describe,
+    Capability::Inspect,
     Capability::SelectTab,
     Capability::Budget,
     Capability::Stats,
@@ -92,6 +94,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::Anchor,
     Capability::Locate,
     Capability::Describe,
+    Capability::Inspect,
     Capability::SelectTab,
 ];
 
@@ -804,6 +807,7 @@ impl Shared {
             capability,
             Capability::Anchor
                 | Capability::Describe
+                | Capability::Inspect
                 | Capability::Locate
                 | Capability::Press
                 | Capability::Fill
@@ -835,6 +839,10 @@ impl Shared {
             wire::HostOp::Click { r#ref }
             | wire::HostOp::IsVisible { r#ref }
             | wire::HostOp::Describe { r#ref }
+            | wire::HostOp::Inspect {
+                target: wire::Target::Ref(r#ref),
+                ..
+            }
             | wire::HostOp::Type { r#ref, .. }
             | wire::HostOp::Fill { r#ref, .. }
             | wire::HostOp::BindLogin { r#ref }
@@ -1263,6 +1271,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::FindAnchor { .. } => Capability::Anchor,
         O::Locate { .. } | O::IsVisible { .. } => Capability::Locate,
         O::Describe { .. } => Capability::Describe,
+        O::Inspect { .. } => Capability::Inspect,
         O::SelectTab => Capability::SelectTab,
         O::Place { .. } | O::Mouse { .. } | O::ReleasePointer => Capability::Pointer,
     }
@@ -1840,6 +1849,36 @@ impl Context for HostedContext {
                 text,
                 test_id,
             }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn inspect(
+        &self,
+        tab: &TabId,
+        target: &InspectTarget,
+        options: &InspectOptions,
+    ) -> Result<Option<Inspected>> {
+        self.lacks(Capability::Inspect)?;
+        let op = wire::HostOp::Inspect {
+            target: match target {
+                InspectTarget::Ref(r) => wire::Target::Ref(r.clone()),
+                InspectTarget::Selector(s) => wire::Target::Selector(s.clone()),
+            },
+            depth: options.depth,
+            name: options.name.clone(),
+        };
+        let answer = match (self.page_call(tab, op).await, target) {
+            (Err(EngineError::InvalidSelector(_)), InspectTarget::Selector(s)) => {
+                return Err(EngineError::InvalidSelector(s.clone()));
+            }
+            (answer, _) => answer?,
+        };
+        match answer.result {
+            wire::HostResult::Inspected { inspected } => inspected
+                .map(|json| from_page_json(&json))
+                .transpose()
+                .map_err(|e| EngineError::Engine(format!("invalid inspect result: {e}"))),
             other => Err(unexpected(&other)),
         }
     }

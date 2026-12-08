@@ -152,6 +152,40 @@ const FIXTURES: &[Fixture] = &[
         ],
     },
     Fixture {
+        file: "draggable",
+        actionable: &[
+            // Named by its text, having no other name.
+            act("group", "Plain", "plain"),
+            act("group", "Card", "card"),
+            act("group", "Inline", "inline"),
+            // Dragged, not clicked.
+            listed("group", "Disabled card"),
+            // Its text as rendered, without what is folded away.
+            listed("group", "Folded card More"),
+            act("button", "More", "more"),
+            act("listitem", "Item", "item"),
+            act("link", "Moved link", "moved"),
+            act("group", "Shadow card", "shadow"),
+            act("link", "Default link", "link"),
+            act("button", "Labelled", "labelled"),
+        ],
+        structure: &[
+            r#"group "Plain" [draggable] [ref="#,
+            r#"group "Card" [draggable] [ref="#,
+            r#"link "Moved link" [draggable] [ref="#,
+            r#"group "Shadow card" [draggable] [ref="#,
+            r#"link "Default link" [ref="#,
+        ],
+        hidden: &[
+            r#""Default image" [draggable]"#,
+            "Closed details",
+            "Skipped content",
+            "Hidden card",
+            "Aria hidden card",
+        ],
+        edits: &[],
+    },
+    Fixture {
         file: "iframe",
         actionable: &[act("button", "Top", "top"), act("button", "Below", "below")],
         structure: &[],

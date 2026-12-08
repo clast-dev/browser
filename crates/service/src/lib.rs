@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     BodyContent, Capability, Carried, Chord, Context, Cookie, CookieKey, Engine, EngineError,
-    LoginBinding, PointFrame, Pointer, Refusal, TabId, TabInfo, TrafficPoint,
+    InspectTarget, LoginBinding, PointFrame, Pointer, Refusal, TabId, TabInfo, TrafficPoint,
 };
 use clast_browser_protocol::settings::{self, Key, Setting};
 use clast_browser_protocol::{
@@ -62,6 +62,7 @@ mod holds;
 mod hosted;
 mod human;
 mod identity;
+mod inspect;
 mod install;
 mod journal;
 mod lease;
@@ -3430,6 +3431,43 @@ impl<E: Engine> Service<E> {
                     revision: snap.revision,
                     omitted,
                 }))
+            }
+            Op::Inspect {
+                tab,
+                target,
+                depth,
+                max_bytes,
+            } => {
+                let tab = TabId(tab);
+                let depth = depth
+                    .unwrap_or(inspect::DEFAULT_DEPTH)
+                    .min(inspect::MAX_DEPTH);
+                let max = max_bytes
+                    .unwrap_or(inspect::DEFAULT_HTML)
+                    .min(inspect::MAX_HTML);
+                let (wanted, selector) = match target {
+                    Target::Ref(r) => (InspectTarget::Ref(r), None),
+                    Target::Selector(s) => (InspectTarget::Selector(s.clone()), Some(s)),
+                };
+                let found = inspect::read(&**ws, &tab, &wanted, depth).await;
+                let (found, role) = found.map_err(fail)?.ok_or_else(|| ErrorBody {
+                    code: ErrorCode::NoMatch,
+                    message: format!(
+                        "no element matches the selector {}",
+                        selector.as_deref().unwrap_or_default()
+                    ),
+                })?;
+                let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                let secrets = &entry.events.tab_secrets;
+                let known = secrets.known(&client_tab(tab.0, epoch), &passwords);
+                Ok(Reply::Inspected(Box::new(inspect::reply(
+                    found,
+                    role,
+                    selector,
+                    known.as_deref(),
+                    self.nonce.clone(),
+                    max as usize,
+                ))))
             }
             Op::Click { tab, r#ref } => {
                 let client = client_tab(tab.clone(), epoch);
@@ -7453,6 +7491,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::PickStart { tab }
         | Op::PickCancel { tab }
         | Op::Snapshot { tab, .. }
+        | Op::Inspect { tab, .. }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
@@ -7548,6 +7587,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Reload { tab }
         | Op::PickStart { tab }
         | Op::Snapshot { tab, .. }
+        | Op::Inspect { tab, .. }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
@@ -7709,6 +7749,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::PickStart { .. } | Op::PickCancel { .. } => Capability::Pick,
         Op::Snapshot { scope, .. } if scope.root.is_some() => Capability::SnapshotRoot,
         Op::Snapshot { .. } => Capability::Snapshot,
+        Op::Inspect { .. } => Capability::Inspect,
         Op::Click { .. } | Op::Type { .. } => Capability::Input,
         Op::Press { .. } => Capability::Press,
         Op::Fill { .. } => Capability::Fill,

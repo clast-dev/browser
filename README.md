@@ -579,7 +579,7 @@ Each MCP server process uses one workspace. Without a configured token, it
 asks to join the visible shell on its first browser tool call. If no shell
 is connected or the person denies the request, MCP creates its own headless
 workspace with `<state dir>/owner-token`. Its tools are `open`, `navigate`,
-`snapshot`, `click`, `type`, `press`, `key_down`, `key_up`, `select_tab`, `pointer`, `fill`, `select_option`, `paste`, `screenshot` (viewport, full page
+`snapshot`, `inspect`, `click`, `type`, `press`, `key_down`, `key_up`, `select_tab`, `pointer`, `fill`, `select_option`, `paste`, `screenshot` (viewport, full page
 or one element), `tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
 ref. `workflow` runs several steps in one call and `evidence` fetches what it
 captured (see [Workflows](#workflows)). `notes`, `note_ack`, `note_answer`
@@ -665,6 +665,12 @@ agent can act on carry a ref:
   - button "Add one" [ref=e1]
 ```
 
+An element with `draggable="true"` is marked `[draggable]` and carries a ref
+whatever its role. One without a role shows as a `group`, and one without a
+name is named by its text. Elements in closed shadow roots are not marked. On
+Chromium, one the accessibility tree leaves out (`role="none"`, an image with
+an empty `alt`, an `<a>` without `href`) has no line.
+
 Refs belong to one page revision. A click moves the pointer onto the element,
 then checks, in an isolated world the page cannot patch, that the element is
 still attached and is what the pointer hits. If not, it fails (`stale_ref` or
@@ -696,6 +702,60 @@ options, `clast-browser snapshot TAB --ref|--selector|--depth|--interactive|--ma
 
 The reply's `omitted` counts the lines the scope left out of the root's
 subtree.
+
+### HTML and selectors
+
+A snapshot has no tags, classes or attributes. `inspect` (SDK:
+`Client::inspect`, CLI: `clast-browser inspect TAB REF` or `--selector CSS`)
+reads them for one element, with or without a ref, on Chromium and WebKit:
+
+```text
+path: html > body > main#shop > ul#results > li.row
+li matches 3
+the first is shown below; the first few are:
+...
+selectors:
+  #results > li:nth-of-type(1)  (structure, matches 1, unique)
+  li.row  (class, matches 3)
+all like it: #results > li  (matches 3)
+html:
+<li class="row">
+  <a class="css-4d5e6f" href="/p/1">Boots</a>
+</li>
+```
+
+- **Selectors** that match only this element come first, and among those a test
+  id, then an id, role and name, other attributes, classes, and its place below a
+  named ancestor. After all of them come those with a name that a build tool or
+  framework seems to have made up, marked `generated`. That is a guess from the
+  name's shape.
+- A selector marked `unique` works as a workflow `selector` unchanged. A role and
+  name is no CSS selector, so it never is.
+- `similar` ("all like it") is for an item of a list or a part of one: the
+  selector that matches the same element in every item.
+- **HTML** goes `depth` levels down (3, at most 24) and is cut to `max_bytes`
+  (8 KiB, at most 256 KiB). Long texts and attributes are shortened, and scripts,
+  styles and frames are shown empty.
+- `place` says when the element is in an open shadow root or a same-origin frame.
+  A selector is looked up there only if the document has no match, and none of the
+  element's selectors is `unique`, because a selector run on the document does
+  not reach it.
+
+It only reads, in an isolated world that the page's scripts cannot patch. Firefox
+answers `unsupported`. [Credentials](#credentials-in-replies) are hidden as in
+replies about traffic. In addition:
+
+- The `value` of every field people fill in and of every hidden field reads
+  `[redacted]`, and so does the `content` or `value` next to a name that says it is
+  a credential, such as `<meta name="csrf-token">`. Buttons, checkboxes, radio
+  buttons and options keep theirs.
+- What the page's password fields hold now is `[secret]` wherever the page
+  repeats it. A text or attribute with a URL-, form-, JSON- or HTML-encoded copy
+  is hidden whole.
+- A selector with a hidden value in it is left out.
+
+On WebKit, a password that is no longer in a password field is not known, so a
+copy the page keeps elsewhere shows.
 
 The Rust SDK exposes `back`, `forward`, `reload` and `stop`. Use a second
 connection to stop an in-flight load. `tab_info` reports whether back and
@@ -1050,9 +1110,9 @@ request and stops at the first that fails, unless that step has
   and in the workspace's events (URLs, titles, dialog messages) while it runs
   and for 2 s after. It captures no screenshot. Conditions still check the
   page itself, so `wait` and `assert` can test for an echoed value.
-- The tab's `console`, `network`, `network_messages`, `request`, `response_body`
-  and `scripts` replies redact the
-  values until the tab closes, as its logs keep them. A workflow with
+- The tab's `console`, `network`, `network_messages`, `request`, `response_body`,
+  `scripts` and `inspect` replies redact the values until the tab closes, as its
+  logs keep them. A workflow with
   secrets on a tab being recorded answers `busy`, and so does
   `chromium_record_start` while one runs there. Direct calls such as
   `snapshot` and `screenshot` show the page as it is: a filled text field
