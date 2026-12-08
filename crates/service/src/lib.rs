@@ -2528,7 +2528,8 @@ impl<E: Engine> Service<E> {
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
         let workflow = workflow_secrets(&op).and_then(secrets::Redactor::new);
         let tab = tab_of(&mut op).map(|t| canonical_tab(t));
-        let (mut result, mut notice) = self.run_op(grant, conn, op, dispatched).await;
+        // Keep the large operation future out of the connection's async state.
+        let (mut result, mut notice) = Box::pin(self.run_op(grant, conn, op, dispatched)).await;
         // The tab's retained values as of the answer, with the workflow's:
         // matched together, so overlapping values leave nothing of either.
         let retained = match (grant, &tab) {
