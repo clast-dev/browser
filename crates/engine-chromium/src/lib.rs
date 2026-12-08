@@ -728,18 +728,14 @@ impl Drop for Opening {
 /// a blocked page, so a release would leave a button down): it is then sent
 /// once the dialog is gone, as [`Shared::after_dialog`] does.
 struct Undo {
-    cdp: Arc<Cdp>,
-    session: String,
-    shown: tokio::sync::watch::Receiver<Option<cdp::Shown>>,
+    deferred: Deferred,
     command: Option<(&'static str, Value)>,
 }
 
 impl Undo {
     fn new(cdp: &Arc<Cdp>, tab: &Tab, method: &'static str, params: Value) -> Self {
         Self {
-            cdp: cdp.clone(),
-            session: tab.session.clone(),
-            shown: tab.revision.dialog(),
+            deferred: Deferred::new(cdp, tab),
             command: Some((method, params)),
         }
     }
@@ -751,24 +747,59 @@ impl Undo {
 
 impl Drop for Undo {
     fn drop(&mut self) {
-        let Some((method, params)) = self.command.take() else {
-            return;
-        };
-        if self.shown.borrow().is_none() {
-            self.cdp
-                .send_and_forget(Some(&self.session), method, params);
-            return;
+        if let Some(command) = self.command.take() {
+            self.deferred.send(vec![command]);
         }
-        let (cdp, session, mut shown) = (
-            self.cdp.clone(),
-            std::mem::take(&mut self.session),
-            self.shown.clone(),
-        );
+    }
+}
+
+/// Commands that wait for a tab's dialog to go. They leave in order, and
+/// before any later call on the page ([`Shared::unless_dialog`]): a release
+/// that came after the next press would end that one.
+#[derive(Clone)]
+struct Deferred {
+    cdp: Arc<Cdp>,
+    session: String,
+    shown: tokio::sync::watch::Receiver<Option<cdp::Shown>>,
+    waiting: Waiting,
+}
+
+type Waiting = Arc<std::sync::Mutex<Vec<(&'static str, Value)>>>;
+
+impl Deferred {
+    fn new(cdp: &Arc<Cdp>, tab: &Tab) -> Self {
+        Self {
+            cdp: cdp.clone(),
+            session: tab.session.clone(),
+            shown: tab.revision.dialog(),
+            waiting: tab.after_dialog.clone(),
+        }
+    }
+
+    /// Sends `commands` now, or once the open dialog is gone.
+    fn send(&self, commands: Vec<(&'static str, Value)>) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(commands);
+        if self.shown.borrow().is_none() {
+            return self.flush();
+        }
+        let mut this = self.clone();
         tokio::spawn(async move {
             // A tab that goes away clears it too.
-            let _ = shown.wait_for(Option::is_none).await;
-            cdp.send_and_forget(Some(&session), method, params);
+            let _ = this.shown.wait_for(Option::is_none).await;
+            this.flush();
         });
+    }
+
+    fn flush(&self) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the lock, so a second caller returns only once they left.
+        for (method, params) in waiting.drain(..) {
+            self.cdp
+                .send_and_forget(Some(&self.session), method, params);
+        }
     }
 }
 
@@ -860,6 +891,8 @@ struct Tab {
     held: std::sync::Mutex<Vec<HeldKey>>,
     /// The pointer button left down by `Pointer::Down`.
     button: std::sync::Mutex<pointer::Button>,
+    /// What the page gets once its dialog is gone ([`Deferred`]).
+    after_dialog: Waiting,
     /// The density a person's display asked for ([`DriveInput::Scale`]);
     /// `None` is the tab's own. While there is one, the frame stream takes
     /// screenshots.
@@ -1614,6 +1647,7 @@ impl Shared {
     ) -> Result<T> {
         let mut shown = tab.revision.dialog();
         refuse_open(&shown)?;
+        Deferred::new(&self.cdp, tab).flush();
         tokio::select! {
             biased;
             dialog = blocked(&mut shown) => Err(EngineError::DialogOpened(dialog)),
@@ -1715,6 +1749,7 @@ impl Shared {
             scripts: Mutex::default(),
             held: Default::default(),
             button: Default::default(),
+            after_dialog: Default::default(),
             scaled: std::sync::Mutex::new(None),
             pressed: AtomicBool::default(),
             capture: Arc::default(),
@@ -2006,15 +2041,7 @@ impl Shared {
 
     /// [`Shared::after_dialog`] for several commands, sent in order.
     fn after_dialog_all(&self, tab: &Tab, commands: Vec<(&'static str, Value)>) {
-        let (cdp, session) = (self.cdp.clone(), tab.session.clone());
-        let mut shown = tab.revision.dialog();
-        tokio::spawn(async move {
-            // A tab that goes away clears it too.
-            let _ = shown.wait_for(Option::is_none).await;
-            for (method, params) in commands {
-                cdp.send_and_forget(Some(&session), method, params);
-            }
-        });
+        Deferred::new(&self.cdp, tab).send(commands);
     }
 
     /// A release of held input. Forgetting it under a dialog would leave

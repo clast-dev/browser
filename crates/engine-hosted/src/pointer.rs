@@ -88,15 +88,13 @@ impl HostedContext {
     /// An `up` opened a dialog. One that opened before the release went out
     /// left the button down on a page that cannot see it go up yet.
     pub(crate) fn finish_up(&self, tab: &TabId) {
-        let mut st = self.shared.lock();
-        let Ok(t) = st.tab(tab) else { return };
-        if !std::mem::take(&mut t.pointer_held) {
-            return;
-        }
-        t.release_owed = true;
-        // Answered already, perhaps by the person.
-        if t.dialog.is_none() {
-            self.shared.dialog_gone(&mut st, tab);
+        let held = self
+            .shared
+            .lock()
+            .tab(tab)
+            .is_ok_and(|t| std::mem::take(&mut t.pointer_held));
+        if held {
+            self.release_soon(tab, wire::HostOp::ReleasePointer);
         }
     }
 
@@ -674,6 +672,67 @@ mod tests {
             Err(EngineError::Interrupted(_))
         ));
         assert!(!ctx.shared.lock().tab(&tab).unwrap().pointer_held);
+    }
+
+    fn alert() -> wire::HostEvent {
+        wire::HostEvent::DialogOpened {
+            dialog: wire::HostDialog {
+                kind: wire::DialogKind::Alert,
+                message: "Stop".into(),
+                default_prompt: None,
+                url: None,
+            },
+        }
+    }
+
+    /// The person may answer before the host's reply is in: the `up` still
+    /// opened that dialog, and the button goes up at once.
+    #[tokio::test]
+    async fn an_up_whose_dialog_is_already_answered_ends_the_hold() {
+        let (ctx, mut session, tab, r) = with_tab().await;
+        hold_at(&ctx, &mut session, &tab, &r).await;
+        let up = tokio::spawn({
+            let (ctx, tab, r) = (ctx.clone(), tab.clone(), r.clone());
+            async move {
+                ctx.pointer(&tab, &r, &Pointer::Up([80.0, 70.0]), PointFrame::default())
+                    .await
+            }
+        });
+        answer(&mut session, placed(vec![[90.0, 80.0]])).await;
+        let step = session.next_call().await.unwrap();
+        assert_eq!(step.call, moved([90.0, 80.0], true));
+        drop(step.begin().unwrap());
+        session.event(&tab.0, alert());
+        session.event(&tab.0, wire::HostEvent::DialogClosed);
+        let open = error(wire::ErrorCode::DialogOpen, "an alert is open");
+        session.reply(step.id, 1, open);
+        assert!(matches!(
+            up.await.unwrap(),
+            Err(EngineError::DialogOpened(_))
+        ));
+        let release = answer(&mut session, done()).await;
+        assert_eq!(release, wire::HostOp::ReleasePointer);
+        assert!(!ctx.shared.lock().tab(&tab).unwrap().pointer_held);
+    }
+
+    #[tokio::test]
+    async fn a_drag_stopped_by_its_own_dialog_is_let_go_after_the_answer() {
+        let (ctx, mut session, tab, r) = with_tab().await;
+        let drag = drag_to_first_move(&ctx, &mut session, &tab, &r).await;
+        let step = session.next_call().await.unwrap();
+        drop(step.begin().unwrap());
+        session.event(&tab.0, alert());
+        let open = error(wire::ErrorCode::DialogOpen, "an alert is open");
+        session.reply(step.id, 1, open);
+        assert!(matches!(
+            drag.await.unwrap(),
+            Err(EngineError::DialogOpened(_))
+        ));
+        let early = tokio::time::timeout(Duration::from_millis(50), session.next_call()).await;
+        assert!(early.is_err(), "the blocked page would miss it: {early:?}");
+        session.event(&tab.0, wire::HostEvent::DialogClosed);
+        let release = answer(&mut session, done()).await;
+        assert_eq!(release, wire::HostOp::ReleasePointer);
     }
 
     #[tokio::test]

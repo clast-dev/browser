@@ -1635,21 +1635,26 @@ async fn an_up_that_opens_a_dialog_ends_the_hold() {
             .unwrap();
         let up = point(&mut agent, Gesture::Up { x: 50.0, y: 10.0 }).await;
         assert!(matches!(up, Err(Error::DialogOpened(_))), "{up:?}");
-        let released = |op: &HostOp| matches!(op, HostOp::ReleasePointer);
-        assert!(
-            !log.lock().unwrap().iter().any(released),
-            "a page blocked by its dialog would miss the release"
-        );
-
         agent.answer_dialog(&tab, true, None).await.unwrap();
-        log.lock().unwrap().retain(released);
         point(&mut agent, Gesture::Click { x: 10.0, y: 10.0 })
             .await
             .unwrap();
+        // A page blocked by its dialog would miss an earlier release, and a
+        // later one would end the click's press.
         let log = log.lock().unwrap();
-        let releases = log.iter().filter(|op| released(op)).count();
-        assert_eq!(releases, usize::from(!release_opens_it), "{log:?}");
-        assert_eq!(released(&log[0]), !release_opens_it, "before the click");
+        let answered = log
+            .iter()
+            .position(|op| matches!(op, HostOp::AnswerDialog { .. }))
+            .unwrap();
+        let releases: Vec<_> = (0..log.len())
+            .filter(|i| matches!(log[*i], HostOp::ReleasePointer))
+            .collect();
+        let expected: &[_] = if release_opens_it {
+            &[]
+        } else {
+            &[answered + 1]
+        };
+        assert_eq!(releases, expected, "{log:?}");
     }
 }
 
