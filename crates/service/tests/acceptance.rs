@@ -1068,6 +1068,49 @@ fn opened(result: Result<(), Error>) -> Dialog {
     }
 }
 
+/// An `up` that opens a dialog, with its move or its release, ends the hold:
+/// the page sees the button go up and the next click runs.
+#[tokio::test]
+async fn an_up_that_opens_a_dialog_ends_the_hold() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/dialog-on-release.html")))
+        .await
+        .unwrap();
+    for (button, message, seen) in [
+        (r#"button "Drop""#, "Dropped", "drop up"),
+        (r#"button "Slide""#, "Slid", "slide up 0"),
+    ] {
+        let snap = ws.snapshot(&tab).await.unwrap().content.text;
+        let held = ref_of(&snap, button);
+        let down = Gesture::Down { x: 3.0, y: 3.0 };
+        ws.pointer(&tab, &held, down, Origin::Border, Unit::Px)
+            .await
+            .unwrap();
+        let up = Gesture::Up { x: 20.0, y: 5.0 };
+        let up = ws
+            .pointer(&tab, &held, up, Origin::Border, Unit::Px)
+            .await
+            .map(drop);
+        assert_eq!(opened(up).message.text, message);
+        ws.answer_dialog(&tab, true, None).await.unwrap();
+        let count = ref_of(&snap, r#"button "Count""#);
+        let click = Gesture::Click { x: 3.0, y: 3.0 };
+        ws.pointer(&tab, &count, click, Origin::Border, Unit::Px)
+            .await
+            .unwrap();
+        let page = ws.snapshot(&tab).await.unwrap().content.text;
+        assert_eq!(page.matches(seen).count(), 1, "{page}");
+    }
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        page.contains("drop up count 1 slide up 0 count 2"),
+        "{page}"
+    );
+}
+
 /// A press whose `mousedown` opens a dialog still releases the button: the
 /// release waits for the answer, since the blocked page would drop it.
 #[tokio::test]

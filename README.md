@@ -1003,7 +1003,10 @@ content.y) / scale)` with `origin: content`. Pass the id as `pointer`'s
   held keys, after 30 seconds without input from its holder (a `move` or
   `up` counts), when the holder disconnects, and before a takeover's lease
   or a pick's picker starts. A held move or release goes directly to its
-  mapped point. On hosted WebKit, detaching the view releases its button.
+  mapped point. An `up` that opens a dialog ends the hold too: if its move
+  opened it, the button goes up once the dialog is answered, and on hosted
+  WebKit an HTML drag then ends without a drop. On hosted WebKit, detaching
+  the view releases its button.
   A later move that expected it held answers `interrupted`. If the host
   disconnects with a possible press, the service asks the replacement host
   to release it before reopening the tab. Held modifiers apply on Chromium.
