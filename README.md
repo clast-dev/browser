@@ -689,9 +689,7 @@ agent can act on carry a ref:
 
 An element with `draggable="true"` is marked `[draggable]` and carries a ref
 whatever its role. One without a role shows as a `group`, and one without a
-name is named by its text. Elements in closed shadow roots are not marked. On
-Chromium, one the accessibility tree leaves out (`role="none"`, an image with
-an empty `alt`, an `<a>` without `href`) has no line.
+name is named by its text. Elements in closed shadow roots are not marked.
 
 Refs belong to one page revision. A click moves the pointer onto the element,
 then checks, in an isolated world the page cannot patch, that the element is
