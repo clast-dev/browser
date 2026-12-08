@@ -1007,6 +1007,9 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
                     e.op,
                     e.duration_ms
                 );
+                if let Some(agent) = e.agent {
+                    print!("\tagent={:?}\tgrant={}", agent.name, agent.grant);
+                }
                 if let Some(action) = e.action {
                     print!("\taction={action:?}");
                 }
