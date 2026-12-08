@@ -4,6 +4,7 @@
 //! `uninstall-service` removes them.
 
 use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
@@ -233,6 +234,11 @@ async fn installed_units_start_the_service_on_the_first_connection() {
     wait_for("the unused service to exit", || !serving(state)).await;
     assert!(socket.exists());
 
+    // The next service stays while the test compares its owner token, also
+    // when a busy machine takes longer than 2 s between two commands.
+    let settings = state.join("settings.toml");
+    std::fs::write(&settings, SETTINGS.replace("2s", "10m")).unwrap();
+
     // A command connects, and the manager, not the client, starts it.
     let out = cli(state, &home, &["sessions", "list"]);
     assert!(out.status.success(), "{}", text(&out));
@@ -257,6 +263,7 @@ async fn installed_units_start_the_service_on_the_first_connection() {
 
     // The installed binary updated in place: a client stops the unused old
     // build, the manager starts the new one, and the client uses it.
+    std::fs::write(&settings, SETTINGS).unwrap();
     replace_installed();
     let out = cli(state, &home, &["sessions", "list"]);
     assert!(out.status.success(), "{}", text(&out));
@@ -299,9 +306,18 @@ async fn installed_units_start_the_service_on_the_first_connection() {
     assert!(out.status.success(), "{}", text(&out));
     assert!(out.stdout.is_empty(), "nothing left to remove");
 
-    // A service that can no longer start answers no stop; with none
-    // running, uninstall still removes the units.
-    let out = cli(state, &home, &["install-service"]);
+    // A service that can no longer start answers no stop, and the manager
+    // starts it again and again for the waiting connection. Uninstall still
+    // removes the units, also when each start takes a while to fail.
+    let slow = home_dir.path().join("slow/clast-browser");
+    std::fs::create_dir(slow.parent().unwrap()).unwrap();
+    std::fs::write(
+        &slow,
+        format!("#!/bin/sh\nsleep 0.3\nexec '{CLI}' \"$@\"\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = cli_with(state, &home, &slow, &["install-service"]);
     assert!(out.status.success(), "{}", text(&out));
     wait_for("the unused service to exit", || !serving(state)).await;
     std::fs::write(state.join("settings.toml"), "[service]\nbogus = 1\n").unwrap();

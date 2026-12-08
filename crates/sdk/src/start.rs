@@ -48,7 +48,7 @@ use crate::{Error, Result};
 /// How long a started service gets to answer, and an old one to go.
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a status probe waits for its answer.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What [`crate::Endpoint::ensure_service`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
