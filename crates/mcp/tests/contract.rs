@@ -2326,6 +2326,26 @@ async fn wait_for_brief_tab(sdk: &mut Client, tab: &clast_browser_sdk::Tab, read
 }
 
 #[tokio::test]
+async fn site_brief_leaves_out_script_hints_of_another_sites_frame() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let tab = sdk.open_tab(Some(&shop.url("/framed"))).await.unwrap();
+    // The frame's script is there to be found.
+    let query = clast_browser_sdk::ScriptsQuery {
+        search: Some("framehint".into()),
+        ..Default::default()
+    };
+    let found = sdk.scripts(&tab, query).await.unwrap();
+    assert!(clast_browser_sdk::describe_scripts(&found, true).contains("framehint"));
+
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let hint = |path: &str| brief.endpoints.iter().any(|e| e.path == path);
+    assert!(hint("/api/ownhint"), "{brief:?}");
+    assert!(!hint("/api/framehint"), "{brief:?}");
+}
+
+#[tokio::test]
 async fn site_brief_learns_credentials_before_filtering_the_requesting_site() {
     let browser = browser().await;
     let shop = shop::Shop::start().await;

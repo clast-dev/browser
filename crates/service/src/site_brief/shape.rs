@@ -188,11 +188,29 @@ impl Values {
         }
     }
 
-    fn json(&mut self, value: &Value, response: bool) {
+    /// `credential`: the value is under a credential name, and whether that
+    /// is its own name or one of an object around it.
+    fn json(&mut self, value: &Value, response: bool, credential: Option<bool>) {
         match value {
-            Value::String(value) => self.add_value(value, response),
-            Value::Number(value) => self.add(&value.to_string()),
-            Value::Array(values) => values.iter().for_each(|v| self.json(v, response)),
+            Value::String(value) => {
+                self.add_value(value, response);
+                if let Some(named) = credential {
+                    self.learn(value, named);
+                }
+            }
+            Value::Number(value) => {
+                let value = value.to_string();
+                self.add(&value);
+                let digits = value.bytes().filter(u8::is_ascii_digit).count();
+                if let Some(named) = credential.filter(|_| digits >= 4) {
+                    self.learn(&value, named);
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    self.json(value, response, credential);
+                }
+            }
             Value::Object(values) => {
                 if !response {
                     for id in graphql::document_ids(|key| {
@@ -204,27 +222,18 @@ impl Values {
                 let oauth =
                     values.contains_key("grant_type") || values.contains_key("code_verifier");
                 for (key, value) in values {
-                    if let Some(value) = value.as_str()
-                        && (redact::is_secret(key)
-                            || (oauth && key == "code")
-                            || (key == "query" && graphql::hash_like(value)))
-                    {
-                        self.learn(value, true);
-                    }
-                    if let Value::Number(number) = value
-                        && redact::is_secret_parameter(key, oauth)
-                    {
-                        let number = number.to_string();
-                        if number.bytes().filter(u8::is_ascii_digit).take(4).count() == 4 {
-                            self.learn(&number, true);
-                        }
-                    }
+                    let named = match value {
+                        Value::Number(_) => redact::is_secret_parameter(key, oauth),
+                        Value::String(value) if key == "query" && graphql::hash_like(value) => true,
+                        _ => redact::is_secret(key) || (oauth && key == "code"),
+                    };
                     if key == "extensions"
                         && let Some(hash) = graphql::persisted_hash(value)
                     {
                         self.learn(hash, true);
                     }
-                    self.json(value, response);
+                    let credential = named.then_some(true).or(credential.map(|_| false));
+                    self.json(value, response, credential);
                 }
             }
             _ => {}
@@ -595,7 +604,7 @@ impl Payload {
             return None;
         }
         let value = serde_json::from_slice(bytes).ok()?;
-        values.json(&value, response);
+        values.json(&value, response, None);
         let operation = (!response).then(|| graphql::from_json(&value)).flatten();
         let fingerprint = response.then(|| response_fingerprint(&value)).flatten();
         let mut omitted = 0;

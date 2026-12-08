@@ -425,6 +425,7 @@ mod tests {
         engine::Script {
             id: "s1".into(),
             url: "https://shop.test/app.js?token=fixture-url-token".into(),
+            document: "https://shop.test/".into(),
             inline: false,
             module: false,
             line: 1,

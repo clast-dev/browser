@@ -1525,17 +1525,18 @@ contributes password evidence captured before handover. Closing a tab or
 ending the browser releases that evidence.
 
 The brief learns copies of credentials from retained traffic. A recognized
-credential name qualifies a value unless it is all lowercase ASCII letters
-and shorter than eight bytes. JSON numbers under credential names qualify
-when they have at least four digits. A cookie with an ordinary name also
-qualifies if its value has eight bytes or more and mixes letters and digits, or mixes
-upper and lowercase letters and punctuation with at least eight distinct
-bytes. Full URLs and paths starting with `/`,
-`./` or `../` are ignored. Basic uses the password when present and the
-username when the password is empty. Only secret Digest parameters qualify.
-Learned values under eight bytes match whole tokens. Longer values also match
-inside names if they fit in the rendered text. Workflow secrets and typed
-passwords use their usual stricter matching.
+credential name qualifies a value unless it is all lowercase ASCII letters and
+shorter than eight bytes. JSON numbers under credential names qualify when they
+have at least four digits. So do values in a list under such a name, and values
+in an object there that look like credentials. A cookie with an ordinary name
+also qualifies if its value has eight bytes or more and mixes letters and
+digits, or mixes upper and lowercase letters and punctuation with at least
+eight distinct bytes. Full URLs and paths starting with `/`, `./` or `../` are
+ignored. Basic uses the password when present and the username when the
+password is empty. Only secret Digest parameters qualify. Learned values under
+eight bytes match whole tokens. Longer values also match inside names if they
+fit in the rendered text. Workflow secrets and typed passwords use their usual
+stricter matching.
 
 The brief sends no requests to the site and leaves frozen or unloaded tabs
 asleep. Gaps count missing and omitted evidence, including expired recordings,

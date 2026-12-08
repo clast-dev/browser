@@ -304,7 +304,7 @@ async fn add_tags(
     });
     let document = bounded(&tags.url);
     for (hash, text, module) in inline {
-        let mut script = of_source(document.clone(), Some(&text), module);
+        let mut script = of_source(document.clone(), &document, Some(&text), module);
         script.inline = true;
         sources.insert(script.id.clone(), text);
         seen.push(Known {
@@ -341,7 +341,7 @@ async fn add_tags(
             known.src = Some(src);
             continue;
         }
-        let script = of_source(src, source.as_deref(), module);
+        let script = of_source(src, &document, source.as_deref(), module);
         if let Some(source) = source {
             sources.insert(script.id.clone(), source);
         }
@@ -402,6 +402,7 @@ fn live(p: &Value, main_frame: &str, frames: &HashMap<String, String>) -> Option
             id: next_id(),
             inline: (line, column) != (1, 1) || url == document,
             url,
+            document: document.to_owned(),
             module: p.get("isModule") == Some(&Value::Bool(true)),
             line,
             column,
@@ -434,13 +435,14 @@ fn is_document(tab: &Tab, url: &str) -> bool {
         .is_some_and(|r| r.resource_type == "Document")
 }
 
-/// A script V8 does not have.
-fn of_source(url: String, source: Option<&str>, module: bool) -> Script {
+/// A script of the main document, `document`, that V8 does not have.
+fn of_source(url: String, document: &str, source: Option<&str>, module: bool) -> Script {
     let map = source.and_then(|s| s.rsplit_once("//# sourceMappingURL="));
     let map = map.and_then(|(_, rest)| rest.split_whitespace().next());
     Script {
         id: next_id(),
         url,
+        document: document.to_owned(),
         inline: false,
         module,
         line: 1,
@@ -572,7 +574,7 @@ mod tests {
 
     #[test]
     fn a_script_v8_does_not_have_still_names_its_source_map() {
-        let map = |source| of_source(String::new(), Some(source), false).source_map;
+        let map = |source| of_source(String::new(), "", Some(source), false).source_map;
         assert_eq!(
             map("a()\n//# sourceMappingURL=a.js.map\n").as_deref(),
             Some("a.js.map")

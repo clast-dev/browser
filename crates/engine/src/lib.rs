@@ -1203,6 +1203,8 @@ pub struct Script {
     pub id: String,
     /// The document's for an inline script.
     pub url: String,
+    /// The URL of the document it runs in: the page's, or a frame's.
+    pub document: String,
     pub inline: bool,
     pub module: bool,
     /// Where the source starts in what `url` names, from 1. 1:1 for an

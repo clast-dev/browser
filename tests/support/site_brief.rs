@@ -181,6 +181,14 @@ fn answer(
         "/redirect-to-shop" => (
             "302 Found", "text/plain", format!("location: http://{peer}/\r\n"), String::new(),
         ),
+        "/framed" => (
+            "200 OK", "text/html", String::new(),
+            format!("<title>Framed</title><iframe src='http://{peer}/frame'></iframe><script>function own(){{return fetch('/api/ownhint')}}</script>"),
+        ),
+        "/frame" => (
+            "200 OK", "text/html", String::new(),
+            "<script>function other(){return fetch('/api/framehint')}</script>".into(),
+        ),
         "/auth-then-shop" => (
             "200 OK", "text/html", String::new(),
             format!("<title>Auth fixture</title><script>fetch('/api/refresh',{{headers:{{authorization:'Bearer {FOREIGN}'}}}}).then(r=>r.text()).then(()=>{{location='http://{peer}/item/7/feed/{FOREIGN}'}})</script>"),

@@ -987,16 +987,19 @@ impl<'a> Read<'a> {
             self.gap(Gap::ScriptSourcesOmitted, 1);
             return;
         };
-        let Some(base) = parse_url(&found.url).filter(|url| url.origin() == *origin) else {
+        if parse_url(&found.url).is_none_or(|url| url.origin() != *origin) {
             self.gap(Gap::ScriptSourcesOmitted, 1);
             return;
-        };
+        }
         self.gap(Gap::ScriptSourcesOmitted, found.unread as u64);
         let mut bytes = 0;
         for script in found.scripts {
             let Some(source) = script.source else {
                 continue;
             };
+            // Another site's frame runs its scripts on its own origin.
+            let base = parse_url(&script.document).filter(|url| url.origin() == *origin);
+            let Some(base) = base else { continue };
             bytes += source.len();
             if bytes > MAX_SCRIPT_BYTES {
                 self.gap(Gap::ScriptSourcesOmitted, 1);
@@ -2243,6 +2246,33 @@ mod tests {
             .map(|field| field.field)
             .collect();
         assert_eq!(fields, ["address1", "oauth2", "utf8"]);
+    }
+
+    /// A list under a credential name holds credentials. Of an object there,
+    /// such as a session with its user, only what looks like one is learned.
+    #[test]
+    fn site_brief_redacts_credentials_inside_lists_and_objects() {
+        let mut read = Read::new(&[]);
+        push(
+            &mut read,
+            "POST",
+            "https://shop.test/login",
+            Some(json!({
+                "password": ["quietcredential", 87654321],
+                "token": {"value": "k7Qz-91xTe", "plan": "business"},
+            })),
+            None,
+        );
+        for name in ["quietcredential", "87654321", "k7Qz-91xTe", "business"] {
+            let url = format!("https://shop.test/api/v{name}");
+            push(&mut read, "GET", &url, None, None);
+        }
+        let brief = read.finish("fixture".into());
+        let paths: BTreeSet<_> = brief.endpoints.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            BTreeSet::from(["/login", "/api/{id}", "/api/vbusiness"])
+        );
     }
 
     #[test]
