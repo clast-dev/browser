@@ -26,6 +26,82 @@ const FIXTURE_USERS: &[&str] = &[
     "tab_sleep",
 ];
 
+/// The source files, as `crate/path under src`, whose behavior each risky
+/// window program asserts. A file runs every area of every program naming it.
+const ASSERTS: &[(&str, &str)] = &[
+    (
+        "login_fill",
+        "engine/passwords.rs service/decoded.rs service/journal.rs service/pairing.rs \
+         service/profile.rs service/redact.rs service/secrets.rs shell/logins.rs \
+         shell/macos/pairing.rs shell/macos/passwords.rs shell/macos/profile.rs \
+         shell/macos/site_signin.rs",
+    ),
+    (
+        "passwords",
+        "shell/logins.rs shell/settings.rs shell/macos/import_keychain.rs \
+         shell/macos/passwords.rs shell/macos/settings.rs shell/macos/settings/import.rs \
+         shell/macos/settings/passwords.rs shell/macos/site_import.rs",
+    ),
+    (
+        "engine_host",
+        "engine-hosted/cookies.rs sdk/endpoint.rs service/hosted.rs service/signin.rs \
+         service/spaces.rs service/tab_lifecycle.rs service/webkit_host.rs \
+         shell/macos/engine_host.rs shell/macos/show.rs shell/macos/site_signin.rs",
+    ),
+    (
+        "profile_store",
+        "engine-hosted/cookies.rs service/pairing.rs service/profile.rs service/signin.rs \
+         shell/settings.rs shell/macos/import_keychain.rs shell/macos/pairing.rs \
+         shell/macos/passwords.rs shell/macos/profile.rs shell/macos/settings.rs \
+         shell/macos/settings/import.rs shell/macos/site_import.rs shell/macos/site_signin.rs",
+    ),
+    (
+        "sessions",
+        "service/holds.rs service/identity.rs service/lease.rs service/marks.rs \
+         service/pairing.rs service/sessions.rs shell/alerts.rs shell/drive.rs \
+         shell/sessions.rs shell/macos/menu_bar.rs shell/macos/notify.rs \
+         shell/macos/pairing.rs shell/macos/popup.rs shell/macos/sessions.rs \
+         shell/macos/show.rs shell/macos/watch.rs",
+    ),
+    (
+        "spaces",
+        "service/sessions.rs service/spaces.rs shell/sessions.rs shell/macos/menu_bar.rs \
+         shell/macos/pairing.rs shell/macos/sessions.rs shell/macos/show.rs \
+         shell/macos/watch.rs",
+    ),
+    (
+        "page_view",
+        "engine/passwords.rs protocol/settings.rs service/claims.rs service/holds.rs \
+         service/journal.rs service/lease.rs service/receipts.rs shell/drive.rs \
+         shell/logins.rs shell/search.rs shell/settings.rs shell/macos/activity.rs \
+         shell/macos/fill_offer.rs shell/macos/page_slot.rs shell/macos/pairing.rs \
+         shell/macos/passwords.rs shell/macos/popup.rs shell/macos/save_offer.rs \
+         shell/macos/watch.rs",
+    ),
+    (
+        "embedded_view",
+        "engine/keys.rs engine-hosted/pointer.rs service/history.rs service/holds.rs \
+         service/hosted.rs service/inspect.rs service/scope.rs service/tab_lifecycle.rs",
+    ),
+    (
+        "tab_sleep",
+        "service/tab_lifecycle.rs shell/sleep.rs shell/macos/idle.rs \
+         shell/macos/last_look.rs shell/macos/page_slot.rs",
+    ),
+    // `engine-webkit` runs every area by its crate; these are what it builds on.
+    ("native_fixtures", "engine/keys.rs"),
+    ("hidden_host", "engine-webkit/unthrottle.rs"),
+];
+/// Files no risky window program asserts. A file in neither list runs all.
+const NO_AREA: &str = "\
+    engine/fake.rs engine/page_json.rs protocol/site_brief.rs sdk/site_brief.rs sdk/start.rs \
+    sdk/unit.rs service/activation.rs service/dev_servers.rs service/firefox_host.rs \
+    service/install.rs service/saved.rs service/scripts.rs service/site_brief.rs \
+    service/traffic.rs shell/agents.rs shell/history.rs shell/install.rs shell/login.rs \
+    shell/status.rs shell/suggest.rs shell/update.rs shell/macos/address_suggestions.rs \
+    shell/macos/history.rs shell/macos/login.rs shell/macos/settings/updates.rs \
+    shell/macos/theme.rs";
+
 /// A test program that opens real windows and takes the desktop lock.
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -40,6 +116,8 @@ pub struct Change {
     pub path: String,
     /// The file names `target_os = "macos"`, before or after the change.
     pub mac_gated: bool,
+    /// The file has Linux-only code, before or after the change.
+    pub linux_gated: bool,
 }
 
 #[derive(Default)]
@@ -51,7 +129,7 @@ struct Rule {
     app: bool,
     licenses: bool,
     checker: bool,
-    windows: &'static [&'static [&'static str]],
+    windows: Vec<&'static [&'static str]>,
     all_windows: bool,
     /// The one window program whose own source changed.
     program: Option<String>,
@@ -109,7 +187,7 @@ fn rule(path: &str, programs: &[Program]) -> Rule {
         },
         ["fixtures", ..] => Rule {
             why: "test pages",
-            windows: &[FIXTURE_USERS],
+            windows: vec![FIXTURE_USERS],
             ..Rule::default()
         },
         ["crates", krate, "tests", rest @ ..] => test_rule(krate, rest, programs),
@@ -180,11 +258,11 @@ fn crate_rule(krate: &str, rest: &[&str]) -> Rule {
         "engine-webkit" | "view" => Rule {
             why: "WebKit and native views: every risky area",
             mac: true,
-            windows: RISKY,
+            windows: RISKY.to_vec(),
             ..app
         },
         "shell" => {
-            let windows = shell_windows(&file);
+            let windows = source_windows(&format!("shell/{file}"));
             Rule {
                 why: if windows.is_empty() {
                     "Mac app, no risky area"
@@ -198,9 +276,9 @@ fn crate_rule(krate: &str, rest: &[&str]) -> Rule {
         }
         // The view draws the cursor over the page, where input goes.
         "cursor" => Rule {
-            why: "agent cursor: input",
+            why: "agent cursor: input and hosting",
             mac: true,
-            windows: &[INPUT],
+            windows: vec![INPUT, SEPARATION, HOSTING],
             ..app
         },
         "avatar" => Rule {
@@ -210,7 +288,7 @@ fn crate_rule(krate: &str, rest: &[&str]) -> Rule {
         },
         "import" => Rule {
             why: "browser import: logins",
-            windows: &[LOGINS],
+            windows: RISKY.to_vec(),
             ..app
         },
         "engine-chromium" | "engine-firefox" | "mcp" | "cli" => Rule {
@@ -218,7 +296,7 @@ fn crate_rule(krate: &str, rest: &[&str]) -> Rule {
             ..app
         },
         "engine" | "engine-hosted" | "protocol" | "sdk" | "service" => {
-            let windows = shared_windows(krate, &file);
+            let windows = source_windows(&format!("{krate}/{file}"));
             Rule {
                 why: if windows.is_empty() {
                     "shared crate, no native area"
@@ -233,71 +311,25 @@ fn crate_rule(krate: &str, rest: &[&str]) -> Rule {
     }
 }
 
-/// A file of `crates/shell/src` that is not listed here reaches every area.
-fn shell_windows(file: &str) -> &'static [&'static [&'static str]] {
-    match file {
-        "agents.rs"
-        | "alerts.rs"
-        | "history.rs"
-        | "install.rs"
-        | "login.rs"
-        | "search.rs"
-        | "settings.rs"
-        | "status.rs"
-        | "suggest.rs"
-        | "update.rs"
-        | "macos/activity.rs"
-        | "macos/address_suggestions.rs"
-        | "macos/history.rs"
-        | "macos/last_look.rs"
-        | "macos/login.rs"
-        | "macos/menu_bar.rs"
-        | "macos/notify.rs"
-        | "macos/settings.rs"
-        | "macos/settings/updates.rs"
-        | "macos/theme.rs" => &[],
-        "logins.rs"
-        | "macos/fill_offer.rs"
-        | "macos/import_keychain.rs"
-        | "macos/passwords.rs"
-        | "macos/save_offer.rs"
-        | "macos/settings/import.rs"
-        | "macos/settings/passwords.rs" => &[LOGINS],
-        "macos/profile.rs" | "macos/site_import.rs" | "macos/site_signin.rs" => {
-            &[LOGINS, SEPARATION]
-        }
-        "sessions.rs" | "macos/pairing.rs" | "macos/sessions.rs" => &[SEPARATION],
-        "drive.rs" | "macos/popup.rs" | "macos/watch.rs" => &[INPUT],
-        "sleep.rs" | "macos/idle.rs" | "macos/page_slot.rs" => &[HOSTING],
-        "macos/engine_host.rs" | "macos/show.rs" => &[HOSTING, SEPARATION],
-        _ => RISKY,
+fn source_windows(source: &str) -> Vec<&'static [&'static str]> {
+    if NO_AREA.split_whitespace().any(|f| f == source) || source.starts_with("service/site_brief/")
+    {
+        return Vec::new();
     }
-}
-
-/// A file of a shared crate that is not listed here reaches every area.
-fn shared_windows(krate: &str, file: &str) -> &'static [&'static [&'static str]] {
-    match (krate, file) {
-        (
-            "service",
-            "activation.rs" | "claims.rs" | "decoded.rs" | "dev_servers.rs" | "firefox_host.rs"
-            | "history.rs" | "identity.rs" | "inspect.rs" | "install.rs" | "journal.rs"
-            | "marks.rs" | "receipts.rs" | "redact.rs" | "saved.rs" | "scope.rs" | "scripts.rs"
-            | "secrets.rs" | "site_brief.rs" | "traffic.rs",
-        )
-        | ("sdk", "endpoint.rs" | "site_brief.rs" | "start.rs" | "unit.rs")
-        | ("protocol", "settings.rs" | "site_brief.rs")
-        | ("engine", "fake.rs" | "page_json.rs") => &[],
-        ("service", file) if file.starts_with("site_brief/") => &[],
-        ("engine", "passwords.rs") => &[LOGINS],
-        ("service", "profile.rs" | "signin.rs") | ("engine-hosted", "cookies.rs") => {
-            &[LOGINS, SEPARATION]
-        }
-        ("service", "pairing.rs" | "sessions.rs" | "spaces.rs") => &[SEPARATION],
-        ("service", "holds.rs" | "lease.rs")
-        | ("engine", "keys.rs")
-        | ("engine-hosted", "pointer.rs") => &[INPUT],
-        ("service", "hosted.rs" | "tab_lifecycle.rs" | "webkit_host.rs") => &[HOSTING, SEPARATION],
-        _ => RISKY,
+    let asserting: Vec<&str> = ASSERTS
+        .iter()
+        .filter(|(_, files)| files.split_whitespace().any(|f| f == source))
+        .map(|(program, _)| *program)
+        .collect();
+    let areas: Vec<_> = RISKY
+        .iter()
+        .copied()
+        .filter(|area| area.iter().any(|p| asserting.contains(p)))
+        .collect();
+    if areas.is_empty() {
+        RISKY.to_vec()
+    } else {
+        areas
     }
 }
 
@@ -306,10 +338,24 @@ pub struct Plan {
     /// Each changed path and the rule it matched.
     pub files: Vec<(String, &'static str)>,
     pub mac: bool,
+    /// A changed file has Linux-only code.
+    pub linux: bool,
     pub app: bool,
     pub licenses: bool,
     pub checker: bool,
     pub windows: BTreeSet<String>,
+}
+
+impl Plan {
+    /// Where the person tries the change.
+    pub fn affected(&self) -> &'static str {
+        match (self.mac, self.linux) {
+            (true, true) => "on macOS and Linux",
+            (true, false) => "on macOS",
+            (false, true) => "on Linux",
+            (false, false) => "on the OS the change affects",
+        }
+    }
 }
 
 pub fn plan(changes: &[Change], programs: &[Program]) -> Plan {
@@ -317,6 +363,7 @@ pub fn plan(changes: &[Change], programs: &[Program]) -> Plan {
     for change in changes {
         let rule = rule(&change.path, programs);
         plan.mac |= rule.mac || change.mac_gated;
+        plan.linux |= change.linux_gated;
         plan.app |= rule.app;
         plan.licenses |= rule.licenses;
         plan.checker |= rule.checker;
@@ -396,6 +443,9 @@ pub fn checks(plan: &Plan, host: Host) -> Vec<Check> {
     if plan.mac && host.os != "macos" {
         checks.push(check("macos", Some("a Mac"), &[CLIPPY, CLIPPY_TESTS, TEST]));
     }
+    if plan.linux && host.os != "linux" {
+        checks.push(check("linux", Some("Linux; CI runs it"), &[CLIPPY, TEST]));
+    }
     if plan.checker {
         checks.push(check(
             "rules",
@@ -428,6 +478,7 @@ pub fn checks(plan: &Plan, host: Host) -> Vec<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     const MAC: Host = Host {
         os: "macos",
@@ -443,7 +494,7 @@ mod tests {
     };
 
     fn programs() -> Vec<Program> {
-        crate::programs(&crate::repo()).unwrap()
+        crate::programs(&crate::repo(Path::new(".")).unwrap()).unwrap()
     }
 
     fn plan_for(paths: &[&str]) -> Plan {
@@ -452,6 +503,7 @@ mod tests {
             .map(|path| Change {
                 path: (*path).to_owned(),
                 mac_gated: false,
+                linux_gated: false,
             })
             .collect();
         plan(&changes, &programs())
@@ -495,16 +547,79 @@ mod tests {
     #[test]
     fn a_shell_change_runs_its_areas_window_tests() {
         assert_eq!(
-            windows(&["crates/shell/src/macos/passwords.rs"]),
+            windows(&["crates/shell/src/macos/settings/passwords.rs"]),
             ["login_fill", "passwords"]
         );
-        assert!(windows(&["crates/shell/src/macos/menu_bar.rs"]).is_empty());
+        assert!(windows(&["crates/shell/src/macos/theme.rs"]).is_empty());
         let risky = windows(&["crates/shell/src/macos.rs"]);
         assert_eq!(risky.len(), 11);
         assert_eq!(windows(&["crates/shell/src/new_file.rs"]), risky);
         assert_eq!(windows(&["crates/engine-webkit/src/page.rs"]), risky);
         assert_eq!(windows(&["crates/protocol/src/lib.rs"]), risky);
-        assert!(plan_for(&["crates/shell/src/macos/menu_bar.rs"]).mac);
+        assert!(plan_for(&["crates/shell/src/macos/theme.rs"]).mac);
+    }
+
+    #[test]
+    fn a_file_runs_every_program_that_asserts_it() {
+        for (path, program) in [
+            ("crates/shell/src/macos/settings.rs", "passwords"),
+            ("crates/shell/src/macos/settings.rs", "profile_store"),
+            ("crates/shell/src/settings.rs", "page_view"),
+            ("crates/shell/src/macos/save_offer.rs", "page_view"),
+            ("crates/shell/src/macos/pairing.rs", "login_fill"),
+            ("crates/shell/src/macos/watch.rs", "sessions"),
+            ("crates/shell/src/macos/menu_bar.rs", "spaces"),
+            ("crates/shell/src/macos/notify.rs", "sessions"),
+            ("crates/shell/src/macos/last_look.rs", "tab_sleep"),
+            ("crates/service/src/journal.rs", "login_fill"),
+            ("crates/service/src/history.rs", "embedded_view"),
+            ("crates/service/src/marks.rs", "sessions"),
+            ("crates/protocol/src/settings.rs", "page_view"),
+            ("crates/import/src/lib.rs", "profile_store"),
+            ("crates/cursor/src/lib.rs", "sessions"),
+        ] {
+            assert!(
+                windows(&[path]).iter().any(|p| p == program),
+                "{path} does not run {program}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_mapping_names_real_files_and_every_risky_program() {
+        for program in RISKY.concat() {
+            assert!(ASSERTS.iter().any(|(p, _)| *p == program), "{program}");
+        }
+        let crates = crate::repo(Path::new(".")).unwrap().join("crates");
+        let asserted = ASSERTS.iter().flat_map(|(_, f)| f.split_whitespace());
+        for source in asserted.chain(NO_AREA.split_whitespace()) {
+            let (krate, file) = source.split_once('/').unwrap();
+            assert!(
+                crates.join(krate).join("src").join(file).is_file(),
+                "{source}"
+            );
+        }
+        for (program, files) in ASSERTS {
+            for source in files.split_whitespace() {
+                let (krate, file) = source.split_once('/').unwrap();
+                let path = format!("crates/{krate}/src/{file}");
+                assert!(windows(&[&path]).iter().any(|p| p == program), "{path}");
+                assert!(!NO_AREA.split_whitespace().any(|f| f == source), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn linux_only_code_changed_on_a_mac_is_still_required_on_linux() {
+        let change = Change {
+            path: "crates/sdk/src/unit.rs".to_owned(),
+            mac_gated: true,
+            linux_gated: true,
+        };
+        let plan = plan(&[change], &programs());
+        assert_eq!(split(&plan, MAC).1, ["linux"]);
+        assert_eq!(split(&plan, LINUX).1, ["macos"]);
+        assert_eq!(plan.affected(), "on macOS and Linux");
     }
 
     #[test]
@@ -540,7 +655,10 @@ mod tests {
     #[test]
     fn deletions_and_both_ends_of_a_rename_count() {
         // A deleted file of a risky area, and a file renamed into the docs.
-        let plan = plan_for(&["crates/shell/src/logins.rs", "crates/shell/NOTES.md"]);
+        let plan = plan_for(&[
+            "crates/shell/src/macos/settings/passwords.rs",
+            "crates/shell/NOTES.md",
+        ]);
         assert_eq!(
             plan.windows.into_iter().collect::<Vec<_>>(),
             ["login_fill", "passwords"]
@@ -554,6 +672,7 @@ mod tests {
         let change = Change {
             path: "crates/engine-chromium/src/stats.rs".to_owned(),
             mac_gated: true,
+            linux_gated: false,
         };
         let plan = plan(&[change], &programs());
         assert_eq!(

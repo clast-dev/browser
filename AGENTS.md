@@ -25,8 +25,9 @@ The change decides the checks. Before a PR, run:
 cargo run -q --manifest-path scripts/check/Cargo.toml   # -- --print only lists them
 ```
 
-It reads the diff against `origin/main`, uncommitted files included, and runs
-what this host can:
+It reads the diff against `origin/main`, staged and uncommitted files included,
+and runs what this host can. A changed file with Linux-only code also lists
+`linux` on other hosts; Linux CI runs it.
 
 - Every change: format, lint and the tests that need no window (plain
   `cargo test --locked`, which downloads the pinned Chromium on first run, see

@@ -12,7 +12,8 @@ use rules::{Change, Check, Host, Program};
 const HELP: &str = "\
 Prints the checks the current change needs and runs the ones this host can.
 The change is every file that differs from the merge base with --base,
-including uncommitted and untracked files.
+including staged, uncommitted and untracked files. The repository is the one
+you run it in.
 
 Usage:
   cargo run -q --manifest-path scripts/check/Cargo.toml -- [options]
@@ -30,7 +31,7 @@ same name as a program runs too.
 Exit status:
   0  every automated check passed (or --print)
   1  a check failed
-  2  wrong arguments, or git could not read the change
+  2  wrong arguments, not this repository, or git could not read the change
   3  nothing failed, but a required check could not run on this host
 
 A \"manual\" line is yours to do. This command never marks it as passed.
@@ -43,9 +44,18 @@ Examples:
   cargo run -q --manifest-path scripts/check/Cargo.toml -- window page_view
 ";
 
-/// The checkout this command was built from.
-fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+/// The checkout `from` is in. The one this binary was built from may differ.
+fn repo(from: &Path) -> Result<PathBuf, String> {
+    let top = PathBuf::from(git(from, &["rev-parse", "--show-toplevel"])?.trim_end());
+    let manifest = std::fs::read_to_string(top.join("scripts/check/Cargo.toml"));
+    if manifest.is_ok_and(|m| m.contains("name = \"clast-browser-check\"")) {
+        Ok(top)
+    } else {
+        Err(format!(
+            "{} is not the clast browser repository",
+            top.display()
+        ))
+    }
 }
 
 /// The test programs that take the desktop lock: each includes
@@ -91,7 +101,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// Every path that differs between the merge base with `base` and the working
-/// tree, plus untracked files. Without rename detection, a rename is a
+/// tree or the index, plus untracked files. Without rename detection, a rename is a
 /// deleted and an added path, so both ends count.
 fn changes(repo: &Path, base: &str) -> Result<Vec<Change>, String> {
     let from = git(repo, &["merge-base", base, "HEAD"]).map_err(|e| {
@@ -102,21 +112,40 @@ fn changes(repo: &Path, base: &str) -> Result<Vec<Change>, String> {
     })?;
     let from = from.trim();
     let diff = git(repo, &["diff", "--no-renames", "--name-only", "-z", from])?;
+    let staged = git(
+        repo,
+        &[
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            from,
+        ],
+    )?;
     let untracked = git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    let paths: BTreeSet<&str> = diff
-        .split('\0')
-        .chain(untracked.split('\0'))
+    let paths: BTreeSet<&str> = [&diff, &staged, &untracked]
+        .into_iter()
+        .flat_map(|list| list.split('\0'))
         .filter(|p| !p.is_empty())
         .collect();
-    let gated = |text: String| text.contains("target_os = \"macos\"");
     Ok(paths
         .into_iter()
-        .map(|path| Change {
-            path: path.to_owned(),
-            mac_gated: path.ends_with(".rs")
-                && !path.starts_with("scripts/")
-                && (std::fs::read_to_string(repo.join(path)).is_ok_and(gated)
-                    || git(repo, &["show", &format!("{from}:{path}")]).is_ok_and(gated)),
+        .map(|path| {
+            // The file in the working tree, the index and the base.
+            let mut texts = Vec::new();
+            if path.ends_with(".rs") && !path.starts_with("scripts/") {
+                texts.extend(std::fs::read_to_string(repo.join(path)).ok());
+                for rev in ["", from] {
+                    texts.extend(git(repo, &["show", &format!("{rev}:{path}")]).ok());
+                }
+            }
+            let has = |gate: &str| texts.iter().any(|t| t.contains(gate));
+            Change {
+                path: path.to_owned(),
+                mac_gated: has("target_os = \"macos\""),
+                linux_gated: has("target_os = \"linux\"") || has("not(target_os = \"macos\")"),
+            }
         })
         .collect())
 }
@@ -240,7 +269,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Option<Args>, String> {
 }
 
 fn check_change(args: Args) -> Result<ExitCode, String> {
-    let repo = repo();
+    let repo = repo(Path::new("."))?;
     let programs = programs(&repo).map_err(|e| format!("cannot read the tests: {e}"))?;
     let host = Host {
         os: std::env::consts::OS,
@@ -269,11 +298,7 @@ fn check_change(args: Args) -> Result<ExitCode, String> {
         for (path, why) in &plan.files {
             println!("  {path}  [{why}]");
         }
-        let app = plan.app.then_some(if plan.mac {
-            "on macOS"
-        } else {
-            "on the OS the change affects"
-        });
+        let app = plan.app.then_some(plan.affected());
         (rules::checks(&plan, host), app)
     };
     println!("Required on this host ({}):", host.os);
@@ -309,6 +334,10 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    fn root() -> PathBuf {
+        repo(Path::new(".")).unwrap()
+    }
+
     /// The `[[test]]` targets of `manifest` with `test = false`.
     fn untested(manifest: &str) -> Vec<String> {
         manifest
@@ -328,9 +357,9 @@ mod tests {
     /// Plain `cargo test` must never take the desktop lock.
     #[test]
     fn exactly_the_window_programs_are_left_out_of_cargo_test() {
-        let programs = programs(&repo()).unwrap();
+        let programs = programs(&root()).unwrap();
         assert!(!programs.is_empty());
-        for krate in std::fs::read_dir(repo().join("crates")).unwrap() {
+        for krate in std::fs::read_dir(root().join("crates")).unwrap() {
             let krate = krate.unwrap();
             let name = krate.file_name().to_string_lossy().into_owned();
             let manifest = std::fs::read_to_string(krate.path().join("Cargo.toml")).unwrap();
@@ -348,7 +377,7 @@ mod tests {
     /// The lock reaches a test only through a program the rules find.
     #[test]
     fn only_window_programs_include_the_desktop_lock() {
-        let mut dirs = vec![repo().join("crates"), repo().join("bench")];
+        let mut dirs = vec![root().join("crates"), root().join("bench")];
         let mut including = 0;
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
@@ -364,7 +393,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(including, programs(&repo()).unwrap().len());
+        assert_eq!(including, programs(&root()).unwrap().len());
     }
 
     #[test]
@@ -402,9 +431,14 @@ mod tests {
         plumb(&["mv", "old.rs", "new.rs"]);
         write("edited.rs", "fn b() {}\n");
         write("untracked.rs", "fn u() {}\n");
+        // Staged, then restored in the working tree.
+        write("same.rs", "#[cfg(target_os = \"linux\")]\nfn f() {}\n");
+        plumb(&["add", "same.rs"]);
+        write("same.rs", "fn same() {}\n");
 
         let found = changes(&dir, "HEAD").unwrap();
         let paths: Vec<_> = found.iter().map(|c| (&*c.path, c.mac_gated)).collect();
+        let linux: Vec<_> = found.iter().filter(|c| c.linux_gated).collect();
         assert_eq!(
             paths,
             [
@@ -412,11 +446,28 @@ mod tests {
                 ("gone.rs", true),
                 ("new.rs", false),
                 ("old.rs", false),
+                ("same.rs", false),
                 ("untracked.rs", false),
             ]
         );
+        assert_eq!(linux.len(), 1, "{linux:?}");
         assert!(changes(&dir, "no-such-ref").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The checkout the command runs in, not the one it was built from.
+    #[test]
+    fn the_repository_comes_from_the_invocation_directory() {
+        let other = std::env::temp_dir().join(format!("clast-check-repo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&other);
+        let inside = other.join("scripts/check");
+        std::fs::create_dir_all(&inside).unwrap();
+        git(&other, &["init", "-q"]).unwrap();
+        assert!(repo(&other).is_err(), "not this repository");
+        std::fs::copy("Cargo.toml", inside.join("Cargo.toml")).unwrap();
+        let found = repo(&inside).unwrap().canonicalize().unwrap();
+        assert_eq!(found, other.canonicalize().unwrap());
+        std::fs::remove_dir_all(&other).unwrap();
     }
 
     #[test]
