@@ -3576,7 +3576,11 @@ impl<E: Engine> Service<E> {
                 match (&gesture, &pointed) {
                     // A refused or failed press left the button up.
                     (Gesture::Down { .. }, Err(_)) => entry.holds.forget_button(&client),
-                    (Gesture::Up { .. }, Ok(())) => entry.holds.forget_button(&client),
+                    // An up that opened a dialog ran: the engine released the
+                    // button, or does once the dialog is gone.
+                    (Gesture::Up { .. }, Ok(()) | Err(Failure::Opened(_))) => {
+                        entry.holds.forget_button(&client)
+                    }
                     (
                         Gesture::Move { .. } | Gesture::Up { .. } | Gesture::Wheel { .. },
                         Err(Failure::Error(ErrorBody {
