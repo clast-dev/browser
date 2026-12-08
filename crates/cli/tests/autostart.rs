@@ -13,16 +13,15 @@ use tokio::time::{Instant, sleep};
 
 #[path = "../../../tests/support/build_daemon.rs"]
 mod build;
+#[path = "../../../tests/support/service_state.rs"]
+mod service_state;
+use service_state::StateDir;
 
 /// Exits on its own soon after the test stops using it.
 const SETTINGS: &str = "[service]\nexit_idle_after = \"2s\"\n";
 
-fn state_dir() -> tempfile::TempDir {
-    // Unix socket paths are short; keep the temp dir out of long TMPDIRs.
-    let dir = tempfile::Builder::new()
-        .prefix("cb925")
-        .tempdir_in("/tmp")
-        .unwrap();
+fn state_dir() -> StateDir {
+    let dir = StateDir::new("cb925");
     std::fs::write(dir.path().join("settings.toml"), SETTINGS).unwrap();
     dir
 }

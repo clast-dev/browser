@@ -15,18 +15,17 @@ use tokio::time::{Instant, sleep};
 
 #[path = "../../../tests/support/build_daemon.rs"]
 mod build;
+#[path = "../../../tests/support/service_state.rs"]
+mod service_state;
+use service_state::StateDir;
 
 const CLI: &str = env!("CARGO_BIN_EXE_clast-browser");
 
 /// Exits soon after the test stops using it.
 const SETTINGS: &str = "[service]\nexit_idle_after = \"2s\"\n";
 
-fn state_dir() -> tempfile::TempDir {
-    // Unix socket paths are short; keep the temp dir out of long TMPDIRs.
-    let dir = tempfile::Builder::new()
-        .prefix("cb933")
-        .tempdir_in("/tmp")
-        .unwrap();
+fn state_dir() -> StateDir {
+    let dir = StateDir::new("cb933");
     std::fs::write(dir.path().join("settings.toml"), SETTINGS).unwrap();
     dir
 }
