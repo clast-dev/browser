@@ -12,6 +12,8 @@
 //! changing or something covers this one; `unthrottle` switches that off.
 //! `docs/view-hosting.md` ("Hidden WebKit tabs") has the measurements.
 
+use std::cell::RefCell;
+
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
@@ -20,14 +22,27 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-/// The window parked views live in. Dropping it closes the window, and the
-/// views it still holds go back to being hidden.
+/// The windows parked views live in. Dropping it closes them, and the views
+/// they still hold go back to being hidden.
+///
+/// Each view has a window of its own: a page that focuses a field makes its
+/// view the window's first responder, and WebKit clears the text selection
+/// of the view that was. Two agents typing at once would lose each other's
+/// caret.
 pub struct Backstage {
-    window: Retained<NSWindow>,
+    mtm: MainThreadMarker,
+    windows: RefCell<Vec<Retained<NSWindow>>>,
 }
 
 impl Backstage {
     pub fn new(mtm: MainThreadMarker) -> Self {
+        Self {
+            mtm,
+            windows: RefCell::default(),
+        }
+    }
+
+    fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
         let frame = NSRect::new(NSPoint::ZERO, NSSize::new(1.0, 1.0));
         // SAFETY: this is the AppKit thread; `Retained` owns the window, so
         // AppKit must not release it on close. A borderless window never
@@ -57,7 +72,7 @@ impl Backstage {
         // Ordering in without making the window key leaves the frontmost
         // app as it is.
         window.orderFrontRegardless();
-        Self { window }
+        window
     }
 
     /// Moves `view` here, sized `size` so the page lays out as it would in
@@ -65,19 +80,44 @@ impl Backstage {
     pub fn park(&self, view: &NSView, size: NSSize) {
         view.removeFromSuperview();
         view.setFrame(NSRect::new(NSPoint::ZERO, size));
-        if let Some(content) = self.window.contentView() {
+        let mut windows = self.windows.borrow_mut();
+        // Views that closed or were mounted elsewhere left theirs empty: one
+        // is used again, the others go.
+        let mut free = None;
+        windows.retain(|window| {
+            let used = window
+                .contentView()
+                .is_some_and(|c| !c.subviews().is_empty());
+            if !used && free.is_some() {
+                window.close();
+                return false;
+            }
+            if !used {
+                free = Some(window.clone());
+            }
+            true
+        });
+        let window = free.unwrap_or_else(|| {
+            let window = Self::window(self.mtm);
+            windows.push(window.clone());
+            window
+        });
+        if let Some(content) = window.contentView() {
             content.addSubview(view);
         }
     }
 
     /// Whether `view` is parked here.
     pub fn holds(&self, view: &NSView) -> bool {
-        view.window().as_deref() == Some(&*self.window)
+        let window = view.window();
+        window.is_some_and(|window| self.windows.borrow().contains(&window))
     }
 }
 
 impl Drop for Backstage {
     fn drop(&mut self) {
-        self.window.close();
+        for window in self.windows.get_mut() {
+            window.close();
+        }
     }
 }
