@@ -163,7 +163,7 @@ async fn store_deleted(ours: &str) {
 /// Held by each test that creates a WebKit workspace, so one test's new
 /// store is the only one that appears while it runs, also from tests in
 /// other checkouts.
-async fn only_store_user() -> (Option<std::fs::File>, tokio::sync::MutexGuard<'static, ()>) {
+async fn only_store_user() -> (window_lock::Desktop, tokio::sync::MutexGuard<'static, ()>) {
     static STORES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let here = STORES.lock().await;
     let everywhere = tokio::task::spawn_blocking(window_lock::acquire);
