@@ -793,14 +793,19 @@
 			return;
 		const style = getComputedStyle(node);
 		if (style.display === 'none' || style.contentVisibility === 'hidden') return;
-		const role = style.visibility === 'visible' ? roleOf(node) : '';
+		const shown = style.visibility === 'visible';
+		// Only the attribute counts: links and images are draggable without it.
+		const draggable = shown && node.getAttribute('draggable')?.toLowerCase() === 'true';
+		// A plain one is a group, as in Chromium's accessibility tree.
+		const role = (shown && roleOf(node)) || (draggable ? 'group' : '');
 		const name = role ? nameOf(node, role) : '';
 		if (role) {
 			const disabled = node.matches(':disabled') || node.getAttribute('aria-disabled') === 'true';
 			const checked =
 				node.checked === true || /^(true|mixed)$/.test(node.getAttribute('aria-checked') ?? '');
 			let suffix = (checked ? ' [checked]' : '') + (disabled ? ' [disabled]' : '');
-			if (interactive.has(role) && !disabled) {
+			if (draggable) suffix += ' [draggable]';
+			if ((interactive.has(role) || draggable) && !disabled) {
 				const candidate = issued < maxNewRefs ? firstRef + issued : null;
 				const ref = register(node, candidate);
 				if (ref === candidate && ref !== null) issued++;
@@ -822,7 +827,7 @@
 				depth + Number(Boolean(role)),
 				name || parentName,
 				nesting + 1,
-				style.visibility === 'visible'
+				shown
 			);
 		}
 	}

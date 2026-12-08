@@ -664,6 +664,11 @@ agent can act on carry a ref:
   - button "Add one" [ref=e1]
 ```
 
+An element with `draggable="true"` is marked `[draggable]` and carries a ref
+whatever its role; one without a role shows as a `group`. On Chromium, one the
+accessibility tree leaves out (`role="none"`, an image with an empty `alt`, an
+`<a>` without `href`) has no line.
+
 Refs belong to one page revision. A click moves the pointer onto the element,
 then checks, in an isolated world the page cannot patch, that the element is
 still attached and is what the pointer hits. If not, it fails (`stale_ref` or

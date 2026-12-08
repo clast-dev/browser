@@ -18,7 +18,7 @@ mod snapshot;
 mod stats;
 mod trace;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -138,6 +138,15 @@ const VISIBLE_CHECK: &str = "function () {
 const CONNECTED_CHECK: &str = "function () {
     return this.isConnected ? 'connected' : 'detached';
 }";
+
+/// Evaluated in an isolated world: whether the document or an open shadow
+/// root in it has an element with `draggable="true"`.
+const ANY_DRAGGABLE: &str = "(() => {
+    const any = (root) =>
+        root.querySelector('[draggable=true i]') !== null ||
+        [...root.querySelectorAll('*')].some((e) => e.shadowRoot && any(e.shadowRoot));
+    return any(document);
+})()";
 
 /// Run on a field in an isolated world before fill focuses it: marks a
 /// password field, so that a focus handler that shows the password as text
@@ -2502,13 +2511,15 @@ impl Shared {
         let tree = self
             .call(&tab, "Accessibility.getFullAXTree", json!({}))
             .await?;
-        // A navigation between the two calls would pair refs with the wrong
+        let draggable = self.draggable_elements(&tab).await;
+        // A navigation between these calls would pair refs with the wrong
         // document; refuse rather than hand out refs that point nowhere.
         if tab.revision.get() != revision {
             return Err(EngineError::Engine(
                 "page navigated during snapshot; retry".into(),
             ));
         }
+        let draggable = draggable?;
         let nodes = tree
             .get("nodes")
             .and_then(Value::as_array)
@@ -2517,7 +2528,9 @@ impl Shared {
         let rendered = {
             let mut refs = tab.refs.lock().await;
             refs.enter(revision);
-            snapshot::render_from(nodes, root.map(|(_, b)| b), |backend| refs.assign(backend))
+            snapshot::render_from(nodes, root.map(|(_, b)| b), &draggable, |backend| {
+                refs.assign(backend)
+            })
         };
         let text = match (rendered, root) {
             (Some(text), _) => text,
@@ -2550,6 +2563,37 @@ impl Shared {
             text,
             revision,
         })
+    }
+
+    /// The backend node ids of the page's elements with `draggable="true"`.
+    async fn draggable_elements(&self, tab: &Tab) -> Result<HashSet<i64>> {
+        // The DOM snapshot is megabytes on a long page, so a page without
+        // such an element skips it. When the check fails, take it.
+        let any = async {
+            let context = self.isolated_world(tab).await?;
+            self.call(
+                tab,
+                "Runtime.evaluate",
+                json!({ "expression": ANY_DRAGGABLE, "contextId": context, "returnByValue": true }),
+            )
+            .await
+        }
+        .await;
+        match any {
+            Ok(reply) if reply.pointer("/result/value") == Some(&Value::Bool(false)) => {
+                return Ok(HashSet::new());
+            }
+            Ok(_) => {}
+            Err(_) => self.forget_world(tab).await,
+        }
+        let dom = self
+            .call(
+                tab,
+                "DOMSnapshot.captureSnapshot",
+                json!({ "computedStyles": [] }),
+            )
+            .await?;
+        Ok(snapshot::draggable_in(&dom))
     }
 
     /// Backend node id for `r`, checked against the tab's current revision.

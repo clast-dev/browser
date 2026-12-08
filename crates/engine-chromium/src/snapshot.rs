@@ -2,7 +2,7 @@
 //! compact indented lines, `- role "name" [ref=eN]`. Only elements an agent can
 //! act on get a ref. Single frame for now: iframe contents are not walked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -44,6 +44,7 @@ struct Node<'a> {
     name: &'a str,
     value: Option<String>,
     ignored: bool,
+    draggable: bool,
     backend: Option<i64>,
     children: Vec<&'a str>,
     props: Vec<(&'a str, &'a Value)>,
@@ -51,12 +52,14 @@ struct Node<'a> {
 
 /// Renders `nodes` (the `nodes` array of `getFullAXTree`), calling `assign`
 /// with the backend DOM node id of every actionable element to get its ref.
-/// With `root`, from the node of that DOM element down instead of the
+/// An element in `draggable` ([`draggable_in`]) is actionable whatever its
+/// role. With `root`, from the node of that DOM element down instead of the
 /// document. `None` when no node of the tree belongs to the element, or the
 /// tree is empty.
 pub fn render_from(
     nodes: &[Value],
     root: Option<i64>,
+    draggable: &HashSet<i64>,
     mut assign: impl FnMut(i64) -> String,
 ) -> Option<String> {
     let mut by_id: HashMap<&str, Node> = HashMap::new();
@@ -66,6 +69,7 @@ pub fn render_from(
             continue;
         };
         first.get_or_insert(id);
+        let backend = n.get("backendDOMNodeId").and_then(Value::as_i64);
         by_id.insert(
             id,
             Node {
@@ -77,7 +81,8 @@ pub fn render_from(
                     _ => None,
                 }),
                 ignored: n.get("ignored").and_then(Value::as_bool).unwrap_or(false),
-                backend: n.get("backendDOMNodeId").and_then(Value::as_i64),
+                draggable: backend.is_some_and(|b| draggable.contains(&b)),
+                backend,
                 children: n
                     .get("childIds")
                     .and_then(Value::as_array)
@@ -110,6 +115,36 @@ pub fn render_from(
     Some(out)
 }
 
+/// The backend DOM node ids of the elements with `draggable="true"` in a
+/// `DOMSnapshot.captureSnapshot` reply. The accessibility tree does not say
+/// which elements are draggable.
+pub fn draggable_in(dom: &Value) -> HashSet<i64> {
+    fn array<'a>(v: &'a Value, path: &str) -> &'a [Value] {
+        v.pointer(path)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+    let strings = array(dom, "/strings");
+    let string = |index: &Value| strings.get(index.as_u64()? as usize)?.as_str();
+    // Name and value indices into `strings`, alternating.
+    let draggable = |attributes: &Value| {
+        array(attributes, "").chunks_exact(2).any(|pair| {
+            string(&pair[0]) == Some("draggable")
+                && string(&pair[1]).is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        })
+    };
+    array(dom, "/documents")
+        .iter()
+        .flat_map(|document| {
+            let ids = array(document, "/nodes/backendNodeId");
+            ids.iter().zip(array(document, "/nodes/attributes"))
+        })
+        .filter(|(_, attributes)| draggable(attributes))
+        .filter_map(|(id, _)| id.as_i64())
+        .collect()
+}
+
 fn walk(
     nodes: &HashMap<&str, Node>,
     id: &str,
@@ -120,7 +155,7 @@ fn walk(
 ) {
     let Some(node) = nodes.get(id) else { return };
     let lifted = node.ignored || TRANSPARENT.contains(&node.role);
-    if lifted {
+    if lifted && !node.draggable {
         for c in &node.children {
             walk(nodes, c, depth, parent_name, assign, out);
         }
@@ -135,6 +170,8 @@ fn walk(
     }
 
     let role = match node.role {
+        // What Chromium itself calls a draggable <div>; a <span> has no role.
+        _ if lifted => "group",
         "RootWebArea" => "document",
         // A <summary>: it toggles its <details> when clicked, and the WebKit
         // engine shows it as a button too (#920).
@@ -152,7 +189,10 @@ fn walk(
             _ => {}
         }
     }
-    if INTERACTIVE.contains(&role)
+    if node.draggable {
+        attrs.push_str(" [draggable]");
+    }
+    if (INTERACTIVE.contains(&role) || node.draggable)
         && let Some(backend) = node.backend
     {
         attrs.push_str(&format!(" [ref={}]", assign(backend)));
@@ -198,7 +238,7 @@ mod tests {
     use serde_json::json;
 
     fn render(nodes: &[Value], assign: impl FnMut(i64) -> String) -> String {
-        render_from(nodes, None, assign).unwrap()
+        render_from(nodes, None, &HashSet::new(), assign).unwrap()
     }
 
     #[test]
@@ -209,11 +249,12 @@ mod tests {
             json!({"nodeId":"3","role":{"value":"button"},"name":{"value":"Send"},"backendDOMNodeId":30}),
             json!({"nodeId":"4","role":{"value":"link"},"name":{"value":"Away"},"backendDOMNodeId":40}),
         ];
+        let from = |root| render_from(&nodes, Some(root), &HashSet::new(), |b| format!("e{b}"));
         assert_eq!(
-            render_from(&nodes, Some(20), |b| format!("e{b}")).unwrap(),
+            from(20).unwrap(),
             "- form \"Order\"\n  - button \"Send\" [ref=e30]\n"
         );
-        assert_eq!(render_from(&nodes, Some(99), |b| format!("e{b}")), None);
+        assert_eq!(from(99), None);
     }
 
     #[test]
@@ -247,6 +288,40 @@ mod tests {
         assert_eq!(
             render(&nodes, |b| format!("e{b}")),
             "- document\n  - button \"More\" [expanded=false] [ref=e7]\n"
+        );
+    }
+
+    #[test]
+    fn a_draggable_element_gets_a_line_and_a_ref_whatever_its_role() {
+        let dom = json!({
+            "strings": ["draggable", "true", "TRUE", "false", "title"],
+            "documents": [{ "nodes": {
+                "backendNodeId": [1, 2, 3, 4, 5, 6],
+                "attributes": [[], [0, 1], [4, 1, 0, 2], [0, 3], [4, 1], [0, 1]],
+            }}],
+        });
+        let draggable = draggable_in(&dom);
+        assert_eq!(draggable, HashSet::from([2, 3, 6]));
+        let nodes = vec![
+            json!({"nodeId":"1","role":{"value":"RootWebArea"},"name":{"value":""},"childIds":["2","3","4","6"]}),
+            json!({"nodeId":"2","role":{"value":"group"},"name":{"value":""},"childIds":["5"],"backendDOMNodeId":2}),
+            json!({"nodeId":"5","role":{"value":"StaticText"},"name":{"value":"A"}}),
+            json!({"nodeId":"3","role":{"value":"none"},"ignored":true,"backendDOMNodeId":3}),
+            json!({"nodeId":"4","role":{"value":"group"},"name":{"value":""},"backendDOMNodeId":4}),
+            json!({"nodeId":"6","role":{"value":"link"},"name":{"value":"Card"},"backendDOMNodeId":6}),
+        ];
+        let text = render_from(&nodes, None, &draggable, |b| format!("e{b}")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "- document",
+                "  - group [draggable] [ref=e2]",
+                "    - text \"A\"",
+                "  - group [draggable] [ref=e3]",
+                "  - group",
+                "  - link \"Card\" [draggable] [ref=e6]",
+            ]
         );
     }
 

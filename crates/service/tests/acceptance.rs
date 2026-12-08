@@ -4430,6 +4430,34 @@ async fn a_scoped_snapshot_returns_part_of_the_page_and_counts_the_rest() {
 }
 
 #[tokio::test]
+async fn a_draggable_element_is_interactive_and_starts_a_drag_through_its_ref() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/drag.html")))
+        .await
+        .unwrap();
+    let scope = SnapshotScope {
+        interactive: true,
+        ..Default::default()
+    };
+    let controls = ws.snapshot_scoped(&tab, scope).await.unwrap();
+    let text = &controls.content.text;
+    let card = ref_of(text, "group [draggable]");
+    assert_eq!(*text, format!("- group [draggable] [ref={card}]\n"));
+
+    let drag = Gesture::Drag {
+        path: vec![[0.2, 0.5], [0.8, 0.5]],
+    };
+    ws.pointer(&tab, &card, drag, Origin::Content, Unit::Frac)
+        .await
+        .unwrap();
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains("mousedown:a dragstart:a"), "{page}");
+}
+
+#[tokio::test]
 async fn a_removed_root_is_stale_and_a_hidden_one_is_empty() {
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.workspace().await;

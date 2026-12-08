@@ -152,6 +152,31 @@ const FIXTURES: &[Fixture] = &[
         ],
     },
     Fixture {
+        file: "draggable",
+        actionable: &[
+            act("group", "", "plain"),
+            act("group", "Card", "card"),
+            act("group", "", "inline"),
+            act("listitem", "", "item"),
+            act("link", "Moved link", "moved"),
+            act("group", "Shadow card", "shadow"),
+            act("link", "Default link", "link"),
+        ],
+        structure: &[
+            "group [draggable] [ref=",
+            r#"group "Card" [draggable] [ref="#,
+            r#"link "Moved link" [draggable] [ref="#,
+            r#"group "Shadow card" [draggable] [ref="#,
+            r#"link "Default link" [ref="#,
+        ],
+        hidden: &[
+            r#""Default image" [draggable]"#,
+            "Hidden card",
+            "Aria hidden card",
+        ],
+        edits: &[],
+    },
+    Fixture {
         file: "iframe",
         actionable: &[act("button", "Top", "top"), act("button", "Below", "below")],
         structure: &[],
