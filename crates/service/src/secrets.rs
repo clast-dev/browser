@@ -21,6 +21,13 @@ const EVENT_GRACE: Duration = Duration::from_secs(2);
 /// ends. Shorter, it would take letters off ordinary text.
 const MIN_CUT: usize = 4;
 
+/// The shortest password field value that is redacted in any text. Shorter,
+/// it would take letters off ordinary text: see [`crate::traffic::finish`].
+const MIN_PASSWORD: usize = 4;
+
+/// How deep JSON in JSON strings is decoded to look for a value.
+const MAX_NESTED: usize = 4;
+
 /// The values one workflow's results must not show, longest first, so a
 /// value containing another is replaced whole. Each value is also matched
 /// as snapshots render it: with whitespace runs collapsed and trimmed, and
@@ -71,6 +78,7 @@ impl Redactor {
         let work = Work::for_text(s.len());
         let mut spans = self.plain(s, &work);
         spans.extend(self.encoded(s, &work));
+        spans.extend(self.escaped(s, &work));
         if work.exhausted() {
             // Text that keeps repeating the start of a value: rather than
             // match it for seconds, none of it is shown.
@@ -143,6 +151,46 @@ impl Redactor {
         spans
     }
 
+    /// The values with the JSON escapes that are optional, as some servers
+    /// and scripts write them (`é`, `\/`): each string literal that has
+    /// one is decoded, as often as it is nested, and is replaced whole if
+    /// that shows a value the literal itself does not.
+    fn escaped(&self, s: &str, work: &Work) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        if !s.contains("\\u") && !s.contains("\\/") {
+            return spans;
+        }
+        let (mut start, mut slashes) = (0, 0);
+        for (i, c) in s.bytes().chain(*b"\"").enumerate() {
+            if c == b'\\' {
+                slashes += 1;
+                continue;
+            }
+            let ends = i == s.len() || (c == b'"' && slashes % 2 == 0);
+            slashes = 0;
+            if !ends {
+                continue;
+            }
+            let literal = &s[start..i];
+            if literal.contains("\\u") || literal.contains("\\/") {
+                let shown = self.plain(literal, work).len();
+                let mut decoded = literal.to_owned();
+                for _ in 0..MAX_NESTED {
+                    decoded = json_decode(&decoded);
+                    if self.plain(&decoded, work).len() > shown {
+                        spans.push((start, i));
+                        break;
+                    }
+                    if !decoded.contains('\\') {
+                        break;
+                    }
+                }
+            }
+            start = i + 1;
+        }
+        spans
+    }
+
     fn untrusted(&self, u: &mut Untrusted) {
         self.str(&mut u.origin);
         self.str(&mut u.text);
@@ -196,8 +244,8 @@ impl Redactor {
         }
     }
 
-    /// A console, network or response body reply: the tab keeps what a
-    /// workflow typed in it there, after the workflow.
+    /// A console, network, request or response body reply: the tab keeps
+    /// what a workflow typed in it there, after the workflow.
     fn diagnostics(&self, reply: &mut Reply) {
         match reply {
             Reply::Console(log) => log.messages.iter_mut().for_each(|m| {
@@ -209,6 +257,7 @@ impl Redactor {
                 r.failure.iter_mut().for_each(|f| self.str(f));
             }),
             Reply::ResponseBody(body) => body.text.iter_mut().for_each(|t| self.untrusted(t)),
+            Reply::RequestDetails(d) => crate::traffic::each_string(d, &mut |s| self.str(s)),
             _ => {}
         }
     }
@@ -341,6 +390,33 @@ pub(crate) fn percent_bytes(s: &str) -> impl Iterator<Item = (usize, u8)> + '_ {
     })
 }
 
+/// `s` with its JSON escapes decoded; anything else stays.
+fn json_decode(s: &str) -> String {
+    let mut units: Vec<u16> = Vec::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('\\') {
+        units.extend(rest[..at].encode_utf16());
+        rest = &rest[at + 1..];
+        let unit = rest
+            .strip_prefix('u')
+            .and_then(|hex| hex.get(..4))
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u16::from_str_radix(hex, 16).ok());
+        let (unit, len) = match (unit, rest.bytes().next()) {
+            (Some(unit), _) => (unit, 5),
+            (None, Some(b'n')) => (u16::from(b'\n'), 1),
+            (None, Some(b't')) => (u16::from(b'\t'), 1),
+            (None, Some(b'r')) => (u16::from(b'\r'), 1),
+            (None, Some(c @ (b'"' | b'\\' | b'/'))) => (u16::from(c), 1),
+            (None, _) => (u16::from(b'\\'), 0),
+        };
+        units.push(unit);
+        rest = &rest[len..];
+    }
+    units.extend(rest.encode_utf16());
+    String::from_utf16_lossy(&units)
+}
+
 /// `v` with whitespace runs made one space, and trimmed.
 pub(crate) fn norm(v: &str) -> String {
     v.split(is_js_space)
@@ -446,6 +522,21 @@ impl Tabs {
         let mut state = lock(&self.state);
         state.typed.clear();
         state.recording.clear();
+    }
+
+    /// Hides in a reply about `tab`'s traffic what workflows typed there and
+    /// what its password fields held, `passwords`. Returns those too short
+    /// to look for in any text.
+    pub(crate) fn hide(&self, tab: &str, passwords: Vec<String>, reply: &mut Reply) -> Vec<String> {
+        let (long, short): (Vec<_>, Vec<_>) = passwords
+            .into_iter()
+            .partition(|v| v.chars().nth(MIN_PASSWORD - 1).is_some());
+        let fields = Redactor::from_values(long.iter().map(String::as_str));
+        let typed = self.typed(tab);
+        if let Some(r) = Redactor::combined(fields.iter().chain(&typed).map(|r| &**r)) {
+            r.diagnostics(reply);
+        }
+        short
     }
 
     /// The values secret workflows typed in `tab`, for any answer about it
@@ -660,6 +751,24 @@ mod tests {
         r.str(&mut s);
         assert_eq!(s, before, "other encoded text stays");
         assert_eq!(percent_decode("%zz%4"), "%zz%4");
+    }
+
+    /// PHP and others escape `/` and non-ASCII letters, which JSON leaves
+    /// open; a body can be JSON in a JSON string.
+    #[test]
+    fn a_value_is_replaced_with_optional_json_escapes() {
+        let r = redactor(&["pä/ss😀1"]);
+        let inner = r#"{"a":"pä\/ss😀1","b":"stays"}"#;
+        let mut s = inner.to_owned();
+        r.str(&mut s);
+        assert_eq!(s, r#"{"a":"[secret]","b":"stays"}"#);
+        let mut s = serde_json::json!({ "body": inner, "c": "stays" }).to_string();
+        r.str(&mut s);
+        assert_eq!(s, r#"{"body":"[secret]","c":"stays"}"#);
+        let mut s = r#"{"u":"http:\/\/a\/","v":"ä \x"}"#.to_owned();
+        let before = s.clone();
+        r.str(&mut s);
+        assert_eq!(s, before, "other escaped text stays");
     }
 
     /// A recorded tab refuses secret workflows, and a running one refuses

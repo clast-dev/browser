@@ -71,11 +71,13 @@ mod notes;
 mod pairing;
 mod profile;
 mod receipts;
+mod redact;
 mod scope;
 mod secrets;
 mod sessions;
 mod signin;
 mod tab_lifecycle;
+mod traffic;
 mod uploads;
 mod webkit_host;
 mod workflow;
@@ -3574,11 +3576,11 @@ impl<E: Engine> Service<E> {
                 url_contains,
                 failed_only,
             } => {
-                let all = ws.network(&TabId(tab)).await.map_err(fail)?;
+                let tab = TabId(tab);
+                let all = ws.network(&tab).await.map_err(fail)?;
                 let requests = all
                     .entries
                     .into_iter()
-                    .filter(|r| url_contains.as_deref().is_none_or(|u| r.url.contains(u)))
                     .filter(|r| {
                         !failed_only || r.failure.is_some() || r.status.is_some_and(|s| s >= 400)
                     })
@@ -3592,33 +3594,75 @@ impl<E: Engine> Service<E> {
                         failure: r.failure,
                     })
                     .collect();
-                Ok(Reply::Network(NetworkLog {
+                let reply = Reply::Network(NetworkLog {
                     requests,
                     missed_events: all.missed_events,
-                }))
+                });
+                let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                let known = (&entry.events.tab_secrets, &*client_tab(tab.0, epoch));
+                let asked = traffic::Asked {
+                    url_contains,
+                    max_bytes: usize::MAX,
+                };
+                Ok(traffic::show(reply, known, passwords, &asked))
             }
             Op::ResponseBody {
                 tab,
                 request,
                 max_bytes,
             } => {
+                let tab = TabId(tab);
                 let max = max_bytes.unwrap_or(DEFAULT_BODY).min(MAX_BODY) as usize;
+                // Text is cut to `max` once its credentials are hidden.
                 let body = ws
-                    .response_body(&TabId(tab), &request, max)
+                    .response_body(&tab, &request, MAX_BODY as usize)
                     .await
                     .map_err(fail)?;
-                let (text, base64) = match body.content {
-                    BodyContent::Text(t) => (Some(self.untrusted(&body.url, t)), None),
-                    BodyContent::Binary(b) => (
-                        None,
-                        Some(base64::engine::general_purpose::STANDARD.encode(b)),
-                    ),
+                // Text the server gave a binary type is text, so that its
+                // credentials are hidden like any other's.
+                let content = match body.content {
+                    BodyContent::Text(t) => Ok(t),
+                    BodyContent::Binary(b) => traffic::plain_text(b),
                 };
-                Ok(Reply::ResponseBody(ResponseBody {
+                let mut truncated = body.truncated;
+                let (text, base64) = match content {
+                    Ok(text) => (Some(self.untrusted(&body.url, text)), None),
+                    Err(mut bytes) => {
+                        truncated |= bytes.len() > max;
+                        bytes.truncate(max);
+                        let base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                        (None, Some(base64))
+                    }
+                };
+                let reply = Reply::ResponseBody(ResponseBody {
                     text,
                     base64,
-                    truncated: body.truncated,
-                }))
+                    truncated,
+                });
+                let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                let known = (&entry.events.tab_secrets, &*client_tab(tab.0, epoch));
+                let asked = traffic::Asked {
+                    url_contains: None,
+                    max_bytes: max,
+                };
+                Ok(traffic::show(reply, known, passwords, &asked))
+            }
+            Op::RequestDetails {
+                tab,
+                request,
+                max_bytes,
+            } => {
+                let tab = TabId(tab);
+                let details = ws.request_details(&tab, &request).await.map_err(fail)?;
+                let details = traffic::details(request, self.nonce.clone(), details);
+                let reply = Reply::RequestDetails(Box::new(details));
+                let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                let known = (&entry.events.tab_secrets, &*client_tab(tab.0, epoch));
+                let asked = traffic::Asked {
+                    url_contains: None,
+                    max_bytes: max_bytes.unwrap_or(DEFAULT_BODY).min(MAX_BODY) as usize,
+                };
+                Ok(traffic::show(reply, known, passwords, &asked))
             }
             Op::PickStart { tab } => {
                 // The pick interrupts agent input like a takeover: the hold
@@ -7185,6 +7229,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Console { tab, .. }
         | Op::Network { tab, .. }
         | Op::ResponseBody { tab, .. }
+        | Op::RequestDetails { tab, .. }
         | Op::ChromiumTraceStart { tab }
         | Op::ChromiumTraceStop { tab }
         | Op::ChromiumRecordStart { tab }
@@ -7325,6 +7370,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Console { .. }
         | Op::Network { .. }
         | Op::ResponseBody { .. }
+        | Op::RequestDetails { .. }
         | Op::Evidence { .. }
         | Op::Subscribe
         | Op::Takeover { .. }
@@ -7436,6 +7482,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Screenshot { .. } => Capability::Screenshot,
         Op::Console { .. } => Capability::Console,
         Op::Network { .. } | Op::ResponseBody { .. } => Capability::Network,
+        Op::RequestDetails { .. } => Capability::RequestDetails,
         Op::ChromiumTraceStart { .. } | Op::ChromiumTraceStop { .. } => Capability::ChromiumTrace,
         Op::ChromiumRecordStart { .. } | Op::ChromiumRecordStop { .. } => {
             Capability::ChromiumRecord

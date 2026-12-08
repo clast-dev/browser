@@ -1489,7 +1489,8 @@ pub enum Op {
     /// Requests the tab made, in the order they started.
     Network {
         tab: String,
-        /// Only requests whose URL contains this text.
+        /// Only requests whose URL, as the reply shows it, contains this
+        /// text: a redacted value cannot be searched for.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url_contains: Option<String>,
         /// Only requests that got no response or an HTTP status of 400 or more.
@@ -1499,6 +1500,16 @@ pub enum Op {
     /// The body of one response from [`Op::Network`], cut to `max_bytes`
     /// (the service's default and cap apply).
     ResponseBody {
+        tab: String,
+        request: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+    /// What one request from [`Op::Network`] sent and got back, except the
+    /// response body. Each request body is cut to `max_bytes` (the service
+    /// keeps the first 64 KiB). Credentials read [`REDACTED`]. Chromium
+    /// only: other engines answer [`ErrorCode::Unsupported`].
+    RequestDetails {
         tab: String,
         request: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2640,6 +2651,9 @@ impl std::fmt::Debug for SecretValue {
 /// What a secret's value becomes in everything a workflow that names
 /// secrets returns or emits.
 pub const SECRET_MARK: &str = "[secret]";
+/// What a credential becomes in replies about a tab's traffic
+/// ([`Op::Network`], [`Op::RequestDetails`], [`Op::ResponseBody`]).
+pub const REDACTED: &str = "[redacted]";
 /// Most secrets one workflow names, and the longest value of one, in bytes.
 pub const MAX_SECRETS: usize = 16;
 pub const MAX_SECRET_BYTES: usize = 4096;
@@ -3574,6 +3588,7 @@ pub enum Reply {
     Console(ConsoleLog),
     Network(NetworkLog),
     ResponseBody(ResponseBody),
+    RequestDetails(Box<RequestDetails>),
     Trace(TraceSummary),
     Recording(Recording),
     Usage(Usage),
@@ -3952,6 +3967,115 @@ pub struct ResponseBody {
     pub base64: Option<String>,
     /// The body was longer than the size asked for.
     pub truncated: bool,
+}
+
+/// One request, its redirects and their answers. The page and the server
+/// choose every string but `id`, `origin` and `nonce`: show them as
+/// [`Untrusted`] text with that origin and nonce.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RequestDetails {
+    pub id: String,
+    pub origin: String,
+    pub nonce: String,
+    /// The request, then each redirect it followed; the last one got the
+    /// final answer. At least one.
+    pub steps: Vec<RequestStep>,
+    pub resource_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// Why no answer came, as in [`NetworkRequest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// The script that started the request, when one did and it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptPosition>,
+    pub timing: RequestTiming,
+    /// As [`NetworkLog::missed_events`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missed_events: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RequestStep {
+    pub method: String,
+    pub url: String,
+    /// The URL's path, and its query parameters decoded.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query: Vec<NamedValue>,
+    pub request_headers: Vec<NamedValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<RequestBody>,
+    /// Unset while no response came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_headers: Vec<NamedValue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NamedValue {
+    pub name: String,
+    pub value: String,
+}
+
+/// What a request sent as its body: `fields` for a form, `text` for JSON and
+/// other text. Neither for a binary body, one with a file the browser gives
+/// no content of, or one over 1 MiB: then only its type and size are known.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RequestBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// The whole body's size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<FormField>>,
+    /// `text` or `fields` is only the start of the body.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// A form field. A file has its type and size in place of a value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FormField {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<FormFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FormFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    pub size: u64,
+}
+
+/// A place in a script. Line and column count from 1.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScriptPosition {
+    pub url: String,
+    /// Empty for code outside a named function.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub function: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+/// When a request started, in Unix milliseconds, and how long after that its
+/// final response headers and the end of its body (or its failure) came.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RequestTiming {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<f64>,
 }
 
 /// One open tab. The title is page-controlled, so it is untrusted.

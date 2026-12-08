@@ -22,6 +22,9 @@
 //! clast-browser answer-dialog TAB accept|dismiss [TEXT]  # a prompt's answer
 //! clast-browser screenshot TAB FILE [--ref REF]  # writes a PNG; for an
 //!     # element, prints its observation, scale and content box
+//! clast-browser network TAB [--url TEXT] [--failed]  # one line per request, its id first
+//! clast-browser request TAB ID [--max-bytes N]  # what a request sent and
+//!     # got back, with credentials as [redacted]; Chromium only
 //! clast-browser tabs
 //! clast-browser close TAB
 //! clast-browser request-human TAB login|captcha|confirm|other [DETAIL]  # prints the request id
@@ -112,11 +115,12 @@ use clast_browser_sdk::{
     Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, WorkflowReport,
     WorkspaceEngine, describe_notice, describe_receipt, parse_workspace_engine, settings,
 };
+use clast_browser_sdk::{NetworkFilter, describe_network, describe_request};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] | request TAB ID [--max-bytes N] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -242,6 +246,7 @@ fn valid(args: &[&str]) -> bool {
             | ["answer-dialog", _, "accept" | "dismiss", _]
             | ["screenshot", _, _]
             | ["screenshot", _, _, "--ref", _]
+            | ["request", _, _]
             | ["tabs"]
             | ["close", _]
             | ["request-human", _, "--resolved"]
@@ -267,6 +272,8 @@ fn valid(args: &[&str]) -> bool {
         || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
         || matches!(args, ["request-human", _, reason] | ["request-human", _, reason, _] if human_reason(reason).is_some())
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
+        || matches!(args, ["network", _, options @ ..] if network_filter(options).is_some())
+        || matches!(args, ["request", _, _, "--max-bytes", n] if n.parse::<u64>().is_ok())
         || matches!(args, ["notes", "watch", options @ ..] if watch::options(options).is_some())
         || matches!(args, ["journal", "save", _, options @ ..] if save_options(options).is_some())
         || matches!(args, ["run", name, options @ ..] if !name.starts_with('-') && run_options(options).is_some_and(|o| o.session.is_some() || o.tab.is_none()))
@@ -406,6 +413,20 @@ fn point(gesture: &str, options: &[&str]) -> Option<(Gesture, Origin, Unit, Opti
         }
     }
     Some((gesture, origin, unit, observation))
+}
+
+/// `network`'s options: `--url TEXT`, `--failed`.
+fn network_filter<'a>(options: &[&'a str]) -> Option<NetworkFilter<'a>> {
+    let mut filter = NetworkFilter::default();
+    let mut rest = options.iter();
+    while let Some(option) = rest.next() {
+        match *option {
+            "--url" if filter.url_contains.is_none() => filter.url_contains = Some(rest.next()?),
+            "--failed" => filter.failed_only = true,
+            _ => return None,
+        }
+    }
+    Some(filter)
 }
 
 /// `snapshot`'s options: `--ref REF` or `--selector CSS`, `--depth N`,
@@ -578,6 +599,15 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                     println!("scale: {}", e.scale);
                     println!("content: {} {} {} {}", b.x, b.y, b.width, b.height);
                 }
+            }
+            ["network", t, options @ ..] => {
+                let filter = network_filter(options).expect("checked by valid()");
+                println!("{}", describe_network(&c.network(&tab(t), filter).await?));
+            }
+            ["request", t, id, rest @ ..] => {
+                let max = rest.last().and_then(|n| n.parse().ok());
+                let details = c.request_details(&tab(t), id, max).await?;
+                println!("{}", describe_request(&details));
             }
             ["tabs"] => {
                 for t in c.list_tabs().await? {

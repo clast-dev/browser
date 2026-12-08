@@ -49,6 +49,10 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{DevServer, DevServerProject};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
+pub use clast_browser_protocol::{
+    FormField, FormFile, NamedValue, REDACTED, RequestBody, RequestDetails, RequestStep,
+    RequestTiming, ScriptPosition,
+};
 pub use clast_browser_protocol::{HistoryEntry, Initiator};
 pub use clast_browser_protocol::{
     JournalCondition, JournalCursor, JournalDay, JournalEvent, JournalOutcome, JournalStep,
@@ -1620,6 +1624,29 @@ impl Client {
         }
     }
 
+    /// What `request` (an id from [`Client::network`]) sent and got back,
+    /// redirects included, with credentials as [`REDACTED`]. Each request
+    /// body is cut to `max_bytes`; `None` uses the service's default.
+    /// Chromium only: other engines answer [`ErrorCode::Unsupported`].
+    pub async fn request_details(
+        &mut self,
+        tab: &Tab,
+        request: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<RequestDetails> {
+        match self
+            .request(Op::RequestDetails {
+                tab: tab.0.clone(),
+                request: request.to_owned(),
+                max_bytes,
+            })
+            .await?
+        {
+            Reply::RequestDetails(details) => Ok(*details),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Starts a performance trace of the tab (`chromium.*`: Chromium only;
     /// other engines answer [`ErrorCode::Unsupported`]).
     pub async fn chromium_trace_start(&mut self, tab: &Tab) -> Result<()> {
@@ -2386,6 +2413,128 @@ pub fn describe_notice(notice: &Notice) -> String {
         Notice::Restarted => "notice: the browser had exited while every workspace was idle and was started again for this call. All earlier tabs, cookies and storage are gone.".to_owned(),
         Notice::Unknown => "notice: the service sent a notice this version does not understand; take a snapshot or list tabs to check the state.".to_owned(),
     }
+}
+
+/// Said when the service's event buffer overflowed, so the agent does not
+/// read a gap as silence.
+pub const MISSED_EVENTS: &str = "some events were missed; this list is incomplete";
+
+/// One line per request: id, method, outcome, type and URL. The id is what
+/// [`Client::request_details`] and [`Client::response_body`] take. The MCP
+/// adapter and the CLI both print it.
+pub fn describe_network(log: &NetworkLog) -> String {
+    let mut lines: Vec<String> = log
+        .requests
+        .iter()
+        .map(|r| {
+            let outcome = match (r.status, &r.failure) {
+                (_, Some(failure)) => format!("failed ({failure})"),
+                (Some(status), None) => status.to_string(),
+                (None, None) => "pending".into(),
+            };
+            let mime = r
+                .mime_type
+                .as_ref()
+                .map(|m| format!(" {m}"))
+                .unwrap_or_default();
+            format!(
+                "{} {} {outcome} {}{mime} {}",
+                r.id, r.method, r.resource_type, r.url
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push("no requests".into());
+    }
+    if log.missed_events {
+        lines.push(MISSED_EVENTS.into());
+    }
+    lines.join("\n")
+}
+
+/// A request's details, all of it between untrusted-content markers: the
+/// page and the server chose it. The MCP adapter and the CLI both print it.
+pub fn describe_request(d: &RequestDetails) -> String {
+    let mut out = Vec::new();
+    let mime = d.mime_type.as_deref().unwrap_or("no response type");
+    out.push(format!("type: {}, {mime}", d.resource_type));
+    if let Some(failure) = &d.failure {
+        out.push(format!("failed: {failure}"));
+    }
+    if let Some(s) = &d.script {
+        let by = match s.function.as_str() {
+            "" => String::new(),
+            name => format!("{name} at "),
+        };
+        out.push(format!("started by: {by}{}:{}:{}", s.url, s.line, s.column));
+    }
+    let after = |what: &str, ms: Option<f64>| ms.map(|ms| format!("{what} after {ms:.0} ms"));
+    let times = [
+        after("response", d.timing.response_ms),
+        after("finished", d.timing.finished_ms),
+    ];
+    let times: Vec<_> = times.into_iter().flatten().collect();
+    if !times.is_empty() {
+        out.push(format!("time: {}", times.join(", ")));
+    }
+    for (i, step) in d.steps.iter().enumerate() {
+        out.push(String::new());
+        let redirect = if i > 0 { "redirected to: " } else { "" };
+        let status = step
+            .status
+            .map_or("no response".to_owned(), |s| s.to_string());
+        out.push(format!(
+            "{redirect}{} {} -> {status}",
+            step.method, step.url
+        ));
+        out.push(format!("path: {}", step.path));
+        let list = |title: &str, pairs: &[NamedValue]| {
+            let lines = pairs.iter().map(|p| format!("\n  {}: {}", p.name, p.value));
+            (!pairs.is_empty()).then(|| format!("{title}:{}", lines.collect::<String>()))
+        };
+        out.extend(list("query", &step.query));
+        out.extend(list("request headers", &step.request_headers));
+        out.extend(step.body.as_ref().map(describe_body));
+        out.extend(list("response headers", &step.response_headers));
+    }
+    let text = Untrusted {
+        origin: d.origin.clone(),
+        nonce: d.nonce.clone(),
+        text: out.join("\n"),
+    };
+    let missed = if d.missed_events {
+        format!("\n{MISSED_EVENTS}")
+    } else {
+        String::new()
+    };
+    format!("request {}\n{}{missed}", d.id, text.marked())
+}
+
+fn describe_body(body: &RequestBody) -> String {
+    let about = |content_type: &Option<String>, size: Option<u64>| {
+        let size = size.map_or("unknown size".to_owned(), |s| format!("{s} bytes"));
+        let content_type = content_type.as_deref().unwrap_or("unknown type");
+        format!("{content_type}, {size}")
+    };
+    let title = format!("request body ({})", about(&body.content_type, body.size));
+    let mut out = match (&body.fields, &body.text) {
+        (Some(fields), _) => {
+            let line = |f: &FormField| match &f.file {
+                Some(file) => {
+                    let about = about(&file.content_type, Some(file.size));
+                    format!("\n  {}: file, {about}", f.name)
+                }
+                None => format!("\n  {}: {}", f.name, f.value),
+            };
+            format!("{title}:{}", fields.iter().map(line).collect::<String>())
+        }
+        (None, Some(text)) => format!("{title}:\n{text}"),
+        (None, None) => format!("{title}: content not shown (binary, a file, or too large)"),
+    };
+    if body.truncated {
+        out += "\ntruncated: the request body is longer";
+    }
+    out
 }
 
 /// A receipt as text for an agent or a person: what became of the change
