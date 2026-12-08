@@ -49,6 +49,9 @@ pub use clast_browser_protocol::{
     DRIVE_KEYS, DriveInput, FrameFormat, MAX_DRIVE_SCALE, Popup, PopupOption,
 };
 pub use clast_browser_protocol::{DevServer, DevServerProject};
+pub use clast_browser_protocol::{
+    ElementPlace, FindBy, Inspected, SelectorCandidate, SelectorMatches,
+};
 pub use clast_browser_protocol::{ElementShot, Gesture, InputPath, Origin, Unit};
 pub use clast_browser_protocol::{
     FormField, FormFile, NamedValue, NetworkMessage, NetworkMessages, REDACTED, RequestBody,
@@ -1367,6 +1370,29 @@ impl Client {
         };
         match self.request(op).await? {
             Reply::Snapshot(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The HTML of one element and the selectors that find it, the most
+    /// stable first, with credentials as [`REDACTED`]. A selector may match
+    /// several elements: the first is shown and the rest are counted. `None`
+    /// for `depth` or `max_bytes` uses the service's default.
+    pub async fn inspect(
+        &mut self,
+        tab: &Tab,
+        target: Target,
+        depth: Option<u32>,
+        max_bytes: Option<u64>,
+    ) -> Result<Inspected> {
+        let op = Op::Inspect {
+            tab: tab.0.clone(),
+            target,
+            depth,
+            max_bytes,
+        };
+        match self.request(op).await? {
+            Reply::Inspected(inspected) => Ok(*inspected),
             other => Err(unexpected(other)),
         }
     }
@@ -2691,6 +2717,61 @@ pub fn describe_messages(m: &NetworkMessages) -> String {
     }
     lines.push(format!("cursor: {}", m.cursor));
     lines.join("\n")
+}
+
+/// An inspected element: its selectors, then its HTML, between
+/// untrusted-content markers. The MCP adapter and the CLI both print it.
+pub fn describe_inspected(i: &Inspected) -> String {
+    let mut out = vec![format!("path: {}", i.path.join(" > "))];
+    if let Some(m) = &i.matched {
+        out.push(format!("{} matches {}", m.selector, m.matches));
+        if m.matches > 1 {
+            out.push("the first is shown below; the first few are:".into());
+            out.extend(m.first.iter().cloned());
+        }
+    }
+    out.push("selectors:".into());
+    for c in &i.candidates {
+        let (kind, how) = match &c.by {
+            FindBy::TestId { selector } => ("test id", selector.clone()),
+            FindBy::Id { selector } => ("id", selector.clone()),
+            FindBy::Role { role, name } => ("role, not CSS", format!("{role} {name:?}")),
+            FindBy::Attribute { selector } => ("attribute", selector.clone()),
+            FindBy::Class { selector } => ("class", selector.clone()),
+            FindBy::Structure { selector } => ("structure", selector.clone()),
+        };
+        let unique = if c.unique { ", unique" } else { "" };
+        let generated = if c.generated { ", generated name" } else { "" };
+        out.push(format!(
+            "  {how}  ({kind}, matches {}{unique}{generated})",
+            c.matches
+        ));
+    }
+    if let Some(s) = &i.similar {
+        let (selector, n) = (&s.selector, s.matches);
+        out.push(format!("all like it: {selector}  (matches {n})"));
+    }
+    out.push(format!("html:\n{}", i.html));
+    let text = Untrusted {
+        origin: i.origin.clone(),
+        nonce: i.nonce.clone(),
+        text: out.join("\n"),
+    };
+    let place = match i.place {
+        ElementPlace::Document => "",
+        ElementPlace::Shadow => {
+            "inside a shadow root: a selector run on the document does not reach it; counts are within that root\n"
+        }
+        ElementPlace::Frame => {
+            "inside a frame: a selector run on the document does not reach it; counts are within that frame\n"
+        }
+    };
+    let cut = if i.truncated {
+        "\ntruncated: the HTML is longer; lower depth, raise max_bytes or inspect a part of it"
+    } else {
+        ""
+    };
+    format!("{place}{}{cut}", text.marked())
 }
 
 /// A request's details, all of it between untrusted-content markers: the

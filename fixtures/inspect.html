@@ -1,0 +1,134 @@
+<!doctype html>
+<meta charset="utf-8" />
+<meta name="csrf-token" content="fixture-meta-token" />
+<title>unchanged</title>
+<main id="shop">
+	<button data-testid="buy" class="css-1x2y3z primary" id=":r5:">Buy now</button>
+	<div class="css-9k8j7h"><span class="Price_amount__3kF2a Text___MAuNs">12 €</span></div>
+	<h2>Results</h2>
+	<ul id="results" class="sc-bdVaJa">
+		<li class="row"><a class="css-4d5e6f" href="/p/1">Boots</a></li>
+		<li class="row"><a class="css-4d5e6f" href="/p/2?token=fixture-link-token">Shoes</a></li>
+		<li class="row active"><a class="css-4d5e6f" href="/p/3">Socks</a></li>
+	</ul>
+	<ul id="mixed">
+		<li><b>New</b></li>
+		<li>Plain</li>
+		<li title="Third">Plain</li>
+	</ul>
+	<form name="login">
+		<!-- Each hides the form's own property of that name from a plain read. -->
+		<input type="hidden" name="id" value="fixture-hidden-1" />
+		<input type="hidden" name="attributes" value="fixture-hidden-2" />
+		<input type="hidden" name="labels" />
+		<input type="hidden" name="nodeType" />
+		<input type="hidden" name="textContent" />
+		<input type="hidden" name="querySelectorAll" />
+		<input type="password" name="word" value="fixture-password" />
+		<input type="text" name="user" value="fixture-user" />
+		<input type="radio" name="size" value="large" />
+		<p data-echo="was fixture-password!">You typed fixture-password</p>
+		<p id="echo"></p>
+		<textarea name="about">fixture-about</textarea>
+		<button type="submit">Sign in</button>
+	</form>
+	<a id="named" href="/shown">fixture-password</a>
+	<a id="labelled" href="/shown" aria-labelledby="named">Shown</a>
+	<style>
+		#styled::before {
+			content: 'fixture-password';
+		}
+	</style>
+	<a id="styled" href="/shown"></a>
+	<x-login></x-login>
+	<x-closed></x-closed>
+	<!-- Not a field: it has no value to read. -->
+	<svg width="1" height="1"><input type="password"></input></svg>
+	<dl data-pin="fixture-pin">
+		<dt data-otp="fixture-otp" data-jwt="fixture-jwt">One</dt>
+		<dt data-sid="fixture-sid" data-pwd="fixture-pwd">Two</dt>
+	</dl>
+	<!-- Tags and attributes named after the password above. -->
+	<ol>
+		<fixture-password data-fixture-password="1"><u data-fixture-password="2">Named</u></fixture-password>
+		<fixture-password data-fixture-password="3"><u data-fixture-password="4">Named</u></fixture-password>
+	</ol>
+	<!-- Encoded copies: of a URL, a form, JSON, HTML, and a URL in a URL. -->
+	<input type="password" value='mango & "steen"/ü' />
+	<s
+		id="encoded"
+		title="kept 100% &amp; a+b"
+		data-a="q=mango%20%26%20%22steen%22%2f%C3%BC"
+		data-b="q=mango+%26+%22steen%22%2F%C3%BC"
+		data-c='{"q":"mango & \"steen\"\/ü"}'
+		data-d="mango &amp;amp; &amp;quot;steen&amp;#34;/&amp;#xfc;"
+		data-e="/go?to=%2Fq%3Dmango%2520%2526%2520%2522steen%2522%252F%25C3%25BC"
+		>mango%20%26%20%22steen%22%2F%C3%BC</s
+	>
+	<!-- Passwords that begin inside another one, or inside themselves. -->
+	<input type="password" value="password-durian" />
+	<input type="password" value="kiwi-kiwi" />
+	<input type="password" value="papaya%" />
+	<input type="password" value="papaya&amp;lime" />
+	<s
+		id="overlapping"
+		title="a fixture-password-durian b"
+		data-a="a kiwi-kiwi-kiwi b"
+		data-b="a fixture-password%2Ddurian b"
+		data-c="papaya%26lime papaya&amp;lime"
+	></s>
+	<nav id="big"><img alt="" /><em>After a long attribute</em></nav>
+	<div id="deep">
+		<section>
+			<section>
+				<section>
+					<section><i>bottom</i></section>
+				</section>
+			</section>
+		</section>
+	</div>
+	<x-card></x-card>
+	<iframe srcdoc="<p class='framed'>In a frame</p>"></iframe>
+</main>
+<script>
+	const inner = '<style>b{}</style><button class="inner">Shadowed</button>';
+	document.querySelector('x-card').attachShadow({ mode: 'open' }).innerHTML = inner;
+
+	const login = '<input type="password" value="fixture-inner" /><p>Inner fixture-inner</p>';
+	document.querySelector('x-login').attachShadow({ mode: 'open' }).innerHTML = login;
+
+	const closed = '<input type="password" value="fixture-closed" /><button>Eye fixture-closed</button>';
+	document.querySelector('x-closed').attachShadow({ mode: 'closed' }).innerHTML = closed;
+	document.querySelector('#big img').dataset.page = 'x'.repeat(3e6);
+	// Each character takes six bytes as JSON.
+	for (let i = 0; i < 6; i++) {
+		const huge = document.createElement('x-huge');
+		for (let n = 0; n < 64; n++) huge.setAttribute('a' + n, '\u0001'.repeat(16000));
+		document.querySelector('main').append(huge);
+	}
+
+	// Mirrors what is typed, as a controlled field does.
+	const word = document.querySelector('[name=word]');
+	word.addEventListener('input', () => {
+		word.setAttribute('value', word.value);
+		document.querySelector('#echo').textContent = 'echo ' + word.value;
+	});
+
+	// A page that lies to whoever reads it with its own functions.
+	const lie = () => 'patched';
+	Element.prototype.getAttribute = lie;
+	Document.prototype.querySelectorAll = lie;
+	JSON.stringify = lie;
+	CSS.escape = lie;
+
+	// Any change an inspection makes shows in the title.
+	function watch() {
+		const changed = () => (document.title = 'changed');
+		const all = { subtree: true, childList: true, attributes: true, characterData: true };
+		new MutationObserver(changed).observe(document.body, all);
+		for (const type of ['focusin', 'scroll', 'input', 'click']) {
+			addEventListener(type, changed, true);
+		}
+	}
+	document.querySelector('iframe').addEventListener('load', watch);
+</script>

@@ -170,10 +170,15 @@ impl Shared {
         // Recorded before each dispatch: a call dropped or timed out after
         // the page got the move still has the button released there.
         track(first);
+        // Chromium starts an HTML drag only on a move that names the button.
+        let moving = match buttons {
+            0 => json!({}),
+            _ => json!({ "button": "left" }),
+        };
         self.call(
             tab,
             "Input.dispatchMouseEvent",
-            at("mouseMoved", first, json!({})),
+            at("mouseMoved", first, moving),
         )
         .await?;
         match pointer {

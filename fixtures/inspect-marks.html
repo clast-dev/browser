@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Passwords made of the mark that hides them</title>
+<p id="text"></p>
+<script>
+	// Hidden one after the other in the text with its marks, these grow it
+	// more than a thousand times.
+	const passwords =
+		'abcd [sec ret] secr [[se cret ecre [s[s et]e ecr[ s[se et]c cr[s se[s t]ec et]r e[se r[se c[se ' +
+		't]cr et][ et]s ]ecr t]e[ cre[ t]se re[s ][se et[s t]c[ ]sec ret[ sec[ e[[s t]re et]t et]] ]cr[ ' +
+		't[se ]cre t]t] [se[ t]s[ t][[';
+	for (const value of passwords.split(' ')) {
+		const field = document.createElement('input');
+		field.type = 'password';
+		field.value = value;
+		document.body.append(field);
+	}
+	document.querySelector('#text').textContent = 'abcd'.repeat(4096);
+</script>

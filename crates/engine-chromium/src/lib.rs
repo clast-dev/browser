@@ -18,7 +18,7 @@ mod snapshot;
 mod stats;
 mod trace;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,13 +30,14 @@ use clast_browser_engine::passwords;
 use clast_browser_engine::{
     Area, BodyContent, Capability, Carried, Chord, CloseReason, ConsoleMessage, Context, Cookie,
     CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine,
-    EngineError, FrameStream, HeldKey, Located, Messages, NetworkRequest, PageScripts,
-    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, RequestDetails,
-    ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption, SiteData, StreamFrame, TabEvent,
-    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
-    TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, anchor_expression, describe_expression,
-    from_page_json,
+    EngineError, FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, Located, Messages,
+    NetworkRequest, PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded,
+    Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption,
+    SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage,
+    anchor_expression, describe_expression, from_page_json, inspect_expression, parse_inspected,
 };
+use futures_util::future::join_all;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -79,6 +80,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Anchor,
     Capability::Takeover,
     Capability::Describe,
+    Capability::Inspect,
     Capability::Stats,
     Capability::Drive,
     Capability::SiteCookies,
@@ -137,6 +139,16 @@ const VISIBLE_CHECK: &str = "function () {
 const CONNECTED_CHECK: &str = "function () {
     return this.isConnected ? 'connected' : 'detached';
 }";
+
+/// Evaluated in an isolated world: the elements with `draggable="true"` in
+/// the document and the open shadow roots in it.
+const DRAGGABLE: &str = "(() => {
+    const within = (root) => [...root.querySelectorAll('*')].flatMap((e) => [
+        ...(e.matches('[draggable=true i]') ? [e] : []),
+        ...(e.shadowRoot ? within(e.shadowRoot) : []),
+    ]);
+    return within(document);
+})()";
 
 /// Run on a field in an isolated world before fill focuses it: marks a
 /// password field, so that a focus handler that shows the password as text
@@ -2501,7 +2513,9 @@ impl Shared {
         let tree = self
             .call(&tab, "Accessibility.getFullAXTree", json!({}))
             .await?;
-        // A navigation between the two calls would pair refs with the wrong
+        // Without them the tree still reads as it is.
+        let draggable = self.draggable_elements(&tab).await.unwrap_or_default();
+        // A navigation between these calls would pair refs with the wrong
         // document; refuse rather than hand out refs that point nowhere.
         if tab.revision.get() != revision {
             return Err(EngineError::Engine(
@@ -2516,7 +2530,9 @@ impl Shared {
         let rendered = {
             let mut refs = tab.refs.lock().await;
             refs.enter(revision);
-            snapshot::render_from(nodes, root.map(|(_, b)| b), |backend| refs.assign(backend))
+            snapshot::render_from(nodes, root.map(|(_, b)| b), &draggable, |backend| {
+                refs.assign(backend)
+            })
         };
         let text = match (rendered, root) {
             (Some(text), _) => text,
@@ -2549,6 +2565,60 @@ impl Shared {
             text,
             revision,
         })
+    }
+
+    /// The backend node ids of the page's elements with `draggable="true"`.
+    /// The accessibility tree does not name them, and a DOM snapshot would
+    /// carry the whole page, inline images included.
+    async fn draggable_elements(&self, tab: &Tab) -> Result<HashSet<i64>> {
+        let group = "clast-draggable";
+        let context = self.isolated_world(tab).await?;
+        let found = self
+            .call(
+                tab,
+                "Runtime.evaluate",
+                json!({ "expression": DRAGGABLE, "contextId": context, "objectGroup": group }),
+            )
+            .await;
+        if found.is_err() {
+            self.forget_world(tab).await;
+        }
+        let found = found?;
+        // An empty array, on most pages, needs no more calls.
+        let none = found.pointer("/result/description") == Some(&json!("Array(0)"));
+        let elements = match found.pointer("/result/objectId") {
+            Some(array) if !none => {
+                let params = json!({ "objectId": array, "ownProperties": true });
+                self.call(tab, "Runtime.getProperties", params).await
+            }
+            _ => Ok(Value::Null),
+        };
+        let objects = elements.as_ref().ok().and_then(|e| e["result"].as_array());
+        let nodes = objects.into_iter().flatten().filter_map(|property| {
+            let value = property.get("value")?;
+            (value.get("subtype")? == "node").then(|| {
+                // DOM.describeNode would send an inline image's whole source.
+                self.call(
+                    tab,
+                    "Accessibility.getPartialAXTree",
+                    json!({ "objectId": value["objectId"], "fetchRelatives": false }),
+                )
+            })
+        });
+        // An element that went meanwhile fails alone.
+        let ids = join_all(nodes)
+            .await
+            .into_iter()
+            .filter_map(|tree| tree.ok()?.pointer("/nodes/0/backendDOMNodeId")?.as_i64())
+            .collect();
+        let _ = self
+            .call(
+                tab,
+                "Runtime.releaseObjectGroup",
+                json!({ "objectGroup": group }),
+            )
+            .await;
+        elements.map(|_| ids)
     }
 
     /// Backend node id for `r`, checked against the tab's current revision.
@@ -3452,6 +3522,54 @@ impl Context for ChromiumContext {
         }
         from_page_json(&json)
             .map_err(|e| EngineError::Engine(format!("invalid describe result: {e}")))
+    }
+
+    async fn inspect(
+        &self,
+        tab: &TabId,
+        target: &InspectTarget,
+        options: &InspectOptions,
+    ) -> Result<Option<Inspected>> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.busy.lock().await;
+        let revision = tab.revision.get();
+        let (script, options) = (inspect_expression(), options.arguments());
+        let json = match target {
+            InspectTarget::Selector(selector) => {
+                let call = format!("({script})(null, {}, {options})", json!(selector));
+                let answer = self.in_world(&tab, &call).await;
+                answer.map(|v| v.as_str().unwrap_or("").to_owned())
+            }
+            InspectTarget::Ref(r) => {
+                let node = self.element(&tab, r).await?;
+                let group = "clast-inspect";
+                let function = format!(
+                    "function () {{ return this.isConnected ? ({script})(this, null, {options}) \
+                     : 'detached'; }}"
+                );
+                let json = async {
+                    let object = self.isolated_element(&tab, r, node, group).await?;
+                    self.on_isolated(&tab, &object, &function, json!([])).await
+                }
+                .await;
+                let release = json!({ "objectGroup": group });
+                let _ = self.call(&tab, "Runtime.releaseObjectGroup", release).await;
+                json
+            }
+        };
+        let moved = tab.revision.get() != revision;
+        match target {
+            InspectTarget::Ref(r) if moved || json.as_deref().ok() == Some("detached") => {
+                return Err(EngineError::StaleRef(r.clone()));
+            }
+            InspectTarget::Selector(_) if moved => {
+                return Err(EngineError::Engine(
+                    "page navigated while inspecting; retry".into(),
+                ));
+            }
+            _ => {}
+        }
+        parse_inspected(&json?, target)
     }
 
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {

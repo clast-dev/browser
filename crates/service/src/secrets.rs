@@ -544,7 +544,8 @@ impl Tabs {
         }
     }
 
-    /// The values workflows typed in `tab`, and `passwords`.
+    /// What workflows typed in `tab` and what its password fields held,
+    /// `passwords`.
     pub(crate) fn known(&self, tab: &str, passwords: &[String]) -> Option<Arc<Redactor>> {
         let fields = Redactor::passwords(passwords);
         let typed = self.typed(tab);

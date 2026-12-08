@@ -384,7 +384,7 @@ operation to exercise.
   a tab's revision only grows. `HostCall.revision` uses the host's numbering.
   The service sends it with `click`, `type`, `fill`, `select_option`,
   `upload_chunk`, `upload`,
-  `is_visible`, `describe`, and `press` and `paste` with a ref,
+  `is_visible`, `describe`, and `inspect`, `press` and `paste` with a ref,
   rooted snapshots, element screenshots and `set_markers` with anchors.
 - `engine-hosted` depends on `protocol` as well as `engine` (the host call and
   event types are its interface); it does no I/O. The service owns the host
@@ -404,7 +404,12 @@ operation to exercise.
   host that declares `describe` answers `describe` with the label, text
   and test id of the element behind a ref (as `described`), which the
   service puts in an agent change's audit event; without it, the event
-  names the element by role and name only. An element `screenshot` reply can include
+  names the element by role and name only. A host that declares `inspect`
+  answers `inspect` with what `crates/engine/src/inspect.js` read of the
+  element, as JSON (as `inspected`, without it when nothing matches); the
+  service hides credentials in it. With the element's accessible `name`, the
+  script also answers whether that name holds a password field's value, which
+  the service is not told. An element `screenshot` reply can include
   `element: { rect, style, content }`: the frame from the same geometry
   helpers as `place`, and the content box in the CSS-scale PNG. The
   service binds that frame to the tab, ref and revision to make the

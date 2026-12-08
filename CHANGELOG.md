@@ -51,6 +51,8 @@ this repository existed; its full history is in `git log`.
   `network_messages` reads WebSocket and server-sent event messages (Chromium).
 - `scripts` lists a page's scripts, searches them and reads part of one
   (Chromium), with credentials as `[redacted]`.
+- `inspect` shows an element's HTML and the CSS selectors that find it, the most
+  stable first, with their match counts (Chromium and WebKit).
 - A smaller MCP tool set that costs agents less context. Sessions survive an
   MCP server restart and can be listed, ended and revived; each gets its own
   color and glyph.

@@ -4430,6 +4430,41 @@ async fn a_scoped_snapshot_returns_part_of_the_page_and_counts_the_rest() {
 }
 
 #[tokio::test]
+async fn one_draggable_element_drops_on_another_through_their_refs() {
+    use clast_browser_sdk::{Gesture, Origin, Unit};
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/drag.html")))
+        .await
+        .unwrap();
+    let scope = SnapshotScope {
+        interactive: true,
+        ..Default::default()
+    };
+    let controls = ws.snapshot_scoped(&tab, scope).await.unwrap();
+    let text = &controls.content.text;
+    let (a, b) = (ref_of(text, "group \"A\""), ref_of(text, "group \"B\""));
+    assert_eq!(
+        *text,
+        format!("- group \"A\" [draggable] [ref={a}]\n- group \"B\" [draggable] [ref={b}]\n")
+    );
+
+    for (card, gesture) in [
+        (&a, Gesture::Down { x: 0.5, y: 0.5 }),
+        (&a, Gesture::Move { x: 0.6, y: 0.5 }),
+        (&b, Gesture::Move { x: 0.5, y: 0.5 }),
+        (&b, Gesture::Up { x: 0.5, y: 0.5 }),
+    ] {
+        ws.pointer(&tab, card, gesture, Origin::Content, Unit::Frac)
+            .await
+            .unwrap();
+    }
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains("drop:b=card dragend:a=move"), "{page}");
+}
+
+#[tokio::test]
 async fn a_removed_root_is_stale_and_a_hidden_one_is_empty() {
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.workspace().await;
