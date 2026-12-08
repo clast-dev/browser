@@ -2991,6 +2991,7 @@ impl<E: Engine> Service<E> {
             Op::NoteAnswer { note, .. } => lock(&ws.notes).client_tab(epoch, note),
             op => needs_page(op).map(|t| client_tab(t.to_owned(), epoch)),
         };
+        let steps = receipts::acting_steps(&op);
         // The tab a joined agent's call acts in, and its grant.
         let acts = match access {
             Access::Paired(grant) if receipts::takes_action(&op) => {
@@ -3042,7 +3043,7 @@ impl<E: Engine> Service<E> {
         })
         .await;
         if let Some((tab, grant)) = acts
-            && receipts::acted(&result)
+            && receipts::acted(&result, steps.as_deref())
         {
             mark_tab(ws, &tab, grant, marks::Use::Acted);
         }

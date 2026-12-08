@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use clast_browser_engine::TrafficPoint;
 use clast_browser_protocol::{
     ErrorBody, ErrorCode, MAX_ACTION_ID, MAX_RECEIPTS, Op, RECEIPT_TTL_MS, Receipt, ReceiptState,
-    Reply,
+    Reply, Step,
 };
 
 use crate::lock;
@@ -231,16 +231,39 @@ impl Drop for Pending {
     }
 }
 
-/// Whether the call may have done something. A workflow answers with a
-/// report also when its first step was refused, or all were skipped.
-pub(crate) fn acted(result: &Result<Reply, ErrorBody>) -> bool {
-    let (state, _, dialog) = outcome(result);
-    match result {
-        Ok(Reply::Workflow(report)) if report.passed == 0 => {
-            dialog || !matches!(state, ReceiptState::Done | ReceiptState::Failed)
-        }
-        Ok(_) => true,
-        Err(_) => state != ReceiptState::Failed,
+/// The positions of a workflow's steps that change its page, counted from 1
+/// as its report does; `None` for another call.
+pub(crate) fn acting_steps(op: &Op) -> Option<Vec<u32>> {
+    let Op::Workflow { steps, .. } = op else {
+        return None;
+    };
+    let reads = |step: &Step| {
+        matches!(
+            step,
+            Step::Sleep { .. } | Step::Extract { .. } | Step::Wait { .. } | Step::Assert { .. }
+        )
+    };
+    let acting = (1..).zip(steps).filter(|(_, s)| !reads(&s.step));
+    Some(acting.map(|(i, _)| i).collect())
+}
+
+/// Whether a call that [`takes_action`] may have changed its page, given its
+/// [`acting_steps`]. A workflow may have when one of them passed, or failed
+/// with an effect.
+pub(crate) fn acted(result: &Result<Reply, ErrorBody>, steps: Option<&[u32]>) -> bool {
+    let effect = |e: &ErrorBody| state(e) != ReceiptState::Failed;
+    match (result, steps) {
+        (Ok(Reply::Workflow(report)), Some(steps)) => steps.iter().any(|step| {
+            let mut errors = report.failed.iter().chain(&report.skipped);
+            match errors.find(|f| f.step == *step) {
+                // No dialog was open when the workflow started: a step that
+                // reports one opened it.
+                Some(f) => effect(&f.error) || f.error.code == ErrorCode::DialogOpen,
+                None => !report.not_executed.contains(step),
+            }
+        }),
+        (Ok(_), _) => true,
+        (Err(e), steps) => effect(e) && steps.is_none_or(|steps| !steps.is_empty()),
     }
 }
 
@@ -530,6 +553,62 @@ mod tests {
             assert_eq!(r.state, want, "{action}");
             assert_eq!(r.error.map(|e| e.message).as_deref(), step, "{action}");
         }
+    }
+
+    #[test]
+    fn a_workflow_acted_when_a_step_that_changes_the_page_ran() {
+        let steps = serde_json::json!([
+            {"step": "sleep", "ms": 1},
+            {"step": "click", "ref": "e1"},
+            {"step": "assert", "text": "done"},
+            {"step": "press", "key": "Enter"},
+        ]);
+        let op = serde_json::json!({"op": "workflow", "tab": "t1", "steps": steps});
+        let steps = acting_steps(&serde_json::from_value(op).unwrap());
+        assert_eq!(steps.as_deref(), Some(&[2, 4][..]));
+        assert_eq!(acting_steps(&click()), None);
+
+        let error = |code: &str| serde_json::json!({"code": code, "message": "m"});
+        let report = |failed: Option<(u32, &str)>, skipped: &[u32], not_executed: &[u32]| {
+            let skipped = skipped
+                .iter()
+                .map(|step| serde_json::json!({"step": step, "error": error("stale_ref")}));
+            let report = serde_json::json!({
+                "passed": 0,
+                "failed": failed.map(|(step, code)| {
+                    serde_json::json!({"step": step, "error": error(code)})
+                }),
+                "skipped": skipped.collect::<Vec<_>>(),
+                "not_executed": not_executed,
+                "evidence": [],
+            });
+            Ok(Reply::Workflow(serde_json::from_value(report).unwrap()))
+        };
+        for (result, want) in [
+            (report(None, &[], &[]), true),
+            // Only the sleep ran before the click was refused.
+            (
+                report(Some((2, "under_human_control")), &[], &[3, 4]),
+                false,
+            ),
+            (report(Some((2, "interrupted")), &[], &[3, 4]), true),
+            (report(Some((2, "dialog_open")), &[], &[3, 4]), true),
+            // The click passed.
+            (report(Some((3, "assertion_failed")), &[], &[4]), true),
+            (report(None, &[2, 4], &[]), false),
+            (report(None, &[2], &[]), true),
+        ] {
+            assert_eq!(acted(&result, steps.as_deref()), want, "{result:?}");
+            assert!(!acted(&result, Some(&[])), "a workflow that only reads");
+        }
+        let failed = |code| {
+            let message = "m".into();
+            Err(ErrorBody { code, message })
+        };
+        assert!(!acted(&failed(ErrorCode::StaleRef), None));
+        assert!(acted(&failed(ErrorCode::OutcomeUnknown), None));
+        assert!(!acted(&failed(ErrorCode::OutcomeUnknown), Some(&[])));
+        assert!(acted(&Ok(Reply::Done), None));
     }
 
     #[test]
