@@ -3316,7 +3316,7 @@ impl Context for ChromiumContext {
         let _busy = tab.busy.lock().await;
         tab.mark_input();
         let pointed = self.point(&tab, r, pointer, frame).await;
-        // Its move opened the dialog, and the release never went out.
+        // A dialog opened before the release went out, if it is still down.
         if matches!(pointer, Pointer::Up(_)) && matches!(pointed, Err(EngineError::DialogOpened(_)))
         {
             let _ = self.release_button(&tab).await;

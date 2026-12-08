@@ -2,6 +2,8 @@
 //! element's geometry when the call runs, refuse a point the pointer cannot
 //! reach, then send CDP mouse events at the mapped viewport points.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use clast_browser_engine::geometry::{
     Answer, FRAME, Frame, GEOMETRY, SETTLE_TRIES, answer_error, interpolate, script,
 };
@@ -9,7 +11,7 @@ use clast_browser_engine::{EngineError, PointFrame, Pointer, Refusal, Result, fr
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Shared, Tab, Undo, keys, lock_button, lock_held};
+use crate::{Shared, Tab, Undo, engine, keys, lock_button, lock_held};
 
 fn refused(r: &str, refusal: Refusal, detail: String) -> EngineError {
     clast_browser_engine::geometry::refused(r, refusal, detail, "cdp")
@@ -180,20 +182,27 @@ impl Shared {
             // element that follows the pointer moves under it by design, so
             // it is never chased like a hover (that would drag it again).
             Pointer::Up(_) => {
-                // Still down in the record until the release went out, as
-                // it did when its handler opened a dialog.
+                // Still down in the record until the release went out: a
+                // dialog may be the release's own, or one the page opened
+                // just before it, which keeps it from being sent.
+                let sent = AtomicBool::new(false);
+                let up = at(
+                    "mouseReleased",
+                    first,
+                    json!({ "button": "left", "buttons": 0, "clickCount": 1 }),
+                );
                 let released = self
-                    .call(
-                        tab,
-                        "Input.dispatchMouseEvent",
-                        at(
-                            "mouseReleased",
-                            first,
-                            json!({ "button": "left", "buttons": 0, "clickCount": 1 }),
-                        ),
-                    )
+                    .unless_dialog(tab, async {
+                        sent.store(true, Ordering::Relaxed);
+                        self.cdp
+                            .call(Some(&tab.session), "Input.dispatchMouseEvent", up)
+                            .await
+                            .map_err(engine)
+                    })
                     .await;
-                if matches!(released, Ok(_) | Err(EngineError::DialogOpened(_))) {
+                if sent.into_inner()
+                    && matches!(released, Ok(_) | Err(EngineError::DialogOpened(_)))
+                {
                     lock_button(tab).down = false;
                 }
                 return released.map(drop);
