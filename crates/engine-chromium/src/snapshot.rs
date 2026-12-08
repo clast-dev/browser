@@ -39,6 +39,10 @@ const TRANSPARENT: &[&str] = &[
     "LineBreak",
 ];
 
+/// Where the name a draggable element gets from its text is cut, as in
+/// WebKit's `page_dom.js`.
+const MAX_TEXT_NAME: usize = 256;
+
 struct Node<'a> {
     role: &'a str,
     name: &'a str,
@@ -52,10 +56,10 @@ struct Node<'a> {
 
 /// Renders `nodes` (the `nodes` array of `getFullAXTree`), calling `assign`
 /// with the backend DOM node id of every actionable element to get its ref.
-/// An element in `draggable` ([`draggable_in`]) is actionable whatever its
-/// role. With `root`, from the node of that DOM element down instead of the
-/// document. `None` when no node of the tree belongs to the element, or the
-/// tree is empty.
+/// An element in `draggable`, by backend DOM node id, is actionable whatever
+/// its role, and named by its text if by nothing else. With `root`, from the
+/// node of that DOM element down instead of the document. `None` when no node
+/// of the tree belongs to the element, or the tree is empty.
 pub fn render_from(
     nodes: &[Value],
     root: Option<i64>,
@@ -115,34 +119,31 @@ pub fn render_from(
     Some(out)
 }
 
-/// The backend DOM node ids of the elements with `draggable="true"` in a
-/// `DOMSnapshot.captureSnapshot` reply. The accessibility tree does not say
-/// which elements are draggable.
-pub fn draggable_in(dom: &Value) -> HashSet<i64> {
-    fn array<'a>(v: &'a Value, path: &str) -> &'a [Value] {
-        v.pointer(path)
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+/// Adds the text inside the node to `text`, up to [`MAX_TEXT_NAME`]
+/// characters, without what its fields hold.
+fn add_text(nodes: &HashMap<&str, Node>, id: &str, text: &mut String) {
+    let Some(node) = nodes.get(id) else { return };
+    if node.role == "StaticText" {
+        for word in node.name.split_whitespace() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(word);
+        }
+        if let Some((end, _)) = text.char_indices().nth(MAX_TEXT_NAME) {
+            text.truncate(end);
+        }
+        return;
     }
-    let strings = array(dom, "/strings");
-    let string = |index: &Value| strings.get(index.as_u64()? as usize)?.as_str();
-    // Name and value indices into `strings`, alternating.
-    let draggable = |attributes: &Value| {
-        array(attributes, "").chunks_exact(2).any(|pair| {
-            string(&pair[0]) == Some("draggable")
-                && string(&pair[1]).is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        })
-    };
-    array(dom, "/documents")
-        .iter()
-        .flat_map(|document| {
-            let ids = array(document, "/nodes/backendNodeId");
-            ids.iter().zip(array(document, "/nodes/attributes"))
-        })
-        .filter(|(_, attributes)| draggable(attributes))
-        .filter_map(|(id, _)| id.as_i64())
-        .collect()
+    if node.value.is_some() {
+        return;
+    }
+    for c in &node.children {
+        if text.len() >= MAX_TEXT_NAME {
+            return;
+        }
+        add_text(nodes, c, text);
+    }
 }
 
 fn walk(
@@ -200,9 +201,18 @@ fn walk(
     if let Some(v) = node.value.as_deref().filter(|v| !v.is_empty()) {
         attrs.push_str(&format!(": {}", quote(v)));
     }
-    line(out, depth, role, node.name, &attrs);
+    let mut text = String::new();
+    let name = if node.draggable && node.name.is_empty() {
+        for c in &node.children {
+            add_text(nodes, c, &mut text);
+        }
+        &text
+    } else {
+        node.name
+    };
+    line(out, depth, role, name, &attrs);
     for c in &node.children {
-        walk(nodes, c, depth + 1, node.name, assign, out);
+        walk(nodes, c, depth + 1, name, assign, out);
     }
 }
 
@@ -293,19 +303,14 @@ mod tests {
 
     #[test]
     fn a_draggable_element_gets_a_line_and_a_ref_whatever_its_role() {
-        let dom = json!({
-            "strings": ["draggable", "true", "TRUE", "false", "title"],
-            "documents": [{ "nodes": {
-                "backendNodeId": [1, 2, 3, 4, 5, 6],
-                "attributes": [[], [0, 1], [4, 1, 0, 2], [0, 3], [4, 1], [0, 1]],
-            }}],
-        });
-        let draggable = draggable_in(&dom);
-        assert_eq!(draggable, HashSet::from([2, 3, 6]));
+        let draggable = HashSet::from([2, 3, 6]);
         let nodes = vec![
             json!({"nodeId":"1","role":{"value":"RootWebArea"},"name":{"value":""},"childIds":["2","3","4","6"]}),
-            json!({"nodeId":"2","role":{"value":"group"},"name":{"value":""},"childIds":["5"],"backendDOMNodeId":2}),
-            json!({"nodeId":"5","role":{"value":"StaticText"},"name":{"value":"A"}}),
+            json!({"nodeId":"2","role":{"value":"group"},"name":{"value":""},"childIds":["5","7","8"],"backendDOMNodeId":2}),
+            json!({"nodeId":"5","role":{"value":"StaticText"},"name":{"value":"A "}}),
+            json!({"nodeId":"7","role":{"value":"textbox"},"name":{"value":"Note"},"value":{"value":"typed"},"childIds":["9"],"backendDOMNodeId":7}),
+            json!({"nodeId":"9","role":{"value":"StaticText"},"name":{"value":"typed"}}),
+            json!({"nodeId":"8","role":{"value":"StaticText"},"name":{"value":"card"}}),
             json!({"nodeId":"3","role":{"value":"none"},"ignored":true,"backendDOMNodeId":3}),
             json!({"nodeId":"4","role":{"value":"group"},"name":{"value":""},"backendDOMNodeId":4}),
             json!({"nodeId":"6","role":{"value":"link"},"name":{"value":"Card"},"backendDOMNodeId":6}),
@@ -316,12 +321,30 @@ mod tests {
             lines,
             [
                 "- document",
-                "  - group [draggable] [ref=e2]",
-                "    - text \"A\"",
+                "  - group \"A card\" [draggable] [ref=e2]",
+                "    - text \"A \"",
+                "    - textbox \"Note\" [ref=e7]: \"typed\"",
+                "      - text \"typed\"",
+                "    - text \"card\"",
                 "  - group [draggable] [ref=e3]",
                 "  - group",
                 "  - link \"Card\" [draggable] [ref=e6]",
             ]
+        );
+    }
+
+    #[test]
+    fn a_draggable_elements_text_name_is_cut() {
+        let nodes = vec![
+            json!({"nodeId":"1","role":{"value":"group"},"name":{"value":""},"childIds":["2","3"],"backendDOMNodeId":1}),
+            json!({"nodeId":"2","role":{"value":"StaticText"},"name":{"value":"é".repeat(300)}}),
+            json!({"nodeId":"3","role":{"value":"StaticText"},"name":{"value":"more"}}),
+        ];
+        let text = render_from(&nodes, None, &HashSet::from([1]), |_| "e1".into()).unwrap();
+        let name = "é".repeat(MAX_TEXT_NAME);
+        assert!(
+            text.starts_with(&format!("- group \"{name}\" [draggable]")),
+            "{text}"
         );
     }
 

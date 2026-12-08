@@ -154,16 +154,19 @@ const FIXTURES: &[Fixture] = &[
     Fixture {
         file: "draggable",
         actionable: &[
-            act("group", "", "plain"),
+            // Named by its text, having no other name.
+            act("group", "Plain", "plain"),
             act("group", "Card", "card"),
-            act("group", "", "inline"),
-            act("listitem", "", "item"),
+            act("group", "Inline", "inline"),
+            // Dragged, not clicked.
+            listed("group", "Disabled card"),
+            act("listitem", "Item", "item"),
             act("link", "Moved link", "moved"),
             act("group", "Shadow card", "shadow"),
             act("link", "Default link", "link"),
         ],
         structure: &[
-            "group [draggable] [ref=",
+            r#"group "Plain" [draggable] [ref="#,
             r#"group "Card" [draggable] [ref="#,
             r#"link "Moved link" [draggable] [ref="#,
             r#"group "Shadow card" [draggable] [ref="#,

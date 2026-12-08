@@ -5,7 +5,7 @@ use std::time::Duration;
 use block2::RcBlock;
 use clast_browser_sdk::{
     Area, Client, ErrorCode, Event, FindBy, Gesture, InputPath, Level, LoadState, Notice, Origin,
-    Snapshot, Step, Subscription, Tab, Target, Unit, UploadSource, WorkspaceGrant,
+    Snapshot, SnapshotScope, Step, Subscription, Tab, Target, Unit, UploadSource, WorkspaceGrant,
 };
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
 use objc2::rc::{Retained, autoreleasepool};
@@ -1247,6 +1247,19 @@ async fn sdk_html_drag_drops_or_stops(clients: &mut Clients, tab: &Tab) {
         ]))
         .unwrap()
     };
+    let scope = SnapshotScope {
+        interactive: true,
+        ..Default::default()
+    };
+    let cards = clients.agent.snapshot_scoped(tab, scope).await.unwrap();
+    let cards = cards.content.text;
+    for card in [
+        "- group \"A\" [draggable] [ref=",
+        "- group \"B\" [draggable] [ref=",
+    ] {
+        assert!(cards.contains(card), "{card} in\n{cards}");
+    }
+
     let over_b = [315.0, 115.0];
     let steps = drag(vec![[95.0, 115.0], over_b]);
     let report = clients.agent.workflow(tab, steps).await.unwrap();

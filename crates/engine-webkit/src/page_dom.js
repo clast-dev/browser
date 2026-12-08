@@ -798,14 +798,16 @@
 		const draggable = shown && node.getAttribute('draggable')?.toLowerCase() === 'true';
 		// A plain one is a group, as in Chromium's accessibility tree.
 		const role = (shown && roleOf(node)) || (draggable ? 'group' : '');
-		const name = role ? nameOf(node, role) : '';
+		// Named by its text if by nothing else, to tell one card from the next.
+		const name = role ? nameOf(node, role) || (draggable ? textOf(node) : '') : '';
 		if (role) {
 			const disabled = node.matches(':disabled') || node.getAttribute('aria-disabled') === 'true';
 			const checked =
 				node.checked === true || /^(true|mixed)$/.test(node.getAttribute('aria-checked') ?? '');
 			let suffix = (checked ? ' [checked]' : '') + (disabled ? ' [disabled]' : '');
 			if (draggable) suffix += ' [draggable]';
-			if ((interactive.has(role) || draggable) && !disabled) {
+			// A disabled element can still be dragged; a click on it is refused.
+			if (draggable || (interactive.has(role) && !disabled)) {
 				const candidate = issued < maxNewRefs ? firstRef + issued : null;
 				const ref = register(node, candidate);
 				if (ref === candidate && ref !== null) issued++;
