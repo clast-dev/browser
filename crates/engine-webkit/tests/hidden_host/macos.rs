@@ -124,6 +124,7 @@ pub(super) fn run() {
             for (context, tab) in &tabs {
                 acts_unseen(context, tab).await;
             }
+            take_turns_typing(&tabs).await;
             tabs
         });
         cover.close();
@@ -194,6 +195,24 @@ async fn acts_unseen(context: &WebKitContext, tab: &TabId) {
         .await
         .expect("screenshot unseen");
     assert_rendered(&shot.png);
+}
+
+/// Typing in one parked tab leaves the other's field its selection.
+async fn take_turns_typing(tabs: &Tabs) {
+    for _ in 0..5 {
+        for (context, tab) in tabs {
+            let text = context.snapshot(tab).await.expect("snapshot").text;
+            let field = ref_of(line(&text, "textbox \"Field\""));
+            context
+                .type_text(tab, field, "x")
+                .await
+                .expect("type by turns");
+        }
+    }
+    for (context, tab) in tabs {
+        let text = context.snapshot(tab).await.expect("snapshot").text;
+        assert!(text.contains("Adaxxxxx"), "typed by turns: {text}");
+    }
 }
 
 type Tabs = Vec<(WebKitContext, TabId)>;

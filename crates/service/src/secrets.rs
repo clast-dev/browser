@@ -544,7 +544,8 @@ impl Tabs {
         }
     }
 
-    /// The values workflows typed in `tab`, and `passwords`.
+    /// What workflows typed in `tab` and what its password fields held,
+    /// `passwords`.
     pub(crate) fn known(&self, tab: &str, passwords: &[String]) -> Option<Arc<Redactor>> {
         let fields = Redactor::passwords(passwords);
         let typed = self.typed(tab);
@@ -626,6 +627,32 @@ impl Drop for Hold<'_> {
             held.1 = Some(Instant::now() + EVENT_GRACE);
         }
     }
+}
+
+/// The processor time of `a` as a multiple of that of `b`. They run in turns,
+/// and the best of three counts: a busy machine slows both, and on a virtual
+/// one even a thread's own time includes what other guests took.
+#[cfg(test)]
+pub(crate) fn cost_ratio(mut a: impl FnMut(), mut b: impl FnMut()) -> f64 {
+    let used = || {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is valid for the write.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        assert_eq!(rc, 0);
+        t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+    };
+    let mut best = [f64::INFINITY; 2];
+    for _ in 0..3 {
+        for (best, f) in best.iter_mut().zip([&mut a as &mut dyn FnMut(), &mut b]) {
+            let started = used();
+            f();
+            *best = best.min(used() - started);
+        }
+    }
+    best[0] / best[1]
 }
 
 #[cfg(test)]
@@ -731,14 +758,11 @@ mod tests {
             .collect();
         let r = redactor(&values.iter().map(String::as_str).collect::<Vec<_>>());
         let mut s = "a".repeat(64 << 10);
-        let started = Instant::now();
+        let plain = "b".repeat(s.len());
+        let ratio = cost_ratio(|| r.str(&mut s.clone()), || r.str(&mut plain.clone()));
+        assert!(ratio < 20.0, "{ratio:.1} times the cost");
         r.str(&mut s);
         assert_eq!(s, "[secret]");
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "{:?}",
-            started.elapsed()
-        );
         // Ordinary text stays within it.
         let mut s = "- link \"Next page\" /url: \"/next?a=1+2\"\n".repeat(1 << 14);
         let before = s.clone();
@@ -864,14 +888,14 @@ mod tests {
         let short: Vec<_> = pairs.collect();
         let twice: Vec<_> = short.iter().map(|v| v.repeat(3)).collect();
         let long: Vec<_> = (0..256).map(|i| format!("abc{i:03}-{i}")).collect();
+        let few = Redactor::passwords(&["correct horse".to_owned()]).unwrap();
         for held in [&short, &twice, &long] {
-            let r = Redactor::passwords(held).unwrap();
+            let many = Redactor::passwords(held).unwrap();
             for unit in ["\"\\/abcde\"", "%2525252541", "=25", "2525", "\"%2\""] {
-                let mut s = unit.repeat((1 << 20) / unit.len());
-                let started = Instant::now();
-                r.str(&mut s);
-                let took = started.elapsed();
-                assert!(took < Duration::from_secs(5), "{unit}: {took:?}");
+                let s = unit.repeat((1 << 18) / unit.len());
+                let ratio = cost_ratio(|| many.str(&mut s.clone()), || few.str(&mut s.clone()));
+                // Looking for each value at every byte costs 10 to 28 times as much.
+                assert!(ratio < 12.0, "{unit}: {ratio:.1} times the cost");
             }
         }
     }

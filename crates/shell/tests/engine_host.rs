@@ -8,7 +8,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::host::Host;
-use clast_browser_sdk::{Client, Endpoint, Tab};
+use clast_browser_sdk::{
+    Client, CookieSameSite, Endpoint, Event, ProfileHost, SigninScope, SiteCookie, Tab,
+};
 use tokio::time::{sleep, timeout};
 
 #[path = "support/daemon.rs"]
@@ -16,6 +18,8 @@ mod daemon;
 #[path = "support/hidden_app.rs"]
 mod hidden_app;
 use hidden_app::{EngineHost, stores};
+#[path = "../../../tests/support/window_lock.rs"]
+mod window_lock;
 
 /// The page's tick count, read from its paragraph.
 async fn ticks(agent: &mut Client, tab: &Tab) -> Option<u64> {
@@ -31,7 +35,7 @@ async fn ticks(agent: &mut Client, tab: &Tab) -> Option<u64> {
 
 #[tokio::test]
 async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() {
-    let _one = STORES.lock().await;
+    let _one = only_store_user().await;
     let shell = env!("CARGO_BIN_EXE_clast-browser-shell");
     let (_daemon, endpoint) = daemon::start().await;
     // The daemon looks for the app beside itself.
@@ -157,8 +161,14 @@ async fn store_deleted(ours: &str) {
 }
 
 /// Held by each test that creates a WebKit workspace, so one test's new
-/// store is the only one that appears while it runs.
-static STORES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// store is the only one that appears while it runs, also from tests in
+/// other checkouts.
+async fn only_store_user() -> (Option<std::fs::File>, tokio::sync::MutexGuard<'static, ()>) {
+    static STORES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let here = STORES.lock().await;
+    let everywhere = tokio::task::spawn_blocking(window_lock::acquire);
+    (everywhere.await.unwrap(), here)
+}
 
 /// WebKit has persistent stores by identifier from macOS 14; before, a
 /// workspace keeps an ephemeral store.
@@ -186,7 +196,7 @@ async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
         eprintln!("skipped: WebKit has persistent stores from macOS 14");
         return;
     }
-    let _one = STORES.lock().await;
+    let _one = only_store_user().await;
     let (_daemon, endpoint) = daemon::start().await;
     let instance = endpoint.socket.with_extension("shell.sock");
     let _host = EngineHost(instance.clone());
@@ -336,7 +346,7 @@ async fn own_spaces_are_apart_and_outlive_the_app_and_the_service() {
         eprintln!("skipped: WebKit has persistent stores from macOS 14");
         return;
     }
-    let _one = STORES.lock().await;
+    let _one = only_store_user().await;
     let (mut daemon, endpoint) = daemon::start().await;
     let instance = endpoint.socket.with_extension("shell.sock");
     let _host = EngineHost(instance.clone());
@@ -399,6 +409,155 @@ async fn own_spaces_are_apart_and_outlive_the_app_and_the_service() {
     assert!(owner.end_session(&space_a).await.is_err(), "not by End");
     owner.delete_space(&space_a).await.unwrap();
     owner.delete_space(&space_b).await.unwrap();
+    for store in &ours {
+        store_deleted(store).await;
+    }
+}
+
+/// Stops the app behind `instance` and waits until it is gone.
+async fn quit_app(instance: &Path) {
+    let app = app_pid(instance).await.expect("the app runs");
+    std::process::Command::new("kill")
+        .arg(app.to_string())
+        .status()
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while app_pid(instance).await == Some(app) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the app quit");
+}
+
+/// A cookie of the person's profile that a plain HTTP page is sent.
+fn profile_cookie(name: &str, domain: &str) -> SiteCookie {
+    let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+    let later = later.duration_since(std::time::UNIX_EPOCH).unwrap();
+    SiteCookie {
+        name: name.into(),
+        value: "mine".into(),
+        domain: domain.into(),
+        path: "/".into(),
+        expires: Some(later.as_secs() as i64),
+        secure: false,
+        http_only: true,
+        same_site: Some(CookieSameSite::Lax),
+    }
+}
+
+/// `agent` asks for the sign-in to app.localhost, which the person allows
+/// "always for this site". Two of the site's cookies are copied, and none of
+/// another site's.
+async fn sign_in(profile: &mut ProfileHost, agent: &mut Client) {
+    let allow = async {
+        loop {
+            if let Some(Event::SiteSigninRequested { request, .. }) = profile.next().await.unwrap()
+            {
+                let cookies = vec![
+                    profile_cookie("host", "app.localhost"),
+                    profile_cookie("wide", ".app.localhost"),
+                    profile_cookie("other", "other.localhost"),
+                ];
+                let scope = SigninScope::Site;
+                return profile.allow_site_signin(request, scope, cookies).await;
+            }
+        }
+    };
+    let (signin, allowed) = tokio::join!(agent.request_site_signin("app.localhost", None), allow);
+    allowed.unwrap();
+    let signin = signin.unwrap();
+    assert_eq!((signin.copied, signin.refused), (2, vec!["other".into()]));
+}
+
+async fn revoke(owner: &mut Client) {
+    for approval in owner.list_site_signins().await.unwrap() {
+        owner.revoke_site_signin(&approval.approval).await.unwrap();
+    }
+}
+
+/// The page's text once an app hosts the space again.
+async fn reopened(agent: &mut Client) -> (Tab, String) {
+    timeout(Duration::from_secs(60), async {
+        loop {
+            if let Ok(tabs) = agent.list_tabs().await
+                && let Some(open) = tabs.into_iter().next()
+                && let Ok(page) = agent.snapshot(&open.tab).await
+            {
+                return (open.tab, page.content.text);
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("an app hosts the space")
+}
+
+/// #198: a site the person approved sees them as signed in inside the
+/// agent's space, until the approval ends: revoked while the app runs or
+/// while it is gone, or with the service that held it. The tab that loads
+/// again after that is sent no cookie.
+#[tokio::test]
+async fn a_site_sign_in_reaches_a_space_until_its_approval_ends() {
+    if !persistent_stores() {
+        eprintln!("skipped: WebKit has persistent stores from macOS 14");
+        return;
+    }
+    let _one = only_store_user().await;
+    let (mut daemon, endpoint) = daemon::start().await;
+    let instance = endpoint.socket.with_extension("shell.sock");
+    let _host = EngineHost(instance.clone());
+    let base = cookie_server().await;
+    let at = |host: &str| format!("{}/read", base.replace("127.0.0.1", host));
+    let before = stores();
+    let mut profile = owner(&endpoint).await.attach_profile().await.unwrap();
+    let mut person = owner(&endpoint).await;
+
+    let [(space, mut a), (other, mut b)] = own_spaces(&endpoint, ["/a", "/b"]).await;
+    let tab = a.open_tab(Some(&at("app.localhost"))).await.unwrap();
+    let text = a.snapshot(&tab).await.unwrap().content.text;
+    assert!(text.contains("cookie none"), "{text}");
+
+    sign_in(&mut profile, &mut a).await;
+    a.reload(&tab).await.unwrap();
+    let text = a.snapshot(&tab).await.unwrap().content.text;
+    assert!(
+        text.contains("host=mine") && text.contains("wide=mine"),
+        "{text}"
+    );
+    let elsewhere = a.open_tab(Some(&at("other.localhost"))).await.unwrap();
+    let text = a.snapshot(&elsewhere).await.unwrap().content.text;
+    assert!(text.contains("cookie none"), "another site: {text}");
+    a.close_tab(&elsewhere).await.unwrap();
+    let apart = b.open_tab(Some(&at("app.localhost"))).await.unwrap();
+    let text = b.snapshot(&apart).await.unwrap().content.text;
+    assert!(text.contains("cookie none"), "another space: {text}");
+
+    revoke(&mut person).await;
+    a.reload(&tab).await.unwrap();
+    let text = a.snapshot(&tab).await.unwrap().content.text;
+    assert!(text.contains("cookie none"), "revoked: {text}");
+
+    sign_in(&mut profile, &mut a).await;
+    quit_app(&instance).await;
+    let (_, text) = reopened(&mut a).await;
+    assert!(text.contains("host=mine"), "the app restarted: {text}");
+    quit_app(&instance).await;
+    revoke(&mut person).await;
+    let (_, text) = reopened(&mut a).await;
+    assert!(text.contains("cookie none"), "revoked asleep: {text}");
+
+    sign_in(&mut profile, &mut a).await;
+    drop((a, b, profile, person));
+    restart(&mut daemon, &endpoint).await;
+    let [(_, mut a), _b] = own_spaces(&endpoint, ["/a", "/b"]).await;
+    let (_, text) = reopened(&mut a).await;
+    assert!(text.contains("cookie none"), "the service ended: {text}");
+
+    let ours: Vec<_> = stores().difference(&before).cloned().collect();
+    let mut person = owner(&endpoint).await;
+    person.delete_space(&space).await.unwrap();
+    person.delete_space(&other).await.unwrap();
     for store in &ours {
         store_deleted(store).await;
     }

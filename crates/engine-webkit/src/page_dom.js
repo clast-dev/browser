@@ -664,10 +664,16 @@
 				return true;
 			}
 			const style = getComputedStyle(element);
-			return style.display === 'none' || style.visibility !== 'visible';
+			return (
+				style.display === 'none' ||
+				style.contentVisibility === 'hidden' ||
+				style.visibility !== 'visible'
+			);
 		};
 		const visit = (node) => {
-			for (const child of flatChildren(node)) {
+			const summary = foldedSummary(node);
+			const children = summary === undefined ? flatChildren(node) : summary ? [summary] : [];
+			for (const child of children) {
 				if (budget-- <= 0 || value.length >= 256) return;
 				if (child.nodeType === Node.TEXT_NODE) {
 					value += child.substringData(0, 256 - value.length);
@@ -795,14 +801,21 @@
 			return;
 		const style = getComputedStyle(node);
 		if (style.display === 'none' || style.contentVisibility === 'hidden') return;
-		const role = style.visibility === 'visible' ? roleOf(node) : '';
-		const name = role ? nameOf(node, role) : '';
+		const shown = style.visibility === 'visible';
+		// Only the attribute counts: links and images are draggable without it.
+		const draggable = shown && node.getAttribute('draggable')?.toLowerCase() === 'true';
+		// A plain one is a group, as in Chromium's accessibility tree.
+		const role = (shown && roleOf(node)) || (draggable ? 'group' : '');
+		// Named by its text if by nothing else, to tell one card from the next.
+		const name = role ? nameOf(node, role) || (draggable ? textOf(node) : '') : '';
 		if (role) {
 			const disabled = node.matches(':disabled') || node.getAttribute('aria-disabled') === 'true';
 			const checked =
 				node.checked === true || /^(true|mixed)$/.test(node.getAttribute('aria-checked') ?? '');
 			let suffix = (checked ? ' [checked]' : '') + (disabled ? ' [disabled]' : '');
-			if (interactive.has(role) && !disabled) {
+			if (draggable) suffix += ' [draggable]';
+			// A disabled element can still be dragged; a click on it is refused.
+			if (draggable || (interactive.has(role) && !disabled)) {
 				const candidate = issued < maxNewRefs ? firstRef + issued : null;
 				const ref = register(node, candidate);
 				if (ref === candidate && ref !== null) issued++;
@@ -824,7 +837,7 @@
 				depth + Number(Boolean(role)),
 				name || parentName,
 				nesting + 1,
-				style.visibility === 'visible'
+				shown
 			);
 		}
 	}

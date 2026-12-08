@@ -16,8 +16,8 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility as _, NSAccessibilityButtonRole, NSAccessibilityListRole, NSAppearance,
     NSAppearanceCustomization as _, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSScrollView, NSTextField,
-    NSTrackingAreaOptions, NSView, NSWindow,
+    NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSScrollView,
+    NSTextField, NSTrackingAreaOptions, NSView, NSWindow,
 };
 use objc2_foundation::{NSNotFound, NSPoint, NSRange, NSString};
 use objc2_web_kit::WKWebView;
@@ -164,41 +164,53 @@ async fn navigate(
         .unwrap()
 }
 
+/// The labels of each visible row: kind, title and URL.
+fn row_labels(chrome: &NSView) -> Vec<Vec<String>> {
+    visible_rows(chrome)
+        .iter()
+        .map(|row| {
+            row.subviews()
+                .iter()
+                .map(|view| {
+                    view.downcast::<NSTextField>()
+                        .unwrap()
+                        .stringValue()
+                        .to_string()
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// The kind label of the only visible row, if there is exactly one.
 fn only_row_kind(chrome: &NSView) -> Option<String> {
-    let rows = visible_rows(chrome);
-    let [row] = rows.as_slice() else {
-        return None;
-    };
-    let label = row
-        .subviews()
-        .iter()
-        .next()?
-        .downcast::<NSTextField>()
-        .ok()?;
-    Some(label.stringValue().to_string())
+    match row_labels(chrome).as_slice() {
+        [labels] => labels.first().cloned(),
+        _ => None,
+    }
 }
 
 async fn expect_row(cx: &mut AsyncApp, chrome: &NSView, kind: &str, url: &str) -> Retained<NSView> {
-    let rows = wait_for(cx, "native suggestion rows", |_| {
-        let rows = visible_rows(chrome);
-        (!rows.is_empty()).then_some(rows)
-    })
-    .await;
-    assert_eq!(rows.len(), 1);
+    // The row shows the URL as its title until the page's title arrives.
+    let expected = [[kind, "Atlas field notes", url].map(str::to_owned).to_vec()];
+    let mut labels = Vec::new();
+    for _ in 0..400 {
+        labels = row_labels(chrome);
+        if labels == expected {
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    assert_eq!(labels, expected);
+    let rows = visible_rows(chrome);
     let row = &rows[0];
-    let labels: Vec<_> = row
-        .subviews()
-        .iter()
-        .map(|view| {
-            assert!(!view.isAccessibilityElement());
-            view.downcast::<NSTextField>()
-                .unwrap()
-                .stringValue()
-                .to_string()
-        })
-        .collect();
-    assert_eq!(labels, [kind, "Atlas field notes", url]);
+    assert!(
+        row.subviews()
+            .iter()
+            .all(|view| !view.isAccessibilityElement())
+    );
     // SAFETY: The row has a live AppKit parent on the main thread and the roles are static.
     let (list, list_role, button_role) = unsafe {
         (
@@ -564,6 +576,10 @@ pub(crate) fn run() {
                 })
                 .unwrap();
             let native = chrome.window().unwrap();
+            // An occluded GPUI window does not draw. The active app can raise its
+            // windows at any time, so stay above normal ones.
+            native.setLevel(NSFloatingWindowLevel);
+            native.orderFrontRegardless();
             let env = Env {
                 window,
                 shell,

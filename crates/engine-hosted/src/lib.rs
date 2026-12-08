@@ -19,16 +19,20 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
-    Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Described, Dialog,
-    DialogKind, EVENT_BUFFER, ElementShot, Engine, EngineError, Level, LoadState, Located,
-    LoginBinding, LoginField, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer,
-    Recorded, Refusal, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo,
-    TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, UploadFile, Usage,
+    Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Cookie, CookieCopy,
+    CookieKey, Described, Dialog, DialogKind, EVENT_BUFFER, ElementShot, Engine, EngineError,
+    InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding, LoginField,
+    NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal, Result,
+    Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TabStats, UploadFile, Usage, from_page_json,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
+mod cookies;
 mod pointer;
+
+pub use cookies::{key_of_wire, wire_key};
 
 /// Hosted capabilities. The context owns events, budgets, stats and
 /// takeover.
@@ -56,7 +60,9 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Anchor,
     Capability::Locate,
     Capability::Describe,
+    Capability::Inspect,
     Capability::SelectTab,
+    Capability::SiteCookies,
     Capability::Budget,
     Capability::Stats,
     Capability::Takeover,
@@ -92,7 +98,9 @@ const DECLARABLE: &[Capability] = &[
     Capability::Anchor,
     Capability::Locate,
     Capability::Describe,
+    Capability::Inspect,
     Capability::SelectTab,
+    Capability::SiteCookies,
 ];
 
 /// Bytes of a file per [`wire::HostOp::UploadChunk`], before base64: well
@@ -409,6 +417,8 @@ enum Waiter {
     Caller(oneshot::Sender<Answered>),
     /// A reattach's `open_tab`: nobody waits, the reply sets the tab up.
     Reopen,
+    /// An attach's delete of these cookies, ahead of its reopens.
+    Forget(Vec<CookieKey>),
 }
 
 /// A host's answer as the waiting call gets it: the revision and ref epoch
@@ -463,6 +473,9 @@ struct State {
     engine: Option<String>,
     host: Option<Host>,
     pending: HashMap<u64, Pending>,
+    /// Cookies to delete from the workspace's store that no host confirmed
+    /// gone yet.
+    doomed: Vec<CookieKey>,
 }
 
 impl State {
@@ -480,6 +493,8 @@ struct Shared {
     events: broadcast::Sender<TabEvent>,
     lifecycle: TabLifecycle,
     timing: Timing,
+    /// Woken when an attach's cookie delete ended, or its host went.
+    forgot: Notify,
 }
 
 impl Shared {
@@ -538,6 +553,7 @@ impl Shared {
                 .filter_map(|id| st.pending.remove(&id))
                 .collect()
         };
+        self.forgot.notify_waiters();
         for p in dropped {
             // An open that never left has no view behind it, whether this
             // cancelled it or its caller already had.
@@ -575,6 +591,7 @@ impl HostedContext {
                 events: broadcast::channel(EVENT_BUFFER).0,
                 lifecycle: TabLifecycle::default(),
                 timing,
+                forgot: Notify::new(),
             }),
             waking: tokio::sync::Mutex::default(),
         }
@@ -668,7 +685,9 @@ impl HostedContext {
             tab.release_owed = false;
             reopen.push((id.clone(), tab.url.clone(), tab.pointer_press.is_some()));
         }
-        let reopened = !reopen.is_empty();
+        // First of all: no page loads with a cookie that was to be gone.
+        let forgets = self.forget_first(&mut st);
+        let owes_answers = !st.doomed.is_empty() || !reopen.is_empty();
         // Cleanup is safe before the replacement has opened any tabs. It
         // must precede even the reopens, which can execute page handlers.
         if pointer_hold {
@@ -711,6 +730,10 @@ impl HostedContext {
             );
             let _ = calls.send(id);
         }
+        // An older app that cannot delete them gets no tab either.
+        if forgets.is_err() {
+            self.shared.drop_host(&mut st, generation);
+        }
         // A host that stays on one line past the deadline and the grace period
         // is not reading: it is dropped, whatever else it sends.
         let shared = self.shared.clone();
@@ -732,18 +755,18 @@ impl HostedContext {
                 }
             }
         });
-        if reopened {
-            // A host that has not answered its reopens by the deadline and the
-            // grace period after it is dropped, whatever else it says: its
-            // tabs are not known to be open there.
+        if owes_answers {
+            // A host that has not answered its cookie delete and reopens by the
+            // deadline and the grace period after it is dropped, whatever else
+            // it says: its tabs are not known to be open there.
             let shared = self.shared.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(shared.timing.deadline + shared.timing.grace).await;
                 let mut st = shared.lock();
-                let unanswered = st
-                    .pending
-                    .values()
-                    .any(|p| p.generation == generation && matches!(p.waiter, Waiter::Reopen));
+                let unanswered = st.pending.values().any(|p| {
+                    p.generation == generation
+                        && matches!(p.waiter, Waiter::Reopen | Waiter::Forget(_))
+                });
                 if unanswered {
                     shared.drop_host(&mut st, generation);
                 }
@@ -804,6 +827,7 @@ impl Shared {
             capability,
             Capability::Anchor
                 | Capability::Describe
+                | Capability::Inspect
                 | Capability::Locate
                 | Capability::Press
                 | Capability::Fill
@@ -835,6 +859,10 @@ impl Shared {
             wire::HostOp::Click { r#ref }
             | wire::HostOp::IsVisible { r#ref }
             | wire::HostOp::Describe { r#ref }
+            | wire::HostOp::Inspect {
+                target: wire::Target::Ref(r#ref),
+                ..
+            }
             | wire::HostOp::Type { r#ref, .. }
             | wire::HostOp::Fill { r#ref, .. }
             | wire::HostOp::BindLogin { r#ref }
@@ -1263,8 +1291,10 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::FindAnchor { .. } => Capability::Anchor,
         O::Locate { .. } | O::IsVisible { .. } => Capability::Locate,
         O::Describe { .. } => Capability::Describe,
+        O::Inspect { .. } => Capability::Inspect,
         O::SelectTab => Capability::SelectTab,
         O::Place { .. } | O::Mouse { .. } | O::ReleasePointer => Capability::Pointer,
+        O::CopyCookies { .. } | O::DeleteCookies { .. } => Capability::SiteCookies,
     }
 }
 
@@ -1375,6 +1405,7 @@ async fn next_live(
     generation: u64,
 ) -> Option<OutgoingCall> {
     loop {
+        cookies::first_delete_done(shared, generation).await;
         let id = queue.recv().await?;
         let call = {
             let mut st = shared.lock();
@@ -1421,6 +1452,12 @@ impl HostSession {
     /// is taken in before the caller wakes, so it is ordered before any
     /// later result.
     pub fn reply(&self, id: u64, revision: u64, outcome: wire::HostOutcome) {
+        self.answer(id, revision, false, outcome);
+    }
+
+    /// [`Self::reply`], with the host's word that a dialog `refused` the
+    /// call. Hosts from before it never say so.
+    pub fn answer(&self, id: u64, revision: u64, refused: bool, outcome: wire::HostOutcome) {
         let mut st = self.shared.lock();
         let Some(h) = st.host.as_mut().filter(|h| h.generation == self.generation) else {
             return;
@@ -1455,6 +1492,26 @@ impl HostSession {
                 t.revision
             };
         }
+        // `dialog_open` is the call's own dialog only if the host reported
+        // one open while the call ran; a dialog that was open before it
+        // refused the call, and so did one the host says did. Decided here,
+        // under the lock, from the dialogs the host reported before this
+        // answer.
+        let dialog = match &outcome {
+            wire::HostOutcome::Error(e) if e.code == wire::ErrorCode::DialogOpen => {
+                st.tab(&tab).ok().and_then(|t| {
+                    let newer = t.dialogs_opened > p.dialogs_opened;
+                    let closed = t.latest_dialog.as_ref().filter(|_| newer);
+                    let dialog = t.dialog.as_ref().or(closed)?.clone();
+                    Some(if newer && !refused {
+                        EngineError::DialogOpened(dialog)
+                    } else {
+                        EngineError::DialogOpen(dialog)
+                    })
+                })
+            }
+            _ => None,
+        };
         // A kept tab the host could not open again has no view: it is tried
         // again instead of closed, whatever the host says of it meanwhile.
         // A dialog the page opened while loading is on a view.
@@ -1463,7 +1520,7 @@ impl HostSession {
             let viewed = match &outcome {
                 wire::HostOutcome::Result(_) => true,
                 wire::HostOutcome::Error(e) => match e.code {
-                    wire::ErrorCode::DialogOpen => t.dialog.is_some(),
+                    wire::ErrorCode::DialogOpen => dialog.is_some(),
                     code => code == wire::ErrorCode::OutcomeUnknown,
                 },
             };
@@ -1479,13 +1536,6 @@ impl HostSession {
         // A caller's open that failed outright goes too, under this lock,
         // before a replacement host could be told to reopen it. So does a
         // tab the host closed.
-        let dialog_open = |e: &wire::ErrorBody| {
-            e.code == wire::ErrorCode::DialogOpen
-                && st
-                    .tabs
-                    .iter()
-                    .any(|(id, t)| *id == tab && t.dialog.is_some())
-        };
         let missing = match (&p.waiter, &outcome) {
             (_, wire::HostOutcome::Error(_)) if retried => false,
             (_, wire::HostOutcome::Result(_)) => p.closes,
@@ -1495,7 +1545,7 @@ impl HostSession {
             (waiter, wire::HostOutcome::Error(e))
                 if p.opens || matches!(waiter, Waiter::Reopen) =>
             {
-                e.code != wire::ErrorCode::OutcomeUnknown && !dialog_open(e)
+                e.code != wire::ErrorCode::OutcomeUnknown && dialog.is_none()
             }
             (_, wire::HostOutcome::Error(e)) => e.code == wire::ErrorCode::UnknownTab,
         };
@@ -1507,23 +1557,6 @@ impl HostSession {
             };
             self.shared.remove_tab(&mut st, &tab, reason);
         }
-        // `dialog_open` is the call's own dialog only if the host reported
-        // one open while the call ran; a dialog that was open before it
-        // refused the call. Decided here, under the lock, from the dialog
-        // the host reported before this answer.
-        let dialog = match &outcome {
-            wire::HostOutcome::Error(e) if e.code == wire::ErrorCode::DialogOpen => {
-                st.tab(&tab).ok().and_then(|t| {
-                    if t.dialogs_opened > p.dialogs_opened {
-                        // Also one the person closed before this answer.
-                        t.latest_dialog.clone().map(EngineError::DialogOpened)
-                    } else {
-                        t.dialog.clone().map(EngineError::DialogOpen)
-                    }
-                })
-            }
-            _ => None,
-        };
         // A host with no dialog open makes the one cached when the call was
         // queued stale. One the host reported after that is newer: it stays.
         if let wire::HostOutcome::Error(e) = &outcome
@@ -1535,6 +1568,15 @@ impl HostSession {
             // Sent under the lock, so events keep the order the state changed in.
             self.shared.emit(&tab, TabEventKind::DialogClosed);
             self.shared.dialog_gone(&mut st, &tab);
+        }
+        if let Waiter::Forget(keys) = &p.waiter {
+            if matches!(outcome, wire::HostOutcome::Result(wire::HostResult::Done)) {
+                st.doomed.retain(|key| !keys.contains(key));
+            } else {
+                // Its tabs would load with them.
+                self.shared.drop_host(&mut st, self.generation);
+            }
+            self.shared.forgot.notify_waiters();
         }
         drop(st);
         if let Waiter::Caller(tx) = p.waiter {
@@ -1853,6 +1895,36 @@ impl Context for HostedContext {
                 text,
                 test_id,
             }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn inspect(
+        &self,
+        tab: &TabId,
+        target: &InspectTarget,
+        options: &InspectOptions,
+    ) -> Result<Option<Inspected>> {
+        self.lacks(Capability::Inspect)?;
+        let op = wire::HostOp::Inspect {
+            target: match target {
+                InspectTarget::Ref(r) => wire::Target::Ref(r.clone()),
+                InspectTarget::Selector(s) => wire::Target::Selector(s.clone()),
+            },
+            depth: options.depth,
+            name: options.name.clone(),
+        };
+        let answer = match (self.page_call(tab, op).await, target) {
+            (Err(EngineError::InvalidSelector(_)), InspectTarget::Selector(s)) => {
+                return Err(EngineError::InvalidSelector(s.clone()));
+            }
+            (answer, _) => answer?,
+        };
+        match answer.result {
+            wire::HostResult::Inspected { inspected } => inspected
+                .map(|json| from_page_json(&json))
+                .transpose()
+                .map_err(|e| EngineError::Engine(format!("invalid inspect result: {e}"))),
             other => Err(unexpected(&other)),
         }
     }
@@ -2248,6 +2320,17 @@ impl Context for HostedContext {
         }
     }
 
+    async fn copy_cookies(&self, cookies: &[Cookie]) -> Result<CookieCopy> {
+        self.copy(cookies).await
+    }
+
+    /// Never fails: what no host confirmed deleted, the next one deletes
+    /// before it opens any tab.
+    async fn delete_cookies(&self, keys: &[CookieKey]) -> Result<()> {
+        self.delete(keys).await;
+        Ok(())
+    }
+
     /// Hosted tabs count here, but only the host can unload them: asleep
     /// ones are the unloaded ones.
     async fn usage(&self) -> Result<Usage> {
@@ -2639,6 +2722,54 @@ mod tests {
         host.reply(close.id, 1, done());
         closing.await.unwrap().unwrap();
         assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
+    }
+
+    /// A person can answer a dialog before the host answers the call it
+    /// ended: the call still ran or was refused, as the host says.
+    #[tokio::test]
+    async fn a_dialog_closed_before_the_answer_still_decides_it() {
+        for refused in [false, true] {
+            let ctx = Arc::new(HostedContext::new(Timing::default()));
+            let mut host = ctx
+                .attach("webkit", &["open".into(), "navigate".into()])
+                .unwrap();
+            let opening = tokio::spawn({
+                let ctx = ctx.clone();
+                async move { ctx.open_tab(Some("http://a/")).await }
+            });
+            let open = host.next_call().await.unwrap();
+            assert!(open.begin().is_some());
+            host.reply(open.id, 1, done());
+            let tab = opening.await.unwrap().unwrap();
+            let reload = tokio::spawn({
+                let (ctx, tab) = (ctx.clone(), tab.clone());
+                async move { ctx.reload(&tab).await }
+            });
+            let call = host.next_call().await.unwrap();
+            assert!(call.begin().is_some());
+            let dialog = wire::HostDialog {
+                kind: wire::DialogKind::Alert,
+                message: "hi".into(),
+                default_prompt: None,
+                url: None,
+            };
+            host.event(&tab.0, wire::HostEvent::DialogOpened { dialog });
+            host.event(&tab.0, wire::HostEvent::DialogClosed);
+            let open = wire::HostOutcome::Error(wire::ErrorBody {
+                code: wire::ErrorCode::DialogOpen,
+                message: "open".into(),
+            });
+            host.answer(call.id, 1, refused, open);
+            let ended = reload.await.unwrap();
+            assert!(
+                match &ended {
+                    Err(EngineError::DialogOpen(d)) => refused && d.message == "hi",
+                    Err(EngineError::DialogOpened(d)) => !refused && d.message == "hi",
+                    _ => false,
+                },
+                "refused {refused}: {ended:?}"
+            );
+        }
     }
 
     /// A tab the host closed is gone when the answer arrives: a host that

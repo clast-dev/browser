@@ -23,9 +23,10 @@ use tokio::sync::{broadcast, oneshot};
 use crate::{
     StoreId, TabRecords, WebKitContext,
     console::ConsoleHandler,
-    dialog::{self, DialogDelegate, Shown},
+    dialog::{self, DialogDelegate, Shown, Start},
     metadata::{Metadata, TabMetadata},
     navigation::{Navigation, NavigationDelegate},
+    network::NetworkDelegate,
     passwords::PasswordHandler,
     picker::Picker,
     records::RawRecords,
@@ -46,6 +47,7 @@ struct NativeContext {
     store: Retained<WKWebsiteDataStore>,
     next_tab: Cell<u64>,
     tabs: RefCell<Vec<Rc<Tab>>>,
+    page_size: Cell<NSSize>,
     events: broadcast::Sender<TabEvent>,
     metadata: broadcast::Sender<(TabId, TabMetadata)>,
     logins: broadcast::Sender<(TabId, LoginEvent)>,
@@ -63,6 +65,7 @@ struct Tab {
     delegate: Retained<NavigationDelegate>,
     dialogs: Retained<DialogDelegate>,
     console: Retained<ConsoleHandler>,
+    network: Option<Retained<NetworkDelegate>>,
     passwords: Retained<PasswordHandler>,
 }
 
@@ -168,7 +171,7 @@ define_class!(
 
 impl Tab {
     fn new(mtm: MainThreadMarker, id: TabId, context: &NativeContext) -> Self {
-        let frame = NSRect::new(NSPoint::ZERO, NSSize::new(1280.0, 720.0));
+        let frame = NSRect::new(NSPoint::ZERO, context.page_size.get());
         // SAFETY: the marker proves main-thread access. Configure the
         // store before WebKit copies the configuration, and retain its weak delegate.
         let (view, delegate, console, passwords) = unsafe {
@@ -191,6 +194,7 @@ impl Tab {
             delegate.observe(&view);
             (view, delegate, console, passwords)
         };
+        let network = NetworkDelegate::install(mtm, &view);
         let dialogs = DialogDelegate::new(mtm, id.clone(), context.events.downgrade());
         // SAFETY: the view and its weak UI delegate, retained by this tab,
         // stay on the AppKit thread.
@@ -207,6 +211,7 @@ impl Tab {
             delegate,
             dialogs,
             console,
+            network,
             passwords,
         }
     }
@@ -215,6 +220,7 @@ impl Tab {
         RawRecords {
             records: TabRecords {
                 console: self.console.messages(),
+                network: self.network.as_ref().map(|network| network.requests()),
             },
             passwords: self.passwords.held(),
         }
@@ -314,6 +320,11 @@ pub(super) fn tab_view(id: u64, mtm: MainThreadMarker, tab: &TabId) -> Result<Re
     Ok(context(id, mtm)?.tab(tab, false)?.view.clone())
 }
 
+pub(super) fn set_page_size(id: u64, mtm: MainThreadMarker, size: NSSize) -> Result<()> {
+    context(id, mtm)?.page_size.set(size);
+    Ok(())
+}
+
 async fn with_context<T: Send + 'static>(
     id: u64,
     operation: &'static str,
@@ -346,11 +357,13 @@ pub(super) async fn with_tab<T: Send + 'static>(
 /// [`with_tab`] for work the tab's page must answer: while a dialog blocks
 /// the page it fails with [`EngineError::DialogOpen`], checked on AppKit
 /// right before `work` would run. `blocked` runs on the view instead, for
-/// state that must not outlive the refusal, such as a held button.
+/// state that must not outlive the refusal, such as a held button. `work`
+/// does not run once the caller took `start`.
 pub(super) async fn on_page<T: Send + 'static>(
     id: u64,
     tab: &TabId,
     operation: &'static str,
+    start: Start,
     blocked: impl FnOnce(&WKWebView) + Send + 'static,
     work: impl FnOnce(&WKWebView, &Retained<NavigationDelegate>, oneshot::Sender<Result<T>>)
     + Send
@@ -361,7 +374,9 @@ pub(super) async fn on_page<T: Send + 'static>(
         tab,
         operation,
         move |tab, reply| match dialog::refuse_open(tab.dialogs.current()) {
-            Ok(()) => work(&tab.view, &tab.delegate, reply),
+            Ok(()) if start.take() => work(&tab.view, &tab.delegate, reply),
+            // A dialog, answered by now, ended the call.
+            Ok(()) => {}
             Err(error) => {
                 blocked(&tab.view);
                 let _ = reply.send(Err(error));
@@ -458,6 +473,7 @@ pub(super) async fn create_context(store: Option<StoreId>) -> Result<WebKitConte
             store,
             next_tab: Cell::new(0),
             tabs: RefCell::default(),
+            page_size: Cell::new(NSSize::new(1280.0, 720.0)),
             events: events.clone(),
             metadata: metadata.clone(),
             logins: logins.clone(),
@@ -699,7 +715,7 @@ pub(super) async fn close_idle_tab(
                     // SAFETY: WebKit delivers this completion on the main thread.
                     if capturing
                         || native.dialogs.current().is_some()
-                        || view.window().is_some()
+                        || !crate::backstage::off_screen(view)
                         || unsafe { view.isLoading() }
                         || revision != metadata.info.revision
                         || !eligible(&metadata.info.url)
@@ -744,8 +760,9 @@ impl Drop for CancelNavigation {
 }
 
 /// Fails with [`EngineError::DialogOpen`] while the tab's page has a
-/// dialog open, and with [`EngineError::DialogOpened`] when the page opens
-/// one before its load finishes; the load is left running then.
+/// dialog open or opens one before the load begins, and with
+/// [`EngineError::DialogOpened`] when the page opens one before its load
+/// finishes; the load is left running then.
 pub(super) async fn navigate(
     id: u64,
     tab: &TabId,
@@ -764,13 +781,17 @@ pub(super) async fn navigate(
     let probe_ticket = ticket.clone();
     let probe_tab = tab.clone();
     let tab = tab.clone();
+    let start = Start::default();
+    let begin = start.clone();
     let done = with_context(id, name, move |_, context, reply| {
         let started = context.tab(&tab, include_opening).and_then(|tab| {
             dialog::refuse_open(tab.dialogs.current())?;
             Ok(tab)
         });
         match started {
-            Ok(tab) => tab.delegate.start(&tab.view, operation, ticket, reply),
+            Ok(tab) if begin.take() => tab.delegate.start(&tab.view, operation, ticket, reply),
+            // A dialog, answered by now, ended the call.
+            Ok(_) => {}
             Err(error) => {
                 let _ = reply.send(Err(error));
             }
@@ -786,7 +807,7 @@ pub(super) async fn navigate(
             done.await
         }
     };
-    let result = dialog::unless_open(shown, done).await;
+    let result = dialog::unless_open(shown, start, done).await;
     if !matches!(result, Err(EngineError::Timeout(_))) {
         cancel.ticket = None;
     }

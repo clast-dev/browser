@@ -132,6 +132,15 @@ pub fn summary(groups: &Groups) -> String {
     }
 }
 
+/// The [`SESSION_COLORS`] entry `index` as `0xRRGGBB`; grey for one this
+/// shell does not know.
+pub(crate) fn chip_color(index: u8) -> u32 {
+    let (_, hex) = SESSION_COLORS
+        .get(usize::from(index))
+        .unwrap_or(&SESSION_COLORS[7]);
+    u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0x8C8C8C)
+}
+
 pub(crate) fn row(session: &SessionInfo, now_ms: u64) -> Row {
     let reported = session.agent.as_ref().map(|agent| &agent.reported);
     let name = |text: &Option<String>| {
@@ -156,14 +165,8 @@ pub(crate) fn row(session: &SessionInfo, now_ms: u64) -> Row {
         .or_else(|| session.space.as_deref().map(last_part))
         .unwrap_or_else(|| session.id.clone());
     let (color, glyph) = session.identity.as_ref().map_or_else(
-        || (SESSION_COLORS[7].1, String::new()),
-        |identity| {
-            let hex = SESSION_COLORS
-                .get(usize::from(identity.color))
-                .unwrap_or(&SESSION_COLORS[7])
-                .1;
-            (hex, identity.glyph.clone())
-        },
+        || (chip_color(u8::MAX), String::new()),
+        |identity| (chip_color(identity.color), identity.glyph.clone()),
     );
     let idle = session.state != SessionState::Settled
         && session
@@ -173,7 +176,7 @@ pub(crate) fn row(session: &SessionInfo, now_ms: u64) -> Row {
     let card = card(session, reported, worktree.as_deref(), now_ms);
     Row {
         id: session.id.clone(),
-        color: u32::from_str_radix(color.trim_start_matches('#'), 16).unwrap_or(0x8C8C8C),
+        color,
         glyph,
         avatar: session
             .identity

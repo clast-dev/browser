@@ -10,6 +10,8 @@
 //! clast-browser open [URL]               # prints the tab id
 //! clast-browser navigate TAB URL
 //! clast-browser snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N]
+//! clast-browser inspect TAB REF | --selector CSS [--depth N] [--max-bytes N]
+//!     # the element's HTML and the selectors that find it
 //! clast-browser click TAB REF
 //! clast-browser type TAB REF TEXT
 //! clast-browser press TAB [REF] KEY      # Enter, Mod+A, Shift+Tab
@@ -130,14 +132,15 @@ use clast_browser_sdk::{
     WorkspaceEngine, describe_notice, describe_receipt, parse_workspace_engine, settings,
 };
 use clast_browser_sdk::{
-    MessageFilter, NetworkFilter, describe_messages, describe_network, describe_request,
+    MessageFilter, NetworkFilter, describe_inspected, describe_messages, describe_network,
+    describe_request,
 };
 use clast_browser_sdk::{ScriptsQuery, describe_scripts};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -288,6 +291,7 @@ fn valid(args: &[&str]) -> bool {
     ) || matches!(args, ["journal", "show", id] if *id != "--json")
         || matches!(args, ["workspace", "--engine", engine] if parse_workspace_engine(Some(engine)).is_ok())
         || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
+        || matches!(args, ["inspect", _, options @ ..] if inspected(options).is_some())
         || matches!(args, ["request-human", _, reason] | ["request-human", _, reason, _] if human_reason(reason).is_some())
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
         || matches!(args, ["network", _, options @ ..] if network_filter(options).is_some())
@@ -511,6 +515,26 @@ fn scope(options: &[&str]) -> Option<SnapshotScope> {
     Some(scope)
 }
 
+/// `inspect`'s target, `REF` or `--selector CSS`, then its `--depth N` and
+/// `--max-bytes N`.
+fn inspected(options: &[&str]) -> Option<(Target, Option<u32>, Option<u64>)> {
+    let (target, rest) = match options {
+        ["--selector", css, rest @ ..] => (Target::Selector((*css).to_owned()), rest),
+        [r, rest @ ..] if !r.starts_with("--") => (Target::Ref((*r).to_owned()), rest),
+        _ => return None,
+    };
+    let (mut depth, mut max_bytes) = (None, None);
+    let mut rest = rest.iter();
+    while let Some(option) = rest.next() {
+        match *option {
+            "--depth" => depth = Some(rest.next()?.parse().ok()?),
+            "--max-bytes" => max_bytes = Some(rest.next()?.parse().ok()?),
+            _ => return None,
+        }
+    }
+    Some((target, depth, max_bytes))
+}
+
 async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result<(), Failure> {
     if !valid(args) || (action.is_some() && !takes_action(args)) {
         return Err(Failure::Usage);
@@ -619,6 +643,11 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                     println!("omitted: {} lines", snap.omitted);
                 }
                 println!("{}", snap.content.marked());
+            }
+            ["inspect", t, options @ ..] => {
+                let (target, depth, max) = inspected(options).expect("checked by valid()");
+                let found = c.inspect(&tab(t), target, depth, max).await?;
+                println!("{}", describe_inspected(&found));
             }
             ["click", t, r] => c.click(&tab(t), r).await?,
             ["type", t, r, text] => c.type_text(&tab(t), r, text).await?,
@@ -978,6 +1007,9 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
                     e.op,
                     e.duration_ms
                 );
+                if let Some(agent) = e.agent {
+                    print!("\tagent={:?}\tgrant={}", agent.name, agent.grant);
+                }
                 if let Some(action) = e.action {
                     print!("\taction={action:?}");
                 }

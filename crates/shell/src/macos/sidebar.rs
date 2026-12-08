@@ -7,7 +7,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use super::{Shell, theme};
+use super::{Shell, sessions::agent_chip, theme};
 use crate::{Action, FrameTab, save_sidebar_collapsed, save_sidebar_width, usage_label};
 use clast_browser_sdk::Tab;
 
@@ -223,19 +223,11 @@ impl Shell {
         let asleep = self.tab_is_asleep(&tab.tab);
         let held = tab.held_by_you;
         let claimant = tab.notes_holder.clone();
-        let states = [
-            asleep.then(|| "sleeping".to_owned()),
-            held.then(|| "held by you".to_owned()),
-            claimant
-                .as_ref()
-                .map(|holder| format!("notes go to {holder}")),
-        ];
-        let states: Vec<_> = states.into_iter().flatten().collect();
-        let tooltip: SharedString = if states.is_empty() {
-            label.clone()
-        } else {
-            format!("{label} ({})", states.join(", ")).into()
-        };
+        let chip = tab.agent.as_ref().map(|agent| {
+            let selector = format!("tab-agent-{}", tab.tab.0);
+            agent_chip(&agent.mark).debug_selector(|| selector)
+        });
+        let tooltip = tab_tooltip(tab, &label, asleep);
         let row = div()
             .id(SharedString::from(format!("tab-{}", tab.tab.0)))
             .group("tab-row")
@@ -259,15 +251,17 @@ impl Shell {
             .child(favicon(tab, &label));
         let row = if self.sidebar_collapsed {
             row.justify_center()
+                // Into the list's padding: further right, the chip or a badge
+                // covers the favicon's letter.
+                .children(chip.map(|chip| chip.w(px(18.)).absolute().top_0().left(px(-4.))))
                 .when(tab.loading, |row| {
                     row.child(activity_dot().absolute().top(px(5.)).right(px(7.)))
                 })
                 .when(held, |row| {
-                    row.child(held_marker().absolute().bottom(px(2.)).right(px(3.)))
+                    row.child(held_marker().absolute().bottom_0().right(px(-4.)))
                 })
                 .when(claimant.is_some(), |row| {
-                    // Flush left: an inset badge covers the favicon's letter.
-                    row.child(claim_marker().absolute().bottom(px(2.)).left_0())
+                    row.child(claim_marker().absolute().bottom_0().left(px(-4.)))
                 })
         } else {
             row.pl(px(8.))
@@ -281,6 +275,7 @@ impl Shell {
                     )
                 })
                 .when(tab.loading, |row| row.child(activity_dot()))
+                .children(chip)
                 .when(claimant.is_some(), |row| row.child(claim_marker()))
                 .when(held, |row| row.child(held_marker()))
                 .child(
@@ -445,6 +440,24 @@ fn tab_label(tab: &FrameTab) -> SharedString {
         tab.url.clone()
     }
     .into()
+}
+
+/// The tab's label, then what its markers mean.
+pub(super) fn tab_tooltip(tab: &FrameTab, label: &SharedString, asleep: bool) -> SharedString {
+    let agent = tab.agent.as_ref();
+    let holder = tab.notes_holder.as_ref();
+    let states = [
+        agent.map(|agent| format!("used by {} [{}]", agent.name, agent.mark.glyph)),
+        asleep.then(|| "sleeping".to_owned()),
+        tab.held_by_you.then(|| "held by you".to_owned()),
+        holder.map(|holder| format!("notes go to {holder}")),
+    ];
+    let states: Vec<_> = states.into_iter().flatten().collect();
+    if states.is_empty() {
+        label.clone()
+    } else {
+        format!("{label} ({})", states.join(", ")).into()
+    }
 }
 
 /// The service reports no favicons, so each row shows its host's initial.

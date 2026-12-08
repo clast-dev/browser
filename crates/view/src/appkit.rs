@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use clast_browser_engine::{Capability, Engine, TabId};
 use clast_browser_engine_webkit::{
     Backstage, LoginEvent, LoginForm, SavedLogins, SignIn, StoreId, WebKitEngine, fill_login,
-    inspector,
+    inspector, off_screen, persistent_stores,
 };
 use clast_browser_sdk::{Tab, host::Host};
 use objc2::rc::Retained;
@@ -69,13 +69,15 @@ pub struct AppKitHost {
 const HOST_PROVIDED: &[&str] = &["pointer", "pointer_hold", "select_tab"];
 
 /// The hello's capabilities: every operation the WebKit engine implements,
-/// since the views forward those to it, plus [`HOST_PROVIDED`], and
-/// `fill_login` for a host that has saved logins to fill.
-fn declared_capabilities(fill_login: bool) -> Vec<&'static str> {
+/// since the views forward those to it, plus [`HOST_PROVIDED`],
+/// `fill_login` for a host that has saved logins to fill, and
+/// `site_cookies` for one whose store is its workspace's own.
+fn declared_capabilities(fill_login: bool, site_cookies: bool) -> Vec<&'static str> {
     WebKitEngine::CAPABILITIES
         .iter()
         .copied()
         .chain(fill_login.then_some(Capability::FillLogin))
+        .chain(site_cookies.then_some(Capability::SiteCookies))
         .map(|c| c.name())
         .chain(HOST_PROVIDED.iter().copied())
         .collect()
@@ -107,6 +109,8 @@ impl AppKitHost {
     /// and site storage in persistent store `store` when given, so a later
     /// host of the workspace, in this process or the next, finds them.
     /// Remove it with [`AppKitHost::remove_store`] once the workspace ends.
+    /// `store` is the workspace's alone, never the person's profile: the
+    /// service may copy a site's cookies into it and delete them again.
     pub fn connect_in_store(
         mtm: MainThreadMarker,
         socket: &Path,
@@ -114,7 +118,8 @@ impl AppKitHost {
         state_dir: Option<&Path>,
         store: Option<StoreId>,
     ) -> impl Future<Output = Result<Self>> + Send + 'static {
-        Self::connect_with_logins(mtm, socket, token, state_dir, store, None)
+        let own = store.filter(|_| persistent_stores());
+        Self::start(mtm, socket, token, state_dir, store, None, own)
     }
 
     /// [`AppKitHost::connect_in_store`] for a window on the person's
@@ -129,6 +134,19 @@ impl AppKitHost {
         store: Option<StoreId>,
         saved: Option<Arc<dyn SavedLogins>>,
     ) -> impl Future<Output = Result<Self>> + Send + 'static {
+        Self::start(mtm, socket, token, state_dir, store, saved, None)
+    }
+
+    /// `own` is `store` when the service may copy cookies into it.
+    fn start(
+        mtm: MainThreadMarker,
+        socket: &Path,
+        token: &str,
+        state_dir: Option<&Path>,
+        store: Option<StoreId>,
+        saved: Option<Arc<dyn SavedLogins>>,
+        own: Option<StoreId>,
+    ) -> impl Future<Output = Result<Self>> + Send + 'static {
         let engine = WebKitEngine::new(mtm);
         let socket = socket.to_owned();
         let token = token.to_owned();
@@ -141,10 +159,10 @@ impl AppKitHost {
                 None => engine.create_context().await,
             }
             .map_err(engine_error)?;
-            // The app shows one tab at a time; input to the others, which
-            // are detached, would change a page the person cannot see.
-            context.require_window_for_input();
-            let declared = declared_capabilities(saved.is_some());
+            // The app shows one tab at a time; the others are detached, and
+            // agents work in them while the person looks at another.
+            context.park_for_input();
+            let declared = declared_capabilities(saved.is_some(), own.is_some());
             if let Some(saved) = saved {
                 context.lend_saved_logins(saved);
             }
@@ -153,7 +171,7 @@ impl AppKitHost {
             let (events, receiver) = broadcast::channel(64);
             let _ = events.send(ViewEvent::Attached);
             let logins = context.logins();
-            let views = Arc::new(HostedViews::new(context, events.clone(), state_dir));
+            let views = Arc::new(HostedViews::new(context, events.clone(), state_dir, own));
             let (requests, local) = mpsc::channel(8);
             let task = tokio::spawn(views.clone().serve(calls, sender, local));
             let logins = tokio::spawn(relay_logins(logins, Arc::downgrade(&views), events));
@@ -212,15 +230,23 @@ impl AppKitHost {
         }
     }
 
-    /// Put an idle view to sleep if it is still detached, stable and quiet,
-    /// and the app still considers its committed URL eligible.
+    /// Put an idle view to sleep if it is still off screen, stable and quiet,
+    /// no agent acted in it since `found_idle`, and the app still considers
+    /// its committed URL eligible. The sleep waits behind the tab's running
+    /// calls, so all of that is checked as the view would close.
     pub async fn sleep_if_idle(
         &self,
         tab: &Tab,
+        found_idle: std::time::Instant,
         eligible: impl FnOnce(&str) -> bool + Send + 'static,
     ) -> Result<bool> {
+        let (views, id) = (self.views.clone(), tab.0.clone());
+        let unused = move |url: &str| {
+            let acted = views.upgrade().and_then(|views| views.actions.last(&id));
+            acted.is_none_or(|at| at < found_idle) && eligible(url)
+        };
         Ok(self
-            .request_sleep(tab, Some(Box::new(eligible)))
+            .request_sleep(tab, Some(Box::new(unused)))
             .await?
             .is_some())
     }
@@ -280,6 +306,21 @@ impl AppKitHost {
             }
         });
         Ok(())
+    }
+
+    /// The size of the app's page area, for tabs opened from now on: an
+    /// agent may work in one before the app first mounts it, and mounting
+    /// it then leaves its viewport as it was.
+    pub fn set_page_area(&self, width: f64, height: f64) -> Result<()> {
+        let mtm = MainThreadMarker::new().ok_or(Error::WrongThread)?;
+        let views = self.views.upgrade().ok_or(Error::Disconnected)?;
+        let size = NSSize::new(width, height);
+        views.context.set_page_size(mtm, size).map_err(engine_error)
+    }
+
+    /// When an agent last acted on `tab`; none after it closed.
+    pub fn agent_acted_at(&self, tab: &Tab) -> Option<std::time::Instant> {
+        self.views.upgrade()?.actions.last(&tab.0)
     }
 
     /// The compressed viewport PNG retained for a sleeping tab.
@@ -572,9 +613,12 @@ fn frame(bounds: Bounds) -> Result<NSRect> {
 
 fn require_mounted(view: &NSView, tab: &Tab) -> Result<()> {
     // SAFETY: AppKit owns the superview on the main thread.
-    unsafe { view.superview() }
-        .map(|_| ())
-        .ok_or_else(|| Error::NotMounted(tab.0.clone()))
+    let detached = unsafe { view.superview() }.is_none();
+    // A view parked for an agent's input is not where the app mounted it.
+    if detached || (view.window().is_some() && off_screen(view)) {
+        return Err(Error::NotMounted(tab.0.clone()));
+    }
+    Ok(())
 }
 
 fn set_inspectable(view: &WKWebView, enabled: bool) -> bool {
@@ -603,9 +647,13 @@ mod tests {
                 "a host cannot declare {capability:?}"
             );
         }
-        let declared = declared_capabilities(false);
+        let declared = declared_capabilities(false, false);
         assert!(!declared.contains(&"fill_login"), "{declared:?}");
-        assert!(declared_capabilities(true).contains(&"fill_login"));
+        assert!(declared_capabilities(true, false).contains(&"fill_login"));
+        // Never the person's profile, whose cookies a revoke would delete.
+        assert!(!declared_capabilities(true, false).contains(&"site_cookies"));
+        assert!(declared_capabilities(false, true).contains(&"site_cookies"));
+        assert!(declared_capability("site_cookies").is_some());
         let from_engine: Vec<Capability> = declared
             .iter()
             .filter(|n| !HOST_PROVIDED.contains(n))

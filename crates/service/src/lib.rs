@@ -23,13 +23,13 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     BodyContent, Capability, Carried, Chord, Context, Cookie, CookieKey, Engine, EngineError,
-    LoginBinding, PointFrame, Pointer, Refusal, TabId, TabInfo, TrafficPoint,
+    InspectTarget, LoginBinding, PointFrame, Pointer, Refusal, TabId, TabInfo, TrafficPoint,
 };
 use clast_browser_protocol::settings::{self, Key, Setting};
 use clast_browser_protocol::{
     Area, BUILD_ID, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog,
-    DialogKind, ErrorBody, ErrorCode, Joinable, Level, LoginField, Notice, Op, Outcome,
-    PROTOCOL_MIN, PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity, ResponseBody, Role,
+    DialogKind, ErrorBody, ErrorCode, Joinable, JournalAgent, Level, LoginField, Notice, Op,
+    Outcome, PROTOCOL_MIN, PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity, ResponseBody, Role,
     ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine,
     monotonic_now_ms,
 };
@@ -62,12 +62,14 @@ mod holds;
 mod hosted;
 mod human;
 mod identity;
+mod inspect;
 mod install;
 mod journal;
 mod lease;
 mod saved;
 
 pub use install::{Installer, Progress};
+mod marks;
 mod notes;
 mod pairing;
 mod profile;
@@ -600,6 +602,9 @@ struct Stream {
     /// Tabs whose agent asked for the person (#911). Here so a tab's close
     /// or its browser's exit ends the request as the stream records it.
     human: human::Requests,
+    /// The joined agent each tab shows. Here so a tab's close or its
+    /// browser's exit ends the mark as the stream records it.
+    marks: marks::Marks,
     /// Values of running workflows that its events must not show.
     secrets: secrets::Live,
     /// What its tabs hold of secret workflows. Here so a tab's close, or
@@ -621,6 +626,7 @@ impl Stream {
             claims: claims::Claims::default(),
             pickers: holds::Pickers::default(),
             human: human::Requests::default(),
+            marks: marks::Marks::default(),
             secrets: secrets::Live::default(),
             tab_secrets: secrets::Tabs::default(),
             journal: journal::Session::default(),
@@ -646,6 +652,7 @@ impl Stream {
             self.tab_secrets.close(tab);
             self.journal.close(tab);
             self.human.close_tab(tab);
+            self.marks.close(tab);
         }
         let _ = self.sender.send(Recorded { event, exit: None });
     }
@@ -698,6 +705,7 @@ impl Stream {
         self.tab_secrets.clear();
         self.journal.clear();
         self.human.clear();
+        self.marks.clear();
         self.history.clear();
         let exit = Some(self.claims.end_browser());
         let _ = self.sender.send(Recorded { event: last, exit });
@@ -1356,7 +1364,8 @@ impl<E: Engine> Service<E> {
                                 Event::JoinRequested { .. }
                                 | Event::JoinEnded { .. }
                                 | Event::Joined { .. }
-                                | Event::PairedTabOpened { .. },
+                                | Event::PairedTabOpened { .. }
+                                | Event::TabAgent { .. },
                             ..
                         }) if !host => continue,
                         Ok(e) => e.event,
@@ -1935,7 +1944,8 @@ impl<E: Engine> Service<E> {
             .next_connection
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         lock(&self.peers).insert(conn, peer);
-        let requests = self.requests(&grant, conn, reader, ahead, write);
+        let agent = held.as_ref().map(|held| held.agent.clone());
+        let requests = self.requests(&grant, conn, agent, reader, ahead, write);
         // Revoking a grant, or closing the workspace, closes its
         // connections: dropping the requests drops the socket.
         let served = tokio::select! {
@@ -1982,9 +1992,9 @@ impl<E: Engine> Service<E> {
             return reject(&mut write, ErrorCode::BadRequest, e).await;
         }
         let grant = self.grants.read().await.get(&digest(token)).cloned();
-        let (workspace, hosted, closed) = match grant {
+        let (ws, hosted, closed) = match grant {
             Some(Grant::Workspace(w, Access::Host)) => match &w.hosted {
-                Some(h) => (w.id.clone(), h.clone(), w.session.watch()),
+                Some(h) => (w.clone(), h.clone(), w.session.watch()),
                 None => {
                     let e = "this workspace is not hosted";
                     return reject(&mut write, ErrorCode::Forbidden, e).await;
@@ -2007,7 +2017,12 @@ impl<E: Engine> Service<E> {
             return reject(&mut write, ErrorCode::HostTaken, e).await;
         };
         drop(handshake);
-        let role = Role::Host { workspace };
+        self.settle_copied(&ws);
+        let role = Role::Host {
+            workspace: ws.id.clone(),
+        };
+        // The connection must not keep an ended workspace.
+        drop(ws);
         send(&mut write, &ServerMessage::Welcome { role }).await?;
         let gone = session.gone();
         let mut calls = session.take_calls();
@@ -2032,8 +2047,9 @@ impl<E: Engine> Service<E> {
                             Ok(ClientMessage::HostReply {
                                 id,
                                 revision,
+                                refused,
                                 outcome,
-                            }) => session.reply(id, revision, outcome),
+                            }) => session.answer(id, revision, refused, outcome),
                             Ok(ClientMessage::HostEvent { tab, event }) => {
                                 session.event(&tab, event);
                             }
@@ -2110,6 +2126,7 @@ impl<E: Engine> Service<E> {
         &self,
         grant: &Grant<Ctx<E::Context>>,
         conn: u64,
+        agent: Option<JournalAgent>,
         mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
         mut ahead: Vec<u8>,
         mut write: tokio::net::unix::OwnedWriteHalf,
@@ -2304,6 +2321,7 @@ impl<E: Engine> Service<E> {
                         action,
                         retained,
                     )
+                    .map(|pending| pending.by(agent.clone()))
                 }
                 Grant::Workspace(w, Access::Host)
                     if self.journal.recording() && receipt.is_ok() =>
@@ -2845,6 +2863,12 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("only an agent's connection asks for a site sign-in");
                 return (Err(denied), None);
             }
+            // A window's store is the person's, whatever its host declares:
+            // a revoke would delete their own cookies.
+            Op::RequestSiteSignin { .. } if ws.hosted.is_some() && ws.webkit_store.is_none() => {
+                let e = EngineError::Unsupported(Capability::SiteCookies);
+                return (Err(error(e)), None);
+            }
             Op::RequestSiteSignin { site, project } => {
                 return (self.site_signin(ws, site, project).await, None);
             }
@@ -2869,7 +2893,7 @@ impl<E: Engine> Service<E> {
                             .into_iter()
                             .map(|(tab, info, _)| self.tab_entry(ws, epoch, tab, info))
                             .collect();
-                        client_tabs(Reply::Tabs { tabs }, epoch, &ws.id)
+                        marked(ws, access, client_tabs(Reply::Tabs { tabs }, epoch, &ws.id))
                     }
                     _ => Reply::Usage(Usage {
                         loaded_tabs: 0,
@@ -2979,6 +3003,14 @@ impl<E: Engine> Service<E> {
             Op::NoteAnswer { note, .. } => lock(&ws.notes).client_tab(epoch, note),
             op => needs_page(op).map(|t| client_tab(t.to_owned(), epoch)),
         };
+        let steps = receipts::acting_steps(&op);
+        // The tab a joined agent's call acts in, and its grant.
+        let acts = match access {
+            Access::Paired(grant) if receipts::takes_action(&op) => {
+                tab_of(&mut op).map(|tab| (client_tab(tab.clone(), epoch), grant))
+            }
+            _ => None,
+        };
         // The operation itself reloads an unloaded tab (or the description
         // before it does); tell the client that its page state is gone.
         dispatched.reached.store(true, Ordering::Relaxed);
@@ -3022,6 +3054,11 @@ impl<E: Engine> Service<E> {
             result
         })
         .await;
+        if let Some((tab, grant)) = acts
+            && receipts::acted(&result, steps.as_deref())
+        {
+            mark_tab(ws, &tab, grant, marks::Use::Acted);
+        }
         let crashed = match &result {
             Err(e) => Some(e),
             Ok(Reply::Workflow(report)) => report.failed.as_ref().map(|f| &f.error),
@@ -3036,7 +3073,7 @@ impl<E: Engine> Service<E> {
         if let (Ok(_), Some(tab)) = (&result, person_closes) {
             lock(&ws.tabs).closed_by_person(&tab);
         }
-        let result = result.map(|reply| client_tabs(reply, epoch, &ws.id));
+        let result = result.map(|reply| marked(ws, access, client_tabs(reply, epoch, &ws.id)));
         if let (Access::Paired(grant), Ok(Reply::Tab { tab })) = (access, &result)
             && let Some(name) = ws.pairing.name(grant)
         {
@@ -3045,6 +3082,7 @@ impl<E: Engine> Service<E> {
                 grant: grant.clone(),
                 name,
             });
+            mark_tab(ws, tab, grant, marks::Use::Opened);
         }
         let reloaded = page
             .zip(reload)
@@ -3410,6 +3448,43 @@ impl<E: Engine> Service<E> {
                     revision: snap.revision,
                     omitted,
                 }))
+            }
+            Op::Inspect {
+                tab,
+                target,
+                depth,
+                max_bytes,
+            } => {
+                let tab = TabId(tab);
+                let depth = depth
+                    .unwrap_or(inspect::DEFAULT_DEPTH)
+                    .min(inspect::MAX_DEPTH);
+                let max = max_bytes
+                    .unwrap_or(inspect::DEFAULT_HTML)
+                    .min(inspect::MAX_HTML);
+                let (wanted, selector) = match target {
+                    Target::Ref(r) => (InspectTarget::Ref(r), None),
+                    Target::Selector(s) => (InspectTarget::Selector(s.clone()), Some(s)),
+                };
+                let found = inspect::read(&**ws, &tab, &wanted, depth).await;
+                let (found, role) = found.map_err(fail)?.ok_or_else(|| ErrorBody {
+                    code: ErrorCode::NoMatch,
+                    message: format!(
+                        "no element matches the selector {}",
+                        selector.as_deref().unwrap_or_default()
+                    ),
+                })?;
+                let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                let secrets = &entry.events.tab_secrets;
+                let known = secrets.known(&client_tab(tab.0, epoch), &passwords);
+                Ok(Reply::Inspected(Box::new(inspect::reply(
+                    found,
+                    role,
+                    selector,
+                    known.as_deref(),
+                    self.nonce.clone(),
+                    max as usize,
+                ))))
             }
             Op::Click { tab, r#ref } => {
                 let client = client_tab(tab.clone(), epoch);
@@ -4626,6 +4701,7 @@ impl<E: Engine> Service<E> {
             revision: info.revision,
             can_go_back: info.can_go_back,
             can_go_forward: info.can_go_forward,
+            agent: None,
         }
     }
 
@@ -5446,12 +5522,14 @@ impl<E: Engine> Service<E> {
         *lock(&self.this_time) = (idle, max);
     }
 
-    /// Makes join grants' tokens stop working; their pairing entries are
-    /// already gone.
-    async fn forget_grants(&self, digests: &[[u8; 32]]) {
+    /// Makes the tokens of join grants to `ws` stop working; their pairing
+    /// entries are already gone.
+    async fn forget_grants(&self, ws: &WorkspaceEntry<Ctx<E::Context>>, digests: &[[u8; 32]]) {
         if digests.is_empty() {
             return;
         }
+        // Before the first wait: a caller that hangs up there ends this call.
+        drop_ended_marks(ws);
         let mut grants = self.grants.write().await;
         for d in digests {
             grants.remove(d);
@@ -5495,7 +5573,7 @@ impl<E: Engine> Service<E> {
                     // Rechecked under the pairing lock: a reconnect since
                     // the read above moved the end.
                     if let Some(ended) = ws.pairing.end_if_due(&grant, idle, max) {
-                        service.forget_grants(&[ended]).await;
+                        service.forget_grants(&ws, &[ended]).await;
                         return;
                     }
                     continue;
@@ -5741,7 +5819,7 @@ impl<E: Engine> Service<E> {
     /// a failed write or read-back, rolls back what the copy wrote.
     async fn copy_signin<T>(
         &self,
-        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
         export: signin::Export,
         requester: &tokio::sync::oneshot::Sender<T>,
     ) -> Result<Reply, ErrorBody> {
@@ -5765,22 +5843,38 @@ impl<E: Engine> Service<E> {
         self.may_copy(&approval, host, requester)?;
         let (mut copied, mut refused) = (Vec::new(), Vec::new());
         if !inside.is_empty() {
-            let browser = self.browser().await?;
-            let (context, ..) = self.context(ws, &browser).await?;
+            let context = if let Some(hosted) = &ws.hosted {
+                self.rehost_webkit(ws).await?;
+                Arc::new(Ctx::Hosted(hosted.clone()))
+            } else {
+                let browser = self.browser().await?;
+                self.context(ws, &browser).await?.0
+            };
             // Again once the browser is ready: nothing awaits between this
             // check and the write.
             self.may_copy(&approval, host, requester)?;
             let cookies: Vec<Cookie> = inside.into_iter().map(engine_cookie).collect();
             let written: Vec<CookieKey> = cookies.iter().map(Cookie::key).collect();
+            // On disk before the write: a service that dies after it still
+            // leaves the next one what to delete.
+            self.keep_copied(ws, &owners, &written)?;
             match context.copy_cookies(&cookies).await {
                 Ok(copy) if !requester.is_closed() => {
                     for key in &copy.copied {
                         owners.insert(key.clone(), approval.clone());
                     }
                     (copied, refused) = (copy.copied, copy.refused);
+                    self.save_copied(ws, &owners);
+                }
+                // It never reached the app: what is under those keys is the
+                // workspace's own.
+                Err(e @ (EngineError::HostUnavailable(_) | EngineError::Unsupported(_))) => {
+                    self.save_copied(ws, &owners);
+                    return Err(error(e));
                 }
                 outcome => {
                     roll_back(context.as_ref(), &mut owners, &written, &approval).await;
+                    self.save_copied(ws, &owners);
                     outcome.map_err(error)?;
                     return Err(err(ErrorCode::SigninDenied, "the requester left"));
                 }
@@ -5828,7 +5922,9 @@ impl<E: Engine> Service<E> {
     /// Deletes the cookies of ended approvals from `ws`, whatever their
     /// value now: from its browser context, or from its sleep checkpoint
     /// while its browser sleeps. When the delete fails they stay owned, and
-    /// the workspace's next copy or approval end tries again.
+    /// the workspace's next copy or approval end tries again. A WebKit
+    /// workspace loses an app that fails it, and its next app deletes them
+    /// before it opens a tab.
     async fn sweep(
         &self,
         ws: &WorkspaceEntry<Ctx<E::Context>>,
@@ -5841,6 +5937,13 @@ impl<E: Engine> Service<E> {
             .map(|(key, _)| key.clone())
             .collect();
         if ended.is_empty() {
+            return;
+        }
+        if let Some(hosted) = &ws.hosted {
+            // Off the owners at once: the context keeps what is still owed.
+            let _ = hosted.delete_cookies(&ended).await;
+            owners.retain(|key, _| !ended.contains(key));
+            self.save_copied(ws, owners);
             return;
         }
         let mut b = ws.binding.lock().await;
@@ -5913,7 +6016,10 @@ impl<E: Engine> Service<E> {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let token = random_hex();
         pairing::Approval {
-            grant: format!("g{n}"),
+            // The count starts over with the service, and a project's own
+            // space keeps its journal across that: the rest of the id keeps
+            // its agents apart there.
+            grant: format!("g{n}-{}", &random_hex()[..8]),
             digest: digest(&token),
             token,
         }
@@ -6016,7 +6122,7 @@ impl<E: Engine> Service<E> {
                         Grant::Workspace(w.clone(), Access::Paired(grant.clone())),
                     );
                     drop(grants);
-                    self.forget_grants(&replaced).await;
+                    self.forget_grants(&w, &replaced).await;
                     return Ok(Reply::Joined {
                         workspace,
                         grant,
@@ -6090,7 +6196,7 @@ impl<E: Engine> Service<E> {
                 let ended = ws
                     .pairing
                     .set_advert(conn, title.clone(), *profile, &announce);
-                self.forget_grants(&ended).await;
+                self.forget_grants(ws, &ended).await;
                 Ok(Reply::Done)
             }
             Op::Focused => {
@@ -6155,7 +6261,7 @@ impl<E: Engine> Service<E> {
                 }
                 match revoked {
                     Ok(ended) => {
-                        self.forget_grants(&ended).await;
+                        self.forget_grants(ws, &ended).await;
                         Ok(Reply::Done)
                     }
                     Err(e) => Err(e),
@@ -7267,6 +7373,30 @@ fn client_tabs(reply: Reply, epoch: u32, workspace: &str) -> Reply {
     }
 }
 
+/// A tab listing for the person's app also names the joined agent of each
+/// tab; agents learn nothing of each other's grants.
+fn marked<C>(ws: &WorkspaceEntry<C>, access: &Access, mut reply: Reply) -> Reply {
+    if let (Access::Host, Reply::Tabs { tabs }) = (access, &mut reply) {
+        for t in tabs {
+            t.agent = ws.events.marks.of(&t.tab, &ws.pairing);
+        }
+    }
+    reply
+}
+
+fn mark_tab<C>(ws: &WorkspaceEntry<C>, tab: &str, grant: &str, how: marks::Use) {
+    let open = |tab: &str| lock(&ws.tabs).is_open(tab);
+    let publish = |e| ws.events.send(e);
+    let marks = &ws.events.marks;
+    marks.set(tab, (grant, how), &ws.pairing, open, publish);
+}
+
+/// Takes the marks of `ws`'s ended grants off its tabs.
+fn drop_ended_marks<C>(ws: &WorkspaceEntry<C>) {
+    let publish = |e| ws.events.send(e);
+    ws.events.marks.drop_ended(&ws.pairing, publish);
+}
+
 /// Longest page-controlled URL kept in a buffered event, as the engine
 /// cuts its own event URLs.
 const MAX_EVENT_URL: usize = 8 << 10;
@@ -7432,6 +7562,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::PickStart { tab }
         | Op::PickCancel { tab }
         | Op::Snapshot { tab, .. }
+        | Op::Inspect { tab, .. }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
@@ -7527,6 +7658,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Reload { tab }
         | Op::PickStart { tab }
         | Op::Snapshot { tab, .. }
+        | Op::Inspect { tab, .. }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
@@ -7688,6 +7820,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::PickStart { .. } | Op::PickCancel { .. } => Capability::Pick,
         Op::Snapshot { scope, .. } if scope.root.is_some() => Capability::SnapshotRoot,
         Op::Snapshot { .. } => Capability::Snapshot,
+        Op::Inspect { .. } => Capability::Inspect,
         Op::Click { .. } | Op::Type { .. } => Capability::Input,
         Op::Press { .. } => Capability::Press,
         Op::Fill { .. } => Capability::Fill,

@@ -40,8 +40,8 @@ this repository existed; its full history is in `git log`.
   element-local points, held across calls, plus answers to JavaScript dialogs.
 - Workflows run many steps in one call, with secret parameters redacted as
   `[secret]`, refusal of ambiguous selectors, and action receipts.
-- Evidence: console and network logs per tab (the console also in the Mac
-  app's WebKit tabs), performance traces and video
+- Evidence: console and network logs per tab (also in the Mac app's WebKit
+  tabs), performance traces and video
   recording under `chromium.*`.
 - `request` shows what one request sent and got back (Chromium): query, headers,
   body, redirects, timing and the script that started it. `network`, `request`
@@ -51,6 +51,8 @@ this repository existed; its full history is in `git log`.
   `network_messages` reads WebSocket and server-sent event messages (Chromium).
 - `scripts` lists a page's scripts, searches them and reads part of one
   (Chromium), with credentials as `[redacted]`.
+- `inspect` shows an element's HTML and the CSS selectors that find it, the most
+  stable first, with their match counts (Chromium and WebKit).
 - A smaller MCP tool set that costs agents less context. Sessions survive an
   MCP server restart and can be listed, ended and revived; each gets its own
   color and glyph.
@@ -89,12 +91,16 @@ this repository existed; its full history is in `git log`.
   `agent-cursor.json` without a restart.
 - Agents join the visible shell by approval; the default now needs no click.
   A host token controls who may join.
+- Agents that share a window each get a color and glyph. The sidebar shows them
+  on the tabs an agent opened or last acted in, and the journal names the agent
+  of each event.
 - Join approvals can last "this time" (until no connection has held the grant
   for 2 minutes, or 24 hours) or "always for this project", and MCP and the
   CLI report their working directory as the project. A window on the
   person's profile always asks, whatever `sessions.auto_allow_join` says.
-- An agent in a headless Chromium workspace can ask for the person's
-  sign-in to one site (`request_site_signin`). The profile host asks the
+- An agent in a headless Chromium workspace, its project's own space or
+  another WebKit workspace can ask for the person's sign-in to one site
+  (`request_site_signin`). The profile host asks the
   person "this time", "always for this site" or "always for this project"
   and exports the site's cookies; the reply counts the cookies the workspace
   now holds. When the approval ends, the copied cookies are deleted again.

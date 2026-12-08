@@ -21,13 +21,11 @@ use objc2_web_kit::{
 };
 use serde::Deserialize;
 
+use crate::RECORDS_KEPT;
 use crate::dialog::bounded;
 
 const BINDING: &str = "clastConsole";
 const BRIDGE: &str = include_str!("console_bridge.js");
-
-/// Messages kept per tab, as the Chromium engine keeps them.
-pub const CONSOLE_KEPT: usize = 1000;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -83,7 +81,7 @@ impl Log {
                     url,
                     id,
                 } => {
-                    if self.0.len() == CONSOLE_KEPT {
+                    if self.0.len() == RECORDS_KEPT {
                         self.0.pop_front();
                     }
                     let message = ConsoleMessage {
@@ -194,14 +192,14 @@ mod tests {
     #[test]
     fn the_newest_messages_stay_and_long_text_is_cut_with_a_mark() {
         let mut log = Log::default();
-        for n in 0..CONSOLE_KEPT + 5 {
+        for n in 0..RECORDS_KEPT + 5 {
             log.record(&format!(r#"[{{"level":"info","text":"{n}"}}]"#));
         }
-        assert_eq!(log.0.len(), CONSOLE_KEPT);
+        assert_eq!(log.0.len(), RECORDS_KEPT);
         assert_eq!(texts(&log)[0], "5");
         // What the script sends of a longer text: one character past the cut.
         let long = "x".repeat(8193);
         log.record(&format!(r#"[{{"level":"info","text":"{long}"}}]"#));
-        assert_eq!(texts(&log)[CONSOLE_KEPT - 1], format!("{} …", &long[1..]));
+        assert_eq!(texts(&log)[RECORDS_KEPT - 1], format!("{} …", &long[1..]));
     }
 }

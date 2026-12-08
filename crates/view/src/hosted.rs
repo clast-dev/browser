@@ -8,18 +8,23 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Capability, ConsoleMessage, Context, EngineError, LoginField as EngineField, MarkerPlacement,
-    Refusal, TabEvent, TabEventKind, TabId, TabInfo,
+    Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, InspectOptions,
+    InspectTarget, LoginField as EngineField, MarkerPlacement, NetworkRequest as Request, Refusal,
+    SameSite, TabEvent, TabEventKind, TabId, TabInfo,
 };
 use clast_browser_engine_webkit::{
-    CONSOLE_KEPT, LoadPhase, LoadStatus, Mouse, TabMetadata, UploadMeta, WebKitContext,
+    LoadPhase, LoadStatus, Mouse, RECORDS_KEPT, StoreId, TabMetadata, UploadMeta, WebKitContext,
+    copy_cookies, delete_cookies,
 };
 use clast_browser_sdk::host::{
     DialogKind, HostCall, HostCalls, HostConsoleMessage, HostDialog, HostElementShot, HostEvent,
-    HostOp, HostResult, HostSender, LoginField, MarkerTarget, MouseEvent, ViewState,
+    HostOp, HostResult, HostSender, LoginField, MarkerTarget, MouseEvent, SiteCookieKey, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
-use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, Initiator, Level, LoadState, Tab};
+use clast_browser_sdk::{
+    Area, Bounds, CookieSameSite, ErrorBody, ErrorCode, Initiator, Level, LoadState,
+    NetworkRequest, SiteCookie, Tab, Target,
+};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
@@ -102,6 +107,8 @@ pub(super) struct HostedViews {
     /// The agents' recent actions per tab, for the app's action log.
     pub(super) actions: ActionLog,
     state_dir: Option<PathBuf>,
+    /// The workspace's own store, for a site sign-in's cookies.
+    own_store: Option<StoreId>,
 }
 
 /// How long `select_tab` waits for the app to mount the tab's view.
@@ -122,6 +129,8 @@ struct HostedTab {
     logged: Arc<[ConsoleMessage]>,
     /// What its password fields held in them, which the next view hides too.
     passwords: Arc<Passwords>,
+    /// The requests it made in them.
+    requested: Arc<[Request]>,
     info: TabInfo,
     load: LoadStatus,
     sequence: u64,
@@ -197,9 +206,23 @@ impl HostedTab {
 /// What a tab recorded in `earlier` views and has `now`, as much as one
 /// view keeps.
 fn newest<T: Clone>(earlier: &[T], now: Vec<T>) -> Vec<T> {
-    let dropped = (earlier.len() + now.len()).saturating_sub(CONSOLE_KEPT);
+    let dropped = (earlier.len() + now.len()).saturating_sub(RECORDS_KEPT);
     let all = earlier.iter().cloned().chain(now);
     all.skip(dropped).collect()
+}
+
+fn network_request(request: Request) -> NetworkRequest {
+    NetworkRequest {
+        id: request.id,
+        method: request.method,
+        url: request.url,
+        resource_type: request.resource_type,
+        status: request.status,
+        mime_type: request.mime_type,
+        failure: request.failure,
+        script: None,
+        messages: None,
+    }
 }
 
 fn console_message(message: ConsoleMessage) -> HostConsoleMessage {
@@ -258,6 +281,7 @@ impl HostedViews {
         context: WebKitContext,
         events: broadcast::Sender<ViewEvent>,
         state_dir: Option<PathBuf>,
+        own_store: Option<StoreId>,
     ) -> Self {
         let delivery = AsyncMutex::new(Delivery {
             updates: context.tab_updates(),
@@ -276,6 +300,7 @@ impl HostedViews {
             cursor: AgentCursor::new(),
             actions: ActionLog::default(),
             state_dir,
+            own_store,
         }
     }
 
@@ -348,6 +373,65 @@ impl HostedViews {
             .collect()
     }
 
+    /// Answers a cookie call while the service still waits for it. False
+    /// after a delete that was not done: the views must go, or their pages
+    /// would keep using a sign-in that ended. The lost connection is the
+    /// service's answer then.
+    async fn answer_cookies(
+        &self,
+        call: &HostCall,
+        sender: &HostSender,
+    ) -> clast_browser_sdk::Result<bool> {
+        let timed_out = || Err(EngineError::Timeout("change cookies".into()));
+        let outcome = if call.expired() {
+            timed_out()
+        } else {
+            // Short of the deadline, so the views are gone when it passes.
+            tokio::time::timeout(call.left().mul_f32(0.9), self.change_cookies(&call.call))
+                .await
+                .unwrap_or_else(|_| timed_out())
+        };
+        if outcome.is_err() && matches!(call.call, HostOp::DeleteCookies { .. }) {
+            return Ok(false);
+        }
+        sender
+            .reply(call.id, 0, outcome.map_err(error_body))
+            .await?;
+        Ok(true)
+    }
+
+    /// Runs a [`HostOp::CopyCookies`] or [`HostOp::DeleteCookies`] on the
+    /// workspace's own store.
+    async fn change_cookies(&self, op: &HostOp) -> clast_browser_engine::Result<HostResult> {
+        let store = self
+            .own_store
+            .ok_or(EngineError::Unsupported(Capability::SiteCookies))?;
+        match op {
+            HostOp::CopyCookies { cookies } => {
+                let cookies: Vec<Cookie> = cookies.iter().map(engine_cookie).collect();
+                let copy = copy_cookies(store, &cookies).await?;
+                let copied = copy.copied.iter().map(|key| SiteCookieKey {
+                    name: key.name.clone(),
+                    domain: key.cookie_domain(),
+                    path: key.path.clone(),
+                });
+                Ok(HostResult::CookiesCopied {
+                    copied: copied.collect(),
+                    refused: copy.refused,
+                })
+            }
+            HostOp::DeleteCookies { keys } => {
+                let keys: Vec<CookieKey> = keys
+                    .iter()
+                    .map(|key| CookieKey::new(&key.name, &key.domain, &key.path))
+                    .collect();
+                delete_cookies(store, &keys).await?;
+                Ok(HostResult::Done)
+            }
+            _ => unreachable!("only cookie calls come here"),
+        }
+    }
+
     pub(super) async fn serve(
         self: Arc<Self>,
         mut calls: HostCalls,
@@ -369,6 +453,14 @@ impl HostedViews {
             let work = tokio::select! {
                 call = calls.next_call() => {
                     let Some(call) = call? else { return Ok(()) };
+                    // Finished before any later call starts: the service
+                    // deletes a revoked sign-in ahead of the tabs it reopens.
+                    if matches!(call.call, HostOp::CopyCookies { .. } | HostOp::DeleteCookies { .. }) {
+                        if !self.answer_cookies(&call, &sender).await? {
+                            return Ok(());
+                        }
+                        continue;
+                    }
                     ViewWork::Call(call)
                 }
                 request = local.recv() => {
@@ -649,6 +741,7 @@ impl HostedViews {
         }
         let mut delivery = self.delivery.lock().await;
         self.drain_updates(&mut delivery.updates, sender).await?;
+        let refused = matches!(result, Err(EngineError::DialogOpen(_)));
         let (revision, outcome) = match result {
             Ok(answer) => {
                 let mut revision = answer.revision;
@@ -692,7 +785,10 @@ impl HostedViews {
             self.actions.record(&call.tab, &call.call, failure);
         }
         drop(delivery);
-        sender.reply(call.id, revision, outcome).await
+        match outcome {
+            Err(error) if refused => sender.refuse(call.id, revision, error).await,
+            outcome => sender.reply(call.id, revision, outcome).await,
+        }
     }
 
     async fn flush_updates(&self, sender: &HostSender) -> clast_browser_sdk::Result<()> {
@@ -843,6 +939,7 @@ impl HostedViews {
                 let earlier = Passwords::clone(&tab.passwords);
                 ctx.restore_passwords(page, earlier).await?;
             }
+            awake.requested = tab.requested.clone();
             let url = awake.info.url.clone();
             return Ok(Answer::live(awake, HostResult::Reloaded { url }));
         }
@@ -850,6 +947,14 @@ impl HostedViews {
             let messages = self.console(tab).await?;
             let outcome = HostResult::Console {
                 messages: messages.into_iter().map(console_message).collect(),
+                missed_events: false,
+            };
+            return Ok(Answer::live(tab.clone(), outcome));
+        }
+        if matches!(&call.call, HostOp::Network) {
+            let requests = self.network(tab).await?;
+            let outcome = HostResult::Network {
+                requests: requests.into_iter().map(network_request).collect(),
                 missed_events: false,
             };
             return Ok(Answer::live(tab.clone(), outcome));
@@ -899,7 +1004,25 @@ impl HostedViews {
                 "the call expired before it ran".into(),
             ));
         }
-        let aimed = self.aim_ref_cursor(call, page, mark).await;
+        // Agents also act in tabs the app does not show. Those leave the
+        // cursor, which the window has one of, to the tab on screen.
+        let cursor = matches!(
+            &call.call,
+            HostOp::Click { .. }
+                | HostOp::Type { .. }
+                | HostOp::Press { .. }
+                | HostOp::Fill { .. }
+                | HostOp::SelectOption { .. }
+                | HostOp::Paste { .. }
+                | HostOp::Upload { .. }
+                | HostOp::Place { .. }
+                | HostOp::Mouse { .. }
+        ) && ctx.in_window(page).await?;
+        let aimed = if cursor {
+            self.aim_ref_cursor(call, page, mark).await
+        } else {
+            None
+        };
         if call.expired() {
             return Err(EngineError::HostUnavailable(
                 "the call expired before it ran".into(),
@@ -1012,7 +1135,6 @@ impl HostedViews {
                     }),
                 }
             }
-            HostOp::Network => return Err(EngineError::Unsupported(Capability::Network)),
             HostOp::PickStart => ctx.pick_start(page).await.map(|()| HostResult::Done)?,
             HostOp::PickCancel => ctx.pick_cancel(page).await.map(|()| HostResult::Done)?,
             HostOp::FindAnchor { anchor } => HostResult::Found {
@@ -1037,6 +1159,24 @@ impl HostedViews {
                     test_id: described.test_id,
                 }
             }
+            HostOp::Inspect {
+                target,
+                depth,
+                name,
+            } => {
+                let target = match target {
+                    Target::Ref(r) => InspectTarget::Ref(r.clone()),
+                    Target::Selector(s) => InspectTarget::Selector(s.clone()),
+                };
+                let options = InspectOptions {
+                    depth: *depth,
+                    name: name.clone(),
+                };
+                let inspected = ctx.inspect(page, &target, &options).await?;
+                HostResult::Inspected {
+                    inspected: inspected.map(|i| i.to_json()),
+                }
+            }
             HostOp::SelectTab => {
                 self.select(&call.tab, page, call).await?;
                 HostResult::Done
@@ -1052,7 +1192,7 @@ impl HostedViews {
                     .place(page, r#ref, points.clone(), *border, *frac, *scroll)
                     .await?;
                 // The pointer goes to the first point next.
-                if let Some(first) = placed.points.first() {
+                if let Some(first) = placed.points.first().filter(|_| cursor) {
                     let aim = Pointer::Aim(*first, placed.frame.rect);
                     self.cursor.show(mark, &call.tab, page, aim);
                 }
@@ -1070,7 +1210,9 @@ impl HostedViews {
                 // the check above. A release carries no revision and always goes.
                 let revision = call.revision.and_then(|r| r.checked_sub(tab.base));
                 ctx.mouse_in(page, mouse(*event), revision).await?;
-                self.cursor.show(mark, &call.tab, page, pointer(*event));
+                if cursor {
+                    self.cursor.show(mark, &call.tab, page, pointer(*event));
+                }
                 HostResult::Done
             }
             HostOp::BindLogin { r#ref } => {
@@ -1096,6 +1238,9 @@ impl HostedViews {
             | HostOp::Wake
             | HostOp::Stop
             | HostOp::Console
+            | HostOp::CopyCookies { .. }
+            | HostOp::DeleteCookies { .. }
+            | HostOp::Network
             | HostOp::SetMarkers { .. } => {
                 unreachable!()
             }
@@ -1166,6 +1311,7 @@ impl HostedViews {
             still: None,
             logged: Arc::default(),
             passwords: Arc::default(),
+            requested: Arc::default(),
             base,
             info,
             load,
@@ -1180,6 +1326,15 @@ impl HostedViews {
             None => Vec::new(),
         };
         Ok(newest(&tab.logged, now))
+    }
+
+    /// The requests the tab made since it opened, asleep or not.
+    async fn network(&self, tab: &HostedTab) -> clast_browser_engine::Result<Vec<Request>> {
+        let now = match &tab.page {
+            Some(page) => self.context.network(page).await?.entries,
+            None => Vec::new(),
+        };
+        Ok(newest(&tab.requested, now))
     }
 
     async fn sleep(
@@ -1240,6 +1395,7 @@ impl HostedViews {
                 still: Some(png.clone()),
                 logged: newest(&previous.logged, records.console).into(),
                 passwords: passwords.into(),
+                requested: newest(&previous.requested, records.network.unwrap_or_default()).into(),
                 ..previous.with(metadata)
             };
             // Once the view is unmapped, its final load update cannot be delivered.
@@ -1479,6 +1635,23 @@ fn pointer(event: MouseEvent) -> Pointer {
     }
 }
 
+fn engine_cookie(cookie: &SiteCookie) -> Cookie {
+    Cookie {
+        name: cookie.name.clone(),
+        value: cookie.value.clone(),
+        domain: cookie.domain.clone(),
+        path: cookie.path.clone(),
+        expires: cookie.expires,
+        secure: cookie.secure,
+        http_only: cookie.http_only,
+        same_site: cookie.same_site.map(|policy| match policy {
+            CookieSameSite::Strict => SameSite::Strict,
+            CookieSameSite::Lax => SameSite::Lax,
+            CookieSameSite::None => SameSite::None,
+        }),
+    }
+}
+
 fn error_body(error: EngineError) -> ErrorBody {
     // The service names the ref again; the detail names the input path.
     if let EngineError::PointRefused(_, refusal, detail) = error {
@@ -1623,10 +1796,10 @@ mod tests {
 
     #[test]
     fn a_woken_tab_keeps_as_much_as_one_view() {
-        let earlier: Vec<_> = (0..CONSOLE_KEPT).collect();
+        let earlier: Vec<_> = (0..RECORDS_KEPT).collect();
         assert_eq!(newest(&earlier, Vec::new()), earlier);
-        let kept = newest(&earlier, vec![CONSOLE_KEPT, CONSOLE_KEPT + 1]);
-        assert_eq!(kept, (2..CONSOLE_KEPT + 2).collect::<Vec<_>>());
+        let kept = newest(&earlier, vec![RECORDS_KEPT, RECORDS_KEPT + 1]);
+        assert_eq!(kept, (2..RECORDS_KEPT + 2).collect::<Vec<_>>());
     }
 
     fn hosted(page: Option<&str>, id: u64, phase: LoadPhase) -> HostedTab {
@@ -1635,6 +1808,7 @@ mod tests {
             still: None,
             logged: Arc::default(),
             passwords: Arc::default(),
+            requested: Arc::default(),
             info: TabInfo {
                 url: "about:blank".into(),
                 title: "Before navigation".into(),

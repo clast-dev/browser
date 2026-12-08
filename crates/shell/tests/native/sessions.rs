@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use clast_browser_sdk::{
-    Client, Endpoint, HumanReason, SessionInfo, SessionState, Tab, WorkspaceEngine,
+    Client, Endpoint, HumanReason, JoinGrant, SessionInfo, SessionState, Tab, WorkspaceEngine,
 };
 use clast_browser_shell::alerts::{Alerts, Permission, Step, Target, notification_target};
 use clast_browser_shell::instance::{Claim, Request, claim};
@@ -352,7 +352,8 @@ async fn show_a_backstage_tab(
     let token = grant.token.clone();
     let page = "data:text/html,<title>backstage</title><p id=p></p><script>\
                 const id=Math.random().toString(36).slice(2);let n=0;\
-                setInterval(()=>{p.textContent='load '+id+' tick '+(++n)},50)</script>";
+                const tick=()=>{p.textContent='load '+id+' tick '+(++n)};\
+                tick();setInterval(tick,50)</script>";
     let (agent, tab) = env
         .runtime
         .spawn(async move {
@@ -1222,8 +1223,141 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     env.counts_become(cx, "the revived session", (3, 0)).await;
     println!("ok revive_moves_a_settled_session_to_active");
 
+    joined_agents_mark_their_tabs(cx, &env, &native).await;
+
     // Last: its session would change the counts above.
     show_a_backstage_tab(cx, &env, &state_dir, &native).await;
+}
+
+/// #193: two agents that joined this window under one name. The sidebar
+/// marks each one's tab, and the person's tab stays unmarked.
+async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) {
+    let marks = |cx: &mut AsyncApp| {
+        cx.read_entity(&env.shell, |shell, _| {
+            let tabs = shell.frame().tabs();
+            tabs.iter()
+                .map(|t| (t.tab.clone(), t.agent.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    let yours = marks(cx);
+    assert!(!yours.is_empty() && yours.iter().all(|(_, agent)| agent.is_none()));
+    let mut agents = Vec::new();
+    for _ in 0..2 {
+        let socket = env.endpoint.socket.clone();
+        let joining = env.runtime.spawn(async move {
+            let mut pairing = Client::pair(&socket).await.unwrap();
+            let window = pairing.list_joinable().await.unwrap().workspaces.remove(0);
+            let join = pairing.request_join(&window.workspace, "Claude Code").await;
+            let join = join.unwrap();
+            let mut agent = Client::connect(&socket, &join.token).await.unwrap();
+            let page = "data:text/html,%3Ctitle%3EMerchant%20page%3C/title%3E";
+            let tab = agent.open_tab(Some(page)).await.unwrap();
+            (agent, join, tab)
+        });
+        // The window is on the person's profile, which always asks.
+        wait_for(cx, "the join request", |cx| {
+            cx.read_entity(&env.shell, |shell, _| shell.join_request())
+        })
+        .await;
+        env.act(cx, |shell, cx| shell.answer_join(true, cx));
+        agents.push(joining.await.unwrap());
+        wait_for(cx, "the join request to go", |cx| {
+            cx.read_entity(&env.shell, |shell, _| {
+                shell.join_request().is_none().then_some(())
+            })
+        })
+        .await;
+    }
+    let shown = wait_for(cx, "each agent's mark on its tab", |cx| {
+        let marks = marks(cx);
+        let of = |(_, join, tab): &(Client, JoinGrant, Tab)| {
+            let (_, agent) = marks.iter().find(|(t, _)| t == tab)?;
+            agent.clone().filter(|agent| agent.grant == join.grant)
+        };
+        Some([of(&agents[0])?, of(&agents[1])?])
+    })
+    .await;
+    assert_eq!(shown[0].name, shown[1].name);
+    assert_ne!(shown[0].mark.glyph, shown[1].mark.glyph);
+    assert_ne!(shown[0].mark.color, shown[1].mark.color);
+    let now = marks(cx);
+    assert!(yours.iter().all(|tab| now.contains(tab)));
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        // Clicks a toolbar button, `x` points from the left: a shortcut does
+        // not reach a window that is not key.
+        let click_toolbar = |x: f64| {
+            let height = native.contentView().unwrap().bounds().size.height;
+            let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+            for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+                let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                    kind, NSPoint::new(x, height - 22.), NSEventModifierFlags::empty(), 0., native.windowNumber(), None, 1, 1, 1.,
+                )
+                .unwrap();
+                app.sendEvent(&event);
+            }
+        };
+        let pause = |cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_secs(6));
+        // The notice that an agent joined goes first.
+        pause(cx).await;
+        capture(native, "tab-agents-expanded");
+        env.act(cx, |shell, cx| shell.open_approved_agents(cx));
+        pause(cx).await;
+        capture(native, "tab-agents-approved");
+        click_toolbar(224.);
+        wait_for(cx, "the sidebar to collapse", |cx| {
+            cx.read_entity(&env.shell, |shell, _| {
+                shell.sidebar_is_collapsed().then_some(())
+            })
+        })
+        .await;
+        pause(cx).await;
+        capture(native, "tab-agents-rail");
+
+        // The second agent's tab with every badge: it takes the tab's notes,
+        // and the person takes the tab with the toolbar's hand.
+        let (_, join, tab) = &agents[1];
+        let (socket, token) = (env.endpoint.socket.clone(), join.token.clone());
+        let claimed = tab.clone();
+        let claims = env.runtime.spawn(async move {
+            let agent = Client::connect(&socket, &token).await.unwrap();
+            let mut claims = agent.note_claims("Claude Code").await.unwrap();
+            claims.claim(&claimed).await.unwrap();
+            claims
+        });
+        let _claims = claims.await.unwrap();
+        let badges = |want: (bool, bool)| {
+            let (shell, tab) = (&env.shell, tab.clone());
+            move |cx: &mut AsyncApp| {
+                cx.read_entity(shell, |shell, _| {
+                    let row = shell.frame().tabs().iter().find(|t| t.tab == tab)?;
+                    ((row.notes_holder.is_some(), row.held_by_you) == want).then_some(())
+                })
+            }
+        };
+        wait_for(cx, "the claimed notes", badges((true, false))).await;
+        let hand = native.contentView().unwrap().bounds().size.width - 90.;
+        click_toolbar(hand);
+        wait_for(cx, "the person to hold the tab", badges((true, true))).await;
+        pause(cx).await;
+        capture(native, "tab-agents-rail-badges");
+        click_toolbar(hand);
+        wait_for(cx, "the tab handed back", badges((true, false))).await;
+        click_toolbar(100.);
+    }
+    env.runtime
+        .spawn(async move {
+            for (agent, _, tab) in &mut agents {
+                agent.close_tab(tab).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the agents' tabs to close", |cx| {
+        (marks(cx) == yours).then_some(())
+    })
+    .await;
+    println!("ok joined_agents_mark_their_tabs");
 }
 
 pub(crate) fn run() {

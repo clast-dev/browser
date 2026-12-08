@@ -467,7 +467,7 @@ fn cut_messages(m: &mut NetworkMessages, max: usize) {
     m.left_out += cut as u64;
 }
 
-fn cut_text(text: &mut String, max: usize) -> bool {
+pub(crate) fn cut_text(text: &mut String, max: usize) -> bool {
     let longer = text.len() > max;
     if longer {
         let mut end = max;

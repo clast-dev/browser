@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use base64::Engine as _;
+use clast_browser_sdk::describe_inspected;
 use clast_browser_sdk::{
     Area, Client, CloseReason, ConsoleLog, Dialog, ElementShot, Endpoint, Error, ErrorBody,
     ErrorCode, Event, Evidence, EvidenceKind, Gesture, JoinableList, Level, MAX_SLEEP_MS,
@@ -444,6 +445,9 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
         .flatten();
     let checked = match action {
         Some(a) if !a.is_string() => Err("argument action must be a string".to_owned()),
+        None if name == "inspect" && rest.get("ref").or(rest.get("selector")).is_none() => {
+            Err("inspect needs a ref or a selector".to_owned())
+        }
         _ => check_args(&rest, spec),
     };
     if let Err(why) = checked {
@@ -523,6 +527,13 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("depth", Kind::Count, false),
             ("interactive", Kind::Bool, false),
             ("max_items", Kind::Count, false),
+        ],
+        "inspect" => &[
+            TAB,
+            ("ref", Kind::Str, false),
+            ("selector", Kind::Str, false),
+            ("depth", Kind::Count, false),
+            ("max_bytes", Kind::Count, false),
         ],
         "close"
         | "select_tab"
@@ -1536,6 +1547,18 @@ impl Session {
                 main.capture(c);
                 vec![text_item(console_text(&log?))]
             }
+            "inspect" => {
+                let target = match args.get("ref") {
+                    Some(_) => Target::Ref(arg("ref").to_owned()),
+                    None => Target::Selector(arg("selector").to_owned()),
+                };
+                let depth = args.get("depth").and_then(Value::as_u64);
+                let depth = depth.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+                let max = args.get("max_bytes").and_then(Value::as_u64);
+                let inspected = c.inspect(&tab, target, depth, max).await;
+                main.capture(c);
+                vec![text_item(describe_inspected(&inspected?))]
+            }
             "network" => {
                 let text = |key: &str| args.get(key).and_then(Value::as_str);
                 let filter = NetworkFilter {
@@ -2174,9 +2197,9 @@ const HELP_TOPICS: &[&str] = &["workflow", "saved", "pointer", "keys", "notes", 
 /// `tools_list_stays_within_its_budget` holds it there. 12.5 KiB since
 /// `request_site_signin` (#162), 13 KiB since `fill_login`, 13.5 KiB since
 /// `request` (#200), 14 KiB since `scripts` (#203), 15 KiB since
-/// `network_messages` (#202).
+/// `network_messages` (#202), 15.5 KiB since `inspect` (#201).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 15 * 1024;
+const TOOLS_BUDGET: usize = 15 * 1024 + 512;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2232,12 +2255,13 @@ fn tools() -> Value {
                 "max_items": { "type": "integer", "minimum": 0 },
             }), &["tab"]),
         },
+        { "name": "inspect", "description": "An element's HTML and stable CSS selectors with match counts, by ref or selector. One marked unique works as a workflow selector.", "inputSchema": tab_ref(json!({ "selector": string, "depth": { "type": "integer", "minimum": 0 }, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab"]) },
         { "name": "click", "description": "Click an element like a person: only if it is attached and is what the pointer hits.", "inputSchema": tab_ref(json!({}), &["tab", "ref"]) },
         { "name": "type", "description": "Focus an element and type text at the caret.", "inputSchema": tab_ref(json!({ "text": string }), &["tab", "ref", "text"]) },
         { "name": "press", "description": "Press a key or chord, such as Enter or Mod+A, in the focused element, focusing ref first if given. See browser_help keys.", "inputSchema": tab_ref(json!({ "key": string }), &["tab", "key"]) },
         { "name": "key_down", "description": "Hold one key down until key_up; meanwhile other sessions' input to the tab answers input_busy. See browser_help keys.", "inputSchema": schema(json!({ "tab": tab, "key": string }), &["tab", "key"]) },
         { "name": "key_up", "description": "Release a key held with key_down.", "inputSchema": schema(json!({ "tab": tab, "key": string }), &["tab", "key"]) },
-        { "name": "select_tab", "description": "Show a tab in the visible browser's window. Input to a tab not on screen answers view_not_mounted.", "inputSchema": on_tab.clone() },
+        { "name": "select_tab", "description": "Show a tab to the person in the visible browser's window. Input does not need it: you can act in a tab that is not on screen. If input answers view_not_mounted, the tab sleeps: take a snapshot to wake it, then retry with its refs.", "inputSchema": on_tab.clone() },
         {
             "name": "pointer",
             "description": "Mouse input at points in an element, for canvases and custom widgets: click, hover, drag, wheel, scroll_into_view, or down, move and up across calls. Points are CSS px from the box's top left. See browser_help pointer.",

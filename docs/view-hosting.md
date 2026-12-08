@@ -210,8 +210,7 @@ preservation, and the localhost, note and media exemptions. Run it on a
 logged-in Mac from `browser/`:
 
 ```sh
-lockf -t 2400 "$HOME/.cache/clast-native-window.lock" env BROWSER_GATE_WAIT_SECONDS=2400 \
-  browser-gate run -- cargo test --locked -p clast-browser-shell --test tab_sleep
+cargo test --locked -p clast-browser-shell --test tab_sleep
 ```
 
 ### Measuring 20 tabs
@@ -385,7 +384,7 @@ operation to exercise.
   a tab's revision only grows. `HostCall.revision` uses the host's numbering.
   The service sends it with `click`, `type`, `fill`, `select_option`,
   `upload_chunk`, `upload`,
-  `is_visible`, `describe`, and `press` and `paste` with a ref,
+  `is_visible`, `describe`, and `inspect`, `press` and `paste` with a ref,
   rooted snapshots, element screenshots and `set_markers` with anchors.
 - `engine-hosted` depends on `protocol` as well as `engine` (the host call and
   event types are its interface); it does no I/O. The service owns the host
@@ -405,13 +404,23 @@ operation to exercise.
   host that declares `describe` answers `describe` with the label, text
   and test id of the element behind a ref (as `described`), which the
   service puts in an agent change's audit event; without it, the event
-  names the element by role and name only. An element `screenshot` reply can include
+  names the element by role and name only. A host that declares `inspect`
+  answers `inspect` with what `crates/engine/src/inspect.js` read of the
+  element, as JSON (as `inspected`, without it when nothing matches); the
+  service hides credentials in it. With the element's accessible `name`, the
+  script also answers whether that name holds a password field's value, which
+  the service is not told. A host whose cookie store is the
+  workspace's alone declares `site_cookies` and answers `copy_cookies` (as
+  `cookies_copied`) and `delete_cookies`. Both name no tab, and the host
+  finishes them before it starts a later call. A newly attached host that
+  owes a delete gets no other call until it answered; one that fails a
+  delete, or does not declare the capability, is dropped. A window on the
+  person's profile never declares it. An element `screenshot` reply can include
   `element: { rect, style, content }`: the frame from the same geometry
   helpers as `place`, and the content box in the CSS-scale PNG. The
   service binds that frame to the tab, ref and revision to make the
   observation. Older hosts omit the optional field. Response bodies and the
   Chromium traces and recordings answer `unsupported` on a hosted workspace.
-  So does `network` with `AppKitHost`, which does not declare it.
   Takeover works with any host: the service keeps the lease itself.
 - Hosted refs include a scope and document revision (`e1~0.2`). A ref from
   before a document change, hand-back or reattach answers `stale_ref`.
@@ -479,6 +488,10 @@ service tab IDs to the in-process WebKit views.
   it" (the call ran, and the agent gets a `dialog_open` result) only when the
   `dialog_opened` event arrived while the call was in flight; if a dialog was
   already open before the call, the same error is a refusal and nothing ran.
+  A dialog the page opens on its own can also come between the call and its
+  input: the host then answers with `refused: true` (`HostSender::refuse`),
+  and the service takes it as a refusal. A service from before `refused`
+  ignores it; a host from before it is read by the event's timing alone.
   A page that opens a dialog while it loads, in answer to `open_tab` or to
   the reopen on a replacement host, is the same: the host reports
   `dialog_opened`, then answers the open with `dialog_open`; the open
@@ -491,10 +504,14 @@ service tab IDs to the in-process WebKit views.
   prompt shows; `text` is ignored for other dialogs and when dismissing. A
   host with no dialog open answers `no_dialog`. `AppKitHost` declares
   `dialogs` and reports `alert`, `confirm` and `prompt`, not `beforeunload`.
-- `AppKitHost` declares `select_tab` (#813). Input (click, type, press,
-  fill, select_option, paste, upload) to a view in no window answers `view_not_mounted`, checked on
-  AppKit right before the input, and the service refuses input to a
-  sleeping tab the same way instead of waking it. An agent's `select_tab`
+- `AppKitHost` declares `select_tab` (#813). Input to a view in no window
+  first parks it in a backstage window of the engine's own
+  (`park_for_input`, #189), on AppKit right before the input. The view keeps
+  its size and stays there until the app mounts it, it sleeps or it closes.
+  A view no agent acts in stays detached, where WebKit throttles it. Call
+  `set_page_area` with the size you mount tabs at, so a tab opened in the
+  background starts at it. The service answers input to a sleeping tab with
+  `view_not_mounted` instead of waking it. An agent's `select_tab`
   arrives as `Select(tab)`: show the tab and mount its view without
   activating the app or moving keyboard focus. The call answers once the
   view is in a window and fails with `view_not_mounted` after 5 seconds; an

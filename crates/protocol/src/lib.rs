@@ -161,10 +161,14 @@ pub enum ClientMessage {
         capabilities: Vec<String>,
     },
     /// The host's answer to one [`ServerMessage::HostCall`]. `revision` is
-    /// the host's revision of the tab's page after the call.
+    /// the host's revision of the tab's page after the call. `refused` goes
+    /// with [`ErrorCode::DialogOpen`]: a dialog kept the call from running,
+    /// even one that opened after the call was sent.
     HostReply {
         id: u64,
         revision: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refused: bool,
         #[serde(flatten)]
         outcome: HostOutcome,
     },
@@ -501,6 +505,18 @@ pub enum HostOp {
     Describe {
         r#ref: String,
     },
+    /// The markup of `target`, down to `depth` levels below it, and the
+    /// selectors that find it; answers [`HostResult::Inspected`]. A selector
+    /// that does not parse answers [`ErrorCode::BadRequest`]. `name` is the
+    /// element's accessible name: the answer says whether it holds what a
+    /// password field does, which the service is not told. Hosts that
+    /// declare `inspect`.
+    Inspect {
+        target: Target,
+        depth: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     Wake,
     /// Shows the tab in the host's window without activating the app or
     /// taking focus from the person's frontmost app; answers once the
@@ -538,6 +554,20 @@ pub enum HostOp {
     /// Safe to repeat, including before a tab exists on a replacement host.
     /// Hosts that declare `pointer_hold`.
     ReleasePointer,
+    /// Writes `cookies` into the workspace's own cookie store and reads
+    /// them back; answers [`HostResult::CookiesCopied`]. Like
+    /// [`HostOp::DeleteCookies`] it names no tab (an empty `tab`), and the
+    /// host finishes it before it starts a later call. Only hosts whose
+    /// store is the workspace's alone, never the person's profile, declare
+    /// `site_cookies`.
+    CopyCookies {
+        cookies: Vec<SiteCookie>,
+    },
+    /// Deletes the cookies under `keys`, whatever their value now; fails
+    /// when one is still there after. Hosts that declare `site_cookies`.
+    DeleteCookies {
+        keys: Vec<SiteCookieKey>,
+    },
 }
 
 /// A file of a [`HostOp::Upload`]: its name, type (empty for none) and
@@ -596,6 +626,8 @@ impl HostOp {
                 | HostOp::Upload { .. }
                 | HostOp::AnswerDialog { .. }
                 | HostOp::Mouse { .. }
+                | HostOp::CopyCookies { .. }
+                | HostOp::DeleteCookies { .. }
                 // A scroll may run page handlers.
                 | HostOp::Place { scroll: true, .. }
         )
@@ -667,6 +699,13 @@ pub enum HostResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         test_id: Option<String>,
     },
+    /// Answers [`HostOp::Inspect`]: what the engines' shared script
+    /// (`crates/engine/src/inspect.js`) read, as JSON, or none when nothing
+    /// matches.
+    Inspected {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inspected: Option<String>,
+    },
     /// Answers [`HostOp::Fill`]: the value the field then holds, empty for a
     /// password field.
     Filled {
@@ -698,6 +737,13 @@ pub enum HostResult {
         points: Vec<[f64; 2]>,
         rect: [f64; 4],
         style: String,
+    },
+    /// Answers [`HostOp::CopyCookies`]: the keys of the cookies read back as
+    /// they were given, and the names of the others.
+    CookiesCopied {
+        copied: Vec<SiteCookieKey>,
+        #[serde(default)]
+        refused: Vec<String>,
     },
 }
 
@@ -798,7 +844,7 @@ pub enum HostEvent {
     /// with [`ErrorCode::DialogOpen`]. The service reads that answer as
     /// "this call opened the dialog" (the call ran) only when this event
     /// came while the call was in flight; when a dialog was already open
-    /// before the call, the answer is a refusal and nothing ran. Either way
+    /// before the call, or the answer says `refused`, nothing ran. Either way
     /// the service refuses later changes to the tab until
     /// [`HostEvent::DialogClosed`]. A dialog a page opens while it loads in
     /// answer to [`HostOp::OpenTab`] (or the reopen on a replacement host)
@@ -1048,6 +1094,14 @@ pub enum Event {
         tab: String,
         grant: String,
         name: String,
+    },
+    /// Host subscribers only: the joined agent that opened the tab or last
+    /// acted in it changed, or its grant ended (`agent` absent). A tab's
+    /// close or its browser's exit sends no event of this kind.
+    TabAgent {
+        tab: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<TabAgent>,
     },
     /// An agent claimed the tab's notes ([`Op::NoteClaim`]), under the
     /// `holder` name its claims connection gave (client-chosen text), or
@@ -1348,6 +1402,20 @@ pub enum Op {
         #[serde(flatten)]
         scope: SnapshotScope,
     },
+    /// The HTML of one element and the selectors that find it; reads only.
+    /// A selector names the first match in the document, or else in an open
+    /// shadow root or a same-origin frame, and answers
+    /// [`ErrorCode::NoMatch`] when there is none. `depth` levels below the
+    /// element are shown (3, at most 24), and `max_bytes` of HTML (8 KiB, at
+    /// most 256 KiB). Credentials read [`REDACTED`].
+    Inspect {
+        tab: String,
+        target: Target,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
     Click {
         tab: String,
         r#ref: String,
@@ -1517,7 +1585,7 @@ pub enum Op {
         key: String,
     },
     /// Asks the host app to show the tab in its window (hosted workspaces,
-    /// #813), so input to it stops answering [`ErrorCode::ViewNotMounted`].
+    /// #813). Input to a tab does not need it.
     /// The app is never activated and the person's frontmost app keeps
     /// focus. Answers [`Reply::Done`] once the tab's view is mounted.
     /// Refused with [`ErrorCode::UnderHumanControl`] while the person holds
@@ -2033,6 +2101,16 @@ pub struct SiteCookie {
     pub same_site: Option<CookieSameSite>,
 }
 
+/// What names a cookie in a store: one written with the same key replaces
+/// it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SiteCookieKey {
+    pub name: String,
+    /// As in [`SiteCookie`]: a leading dot includes subdomains.
+    pub domain: String,
+    pub path: String,
+}
+
 /// Shows the cookie's name and domain, never its value.
 impl std::fmt::Debug for SiteCookie {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2222,8 +2300,22 @@ pub struct JournalEvent {
     /// The saved workflow a `run_saved` event ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The joined agent that acted; absent for the session's own agent and
+    /// in events from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<JournalAgent>,
     pub outcome: JournalOutcome,
     pub duration_ms: u64,
+}
+
+/// A joined agent as the journal names it. Agents that gave the same name
+/// differ in their grant.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JournalAgent {
+    /// The grant's id, never its token.
+    pub grant: String,
+    /// The name the agent asked under; client-chosen, so untrusted.
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2458,6 +2550,30 @@ pub struct GrantEntry {
     /// It reaches the project's own space, not this window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_space: bool,
+    /// How this window's tabs show the agent; absent for a project's own
+    /// space, and from a service that assigns none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<AgentMark>,
+}
+
+/// How a joined agent looks to the person. The service assigns it when the
+/// grant is issued, so agents that gave the same name still differ.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentMark {
+    /// An index into [`SESSION_COLORS`].
+    pub color: u8,
+    /// Two characters, unique among the workspace's grants.
+    pub glyph: String,
+}
+
+/// The joined agent that opened a tab or last acted in it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TabAgent {
+    /// The grant's id, never its token.
+    pub grant: String,
+    /// The name the agent asked under; client-chosen, so untrusted.
+    pub name: String,
+    pub mark: AgentMark,
 }
 
 /// How long an approved join lasts ([`Op::AnswerJoin`]).
@@ -3704,6 +3820,7 @@ pub enum Reply {
     ResponseBody(ResponseBody),
     RequestDetails(Box<RequestDetails>),
     Scripts(Box<PageScripts>),
+    Inspected(Box<Inspected>),
     Trace(TraceSummary),
     Recording(Recording),
     Usage(Usage),
@@ -4353,6 +4470,103 @@ pub struct RequestTiming {
     pub finished_ms: Option<f64>,
 }
 
+/// One element of a page. The page chooses every string but `nonce` and
+/// `origin`: show them as [`Untrusted`] text with that origin and nonce.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Inspected {
+    pub origin: String,
+    pub nonce: String,
+    pub place: ElementPlace,
+    /// The element's nearest ancestors and itself, outermost first, as short
+    /// selectors.
+    pub path: Vec<String>,
+    /// The element's HTML, one element or text per line. Scripts and styles
+    /// are empty, field values read [`REDACTED`], and a comment says what
+    /// `depth` left out.
+    pub html: String,
+    /// `html` is only the start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Ways to find the element: those that match it alone first, then the
+    /// more stable first, and those with generated names last.
+    pub candidates: Vec<SelectorCandidate>,
+    /// For an item of a list, or a part of one: the selector that matches
+    /// the same element in every item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similar: Option<SelectorMatches>,
+    /// What the inspected selector matches; unset for a ref.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<SelectorMatches>,
+}
+
+/// Where an element is. A selector run on the tab's document reaches only
+/// [`ElementPlace::Document`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementPlace {
+    Document,
+    /// Inside a shadow root.
+    Shadow,
+    /// Inside a frame.
+    Frame,
+}
+
+/// One way to find an element.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SelectorCandidate {
+    #[serde(flatten)]
+    pub by: FindBy,
+    /// How many elements it matches now: in the tab's snapshot for a role,
+    /// else in the element's document or shadow root.
+    pub matches: u32,
+    /// A workflow's `selector` takes it as it is and finds this element
+    /// alone. Never set for a role, or outside the tab's document.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unique: bool,
+    /// It uses a name a build tool or framework made up, which the page's
+    /// next release or load may change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FindBy {
+    TestId {
+        selector: String,
+    },
+    Id {
+        selector: String,
+    },
+    /// The role and exact name a snapshot shows. No CSS selector says this.
+    Role {
+        role: String,
+        name: String,
+    },
+    Attribute {
+        selector: String,
+    },
+    Class {
+        selector: String,
+    },
+    /// Its place below a named ancestor.
+    Structure {
+        selector: String,
+    },
+}
+
+/// A CSS selector and the elements it matches now.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SelectorMatches {
+    pub selector: String,
+    pub matches: u32,
+    /// The first few as HTML, without the elements in them, each cut to 500
+    /// bytes or `max_bytes`, after which it ends in `…`. Only in
+    /// [`Inspected::matched`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first: Vec<String>,
+}
+
 /// One open tab. The title is page-controlled, so it is untrusted.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TabEntry {
@@ -4369,6 +4583,10 @@ pub struct TabEntry {
     /// #823's claimant badge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes_claimed_by: Option<String>,
+    /// The joined agent that opened the tab or last acted in it, while its
+    /// grant lasts. Only the host token's listing carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<TabAgent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -4517,11 +4735,10 @@ pub enum ErrorCode {
     /// The element picker is armed in the tab, so agent input is refused
     /// until it ends. Nothing ran; reads still work.
     PickerActive,
-    /// Input to a hosted tab needs its page view on screen, and the view is
-    /// detached: another tab is shown, or the tab sleeps. No click, key or
-    /// text reached the page; when the view left the window mid-call, the
-    /// target may already have been focused or selected. Show the tab with
-    /// [`Op::SelectTab`], then retry.
+    /// Input to a hosted tab that sleeps, which input does not wake: no
+    /// click, key or text reached the page. Take a snapshot, which wakes it,
+    /// then retry with its refs. Also a [`Op::SelectTab`] the app did not
+    /// follow, and input to a host that takes it only on screen.
     ViewNotMounted,
     /// A pointer's point lies outside the element's box, or outside the
     /// viewport once the element is scrolled into view. No pointer event
@@ -5212,11 +5429,49 @@ mod tests {
             let reply = ClientMessage::HostReply {
                 id: 4,
                 revision: 3,
+                refused: false,
                 outcome,
             };
             assert_eq!(serde_json::to_string(&reply).unwrap(), json);
             assert_eq!(serde_json::from_str::<ClientMessage>(json).unwrap(), reply);
         }
+
+        let refused = ClientMessage::HostReply {
+            id: 4,
+            revision: 3,
+            refused: true,
+            outcome: HostOutcome::Error(ErrorBody {
+                code: ErrorCode::DialogOpen,
+                message: "m".into(),
+            }),
+        };
+        let line = serde_json::to_string(&refused).unwrap();
+        assert_eq!(
+            line,
+            r#"{"type":"host_reply","id":4,"revision":3,"refused":true,"error":{"code":"dialog_open","message":"m"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(&line).unwrap(),
+            refused
+        );
+        // A service from before `refused` reads the rest.
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Before {
+            HostReply {
+                id: u64,
+                revision: u64,
+                #[serde(flatten)]
+                outcome: HostOutcome,
+            },
+        }
+        let Before::HostReply {
+            id,
+            revision,
+            outcome,
+        } = serde_json::from_str(&line).unwrap();
+        assert_eq!((id, revision), (4, 3));
+        assert!(matches!(outcome, HostOutcome::Error(e) if e.code == ErrorCode::DialogOpen));
 
         let event = ClientMessage::HostEvent {
             tab: "t1".into(),
@@ -5312,7 +5567,7 @@ mod tests {
         };
         assert_eq!(older, plain);
         let entry: GrantEntry = serde_json::from_str(r#"{"grant":"g1","name":"a"}"#).unwrap();
-        assert_eq!((entry.scope, entry.project), (None, None));
+        assert_eq!((entry.scope, entry.project, entry.mark), (None, None, None));
         let newer = r#"{"grant":"g1","name":"a","scope":"later","project":"/p"}"#;
         let entry: GrantEntry = serde_json::from_str(newer).unwrap();
         assert_eq!(entry.scope, Some(JoinScope::Unknown));

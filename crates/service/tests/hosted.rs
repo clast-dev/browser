@@ -1959,6 +1959,62 @@ async fn a_dialog_closed_right_after_the_answer_still_means_the_call_ran() {
     }
 }
 
+/// The page opened a dialog on its own after the click was sent and before
+/// it ran: the host says it refused the click, so nothing calls it done.
+#[tokio::test]
+async fn a_call_the_host_refused_for_a_newer_dialog_did_not_run() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "input", "dialogs"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            let result = match &call.call {
+                HostOp::Click { .. } => {
+                    let dialog = HostDialog {
+                        kind: DialogKind::Alert,
+                        message: "From a timer".into(),
+                        default_prompt: None,
+                        url: None,
+                    };
+                    let event = HostEvent::DialogOpened { dialog };
+                    sender.event(&call.tab, event).await.unwrap();
+                    let refused = ErrorBody {
+                        code: ErrorCode::DialogOpen,
+                        message: "open".into(),
+                    };
+                    sender.refuse(call.id, 1, refused).await.unwrap();
+                    continue;
+                }
+                HostOp::Snapshot { .. } => HostResult::Snapshot {
+                    url: "http://fixture.test/a".into(),
+                    content: "- button \"Count\" [ref=e1]".into(),
+                },
+                _ => HostResult::Done,
+            };
+            sender.reply(call.id, 1, Ok(result)).await.unwrap();
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let count = ref_of(&agent.snapshot(&tab).await.unwrap().content.text);
+    let action = clast_browser_sdk::new_action_id();
+    agent.set_action(action.clone());
+    let refused = agent.click(&tab, &count).await.unwrap_err();
+    assert!(matches!(refused, Error::Service(_)), "{refused:?}");
+    assert_eq!(refused.code(), Some(ErrorCode::DialogOpen), "{refused}");
+    assert!(refused.to_string().contains("From a timer"), "{refused}");
+    let receipt = agent.receipt(&action).await.unwrap();
+    assert_eq!(
+        receipt.state,
+        clast_browser_sdk::ReceiptState::Failed,
+        "{receipt:?}"
+    );
+    assert!(!receipt.dialog_open, "{receipt:?}");
+}
+
 /// #851: the person closed the dialog before the host saw the answer, and
 /// the page opened another before the caller resumed. The new one stays.
 #[tokio::test]

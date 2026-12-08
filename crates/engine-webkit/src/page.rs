@@ -10,8 +10,8 @@ use std::ptr;
 use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::{
-    Area, Described, EngineError, Located, LoginField, PageSnapshot, Result, SelectedOption,
-    describe_expression,
+    Area, Described, EngineError, InspectOptions, InspectTarget, Inspected, Located, LoginField,
+    PageSnapshot, Result, SelectedOption, describe_expression, inspect_expression, parse_inspected,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly, Message as _};
@@ -882,6 +882,49 @@ pub(crate) fn describe(
             Description::Ok { described } => parse(&described),
             Description::Stale if previously_issued => Err(EngineError::StaleRef(reference)),
             Description::Stale => Err(EngineError::UnknownRef(reference)),
+        });
+        let _ = reply.send(result);
+    });
+}
+
+/// The markup of `target` and the selectors that find it.
+pub(crate) fn inspect(
+    view: &WKWebView,
+    delegate: Retained<NavigationDelegate>,
+    target: InspectTarget,
+    options: &InspectOptions,
+    reply: Sender<Result<Option<Inspected>>>,
+) {
+    let (script, options) = (inspect_expression(), options.arguments());
+    let (script, issued) = match &target {
+        InspectTarget::Selector(selector) => {
+            let selector = serde_json::Value::from(selector.as_str());
+            (format!("({script})(null, {selector}, {options})"), false)
+        }
+        InspectTarget::Ref(r) => {
+            let Some(number) = ref_number(r) else {
+                let _ = reply.send(Err(EngineError::UnknownRef(r.clone())));
+                return;
+            };
+            let script = format!(
+                "(() => {{ const node = globalThis.__clastPage?.nodes.get({number}); \
+                 return node?.isConnected ? ({script})(node, null, {options}) : 'detached'; }})()"
+            );
+            (script, was_issued(view, number))
+        }
+    };
+    let revision = delegate.revision();
+    evaluate_script(view, &script, move |result| {
+        let moved = delegate.revision() != revision;
+        let result = result.and_then(|json| match &target {
+            InspectTarget::Ref(r) if moved || (issued && json == "detached") => {
+                Err(EngineError::StaleRef(r.clone()))
+            }
+            InspectTarget::Ref(r) if json == "detached" => Err(EngineError::UnknownRef(r.clone())),
+            InspectTarget::Selector(_) if moved => {
+                Err(engine("page navigated while inspecting; retry"))
+            }
+            _ => parse_inspected(&json, &target),
         });
         let _ = reply.send(result);
     });

@@ -11,7 +11,12 @@ pub(crate) struct IdleTabs {
     active: Option<Tab>,
     last_active: HashMap<String, Instant>,
     retry_after: HashMap<String, Instant>,
+    /// When an agent last acted in a tab, shown or not.
+    agents: HashMap<String, Instant>,
 }
+
+/// How long after an agent's action memory pressure leaves a tab loaded.
+const AGENT_AT_WORK: Duration = Duration::from_secs(60);
 
 impl IdleTabs {
     pub(crate) fn new(timeout: Duration) -> Self {
@@ -20,6 +25,7 @@ impl IdleTabs {
             active: None,
             last_active: HashMap::new(),
             retry_after: HashMap::new(),
+            agents: HashMap::new(),
         }
     }
 
@@ -51,11 +57,20 @@ impl IdleTabs {
             let live: HashSet<_> = tabs.iter().map(|tab| tab.tab.0.as_str()).collect();
             self.last_active.retain(|id, _| live.contains(id.as_str()));
             self.retry_after.retain(|id, _| live.contains(id.as_str()));
+            self.agents.retain(|id, _| live.contains(id.as_str()));
         }
     }
 
     pub(crate) fn touched(&mut self, tab: &Tab, now: Instant) {
         self.last_active.insert(tab.0.clone(), now);
+    }
+
+    /// An agent acted in `tab` at `at`: its idle clock starts over.
+    pub(crate) fn agent_acted(&mut self, tab: &Tab, at: Instant) {
+        self.agents.insert(tab.0.clone(), at);
+        if let Some(last) = self.last_active.get_mut(&tab.0) {
+            *last = at.max(*last);
+        }
     }
 
     pub(crate) fn candidates(&self, tabs: &[FrameTab], now: Instant, pressure: bool) -> Vec<Tab> {
@@ -69,7 +84,11 @@ impl IdleTabs {
             })
             .filter_map(|tab| self.last_active.get(&tab.tab.0).map(|last| (last, tab)))
             .filter(|(last, tab)| {
-                pressure
+                let at_work = self
+                    .agents
+                    .get(&tab.tab.0)
+                    .is_some_and(|at| now.duration_since(*at) < AGENT_AT_WORK);
+                (pressure && !at_work)
                     || (now.duration_since(**last) >= self.timeout
                         && self.retry_after.get(&tab.tab.0).is_none_or(|at| now >= *at))
             })
@@ -122,6 +141,22 @@ mod tests {
             idle.candidates(&tabs, switched + Duration::from_secs(10), false),
             [Tab("a".into())]
         );
+    }
+
+    #[test]
+    fn a_background_tab_an_agent_works_in_is_not_idle() {
+        let start = Instant::now();
+        let mut idle = IdleTabs::new(Duration::from_secs(660));
+        let tabs = [tab("a"), tab("b")];
+        idle.observe(&tabs, Some(&tabs[0].tab), start);
+        let acted = start + Duration::from_secs(600);
+        idle.agent_acted(&tabs[1].tab, acted);
+        let b = [Tab("b".into())];
+        let after = |seconds| acted + Duration::from_secs(seconds);
+        assert!(idle.candidates(&tabs, after(659), false).is_empty());
+        assert_eq!(idle.candidates(&tabs, after(660), false), b);
+        assert!(idle.candidates(&tabs, after(59), true).is_empty());
+        assert_eq!(idle.candidates(&tabs, after(60), true), b);
     }
 
     #[test]
@@ -249,6 +284,7 @@ mod tests {
             loading: false,
             held_by_you: false,
             notes_holder: None,
+            agent: None,
             browser_loading: false,
             navigation_error: None,
         }

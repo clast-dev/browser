@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::{
     Area, Carried, Chord, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described,
-    Dialog, DriveInput, Driven, FrameStream, HeldKey, Located, LoginBinding, MarkerPlacement,
-    MarkerTarget, Messages, NetworkRequest, PageScripts, PageSnapshot, PointFrame, Pointer,
-    Recorded, Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery,
-    SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TabStats, TraceSummary, Traffic,
-    TrafficPoint, UploadFile, Usage,
+    Dialog, DriveInput, Driven, FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected,
+    Located, LoginBinding, MarkerPlacement, MarkerTarget, Messages, NetworkRequest, PageScripts,
+    PageSnapshot, PointFrame, Pointer, Recorded, Recording, RequestDetails, ResponseBody, Result,
+    Screenshot, ScriptQuery, SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TabStats,
+    TraceSummary, Traffic, TrafficPoint, UploadFile, Usage,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -105,6 +105,7 @@ impl<C: Context> Context for Ctx<C> {
         locate(tab: &TabId, selector: &str) -> Option<Located>;
         is_visible(tab: &TabId, r: &str) -> bool;
         describe(tab: &TabId, r: &str) -> Described;
+        inspect(tab: &TabId, target: &InspectTarget, options: &InspectOptions) -> Option<Inspected>;
         forget_refs(tab: &TabId) -> ();
         response_body(tab: &TabId, request: &str, max_bytes: usize) -> ResponseBody;
         request_details(tab: &TabId, request: &str) -> RequestDetails;

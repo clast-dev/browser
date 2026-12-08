@@ -398,6 +398,11 @@ agent change produces one event, even without an action ID. A workflow
 produces one event with the steps that passed. A change that opens a dialog
 is complete. Host actions, failures and reads have no entries.
 
+An event from an agent that joined the session has `agent`, with the `name` it
+asked under and its `grant` id. Agents with the same name have different
+grants. The id is not the grant's token, and it stays in the journal after the
+grant ends. Events of the session's own agent, and older ones, have no `agent`.
+
 Events use Unix milliseconds for `at`. A ref resolved from a full or scoped
 snapshot adds its target role, name, page URL and snapshot revision when
 available. Workflow steps can include a CSS selector or navigation URL.
@@ -578,7 +583,7 @@ Each MCP server process uses one workspace. Without a configured token, it
 asks to join the visible shell on its first browser tool call. If no shell
 is connected or the person denies the request, MCP creates its own headless
 workspace with `<state dir>/owner-token`. Its tools are `open`, `navigate`,
-`snapshot`, `click`, `type`, `press`, `key_down`, `key_up`, `select_tab`, `pointer`, `fill`, `select_option`, `paste`, `screenshot` (viewport, full page
+`snapshot`, `inspect`, `click`, `type`, `press`, `key_down`, `key_up`, `select_tab`, `pointer`, `fill`, `select_option`, `paste`, `screenshot` (viewport, full page
 or one element), `tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
 ref. `workflow` runs several steps in one call and `evidence` fetches what it
 captured (see [Workflows](#workflows)). `notes`, `note_ack`, `note_answer`
@@ -664,6 +669,12 @@ agent can act on carry a ref:
   - button "Add one" [ref=e1]
 ```
 
+An element with `draggable="true"` is marked `[draggable]` and carries a ref
+whatever its role. One without a role shows as a `group`, and one without a
+name is named by its text. Elements in closed shadow roots are not marked. On
+Chromium, one the accessibility tree leaves out (`role="none"`, an image with
+an empty `alt`, an `<a>` without `href`) has no line.
+
 Refs belong to one page revision. A click moves the pointer onto the element,
 then checks, in an isolated world the page cannot patch, that the element is
 still attached and is what the pointer hits. If not, it fails (`stale_ref` or
@@ -695,6 +706,60 @@ options, `clast-browser snapshot TAB --ref|--selector|--depth|--interactive|--ma
 
 The reply's `omitted` counts the lines the scope left out of the root's
 subtree.
+
+### HTML and selectors
+
+A snapshot has no tags, classes or attributes. `inspect` (SDK:
+`Client::inspect`, CLI: `clast-browser inspect TAB REF` or `--selector CSS`)
+reads them for one element, with or without a ref, on Chromium and WebKit:
+
+```text
+path: html > body > main#shop > ul#results > li.row
+li matches 3
+the first is shown below; the first few are:
+...
+selectors:
+  #results > li:nth-of-type(1)  (structure, matches 1, unique)
+  li.row  (class, matches 3)
+all like it: #results > li  (matches 3)
+html:
+<li class="row">
+  <a class="css-4d5e6f" href="/p/1">Boots</a>
+</li>
+```
+
+- **Selectors** that match only this element come first, and among those a test
+  id, then an id, role and name, other attributes, classes, and its place below a
+  named ancestor. After all of them come those with a name that a build tool or
+  framework seems to have made up, marked `generated`. That is a guess from the
+  name's shape.
+- A selector marked `unique` works as a workflow `selector` unchanged. A role and
+  name is no CSS selector, so it never is.
+- `similar` ("all like it") is for an item of a list or a part of one: the
+  selector that matches the same element in every item.
+- **HTML** goes `depth` levels down (3, at most 24) and is cut to `max_bytes`
+  (8 KiB, at most 256 KiB). Long texts and attributes are shortened, and scripts,
+  styles and frames are shown empty.
+- `place` says when the element is in an open shadow root or a same-origin frame.
+  A selector is looked up there only if the document has no match, and none of the
+  element's selectors is `unique`, because a selector run on the document does
+  not reach it.
+
+It only reads, in an isolated world that the page's scripts cannot patch. Firefox
+answers `unsupported`. [Credentials](#credentials-in-replies) are hidden as in
+replies about traffic. In addition:
+
+- The `value` of every field people fill in and of every hidden field reads
+  `[redacted]`, and so does the `content` or `value` next to a name that says it is
+  a credential, such as `<meta name="csrf-token">`. Buttons, checkboxes, radio
+  buttons and options keep theirs.
+- What the page's password fields hold now is `[secret]` wherever the page
+  repeats it. A text or attribute with a URL-, form-, JSON- or HTML-encoded copy
+  is hidden whole.
+- A selector with a hidden value in it is left out.
+
+On WebKit, a password that is no longer in a password field is not known, so a
+copy the page keeps elsewhere shows.
 
 The Rust SDK exposes `back`, `forward`, `reload` and `stop`. Use a second
 connection to stop an in-flight load. `tab_info` reports whether back and
@@ -869,12 +934,21 @@ second deadline and is released with the keys.
 
 ### Showing a tab
 
-The visible shell shows one tab at a time; the others' views are detached,
-and sleeping tabs have none. Input to a hosted tab that is not on screen
-(`click`, `type`, `press`, `fill`, `select_option`, `paste`, `upload`, `pointer`) answers `view_not_mounted`: no click,
-key or text reaches the page (a view that leaves mid-call may already have
-focused or selected the target), and a sleeping tab is not woken for it. `select_tab` (SDK:
-`Client::select_tab`, MCP: `select_tab`, CLI: `select TAB`) asks the shell
+The visible shell shows one tab at a time, but agents can act in all of
+them: several agents can click, type and drag in different tabs of one window
+at once. Input to a tab that is not on screen does not show it, and the
+person's tab, window and focus stay as they are. From its first input on,
+such a tab runs at full speed out of sight until it is shown, sleeps or
+closes. An agent's action restarts the tab's idle clock.
+
+A sleeping tab is not woken for input (`click`, `type`, `press`, `fill`,
+`select_option`, `paste`, `upload`, `pointer`), which answers `view_not_mounted`: take a
+snapshot, which wakes it and gives fresh refs, then retry. When the person
+switches to or away from a tab in the middle of an agent's drag, the button is
+released and the drag answers `interrupted`.
+
+`select_tab` (SDK: `Client::select_tab`, MCP: `select_tab`, CLI: `select TAB`)
+only decides what the person sees. It asks the shell
 to show the tab, waking it first if it sleeps, and returns once its view is
 in the window. The app is never activated and keyboard focus stays where
 the person left it. The service refuses it with `under_human_control` while
@@ -1055,9 +1129,9 @@ request and stops at the first that fails, unless that step has
   and in the workspace's events (URLs, titles, dialog messages) while it runs
   and for 2 s after. It captures no screenshot. Conditions still check the
   page itself, so `wait` and `assert` can test for an echoed value.
-- The tab's `console`, `network`, `network_messages`, `request`, `response_body`
-  and `scripts` replies redact the
-  values until the tab closes, as its logs keep them. A workflow with
+- The tab's `console`, `network`, `network_messages`, `request`, `response_body`,
+  `scripts` and `inspect` replies redact the values until the tab closes, as its
+  logs keep them. A workflow with
   secrets on a tab being recorded answers `busy`, and so does
   `chromium_record_start` while one runs there. Direct calls such as
   `snapshot` and `screenshot` show the page as it is: a filled text field
@@ -1303,9 +1377,20 @@ Hosted WebKit records the same messages with a script that wraps the page's
 
 ## Requests
 
-`network` lists a tab's requests with their ids. `request` (SDK:
-`Client::request_details`, CLI: `clast-browser request TAB ID`) takes one and
-returns what it sent and got back:
+`network` lists the requests a tab made since it opened, in the order they
+started: method, URL, type, status and, when no answer came, the failure. A
+redirect is a request of its own. A tab keeps its newest 1000 requests across
+navigations and while it is unloaded. A browser or app that restarts begins a
+new list.
+
+Hosted WebKit lists them too. The page cannot see or change that record. WebKit
+does not report WebSockets, `data:` URLs, what a page takes from its memory
+cache, or a request it blocks before sending. A load from its disk cache can be
+missing, lack its status or leave out its redirects, and a request the page
+cancels before an answer came stays without a status.
+
+`request` (SDK: `Client::request_details`, CLI: `clast-browser request TAB ID`)
+takes an id from `network` and returns what that request sent and got back:
 
 - the request and each redirect it followed as `steps`, each with its URL, path,
   decoded query parameters, request and response headers, and status;
@@ -1418,9 +1503,10 @@ read `[redacted]`:
   prefix (GitHub, GitLab, Slack, Stripe, AWS, Google, npm and others), under any
   name.
 
-Values the service knows read `[secret]`: workflow secrets, and on Chromium
-what the tab's password fields held (the last 256 values), also URL- or
-JSON-encoded. While one was being typed, it is hidden from its fourth character
+Values the service knows read `[secret]`: workflow secrets, and on Chromium and
+hosted WebKit what the tab's password fields held (the last 256 values), also
+URL- or JSON-encoded. The Mac app hides the latter itself: they never reach the
+service. While one was being typed, it is hidden from its fourth character
 on. A password of 1 to 3 characters is hidden only where it is a whole string or
 parameter.
 `network`'s filters match what is shown, and `search` skips a match that touches a
@@ -1859,7 +1945,8 @@ is not taken and each window keeps its own store.
 
 #### Site sign-in for a headless workspace
 
-A headless workspace starts signed out. An agent asks for the person's sign-in
+A headless workspace starts signed out, and so does a [project's own
+space](#a-projects-own-space). An agent asks for the person's sign-in
 to one site with `request_site_signin{site, project?}` (SDK:
 `Client::request_site_signin`, MCP tool `request_site_signin{site}`, CLI
 `clast-browser request-site-signin SITE`), where `site` is a registrable
@@ -1884,15 +1971,16 @@ tells it when a request ends. Scopes:
 
 A later request an approval covers comes with `approved` set to its scope:
 the profile host exports with no prompt. The service writes the cookies into
-the workspace's Chromium context and reads them back. The reply,
-`site_signin{scope, copied, refused}`, counts the cookies the context now
+the workspace's Chromium context, or has the app write them into a WebKit
+workspace's own store, and reads them back. The reply,
+`site_signin{scope, copied, refused}`, counts the cookies the workspace now
 holds as the profile does and names the rest, a cookie of another site
-included. A cookie whose exported expiry is over 400 days away is written
-with Chromium's 400-day cap and counts as copied when it holds that capped
+included. In Chromium, a cookie whose exported expiry is over 400 days away is
+written with its 400-day cap and counts as copied when it holds that capped
 expiry. Otherwise it answers `host_unavailable` (no profile host),
 `host_gone`, `signin_denied`, `signin_timeout` (60 s), `nothing_to_copy` (an
-empty export) or `cookies_refused` (every cookie refused). Only Chromium
-workspaces copy; others answer `unsupported`.
+empty export) or `cookies_refused` (every cookie refused). Firefox workspaces,
+WebKit ones before macOS 14 and the person's own windows answer `unsupported`.
 
 A copy owns the cookies it confirmed; a later confirming copy takes them
 over. The owner token lists approvals with `list_site_signins` and ends one
@@ -1904,6 +1992,17 @@ the workspace's next copy or approval end. A copy that has not written yet
 writes nothing once its requester, the profile host or its approval is gone,
 and one whose requester hangs up or whose write fails takes back what it
 wrote. Copying never syncs anything back.
+
+A WebKit workspace's store outlives the app. When an approval ends while no
+app hosts the workspace, its cookies stay on disk until the next app hosts it,
+which deletes them before any tab loads. An app that cannot delete them is
+disconnected and gets none of the workspace's tabs. Approvals end with the service, so a
+project's space loses its copied sign-ins the same way after a service
+restart, and the agent asks again. For this, `spaces.json` lists the copied
+cookies' names, domains and paths, never their values. Any other WebKit
+workspace ends with the service or its session. If no app runs at that moment,
+or the service restarts, its store stays on disk with the copied cookies in it.
+No later workspace opens that store.
 
 #### Saved-login fill for a joined agent
 
@@ -2043,7 +2142,11 @@ agent in its project's own space or in this window, whatever it asked for
 ends `host_gone` when no host subscription is left or the advertising
 connection closes, and ends when its asker hangs up. `list_grants` and
 `revoke_grant` manage approved agents; revoking closes the grant's connections
-and its token stops working. A grant reaches the workspace like the workspace
+and its token stops working. Each grant to the window has a `mark`, a color and
+a two-character glyph the service assigns. For the host token, `list_tabs`
+gives each tab the `agent` that opened it or last acted in it (grant id, name
+and mark), and its subscription gets `tab_agent` when that changes. When a
+grant ends, its tabs lose their `agent`. A grant reaches the workspace like the workspace
 token and survives reconnects until revoked, unless its scope ends it first:
 
 - `this_time`: ends when no connection has held the grant for 2 minutes

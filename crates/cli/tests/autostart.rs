@@ -13,16 +13,15 @@ use tokio::time::{Instant, sleep};
 
 #[path = "../../../tests/support/build_daemon.rs"]
 mod build;
+#[path = "../../../tests/support/service_state.rs"]
+mod service_state;
+use service_state::StateDir;
 
 /// Exits on its own soon after the test stops using it.
 const SETTINGS: &str = "[service]\nexit_idle_after = \"2s\"\n";
 
-fn state_dir() -> tempfile::TempDir {
-    // Unix socket paths are short; keep the temp dir out of long TMPDIRs.
-    let dir = tempfile::Builder::new()
-        .prefix("cb925")
-        .tempdir_in("/tmp")
-        .unwrap();
+fn state_dir() -> StateDir {
+    let dir = StateDir::new("cb925");
     std::fs::write(dir.path().join("settings.toml"), SETTINGS).unwrap();
     dir
 }
@@ -91,6 +90,27 @@ fn starts(state: &Path, how: &str) -> usize {
         .count()
 }
 
+/// On macOS a build removes the binary first, even when nothing changed.
+#[test]
+fn a_later_build_leaves_the_daemon_under_test_in_place() {
+    assert_ne!(build::build_daemon().file_name().unwrap(), "clast-browserd");
+
+    let dir = tempfile::tempdir().unwrap();
+    let built = dir.path().join("clast-browserd");
+    std::fs::write(&built, "first").unwrap();
+    let kept = build::keep(&built).unwrap();
+    std::fs::remove_file(&built).unwrap();
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "first");
+
+    // Publishing a new build, and the same one again, leaves one link.
+    std::fs::write(&built, "second").unwrap();
+    for _ in 0..2 {
+        assert_eq!(build::keep(&built).unwrap(), kept);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "second");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+}
+
 #[tokio::test]
 async fn a_cli_call_starts_the_service_over_a_stale_socket_and_it_exits_when_unused() {
     let daemon = build::build_daemon();
@@ -99,7 +119,10 @@ async fn a_cli_call_starts_the_service_over_a_stale_socket_and_it_exits_when_unu
     let socket = state.join("browser.sock");
     // A dead daemon's socket file: present, with no listener.
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-    assert!(socket.exists() && !answers(&socket).await);
+    // A process that another test starts right now can inherit the listener
+    // and hold it until it exits.
+    wait_for("the dead socket to close", async || !answers(&socket).await).await;
+    assert!(socket.exists());
 
     let out = run(state, &daemon, &["sessions", "list"]).await;
     assert!(out.status.success(), "{}", text(&out));

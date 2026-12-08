@@ -12,7 +12,8 @@ use gpui_component::Root;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImageView, NSView,
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSImageView,
+    NSView,
 };
 use objc2_foundation::NSPoint;
 use objc2_web_kit::{WKMediaPlaybackState, WKWebView};
@@ -388,6 +389,17 @@ async fn idle_tab_keeps_still_and_metadata_and_wakes_on_click(
     }
     assert_eq!(media_state(&page).await, WKMediaPlaybackState::Playing);
     drop(page);
+    // An agent's input parks the background tab (#189); it still sleeps.
+    let target = first.clone();
+    let mut client = app
+        .runtime
+        .spawn(async move {
+            client.press(&target, None, "Escape").await.unwrap();
+            client
+        })
+        .await
+        .unwrap();
+    assert!(!app.asleep(cx, &first));
     click(&chrome, 70., tab_row(1));
     wait_for(cx, "idle tab to sleep", Duration::from_secs(10), |cx| {
         app.asleep(cx, &first).then_some(())
@@ -579,8 +591,11 @@ pub(crate) fn run() {
                         runtime: &runtime,
                     };
                     let mut test = std::pin::pin!(async {
-                        // GPUI must draw while another app is active.
-                        app.chrome(cx).window().unwrap().orderFrontRegardless();
+                        // An occluded GPUI window does not draw. The active app can raise its
+                        // windows at any time, so stay above normal ones.
+                        let native = app.chrome(cx).window().unwrap();
+                        native.setLevel(NSFloatingWindowLevel);
+                        native.orderFrontRegardless();
                         let (token, first) =
                             wait_for(cx, "shell connected", Duration::from_secs(10), |cx| {
                                 cx.read_entity(&app.shell, |shell, _| {
