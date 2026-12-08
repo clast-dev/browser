@@ -42,6 +42,11 @@ pub async fn start_from(daemon: std::path::PathBuf, settings: Option<&str>) -> (
     if let Some(settings) = settings {
         std::fs::write(state.path().join("settings.toml"), settings).unwrap();
     }
+    start_in(daemon, state).await
+}
+
+/// Starts `daemon` on `state`, which may hold what an earlier one kept.
+pub async fn start_in(daemon: std::path::PathBuf, state: tempfile::TempDir) -> (Daemon, Endpoint) {
     let socket = state.path().join("browser.sock");
     let mut daemon = Daemon(
         Command::new(daemon)

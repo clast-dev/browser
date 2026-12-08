@@ -43,6 +43,28 @@ pub struct Row {
     pub watchable: Vec<String>,
     /// The banner's browser name, "Chromium".
     pub engine: String,
+    /// A project's own space (#21): ending it deletes its logins and tabs,
+    /// so the person confirms first.
+    pub space: bool,
+}
+
+/// What the person loses with the space of `row`, for the confirmation;
+/// `working` while it is active, when agents may be using it.
+pub fn delete_warning(row: &Row, working: bool) -> String {
+    let tabs = match row.tabs {
+        0 => String::new(),
+        1 => " and open tab".to_owned(),
+        n => format!(" and {n} open tabs"),
+    };
+    let stops = if working {
+        " Agents using it will be stopped."
+    } else {
+        ""
+    };
+    format!(
+        "Delete the own space of {}? This removes its logins{tabs}.{stops}",
+        row.label
+    )
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -62,7 +84,9 @@ impl Row {
         let hints = [
             self.ending.then(|| "ending".to_owned()),
             self.idle.then(|| "idle".to_owned()),
-            self.keeps.clone(),
+            // Short: the sidebar cuts a longer line. The card says the rest.
+            self.space.then(|| "space".to_owned()),
+            self.keeps.clone().filter(|_| !self.space),
         ];
         std::iter::once(tabs)
             .chain(hints.into_iter().flatten())
@@ -117,16 +141,19 @@ pub(crate) fn row(session: &SessionInfo, now_ms: u64) -> Row {
             .map(str::to_owned)
     };
     let worktree = reported.and_then(|r| name(&r.worktree));
-    let worktree_name = worktree.as_deref().map(|path| {
+    let last_part = |path: &str| {
         Path::new(path)
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(path)
             .to_owned()
-    });
+    };
+    let worktree_name = worktree.as_deref().map(last_part);
     let label = reported
         .and_then(|r| name(&r.label))
         .or(worktree_name)
+        // A space no agent has come back to since the service started.
+        .or_else(|| session.space.as_deref().map(last_part))
         .unwrap_or_else(|| session.id.clone());
     let (color, glyph) = session.identity.as_ref().map_or_else(
         || (SESSION_COLORS[7].1, String::new()),
@@ -159,14 +186,21 @@ pub(crate) fn row(session: &SessionInfo, now_ms: u64) -> Row {
         ending: session.state == SessionState::Ending,
         keeps,
         card,
-        watchable: if session.mode == Some(BrowserMode::Headless)
-            && session.state != SessionState::Settled
+        // A space's tabs are always offered: one no app hosts now is handed
+        // to this app when the person picks its tab.
+        watchable: if session.space.is_some()
+            || (session.mode == Some(BrowserMode::Headless)
+                && session.state != SessionState::Settled)
         {
             session.open_tabs.clone()
         } else {
             Vec::new()
         },
-        engine: engine_name(session.engine.as_deref()),
+        engine: match session.space {
+            Some(_) => engine_name(Some("webkit")),
+            None => engine_name(session.engine.as_deref()),
+        },
+        space: session.space.is_some(),
     }
 }
 
@@ -205,6 +239,9 @@ fn card(
     now_ms: u64,
 ) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(project) = &session.space {
+        lines.push(format!("Own space of {project}, kept until you delete it"));
+    }
     if let Some(client) = reported.and_then(|r| r.client.as_deref()) {
         lines.push(format!("Agent: {client}"));
     }
@@ -352,13 +389,18 @@ impl Ended {
             .push((id.to_owned(), now_ms + UNDO_FOR.as_millis() as u64));
     }
 
-    /// Takes `id` back; false once its Undo has run out.
-    pub fn undo(&mut self, id: &str, now_ms: u64) -> bool {
-        let Some(at) = self.0.iter().position(|(ended, _)| ended == id) else {
-            return false;
-        };
+    /// Takes `id` back and returns when its Undo runs out; `None` once it
+    /// has.
+    pub fn undo(&mut self, id: &str, now_ms: u64) -> Option<u64> {
+        let at = self.0.iter().position(|(ended, _)| ended == id)?;
         let (_, until) = self.0.remove(at);
-        now_ms < until
+        (now_ms < until).then_some(until)
+    }
+
+    /// Hides `id` again, with Undo until the same time as before.
+    pub fn restore(&mut self, id: String, until: u64) {
+        self.0.retain(|(ended, _)| *ended != id);
+        self.0.push((id, until));
     }
 
     /// Forgets what is past its Undo, unless the service still lists it as
@@ -484,6 +526,37 @@ mod tests {
         assert!(all.active[1].watchable.is_empty());
         assert!(all.settled[0].watchable.is_empty());
         assert_eq!(watch_banner(&all.active[0]), "Watching w1 · WebKit");
+    }
+
+    /// #21: a space offers its tabs also while it is settled or no app hosts
+    /// it, is named after its project, and says what deleting it loses.
+    #[test]
+    fn a_space_always_offers_its_tabs_and_warns_before_it_is_deleted() {
+        let space = |state| {
+            let s = with(session("w4", state, "explicit"), "mode", "visible".into());
+            let s = with(s, "space", "/work/shop".into());
+            with(s, "open_tabs", serde_json::json!(["t1", "t2"]))
+        };
+        let all = groups(&[space("active"), space("settled")], NOW, &[]);
+        for row in [&all.active[0], &all.settled[0]] {
+            assert_eq!(row.watchable, ["t1", "t2"]);
+            assert_eq!((row.label.as_str(), row.space), ("shop", true));
+            let card = "Own space of /work/shop, kept until you delete it";
+            assert_eq!(row.card[0], card);
+            assert_eq!(row.detail(), "2 tabs · space");
+        }
+        let settled = &all.settled[0];
+        assert_eq!(watch_banner(settled), "Watching shop · WebKit");
+        assert_eq!(
+            delete_warning(settled, false),
+            "Delete the own space of shop? This removes its logins and 2 open tabs."
+        );
+        let empty = groups(&[with(space("active"), "tabs", 0.into())], NOW, &[]);
+        assert_eq!(
+            delete_warning(&empty.active[0], true),
+            "Delete the own space of shop? This removes its logins. \
+             Agents using it will be stopped."
+        );
     }
 
     #[test]
@@ -745,12 +818,12 @@ mod tests {
         let shown = |ended: &Ended| groups(&three(), NOW, &ended.hidden()).active.len();
         assert_eq!(shown(&ended), 1);
         assert_eq!(ended.latest(NOW), Some("w1"));
-        assert!(ended.undo("w1", NOW + 9_000));
+        assert_eq!(ended.undo("w1", NOW + 9_000), Some(NOW + 10_000));
         assert_eq!(shown(&ended), 2);
         assert_eq!(ended.latest(NOW), None);
 
         ended.end("w1", NOW);
-        assert!(!ended.undo("w1", NOW + 10_000), "too late");
+        assert_eq!(ended.undo("w1", NOW + 10_000), None, "too late");
         ended.end("w2", NOW);
         assert_eq!(ended.latest(NOW + 10_000), None, "Undo has run out");
         ended.expire(NOW + 10_000, &three());

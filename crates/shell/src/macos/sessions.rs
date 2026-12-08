@@ -31,6 +31,9 @@ pub(super) enum SessionCommand {
     /// Read what the browser and each session cost.
     Stats,
     End(String),
+    /// Ends a project's own space, with its logins and tabs; the person
+    /// confirmed it.
+    DeleteSpace(String),
     CancelEnd(String),
     Revive(String),
 }
@@ -44,6 +47,16 @@ pub(super) struct SessionsUi {
     pub(super) ended: Ended,
     /// The last stats read, taken only while the section is open.
     pub(super) stats: Option<Stats>,
+    /// The space whose delete waits for the person's confirmation.
+    pub(super) deleting: Option<String>,
+    /// The space's tab to show, with its banner, once this app hosts it.
+    pub(super) waking: Option<(String, Tab, String)>,
+    /// Sessions whose revive the service has not answered: one at a time,
+    /// so an earlier one's failure never ends a later pick.
+    pub(super) reviving: Vec<String>,
+    /// The end the service was last asked to take back, and until when Undo
+    /// can: offered again when it refuses.
+    pub(super) undoing: Option<(String, u64)>,
 }
 
 pub(super) fn unix_ms() -> u64 {
@@ -200,12 +213,65 @@ impl Shell {
         }
     }
 
-    /// Hides the row and offers Undo until the service's grace runs out.
+    /// Whether session `id` is a project's own space (#21).
+    pub(super) fn is_space(&self, id: &str) -> bool {
+        let listed = self.sessions.list.as_deref().unwrap_or_default();
+        listed.iter().any(|s| s.id == id && s.space.is_some())
+    }
+
+    /// Hides the row and offers Undo until the service's grace runs out. A
+    /// project's own space asks first ([`Shell::delete_space`]).
     pub fn end_session(&mut self, id: String, cx: &mut Context<Self>) {
-        if !self.send(SessionCommand::End(id.clone()), cx) {
+        if self.is_space(&id) {
+            self.sessions.deleting = Some(id);
+            cx.notify();
             return;
         }
-        self.sessions.ended.end(&id, unix_ms());
+        self.end_with(SessionCommand::End(id.clone()), &id, cx);
+    }
+
+    /// The person's answer to the confirmation [`Shell::end_session`] asked
+    /// for: deletes the space, with Undo as for any session, or keeps it.
+    pub fn delete_space(&mut self, delete: bool, cx: &mut Context<Self>) {
+        if let Some(id) = self.sessions.deleting.take().filter(|_| delete) {
+            let waking = self.sessions.waking.as_ref();
+            if waking.is_some_and(|(session, ..)| *session == id)
+                || self.watched().is_some_and(|(session, _)| session == id)
+            {
+                self.stop_watching(cx);
+            }
+            self.end_with(SessionCommand::DeleteSpace(id.clone()), &id, cx);
+        }
+        cx.notify();
+    }
+
+    /// The service still has the space: its row comes back.
+    pub(super) fn delete_failed(&mut self, id: &str, error: &str, cx: &mut Context<Self>) {
+        self.sessions.ended.undo(id, unix_ms());
+        self.error = Some(format!("Could not delete the space: {error}"));
+        cx.notify();
+    }
+
+    /// The session still ends: Undo is offered again for the time left.
+    pub(super) fn undo_failed(&mut self, id: &str, error: &str, cx: &mut Context<Self>) {
+        let undoing = self.sessions.undoing.take_if(|(undone, _)| undone == id);
+        if let Some((id, until)) = undoing {
+            self.sessions.ended.restore(id, until);
+        }
+        self.error = Some(format!("Could not undo: {error}"));
+        cx.notify();
+    }
+
+    /// The space the section asks about deleting.
+    pub fn deleting_space(&self) -> Option<&str> {
+        self.sessions.deleting.as_deref()
+    }
+
+    fn end_with(&mut self, end: SessionCommand, id: &str, cx: &mut Context<Self>) {
+        if !self.send(end, cx) {
+            return;
+        }
+        self.sessions.ended.end(id, unix_ms());
         cx.spawn(async move |shell, cx| {
             cx.background_executor().timer(UNDO_FOR).await;
             let _ = shell.update(cx, |shell, cx| {
@@ -226,14 +292,38 @@ impl Shell {
         let Some(id) = self.sessions.ended.latest(unix_ms()).map(str::to_owned) else {
             return;
         };
-        if self.sessions.ended.undo(&id, unix_ms()) {
+        if let Some(until) = self.sessions.ended.undo(&id, unix_ms()) {
+            self.sessions.undoing = Some((id.clone(), until));
             self.send(SessionCommand::CancelEnd(id), cx);
         }
         cx.notify();
     }
 
     pub fn revive_session(&mut self, id: String, cx: &mut Context<Self>) {
-        self.send(SessionCommand::Revive(id), cx);
+        self.revive(&id, cx);
+    }
+
+    /// Asks the service to revive `id`, unless it is at it; false when it
+    /// cannot be asked.
+    pub(super) fn revive(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        if self.sessions.reviving.iter().any(|reviving| reviving == id) {
+            return true;
+        }
+        let sent = self.send(SessionCommand::Revive(id.to_owned()), cx);
+        if sent {
+            self.sessions.reviving.push(id.to_owned());
+        }
+        sent
+    }
+
+    pub(super) fn revived(&mut self, id: &str, error: Option<String>, cx: &mut Context<Self>) {
+        self.sessions.reviving.retain(|reviving| reviving != id);
+        if let Some(error) = error {
+            let waking = &mut self.sessions.waking;
+            waking.take_if(|(session, ..)| session == id);
+            self.error = Some(format!("Could not revive the session: {error}"));
+        }
+        cx.notify();
     }
 
     /// How many sessions the section lists as Active and as Settled.
@@ -346,7 +436,12 @@ impl Shell {
                     .text_right()
                     .child(summary),
             );
-        let undo = self.sessions.ended.latest(unix_ms()).map(|_| {
+        let undo = self.sessions.ended.latest(unix_ms()).map(|id| {
+            let ended = if self.is_space(id) {
+                "Space deleted"
+            } else {
+                "Session ended"
+            };
             div()
                 .id("sessions-undo")
                 .h(px(28.))
@@ -357,7 +452,7 @@ impl Shell {
                 .px(px(10.))
                 .text_size(theme::TEXT_XS)
                 .text_color(theme::FG_2)
-                .child("Session ended")
+                .child(ended)
                 .child(
                     Button::new("undo-end")
                         .ghost()
@@ -366,6 +461,14 @@ impl Shell {
                         .on_click(cx.listener(|shell, _, _, cx| shell.undo_end(cx))),
                 )
         });
+        let deleting = |rows: &[Row]| {
+            let row = rows.iter().find(|r| self.deleting_space() == Some(&r.id));
+            row.cloned()
+        };
+        let confirmation = deleting(&groups.active)
+            .map(|row| (row, true))
+            .or_else(|| deleting(&groups.settled).map(|row| (row, false)))
+            .map(|(row, working)| self.delete_confirmation(&row, working, cx));
         div()
             .id("sessions")
             .flex_shrink_0()
@@ -375,6 +478,7 @@ impl Shell {
             .when(open, |section| {
                 section
                     .when_some(undo, |section, undo| section.child(undo))
+                    .children(confirmation)
                     .child(
                         div()
                             .id("sessions-list")
@@ -437,10 +541,64 @@ impl Shell {
             }))
     }
 
+    /// What deleting the space of `row` loses, with Keep and Delete. Above
+    /// the list, as Undo is: in it, a long list could scroll it out of sight.
+    fn delete_confirmation(
+        &self,
+        row: &Row,
+        working: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .debug_selector(|| "delete-space".to_owned())
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .mx(px(10.))
+            .my(px(2.))
+            .p(px(8.))
+            .rounded(theme::RADIUS_SM)
+            .bg(theme::SURFACE_3)
+            .text_size(theme::TEXT_XS)
+            .text_color(theme::FG)
+            .child(sessions::delete_warning(row, working))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_1()
+                    .child(
+                        Button::new("keep-space")
+                            .ghost()
+                            .xsmall()
+                            .label("Keep")
+                            .on_click(cx.listener(|shell, _, _, cx| shell.delete_space(false, cx))),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "confirm-delete-space".to_owned())
+                            .child(
+                                Button::new("confirm-delete-space")
+                                    .danger()
+                                    .xsmall()
+                                    .label("Delete")
+                                    .disabled(!self.can_act())
+                                    .on_click(
+                                        cx.listener(|shell, _, _, cx| shell.delete_space(true, cx)),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     /// One button per open tab of a headless session: it shows that tab
     /// live in the page area (#9).
     fn watch_buttons(&self, row: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let watched = self.watched();
+        let waking = self.sessions.waking.as_ref();
+        let watched = self
+            .watched()
+            .or_else(|| waking.map(|(session, tab, _)| (session.as_str(), tab)));
         div()
             .flex()
             .flex_wrap()
@@ -478,6 +636,14 @@ impl Shell {
         let card = row.card.clone();
         let (avatar, color) = (row.avatar.clone(), row.color);
         let (end_id, revive_id) = (row.id.clone(), row.id.clone());
+        let (end_tooltip, end_label) = if row.space {
+            (
+                "Delete space…",
+                format!("Delete the space of {}", row.label),
+            )
+        } else {
+            ("End session", format!("End {}", row.label))
+        };
         div()
             .id(SharedString::from(format!("session-{}", row.id)))
             .flex_shrink_0()
@@ -573,9 +739,9 @@ impl Shell {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
-                    .tooltip("End session")
+                    .tooltip(end_tooltip)
                     .tooltip_placement(Placement::Right)
-                    .accessibility_label(format!("End {}", row.label))
+                    .accessibility_label(end_label)
                     .disabled(!self.can_act())
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         shell.end_session(end_id.clone(), cx);

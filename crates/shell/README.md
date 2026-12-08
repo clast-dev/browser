@@ -205,6 +205,16 @@ follows the tab's navigations. **Stop watching**, choosing a window tab, opening
 Settings, or the tab closing ends it. Frames come at `view.watch_fps` (default
 5). A hosted session's tabs are already in its window and have no buttons.
 
+When an agent that names its project asks to use the browser, the prompt lets
+you choose **Your window** or **Its own space** (macOS 14 or later): separate
+tabs and logins, kept for that project
+([A project's own space](../../README.md#a-projects-own-space)). What the
+agent asked for is selected. A space stays in the Browser sessions section,
+named after the project's directory, until you delete it. Its **Tab N** buttons
+are there even when no agent uses it; click one to open the space in this app
+and see the tab. The close button asks before it deletes the space with its
+logins and tabs, and **Undo** still works for 10 seconds.
+
 For a WebKit workspace the app hosts out of sight, watching mounts the live
 tab in the page area and keeps its page state. A click in the page or a
 keypress while it has focus takes the tab from the agents before your input
