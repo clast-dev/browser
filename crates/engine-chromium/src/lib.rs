@@ -18,7 +18,7 @@ mod snapshot;
 mod stats;
 mod trace;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2510,11 +2510,34 @@ impl Shared {
             None => None,
         };
         let url = str_field(&self.main_frame(&tab).await?, "url")?;
-        let tree = self
+        let mut tree = self
             .call(&tab, "Accessibility.getFullAXTree", json!({}))
             .await?;
         // Without them the tree still reads as it is.
-        let draggable = self.draggable_elements(&tab).await.unwrap_or_default();
+        let mut missing = self.draggable_elements(&tab).await.unwrap_or_default();
+        let draggable = missing.keys().copied().collect();
+        let mut nodes = match tree["nodes"].take() {
+            Value::Array(nodes) => nodes,
+            _ => Vec::new(),
+        };
+        if !missing.is_empty() {
+            for node in &nodes {
+                if let Some(backend) = node["backendDOMNodeId"].as_i64() {
+                    missing.remove(&backend);
+                }
+            }
+        }
+        if !missing.is_empty()
+            && let Ok(dom) = self
+                .call(
+                    &tab,
+                    "DOMSnapshot.captureSnapshot",
+                    json!({ "computedStyles": [] }),
+                )
+                .await
+        {
+            snapshot::restore_draggables(&mut nodes, &missing, &dom);
+        }
         // A navigation between these calls would pair refs with the wrong
         // document; refuse rather than hand out refs that point nowhere.
         if tab.revision.get() != revision {
@@ -2522,15 +2545,10 @@ impl Shared {
                 "page navigated during snapshot; retry".into(),
             ));
         }
-        let nodes = tree
-            .get("nodes")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
         let rendered = {
             let mut refs = tab.refs.lock().await;
             refs.enter(revision);
-            snapshot::render_from(nodes, root.map(|(_, b)| b), &draggable, |backend| {
+            snapshot::render_from(&nodes, root.map(|(_, b)| b), &draggable, |backend| {
                 refs.assign(backend)
             })
         };
@@ -2567,10 +2585,9 @@ impl Shared {
         })
     }
 
-    /// The backend node ids of the page's elements with `draggable="true"`.
-    /// The accessibility tree does not name them, and a DOM snapshot would
-    /// carry the whole page, inline images included.
-    async fn draggable_elements(&self, tab: &Tab) -> Result<HashSet<i64>> {
+    /// AX details for visible elements with `draggable="true"`, by backend id.
+    /// The partial query also finds elements omitted from the full AX tree.
+    async fn draggable_elements(&self, tab: &Tab) -> Result<HashMap<i64, Value>> {
         let group = "clast-draggable";
         let context = self.isolated_world(tab).await?;
         let found = self
@@ -2606,10 +2623,15 @@ impl Shared {
             })
         });
         // An element that went meanwhile fails alone.
-        let ids = join_all(nodes)
+        let draggables = join_all(nodes)
             .await
             .into_iter()
-            .filter_map(|tree| tree.ok()?.pointer("/nodes/0/backendDOMNodeId")?.as_i64())
+            .filter_map(|tree| {
+                let mut tree = tree.ok()?;
+                let node = tree.pointer_mut("/nodes/0")?;
+                let backend = node["backendDOMNodeId"].as_i64()?;
+                snapshot::draggable_in_ax(node).then(|| (backend, node.take()))
+            })
             .collect();
         let _ = self
             .call(
@@ -2618,7 +2640,7 @@ impl Shared {
                 json!({ "objectGroup": group }),
             )
             .await;
-        elements.map(|_| ids)
+        elements.map(|_| draggables)
     }
 
     /// Backend node id for `r`, checked against the tab's current revision.

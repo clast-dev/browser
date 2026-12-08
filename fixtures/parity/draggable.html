@@ -18,7 +18,30 @@
 	<li>Fixed item</li>
 </ul>
 <a href="#moved" draggable="true" data-id="moved">Moved link</a>
-<div id="host"></div>
+<div role="none" draggable="true">
+	<span>Outer</span>
+	<a draggable="true" data-id="inner">Inner</a>
+	<span><button data-id="nested">Nested</button></span>
+</div>
+<img
+	alt=""
+	draggable="true"
+	width="20"
+	height="20"
+	data-id="empty-image"
+	src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E"
+/>
+<div id="host">
+	<img
+		alt=""
+		draggable="true"
+		width="20"
+		height="20"
+		data-id="shadow-image"
+		slot="card"
+		src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E"
+	/>
+</div>
 <!-- Draggable by default, or not at all: no mark. -->
 <a href="#link" data-id="link">Default link</a>
 <img
@@ -30,11 +53,26 @@
 <div draggable="false">Not draggable</div>
 <div draggable="true" hidden>Hidden card</div>
 <div draggable="true" aria-hidden="true">Aria hidden card</div>
+<div role="none" draggable="true" style="display: none">Display hidden drag</div>
+<div role="none" draggable="true" aria-label="Visibility hidden drag" style="visibility: hidden">
+	<button style="visibility: visible" data-id="visible-child">Visible child</button>
+</div>
+<div aria-hidden="true"><a draggable="true">Aria hidden ancestor drag</a></div>
+<a inert draggable="true">Inert drag</a>
+<div inert><a draggable="true">Inert ancestor drag</a></div>
+<iframe srcdoc='<a draggable="true">Frame drag</a>'></iframe>
 <!-- Chromium's tree keeps a hidden label as an ignored node. -->
 <div draggable="true" aria-hidden="true" id="label">Labelled</div>
 <button aria-labelledby="label" data-id="labelled"></button>
 <script>
 	document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML =
-		'<div draggable="true" aria-label="Shadow card" data-id="shadow">In a shadow root</div>';
+		'<div draggable="true" aria-label="Shadow card" data-id="shadow">In a shadow root</div>' +
+		'<slot name="card"><a draggable="true">Slot fallback drag</a></slot>' +
+		'<a draggable="true" data-id="shadow-anchor">Shadow anchor</a>';
+	document.addEventListener('dragstart', (event) => {
+		if (event.target.dataset.id === 'empty-image') {
+			document.getElementById('hit').textContent = 'Started image drag';
+		}
+	});
 </script>
 <script src="hit.js"></script>
