@@ -90,16 +90,25 @@ fn starts(state: &Path, how: &str) -> usize {
         .count()
 }
 
-/// On macOS a build replaces the binary even when nothing changed.
+/// On macOS a build removes the binary first, even when nothing changed.
 #[test]
 fn a_later_build_leaves_the_daemon_under_test_in_place() {
-    use std::os::unix::fs::MetadataExt;
+    assert_ne!(build::build_daemon().file_name().unwrap(), "clast-browserd");
 
-    let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
-    let daemon = build::build_daemon();
-    let before = inode(&daemon);
-    build::cargo_build();
-    assert_eq!(inode(&daemon), before);
+    let dir = tempfile::tempdir().unwrap();
+    let built = dir.path().join("clast-browserd");
+    std::fs::write(&built, "first").unwrap();
+    let kept = build::keep(&built).unwrap();
+    std::fs::remove_file(&built).unwrap();
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "first");
+
+    // Publishing a new build, and the same one again, leaves one link.
+    std::fs::write(&built, "second").unwrap();
+    for _ in 0..2 {
+        assert_eq!(build::keep(&built).unwrap(), kept);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "second");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 }
 
 #[tokio::test]

@@ -29,7 +29,7 @@ pub fn build_daemon() -> PathBuf {
 
 /// Links `built` to a name Cargo does not write, in the same directory: the
 /// daemon looks for the Mac app beside itself.
-fn keep(built: &Path) -> std::io::Result<PathBuf> {
+pub fn keep(built: &Path) -> std::io::Result<PathBuf> {
     let kept = built.with_file_name("clast-browserd-for-tests");
     let new = built.with_file_name(format!("clast-browserd-for-tests.{}", std::process::id()));
     let _ = std::fs::remove_file(&new);
@@ -41,7 +41,7 @@ fn keep(built: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// Builds the daemon and returns the path Cargo reports.
-pub fn cargo_build() -> PathBuf {
+fn cargo_build() -> PathBuf {
     let output = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
