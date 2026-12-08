@@ -25,6 +25,9 @@
 //! clast-browser network TAB [--url TEXT] [--failed]  # one line per request, its id first
 //! clast-browser request TAB ID [--max-bytes N]  # what a request sent and
 //!     # got back, with credentials as [redacted]; Chromium only
+//! clast-browser scripts TAB [--search TEXT] [--script ID] [--line N [--column N]]
+//!     [--max-bytes N] [--limit N]  # the page's scripts, places that match, or
+//!     # one's source, with credentials as [redacted]; Chromium only
 //! clast-browser tabs
 //! clast-browser close TAB
 //! clast-browser request-human TAB login|captcha|confirm|other [DETAIL]  # prints the request id
@@ -122,11 +125,12 @@ use clast_browser_sdk::{
     WorkspaceEngine, describe_notice, describe_receipt, parse_workspace_engine, settings,
 };
 use clast_browser_sdk::{NetworkFilter, describe_network, describe_request};
+use clast_browser_sdk::{ScriptsQuery, describe_scripts};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] | request TAB ID [--max-bytes N] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -281,6 +285,7 @@ fn valid(args: &[&str]) -> bool {
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
         || matches!(args, ["network", _, options @ ..] if network_filter(options).is_some())
         || matches!(args, ["request", _, _, "--max-bytes", n] if n.parse::<u64>().is_ok())
+        || matches!(args, ["scripts", _, options @ ..] if scripts_query(options).is_some())
         || matches!(args, ["notes", "watch", options @ ..] if watch::options(options).is_some())
         || matches!(args, ["journal", "save", _, options @ ..] if save_options(options).is_some())
         || matches!(args, ["run", name, options @ ..] if !name.starts_with('-') && run_options(options).is_some_and(|o| o.session.is_some() || o.tab.is_none()))
@@ -434,6 +439,25 @@ fn network_filter<'a>(options: &[&'a str]) -> Option<NetworkFilter<'a>> {
         }
     }
     Some(filter)
+}
+
+/// `scripts`' options; the service checks which go together.
+fn scripts_query(options: &[&str]) -> Option<ScriptsQuery> {
+    let mut query = ScriptsQuery::default();
+    let mut rest = options.iter();
+    while let Some(option) = rest.next() {
+        let value = *rest.next()?;
+        match *option {
+            "--search" => query.search = Some(value.to_owned()),
+            "--script" => query.script = Some(value.to_owned()),
+            "--line" => query.line = Some(value.parse().ok()?),
+            "--column" => query.column = Some(value.parse().ok()?),
+            "--max-bytes" => query.max_bytes = Some(value.parse().ok()?),
+            "--limit" => query.limit = Some(value.parse().ok()?),
+            _ => return None,
+        }
+    }
+    Some(query)
 }
 
 /// `snapshot`'s options: `--ref REF` or `--selector CSS`, `--depth N`,
@@ -615,6 +639,12 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 let max = rest.last().and_then(|n| n.parse().ok());
                 let details = c.request_details(&tab(t), id, max).await?;
                 println!("{}", describe_request(&details));
+            }
+            ["scripts", t, options @ ..] => {
+                let query = scripts_query(options).expect("checked by valid()");
+                let searched = query.search.is_some();
+                let scripts = c.scripts(&tab(t), query).await?;
+                println!("{}", describe_scripts(&scripts, searched));
             }
             ["tabs"] => {
                 for t in c.list_tabs().await? {

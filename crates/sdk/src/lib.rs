@@ -62,6 +62,7 @@ pub use clast_browser_protocol::{
     MAX_ACTION_ID, MAX_RECEIPTS, RECEIPT_TTL_MS, Receipt, ReceiptState,
 };
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
+pub use clast_browser_protocol::{PageScripts, Script, ScriptMatch, ScriptSource, ScriptsQuery};
 
 pub use clast_browser_protocol::{
     AgentContext, AgentInfo, PeerProcess, PidCheck, SESSION_COLORS, SILHOUETTES, SessionIdentity,
@@ -1731,6 +1732,18 @@ impl Client {
         }
     }
 
+    /// The scripts of the tab's page: the list, the places that match
+    /// `query.search`, or the source of `query.script`, with credentials as
+    /// [`REDACTED`]. Chromium only: other engines answer
+    /// [`ErrorCode::Unsupported`].
+    pub async fn scripts(&mut self, tab: &Tab, query: ScriptsQuery) -> Result<PageScripts> {
+        let tab = tab.0.clone();
+        match self.request(Op::Scripts { tab, query }).await? {
+            Reply::Scripts(scripts) => Ok(*scripts),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Starts a performance trace of the tab (`chromium.*`: Chromium only;
     /// other engines answer [`ErrorCode::Unsupported`]).
     pub async fn chromium_trace_start(&mut self, tab: &Tab) -> Result<()> {
@@ -2619,6 +2632,71 @@ fn describe_body(body: &RequestBody) -> String {
         out += "\ntruncated: the request body is longer";
     }
     out
+}
+
+/// The list of scripts, a search's matches or a source, all page text
+/// between untrusted-content markers. The MCP adapter and the CLI both print
+/// it.
+pub fn describe_scripts(p: &PageScripts, searched: bool) -> String {
+    let mut out = Vec::new();
+    let about = |s: &Script| {
+        let size = s
+            .size
+            .map_or("source not kept".to_owned(), |n| format!("{n} characters"));
+        let place = match (s.inline, s.line, s.column) {
+            (true, 1, 1) => " inline".to_owned(),
+            (true, line, column) => format!(" inline at {line}:{column}"),
+            _ => String::new(),
+        };
+        let module = if s.module { " module" } else { "" };
+        let map = s.source_map.as_ref();
+        let map = map.map_or(String::new(), |m| format!(" (source map: {m})"));
+        format!("{} {size}{place}{module} {}{map}", s.id, s.url)
+    };
+    let (title, more) = if let Some(source) = &p.source {
+        out.push(source.text.clone());
+        let script = p.scripts.first().map_or("", |s| &s.id);
+        let title = format!("script {script} from {}:{}", source.line, source.column);
+        (title, "")
+    } else if searched {
+        for m in &p.matches {
+            let script = p.scripts.iter().find(|s| s.id == m.script);
+            let url = script.map_or("", |s| &s.url);
+            out.push(format!("{} {url}:{}:{}", m.script, m.line, m.column));
+            // Marked, so that no line of it looks like another match.
+            let lines = m.excerpt.split(['\n', '\r', '\u{2028}', '\u{2029}']);
+            let lines = lines.filter(|l| !l.trim().is_empty());
+            out.extend(lines.map(|l| format!("  | {l}")));
+        }
+        (format!("{} matches", p.matches.len()), "matches")
+    } else {
+        out.extend(p.scripts.iter().map(about));
+        (format!("{} scripts", p.scripts.len()), "scripts")
+    };
+    let mut text = title;
+    if !out.is_empty() {
+        let page = Untrusted {
+            origin: p.origin.clone(),
+            nonce: p.nonce.clone(),
+            text: out.join("\n"),
+        };
+        text += &format!("\n{}", page.marked());
+    }
+    if let Some(source) = &p.source
+        && let (Some(line), Some(column)) = (source.next_line, source.next_column)
+    {
+        text += &format!("\ntruncated: read on from line {line}, column {column}");
+    }
+    if p.omitted > 0 {
+        text += &format!("\n{} more {more} left out", p.omitted);
+    }
+    if p.unread > 0 && p.source.is_none() {
+        text += &format!(
+            "\nincomplete: {} scripts were not read to their end (time limit, or source not kept)",
+            p.unread
+        );
+    }
+    text
 }
 
 /// A receipt as text for an agent or a person: what became of the change

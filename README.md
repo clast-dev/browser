@@ -589,11 +589,12 @@ person](#asking-for-the-person)). `request_site_signin{site}` asks for their
 sign-in to one site (see [Site sign-in for a headless
 workspace](#site-sign-in-for-a-headless-workspace)). The evidence
 tools are `console`,
-`network`, `request` and `response_body` (see [Requests](#requests)), plus
+`network`, `request` and `response_body` (see [Requests](#requests)),
+`scripts` (see [Scripts](#scripts)), plus
 `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start` and
 `chromium_record_stop` for the `chromium.*` operations below. MCP clients such
 as Claude Code accept only letters, digits, `_` and `-` in tool names, hence
-the underscore. Console text, request details, response bodies and traced function names arrive
+the underscore. Console text, request details, response bodies, scripts and traced function names arrive
 between untrusted-page-content markers.
 
 - Claude Code: `claude mcp add browser -- clast-browser mcp`
@@ -821,7 +822,7 @@ connection, answers `dialog_open` before anything runs: `navigate`, `back`,
 `select_option`, `paste`, `pointer` (every gesture), `key_down`, `key_up`,
 `pick_start`, `pick_cancel` and workflows. Only `answer_dialog` and closing the tab pass. On Chromium
 the page is blocked, so reads that need it (`snapshot`, `screenshot`,
-`response_body`, a workflow's `wait` and `assert`) fail at once with
+`response_body`, `scripts`, a workflow's `wait` and `assert`) fail at once with
 `dialog_open` instead of hanging; tab info, the tab list, console and
 network still work. A hosted workspace's reads go to the host, which
 decides: the service refuses only changes. A dialog the page opens on its
@@ -1045,7 +1046,7 @@ request and stops at the first that fails, unless that step has
   and in the workspace's events (URLs, titles, dialog messages) while it runs
   and for 2 s after. It captures no screenshot. Conditions still check the
   page itself, so `wait` and `assert` can test for an echoed value.
-- The tab's `console`, `network`, `request` and `response_body` replies redact the
+- The tab's `console`, `network`, `request`, `response_body` and `scripts` replies redact the
   values until the tab closes, as its logs keep them. A workflow with
   secrets on a tab being recorded answers `busy`, and so does
   `chromium_record_start` while one runs there. Direct calls such as
@@ -1283,9 +1284,42 @@ Chromium only; other engines answer `unsupported`. Requests of out-of-process
 iframes and workers are not recorded. A tab keeps 8 MiB of details: older
 requests stay in the list without them.
 
-### Credentials in replies
+## Scripts
 
-`network`, `request` and `response_body` never show the credentials they
+`scripts` (SDK: `Client::scripts`, CLI: `clast-browser scripts TAB`) shows the
+code a page runs. It has three forms:
+
+- Alone, it lists the page's scripts: id, URL, size, whether one is inline or a
+  module, and the source map it names.
+- With `search`, it finds that exact text in all of them, or in one `script`,
+  and returns each place with about 80 characters on both sides. A bundle on one
+  line gives an excerpt, not the line.
+- With `script` (an id), it returns the source from `line` and `column`, cut at
+  `max_bytes` (default 16 KiB, at most 1 MiB), and says where to read on.
+
+Lines and columns count as in the script position that `request` names, so that
+position can be read directly. For an inline script they count from the top of
+its document, or from 1:1 when its place there is not known: the page made it
+(an added tag, `eval`), or the browser had freed it before the first read.
+An id holds until the page loads another document.
+
+A reply lists 100 scripts or shows 20 matches unless `limit` asks for up to 1000
+or 100, and `omitted` counts the rest. A read ends after about 8 seconds or 64 Mi
+characters of source; `unread` then counts the scripts not read to their end.
+
+Reading neither pauses the page nor sends a request: a `debugger` statement is
+skipped, and a source map is named, not loaded. A tab frozen while idle wakes, as
+for every read that needs the page. Chromium only; other engines
+answer `unsupported`. The list leaves out:
+
+- scripts of workers and out-of-process iframes;
+- WebAssembly;
+- a script that ran once, whose code the browser freed, and that is no longer in
+  a `<script>` tag of the main document.
+
+## Credentials in replies
+
+`network`, `request`, `response_body` and `scripts` never show the credentials they
 recognise, and no option turns that off. Names stay, values read `[redacted]`:
 
 - `Authorization`, `Cookie`, `Set-Cookie` and proxy credentials, and every
@@ -1305,8 +1339,9 @@ what the tab's password fields held (the last 256 values), also URL- or
 JSON-encoded. While one was being typed, it is hidden from its fourth character
 on. A password of 1 to 3 characters is hidden only where it is a whole string or
 parameter.
-`url_contains` matches the URL as shown, so it cannot be used to guess a hidden
-value.
+`url_contains` matches the URL as shown, and `search` skips a match that touches a
+hidden value, so neither can be used to guess one. Sizes and positions stay those
+of the original, so they can tell how long a hidden value is.
 
 It cannot recognise:
 

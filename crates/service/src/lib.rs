@@ -74,6 +74,7 @@ mod profile;
 mod receipts;
 mod redact;
 mod scope;
+mod scripts;
 mod secrets;
 mod sessions;
 mod signin;
@@ -3689,6 +3690,29 @@ impl<E: Engine> Service<E> {
                     max_bytes: max_bytes.unwrap_or(DEFAULT_BODY).min(MAX_BODY) as usize,
                 };
                 Ok(traffic::show(reply, known, passwords, &asked))
+            }
+            Op::Scripts { tab, query } => {
+                let refuse = |message| {
+                    Failure::Error(ErrorBody {
+                        code: ErrorCode::BadRequest,
+                        message,
+                    })
+                };
+                let wanted = scripts::check(&query).map_err(refuse)?;
+                let tab = TabId(tab);
+                let until = Instant::now() + scripts::READ_TIME;
+                let found = ws.scripts(&tab, &wanted, until).await.map_err(fail)?;
+                let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                let tab = client_tab(tab.0, epoch);
+                let known = entry.events.tab_secrets.known(&tab, &passwords);
+                let nonce = self.nonce.clone();
+                let reply = tokio::task::spawn_blocking(move || {
+                    scripts::reply(&query, found, nonce, known.as_deref())
+                });
+                let reply = reply
+                    .await
+                    .map_err(|e| fail(EngineError::Engine(format!("reading the scripts: {e}"))))?;
+                Ok(Reply::Scripts(Box::new(reply.map_err(refuse)?)))
             }
             Op::PickStart { tab } => {
                 // The pick interrupts agent input like a takeover: the hold
@@ -7351,6 +7375,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Network { tab, .. }
         | Op::ResponseBody { tab, .. }
         | Op::RequestDetails { tab, .. }
+        | Op::Scripts { tab, .. }
         | Op::ChromiumTraceStart { tab }
         | Op::ChromiumTraceStop { tab }
         | Op::ChromiumRecordStart { tab }
@@ -7492,6 +7517,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Network { .. }
         | Op::ResponseBody { .. }
         | Op::RequestDetails { .. }
+        | Op::Scripts { .. }
         | Op::Evidence { .. }
         | Op::Subscribe
         | Op::Takeover { .. }
@@ -7604,6 +7630,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Console { .. } => Capability::Console,
         Op::Network { .. } | Op::ResponseBody { .. } => Capability::Network,
         Op::RequestDetails { .. } => Capability::RequestDetails,
+        Op::Scripts { .. } => Capability::Scripts,
         Op::ChromiumTraceStart { .. } | Op::ChromiumTraceStop { .. } => Capability::ChromiumTrace,
         Op::ChromiumRecordStart { .. } | Op::ChromiumRecordStop { .. } => {
             Capability::ChromiumRecord

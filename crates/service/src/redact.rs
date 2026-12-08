@@ -139,6 +139,12 @@ fn is_secret_parameter(name: &str, oauth: bool) -> bool {
 
 /// Any text: a URL, a body, a script.
 pub(crate) fn text(s: &mut String) {
+    let spans = spans(s);
+    replace(s, spans);
+}
+
+/// What [`text`] replaces in `s`, in no order; spans can overlap.
+pub(crate) fn spans(s: &str) -> Vec<Span> {
     let views = View::all(s);
     let oauth = (views.iter()).any(|v| is_oauth(v.text.split(['?', '&', '#', '='])));
     // `state` and `client_id` are ordinary members, and so is an error's
@@ -153,7 +159,7 @@ pub(crate) fn text(s: &mut String) {
         let found = found.chain(logins(text)).chain(tokens(text));
         spans.extend(found.map(|at| Span::new(view.original(at))));
     }
-    replace(s, spans);
+    spans
 }
 
 /// Whether a value has anything to hide: a flag or an empty value has not,
@@ -202,9 +208,9 @@ fn words(name: &str) -> Vec<String> {
 }
 
 /// A part of the text and what replaces it.
-struct Span {
-    at: Range<usize>,
-    with: String,
+pub(crate) struct Span {
+    pub at: Range<usize>,
+    pub with: String,
 }
 
 impl Span {
