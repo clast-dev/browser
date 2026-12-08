@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use block2::RcBlock;
+use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{Dialog, EVENT_BUFFER, EngineError, Result, TabEvent, TabId, TabInfo};
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
@@ -215,7 +216,7 @@ impl Tab {
             records: TabRecords {
                 console: self.console.messages(),
             },
-            passwords: self.passwords.values(),
+            passwords: self.passwords.held(),
         }
     }
 }
@@ -400,6 +401,14 @@ pub(super) async fn dialog(id: u64, tab: &TabId) -> Result<Option<Dialog>> {
 pub(super) async fn records(id: u64, tab: &TabId) -> Result<RawRecords> {
     with_native(id, tab, "read the tab's records", |tab, reply| {
         let _ = reply.send(Ok(tab.records()));
+    })
+    .await
+}
+
+pub(super) async fn restore_passwords(id: u64, tab: &TabId, earlier: Passwords) -> Result<()> {
+    with_native(id, tab, "restore what to hide", |tab, reply| {
+        tab.passwords.restore(earlier);
+        let _ = reply.send(Ok(()));
     })
     .await
 }

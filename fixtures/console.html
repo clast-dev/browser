@@ -4,7 +4,14 @@
 <button onclick="console.log('before the alert'); alert('hi')">Alert</button>
 <input type="password" aria-label="Password" />
 <button onclick="console.log('typed', document.querySelector('input').value)">Say</button>
+<!-- Remembers the password in the address, which a reload asks for again. -->
+<button id="keep" onclick="keep(document.querySelector('input').value)">Keep</button>
 <script>
+	function keep(password) {
+		history.replaceState(null, '', `#${encodeURIComponent(password)}`);
+		console.log('kept', password);
+	}
+	if (location.hash) console.log('kept', decodeURIComponent(location.hash.slice(1)));
 	console.debug('debug', 1, true, null, undefined, 12n);
 	console.log('log', { a: 1 }, [1, 2], new Map());
 	console.warn('warn');

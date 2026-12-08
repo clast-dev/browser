@@ -47,9 +47,10 @@ pub const WATCH: &str = "(() => {
     addEventListener('keydown', (e) => { if (e.key === 'Enter') settle(); }, true);
 })()";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Passwords(Vec<Held>);
 
+#[derive(Clone)]
 struct Held {
     field: String,
     value: String,
@@ -77,6 +78,16 @@ impl Passwords {
                 settled,
             }),
         }
+        self.trim();
+    }
+
+    /// Puts back what the tab's fields held before it was loaded again.
+    pub fn restore(&mut self, earlier: Self) {
+        self.0.splice(0..0, earlier.0);
+        self.trim();
+    }
+
+    fn trim(&mut self) {
         let mut bytes: usize = self.0.iter().map(|h| h.value.len()).sum();
         while self.0.len() > MAX_VALUES || (bytes > MAX_BYTES && self.0.len() > 1) {
             bytes -= self.0.remove(0).value.len();
@@ -115,5 +126,13 @@ mod tests {
         assert_eq!(p.values().len(), MAX_VALUES);
         p.record("garbled");
         assert_eq!(p.values().len(), MAX_VALUES);
+        // After a reload the newer values stay when there are too many.
+        let mut reloaded = Passwords::default();
+        reloaded.record(&json!(["g1", "typed-later", true]).to_string());
+        reloaded.restore(p);
+        let values = reloaded.values();
+        assert_eq!(values.len(), MAX_VALUES);
+        assert!(values.contains(&"typed-later".to_owned()));
+        assert!(!values.contains(&"0-value".to_owned()));
     }
 }

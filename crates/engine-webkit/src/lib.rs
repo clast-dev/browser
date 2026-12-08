@@ -24,6 +24,7 @@ mod unthrottle;
 mod upload;
 
 use base64::Engine as _;
+use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
     Area, Capability, Chord, ConsoleMessage, Context, Described, Dialog, Engine, EngineError,
     Located, LoginBinding, LoginField, MarkerPlacement, MarkerTarget, PageSnapshot, Recorded,
@@ -577,27 +578,35 @@ impl WebKitContext {
 
     /// Disposes of a native view whose hosted tab still exists. Any active
     /// pick emits its cancellation before the native view goes away. Returns
-    /// what the tab recorded until then.
-    pub async fn close_tab_for_sleep(&self, tab: &TabId) -> Result<TabRecords> {
+    /// what the tab recorded until then, and the passwords to hide once it is
+    /// loaded again ([`Self::restore_passwords`]).
+    pub async fn close_tab_for_sleep(&self, tab: &TabId) -> Result<(TabRecords, Passwords)> {
         self.bindings.lock().unwrap().forget_tab(tab);
-        let records = lifecycle::close_for_sleep(self.id, tab).await?;
-        Ok(records.hidden())
+        let closed = lifecycle::close_for_sleep(self.id, tab).await?;
+        let passwords = closed.passwords.clone();
+        Ok((closed.hidden(), passwords))
+    }
+
+    /// Hides `earlier` in what `tab` records, besides what its fields hold.
+    pub async fn restore_passwords(&self, tab: &TabId, earlier: Passwords) -> Result<()> {
+        lifecycle::restore_passwords(self.id, tab, earlier).await
     }
 
     /// Close an idle view only if it still shows the captured revision,
     /// is detached and has no playing media. The predicate runs on AppKit
     /// immediately before closing, with the latest committed URL. Returns the
-    /// closed tab's last metadata and what it recorded until then.
+    /// closed tab's last metadata and what [`Self::close_tab_for_sleep`] does.
     pub async fn close_idle_tab(
         &self,
         tab: &TabId,
         revision: u64,
         eligible: impl FnOnce(&str) -> bool + Send + 'static,
-    ) -> Result<Option<(TabMetadata, TabRecords)>> {
+    ) -> Result<Option<(TabMetadata, (TabRecords, Passwords))>> {
         let closed = lifecycle::close_idle_tab(self.id, tab, revision, eligible).await?;
         Ok(closed.map(|(metadata, records)| {
             self.bindings.lock().unwrap().forget_tab(tab);
-            (metadata, records.hidden())
+            let passwords = records.passwords.clone();
+            (metadata, (records.hidden(), passwords))
         }))
     }
 

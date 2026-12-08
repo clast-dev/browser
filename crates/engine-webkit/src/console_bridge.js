@@ -8,7 +8,7 @@
 	'use strict';
 	// One more than the app keeps, so that the app sees the cut and marks it.
 	const MAX_TEXT = 8193;
-	const { apply, getOwnPropertyDescriptor, getPrototypeOf } = Reflect;
+	const { apply, getOwnPropertyDescriptor, getPrototypeOf, has } = Reflect;
 	const { hasOwn } = Object;
 	const { isArray } = Array;
 	const { stringify } = JSON;
@@ -16,9 +16,12 @@
 	const slice = String.prototype.slice;
 	const sourceOf = Function.prototype.toString;
 	const typeOf = Object.prototype.toString;
-	// WebKit before Safari 18.4 has no `Error.isError`.
+	const { toStringTag } = Symbol;
+	// WebKit before Safari 18.4 has no `Error.isError`. An error has no tag,
+	// and reading another object's could run a getter of the page's.
 	const isError =
-		Error.isError ?? ((value) => apply(typeOf, value, []) === '[object Error]');
+		Error.isError ??
+		((value) => !has(value, toStringTag) && apply(typeOf, value, []) === '[object Error]');
 	const cut = (text) => apply(slice, text, [0, MAX_TEXT]);
 	const exceptionName = getOwnPropertyDescriptor(DOMException.prototype, 'name').get;
 	const exceptionMessage = getOwnPropertyDescriptor(DOMException.prototype, 'message').get;
@@ -128,9 +131,13 @@
 	const handler = window.webkit.messageHandlers.clastConsole;
 	let sent = 0;
 	let waiting = [];
+	// Errors already sent that the page then handled.
+	let caught = [];
 	const flush = () => {
-		if (waiting.length) handler.postMessage(stringify(waiting.slice(-KEPT)));
+		const reports = [...waiting.slice(-KEPT), ...caught.slice(-KEPT)];
+		if (reports.length) handler.postMessage(stringify(reports));
 		waiting = [];
+		caught = [];
 	};
 	const send = (entry) => {
 		if (!sent) {
@@ -139,7 +146,9 @@
 				flush();
 			}, WINDOW);
 		}
-		waiting.push(entry);
+		const unsent = entry.caught ? waiting.findIndex(({ id }) => id === entry.caught) : -1;
+		if (unsent >= 0) waiting.splice(unsent, 1);
+		else (entry.caught ? caught : waiting).push(entry);
 		if (++sent <= BURST) flush();
 		else if (waiting.length >= 2 * KEPT) waiting = waiting.slice(-KEPT);
 	};

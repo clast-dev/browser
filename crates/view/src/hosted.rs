@@ -6,6 +6,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
     Capability, ConsoleMessage, Context, EngineError, LoginField as EngineField, MarkerPlacement,
     Refusal, TabEvent, TabEventKind, TabId, TabInfo,
@@ -119,6 +120,8 @@ struct HostedTab {
     still: Option<Arc<[u8]>>,
     /// What the tab logged in views that went to sleep.
     logged: Arc<[ConsoleMessage]>,
+    /// What its password fields held in them, which the next view hides too.
+    passwords: Arc<Passwords>,
     info: TabInfo,
     load: LoadStatus,
     sequence: u64,
@@ -835,6 +838,11 @@ impl HostedViews {
             }
             let mut awake = self.open(Some(&tab.info.url), tab.info.revision).await?;
             awake.logged = tab.logged.clone();
+            awake.passwords = tab.passwords.clone();
+            if let Some(page) = &awake.page {
+                let earlier = Passwords::clone(&tab.passwords);
+                ctx.restore_passwords(page, earlier).await?;
+            }
             let url = awake.info.url.clone();
             return Ok(Answer::live(awake, HostResult::Reloaded { url }));
         }
@@ -1157,6 +1165,7 @@ impl HostedViews {
             page: Some(page),
             still: None,
             logged: Arc::default(),
+            passwords: Arc::default(),
             base,
             info,
             load,
@@ -1197,7 +1206,7 @@ impl HostedViews {
             if request.reply.is_closed() {
                 return Ok(None);
             }
-            let (metadata, records) = if let Some(eligible) = request.eligible {
+            let (metadata, (records, passwords)) = if let Some(eligible) = request.eligible {
                 let Some(closed) = self
                     .context
                     .close_idle_tab(page, still.revision, eligible)
@@ -1230,6 +1239,7 @@ impl HostedViews {
                 page: None,
                 still: Some(png.clone()),
                 logged: newest(&previous.logged, records.console).into(),
+                passwords: passwords.into(),
                 ..previous.with(metadata)
             };
             // Once the view is unmapped, its final load update cannot be delivered.
@@ -1622,6 +1632,7 @@ mod tests {
             page: page.map(|page| TabId(page.into())),
             still: None,
             logged: Arc::default(),
+            passwords: Arc::default(),
             info: TabInfo {
                 url: "about:blank".into(),
                 title: "Before navigation".into(),

@@ -237,15 +237,31 @@ pub(super) fn run() {
         &runtime,
         sdk_console_reads_the_hosted_view(&mut clients, &tab, 0),
     );
-    // Sleep keeps what the tab logged, and waking the page adds to it.
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(&runtime, async {
+        let steps = serde_json::json!([
+            { "step": "fill", "selector": "input", "text": "hunter 2&2" },
+            { "step": "click", "selector": "#keep" },
+        ]);
+        let steps: Vec<Step> = serde_json::from_value(steps).unwrap();
+        let report = clients.agent.workflow(&tab, steps).await.unwrap();
+        assert_eq!(report.failed, None, "{report:?}");
+    });
+    // Sleep keeps what the tab logged, and waking the page adds to it. What
+    // was typed before it stays hidden.
     drive(&runtime, host.sleep(&tab)).unwrap();
     drive(&runtime, async {
         let asleep = clients.agent.console(&tab, None).await.unwrap().messages;
-        assert_eq!(asleep.last().unwrap().text.text, "done");
+        assert_eq!(asleep.last().unwrap().text.text, "kept [secret]");
         clients.agent.snapshot(&tab).await.unwrap();
         sdk_console_reads_the_hosted_view(&mut clients, &tab, asleep.len()).await;
         let awake = clients.agent.console(&tab, None).await.unwrap().messages;
         assert_eq!(awake[..asleep.len()], asleep);
+        let again = &awake[asleep.len()..];
+        assert!(
+            again.iter().any(|m| m.text.text == "kept [secret]"),
+            "{again:?}"
+        );
         clients.app.close_tab(&tab).await.unwrap();
     });
     println!("sdk_console_reads_the_hosted_view passed");

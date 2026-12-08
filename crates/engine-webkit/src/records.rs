@@ -1,4 +1,5 @@
 use clast_browser_engine::ConsoleMessage;
+use clast_browser_engine::passwords::Passwords;
 
 use crate::passwords::hide;
 
@@ -10,16 +11,14 @@ pub struct TabRecords {
 /// [`TabRecords`] as AppKit hands them over, and the passwords still to hide.
 pub(super) struct RawRecords {
     pub(super) records: TabRecords,
-    pub(super) passwords: Vec<String>,
+    pub(super) passwords: Passwords,
 }
 
 impl RawRecords {
     /// Off the AppKit thread: there can be a lot of text.
     pub(super) fn hidden(self) -> TabRecords {
-        let Self {
-            mut records,
-            passwords,
-        } = self;
+        let mut records = self.records;
+        let passwords = self.passwords.values();
         if passwords.is_empty() {
             return records;
         }

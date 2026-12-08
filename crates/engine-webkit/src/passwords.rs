@@ -79,8 +79,12 @@ impl PasswordHandler {
         }
     }
 
-    pub(super) fn values(&self) -> Vec<String> {
-        self.ivars().borrow().values()
+    pub(super) fn held(&self) -> Passwords {
+        self.ivars().borrow().clone()
+    }
+
+    pub(super) fn restore(&self, earlier: Passwords) {
+        self.ivars().borrow_mut().restore(earlier);
     }
 }
 
