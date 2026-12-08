@@ -23,7 +23,7 @@ const DEFAULT_WAIT: Duration = Duration::from_secs(5);
 const MAX_WAIT: Duration = Duration::from_secs(60);
 /// Pause between two checks of a `wait` step's condition.
 const POLL: Duration = Duration::from_millis(100);
-const SELECTOR_URL_TIMEOUT: Duration = Duration::from_millis(50);
+const SELECTOR_URL_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// Evidence a workspace keeps, in items and in bytes of reply text; newer
 /// items push out the oldest. An item over the byte budget is not kept.
