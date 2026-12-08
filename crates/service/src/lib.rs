@@ -1992,9 +1992,9 @@ impl<E: Engine> Service<E> {
             return reject(&mut write, ErrorCode::BadRequest, e).await;
         }
         let grant = self.grants.read().await.get(&digest(token)).cloned();
-        let (workspace, hosted, closed) = match grant {
+        let (ws, hosted, closed) = match grant {
             Some(Grant::Workspace(w, Access::Host)) => match &w.hosted {
-                Some(h) => (w.id.clone(), h.clone(), w.session.watch()),
+                Some(h) => (w.clone(), h.clone(), w.session.watch()),
                 None => {
                     let e = "this workspace is not hosted";
                     return reject(&mut write, ErrorCode::Forbidden, e).await;
@@ -2017,7 +2017,12 @@ impl<E: Engine> Service<E> {
             return reject(&mut write, ErrorCode::HostTaken, e).await;
         };
         drop(handshake);
-        let role = Role::Host { workspace };
+        self.settle_copied(&ws);
+        let role = Role::Host {
+            workspace: ws.id.clone(),
+        };
+        // The connection must not keep an ended workspace.
+        drop(ws);
         send(&mut write, &ServerMessage::Welcome { role }).await?;
         let gone = session.gone();
         let mut calls = session.take_calls();
@@ -2857,6 +2862,12 @@ impl<E: Engine> Service<E> {
             Op::RequestSiteSignin { .. } if *access == Access::Host => {
                 let denied = forbidden("only an agent's connection asks for a site sign-in");
                 return (Err(denied), None);
+            }
+            // A window's store is the person's, whatever its host declares:
+            // a revoke would delete their own cookies.
+            Op::RequestSiteSignin { .. } if ws.hosted.is_some() && ws.webkit_store.is_none() => {
+                let e = EngineError::Unsupported(Capability::SiteCookies);
+                return (Err(error(e)), None);
             }
             Op::RequestSiteSignin { site, project } => {
                 return (self.site_signin(ws, site, project).await, None);
@@ -5808,7 +5819,7 @@ impl<E: Engine> Service<E> {
     /// a failed write or read-back, rolls back what the copy wrote.
     async fn copy_signin<T>(
         &self,
-        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
         export: signin::Export,
         requester: &tokio::sync::oneshot::Sender<T>,
     ) -> Result<Reply, ErrorBody> {
@@ -5832,22 +5843,38 @@ impl<E: Engine> Service<E> {
         self.may_copy(&approval, host, requester)?;
         let (mut copied, mut refused) = (Vec::new(), Vec::new());
         if !inside.is_empty() {
-            let browser = self.browser().await?;
-            let (context, ..) = self.context(ws, &browser).await?;
+            let context = if let Some(hosted) = &ws.hosted {
+                self.rehost_webkit(ws).await?;
+                Arc::new(Ctx::Hosted(hosted.clone()))
+            } else {
+                let browser = self.browser().await?;
+                self.context(ws, &browser).await?.0
+            };
             // Again once the browser is ready: nothing awaits between this
             // check and the write.
             self.may_copy(&approval, host, requester)?;
             let cookies: Vec<Cookie> = inside.into_iter().map(engine_cookie).collect();
             let written: Vec<CookieKey> = cookies.iter().map(Cookie::key).collect();
+            // On disk before the write: a service that dies after it still
+            // leaves the next one what to delete.
+            self.keep_copied(ws, &owners, &written)?;
             match context.copy_cookies(&cookies).await {
                 Ok(copy) if !requester.is_closed() => {
                     for key in &copy.copied {
                         owners.insert(key.clone(), approval.clone());
                     }
                     (copied, refused) = (copy.copied, copy.refused);
+                    self.save_copied(ws, &owners);
+                }
+                // It never reached the app: what is under those keys is the
+                // workspace's own.
+                Err(e @ (EngineError::HostUnavailable(_) | EngineError::Unsupported(_))) => {
+                    self.save_copied(ws, &owners);
+                    return Err(error(e));
                 }
                 outcome => {
                     roll_back(context.as_ref(), &mut owners, &written, &approval).await;
+                    self.save_copied(ws, &owners);
                     outcome.map_err(error)?;
                     return Err(err(ErrorCode::SigninDenied, "the requester left"));
                 }
@@ -5895,7 +5922,9 @@ impl<E: Engine> Service<E> {
     /// Deletes the cookies of ended approvals from `ws`, whatever their
     /// value now: from its browser context, or from its sleep checkpoint
     /// while its browser sleeps. When the delete fails they stay owned, and
-    /// the workspace's next copy or approval end tries again.
+    /// the workspace's next copy or approval end tries again. A WebKit
+    /// workspace loses an app that fails it, and its next app deletes them
+    /// before it opens a tab.
     async fn sweep(
         &self,
         ws: &WorkspaceEntry<Ctx<E::Context>>,
@@ -5908,6 +5937,13 @@ impl<E: Engine> Service<E> {
             .map(|(key, _)| key.clone())
             .collect();
         if ended.is_empty() {
+            return;
+        }
+        if let Some(hosted) = &ws.hosted {
+            // Off the owners at once: the context keeps what is still owed.
+            let _ = hosted.delete_cookies(&ended).await;
+            owners.retain(|key, _| !ended.contains(key));
+            self.save_copied(ws, owners);
             return;
         }
         let mut b = ws.binding.lock().await;

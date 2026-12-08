@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use clast_browser_engine::{Capability, Engine, TabId};
 use clast_browser_engine_webkit::{
     Backstage, LoginEvent, LoginForm, SavedLogins, SignIn, StoreId, WebKitEngine, fill_login,
-    inspector,
+    inspector, persistent_stores,
 };
 use clast_browser_sdk::{Tab, host::Host};
 use objc2::rc::Retained;
@@ -69,13 +69,15 @@ pub struct AppKitHost {
 const HOST_PROVIDED: &[&str] = &["pointer", "pointer_hold", "select_tab"];
 
 /// The hello's capabilities: every operation the WebKit engine implements,
-/// since the views forward those to it, plus [`HOST_PROVIDED`], and
-/// `fill_login` for a host that has saved logins to fill.
-fn declared_capabilities(fill_login: bool) -> Vec<&'static str> {
+/// since the views forward those to it, plus [`HOST_PROVIDED`],
+/// `fill_login` for a host that has saved logins to fill, and
+/// `site_cookies` for one whose store is its workspace's own.
+fn declared_capabilities(fill_login: bool, site_cookies: bool) -> Vec<&'static str> {
     WebKitEngine::CAPABILITIES
         .iter()
         .copied()
         .chain(fill_login.then_some(Capability::FillLogin))
+        .chain(site_cookies.then_some(Capability::SiteCookies))
         .map(|c| c.name())
         .chain(HOST_PROVIDED.iter().copied())
         .collect()
@@ -107,6 +109,8 @@ impl AppKitHost {
     /// and site storage in persistent store `store` when given, so a later
     /// host of the workspace, in this process or the next, finds them.
     /// Remove it with [`AppKitHost::remove_store`] once the workspace ends.
+    /// `store` is the workspace's alone, never the person's profile: the
+    /// service may copy a site's cookies into it and delete them again.
     pub fn connect_in_store(
         mtm: MainThreadMarker,
         socket: &Path,
@@ -114,7 +118,8 @@ impl AppKitHost {
         state_dir: Option<&Path>,
         store: Option<StoreId>,
     ) -> impl Future<Output = Result<Self>> + Send + 'static {
-        Self::connect_with_logins(mtm, socket, token, state_dir, store, None)
+        let own = store.filter(|_| persistent_stores());
+        Self::start(mtm, socket, token, state_dir, store, None, own)
     }
 
     /// [`AppKitHost::connect_in_store`] for a window on the person's
@@ -128,6 +133,19 @@ impl AppKitHost {
         state_dir: Option<&Path>,
         store: Option<StoreId>,
         saved: Option<Arc<dyn SavedLogins>>,
+    ) -> impl Future<Output = Result<Self>> + Send + 'static {
+        Self::start(mtm, socket, token, state_dir, store, saved, None)
+    }
+
+    /// `own` is `store` when the service may copy cookies into it.
+    fn start(
+        mtm: MainThreadMarker,
+        socket: &Path,
+        token: &str,
+        state_dir: Option<&Path>,
+        store: Option<StoreId>,
+        saved: Option<Arc<dyn SavedLogins>>,
+        own: Option<StoreId>,
     ) -> impl Future<Output = Result<Self>> + Send + 'static {
         let engine = WebKitEngine::new(mtm);
         let socket = socket.to_owned();
@@ -144,7 +162,7 @@ impl AppKitHost {
             // The app shows one tab at a time; input to the others, which
             // are detached, would change a page the person cannot see.
             context.require_window_for_input();
-            let declared = declared_capabilities(saved.is_some());
+            let declared = declared_capabilities(saved.is_some(), own.is_some());
             if let Some(saved) = saved {
                 context.lend_saved_logins(saved);
             }
@@ -153,7 +171,7 @@ impl AppKitHost {
             let (events, receiver) = broadcast::channel(64);
             let _ = events.send(ViewEvent::Attached);
             let logins = context.logins();
-            let views = Arc::new(HostedViews::new(context, events.clone(), state_dir));
+            let views = Arc::new(HostedViews::new(context, events.clone(), state_dir, own));
             let (requests, local) = mpsc::channel(8);
             let task = tokio::spawn(views.clone().serve(calls, sender, local));
             let logins = tokio::spawn(relay_logins(logins, Arc::downgrade(&views), events));
@@ -603,9 +621,13 @@ mod tests {
                 "a host cannot declare {capability:?}"
             );
         }
-        let declared = declared_capabilities(false);
+        let declared = declared_capabilities(false, false);
         assert!(!declared.contains(&"fill_login"), "{declared:?}");
-        assert!(declared_capabilities(true).contains(&"fill_login"));
+        assert!(declared_capabilities(true, false).contains(&"fill_login"));
+        // Never the person's profile, whose cookies a revoke would delete.
+        assert!(!declared_capabilities(true, false).contains(&"site_cookies"));
+        assert!(declared_capabilities(false, true).contains(&"site_cookies"));
+        assert!(declared_capability("site_cookies").is_some());
         let from_engine: Vec<Capability> = declared
             .iter()
             .filter(|n| !HOST_PROVIDED.contains(n))
