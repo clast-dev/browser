@@ -761,6 +761,13 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         frame(cx).filter(|png| !std::sync::Arc::ptr_eq(png, &shown))
     })
     .await;
+    // #234: the toolbar names the watched page.
+    wait_for(cx, "the watched page's address", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            shell.address_text(cx).contains("second").then_some(())
+        })
+    })
+    .await;
     capture(&native, "watch-after-navigation");
 
     // #10: a click in the frame takes the tab, keys type into the page,

@@ -1444,6 +1444,7 @@ impl<E: Engine> Service<E> {
                 revision,
                 format: FrameFormat::Png,
                 css_size: None,
+                url: self.watch_url(watching, conn).await.ok(),
             }),
             other => Err(err(
                 ErrorCode::Engine,
@@ -1472,28 +1473,31 @@ impl<E: Engine> Service<E> {
         })
     }
 
-    /// Fails as a capture of the watched tab would once it or its session
-    /// is gone; a frame stream sends nothing more then.
-    async fn watch_alive(
+    /// The watched tab's address. Fails as a capture of the tab would once
+    /// it or its session is gone; a frame stream sends nothing more then.
+    async fn watch_url(
         &self,
         watching: &Watching<Ctx<E::Context>>,
         conn: u64,
-    ) -> Result<(), ErrorBody> {
+    ) -> Result<String, ErrorBody> {
         let grant = Grant::Workspace(watching.entry.clone(), Access::Owner);
         let op = Op::TabInfo {
             tab: watching.tab.clone(),
         };
         let dispatch = Dispatch::default();
-        Box::pin(self.run_op(&grant, conn, op, &dispatch))
-            .await
-            .0
-            .map(drop)
+        match Box::pin(self.run_op(&grant, conn, op, &dispatch)).await.0? {
+            Reply::TabInfo { url, .. } => Ok(url),
+            other => Err(err(
+                ErrorCode::Engine,
+                &format!("tab info answered {other:?}"),
+            )),
+        }
     }
 
     /// Serves a started [`Op::Watch`]: a frame at most every `1 /
-    /// view.watch_fps` seconds, only when the page changed, until the client
-    /// sends anything or hangs up, or the tab or session ends. While a
-    /// person drives the tab ([`Op::Drive`]), the frames are the engine's
+    /// view.watch_fps` seconds, only when the page or its address changed,
+    /// until the client sends anything or hangs up, or the tab or session
+    /// ends. While a person drives the tab ([`Op::Drive`]), the frames are the engine's
     /// frame stream at most every `1 / view.drive_fps` seconds instead.
     /// Capturing does not wait for the socket: a frame the client has not
     /// read yet is replaced by the next one.
@@ -1525,6 +1529,7 @@ impl<E: Engine> Service<E> {
             .take()
             .expect("a started watch has its first frame");
         let mut last = first.image.clone();
+        let mut url = first.url.clone();
         // Only `deliver` writes, so the end never cuts into a frame being
         // written: it replaces any unsent frame and goes out after the one
         // in flight.
@@ -1557,18 +1562,30 @@ impl<E: Engine> Service<E> {
                                 }
                                 let frame = stream.borrow_and_update().clone();
                                 if let Some(frame) = frame {
-                                    frames.send_modify(|next| *next = Ok(WatchFrame::streamed(frame)));
+                                    let frame = WatchFrame::streamed(frame, url.clone());
+                                    frames.send_modify(|next| *next = Ok(frame));
                                     tokio::time::sleep(drive_period).await;
                                 }
                             }
                             _ = drive.changed() => break,
-                            // The stream goes quiet when its tab closes.
-                            _ = tick.tick() => match self.watch_alive(&watching, conn).await {
+                            // The stream goes quiet when its tab closes, and
+                            // its frames do not name the page.
+                            _ = tick.tick() => match self.watch_url(&watching, conn).await {
                                 Err(e) if ends_watch(e.code) => {
                                     frames.send_modify(|next| *next = Err(e));
                                     return std::future::pending().await;
                                 }
-                                _ => {}
+                                now => {
+                                    let now = now.ok();
+                                    if now != url {
+                                        url = now;
+                                        frames.send_modify(|next| {
+                                            if let Ok(frame) = next {
+                                                frame.url.clone_from(&url);
+                                            }
+                                        });
+                                    }
+                                }
                             },
                         }
                     }
@@ -1579,8 +1596,9 @@ impl<E: Engine> Service<E> {
                     _ = drive.changed() => continue,
                 }
                 match self.watch_frame(&watching, conn).await {
-                    Ok(frame) if frame.image != last => {
+                    Ok(frame) if frame.image != last || frame.url != url => {
                         last.clone_from(&frame.image);
+                        url.clone_from(&frame.url);
                         let frame = self.measured(&watching, frame).await;
                         frames.send_modify(|next| *next = Ok(frame));
                     }
@@ -1609,6 +1627,7 @@ impl<E: Engine> Service<E> {
                         format: frame.format,
                         css_width: frame.css_size.map(|s| s[0]),
                         css_height: frame.css_size.map(|s| s[1]),
+                        url: frame.url,
                     },
                     Err(error) => {
                         return send(write, &ServerMessage::WatchEnded { error }).await;
@@ -6520,15 +6539,18 @@ struct WatchFrame {
     revision: u64,
     format: FrameFormat,
     css_size: Option<[f64; 2]>,
+    /// The tab's address.
+    url: Option<String>,
 }
 
 impl WatchFrame {
-    fn streamed(frame: clast_browser_engine::StreamFrame) -> Self {
+    fn streamed(frame: clast_browser_engine::StreamFrame, url: Option<String>) -> Self {
         Self {
             image: base64::engine::general_purpose::STANDARD.encode(frame.jpeg),
             revision: frame.revision,
             format: FrameFormat::Jpeg,
             css_size: Some(frame.css_size),
+            url,
         }
     }
 }

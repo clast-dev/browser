@@ -6167,6 +6167,26 @@ async fn frame_within(watch: &mut clast_browser_sdk::Watch, wait: Duration) -> O
     }
 }
 
+/// The next frame of `watch` whose tab is at `url`, skipping others.
+async fn frame_at(
+    watch: &mut clast_browser_sdk::Watch,
+    url: &str,
+) -> clast_browser_sdk::WatchFrame {
+    let mut seen = None;
+    let found = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = watch.next().await.unwrap().expect("the watch is open");
+            if frame.url.as_deref() == Some(url) {
+                return frame;
+            }
+            seen = frame.url;
+        }
+    });
+    found
+        .await
+        .unwrap_or_else(|_| panic!("no frame at {url}; the last was at {seen:?}"))
+}
+
 #[tokio::test]
 async fn a_watcher_gets_a_frame_when_the_page_changes_and_none_while_it_is_still() {
     let (service, base) = (Service::start().await, fixtures().await);
@@ -6212,6 +6232,11 @@ async fn a_watcher_gets_a_frame_when_the_page_changes_and_none_while_it_is_still
     let latency = clicked.elapsed();
     assert!(latency < Duration::from_millis(500), "{latency:?}");
     assert_ne!(changed, first);
+
+    // #234: a new address comes with a frame, though the page looks the same.
+    let moved = format!("{base}/counter.html#part");
+    agent.navigate(&tab, &moved).await.unwrap();
+    frame_at(&mut watch, &moved).await;
 
     agent.close_tab(&tab).await.unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(2), async {
@@ -6361,6 +6386,9 @@ async fn a_person_types_into_a_watched_tab_and_submits_its_form() {
         assert!(Instant::now() < deadline, "the form was not submitted");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // #234: the person sees which page they are on while they drive.
+    let streamed = frame_at(&mut watch, &submitted).await;
+    assert_eq!(streamed.format, FrameFormat::Jpeg);
 
     driver.drive_end(&session, &tab).await.unwrap();
     frame_as(&mut watch, FrameFormat::Png).await;

@@ -120,7 +120,7 @@ impl Shell {
     }
 
     pub(super) fn control_button(&self, cx: &mut Context<Self>) -> Button {
-        let tab = self.frame.active();
+        let tab = self.own_page();
         let held = tab.is_some_and(|tab| tab.held_by_you);
         let (label, action) = control_action(held);
         let tab = tab.map(|tab| tab.tab.clone());
@@ -212,10 +212,7 @@ impl Shell {
     }
 
     fn tab_row(&self, tab: &FrameTab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let active = self
-            .frame
-            .active()
-            .is_some_and(|active| active.tab == tab.tab);
+        let active = self.own_page().is_some_and(|own| own.tab == tab.tab);
         let label = tab_label(tab);
         let select = tab.tab.clone();
         let close = tab.tab.clone();

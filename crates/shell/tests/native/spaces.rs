@@ -114,6 +114,17 @@ impl Env<'_> {
         .await;
     }
 
+    /// The toolbar's address, once it contains `part` and its page loaded.
+    async fn toolbar(&self, cx: &mut AsyncApp, part: &str) -> String {
+        wait_for(cx, &format!("{part} in the toolbar's address"), |cx| {
+            cx.read_entity(&self.shell, |shell, cx| {
+                let address = shell.address_text(cx).to_string();
+                (address.contains(part) && shell.load_state() == Some("Loaded")).then_some(address)
+            })
+        })
+        .await
+    }
+
     /// An agent of the project that asks for its own space.
     fn ask(&self) -> tokio::task::JoinHandle<Client> {
         let socket = self.endpoint.socket.clone();
@@ -218,11 +229,13 @@ async fn check(
     })
     .await;
     let own_views = web_views(&env.native);
+    let own_toolbar = env.toolbar(cx, "My").await;
     capture(cx, &env.native, "space-kept").await;
 
     // No app hosts it yet: picking its tab wakes it here.
     let tab = Tab("t1".into());
     env.show(cx, &tab, own_views).await;
+    env.toolbar(cx, "tick").await;
     wait_for(cx, "the space's own store", |_| {
         store.exists().then_some(())
     })
@@ -263,8 +276,26 @@ async fn check(
             .await;
     }
     assert!(again > shown, "the page stopped at tick {shown}");
-    env.act(cx, |shell, cx| shell.stop_watching(cx));
     println!("ok a_spaces_tab_is_shown_live_with_its_page_state");
+
+    // #234: the toolbar follows the shown page, not the window's own tab.
+    let own_on_screen =
+        |cx: &mut AsyncApp| cx.read_entity(&env.shell, |shell, _| shell.own_page().is_some());
+    let moved = tab.clone();
+    let navigated = env.runtime.spawn(async move {
+        let page = "data:text/html,<title>Orders</title><h1>Orders</h1>";
+        agent.navigate(&moved, page).await.unwrap();
+        agent
+    });
+    let agent = navigated.await.unwrap();
+    env.toolbar(cx, "Orders").await;
+    assert!(!own_on_screen(cx), "the own tab looks shown");
+    capture(cx, &env.native, "space-navigated").await;
+    env.act(cx, |shell, cx| shell.stop_watching(cx));
+    assert_eq!(env.toolbar(cx, "My").await, own_toolbar);
+    assert!(own_on_screen(cx));
+    capture(cx, &env.native, "space-stopped").await;
+    println!("ok the_toolbar_follows_the_shown_tab_and_gives_the_own_one_back");
 
     env.act(cx, |shell, cx| shell.end_session(SPACE.into(), cx));
     let asked = cx.read_entity(&env.shell, |shell, _| {

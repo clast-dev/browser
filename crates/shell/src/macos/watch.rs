@@ -36,17 +36,19 @@ use tokio::sync::{mpsc, oneshot};
 use super::page_slot::{self, FILL};
 use super::show::Showing;
 use super::{Command, Shell, Update, popup};
+use crate::FrameTab;
 use crate::drive::{
     Composer, DensityPlan, Modifiers, OpenPopup, PageCursor, ViewEvent, ViewFocus, ViewInput,
     merge, page_point, page_point_clamped,
 };
 
-/// A frame to draw: the encoded image (PNG or JPEG) and the viewport it
-/// shows, in CSS pixels, when the service said.
+/// A frame to draw: the encoded image (PNG or JPEG), the viewport it
+/// shows, in CSS pixels, and the tab's address, when the service said.
 #[derive(Clone)]
 pub(super) struct Frame {
     pub(super) image: Arc<[u8]>,
     pub(super) css_size: Option<[f64; 2]>,
+    pub(super) url: Option<String>,
 }
 
 /// The newest frame not yet drawn. One slot per watch, so a frame of an
@@ -230,6 +232,7 @@ impl Stream {
                     let frame = Frame {
                         image: shot.image.into(),
                         css_size: shot.css_size,
+                        url: shot.url,
                     };
                     if slot.put(frame)
                         && updates
@@ -1055,6 +1058,7 @@ impl Shell {
         if self.watched() == Some((&session, &tab)) {
             return;
         }
+        self.dismiss_address_suggestions(cx);
         self.stop_showing();
         self.sessions.waking = None;
         if let Some(host) = super::engine_host::backstaged(cx, &session) {
@@ -1160,6 +1164,23 @@ impl Shell {
             .as_ref()
             .map(|w| (w.session.as_str(), &w.tab))
             .or_else(|| self.showing.as_ref().map(|s| (s.session.as_str(), &s.tab)))
+    }
+
+    /// The watched tab's address, empty while it is not known; `None` while
+    /// the window shows its own tab.
+    pub(super) fn watched_url(&self) -> Option<&str> {
+        let url = match (&self.watching, &self.showing) {
+            (Some(watching), _) => watching.frame.as_ref().and_then(|f| f.url.as_deref()),
+            (None, Some(showing)) => showing.page.as_ref().map(|page| page.url.as_str()),
+            (None, None) => return None,
+        };
+        Some(url.filter(|url| *url != "about:blank").unwrap_or_default())
+    }
+
+    /// The window's own selected tab while its page is on screen, not a
+    /// watched one.
+    pub fn own_page(&self) -> Option<&FrameTab> {
+        self.frame.active().filter(|_| self.watched().is_none())
     }
 
     /// Whether the person drives the watched tab.
