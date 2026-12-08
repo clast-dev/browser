@@ -123,8 +123,8 @@
 				name ? entities[name.toLowerCase()] : character(parseInt(hex ?? decimal, hex ? 16 : 10))
 			)
 	];
-	// Whether `text` holds a password under up to three encodings.
-	const isEncoded = (text) => {
+	// Whether `text` holds one of `sought` under up to three encodings.
+	const isEncoded = (text, sought) => {
 		// Longer strings are not shown.
 		if (text.length > MAX_STRING || !/[%+\\&]/.test(text)) return false;
 		const views = new Set([text]);
@@ -133,18 +133,38 @@
 		}
 		views.delete(text);
 		return [...views].some(
-			(view) => passwords.includes(view.trim()) || long.some((password) => view.includes(password))
+			(view) => passwords.includes(view.trim()) || sought.some((password) => view.includes(password))
 		);
+	};
+	// What is left of `text` around the passwords in it. They are looked for in
+	// the whole text: one may begin inside another, or inside itself.
+	const around = (text) => {
+		const ranges = [];
+		for (const password of long) {
+			for (let at = text.indexOf(password); at >= 0; ) {
+				const end = at + password.length;
+				ranges.push([at, end]);
+				const inside = text.lastIndexOf(password, end - 1);
+				at = inside > at ? inside : text.indexOf(password, end);
+			}
+		}
+		ranges.sort((a, b) => a[0] - b[0]);
+		const parts = [];
+		let hidden = 0;
+		for (const [start, end] of ranges) {
+			if (start >= hidden) parts.push(text.slice(hidden, start));
+			hidden = Math.max(hidden, end);
+		}
+		return [...parts, text.slice(hidden)];
 	};
 	const hide = (text) => {
 		if (!passwords.length) return text;
 		if (passwords.includes(text.trim())) return '[secret]';
-		// Where the encoded password is in it is not worked out.
-		if (isEncoded(long.reduce((rest, password) => rest.replaceAll(password, ' '), text))) return '[secret]';
-		let parts = [text];
-		for (const password of long) {
-			if (text.includes(password)) parts = parts.flatMap((part) => part.split(password));
-		}
+		const parts = around(text);
+		// Where an encoded password is in it is not worked out. It may begin
+		// inside one that is not encoded.
+		const absent = long.filter((password) => !text.includes(password));
+		if (isEncoded(text, absent) || isEncoded(parts.join(' '), long)) return '[secret]';
 		return parts.join('[secret]');
 	};
 

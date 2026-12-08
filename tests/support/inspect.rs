@@ -121,6 +121,11 @@ pub async fn assert_inspects<C: Context>(context: &C, url: &str) {
     assert_eq!(json.matches(r#""[secret]""#).count(), 6, "{json}");
     assert!(json.contains("kept 100% & a+b"), "{json}");
 
+    // Passwords that overlap are hidden as one.
+    let json = inspect(context, &tab, "#overlapping").await.to_json();
+    assert!(!json.contains("durian") && !json.contains("kiwi"), "{json}");
+    assert_eq!(json.matches(r#""a [secret] b""#).count(), 2, "{json}");
+
     // A string too long to show leaves room for what follows it, here and in
     // the list of matches.
     for selector in ["#big", "#big *"] {
